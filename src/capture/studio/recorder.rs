@@ -222,10 +222,187 @@ pub struct LiveProgramAudioFrame {
     pub tracks: Vec<Vec<i16>>,
 }
 
+/// Live transition request queued on [`LiveCaptureControl`] when switching scenes.
+#[derive(Clone, Debug)]
+pub struct LiveTransitionRequest {
+    pub kind: String,
+    pub duration_ms: u64,
+    pub easing: String,
+    pub direction: String,
+    pub softness_px: Option<u32>,
+    pub stinger_path: Option<String>,
+    pub stinger_point_ms: Option<u64>,
+    pub stinger_fade_in_ms: Option<u64>,
+    pub stinger_fade_out_ms: Option<u64>,
+    pub matte_kind: String,
+    pub matte_path: Option<String>,
+    pub matte_mode: String,
+    pub matte_invert: bool,
+}
+
+impl LiveTransitionRequest {
+    pub fn simple(kind: String, duration_ms: u64) -> Self {
+        Self {
+            kind,
+            duration_ms,
+            easing: "linear".to_owned(),
+            direction: "right".to_owned(),
+            softness_px: None,
+            stinger_path: None,
+            stinger_point_ms: None,
+            stinger_fade_in_ms: None,
+            stinger_fade_out_ms: None,
+            matte_kind: "none".to_owned(),
+            matte_path: None,
+            matte_mode: "luma".to_owned(),
+            matte_invert: false,
+        }
+    }
+
+    /// Build an executable [`super::LiveTransitionSpec`], loading any stinger or
+    /// animated track-matte clips within the active R16 memory budget.
+    pub fn into_spec(&self) -> R<super::LiveTransitionSpec> {
+        use disc_library::scene_transitions::{
+            AudioPlan, AudioShape, Direction, Easing, StingerClip, StingerSettings, TrackMatte,
+            TrackMatteMode,
+        };
+        let easing = Easing::parse(&self.easing).unwrap_or(Easing::Linear);
+        let direction = Direction::parse(&self.direction).unwrap_or(Direction::Right);
+        let matte_mode = TrackMatteMode::parse(&self.matte_mode).unwrap_or(TrackMatteMode::Luma);
+        let policy = crate::memory_budget::shared_policy();
+        let ceiling = policy.system_ceiling();
+
+        let load_clip = |path_str: &str, label: &str| -> R<StingerClip> {
+            let mut stream =
+                crate::footage::VideoFrameStream::open(Path::new(path_str), ceiling)?;
+            let meta = stream.meta().clone();
+            if meta.frame_count == 0 || meta.width == 0 || meta.height == 0 {
+                return Err(format!("Live {label} clip holds no frames"));
+            }
+            let total_bytes = (meta.width as u64)
+                .saturating_mul(meta.height as u64)
+                .saturating_mul(8)
+                .saturating_mul(meta.frame_count as u64);
+            if ceiling != crate::memory_budget::UNBOUNDED_CEILING && total_bytes > ceiling / 2 {
+                return Err(format!(
+                    "Live {label} clip ({total_bytes} bytes) exceeds half of {} mode ceiling ({ceiling} bytes)",
+                    policy.mode.label()
+                ));
+            }
+            let mut pics = Vec::with_capacity(meta.frame_count);
+            while let Some(pic) = stream.next_picture()? {
+                pics.push(pic);
+            }
+            let rate = f64::from(meta.fps.0.max(1)) / f64::from(meta.fps.1.max(1));
+            let frame_ms = (1000.0 / rate).round().max(1.0) as u64;
+            StingerClip::new(pics, frame_ms)
+        };
+
+        if self.kind.eq_ignore_ascii_case("stinger") {
+            let stinger_path = self
+                .stinger_path
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("Live stinger transition requires a stinger clip path")?;
+            let clip = load_clip(stinger_path, "stinger")?;
+            let dur = clip.duration_ms();
+            let point = self
+                .stinger_point_ms
+                .filter(|&v| v > 0)
+                .unwrap_or(dur / 2)
+                .min(dur);
+            let fade_in = self.stinger_fade_in_ms.unwrap_or(0).min(dur);
+            let fade_out = self.stinger_fade_out_ms.unwrap_or(0).min(dur);
+            let mut settings = StingerSettings::new(
+                clip,
+                point,
+                fade_in,
+                fade_out,
+                AudioPlan::CrossFade(AudioShape::EqualPower),
+            )?;
+            let track_matte = match self.matte_kind.to_ascii_lowercase().as_str() {
+                "none" | "" => None,
+                "ramp" => Some(TrackMatte::Ramp {
+                    direction,
+                    softness_px: self.softness_px.unwrap_or(0),
+                }),
+                "pattern" => {
+                    let mp = self
+                        .matte_path
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or("Pattern track matte requires matte_clip path")?;
+                    let mc = load_clip(mp, "matte")?;
+                    Some(TrackMatte::Pattern {
+                        picture: mc.frames()[0].clone(),
+                        softness_px: self.softness_px.unwrap_or(0),
+                    })
+                }
+                "animated" => {
+                    let mp = self
+                        .matte_path
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or("Animated track matte requires matte_clip path")?;
+                    let mc = load_clip(mp, "animated matte")?;
+                    Some(TrackMatte::Animated {
+                        clip: mc,
+                        mode: matte_mode,
+                        invert: self.matte_invert,
+                    })
+                }
+                "side_by_side" => Some(TrackMatte::SameFileSideBySide {
+                    mode: matte_mode,
+                    invert: self.matte_invert,
+                }),
+                "stacked" => Some(TrackMatte::SameFileStacked {
+                    mode: matte_mode,
+                    invert: self.matte_invert,
+                }),
+                other => return Err(format!("Unknown live track matte kind '{other}'")),
+            };
+            if let Some(m) = track_matte {
+                settings = settings.with_track_matte(m);
+            }
+            return Ok(super::LiveTransitionSpec {
+                kind: "stinger".to_owned(),
+                duration_ms: dur,
+                easing,
+                direction,
+                softness_px: self.softness_px,
+                stinger: Some(settings),
+                luma_matte_clip: None,
+            });
+        }
+
+        let luma_matte_clip = if self.kind.eq_ignore_ascii_case("luma_wipe")
+            && self.matte_kind.eq_ignore_ascii_case("animated")
+        {
+            if let Some(mp) = self.matte_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(load_clip(mp, "luma matte")?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(super::LiveTransitionSpec {
+            kind: self.kind.to_ascii_lowercase(),
+            duration_ms: self.duration_ms,
+            easing,
+            direction,
+            softness_px: self.softness_px,
+            stinger: None,
+            luma_matte_clip,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct LiveCaptureControl {
     pub scene: Option<String>,
-    pub pending_transition: Option<(String, u64)>,
+    pub pending_transition: Option<LiveTransitionRequest>,
     pub tracks: std::collections::BTreeMap<u64, (bool, f64)>,
     pub solo_tracks: std::collections::BTreeSet<u64>,
     pub track_levels: std::collections::BTreeMap<u64, (f32, f32)>,
@@ -922,8 +1099,10 @@ fn run(
                     kind: "scene_change".into(),
                 });
             }
-            if let Some((tr_kind, tr_dur)) = pending_tr {
-                session.begin_transition(prev_active, &tr_kind, tr_dur, Some(pts));
+            if let Some(tr_req) = pending_tr {
+                if let Ok(spec) = tr_req.into_spec() {
+                    session.begin_transition_spec(prev_active, spec, Some(pts));
+                }
             }
         }
         let (loopback_chunk, mic_chunk) = audio.read_inputs();

@@ -2011,3 +2011,410 @@ pub(super) fn convolve_model(
     }
     result
 }
+
+unsafe fn upload_f32(resource: Raw, values: &[f32]) -> Result<(), String> {
+    let f: unsafe extern "system" fn(Raw, u32, *const c_void, *mut Raw) -> i32 =
+        transmute(method(resource, 8));
+    let mut mapped = null_mut();
+    status(f(resource, 0, null(), &mut mapped), "Map f32 upload resource")?;
+    if mapped.is_null() {
+        return Err("Map f32 upload resource returned no data".into());
+    }
+    core::ptr::copy_nonoverlapping(values.as_ptr(), mapped as *mut f32, values.len());
+    let unmap: unsafe extern "system" fn(Raw, u32, *const c_void) =
+        transmute(method(resource, 9));
+    unmap(resource, 0, null());
+    Ok(())
+}
+
+unsafe fn readback_f32(resource: Raw, count: usize) -> Result<Vec<f32>, String> {
+    let f: unsafe extern "system" fn(Raw, u32, *const c_void, *mut Raw) -> i32 =
+        transmute(method(resource, 8));
+    let mut mapped = null_mut();
+    status(f(resource, 0, null(), &mut mapped), "Map f32 readback resource")?;
+    if mapped.is_null() {
+        return Err("Map f32 readback resource returned no data".into());
+    }
+    let slice = core::slice::from_raw_parts(mapped as *const f32, count);
+    let out = slice.to_vec();
+    let unmap: unsafe extern "system" fn(Raw, u32, *const c_void) =
+        transmute(method(resource, 9));
+    unmap(resource, 0, null());
+    Ok(out)
+}
+
+struct CachedBlendGraph {
+    d3d: Com,
+    graph: graph::CompiledBlendGraph,
+    persistent: Option<Com>,
+    _reservation: Arc<Reservation>,
+    device_id: String,
+    last_used: AtomicU64,
+}
+
+unsafe impl Send for CachedBlendGraph {}
+unsafe impl Sync for CachedBlendGraph {}
+
+#[derive(Default)]
+struct BlendGraphCache {
+    entries: HashMap<(String, u32), Arc<CachedBlendGraph>>,
+    clock: u64,
+}
+
+static BLEND_GRAPHS: OnceLock<Mutex<BlendGraphCache>> = OnceLock::new();
+
+fn blend_graphs() -> &'static Mutex<BlendGraphCache> {
+    BLEND_GRAPHS.get_or_init(|| Mutex::new(BlendGraphCache::default()))
+}
+
+fn prepare_blend(
+    device: &Device,
+    pixels: u32,
+    device_id: String,
+    mut reservation: Reservation,
+    cache: &mut GraphCache,
+) -> Result<CachedBlendGraph, String> {
+    unsafe {
+        let d3d = create_device(device)?;
+        let graph = graph::compile_blend(d3d.0, pixels)?;
+        let queue = create_queue(d3d.0)?;
+        let allocator = create_allocator(d3d.0)?;
+        let list = create_list(d3d.0, allocator.0)?;
+        let fence = create_fence(d3d.0)?;
+        let initializer = create_initializer(graph.dml_device, graph.compiled)?;
+        let recorder = create_recorder(graph.dml_device)?;
+        let init_props = binding_properties(initializer.0);
+        let exec_props = binding_properties(graph.compiled);
+        let needed = graph
+            .rgba_bytes
+            .saturating_mul(3)
+            .saturating_add(graph.weight_bytes)
+            .saturating_add(exec_props.persistent_bytes)
+            .saturating_add(init_props.temporary_bytes);
+        expand_reservation(cache, &mut reservation, needed)?;
+        let persistent = if exec_props.persistent_bytes > 0 {
+            Some(create_buffer(d3d.0, 1, exec_props.persistent_bytes, 8, 4)?)
+        } else {
+            None
+        };
+        let init_temp = if init_props.temporary_bytes > 0 {
+            Some(create_buffer(d3d.0, 1, init_props.temporary_bytes, 8, 4)?)
+        } else {
+            None
+        };
+        let init_heap = create_descriptor_heap(d3d.0, init_props.count)?;
+        let init_table = create_binding_table(
+            graph.dml_device,
+            initializer.0,
+            init_heap.0,
+            init_props.count,
+        )?;
+        let init_temp_binding = init_temp.as_ref().map(|r| BufferBinding {
+            buffer: r.0,
+            offset: 0,
+            bytes: init_props.temporary_bytes,
+        });
+        let persistent_binding = persistent.as_ref().map(|r| BufferBinding {
+            buffer: r.0,
+            offset: 0,
+            bytes: exec_props.persistent_bytes,
+        });
+        bind_single(init_table.0, 10, init_temp_binding.as_ref());
+        bind_initializer(init_table.0, persistent_binding.as_ref());
+        set_heap(list.0, init_heap.0);
+        record_dispatch(recorder.0, list.0, initializer.0, init_table.0);
+        if let Some(resource) = persistent.as_ref() {
+            uav_barrier(list.0, resource.0);
+        }
+        let reservation = Arc::new(reservation);
+        submit(
+            false,
+            queue.0,
+            list.0,
+            fence.0,
+            1,
+            &[
+                d3d.0,
+                graph.dml_device,
+                graph.compiled,
+                queue.0,
+                allocator.0,
+                list.0,
+                fence.0,
+                initializer.0,
+                recorder.0,
+                init_heap.0,
+                init_table.0,
+                persistent.as_ref().map_or(null_mut(), |item| item.0),
+                init_temp.as_ref().map_or(null_mut(), |item| item.0),
+            ],
+            &[Arc::clone(&reservation)],
+        )?;
+        Ok(CachedBlendGraph {
+            d3d,
+            graph,
+            persistent,
+            _reservation: reservation,
+            device_id,
+            last_used: AtomicU64::new(0),
+        })
+    }
+}
+
+fn execute_blend_once(
+    cached: &CachedBlendGraph,
+    a_f32: &[f32],
+    b_f32: &[f32],
+    weights: &[f32],
+    shared_allowed: bool,
+    operation_reservation: &Arc<Reservation>,
+) -> Result<Vec<f32>, String> {
+    let d3d = &cached.d3d;
+    let graph = &cached.graph;
+    unsafe {
+        let queue = create_queue(d3d.0)?;
+        let allocator = create_allocator(d3d.0)?;
+        let list = create_list(d3d.0, allocator.0)?;
+        let fence = create_fence(d3d.0)?;
+        let recorder = create_recorder(graph.dml_device)?;
+        let exec_props = binding_properties(graph.compiled);
+        let shared = if shared_allowed {
+            (|| {
+                Some((
+                    create_shared_buffer(d3d.0, graph.rgba_bytes).ok()?,
+                    create_shared_buffer(d3d.0, graph.rgba_bytes).ok()?,
+                    create_shared_buffer(d3d.0, graph.weight_bytes).ok()?,
+                    create_shared_buffer(d3d.0, graph.rgba_bytes).ok()?,
+                ))
+            })()
+        } else {
+            None
+        };
+        let use_shared = shared.is_some();
+        let (buf_a, buf_b, buf_w, buf_out) = match shared {
+            Some(bufs) => bufs,
+            None => (
+                create_buffer(d3d.0, 1, graph.rgba_bytes, 0x400, 4)?,
+                create_buffer(d3d.0, 1, graph.rgba_bytes, 0x400, 4)?,
+                create_buffer(d3d.0, 1, graph.weight_bytes, 0x400, 4)?,
+                create_buffer(d3d.0, 1, graph.rgba_bytes, 8, 4)?,
+            ),
+        };
+        let (up_a, up_b, up_w, rb_out) = if use_shared {
+            (None, None, None, None)
+        } else {
+            (
+                Some(create_buffer(d3d.0, 2, graph.rgba_bytes, 0x800 | 0x1 | 0x2 | 0x40 | 0x80 | 0x200, 0)?),
+                Some(create_buffer(d3d.0, 2, graph.rgba_bytes, 0x800 | 0x1 | 0x2 | 0x40 | 0x80 | 0x200, 0)?),
+                Some(create_buffer(d3d.0, 2, graph.weight_bytes, 0x800 | 0x1 | 0x2 | 0x40 | 0x80 | 0x200, 0)?),
+                Some(create_buffer(d3d.0, 3, graph.rgba_bytes, 0x400, 0)?),
+            )
+        };
+        upload_f32(up_a.as_ref().map_or(buf_a.0, |item| item.0), a_f32)?;
+        upload_f32(up_b.as_ref().map_or(buf_b.0, |item| item.0), b_f32)?;
+        upload_f32(up_w.as_ref().map_or(buf_w.0, |item| item.0), weights)?;
+        let exec_temp = if exec_props.temporary_bytes > 0 {
+            Some(create_buffer(d3d.0, 1, exec_props.temporary_bytes, 8, 4)?)
+        } else {
+            None
+        };
+        let exec_heap = create_descriptor_heap(d3d.0, exec_props.count)?;
+        let exec_table = create_binding_table(
+            graph.dml_device,
+            graph.compiled,
+            exec_heap.0,
+            exec_props.count,
+        )?;
+        let persistent_binding = cached.persistent.as_ref().map(|r| BufferBinding {
+            buffer: r.0,
+            offset: 0,
+            bytes: exec_props.persistent_bytes,
+        });
+        if let (Some(ua), Some(ub), Some(uw)) = (&up_a, &up_b, &up_w) {
+            copy(list.0, buf_a.0, ua.0, graph.rgba_bytes);
+            copy(list.0, buf_b.0, ub.0, graph.rgba_bytes);
+            copy(list.0, buf_w.0, uw.0, graph.weight_bytes);
+            transition(list.0, buf_a.0, 0x400, 8);
+            transition(list.0, buf_b.0, 0x400, 8);
+            transition(list.0, buf_w.0, 0x400, 8);
+        }
+        if let Some(resource) = cached.persistent.as_ref() {
+            uav_barrier(list.0, resource.0);
+        }
+        let exec_temp_binding = exec_temp.as_ref().map(|r| BufferBinding {
+            buffer: r.0,
+            offset: 0,
+            bytes: exec_props.temporary_bytes,
+        });
+        bind_single(exec_table.0, 10, exec_temp_binding.as_ref());
+        bind_single(exec_table.0, 11, persistent_binding.as_ref());
+        bind_buffers(
+            exec_table.0,
+            8,
+            &[
+                BufferBinding { buffer: buf_a.0, offset: 0, bytes: graph.rgba_bytes },
+                BufferBinding { buffer: buf_b.0, offset: 0, bytes: graph.rgba_bytes },
+                BufferBinding { buffer: buf_w.0, offset: 0, bytes: graph.weight_bytes },
+            ],
+        );
+        bind_buffers(
+            exec_table.0,
+            9,
+            &[BufferBinding { buffer: buf_out.0, offset: 0, bytes: graph.rgba_bytes }],
+        );
+        set_heap(list.0, exec_heap.0);
+        record_dispatch(recorder.0, list.0, graph.compiled, exec_table.0);
+        uav_barrier(list.0, buf_out.0);
+        if let Some(rb) = &rb_out {
+            transition(list.0, buf_out.0, 8, 0x800);
+            copy(list.0, rb.0, buf_out.0, graph.rgba_bytes);
+        }
+        submit(
+            false,
+            queue.0,
+            list.0,
+            fence.0,
+            1,
+            &[
+                d3d.0,
+                graph.dml_device,
+                graph.compiled,
+                queue.0,
+                allocator.0,
+                list.0,
+                fence.0,
+                recorder.0,
+                exec_heap.0,
+                exec_table.0,
+                buf_a.0,
+                buf_b.0,
+                buf_w.0,
+                buf_out.0,
+                up_a.as_ref().map_or(null_mut(), |item| item.0),
+                up_b.as_ref().map_or(null_mut(), |item| item.0),
+                up_w.as_ref().map_or(null_mut(), |item| item.0),
+                rb_out.as_ref().map_or(null_mut(), |item| item.0),
+                cached.persistent.as_ref().map_or(null_mut(), |item| item.0),
+                exec_temp.as_ref().map_or(null_mut(), |item| item.0),
+            ],
+            &[
+                Arc::clone(&cached._reservation),
+                Arc::clone(operation_reservation),
+            ],
+        )?;
+        let out = readback_f32(rb_out.as_ref().map_or(buf_out.0, |item| item.0), a_f32.len())?;
+        let removed: unsafe extern "system" fn(Raw) -> i32 = transmute(method(d3d.0, 37));
+        status(removed(d3d.0), "compute device status")?;
+        if out.iter().any(|v| !v.is_finite()) {
+            return Err("DirectML blend returned non-finite samples".into());
+        }
+        Ok(out)
+    }
+}
+
+/// Blend two 16-bit RGBA images on a DirectML GPU at full float32 precision:
+/// `out[i] = round(clamp(a[i] + (b[i] - a[i]) * weights[i / 4], 0, 65535))`.
+/// Returns `(blended_rgba16, device_id)`.
+pub(super) fn blend_rgba16(
+    a: &[u16],
+    b: &[u16],
+    weights: &[f32],
+) -> Result<(Vec<u16>, String), String> {
+    if a.len() != b.len() || a.is_empty() || a.len() % 4 != 0 || weights.len() != a.len() / 4 {
+        return Err("DirectML blend buffer lengths do not match".into());
+    }
+    let pixels = u32::try_from(weights.len()).map_err(|_| "blend pixel count overflow")?;
+    let device_key = super::JOB_DEVICE
+        .with_borrow(|choice| choice.clone())
+        .unwrap_or_default();
+    let key = (device_key.clone(), pixels);
+    let (cached, op_res) = {
+        let mut bcache = blend_graphs()
+            .lock()
+            .map_err(|_| "DirectML blend cache lock poisoned")?;
+        let mut gcache = graphs()
+            .lock()
+            .map_err(|_| "DirectML compute cache lock poisoned")?;
+        bcache.clock = bcache.clock.wrapping_add(1);
+        let now = bcache.clock;
+        if !bcache.entries.contains_key(&key) {
+            while bcache.entries.len() >= 8 {
+                let oldest = bcache
+                    .entries
+                    .iter()
+                    .filter(|(_, item)| Arc::strong_count(item) == 1)
+                    .min_by_key(|(_, item)| item.last_used.load(Ordering::Relaxed))
+                    .map(|(k, _)| k.clone());
+                match oldest {
+                    Some(k) => {
+                        bcache.entries.remove(&k);
+                    }
+                    None => break,
+                }
+            }
+            let projected = u64::from(pixels)
+                .checked_mul(4 * 4 * 3 + 4)
+                .ok_or("DirectML blend projection overflow")?;
+            let reservation = reserve(&mut gcache, projected)?;
+            let device = adapters::select(false)?;
+            let reported_id = if !device_key.is_empty() {
+                device_key.clone()
+            } else {
+                adapters::probe_gpu()
+                    .devices
+                    .into_iter()
+                    .find(|d| d.backend == "gpu")
+                    .map(|d| format!("gpu:{}", d.id))
+                    .unwrap_or_else(|| "gpu:0".to_string())
+            };
+            let prepared = prepare_blend(&device, pixels, reported_id, reservation, &mut gcache)?;
+            prepared.last_used.store(now, Ordering::Relaxed);
+            bcache.entries.insert(key.clone(), Arc::new(prepared));
+        }
+        let cached = Arc::clone(
+            bcache
+                .entries
+                .get(&key)
+                .ok_or("DirectML cached blend graph vanished")?,
+        );
+        cached.last_used.store(now, Ordering::Relaxed);
+        let props = unsafe { binding_properties(cached.graph.compiled) };
+        let op_bytes = cached
+            .graph
+            .rgba_bytes
+            .saturating_mul(6)
+            .saturating_add(cached.graph.weight_bytes.saturating_mul(2))
+            .saturating_add(props.temporary_bytes);
+        let op_res = Arc::new(reserve(&mut gcache, op_bytes)?);
+        (cached, op_res)
+    };
+    let a_f32: Vec<f32> = a.iter().map(|&v| f32::from(v)).collect();
+    let b_f32: Vec<f32> = b.iter().map(|&v| f32::from(v)).collect();
+    let shared_allowed = unsafe { coherent_memory(cached.d3d.0) };
+    let res = match execute_blend_once(&cached, &a_f32, &b_f32, weights, shared_allowed, &op_res) {
+        Err(_) if shared_allowed && check_pending(false).is_ok() => {
+            execute_blend_once(&cached, &a_f32, &b_f32, weights, false, &op_res)
+        }
+        other => other,
+    };
+    let out_f32 = match res {
+        Ok(v) => v,
+        Err(err) => {
+            if let Ok(mut bcache) = blend_graphs().lock() {
+                if bcache
+                    .entries
+                    .get(&key)
+                    .is_some_and(|entry| Arc::ptr_eq(entry, &cached))
+                {
+                    bcache.entries.remove(&key);
+                }
+            }
+            return Err(err);
+        }
+    };
+    let out_u16: Vec<u16> = out_f32
+        .into_iter()
+        .map(|v| v.round().clamp(0.0, 65535.0) as u16)
+        .collect();
+    Ok((out_u16, cached.device_id.clone()))
+}

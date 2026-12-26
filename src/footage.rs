@@ -1257,6 +1257,589 @@ impl MovieSink {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Streaming 16-bit picture reader for R16-bounded, zero-RGB24-roundtrip pipelines
+// ---------------------------------------------------------------------------
+
+/// Metadata for a video source inspected without buffering its decoded frames.
+#[derive(Clone, Debug)]
+pub struct VideoStreamMeta {
+    pub width: usize,
+    pub height: usize,
+    pub fps: (u32, u32),
+    pub frame_count: usize,
+    pub matrix_coefficients: u16,
+    pub full_range: bool,
+    pub streaming: bool,
+}
+
+enum StreamBackend {
+    Mp4Avc {
+        file: std::fs::File,
+        track: mp4::Mp4Track,
+        decoder: crate::media_pipeline::h264::BaselineH264Decoder,
+        next_sample: usize,
+        reorder: std::collections::BTreeMap<(i128, usize), disc_library::scene_transitions::Picture>,
+        decode_tick: i128,
+        has_b_reorder: bool,
+    },
+    Mpeg2Es {
+        file: std::fs::File,
+        decoder: Mpeg2Reader,
+        pending: std::collections::VecDeque<disc_library::scene_transitions::Picture>,
+        eof: bool,
+        finished: bool,
+    },
+    Mpeg2Ps {
+        demux: PsDemuxer,
+        decoder: Mpeg2Reader,
+        pending: std::collections::VecDeque<disc_library::scene_transitions::Picture>,
+        eof: bool,
+        finished: bool,
+    },
+    Buffered {
+        frames: std::vec::IntoIter<Vec<u8>>,
+    },
+}
+
+/// On-demand 16-bit RGBA picture stream.
+///
+/// Decodes MP4/MOV H.264 and MPEG-2 ES/PS sources incrementally frame-by-frame
+/// directly from planar YUV into 16-bit `Picture`s (preserving matrix precision
+/// without 8-bit RGB24 intermediate rounding and without retaining the whole clip
+/// in RAM). Other container formats fall back to a budget-checked buffered stream
+/// that releases each frame as it is consumed.
+pub struct VideoFrameStream {
+    meta: VideoStreamMeta,
+    backend: StreamBackend,
+}
+
+fn count_mpeg2_es_pictures(path: &Path) -> Result<usize, String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut buf = [0u8; 65_536];
+    let mut tail = [0u8; 3];
+    let mut tail_len = 0usize;
+    let mut count = 0usize;
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        let mut window = Vec::with_capacity(tail_len + n);
+        window.extend_from_slice(&tail[..tail_len]);
+        window.extend_from_slice(&buf[..n]);
+        for w in window.windows(4) {
+            if w == [0x00, 0x00, 0x01, 0x00] {
+                count += 1;
+            }
+        }
+        let keep = window.len().min(3);
+        tail[..keep].copy_from_slice(&window[window.len() - keep..]);
+        tail_len = keep;
+    }
+    Ok(count)
+}
+
+fn count_mpeg2_ps_pictures(path: &Path) -> Result<usize, String> {
+    let mut demux = PsDemuxer::open(path)?;
+    let mut tail = [0u8; 3];
+    let mut tail_len = 0usize;
+    let mut count = 0usize;
+    while let Some(chunk) = demux.next_chunk()? {
+        if chunk.kind != EsKind::Video {
+            continue;
+        }
+        let mut window = Vec::with_capacity(tail_len + chunk.data.len());
+        window.extend_from_slice(&tail[..tail_len]);
+        window.extend_from_slice(&chunk.data);
+        for w in window.windows(4) {
+            if w == [0x00, 0x00, 0x01, 0x00] {
+                count += 1;
+            }
+        }
+        let keep = window.len().min(3);
+        tail[..keep].copy_from_slice(&window[window.len() - keep..]);
+        tail_len = keep;
+    }
+    Ok(count)
+}
+
+fn lift_rgb24_to_picture(
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<disc_library::scene_transitions::Picture, String> {
+    let expected = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or("Picture dimensions overflow")?;
+    if rgb.len() != expected {
+        return Err("Frame RGB24 length mismatch".into());
+    }
+    let mut samples = Vec::with_capacity((expected / 3) * 4);
+    for px in rgb.chunks_exact(3) {
+        samples.extend_from_slice(&[
+            disc_library::scene_transitions::lift8(px[0]),
+            disc_library::scene_transitions::lift8(px[1]),
+            disc_library::scene_transitions::lift8(px[2]),
+            disc_library::scene_transitions::FULL_SCALE,
+        ]);
+    }
+    disc_library::scene_transitions::Picture::new(width as u32, height as u32, samples)
+}
+
+fn yuv_to_picture16(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    width: usize,
+    height: usize,
+    matrix: u16,
+    full_range: bool,
+) -> Result<disc_library::scene_transitions::Picture, String> {
+    let samples = color::yuv420p_to_rgba16(y, u, v, width, height, matrix, full_range)?;
+    disc_library::scene_transitions::Picture::new(width as u32, height as u32, samples)
+}
+
+impl VideoFrameStream {
+    /// Open a video source as an incremental 16-bit picture stream.
+    ///
+    /// Enforces `max_buffered_bytes` when a non-streaming legacy container must
+    /// decode its video sequence into memory.
+    pub fn open(path: &Path, max_buffered_bytes: u64) -> Result<Self, String> {
+        let detected = source::detect(path);
+        match detected {
+            Ok(SourceKind::Mp4) => {
+                let tracks = mp4::read_tracks(path)?;
+                if let Some(video) = tracks
+                    .into_iter()
+                    .find(|t| t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3"))
+                {
+                    if video.timescale == 0
+                        || video.sample_durations.len() != video.sizes.len()
+                        || video.sample_durations.iter().any(|d| *d == 0)
+                        || video.sizes.is_empty()
+                    {
+                        return Err("The movie has an invalid picture clock or no frames".into());
+                    }
+                    let uniform = video
+                        .sample_durations
+                        .iter()
+                        .all(|d| *d == video.sample_delta);
+                    let fps = if uniform {
+                        (video.timescale, video.sample_delta)
+                    } else {
+                        let mut num = u128::from(video.timescale) * video.sizes.len() as u128;
+                        let mut den = u128::from(video.duration_ticks.max(1));
+                        let (mut a, mut b) = (num, den);
+                        while b != 0 {
+                            (a, b) = (b, a % b);
+                        }
+                        num /= a;
+                        den /= a;
+                        (
+                            u32::try_from(num).map_err(|_| "Picture rate overflow")?,
+                            u32::try_from(den).map_err(|_| "Picture duration overflow")?,
+                        )
+                    };
+                    let width = video.width as usize;
+                    let height = video.height as usize;
+                    let frame_count = video.sizes.len();
+                    let matrix = if height >= 720 { 1 } else { 6 };
+                    let has_b_reorder = video.composition_offsets.iter().any(|&o| o != 0);
+                    let decoder = crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(
+                        &video.avcc_record,
+                    )?;
+                    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                    return Ok(Self {
+                        meta: VideoStreamMeta {
+                            width,
+                            height,
+                            fps,
+                            frame_count,
+                            matrix_coefficients: matrix,
+                            full_range: false,
+                            streaming: true,
+                        },
+                        backend: StreamBackend::Mp4Avc {
+                            file,
+                            track: video,
+                            decoder,
+                            next_sample: 0,
+                            reorder: std::collections::BTreeMap::new(),
+                            decode_tick: 0,
+                            has_b_reorder,
+                        },
+                    });
+                }
+            }
+            Ok(SourceKind::Mpeg2Elementary) => {
+                let info = source::probe(path)?;
+                let frame_count = count_mpeg2_es_pictures(path)?;
+                if info.size.0 == 0 || info.size.1 == 0 || frame_count == 0 {
+                    return Err("The MPEG-2 source contains no decodable pictures".into());
+                }
+                let width = info.size.0 as usize;
+                let height = info.size.1 as usize;
+                let matrix = if height >= 720 { 1 } else { 6 };
+                let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                return Ok(Self {
+                    meta: VideoStreamMeta {
+                        width,
+                        height,
+                        fps: info.fps,
+                        frame_count,
+                        matrix_coefficients: matrix,
+                        full_range: false,
+                        streaming: true,
+                    },
+                    backend: StreamBackend::Mpeg2Es {
+                        file,
+                        decoder: Mpeg2Reader::new(),
+                        pending: std::collections::VecDeque::new(),
+                        eof: false,
+                        finished: false,
+                    },
+                });
+            }
+            Ok(SourceKind::ProgramStream) => {
+                let info = source::probe(path)?;
+                let frame_count = count_mpeg2_ps_pictures(path)?;
+                if info.size.0 == 0 || info.size.1 == 0 || frame_count == 0 {
+                    return Err("The program stream contains no decodable pictures".into());
+                }
+                let width = info.size.0 as usize;
+                let height = info.size.1 as usize;
+                let matrix = if height >= 720 { 1 } else { 6 };
+                let demux = PsDemuxer::open(path)?;
+                return Ok(Self {
+                    meta: VideoStreamMeta {
+                        width,
+                        height,
+                        fps: info.fps,
+                        frame_count,
+                        matrix_coefficients: matrix,
+                        full_range: false,
+                        streaming: true,
+                    },
+                    backend: StreamBackend::Mpeg2Ps {
+                        demux,
+                        decoder: Mpeg2Reader::new(),
+                        pending: std::collections::VecDeque::new(),
+                        eof: false,
+                        finished: false,
+                    },
+                });
+            }
+            _ => {}
+        }
+
+        // Budget-checked fallback for non-streaming formats (HEVC/AVI/FLV/MKV/TS/legacy).
+        if max_buffered_bytes != u64::MAX {
+            if let Ok(info) = source::probe(path) {
+                let w = u64::from(info.size.0);
+                let h = u64::from(info.size.1);
+                if w > 0 && h > 0 && info.ticks > 0 && info.fps.0 > 0 && info.fps.1 > 0 {
+                    let est_frames = ((u128::from(info.ticks) * u128::from(info.fps.0))
+                        / (10_000_000u128 * u128::from(info.fps.1)))
+                        .max(1) as u64;
+                    let est_bytes = est_frames.saturating_mul(w.saturating_mul(h).saturating_mul(3));
+                    if est_bytes > max_buffered_bytes {
+                        return Err(format!(
+                            "Buffered source decode ({est_bytes} B) exceeds active memory budget ({max_buffered_bytes} B); switch to Performance or YOLO mode"
+                        ));
+                    }
+                }
+            }
+        }
+        let clip = read_picture_only(path)?;
+        if clip.frames.is_empty() {
+            return Err("The source contains no decodable pictures".into());
+        }
+        let actual_bytes = (clip.frames.len() as u64)
+            .saturating_mul((clip.width as u64).saturating_mul(clip.height as u64).saturating_mul(3));
+        if max_buffered_bytes != u64::MAX && actual_bytes > max_buffered_bytes {
+            return Err(format!(
+                "Decoded source ({actual_bytes} B) exceeds active memory budget ({max_buffered_bytes} B); switch to Performance or YOLO mode"
+            ));
+        }
+        let matrix = if clip.height >= 720 { 1 } else { 6 };
+        Ok(Self {
+            meta: VideoStreamMeta {
+                width: clip.width,
+                height: clip.height,
+                fps: clip.fps,
+                frame_count: clip.frames.len(),
+                matrix_coefficients: matrix,
+                full_range: false,
+                streaming: false,
+            },
+            backend: StreamBackend::Buffered {
+                frames: clip.frames.into_iter(),
+            },
+        })
+    }
+
+    pub fn meta(&self) -> &VideoStreamMeta {
+        &self.meta
+    }
+
+    /// Decode and return the next 16-bit RGBA picture, or `Ok(None)` at EOF.
+    pub fn next_picture(&mut self) -> Result<Option<disc_library::scene_transitions::Picture>, String> {
+        let matrix = self.meta.matrix_coefficients;
+        let full_range = self.meta.full_range;
+        let width = self.meta.width;
+        let height = self.meta.height;
+        match &mut self.backend {
+            StreamBackend::Mp4Avc {
+                file,
+                track,
+                decoder,
+                next_sample,
+                reorder,
+                decode_tick,
+                has_b_reorder,
+            } => {
+                if !*has_b_reorder {
+                    if *next_sample >= track.sizes.len() {
+                        return Ok(None);
+                    }
+                    let sample = mp4::read_sample(file, track, *next_sample)?;
+                    *next_sample += 1;
+                    let frame = decoder.decode_avcc_sample(&sample)?;
+                    return Ok(Some(yuv_to_picture16(
+                        &frame.y,
+                        &frame.u,
+                        &frame.v,
+                        frame.width,
+                        frame.height,
+                        matrix,
+                        full_range,
+                    )?));
+                }
+                const REORDER_WINDOW: usize = 16;
+                while *next_sample < track.sizes.len() && reorder.len() < REORDER_WINDOW {
+                    let idx = *next_sample;
+                    let sample = mp4::read_sample(file, track, idx)?;
+                    *next_sample += 1;
+                    let frame = decoder.decode_avcc_sample(&sample)?;
+                    let pic = yuv_to_picture16(
+                        &frame.y,
+                        &frame.u,
+                        &frame.v,
+                        frame.width,
+                        frame.height,
+                        matrix,
+                        full_range,
+                    )?;
+                    let display_tick = *decode_tick
+                        + i128::from(track.composition_offsets.get(idx).copied().unwrap_or(0));
+                    *decode_tick += i128::from(track.sample_durations[idx]);
+                    reorder.insert((display_tick, idx), pic);
+                }
+                Ok(reorder.pop_first().map(|(_, pic)| pic))
+            }
+            StreamBackend::Mpeg2Es {
+                file,
+                decoder,
+                pending,
+                eof,
+                finished,
+            } => {
+                use std::io::Read;
+                loop {
+                    if let Some(pic) = pending.pop_front() {
+                        return Ok(Some(pic));
+                    }
+                    if *finished {
+                        return Ok(None);
+                    }
+                    if !*eof {
+                        let mut buf = [0u8; 65_536];
+                        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+                        if n == 0 {
+                            *eof = true;
+                            decoder.finish();
+                        } else {
+                            decoder.push(&buf[..n]);
+                        }
+                    }
+                    let pics = decoder.next_pictures()?;
+                    if pics.is_empty() && *eof {
+                        *finished = true;
+                        return Ok(None);
+                    }
+                    for p in pics {
+                        if (p.width, p.height) != (width, height) {
+                            return Err("Picture dimensions change within the source".into());
+                        }
+                        pending.push_back(yuv_to_picture16(
+                            &p.y, &p.cb, &p.cr, p.width, p.height, matrix, full_range,
+                        )?);
+                    }
+                }
+            }
+            StreamBackend::Mpeg2Ps {
+                demux,
+                decoder,
+                pending,
+                eof,
+                finished,
+            } => loop {
+                if let Some(pic) = pending.pop_front() {
+                    return Ok(Some(pic));
+                }
+                if *finished {
+                    return Ok(None);
+                }
+                if !*eof {
+                    match demux.next_chunk()? {
+                        Some(chunk) => {
+                            if chunk.kind == EsKind::Video {
+                                decoder.push(&chunk.data);
+                            }
+                        }
+                        None => {
+                            *eof = true;
+                            decoder.finish();
+                        }
+                    }
+                }
+                let pics = decoder.next_pictures()?;
+                if pics.is_empty() && *eof {
+                    *finished = true;
+                    return Ok(None);
+                }
+                for p in pics {
+                    if (p.width, p.height) != (width, height) {
+                        return Err("Picture dimensions change within the source".into());
+                    }
+                    pending.push_back(yuv_to_picture16(
+                        &p.y, &p.cb, &p.cr, p.width, p.height, matrix, full_range,
+                    )?);
+                }
+            },
+            StreamBackend::Buffered { frames } => match frames.next() {
+                Some(rgb) => Ok(Some(lift_rgb24_to_picture(&rgb, width, height)?)),
+                None => Ok(None),
+            },
+        }
+    }
+}
+
+/// Read only the audio soundtracks from a media source without retaining decoded video frames.
+pub fn read_audio_only(path: &Path) -> Result<Vec<Soundtrack>, String> {
+    match source::detect(path) {
+        Ok(SourceKind::Mp4) => {
+            let tracks = mp4::read_tracks(path)?;
+            let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+            let mut sound_tracks: Vec<_> = tracks.iter().filter(|t| &t.handler == b"soun").collect();
+            sound_tracks.sort_by_key(|track| {
+                let english = track.language.eq_ignore_ascii_case(b"eng");
+                match (english, track.enabled) {
+                    (true, true) => 0,
+                    (true, false) => 1,
+                    (false, true) => 2,
+                    (false, false) => 3,
+                }
+            });
+            let mut audio = Vec::new();
+            for track in sound_tracks {
+                let mut sound = if track.is_ac3 {
+                    let mut bytes = Vec::new();
+                    for index in 0..track.sizes.len() {
+                        bytes.extend(mp4::read_sample(&mut file, track, index)?);
+                    }
+                    pcm_from_ac3(&bytes)?
+                } else if matches!(track.codec.as_str(), ".mp2" | ".mp3") {
+                    let mut bytes = Vec::new();
+                    for index in 0..track.sizes.len() {
+                        bytes.extend(mp4::read_sample(&mut file, track, index)?);
+                    }
+                    pcm_from_mp2(&bytes)?
+                } else if track.codec == "mp4a" {
+                    let (rate, channels) =
+                        crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config())?;
+                    let mut samples = Vec::with_capacity(track.sizes.len());
+                    for index in 0..track.sizes.len() {
+                        samples.push(mp4::read_sample(&mut file, track, index)?);
+                    }
+                    let pcm = if rate == 48_000 {
+                        crate::media_pipeline::aac_lc::decode_audio(&samples, usize::from(channels))?
+                    } else {
+                        crate::media_pipeline::aac_lc::decode_audio_with_rate(
+                            &samples,
+                            usize::from(channels),
+                            rate,
+                        )?
+                    };
+                    Soundtrack::new(rate, usize::from(channels), pcm)
+                } else if track.codec == "fLaC" {
+                    let mut stream = b"fLaC".to_vec();
+                    stream.extend_from_slice(&track.audio_specific_config_raw);
+                    for index in 0..track.sizes.len() {
+                        stream.extend(mp4::read_sample(&mut file, track, index)?);
+                    }
+                    let pcm = disc_library::audio_codecs::flac::decode_flac(&stream)?;
+                    Soundtrack::new(pcm.sample_rate, pcm.channels, pcm.samples)
+                } else if track.codec == "alac" {
+                    let mut samples = Vec::with_capacity(track.sizes.len());
+                    for index in 0..track.sizes.len() {
+                        samples.push(mp4::read_sample(&mut file, track, index)?);
+                    }
+                    let decoded = disc_library::audio_codecs::alac::decode_alac_packets(
+                        &track.alac_cookie,
+                        &samples,
+                    )?;
+                    Soundtrack::new(decoded.sample_rate, decoded.channels, decoded.samples)
+                } else {
+                    continue;
+                };
+                sound.language = track.language;
+                sound.name = track.name.clone();
+                audio.push(sound);
+            }
+            Ok(audio)
+        }
+        Ok(SourceKind::Mpeg2Elementary) => Ok(Vec::new()),
+        Ok(SourceKind::ProgramStream) => {
+            let mut demux = PsDemuxer::open(path)?.all_audio();
+            let mut audio = Vec::<(u8, Vec<u8>)>::new();
+            while let Some(chunk) = demux.next_chunk()? {
+                if chunk.kind == EsKind::Audio {
+                    let id = chunk.substream_id.unwrap_or(chunk.stream_id);
+                    if !matches!(id, 0x80..=0x87 | 0xC0..=0xDF) {
+                        continue;
+                    }
+                    if let Some((_, bytes)) = audio.iter_mut().find(|(track, _)| *track == id) {
+                        bytes.extend_from_slice(&chunk.data);
+                    } else {
+                        audio.push((id, chunk.data));
+                    }
+                }
+            }
+            let mut soundtracks = audio
+                .into_iter()
+                .map(|(id, bytes)| {
+                    let (mut track, number) = if (0xC0..=0xDF).contains(&id) {
+                        (pcm_from_mp2(&bytes)?, id - 0xC0 + 1)
+                    } else {
+                        (pcm_from_ac3(&bytes)?, id - 0x80 + 1)
+                    };
+                    track.name = format!("Sound {number}");
+                    track.language = dvd_language(path, id).unwrap_or(*b"und");
+                    Ok(track)
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            soundtracks.sort_by_key(|track| if track.language == *b"eng" { 0 } else { 1 });
+            Ok(soundtracks)
+        }
+        Ok(SourceKind::Matroska) => crate::legacy_footage::read_matroska_audio_only(path).or_else(|_| Ok(Vec::new())),
+        _ => Ok(read(path)?.audio),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

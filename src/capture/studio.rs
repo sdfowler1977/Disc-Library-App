@@ -87,12 +87,46 @@ pub struct StudioStepResult {
     pub packets_sent: usize,
 }
 
+/// Configuration for a live studio scene transition, including OBS stingers
+/// and animated track-matte stingers (separate clip, side-by-side, or stacked).
+#[derive(Clone, Debug)]
+pub struct LiveTransitionSpec {
+    pub kind: String,
+    pub duration_ms: u64,
+    pub easing: disc_library::scene_transitions::Easing,
+    pub direction: disc_library::scene_transitions::Direction,
+    pub softness_px: Option<u32>,
+    pub stinger: Option<disc_library::scene_transitions::StingerSettings>,
+    pub luma_matte_clip: Option<disc_library::scene_transitions::StingerClip>,
+}
+
+impl LiveTransitionSpec {
+    pub fn simple(kind: &str, duration_ms: u64) -> Self {
+        Self {
+            kind: kind.to_ascii_lowercase(),
+            duration_ms,
+            easing: disc_library::scene_transitions::Easing::Linear,
+            direction: disc_library::scene_transitions::Direction::Right,
+            softness_px: None,
+            stinger: None,
+            luma_matte_clip: None,
+        }
+    }
+
+    pub fn effective_duration_ms(&self) -> u64 {
+        if let Some(st) = &self.stinger {
+            st.media.duration_ms()
+        } else {
+            self.duration_ms
+        }
+    }
+}
+
 /// Active program transition blending an outgoing scene into the active scene.
 #[derive(Clone, Debug)]
 pub struct ActiveTransition {
     pub from_scene: usize,
-    pub kind: String,
-    pub duration_ms: u64,
+    pub spec: LiveTransitionSpec,
     pub start_pts_ms: Option<u64>,
 }
 
@@ -281,13 +315,28 @@ impl StudioSession {
         duration_ms: u64,
         start_pts_ms: Option<u64>,
     ) {
-        if kind.eq_ignore_ascii_case("cut") || duration_ms == 0 || from_scene == self.scenes.active {
+        self.begin_transition_spec(
+            from_scene,
+            LiveTransitionSpec::simple(kind, duration_ms),
+            start_pts_ms,
+        );
+    }
+
+    /// Trigger a live program transition with full stinger, animated track-matte,
+    /// easing, and directional settings.
+    pub fn begin_transition_spec(
+        &mut self,
+        from_scene: usize,
+        spec: LiveTransitionSpec,
+        start_pts_ms: Option<u64>,
+    ) {
+        let dur = spec.effective_duration_ms();
+        if spec.kind.eq_ignore_ascii_case("cut") || dur == 0 || from_scene == self.scenes.active {
             self.active_transition = None;
         } else {
             self.active_transition = Some(ActiveTransition {
                 from_scene,
-                kind: kind.to_ascii_lowercase(),
-                duration_ms,
+                spec,
                 start_pts_ms,
             });
         }
@@ -466,12 +515,21 @@ impl StudioSession {
         let mut canvas = self.render_scene_frame(active_idx, pts_ms)?;
 
         // Composite the live scene change before applying the shared video filters.
+        let mut active_audio_gain: Option<f32> = None;
         if let Some(mut tr) = self.active_transition.take() {
             let start_ms = *tr.start_pts_ms.get_or_insert(pts_ms);
             let elapsed = pts_ms.saturating_sub(start_ms);
-            if elapsed < tr.duration_ms && tr.from_scene < self.scenes.scenes.len() {
+            let total_dur = tr.spec.effective_duration_ms();
+            if elapsed < total_dur && tr.from_scene < self.scenes.scenes.len() {
                 if let Ok(outgoing) = self.render_scene_frame(tr.from_scene, pts_ms) {
-                    canvas = blend_transition_frames(&outgoing, &canvas, &tr.kind, tr.duration_ms, elapsed)?;
+                    let (blended, gains) =
+                        blend_transition_spec_with_audio(&outgoing, &canvas, &tr.spec, elapsed)?;
+                    canvas = blended;
+                    let g = (f32::from(gains.0) + f32::from(gains.1))
+                        / (2.0 * f32::from(disc_library::scene_transitions::FULL_SCALE));
+                    if (g - 1.0).abs() > 1e-4 {
+                        active_audio_gain = Some(g.clamp(0.0, 1.0));
+                    }
                 }
                 self.active_transition = Some(tr);
             }
@@ -560,6 +618,11 @@ impl StudioSession {
         let mut audio_scheduled = false;
         if let Some(chunk) = audio {
             let mut chunk = chunk.clone();
+            if let Some(gain) = active_audio_gain {
+                for s in &mut chunk.samples {
+                    *s = (f32::from(*s) * gain).round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+                }
+            }
             if self.settings.studio.mic_effects {
                 apply_mic_effects(&mut chunk.samples, &self.mic_fx);
             }
@@ -629,8 +692,22 @@ pub fn blend_transition_frames(
     duration_ms: u64,
     elapsed_ms: u64,
 ) -> R<Frame> {
+    let spec = LiveTransitionSpec::simple(kind, duration_ms);
+    let (frame, _) = blend_transition_spec_with_audio(outgoing, incoming, &spec, elapsed_ms)?;
+    Ok(frame)
+}
+
+/// Blend `outgoing` and `incoming` BGRA frames using a full [`LiveTransitionSpec`]
+/// (including OBS video stingers, animated track-matte stingers, easing curves,
+/// and GPU/SIMD 16-bit accelerated compositing), returning `(frame, (out_gain, in_gain))`.
+pub fn blend_transition_spec_with_audio(
+    outgoing: &Frame,
+    incoming: &Frame,
+    spec: &LiveTransitionSpec,
+    elapsed_ms: u64,
+) -> R<(Frame, (u16, u16))> {
     use disc_library::scene_transitions::{
-        Direction, LumaMatte, Picture, SceneChange, Transition, TransitionKind,
+        LumaMatte, Picture, SceneChange, Transition, TransitionKind,
     };
     let w = incoming.width;
     let h = incoming.height;
@@ -640,28 +717,53 @@ pub fn blend_transition_frames(
         &bgra_to_rgba_bytes(&outgoing.bgra),
     )?;
     if outgoing.width != w || outgoing.height != h {
-        from_pic = from_pic.resize_nearest(w, h);
+        from_pic = from_pic.resize_lanczos3(w, h);
     }
     let to_pic = Picture::from_rgba8(w, h, &bgra_to_rgba_bytes(&incoming.bgra))?;
-    let soft = (w / 16).max(2);
-    // The kind the name names, with the soft edge the live canvas gives
-    // the wipe-family kinds; a name that names no kind cross-fades, as it
-    // always has.
-    let tr_kind = match TransitionKind::parse(kind) {
-        Some(TransitionKind::Swipe { .. }) => TransitionKind::Swipe {
-            direction: Direction::Right,
-            softness_px: soft,
-        },
-        Some(TransitionKind::LumaWipe { .. }) => TransitionKind::LumaWipe {
-            matte: LumaMatte::Ramp(Direction::Right),
-            softness_px: soft * 2,
-        },
-        Some(kind) => kind,
-        None => TransitionKind::CrossFade,
+    let default_soft = (w / 16).max(2);
+    let tr_kind = if let Some(stinger) = &spec.stinger {
+        TransitionKind::Stinger {
+            stinger: stinger.clone(),
+        }
+    } else {
+        match TransitionKind::parse(&spec.kind) {
+            Some(TransitionKind::Swipe { .. }) => TransitionKind::Swipe {
+                direction: spec.direction,
+                softness_px: spec.softness_px.unwrap_or(default_soft),
+            },
+            Some(TransitionKind::Slide { .. }) => TransitionKind::Slide {
+                direction: spec.direction,
+            },
+            Some(TransitionKind::LumaWipe { .. }) => {
+                let matte = if let Some(clip) = &spec.luma_matte_clip {
+                    LumaMatte::Animated(clip.clone())
+                } else {
+                    LumaMatte::Ramp(spec.direction)
+                };
+                TransitionKind::LumaWipe {
+                    matte,
+                    softness_px: spec.softness_px.unwrap_or(default_soft * 2),
+                }
+            }
+            Some(kind) => kind,
+            None => TransitionKind::CrossFade,
+        }
     };
-    let change = SceneChange::new(from_pic, to_pic, Transition::new(tr_kind, duration_ms))?;
-    let blended = change.render(elapsed_ms);
-    Frame::from_bgra(w, h, incoming.pts_ms, rgba_to_bgra_bytes(&blended.to_rgba8()))
+    let duration_ms = spec.effective_duration_ms();
+    let change = SceneChange::new(
+        from_pic,
+        to_pic,
+        Transition::with_easing(tr_kind, duration_ms, spec.easing),
+    )?;
+    let gains = change.audio_gains(elapsed_ms);
+    let topology = disc_library::media_pipeline::compute::ComputeTopology::discover(
+        disc_library::media_pipeline::types::MemoryPolicy::Standard,
+        crate::overrides::accelerators_enabled(),
+    );
+    let (blended, _) =
+        disc_library::transition_compute::render_transition_frame(&topology, &change, elapsed_ms);
+    let frame = Frame::from_bgra(w, h, incoming.pts_ms, rgba_to_bgra_bytes(&blended.to_rgba8()))?;
+    Ok((frame, gains))
 }
 
 /// Apply a named 16-bit broadcast grade via `disc_library::video_filters::FilterChain`.
@@ -1632,6 +1734,113 @@ mod tests {
         assert!(
             cyan_accent_pixels > 16,
             "motion_graphics lower-third cyan accent bar must composite onto program canvas, got {cyan_accent_pixels} px"
+        );
+    }
+
+    #[test]
+    fn live_stinger_with_animated_track_matte_and_easing_blends_video_and_audio_gains() {
+        use disc_library::scene_transitions::{
+            AudioPlan, AudioShape, Color, Easing, Picture, StingerClip, StingerSettings,
+            TrackMatte, TrackMatteMode, FULL_SCALE,
+        };
+        let mut settings = EngineSettings::default();
+        settings.studio.upscale_target = None;
+        let mut scenes = SceneSet::default_set();
+        scenes.scenes[0].width = 16;
+        scenes.scenes[0].height = 8;
+        scenes.scenes[0].layers.push(scene::Layer::full_canvas(
+            "A",
+            SourceSpec {
+                kind: SourceKind::Color,
+                id: "scene_a".into(),
+            },
+            16,
+            8,
+        ));
+        let mut scene_b = scene::Scene::new("Scene B", 16, 8);
+        scene_b.layers.push(scene::Layer::full_canvas(
+            "B",
+            SourceSpec {
+                kind: SourceKind::Color,
+                id: "scene_b".into(),
+            },
+            16,
+            8,
+        ));
+        scenes.scenes.push(scene_b);
+
+        let mut session = StudioSession::new(&settings, scenes).unwrap();
+        session
+            .registry_mut()
+            .register("scene_a", Box::new(backdrop_source([20, 20, 20, 255], 16, 8)));
+        session
+            .registry_mut()
+            .register("scene_b", Box::new(backdrop_source([230, 230, 230, 255], 16, 8)));
+
+        // Step 0 establishes scene A in previous canvas.
+        let s0 = session.step(0, None).unwrap();
+        assert_eq!(s0.canvas.pixel(0, 0), [20, 20, 20, 255]);
+
+        // Build an animated track-matte stinger: left half black (scene A), right half white (scene B),
+        // with transparent stinger overlay so we directly verify the pixel-by-pixel reveal.
+        let mut matte_samples = Vec::with_capacity(16 * 8 * 4);
+        for _y in 0..8 {
+            for x in 0..16 {
+                let v = if x < 8 { 0 } else { FULL_SCALE };
+                matte_samples.extend_from_slice(&[v, v, v, v]);
+            }
+        }
+        let matte = Picture::new(16, 8, matte_samples).unwrap();
+        let overlay = Picture::solid(16, 8, Color::new(0, 0, 0, 0));
+        let stinger = StingerSettings::new(
+            StingerClip::new(vec![overlay], 1000).unwrap(),
+            500,
+            0,
+            0,
+            AudioPlan::CrossFade(AudioShape::Linear),
+        )
+        .unwrap()
+        .with_track_matte(TrackMatte::Animated {
+            clip: StingerClip::new(vec![matte], 1000).unwrap(),
+            mode: TrackMatteMode::Luma,
+            invert: false,
+        });
+
+        let mut spec = LiveTransitionSpec::simple("stinger", 1000);
+        spec.easing = Easing::EaseIn;
+        spec.stinger = Some(stinger);
+
+        session.scenes_mut().active = 1;
+        session.begin_transition_spec(0, spec, Some(0));
+
+        let mid = session.step(500, None).unwrap();
+        assert_eq!(
+            mid.canvas.pixel(2, 4),
+            [20, 20, 20, 255],
+            "black matte pixel holds scene A live"
+        );
+        assert_eq!(
+            mid.canvas.pixel(12, 4),
+            [230, 230, 230, 255],
+            "white matte pixel reveals scene B live"
+        );
+        // Verify direct audio gains with EaseIn at 500ms favor outgoing scene (> 0.5).
+        let incoming = Frame::from_bgra(16, 8, 500, vec![230, 230, 230, 255].repeat(16 * 8)).unwrap();
+        let (a_frame, gains) = blend_transition_spec_with_audio(
+            &s0.canvas,
+            &incoming,
+            &LiveTransitionSpec {
+                stinger: session.active_transition.as_ref().and_then(|t| t.spec.stinger.clone()),
+                easing: Easing::EaseIn,
+                ..LiveTransitionSpec::simple("stinger", 1000)
+            },
+            500,
+        )
+        .unwrap();
+        assert_eq!(a_frame.pixel(12, 4), [230, 230, 230, 255]);
+        assert!(
+            gains.0 > 40_000 && gains.1 < 25_000,
+            "live EaseIn stinger audio gain must lag behind midpoint: {gains:?}"
         );
     }
 }

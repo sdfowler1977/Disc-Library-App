@@ -133,11 +133,11 @@ struct App {
     /// uncapped frame rate, bitrate, codec and constant-frame-rate controls,
     /// the multi-track audio toggle, the scene transition selector and the
     /// live record, stream and replay-save state.
-    capture_studio: crate::dazzle_capture_studio_widgets::CaptureStudioState,
+    capture_studio: crate::capture_studio_widgets::CaptureStudioState,
     /// The macro pad widget's live state: the configurable macro-key grid,
     /// its live tally state, the playbook trigger and the instant-clip
     /// trigger.
-    stream_deck: crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+    stream_deck: crate::capture_studio_widgets::StreamDeckPadState,
     /// The live edit buffers for the Capture Studio's two text controls and
     /// the Macro Pad's clip-window control.
     cs_frame_rate_buf: String,
@@ -1182,11 +1182,12 @@ impl App {
             ("cs_transition:fade_to_color", "Black"),
             ("cs_transition:dip_to_white", "White"),
             ("cs_transition:morph", "Morph"),
+            ("cs_transition:stinger", "Stinger"),
         ];
         let index = choices.iter().position(|(key, _)| {
             key.strip_prefix("cs_transition:") == Some(current)
         }).expect("every studio transition has a control");
-        if w >= 352 {
+        if w >= 396 {
             let items = choices.map(|(key, label)| (key, label, key == choices[index].0));
             self.seg_row(c, x, y, w, h, &items);
         } else {
@@ -2911,20 +2912,21 @@ mod ui_tests {
         app.action("cs_multi").unwrap();
         assert_eq!(app.capture_studio.frame_rate(), 30);
         assert_eq!(app.capture_studio.bitrate_kbps(), 9500);
-        assert_eq!(app.capture_studio.codec(), crate::dazzle_capture_studio_widgets::VideoCodec::H264);
+        assert_eq!(app.capture_studio.codec(), crate::capture_studio_widgets::VideoCodec::H264);
         assert!(app.capture_studio.constant_frame_rate());
         assert!(app.capture_studio.multi_track_audio());
         // Every transition button on the Scene Transitions row must select
         // its own kind, so all eight are wired to the engine's set.
         for (button, expected) in [
-            ("cs_transition:cut", crate::dazzle_capture_studio_widgets::SceneTransition::Cut),
-            ("cs_transition:fade", crate::dazzle_capture_studio_widgets::SceneTransition::Fade),
-            ("cs_transition:swipe", crate::dazzle_capture_studio_widgets::SceneTransition::Swipe),
-            ("cs_transition:slide", crate::dazzle_capture_studio_widgets::SceneTransition::Slide),
-            ("cs_transition:luma_wipe", crate::dazzle_capture_studio_widgets::SceneTransition::LumaWipe),
-            ("cs_transition:fade_to_color", crate::dazzle_capture_studio_widgets::SceneTransition::FadeToColor),
-            ("cs_transition:dip_to_white", crate::dazzle_capture_studio_widgets::SceneTransition::DipToWhite),
-            ("cs_transition:morph", crate::dazzle_capture_studio_widgets::SceneTransition::Morph),
+            ("cs_transition:cut", crate::capture_studio_widgets::SceneTransition::Cut),
+            ("cs_transition:fade", crate::capture_studio_widgets::SceneTransition::Fade),
+            ("cs_transition:swipe", crate::capture_studio_widgets::SceneTransition::Swipe),
+            ("cs_transition:slide", crate::capture_studio_widgets::SceneTransition::Slide),
+            ("cs_transition:luma_wipe", crate::capture_studio_widgets::SceneTransition::LumaWipe),
+            ("cs_transition:fade_to_color", crate::capture_studio_widgets::SceneTransition::FadeToColor),
+            ("cs_transition:dip_to_white", crate::capture_studio_widgets::SceneTransition::DipToWhite),
+            ("cs_transition:morph", crate::capture_studio_widgets::SceneTransition::Morph),
+            ("cs_transition:stinger", crate::capture_studio_widgets::SceneTransition::Stinger),
         ] {
             app.action(button).unwrap();
             assert_eq!(app.capture_studio.transition(), expected, "{button} must select its kind");
@@ -2934,12 +2936,12 @@ mod ui_tests {
         app.action("pad_mode").unwrap();
         assert_eq!(
             app.stream_deck.mode(),
-            crate::dazzle_capture_studio_widgets::ProductMode::Basic
+            crate::capture_studio_widgets::ProductMode::Basic
         );
         app.action("pad_mode").unwrap();
         assert_eq!(
             app.stream_deck.mode(),
-            crate::dazzle_capture_studio_widgets::ProductMode::Professional
+            crate::capture_studio_widgets::ProductMode::Professional
         );
         app.action("capedit:pad_clip_window").unwrap();
         for _ in 0..app.pad_clip_window_buf.len() {
@@ -2954,7 +2956,7 @@ mod ui_tests {
         assert_eq!(app.stream_deck.clip_window_seconds(), 2);
 
         // Assign Macro Pad key 0 = start_capture, key 1 = stop_capture, key 2 = save_replay_clip via GUI controls.
-        let cmds = crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS;
+        let cmds = crate::capture_studio_widgets::PAD_KEY_COMMANDS;
         let assign_via_gui = |app: &mut App, key_idx: usize, want_cmd: &str| {
             app.pad_selected_key = key_idx;
             app.pad_cmd_idx = cmds.iter().position(|c| *c == want_cmd).unwrap();
@@ -2995,16 +2997,16 @@ mod ui_tests {
         assert_eq!(relaunched.capture_studio.bitrate_kbps(), 9500);
         assert_eq!(
             relaunched.capture_studio.codec(),
-            crate::dazzle_capture_studio_widgets::VideoCodec::H264
+            crate::capture_studio_widgets::VideoCodec::H264
         );
         assert!(relaunched.capture_studio.constant_frame_rate());
         assert!(relaunched.capture_studio.multi_track_audio());
         // The transition the Scene Transitions row last selected is what
-        // the relaunch must restore: the eight-button loop above ends on
-        // morph, and that is the kind persisted to studio.json.
+        // the relaunch must restore: the nine-button loop above ends on
+        // stinger, and that is the kind persisted to studio.json.
         assert_eq!(
             relaunched.capture_studio.transition(),
-            crate::dazzle_capture_studio_widgets::SceneTransition::Morph
+            crate::capture_studio_widgets::SceneTransition::Stinger
         );
         assert_eq!(relaunched.stream_deck.grid_size(), (5, 5));
         assert_eq!(
@@ -3028,7 +3030,7 @@ mod ui_tests {
         assert!(relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
-            crate::dazzle_capture_studio_widgets::TallyState::OnAir
+            crate::capture_studio_widgets::TallyState::OnAir
         );
         let deadline = Instant::now() + Duration::from_secs(30);
         let mut saved_clip = None;
@@ -3076,7 +3078,7 @@ mod ui_tests {
         assert!(!relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
-            crate::dazzle_capture_studio_widgets::TallyState::Off
+            crate::capture_studio_widgets::TallyState::Off
         );
 
         // Corrupt saved widget state MUST fail GUI startup explicitly.

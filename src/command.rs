@@ -98,7 +98,7 @@ fn capture_test_duration(value: Option<&str>) -> R<u64> {
 }
 
 pub fn cli(a: &[String]) -> R<String> {
-    crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
+    crate::capture_studio_widgets::validate_shipped_declarations()
         .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
     crate::dazzle_studio_shell::validate_shipped_studio_shell()
         .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;

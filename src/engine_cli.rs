@@ -1165,9 +1165,18 @@ fn validate_strict_operation_fields(
                 "color",
                 "easing",
                 "matte",
+                "matte_clip",
+                "matte_path",
+                "matte_mode",
+                "matte_invert",
                 "shape",
                 "duration_seconds",
                 "bitrate_kbps",
+                "max_bitrate_kbps",
+                "rate_control",
+                "multipass",
+                "qp_crf",
+                "passes",
                 "stinger",
                 "stinger_point_ms",
                 "stinger_fade_in_ms",
@@ -1390,6 +1399,9 @@ fn validate_strict_operation_fields(
                     return Err(format!("Unknown audio_track_splitter field {key:?}"));
                 }
             }
+        }
+        "radio_podcast" => {
+            crate::radio_podcast::validate_fields(fields)?;
         }
         "restore_presets" => {
             if let Some(action_value) = fields.get("action") {
@@ -4965,6 +4977,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "memory_budget"
             | "output_projector"
             | "audio_track_splitter"
+            | "radio_podcast"
             | "restore_presets"
             | "recording_pause"
             | "captions"
@@ -5397,7 +5410,7 @@ fn operation_defaults_inner(
         crate::sound::validate_transition_defaults(&Value::Object(values.clone()))?;
     }
     if name == "capture_studio_widgets" {
-        crate::dazzle_capture_studio_widgets::validate_persisted_document(&Value::Object(
+        crate::capture_studio_widgets::validate_persisted_document(&Value::Object(
             values.clone(),
         ))?;
     }
@@ -5681,6 +5694,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "library_catalog"
             | "output_projector"
             | "audio_track_splitter"
+            | "radio_podcast"
             | "restore_presets"
             | "recording_pause"
             | "captions"
@@ -5989,7 +6003,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     if name == "capture_studio_widgets" {
         if let Some(transition) = configured_transition(&settings) {
             fields.entry("state").or_insert_with(|| serde_json::json!({}))
-                [crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_WIDGET]["transition"] =
+                [crate::capture_studio_widgets::CAPTURE_STUDIO_WIDGET]["transition"] =
                 Value::from(transition.label());
         }
         merge_widget_state_layer(&mut fields, explicit);
@@ -6323,12 +6337,15 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
-        | "audio_route" => sound::operation(name, &x),
+        | "audio_route" => {
+            sync_memory_budget_settings()?;
+            sound::operation(name, &x)
+        }
         "scene_collections" => scene_collections_operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
-        "capture_studio_widgets" => dazzle_capture_studio_widgets::operation(&x),
+        "capture_studio_widgets" => capture_studio_widgets::operation(&x),
         "layout_scaling" => {
             let (resolved, monitors) = live_layout_context(&x, input)?;
             if monitors.is_empty() {
@@ -6346,6 +6363,10 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "audio_track_splitter" => {
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
+        }
+        "radio_podcast" => {
+            sync_memory_budget_settings()?;
+            crate::radio_podcast::operation(&x)
         }
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
@@ -7416,13 +7437,13 @@ fn scene_collections_operation(x: &Value) -> R<Value> {
 /// every saved field cleanly, and save the store to studio.json.
 fn persist_widget_state(
     result: &Value,
-    selection: Option<crate::dazzle_capture_studio_widgets::SceneTransition>,
+    selection: Option<crate::capture_studio_widgets::SceneTransition>,
 ) -> R<()> {
     let state = result
         .get("state")
         .ok_or_else(|| "the widget operation returned no state".to_owned())?;
     let wrapped = serde_json::json!({"state": state});
-    let (studio, _) = crate::dazzle_capture_studio_widgets::validate_persisted_document(&wrapped)?;
+    let (studio, _) = crate::capture_studio_widgets::validate_persisted_document(&wrapped)?;
     let dir = crate::queue::home();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let lock = File::options()
@@ -7480,7 +7501,7 @@ pub(crate) fn persist_capture_studio_result(result: &Value) -> R<()> {
 /// A deliberate studio preference outranks an older widget snapshot.
 pub(crate) fn configured_transition(
     settings: &crate::settings_registry::SettingsRegistry,
-) -> Option<crate::dazzle_capture_studio_widgets::SceneTransition> {
+) -> Option<crate::capture_studio_widgets::SceneTransition> {
     use crate::settings_registry::Origin;
     let (value, origin) = settings.get_with_origin("video.transition_kind").ok()?;
     if matches!(origin, Origin::BuiltInDefault | Origin::ModePreset)
@@ -7491,15 +7512,15 @@ pub(crate) fn configured_transition(
         // Older installations stored the selection only in the widget.
         return None;
     }
-    crate::dazzle_capture_studio_widgets::SceneTransition::parse(value.as_text()?)
+    crate::capture_studio_widgets::SceneTransition::parse(value.as_text()?)
 }
 
 /// Load persisted Capture Studio and Macro Pad states from `studio.json`,
 /// returning built-in defaults only when no override has been saved, and
 /// failing explicitly if saved state is corrupt.
 pub(crate) fn load_capture_studio_widgets() -> R<(
-    crate::dazzle_capture_studio_widgets::CaptureStudioState,
-    crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+    crate::capture_studio_widgets::CaptureStudioState,
+    crate::capture_studio_widgets::StreamDeckPadState,
 )> {
     use crate::settings_registry::Origin;
     let settings = runtime_settings()?;
@@ -7512,9 +7533,9 @@ pub(crate) fn load_capture_studio_widgets() -> R<(
     let document: Value = serde_json::from_str(raw)
         .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
     let (mut studio, pad) = if origin == Origin::BuiltInDefault {
-        crate::dazzle_capture_studio_widgets::states_from_document(&document)
+        crate::capture_studio_widgets::states_from_document(&document)
     } else {
-        crate::dazzle_capture_studio_widgets::validate_persisted_document(&document)
+        crate::capture_studio_widgets::validate_persisted_document(&document)
             .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))
     }?;
     if let Some(transition) = configured_transition(&settings) {
@@ -7525,11 +7546,11 @@ pub(crate) fn load_capture_studio_widgets() -> R<(
 
 /// Save Capture Studio and Macro Pad states from the GUI into `studio.json`.
 pub(crate) fn save_capture_studio_widgets(
-    studio: &crate::dazzle_capture_studio_widgets::CaptureStudioState,
-    pad: &crate::dazzle_capture_studio_widgets::StreamDeckPadState,
-    selection: Option<crate::dazzle_capture_studio_widgets::SceneTransition>,
+    studio: &crate::capture_studio_widgets::CaptureStudioState,
+    pad: &crate::capture_studio_widgets::StreamDeckPadState,
+    selection: Option<crate::capture_studio_widgets::SceneTransition>,
 ) -> R<()> {
-    use crate::dazzle_capture_studio_widgets::{CAPTURE_STUDIO_WIDGET, STREAM_DECK_PAD_WIDGET};
+    use crate::capture_studio_widgets::{CAPTURE_STUDIO_WIDGET, STREAM_DECK_PAD_WIDGET};
     let result = serde_json::json!({
         "state": {
             CAPTURE_STUDIO_WIDGET: studio.to_state(),

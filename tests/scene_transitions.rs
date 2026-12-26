@@ -8,8 +8,8 @@ mod scene_transitions;
 
 use scene_transitions::{
     AudioPlan, AudioShape, Color, Direction, Easing, FULL_SCALE, LumaMatte, MORPH_DEFAULT_PEAK_ZOOM,
-    Picture, PresetLibrary, SceneChange, StingerClip, StingerSettings, TrackMatte, Transition,
-    TransitionKind,
+    Picture, PresetLibrary, SceneChange, StingerClip, StingerSettings, TrackMatte, TrackMatteMode,
+    Transition, TransitionKind,
 };
 
 // ---------------------------------------------------------------------------
@@ -1273,5 +1273,237 @@ fn the_stinger_carries_a_track_matte() {
     assert_eq!(
         light_gated, scene,
         "a matte of light holds the clip back everywhere"
+    );
+}
+
+/// Easing drives stinger playback, coverage, transition point, and audio gains
+/// rather than being silently ignored.
+#[test]
+fn the_stinger_easing_moves_coverage_transition_point_and_audio_gains() {
+    let f0 = Picture::solid(4, 2, Color::new(10000, 10000, 10000, FULL_SCALE));
+    let f1 = Picture::solid(4, 2, Color::new(30000, 30000, 30000, FULL_SCALE));
+    let f2 = Picture::solid(4, 2, Color::new(50000, 50000, 50000, FULL_SCALE));
+    let clip = StingerClip::new(vec![f0, f1, f2], 400).expect("clip");
+    let stinger = StingerSettings::new(
+        clip,
+        600,
+        300,
+        300,
+        AudioPlan::CrossFade(AudioShape::Linear),
+    )
+    .expect("settings");
+
+    let build = |easing: Easing| {
+        SceneChange::new(
+            first_scene(),
+            second_scene(),
+            Transition::with_easing(
+                TransitionKind::Stinger {
+                    stinger: stinger.clone(),
+                },
+                0,
+                easing,
+            ),
+        )
+        .expect("change")
+    };
+    let linear = build(Easing::Linear);
+    let ease_in = build(Easing::EaseIn);
+    let ease_out = build(Easing::EaseOut);
+
+    // At 600ms (midpoint of 1200ms clip): EaseIn maps to 300ms (still in first half),
+    // Linear maps to 600ms (transition point), EaseOut maps to 900ms (second half).
+    let g_lin = linear.audio_gains(600);
+    let g_in = ease_in.audio_gains(600);
+    let g_out = ease_out.audio_gains(600);
+    assert!(g_in.0 > g_lin.0, "EaseIn lags behind linear audio fade");
+    assert!(g_out.1 > g_lin.1, "EaseOut leads ahead of linear audio fade");
+
+    // Visual frames at 150ms differ because EaseIn and EaseOut remap coverage and clip time.
+    let p_in = pixel(&ease_in.render(150), 0, 0)[0];
+    let p_lin = pixel(&linear.render(150), 0, 0)[0];
+    let p_out = pixel(&ease_out.render(150), 0, 0)[0];
+    assert!(
+        p_in != p_lin && p_out != p_lin,
+        "stinger easing must change mid-transition rendering: in={p_in}, lin={p_lin}, out={p_out}"
+    );
+    // Endpoints remain exact regardless of easing.
+    assert_eq!(ease_in.render(0), first_scene());
+    assert_eq!(ease_in.render(1200), second_scene());
+    assert_eq!(ease_out.render(0), first_scene());
+    assert_eq!(ease_out.render(1200), second_scene());
+}
+
+/// OBS-style animated track-matte stingers (separate matte clip, side-by-side,
+/// and stacked layouts, both luma and alpha modes, plus inversion) drive the
+/// pixel-by-pixel reveal from scene A to scene B while compositing the overlay.
+#[test]
+fn the_animated_track_matte_stinger_reveals_scene_b_pixel_by_pixel() {
+    // 4x2 matte frame: left 2 columns black (0 -> scene A), right 2 columns white (FULL_SCALE -> scene B).
+    let mut matte_samples = Vec::with_capacity(4 * 2 * 4);
+    for _y in 0..2 {
+        for x in 0..4 {
+            let v = if x < 2 { 0 } else { FULL_SCALE };
+            matte_samples.extend_from_slice(&[v, v, v, v]);
+        }
+    }
+    let matte_frame = Picture::new(4, 2, matte_samples).expect("matte frame");
+    // Transparent stinger overlay so we directly observe the matte-driven A->B scene split.
+    let transparent_overlay = Picture::solid(4, 2, Color::new(0, 0, 0, 0));
+    let clip = StingerClip::new(vec![transparent_overlay.clone()], 1000).expect("clip");
+    let matte_clip = StingerClip::new(vec![matte_frame.clone()], 1000).expect("matte clip");
+
+    let settings = StingerSettings::new(clip, 500, 0, 0, AudioPlan::Hold)
+        .expect("settings")
+        .with_track_matte(TrackMatte::Animated {
+            clip: matte_clip.clone(),
+            mode: TrackMatteMode::Luma,
+            invert: false,
+        });
+    let change = SceneChange::new(
+        first_scene(),
+        second_scene(),
+        Transition::new(TransitionKind::Stinger { stinger: settings }, 0),
+    )
+    .expect("change");
+    let mid = change.render(500);
+    assert_eq!(pixel(&mid, 0, 0), pixel(&first_scene(), 0, 0), "black matte pixel keeps scene A");
+    assert_eq!(pixel(&mid, 3, 0), pixel(&second_scene(), 3, 0), "white matte pixel reveals scene B");
+
+    // Inverted alpha matte swaps the left/right reveal.
+    let inv_settings = StingerSettings::new(
+        StingerClip::new(vec![transparent_overlay.clone()], 1000).unwrap(),
+        500,
+        0,
+        0,
+        AudioPlan::Hold,
+    )
+    .unwrap()
+    .with_track_matte(TrackMatte::Animated {
+        clip: matte_clip,
+        mode: TrackMatteMode::Alpha,
+        invert: true,
+    });
+    let inv_mid = SceneChange::new(
+        first_scene(),
+        second_scene(),
+        Transition::new(TransitionKind::Stinger { stinger: inv_settings }, 0),
+    )
+    .unwrap()
+    .render(500);
+    assert_eq!(pixel(&inv_mid, 0, 0), pixel(&second_scene(), 0, 0), "inverted matte reveals scene B on left");
+    assert_eq!(pixel(&inv_mid, 3, 0), pixel(&first_scene(), 3, 0), "inverted matte keeps scene A on right");
+
+    // Same-file side-by-side layout (8x2: left 4x2 = transparent stinger, right 4x2 = matte).
+    let mut sbs = Vec::with_capacity(8 * 2 * 4);
+    for y in 0..2 {
+        for x in 0..4 {
+            let p = pixel(&transparent_overlay, x, y);
+            sbs.extend_from_slice(&p);
+        }
+        for x in 0..4 {
+            let p = pixel(&matte_frame, x, y);
+            sbs.extend_from_slice(&p);
+        }
+    }
+    let sbs_clip = StingerClip::new(vec![Picture::new(8, 2, sbs).unwrap()], 1000).unwrap();
+    let sbs_settings = StingerSettings::new(sbs_clip, 500, 0, 0, AudioPlan::Hold)
+        .unwrap()
+        .with_track_matte(TrackMatte::SameFileSideBySide {
+            mode: TrackMatteMode::Luma,
+            invert: false,
+        });
+    let sbs_mid = SceneChange::new(
+        first_scene(),
+        second_scene(),
+        Transition::new(TransitionKind::Stinger { stinger: sbs_settings }, 0),
+    )
+    .unwrap()
+    .render(500);
+    assert_eq!(pixel(&sbs_mid, 0, 0), pixel(&first_scene(), 0, 0));
+    assert_eq!(pixel(&sbs_mid, 3, 0), pixel(&second_scene(), 3, 0));
+
+    // Same-file stacked layout (4x4: top 4x2 = transparent stinger, bottom 4x2 = matte).
+    let mut stacked = transparent_overlay.samples().to_vec();
+    stacked.extend_from_slice(matte_frame.samples());
+    let stacked_clip = StingerClip::new(vec![Picture::new(4, 4, stacked).unwrap()], 1000).unwrap();
+    let stacked_settings = StingerSettings::new(stacked_clip, 500, 0, 0, AudioPlan::Hold)
+        .unwrap()
+        .with_track_matte(TrackMatte::SameFileStacked {
+            mode: TrackMatteMode::Luma,
+            invert: false,
+        });
+    let stacked_mid = SceneChange::new(
+        first_scene(),
+        second_scene(),
+        Transition::new(TransitionKind::Stinger { stinger: stacked_settings }, 0),
+    )
+    .unwrap()
+    .render(500);
+    assert_eq!(pixel(&stacked_mid, 0, 0), pixel(&first_scene(), 0, 0));
+    assert_eq!(pixel(&stacked_mid, 3, 0), pixel(&second_scene(), 3, 0));
+}
+
+/// Animated luma wipes accept a frame sequence matte clip.
+#[test]
+fn the_animated_luma_wipe_drives_reveal_from_frame_sequence() {
+    let dark = Picture::solid(4, 2, Color::new(0, 0, 0, FULL_SCALE));
+    let bright = Picture::solid(4, 2, Color::new(FULL_SCALE, FULL_SCALE, FULL_SCALE, FULL_SCALE));
+    let seq = StingerClip::new(vec![dark, bright], 1000).unwrap();
+    let change = SceneChange::new(
+        first_scene(),
+        second_scene(),
+        Transition::new(
+            TransitionKind::LumaWipe {
+                matte: LumaMatte::Animated(seq),
+                softness_px: 0,
+            },
+            1000,
+        ),
+    )
+    .unwrap();
+    // Early frame uses dark matte (threshold <= t -> reveals B); late frame at 0.6 uses bright matte.
+    assert_eq!(change.render(0), first_scene());
+    assert_eq!(change.render(1000), second_scene());
+    let early = change.render(200);
+    assert_eq!(pixel(&early, 0, 0), pixel(&second_scene(), 0, 0));
+}
+
+/// Morph zoom uses 16-bit separable Lanczos-3 fractional sampling rather than
+/// staircase nearest-neighbor duplication, while remaining exact at t=0 and t=1.
+#[test]
+fn the_morph_uses_lanczos3_fractional_reconstruction_instead_of_nearest() {
+    // 16x4 horizontal step/ramp image with distinct per-column values.
+    let mut s = Vec::with_capacity(16 * 4 * 4);
+    for _y in 0..4 {
+        for x in 0..16u16 {
+            let v = x * 4000;
+            s.extend_from_slice(&[v, v, v, FULL_SCALE]);
+        }
+    }
+    let grad = Picture::new(16, 4, s).unwrap();
+    let change = SceneChange::new(
+        grad.clone(),
+        grad.clone(),
+        Transition::new(TransitionKind::Morph { peak_zoom: 1.4 }, 1000),
+    )
+    .unwrap();
+    assert_eq!(change.render(0), grad);
+    assert_eq!(change.render(1000), grad);
+
+    let mid = change.render(500);
+    // At fractional zoom, a nearest-neighbor sampler can ONLY emit exact multiples of 4000;
+    // Lanczos-3 produces smooth intermediate values between adjacent columns.
+    let mut fractional_found = false;
+    for x in 1..15 {
+        let v = pixel(&mid, x, 2)[0];
+        if v % 4000 != 0 {
+            fractional_found = true;
+            break;
+        }
+    }
+    assert!(
+        fractional_found,
+        "morph zoom must use smooth Lanczos-3 reconstruction rather than nearest-neighbor"
     );
 }

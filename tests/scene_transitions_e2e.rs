@@ -308,6 +308,254 @@ fn rms(samples: &[f32]) -> f64 {
     (energy / samples.len() as f64).sqrt()
 }
 
+/// Decode every picture of a Matroska (`.mkv` AVC) or WebM (`.webm` VP8) file
+/// into luma planes in display order.
+fn decode_ebml_luma_planes(path: &Path) -> (usize, usize, Vec<Vec<u8>>) {
+    fn ebml_vint(data: &[u8], at: usize, is_id: bool) -> Option<(u64, usize)> {
+        let first = *data.get(at)?;
+        if first == 0 {
+            return None;
+        }
+        let width = (first.leading_zeros() as usize) + 1;
+        if width > 8 || at + width > data.len() {
+            return None;
+        }
+        let mut val = if is_id {
+            u64::from(first)
+        } else {
+            u64::from(first) & (0xFFu64 >> width)
+        };
+        for &b in &data[at + 1..at + width] {
+            val = (val << 8) | u64::from(b);
+        }
+        Some((val, at + width))
+    }
+    fn ebml_size(data: &[u8], at: usize) -> Option<(Option<u64>, usize)> {
+        let first = *data.get(at)?;
+        if first == 0 {
+            return None;
+        }
+        let width = (first.leading_zeros() as usize) + 1;
+        if width > 8 || at + width > data.len() {
+            return None;
+        }
+        let mask = 0xFFu64 >> width;
+        let mut val = u64::from(first) & mask;
+        let mut all_ones = val == mask;
+        for &b in &data[at + 1..at + width] {
+            if b != 0xFF {
+                all_ones = false;
+            }
+            val = (val << 8) | u64::from(b);
+        }
+        Some((if all_ones { None } else { Some(val) }, at + width))
+    }
+    fn ebml_uint(slice: &[u8]) -> u64 {
+        slice.iter().fold(0u64, |acc, &b| (acc << 8) | u64::from(b))
+    }
+    fn walk_ebml(data: &[u8], mut f: impl FnMut(u64, &[u8])) {
+        let mut pos = 0usize;
+        while pos < data.len() {
+            let Some((id, after_id)) = ebml_vint(data, pos, true) else {
+                break;
+            };
+            let Some((size_opt, body_start)) = ebml_size(data, after_id) else {
+                break;
+            };
+            let body_end = match size_opt {
+                Some(sz) => (body_start + sz as usize).min(data.len()),
+                None => {
+                    if matches!(id, 0x1853_8067 | 0x1F43_B675) {
+                        disc_library::media_pipeline::mkv::find_unknown_ebml_end(
+                            id as u32,
+                            data,
+                            body_start,
+                            data.len(),
+                        )
+                    } else {
+                        data.len()
+                    }
+                }
+            };
+            f(id, &data[body_start..body_end]);
+            pos = body_end;
+        }
+    }
+
+    let bytes = read_bytes(path);
+    let mut video_track_num = 1u64;
+    let mut video_codec = String::new();
+    let mut codec_private = Vec::new();
+    let mut packets: Vec<(i64, usize, Vec<u8>)> = Vec::new();
+
+    walk_ebml(&bytes, |id, seg| {
+        if id != 0x1853_8067 {
+            return;
+        }
+        walk_ebml(seg, |cid, body| match cid {
+            0x1654_AE6B => walk_ebml(body, |tid, entry| {
+                if tid != 0xAE {
+                    return;
+                }
+                let mut tnum = 0u64;
+                let mut ttype = 0u64;
+                let mut codec = String::new();
+                let mut priv_data = Vec::new();
+                walk_ebml(entry, |fid, val| match fid {
+                    0xD7 => tnum = ebml_uint(val),
+                    0x83 => ttype = ebml_uint(val),
+                    0x86 => codec = String::from_utf8_lossy(val).trim_end_matches('\0').to_owned(),
+                    0x63A2 => priv_data = val.to_vec(),
+                    _ => {}
+                });
+                if ttype == 1 {
+                    video_track_num = tnum;
+                    video_codec = codec;
+                    codec_private = priv_data;
+                }
+            }),
+            0x1F43_B675 => {
+                let mut cluster_ts = 0i64;
+                walk_ebml(body, |bid, bdata| {
+                    if bid == 0xE7 {
+                        cluster_ts = ebml_uint(bdata) as i64;
+                    } else if bid == 0xA3 {
+                        if let Some((tnum, after_t)) = ebml_vint(bdata, 0, false) {
+                            if tnum == video_track_num && after_t + 3 <= bdata.len() {
+                                let rel = i16::from_be_bytes([bdata[after_t], bdata[after_t + 1]]);
+                                let idx = packets.len();
+                                packets.push((
+                                    cluster_ts + i64::from(rel),
+                                    idx,
+                                    bdata[after_t + 3..].to_vec(),
+                                ));
+                            }
+                        }
+                    } else if bid == 0xA0 {
+                        walk_ebml(bdata, |gid, gdata| {
+                            if gid == 0xA1 {
+                                if let Some((tnum, after_t)) = ebml_vint(gdata, 0, false) {
+                                    if tnum == video_track_num && after_t + 3 <= gdata.len() {
+                                        let rel = i16::from_be_bytes([
+                                            gdata[after_t],
+                                            gdata[after_t + 1],
+                                        ]);
+                                        let idx = packets.len();
+                                        packets.push((
+                                            cluster_ts + i64::from(rel),
+                                            idx,
+                                            gdata[after_t + 3..].to_vec(),
+                                        ));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+            _ => {}
+        });
+    });
+
+    assert!(!packets.is_empty(), "EBML container {} carries no video blocks", path.display());
+    let mut timed = Vec::with_capacity(packets.len());
+    if video_codec == "V_VP8" {
+        for (ts, idx, pkt) in packets {
+            let frame = disc_library::media_pipeline::vp8::decode_vp8_keyframe(&pkt)
+                .unwrap_or_else(|e| panic!("VP8 decode failed on {}: {e}", path.display()));
+            timed.push((ts, idx, frame.width, frame.height, frame.y));
+        }
+    } else {
+        assert_eq!(video_codec, "V_MPEG4/ISO/AVC", "unexpected MKV video codec");
+        let mut decoder = h264::BaselineH264Decoder::from_avcc(&codec_private)
+            .unwrap_or_else(|e| panic!("MKV from_avcc failed: {e}"));
+        for (ts, idx, pkt) in packets {
+            let frame = decoder
+                .decode_avcc_sample(&pkt)
+                .unwrap_or_else(|e| panic!("MKV AVC decode failed on {}: {e}", path.display()));
+            timed.push((ts, idx, frame.width, frame.height, frame.y));
+        }
+    }
+    timed.sort_by_key(|(ts, idx, _, _, _)| (*ts, *idx));
+    let w = timed[0].2;
+    let h = timed[0].3;
+    (w, h, timed.into_iter().map(|(_, _, _, _, y)| y).collect())
+}
+
+/// Decode every H.264 picture of an MPEG-TS (`.ts` / `.m2ts`) file into luma planes.
+fn decode_ts_luma_planes(path: &Path) -> (usize, usize, Vec<Vec<u8>>) {
+    let bytes = read_bytes(path);
+    let tracks = transport::demux(&bytes).expect("demux MPEG-TS");
+    let video = tracks
+        .into_iter()
+        .find(|t| t.codec == transport::Codec::H264)
+        .expect("MPEG-TS H.264 video track");
+    let mut decoder =
+        h264::BaselineH264Decoder::from_annexb(&video.bytes).expect("TS from_annexb");
+    let frames = decoder
+        .decode_annexb_stream(&video.bytes)
+        .expect("TS decode_annexb_stream");
+    assert!(!frames.is_empty(), "MPEG-TS decoded zero frames");
+    let w = frames[0].width;
+    let h = frames[0].height;
+    (w, h, frames.into_iter().map(|f| f.y).collect())
+}
+
+/// Decode every H.264 picture of a Flash Video (`.flv`) file into luma planes.
+fn decode_flv_luma_planes(path: &Path) -> (usize, usize, Vec<Vec<u8>>) {
+    let bytes = read_bytes(path);
+    assert!(bytes.len() >= 13 && &bytes[..3] == b"FLV");
+    let data_offset = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]) as usize;
+    let mut at = data_offset + 4;
+    let mut decoder: Option<h264::BaselineH264Decoder> = None;
+    let mut timed: Vec<(i64, usize, usize, usize, Vec<u8>)> = Vec::new();
+    while at + 11 <= bytes.len() {
+        let tag_type = bytes[at];
+        let body_len =
+            ((bytes[at + 1] as usize) << 16) | ((bytes[at + 2] as usize) << 8) | bytes[at + 3] as usize;
+        let ts = ((bytes[at + 7] as u32) << 24)
+            | ((bytes[at + 4] as u32) << 16)
+            | ((bytes[at + 5] as u32) << 8)
+            | (bytes[at + 6] as u32);
+        let body_start = at + 11;
+        let body_end = body_start + body_len;
+        if body_end + 4 > bytes.len() {
+            break;
+        }
+        let payload = &bytes[body_start..body_end];
+        if tag_type == 9 && payload.len() >= 5 && (payload[0] & 0x0F) == 7 {
+            let avc_pkt_type = payload[1];
+            let cts_raw = ((payload[2] as u32) << 16) | ((payload[3] as u32) << 8) | payload[4] as u32;
+            let cts = if cts_raw & 0x80_0000 != 0 {
+                (cts_raw | 0xFF00_0000) as i32
+            } else {
+                cts_raw as i32
+            };
+            match avc_pkt_type {
+                0 => {
+                    decoder = Some(
+                        h264::BaselineH264Decoder::from_avcc(&payload[5..])
+                            .expect("FLV from_avcc"),
+                    );
+                }
+                1 => {
+                    let dec = decoder.as_mut().expect("FLV AVC sample before avcC");
+                    let frame = dec.decode_avcc_sample(&payload[5..]).expect("FLV decode");
+                    let idx = timed.len();
+                    timed.push((i64::from(ts) + i64::from(cts), idx, frame.width, frame.height, frame.y));
+                }
+                _ => {}
+            }
+        }
+        at = body_end + 4;
+    }
+    assert!(!timed.is_empty(), "FLV decoded zero frames");
+    timed.sort_by_key(|(pts, idx, _, _, _)| (*pts, *idx));
+    let w = timed[0].2;
+    let h = timed[0].3;
+    (w, h, timed.into_iter().map(|(_, _, _, _, y)| y).collect())
+}
+
 /// Decode the first audio track of an MP4 into PCM samples.
 fn decode_audio_samples(path: &Path) -> (usize, u32, Vec<f32>) {
     let tracks = mp4::read_tracks(path).expect("read_tracks");
@@ -585,8 +833,28 @@ fn the_unified_container_set_writes_genuine_bytes() {
     };
 
     // The ISO base media family: MP4, hybrid MP4, fragmented MP4 and MOV all
-    // open with an ftyp box, carry a moov box, and hold their pictures in mdat
-    // or in moof fragments. The brands say which family wrote the file.
+    // open with an ftyp box, carry a moov box, hold their pictures in mdat
+    // or in moof fragments, AND independently decode all 14 pictures cleanly.
+    let assert_decoded_crossfade = |name: &str, (w, h, planes): (usize, usize, Vec<Vec<u8>>)| {
+        assert_eq!((w, h), (64, 32), "{name} decoded geometry");
+        assert_eq!(planes.len(), 14, "{name} decoded frame count");
+        let start = mean_luma(&planes[0]);
+        let mid = mean_luma(&planes[7]);
+        let end = mean_luma(&planes[13]);
+        assert!(
+            (start - FIRST_LUMA).abs() <= LUMA_SLACK + 4.0,
+            "{name} opens at luma {start}, expected ~{FIRST_LUMA}"
+        );
+        assert!(
+            mid >= BLEND_LOW && mid <= BLEND_HIGH,
+            "{name} midpoint blends at luma {mid}, expected [{BLEND_LOW}, {BLEND_HIGH}]"
+        );
+        assert!(
+            (end - SECOND_LUMA).abs() <= LUMA_SLACK + 4.0,
+            "{name} ends at luma {end}, expected ~{SECOND_LUMA}"
+        );
+    };
+
     for (name, brand, fragmented) in [
         ("family.mp4", "isom", false),
         ("family.hybrid_mp4", "isom", false),
@@ -604,9 +872,11 @@ fn the_unified_container_set_writes_genuine_bytes() {
             assert!(kinds.contains(&"mdat".to_string()), "{name} picture data");
         }
         assert!(bytes.len() > 1024, "{name} holds real media");
+        assert_decoded_crossfade(name, decode_luma_planes(&output));
     }
 
-    // Verify the selected EBML profile as well as actual video clusters.
+    // Verify the selected EBML profile AND independently decode every MKV (H.264)
+    // and WebM (VP8) picture back to luma planes.
     for (name, doc_type, codec) in [
         ("family.mkv", "matroska", "V_MPEG4/ISO/AVC"),
         ("family.webm", "webm", "V_VP8"),
@@ -625,18 +895,15 @@ fn the_unified_container_set_writes_genuine_bytes() {
         );
         assert!(bytes.windows(codec.len()).any(|w| w == codec.as_bytes()), "{name} {codec}");
         assert!(
-            head.windows(4).any(|w| w == &[0x1A, 0x45, 0xDF, 0xA3]),
-            "{name} EBML header"
-        );
-        assert!(
             bytes.windows(4).any(|w| w == &[0x1F, 0x43, 0xB6, 0x75]),
             "{name} holds its pictures in Clusters"
         );
         assert!(bytes.len() > 512, "{name} holds real media");
+        assert_decoded_crossfade(name, decode_ebml_luma_planes(&output));
     }
 
     // MPEG transport streams: 188-byte packets, every one syncing on 0x47,
-    // and a program association table at packet identifier zero.
+    // PAT on PID 0, AND independently demux + decode every H.264 picture.
     for name in ["family.ts", "family.m2ts"] {
         let output = run(name);
         let bytes = read_bytes(&output);
@@ -651,9 +918,11 @@ fn the_unified_container_set_writes_genuine_bytes() {
             }
         }
         assert!(pat_seen, "{name} carries a program association table");
+        assert_decoded_crossfade(name, decode_ts_luma_planes(&output));
     }
 
-    // Flash video: the FLV signature, version one, and a sane data offset.
+    // Flash video: FLV signature, version 1, sane data offset, AND independently
+    // parse FLV AVC tags + decode every picture.
     let output = run("family.flv");
     let bytes = read_bytes(&output);
     assert_eq!(&bytes[..3], b"FLV", "the FLV signature");
@@ -661,6 +930,7 @@ fn the_unified_container_set_writes_genuine_bytes() {
     let data_offset = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
     assert!(data_offset >= 9, "the FLV header length");
     assert!(bytes.len() as u32 > data_offset, "the FLV holds media");
+    assert_decoded_crossfade("family.flv", decode_flv_luma_planes(&output));
 }
 
 /// The easing of a change moves its pace and never its ends: the same request
@@ -1560,4 +1830,271 @@ fn the_settings_registry_seeds_the_operation_from_the_cli() {
         read_bytes(&named),
         "the saved shape must seed the request identically to naming it"
     );
+}
+
+/// Stinger easing, OBS-style animated track mattes (separate matte clip,
+/// side-by-side, stacked), and live RPC stinger transitions work end-to-end.
+#[test]
+fn stinger_easing_and_animated_track_mattes_work_end_to_end() {
+    let work = Work::new("stinger-matte");
+    let (first, second) = work.pair();
+    let stinger = work.path("stinger.m2v");
+    let matte = work.path("matte.m2v");
+    fs::write(&stinger, gray_clip(240, 4)).expect("write stinger");
+    fs::write(&matte, gray_clip(180, 4)).expect("write matte");
+
+    // Stinger easing alters the rendered transition between ease_in and ease_out.
+    let stinger_in = work.path("stinger-in.mp4");
+    let stinger_out = work.path("stinger-out.mp4");
+    let r_in = work.scene(&json!({
+        "source": first, "second": second, "output": stinger_in,
+        "style": "stinger", "stinger": stinger, "easing": "ease_in",
+        "stinger_fade_in_ms": 60, "stinger_fade_out_ms": 60, "bitrate_kbps": 600
+    }));
+    let r_out = work.scene(&json!({
+        "source": first, "second": second, "output": stinger_out,
+        "style": "stinger", "stinger": stinger, "easing": "ease_out",
+        "stinger_fade_in_ms": 60, "stinger_fade_out_ms": 60, "bitrate_kbps": 600
+    }));
+    assert_eq!(r_in["video_frames"], 12);
+    assert_eq!(r_out["video_frames"], 12);
+    assert_ne!(
+        read_bytes(&stinger_in),
+        read_bytes(&stinger_out),
+        "ease_in and ease_out must produce distinct stinger transitions"
+    );
+
+    // Animated separate track-matte stinger (`matte: "animated"` + `matte_clip`).
+    let anim_out = work.path("stinger-animated-matte.mp4");
+    let r_anim = work.scene(&json!({
+        "source": first, "second": second, "output": anim_out,
+        "style": "stinger", "stinger": stinger,
+        "matte": "animated", "matte_clip": matte,
+        "matte_mode": "luma", "matte_invert": false,
+        "bitrate_kbps": 600
+    }));
+    assert_eq!(r_anim["video_frames"], 12, "animated track-matte stinger: {r_anim}");
+    let (w, h, planes) = decode_luma_planes(&anim_out);
+    assert_eq!((w, h), (64, 32));
+    assert_eq!(planes.len(), 12);
+
+    // Same-file side-by-side (128x32) and stacked (64x64) track-matte stingers.
+    let sbs_clip = work.path("stinger-sbs.m2v");
+    let stacked_clip = work.path("stinger-stacked.m2v");
+    fs::write(
+        &sbs_clip,
+        mpeg2::generate_mpeg2_clip(&mpeg2::Mpeg2ClipSpec {
+            width: 128,
+            height: 32,
+            frame_count: 4,
+            aspect: mpeg2::VideoAspect::Ratio16x9,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 180,
+        }),
+    )
+    .unwrap();
+    fs::write(
+        &stacked_clip,
+        mpeg2::generate_mpeg2_clip(&mpeg2::Mpeg2ClipSpec {
+            width: 64,
+            height: 64,
+            frame_count: 4,
+            aspect: mpeg2::VideoAspect::Ratio4x3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 180,
+        }),
+    )
+    .unwrap();
+
+    for (matte_kind, clip_path, out_name) in [
+        ("side_by_side", &sbs_clip, "stinger-sbs-out.mp4"),
+        ("stacked", &stacked_clip, "stinger-stacked-out.mp4"),
+    ] {
+        let out_path = work.path(out_name);
+        let receipt = work.scene(&json!({
+            "source": first, "second": second, "output": out_path,
+            "style": "stinger", "stinger": clip_path,
+            "matte": matte_kind, "matte_mode": "luma",
+            "bitrate_kbps": 600
+        }));
+        assert_eq!(receipt["video_frames"], 12, "{matte_kind} receipt: {receipt}");
+        let (dw, dh, dp) = decode_luma_planes(&out_path);
+        assert_eq!((dw, dh), (64, 32), "{matte_kind} decoded geometry");
+        assert_eq!(dp.len(), 12, "{matte_kind} decoded frames");
+    }
+
+    // Live RPC `studio_transition` supports `"transition": "stinger"` with animated matte,
+    // and locally refuses a stinger switch when no clip path is supplied.
+    let server = RpcServer::spawn(&work);
+    let missing_clip = server.call(
+        "studio_transition",
+        json!({"scene": "0", "transition": "stinger"}),
+    );
+    assert_eq!(
+        missing_clip["result"]["isError"], true,
+        "live stinger without clip must fail locally: {missing_clip}"
+    );
+    let live_stinger = server.call(
+        "studio_transition",
+        json!({
+            "scene": "0",
+            "transition": "stinger",
+            "stinger": stinger,
+            "matte": "animated",
+            "matte_clip": matte,
+            "matte_mode": "luma",
+            "easing": "ease_in_out",
+            "stinger_point_ms": 80,
+            "stinger_fade_in_ms": 40,
+            "stinger_fade_out_ms": 40
+        }),
+    );
+    assert_eq!(
+        live_stinger["result"]["isError"], false,
+        "live stinger RPC must succeed: {live_stinger}"
+    );
+    assert_eq!(
+        live_stinger["result"]["structuredContent"]["transition"], "stinger",
+        "{live_stinger}"
+    );
+    assert_eq!(
+        live_stinger["result"]["structuredContent"]["easing"], "ease_in_out",
+        "{live_stinger}"
+    );
+    assert_eq!(
+        live_stinger["result"]["structuredContent"]["matte"], "animated",
+        "{live_stinger}"
+    );
+}
+
+/// Premiere-ready rate control: real VBR 2-pass with target + max bitrate,
+/// distinct CRF vs CQP, 16-bit streaming pipeline, and truthful compute receipt.
+#[test]
+fn premiere_rate_control_two_pass_vbr_and_distinct_crf_vs_cqp() {
+    let work = Work::new("rate-control");
+    let (first, second) = work.pair();
+
+    let vbr2_out = work.path("vbr2.mp4");
+    let vbr2 = work.scene(&json!({
+        "source": first,
+        "second": second,
+        "output": vbr2_out,
+        "style": "cross_fade",
+        "duration_seconds": 0.08,
+        "rate_control": "vbr_2pass",
+        "multipass": "full_res",
+        "bitrate_kbps": 400,
+        "max_bitrate_kbps": 650,
+    }));
+    assert_eq!(vbr2["video_frames"], 14, "{vbr2}");
+    assert_eq!(vbr2["bit_depth"], 16, "must preserve 16-bit internal pipeline: {vbr2}");
+    assert_eq!(vbr2["streaming"], true, "must stream frames without full clip in RAM: {vbr2}");
+    assert_eq!(vbr2["rate_control"], "vbr_2pass", "{vbr2}");
+    assert_eq!(vbr2["passes_executed"], 2, "2-pass VBR must execute 2 passes: {vbr2}");
+    assert_eq!(vbr2["pass1_analysis_frames"], 14, "Pass 1 must analyze every frame: {vbr2}");
+    assert_eq!(vbr2["target_bitrate_kbps"], 400, "{vbr2}");
+    assert_eq!(vbr2["max_bitrate_kbps"], 650, "{vbr2}");
+    assert!(
+        vbr2["average_bitrate_kbps"].as_u64().unwrap_or(0) > 0,
+        "average_bitrate_kbps must be measured: {vbr2}"
+    );
+    assert!(
+        vbr2["peak_bitrate_kbps"].as_u64().unwrap_or(0) > 0,
+        "peak_bitrate_kbps must be measured: {vbr2}"
+    );
+    assert!(
+        vbr2["compute_receipt"]["device"].as_str().is_some_and(|s| !s.is_empty()),
+        "truthful compute_receipt must be recorded: {vbr2}"
+    );
+    let (w, h, planes) = decode_luma_planes(&vbr2_out);
+    assert_eq!((w, h), (64, 32));
+    assert_eq!(planes.len(), 14);
+
+    // Distinct CRF vs CQP at identical numeric parameter (`qp_crf: 22`) on a
+    // morph transition whose spatial complexity changes frame-by-frame.
+    let crf_out = work.path("crf22.mp4");
+    let cqp_out = work.path("cqp22.mp4");
+    let r_crf = work.scene(&json!({
+        "source": first, "second": second, "output": crf_out,
+        "style": "morph", "duration_seconds": 0.16,
+        "rate_control": "crf", "qp_crf": 22
+    }));
+    let r_cqp = work.scene(&json!({
+        "source": first, "second": second, "output": cqp_out,
+        "style": "morph", "duration_seconds": 0.16,
+        "rate_control": "cqp", "qp_crf": 22
+    }));
+    assert_eq!(r_crf["rate_control"], "crf", "{r_crf}");
+    assert_eq!(r_cqp["rate_control"], "cqp", "{r_cqp}");
+    assert_eq!(r_crf["passes_executed"], 1);
+    assert_eq!(r_cqp["passes_executed"], 1);
+    assert_ne!(
+        read_bytes(&crf_out),
+        read_bytes(&cqp_out),
+        "CRF (perceptual complexity-modulated) must not be an alias for constant CQP"
+    );
+    assert_eq!(r_crf["video_frames"], 11, "0.16s at 29.97fps = 5 overlap frames -> 11 frames: {r_crf}");
+    assert_eq!(r_cqp["video_frames"], 11, "{r_cqp}");
+    assert_eq!(decode_luma_planes(&crf_out).2.len(), 11);
+    assert_eq!(decode_luma_planes(&cqp_out).2.len(), 11);
+}
+
+/// R16 resource governance: Standard mode refuses work exceeding the memory
+/// ceiling truthfully, while YOLO mode lifts software caps and succeeds.
+#[test]
+fn memory_budget_standard_and_yolo_modes_govern_streaming_transitions() {
+    let work = Work::new("r16-budget");
+    let (first, second) = work.pair();
+    let server = RpcServer::spawn(&work);
+
+    // Deliberately tight Standard ceiling: reservation must refuse cleanly.
+    let tight = server.call(
+        "memory_budget",
+        json!({"action": "configure", "mode": "standard", "ceiling_bytes": 1024}),
+    );
+    assert_eq!(tight["result"]["isError"], false, "{tight}");
+
+    let blocked_out = work.path("blocked-std.mp4");
+    let blocked = server.call(
+        "scene_transitions",
+        json!({"input": {
+            "source": first, "second": second, "output": blocked_out,
+            "style": "cross_fade", "duration_seconds": 0.08, "bitrate_kbps": 600
+        }}),
+    );
+    assert_eq!(
+        blocked["result"]["isError"], true,
+        "tight Standard ceiling must refuse truthfully: {blocked}"
+    );
+    assert!(
+        blocked.to_string().to_ascii_lowercase().contains("memory")
+            || blocked.to_string().to_ascii_lowercase().contains("budget")
+            || blocked.to_string().to_ascii_lowercase().contains("ceiling"),
+        "refusal must cite memory budget: {blocked}"
+    );
+    assert!(!blocked_out.exists(), "refused job must not leave an output file");
+
+    // Switch to YOLO mode: software caps are lifted and the exact same request succeeds.
+    let yolo = server.call(
+        "memory_budget",
+        json!({"action": "configure", "mode": "yolo"}),
+    );
+    assert_eq!(yolo["result"]["isError"], false, "{yolo}");
+
+    let yolo_out = work.path("allowed-yolo.mp4");
+    let ok = server.call(
+        "scene_transitions",
+        json!({"input": {
+            "source": first, "second": second, "output": yolo_out,
+            "style": "cross_fade", "duration_seconds": 0.08, "bitrate_kbps": 600
+        }}),
+    );
+    assert_eq!(ok["result"]["isError"], false, "YOLO mode must allow the render: {ok}");
+    let receipt: Value =
+        serde_json::from_str(ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(receipt["resource_mode"], "yolo", "{receipt}");
+    assert_eq!(receipt["video_frames"], 14);
+    assert_eq!(decode_luma_planes(&yolo_out).2.len(), 14);
 }

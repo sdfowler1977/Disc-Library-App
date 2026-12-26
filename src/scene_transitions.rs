@@ -225,6 +225,72 @@ impl Picture {
         self.samples.iter().map(|&sample| lower16(sample)).collect()
     }
 
+    /// The raw 16-bit RGBA samples in row-major order.
+    pub fn samples(&self) -> &[u16] {
+        &self.samples
+    }
+
+    /// Consume the picture and return its raw 16-bit RGBA samples.
+    pub fn into_samples(self) -> Vec<u16> {
+        self.samples
+    }
+
+    /// A picture lifted from 16-bit RGB samples with opaque alpha.
+    pub fn from_rgb16(width: u32, height: u32, samples: &[u16]) -> R<Picture> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(3))
+            .ok_or_else(|| "the picture is too large for its samples".to_string())?;
+        if samples.len() != expected {
+            return Err(format!(
+                "a {}x{} RGB16 picture carries {} samples, but {} were given",
+                width,
+                height,
+                expected,
+                samples.len()
+            ));
+        }
+        let mut rgba = Vec::with_capacity((expected / 3) * 4);
+        for px in samples.chunks_exact(3) {
+            rgba.extend_from_slice(&[px[0], px[1], px[2], FULL_SCALE]);
+        }
+        Ok(Picture {
+            width,
+            height,
+            samples: rgba,
+        })
+    }
+
+    /// Extract a cropped sub-picture from `(x, y)` with extent `width x height`.
+    pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> R<Picture> {
+        if width == 0 || height == 0 {
+            return Err("a cropped picture requires positive dimensions".to_string());
+        }
+        let end_x = x
+            .checked_add(width)
+            .ok_or_else(|| "crop x range overflows".to_string())?;
+        let end_y = y
+            .checked_add(height)
+            .ok_or_else(|| "crop y range overflows".to_string())?;
+        if end_x > self.width || end_y > self.height {
+            return Err(format!(
+                "crop {}x{} at ({x}, {y}) exceeds {}x{} picture",
+                width, height, self.width, self.height
+            ));
+        }
+        let mut samples = Vec::with_capacity((width as usize) * (height as usize) * 4);
+        for row in y..end_y {
+            let start = ((row as usize) * (self.width as usize) + (x as usize)) * 4;
+            let len = (width as usize) * 4;
+            samples.extend_from_slice(&self.samples[start..start + len]);
+        }
+        Ok(Picture {
+            width,
+            height,
+            samples,
+        })
+    }
+
     /// The picture sampled onto a new size, one step at a time: every pixel
     /// of the new picture takes the pixel it lands on from the old one. No
     /// smoothing, so the light of the old picture survives exactly.
@@ -253,6 +319,113 @@ impl Picture {
             height,
             samples,
         }
+    }
+
+    /// High-quality separable 16-bit Lanczos-3 spatial resampling onto a new size.
+    /// Exact identity when dimensions match.
+    pub fn resize_lanczos3(&self, width: u32, height: u32) -> Picture {
+        if self.width == width && self.height == height {
+            return self.clone();
+        }
+        if self.width == 0 || self.height == 0 || width == 0 || height == 0 {
+            return Picture {
+                width,
+                height,
+                samples: vec![0; (width as usize) * (height as usize) * 4],
+            };
+        }
+        let sw = self.width as usize;
+        let sh = self.height as usize;
+        let dw = width as usize;
+        let dh = height as usize;
+        let scale_x = sw as f64 / dw as f64;
+        let scale_y = sh as f64 / dh as f64;
+        let support_x = 3.0 * scale_x.max(1.0);
+        let support_y = 3.0 * scale_y.max(1.0);
+        let inv_scale_x = 1.0 / scale_x.max(1.0);
+        let inv_scale_y = 1.0 / scale_y.max(1.0);
+
+        // Separable pass 1: horizontal resample (sw x sh -> dw x sh) in f64.
+        let mut horiz = vec![0.0f64; dw * sh * 4];
+        for dx in 0..dw {
+            let center = (dx as f64 + 0.5) * scale_x - 0.5;
+            let left = (center - support_x).floor() as isize;
+            let right = (center + support_x).ceil() as isize;
+            let mut weights = Vec::with_capacity((right - left + 1).max(1) as usize);
+            let mut wsum = 0.0f64;
+            for sx in left..=right {
+                let w = lanczos3_kernel((center - sx as f64) * inv_scale_x);
+                if w != 0.0 {
+                    weights.push((sx.clamp(0, (sw - 1) as isize) as usize, w));
+                    wsum += w;
+                }
+            }
+            let norm = if wsum.abs() > 1e-12 { 1.0 / wsum } else { 1.0 };
+            for sy in 0..sh {
+                let mut acc = [0.0f64; 4];
+                let row_off = sy * sw;
+                for &(sx, w) in &weights {
+                    let at = (row_off + sx) * 4;
+                    for c in 0..4 {
+                        acc[c] += self.samples[at + c] as f64 * w;
+                    }
+                }
+                let dst = (sy * dw + dx) * 4;
+                for c in 0..4 {
+                    horiz[dst + c] = (acc[c] * norm).clamp(0.0, FULL_SCALE as f64);
+                }
+            }
+        }
+
+        // Separable pass 2: vertical resample (dw x sh -> dw x dh).
+        let mut samples = vec![0u16; dw * dh * 4];
+        for dy in 0..dh {
+            let center = (dy as f64 + 0.5) * scale_y - 0.5;
+            let top = (center - support_y).floor() as isize;
+            let bottom = (center + support_y).ceil() as isize;
+            let mut weights = Vec::with_capacity((bottom - top + 1).max(1) as usize);
+            let mut wsum = 0.0f64;
+            for sy in top..=bottom {
+                let w = lanczos3_kernel((center - sy as f64) * inv_scale_y);
+                if w != 0.0 {
+                    weights.push((sy.clamp(0, (sh - 1) as isize) as usize, w));
+                    wsum += w;
+                }
+            }
+            let norm = if wsum.abs() > 1e-12 { 1.0 / wsum } else { 1.0 };
+            for dx in 0..dw {
+                let mut acc = [0.0f64; 4];
+                for &(sy, w) in &weights {
+                    let at = (sy * dw + dx) * 4;
+                    for c in 0..4 {
+                        acc[c] += horiz[at + c] * w;
+                    }
+                }
+                let dst = (dy * dw + dx) * 4;
+                for c in 0..4 {
+                    samples[dst + c] = quantize16(acc[c] * norm);
+                }
+            }
+        }
+        Picture {
+            width,
+            height,
+            samples,
+        }
+    }
+}
+
+/// Standard 3-lobe Lanczos reconstruction kernel.
+fn lanczos3_kernel(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax < 1e-12 {
+        1.0
+    } else if ax >= 3.0 {
+        0.0
+    } else {
+        let px = std::f64::consts::PI * ax;
+        let px3 = px / 3.0;
+        (px.sin() / px) * (px3.sin() / px3)
     }
 }
 
@@ -621,6 +794,47 @@ impl StingerSettings {
 // The changes of scene
 // ---------------------------------------------------------------------------
 
+/// The channel an animated track matte reads to blend between scenes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrackMatteMode {
+    /// Matte luma drives the transition: black keeps the outgoing scene and
+    /// white reveals the incoming scene (standard OBS track-matte luma mode).
+    #[default]
+    Luma,
+    /// Matte alpha channel drives the transition: transparent keeps the
+    /// outgoing scene and opaque reveals the incoming scene.
+    Alpha,
+}
+
+impl TrackMatteMode {
+    /// Stored name of the track-matte channel mode.
+    pub fn name(self) -> &'static str {
+        match self {
+            TrackMatteMode::Luma => "luma",
+            TrackMatteMode::Alpha => "alpha",
+        }
+    }
+
+    /// Parse a stored track-matte channel mode name.
+    pub fn parse(name: &str) -> Option<TrackMatteMode> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "luma" | "luminance" => Some(TrackMatteMode::Luma),
+            "alpha" => Some(TrackMatteMode::Alpha),
+            _ => None,
+        }
+    }
+
+    /// Extract the normalized `[0.0, 1.0]` blend weight from a matte pixel.
+    fn weight(self, pixel: [u16; 4], invert: bool) -> f64 {
+        let raw = match self {
+            TrackMatteMode::Luma => luma_of(pixel) as f64 / FULL_SCALE as f64,
+            TrackMatteMode::Alpha => pixel[3] as f64 / FULL_SCALE as f64,
+        }
+        .clamp(0.0, 1.0);
+        if invert { 1.0 - raw } else { raw }
+    }
+}
+
 /// The map of light a luma matte wipe follows. The new scene is shown where
 /// the matte is dark and the old scene is kept where the matte is bright.
 #[derive(Clone, Debug, PartialEq)]
@@ -631,13 +845,14 @@ pub enum LumaMatte {
     /// A picture whose light decides what is shown. A picture of another
     /// size is sampled onto the canvas one step at a time.
     Pattern(Picture),
+    /// An animated clip whose per-frame luma mask drives the scene reveal
+    /// over the duration of the transition.
+    Animated(StingerClip),
 }
 
-/// The track matte a stinger clip is revealed through. The clip is shown
-/// where the matte has been passed, and the front of the reveal travels
-/// with the coverage of the clip's own envelope: a clip that has not begun
-/// stands hidden everywhere, and a clip at full coverage stands shown
-/// everywhere the matte does not hold it back forever.
+/// The track matte a stinger clip is revealed through, or an OBS-compatible
+/// animated track-matte mask that drives the pixel-by-pixel transition
+/// between the outgoing and incoming scenes under the stinger overlay.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrackMatte {
     /// A ramp of reveal that travels across the canvas along the given
@@ -662,17 +877,53 @@ pub enum TrackMatte {
         /// the canvas. Zero is a hard front.
         softness_px: u32,
     },
+    /// A separate animated mask stream driving the A -> B scene blend
+    /// pixel-by-pixel at each frame while the stinger clip composites over it.
+    Animated {
+        /// Animated mask frames synchronized to the stinger timeline.
+        clip: StingerClip,
+        /// Whether luminance or alpha drives the scene transition.
+        mode: TrackMatteMode,
+        /// Invert the matte mask (`1 - matte`).
+        invert: bool,
+    },
+    /// OBS same-file side-by-side track-matte stinger: the left half of each
+    /// stinger frame carries the stinger video and the right half carries the
+    /// animated track matte mask driving the A -> B scene blend.
+    SameFileSideBySide {
+        /// Whether luminance or alpha drives the scene transition.
+        mode: TrackMatteMode,
+        /// Invert the matte mask (`1 - matte`).
+        invert: bool,
+    },
+    /// OBS same-file stacked track-matte stinger: the top half of each
+    /// stinger frame carries the stinger video and the bottom half carries the
+    /// animated track matte mask driving the A -> B scene blend.
+    SameFileStacked {
+        /// Whether luminance or alpha drives the scene transition.
+        mode: TrackMatteMode,
+        /// Invert the matte mask (`1 - matte`).
+        invert: bool,
+    },
 }
 
 impl TrackMatte {
-    /// The map of the matte over a canvas of the given size: the value at
+    /// True when this track matte is an animated mask driving A -> B scene
+    /// blending (separate clip, side-by-side, or stacked).
+    pub fn is_animated_scene_matte(&self) -> bool {
+        matches!(
+            self,
+            TrackMatte::Animated { .. }
+                | TrackMatte::SameFileSideBySide { .. }
+                | TrackMatte::SameFileStacked { .. }
+        )
+    }
+
+    /// The map of a static matte over a canvas of the given size: the value at
     /// every pixel, from zero where the reveal starts to one where it
     /// ends, and the width of the soft front normalized against the span
-    /// the soft front is measured against. A ramp measures its softness
-    /// against the canvas along its travel, and a picture matte against
-    /// the longer side of the canvas, exactly as a luma wipe measures its
-    /// soft edge.
-    fn value_plane(&self, width: u32, height: u32) -> (Vec<f64>, f64) {
+    /// the soft front is measured against.
+    fn value_plane(&self, width: u32, height: u32) -> Option<(Vec<f64>, f64)> {
         let pixels = (width as usize) * (height as usize);
         match self {
             TrackMatte::Ramp {
@@ -693,7 +944,7 @@ impl TrackMatte {
                         });
                     }
                 }
-                (values, soft)
+                Some((values, soft))
             }
             TrackMatte::Pattern {
                 picture,
@@ -714,8 +965,11 @@ impl TrackMatte {
                         values.push(luma_of(pixel) as f64 / FULL_SCALE as f64);
                     }
                 }
-                (values, soft)
+                Some((values, soft))
             }
+            TrackMatte::Animated { .. }
+            | TrackMatte::SameFileSideBySide { .. }
+            | TrackMatte::SameFileStacked { .. } => None,
         }
     }
 }
@@ -993,6 +1247,23 @@ impl SceneChange {
         self.progress(elapsed_ms) >= 1.0
     }
 
+    /// The effective elapsed time after applying the transition's easing curve.
+    /// Linear easing preserves exact raw elapsed time without rounding drift.
+    pub fn eased_elapsed_ms(&self, elapsed_ms: u64) -> u64 {
+        let duration = self.duration_ms();
+        if duration == 0 {
+            return 0;
+        }
+        if self.transition.easing == Easing::Linear {
+            elapsed_ms.min(duration)
+        } else {
+            let eased = self.progress(elapsed_ms);
+            (eased * duration as f64)
+                .round()
+                .clamp(0.0, duration as f64) as u64
+        }
+    }
+
     /// The gains of the outgoing and the incoming sound at the given
     /// moment, each between zero and [`FULL_SCALE`]. Only the stinger
     /// carries a plan for the sound; every other change leaves both sides
@@ -1000,9 +1271,102 @@ impl SceneChange {
     pub fn audio_gains(&self, elapsed_ms: u64) -> (u16, u16) {
         match &self.transition.kind {
             TransitionKind::Stinger { stinger } => {
-                stinger.audio.gains(elapsed_ms, self.duration_ms())
+                let effective_ms = self.eased_elapsed_ms(elapsed_ms);
+                stinger.audio.gains(effective_ms, self.duration_ms())
             }
             _ => (FULL_SCALE, FULL_SCALE),
+        }
+    }
+
+    /// Lower one transition moment into a sequence of `(base, overlay, weights)`
+    /// blend stages (`out = base + (overlay - base) * weights`) so GPU and
+    /// CPU-SIMD accelerators execute the exact same 16-bit compositing math as
+    /// the scalar CPU reference. Returns `None` for pure-copy transitions (`Cut`, `Slide`).
+    pub fn blend_stages(&self, elapsed_ms: u64) -> Option<BlendStages> {
+        let t = self.progress(elapsed_ms);
+        let width = self.from.width();
+        let height = self.from.height();
+        let pixels = (width as usize) * (height as usize);
+        match &self.transition.kind {
+            TransitionKind::Cut | TransitionKind::Slide { .. } => None,
+            TransitionKind::CrossFade => Some(BlendStages::Single(BlendStage {
+                base: self.from.clone(),
+                overlay: self.to.clone(),
+                weights: BlendWeights::Uniform(t as f32),
+            })),
+            TransitionKind::FadeToColor { color } => {
+                let peak = color.rgba[3] as f64 / FULL_SCALE as f64;
+                let dip = if t <= 0.5 { 2.0 * t } else { 2.0 * (1.0 - t) };
+                let amount = (dip * peak).clamp(0.0, 1.0) as f32;
+                let base = if t <= 0.5 {
+                    self.from.clone()
+                } else {
+                    self.to.clone()
+                };
+                let overlay = Picture::solid(width, height, *color);
+                Some(BlendStages::Single(BlendStage {
+                    base,
+                    overlay,
+                    weights: BlendWeights::Uniform(amount),
+                }))
+            }
+            TransitionKind::Swipe {
+                direction,
+                softness_px,
+            } => {
+                let span = (if direction.is_horizontal() {
+                    width
+                } else {
+                    height
+                }) as f64;
+                let softness = *softness_px as f64;
+                let edge = t * (span + softness);
+                let mut weights = Vec::with_capacity(pixels);
+                for y in 0..height {
+                    for x in 0..width {
+                        let distance = direction.edge_distance(x, y, width, height) as f64;
+                        let amount = if softness <= 0.0 {
+                            if edge > distance { 1.0 } else { 0.0 }
+                        } else {
+                            ((edge - distance) / softness).clamp(0.0, 1.0)
+                        };
+                        weights.push(amount as f32);
+                    }
+                }
+                Some(BlendStages::Single(BlendStage {
+                    base: self.from.clone(),
+                    overlay: self.to.clone(),
+                    weights: BlendWeights::PerPixel(weights),
+                }))
+            }
+            TransitionKind::LumaWipe { matte, softness_px } => {
+                let effective_ms = self.eased_elapsed_ms(elapsed_ms);
+                let weights = luma_wipe_weights(width, height, t, matte, *softness_px, effective_ms);
+                Some(BlendStages::Single(BlendStage {
+                    base: self.from.clone(),
+                    overlay: self.to.clone(),
+                    weights: BlendWeights::PerPixel(weights),
+                }))
+            }
+            TransitionKind::Morph { peak_zoom } => {
+                let zoom = 1.0 + (*peak_zoom - 1.0) * (std::f64::consts::PI * t).sin();
+                let zoomed_from = sample_zoomed_lanczos3(&self.from, zoom);
+                let zoomed_to = sample_zoomed_lanczos3(&self.to, zoom);
+                Some(BlendStages::Single(BlendStage {
+                    base: zoomed_from,
+                    overlay: zoomed_to,
+                    weights: BlendWeights::Uniform(t as f32),
+                }))
+            }
+            TransitionKind::Stinger { stinger } => {
+                let effective_ms = self.eased_elapsed_ms(elapsed_ms);
+                Some(build_stinger_blend_stages(
+                    &self.from,
+                    &self.to,
+                    stinger,
+                    effective_ms,
+                ))
+            }
         }
     }
 
@@ -1020,7 +1384,8 @@ impl SceneChange {
                 render_slide(&self.from, &self.to, t, *direction)
             }
             TransitionKind::LumaWipe { matte, softness_px } => {
-                render_luma_wipe(&self.from, &self.to, t, matte, *softness_px)
+                let effective_ms = self.eased_elapsed_ms(elapsed_ms);
+                render_luma_wipe(&self.from, &self.to, t, matte, *softness_px, effective_ms)
             }
             TransitionKind::FadeToColor { color } => {
                 render_fade_to_color(&self.from, &self.to, t, *color)
@@ -1029,10 +1394,42 @@ impl SceneChange {
                 render_morph(&self.from, &self.to, t, *peak_zoom)
             }
             TransitionKind::Stinger { stinger } => {
-                render_stinger(&self.from, &self.to, stinger, elapsed_ms)
+                let effective_ms = self.eased_elapsed_ms(elapsed_ms);
+                render_stinger(&self.from, &self.to, stinger, effective_ms)
             }
         }
     }
+}
+
+/// Blend weight granularity for accelerator-dispatched transition compositing.
+#[derive(Clone, Debug)]
+pub enum BlendWeights {
+    /// One scalar blend factor applied to every pixel.
+    Uniform(f32),
+    /// One blend factor per pixel (length `width * height`), broadcast across RGBA.
+    PerPixel(Vec<f32>),
+}
+
+/// One accelerator-executable 16-bit compositing stage:
+/// `out = base + (overlay - base) * weights`.
+#[derive(Clone, Debug)]
+pub struct BlendStage {
+    pub base: Picture,
+    pub overlay: Picture,
+    pub weights: BlendWeights,
+}
+
+/// One or two compositing stages produced by [`SceneChange::blend_stages`].
+/// Animated track-matte stingers use two stages (first blend scenes A -> B by
+/// the animated matte, then composite the stinger video over the result).
+#[derive(Clone, Debug)]
+pub enum BlendStages {
+    Single(BlendStage),
+    TwoStage {
+        scene_blend: BlendStage,
+        overlay: Picture,
+        overlay_weights: BlendWeights,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1097,36 +1494,127 @@ fn render_cross_fade(from: &Picture, to: &Picture, t: f64) -> Picture {
     }
 }
 
-/// One pixel of a picture sampled at a fractional position, one step at a
-/// time: the sample nearest the position is taken, and a position outside
-/// the picture holds the edge pixel nearest it.
-fn sample_nearest(picture: &Picture, x: f64, y: f64) -> [u16; 4] {
-    let sx = x.round().clamp(0.0, (picture.width() - 1) as f64) as u32;
-    let sy = y.round().clamp(0.0, (picture.height() - 1) as f64) as u32;
-    picture.pixel(sx, sy).unwrap_or([0; 4])
+/// One pixel of a picture sampled at a fractional position using 16-bit
+/// 2D separable Lanczos-3 reconstruction. Integer coordinates return the
+/// exact source pixel with zero softening so transition endpoints are bit-exact.
+fn sample_lanczos3(picture: &Picture, x: f64, y: f64) -> [u16; 4] {
+    let w = picture.width();
+    let h = picture.height();
+    if w == 0 || h == 0 {
+        return [0; 4];
+    }
+    let rx = x.round();
+    let ry = y.round();
+    if (x - rx).abs() < 1e-12 && (y - ry).abs() < 1e-12 {
+        let sx = rx.clamp(0.0, (w - 1) as f64) as u32;
+        let sy = ry.clamp(0.0, (h - 1) as f64) as u32;
+        return picture.pixel(sx, sy).unwrap_or([0; 4]);
+    }
+    let ix = x.floor() as isize;
+    let iy = y.floor() as isize;
+    let max_x = (w - 1) as isize;
+    let max_y = (h - 1) as isize;
+
+    let mut wx = [0.0f64; 6];
+    let mut sx_idx = [0usize; 6];
+    let mut sum_x = 0.0f64;
+    for k in 0..6 {
+        let coord = ix - 2 + k as isize;
+        let weight = lanczos3_kernel(x - coord as f64);
+        wx[k] = weight;
+        sx_idx[k] = coord.clamp(0, max_x) as usize;
+        sum_x += weight;
+    }
+    let mut wy = [0.0f64; 6];
+    let mut sy_idx = [0usize; 6];
+    let mut sum_y = 0.0f64;
+    for k in 0..6 {
+        let coord = iy - 2 + k as isize;
+        let weight = lanczos3_kernel(y - coord as f64);
+        wy[k] = weight;
+        sy_idx[k] = coord.clamp(0, max_y) as usize;
+        sum_y += weight;
+    }
+
+    let norm = if (sum_x * sum_y).abs() > 1e-12 {
+        1.0 / (sum_x * sum_y)
+    } else {
+        1.0
+    };
+    let stride = w as usize;
+    let mut acc = [0.0f64; 4];
+    for ky in 0..6 {
+        let wy_k = wy[ky];
+        if wy_k == 0.0 {
+            continue;
+        }
+        let row = sy_idx[ky] * stride;
+        let mut row_acc = [0.0f64; 4];
+        for kx in 0..6 {
+            let wx_k = wx[kx];
+            if wx_k == 0.0 {
+                continue;
+            }
+            let at = (row + sx_idx[kx]) * 4;
+            for c in 0..4 {
+                row_acc[c] += picture.samples[at + c] as f64 * wx_k;
+            }
+        }
+        for c in 0..4 {
+            acc[c] += row_acc[c] * wy_k;
+        }
+    }
+    [
+        quantize16(acc[0] * norm),
+        quantize16(acc[1] * norm),
+        quantize16(acc[2] * norm),
+        quantize16(acc[3] * norm),
+    ]
+}
+
+/// Resample a picture through a centered zoom factor using 16-bit Lanczos-3.
+fn sample_zoomed_lanczos3(picture: &Picture, zoom: f64) -> Picture {
+    if (zoom - 1.0).abs() < 1e-12 {
+        return picture.clone();
+    }
+    let width = picture.width();
+    let height = picture.height();
+    let center_x = (width as f64 - 1.0) / 2.0;
+    let center_y = (height as f64 - 1.0) / 2.0;
+    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for y in 0..height {
+        let source_y = center_y + (y as f64 - center_y) / zoom;
+        for x in 0..width {
+            let source_x = center_x + (x as f64 - center_x) / zoom;
+            let px = sample_lanczos3(picture, source_x, source_y);
+            out.extend_from_slice(&px);
+        }
+    }
+    Picture {
+        width,
+        height,
+        samples: out,
+    }
 }
 
 /// The morph dissolve: both scenes are sampled through a zoom that reaches
-/// its peak at the middle of the change and stands at one at both ends, and
-/// the two samples are mixed into each other. At the first moment the zoom
-/// stands at one and the mix keeps the first scene whole; at the last
-/// moment it keeps the second, whatever the peak.
+/// its peak at the middle of the change and stands at one at both ends,
+/// reconstructed with 16-bit Lanczos-3 filtering, and mixed into each other.
+/// At the first moment the zoom stands at one and the mix keeps the first
+/// scene whole; at the last moment it keeps the second, whatever the peak.
 fn render_morph(from: &Picture, to: &Picture, t: f64, peak_zoom: f64) -> Picture {
     let width = from.width();
     let height = from.height();
-    // The zoom peaks at the middle of the change and stands at one at both
-    // ends, so the morph is exact at its ends whatever the peak.
     let zoom = 1.0 + (peak_zoom - 1.0) * (std::f64::consts::PI * t).sin();
     let center_x = (width as f64 - 1.0) / 2.0;
     let center_y = (height as f64 - 1.0) / 2.0;
     let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
     for y in 0..height {
+        let source_y = center_y + (y as f64 - center_y) / zoom;
         for x in 0..width {
-            // The canvas pixel maps back through the zoom to the scenes.
             let source_x = center_x + (x as f64 - center_x) / zoom;
-            let source_y = center_y + (y as f64 - center_y) / zoom;
-            let first = sample_nearest(from, source_x, source_y);
-            let second = sample_nearest(to, source_x, source_y);
+            let first = sample_lanczos3(from, source_x, source_y);
+            let second = sample_lanczos3(to, source_x, source_y);
             for channel in 0..4 {
                 out.push(mix16(first[channel], second[channel], t));
             }
@@ -1240,29 +1728,36 @@ fn render_slide(from: &Picture, to: &Picture, t: f64, direction: Direction) -> P
     }
 }
 
-/// The luma matte wipe: the map of light decides which part of the new
-/// scene is shown, and the new scene is shown where the matte is dark. The
-/// threshold travels from below the dark end of the matte to above its
-/// bright end, so the first moment keeps the whole first scene and the last
-/// moment keeps the whole second, soft edge or hard.
-fn render_luma_wipe(
-    from: &Picture,
-    to: &Picture,
+/// Compute per-pixel `[0.0, 1.0]` reveal weights for a luma matte wipe.
+fn luma_wipe_weights(
+    width: u32,
+    height: u32,
     t: f64,
     matte: &LumaMatte,
     softness_px: u32,
-) -> Picture {
-    let width = from.width();
-    let height = from.height();
-
-    // The light of the matte on the canvas, when the matte is a picture,
-    // and the span the soft edge is measured against.
+    effective_ms: u64,
+) -> Vec<f32> {
     let pattern_plane = match matte {
         LumaMatte::Pattern(picture) => {
             let sampled = if picture.width() == width && picture.height() == height {
                 picture.clone()
             } else {
                 picture.resize_nearest(width, height)
+            };
+            let mut plane = Vec::with_capacity((width as usize) * (height as usize));
+            for y in 0..height {
+                for x in 0..width {
+                    plane.push(luma_of(sampled.pixel(x, y).unwrap_or([0; 4])));
+                }
+            }
+            Some(plane)
+        }
+        LumaMatte::Animated(clip) => {
+            let frame = &clip.frames()[clip.frame_index_at(effective_ms)];
+            let sampled = if frame.width() == width && frame.height() == height {
+                frame.clone()
+            } else {
+                frame.resize_lanczos3(width, height)
             };
             let mut plane = Vec::with_capacity((width as usize) * (height as usize));
             for y in 0..height {
@@ -1282,7 +1777,7 @@ fn render_luma_wipe(
                 height
             }
         }
-        LumaMatte::Pattern(_) => width.max(height),
+        LumaMatte::Pattern(_) | LumaMatte::Animated(_) => width.max(height),
     } as f64;
     let softness = softness_px as f64;
     let soft = if travel_span > 0.0 {
@@ -1290,12 +1785,8 @@ fn render_luma_wipe(
     } else {
         softness
     };
-
-    // The threshold of the reveal, which travels from below the dark end
-    // of the matte to above its bright end.
     let threshold = t * (1.0 + soft) - 0.5 * soft;
-
-    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    let mut weights = Vec::with_capacity((width as usize) * (height as usize));
     for y in 0..height {
         for x in 0..width {
             let value = match &pattern_plane {
@@ -1306,7 +1797,7 @@ fn render_luma_wipe(
                 None => {
                     let direction = match matte {
                         LumaMatte::Ramp(direction) => *direction,
-                        LumaMatte::Pattern(_) => Direction::Right,
+                        LumaMatte::Pattern(_) | LumaMatte::Animated(_) => Direction::Right,
                     };
                     let span = if direction.is_horizontal() { width } else { height };
                     let distance = direction.edge_distance(x, y, width, height);
@@ -1318,10 +1809,6 @@ fn render_luma_wipe(
                 }
             };
             let amount = if soft <= 0.0 {
-                // A hard edge has no band to blur: at the two boundary
-                // moments the whole picture is one scene or the other, and
-                // in between the new scene is shown where the matte is
-                // darker than the threshold.
                 if t <= 0.0 {
                     0.0
                 } else if t >= 1.0 {
@@ -1334,14 +1821,38 @@ fn render_luma_wipe(
             } else {
                 ((threshold - value) / soft + 0.5).clamp(0.0, 1.0)
             };
-            let at = ((y as usize) * (width as usize) + (x as usize)) * 4;
-            for channel in 0..4 {
-                out.push(mix16(
-                    from.samples[at + channel],
-                    to.samples[at + channel],
-                    amount,
-                ));
-            }
+            weights.push(amount as f32);
+        }
+    }
+    weights
+}
+
+/// The luma matte wipe: the map of light decides which part of the new
+/// scene is shown, and the new scene is shown where the matte is dark. The
+/// threshold travels from below the dark end of the matte to above its
+/// bright end, so the first moment keeps the whole first scene and the last
+/// moment keeps the whole second, soft edge or hard.
+fn render_luma_wipe(
+    from: &Picture,
+    to: &Picture,
+    t: f64,
+    matte: &LumaMatte,
+    softness_px: u32,
+    effective_ms: u64,
+) -> Picture {
+    let width = from.width();
+    let height = from.height();
+    let weights = luma_wipe_weights(width, height, t, matte, softness_px, effective_ms);
+    let mut out = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for (pixel_idx, &amount) in weights.iter().enumerate() {
+        let at = pixel_idx * 4;
+        let amount = f64::from(amount);
+        for channel in 0..4 {
+            out.push(mix16(
+                from.samples[at + channel],
+                to.samples[at + channel],
+                amount,
+            ));
         }
     }
     Picture {
@@ -1387,19 +1898,223 @@ fn render_fade_to_color(from: &Picture, to: &Picture, t: f64, color: Color) -> P
     }
 }
 
+/// Extract the stinger video picture and optional per-pixel A -> B animated
+/// track-matte mask weights for `elapsed_ms`.
+fn stinger_frame_and_animated_matte(
+    canvas_w: u32,
+    canvas_h: u32,
+    stinger: &StingerSettings,
+    elapsed_ms: u64,
+) -> (Picture, Option<Vec<f32>>) {
+    let raw_clip = &stinger.media.frames()[stinger.media.frame_index_at(elapsed_ms)];
+    match &stinger.matte {
+        Some(TrackMatte::Animated { clip, mode, invert }) => {
+            let matte_frame = &clip.frames()[clip.frame_index_at(elapsed_ms)];
+            let resized = matte_frame.resize_lanczos3(canvas_w, canvas_h);
+            let mut weights = Vec::with_capacity((canvas_w as usize) * (canvas_h as usize));
+            for y in 0..canvas_h {
+                for x in 0..canvas_w {
+                    let px = resized.pixel(x, y).unwrap_or([0; 4]);
+                    weights.push(mode.weight(px, *invert) as f32);
+                }
+            }
+            (raw_clip.clone(), Some(weights))
+        }
+        Some(TrackMatte::SameFileSideBySide { mode, invert }) => {
+            let half_w = (raw_clip.width() / 2).max(1);
+            let stinger_half = raw_clip
+                .crop(0, 0, half_w, raw_clip.height())
+                .unwrap_or_else(|_| raw_clip.clone());
+            let matte_x = half_w.min(raw_clip.width().saturating_sub(1));
+            let matte_w = raw_clip.width().saturating_sub(matte_x).max(1);
+            let matte_half = raw_clip
+                .crop(matte_x, 0, matte_w, raw_clip.height())
+                .unwrap_or_else(|_| raw_clip.clone());
+            let resized_matte = matte_half.resize_lanczos3(canvas_w, canvas_h);
+            let mut weights = Vec::with_capacity((canvas_w as usize) * (canvas_h as usize));
+            for y in 0..canvas_h {
+                for x in 0..canvas_w {
+                    let px = resized_matte.pixel(x, y).unwrap_or([0; 4]);
+                    weights.push(mode.weight(px, *invert) as f32);
+                }
+            }
+            (stinger_half, Some(weights))
+        }
+        Some(TrackMatte::SameFileStacked { mode, invert }) => {
+            let half_h = (raw_clip.height() / 2).max(1);
+            let stinger_half = raw_clip
+                .crop(0, 0, raw_clip.width(), half_h)
+                .unwrap_or_else(|_| raw_clip.clone());
+            let matte_y = half_h.min(raw_clip.height().saturating_sub(1));
+            let matte_h = raw_clip.height().saturating_sub(matte_y).max(1);
+            let matte_half = raw_clip
+                .crop(0, matte_y, raw_clip.width(), matte_h)
+                .unwrap_or_else(|_| raw_clip.clone());
+            let resized_matte = matte_half.resize_lanczos3(canvas_w, canvas_h);
+            let mut weights = Vec::with_capacity((canvas_w as usize) * (canvas_h as usize));
+            for y in 0..canvas_h {
+                for x in 0..canvas_w {
+                    let px = resized_matte.pixel(x, y).unwrap_or([0; 4]);
+                    weights.push(mode.weight(px, *invert) as f32);
+                }
+            }
+            (stinger_half, Some(weights))
+        }
+        _ => (raw_clip.clone(), None),
+    }
+}
+
+/// Position a stinger frame centered onto canvas dimensions and compute its
+/// per-pixel composite alpha weights (`out = scene + (overlay - scene) * alpha`,
+/// with overlay alpha set to `FULL_SCALE` so Porter-Duff source-over alpha holds).
+fn build_stinger_overlay_and_weights(
+    canvas_w: u32,
+    canvas_h: u32,
+    clip: &Picture,
+    coverage: f64,
+    static_matte: Option<&(Vec<f64>, f64)>,
+) -> (Picture, Vec<f32>) {
+    let pixels = (canvas_w as usize) * (canvas_h as usize);
+    let mut overlay_samples = vec![0u16; pixels * 4];
+    let mut weights = vec![0.0f32; pixels];
+    if coverage <= 0.0 {
+        return (
+            Picture {
+                width: canvas_w,
+                height: canvas_h,
+                samples: overlay_samples,
+            },
+            weights,
+        );
+    }
+    let cw = canvas_w as i64;
+    let ch = canvas_h as i64;
+    let offset_x = (cw - clip.width() as i64) / 2;
+    let offset_y = (ch - clip.height() as i64) / 2;
+    for y in 0..clip.height() as i64 {
+        let cy = offset_y + y;
+        if cy < 0 || cy >= ch {
+            continue;
+        }
+        for x in 0..clip.width() as i64 {
+            let cx = offset_x + x;
+            if cx < 0 || cx >= cw {
+                continue;
+            }
+            let clip_px = clip.pixel(x as u32, y as u32).unwrap_or([0; 4]);
+            let idx = (cy as usize) * (canvas_w as usize) + (cx as usize);
+            let gate = match static_matte {
+                None => 1.0,
+                Some((values, soft)) => {
+                    let value = values[idx];
+                    let threshold = coverage * (1.0 + *soft) - 0.5 * *soft;
+                    if *soft <= 0.0 {
+                        if coverage >= 1.0 || value < threshold {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        ((threshold - value) / *soft + 0.5).clamp(0.0, 1.0)
+                    }
+                }
+            };
+            let alpha = ((clip_px[3] as f64) * (coverage * gate) / FULL_SCALE as f64)
+                .clamp(0.0, 1.0);
+            let at = idx * 4;
+            overlay_samples[at] = clip_px[0];
+            overlay_samples[at + 1] = clip_px[1];
+            overlay_samples[at + 2] = clip_px[2];
+            overlay_samples[at + 3] = FULL_SCALE;
+            weights[idx] = alpha as f32;
+        }
+    }
+    (
+        Picture {
+            width: canvas_w,
+            height: canvas_h,
+            samples: overlay_samples,
+        },
+        weights,
+    )
+}
+
+fn build_stinger_blend_stages(
+    from: &Picture,
+    to: &Picture,
+    stinger: &StingerSettings,
+    elapsed_ms: u64,
+) -> BlendStages {
+    let w = from.width();
+    let h = from.height();
+    let coverage = stinger.coverage_at(elapsed_ms);
+    let (clip, animated_matte) = stinger_frame_and_animated_matte(w, h, stinger, elapsed_ms);
+    if let Some(scene_weights) = animated_matte {
+        let (overlay, overlay_weights) =
+            build_stinger_overlay_and_weights(w, h, &clip, coverage, None);
+        BlendStages::TwoStage {
+            scene_blend: BlendStage {
+                base: from.clone(),
+                overlay: to.clone(),
+                weights: BlendWeights::PerPixel(scene_weights),
+            },
+            overlay,
+            overlay_weights: BlendWeights::PerPixel(overlay_weights),
+        }
+    } else {
+        let base = if elapsed_ms >= stinger.transition_point_ms {
+            to.clone()
+        } else {
+            from.clone()
+        };
+        let static_matte = stinger
+            .matte
+            .as_ref()
+            .and_then(|matte| matte.value_plane(w, h));
+        let (overlay, overlay_weights) =
+            build_stinger_overlay_and_weights(w, h, &clip, coverage, static_matte.as_ref());
+        BlendStages::Single(BlendStage {
+            base,
+            overlay,
+            weights: BlendWeights::PerPixel(overlay_weights),
+        })
+    }
+}
+
 /// The stinger: the clip is played over the change, and the scene under the
-/// clip changes from the first scene to the second at the transition point.
-/// The clip is composited by its own alpha under the coverage of its
-/// envelope, gated by the track matte it is revealed through when the
-/// change carries one, so the first and the last moment of the change show
-/// the scene alone whenever the envelope opens and closes inside the change.
+/// clip changes from the first scene to the second either at the transition
+/// point (classic stinger / static matte) or pixel-by-pixel via an OBS
+/// animated track-matte mask (`Animated`, `SameFileSideBySide`, or
+/// `SameFileStacked`). The clip is composited by its own alpha under the
+/// coverage of its envelope.
 fn render_stinger(
     from: &Picture,
     to: &Picture,
     stinger: &StingerSettings,
     elapsed_ms: u64,
 ) -> Picture {
-    let mut canvas = if elapsed_ms >= stinger.transition_point_ms {
+    let w = from.width();
+    let h = from.height();
+    let (clip, animated_matte) = stinger_frame_and_animated_matte(w, h, stinger, elapsed_ms);
+    let mut canvas = if let Some(matte_weights) = animated_matte {
+        let mut samples = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for (idx, &weight) in matte_weights.iter().enumerate() {
+            let at = idx * 4;
+            let amt = f64::from(weight);
+            for channel in 0..4 {
+                samples.push(mix16(
+                    from.samples[at + channel],
+                    to.samples[at + channel],
+                    amt,
+                ));
+            }
+        }
+        Picture {
+            width: w,
+            height: h,
+            samples,
+        }
+    } else if elapsed_ms >= stinger.transition_point_ms {
         to.clone()
     } else {
         from.clone()
@@ -1408,14 +2123,10 @@ fn render_stinger(
     if coverage <= 0.0 {
         return canvas;
     }
-    // The map of the track matte over the canvas, when the change carries
-    // one: the clip is shown where the matte has been passed, and the front
-    // of the reveal travels with the coverage of the clip's own envelope.
     let matte_plane = stinger
         .matte
         .as_ref()
-        .map(|matte| matte.value_plane(canvas.width(), canvas.height()));
-    let clip = &stinger.media.frames()[stinger.media.frame_index_at(elapsed_ms)];
+        .and_then(|matte| matte.value_plane(canvas.width(), canvas.height()));
     let canvas_width = canvas.width() as i64;
     let canvas_height = canvas.height() as i64;
     let offset_x = (canvas_width - clip.width() as i64) / 2;

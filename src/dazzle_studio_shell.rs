@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::dazzle_capture_studio_widgets::{
+use crate::capture_studio_widgets::{
     canonical_digest, forbidden_label, validate_declaration, version_number, well_formed_stable_id,
     BindingError, HOST_FORMAT, HOST_ID, HOST_VERSION, WIDGET_FORMAT,
 };

@@ -1276,6 +1276,8 @@ pub enum SceneTransition {
     DipToWhite,
     /// A morph dissolve between the two scenes.
     Morph,
+    /// An OBS-compatible stinger video / animated track-matte transition.
+    Stinger,
 }
 
 impl SceneTransition {
@@ -1290,6 +1292,7 @@ impl SceneTransition {
             SceneTransition::FadeToColor => "fade_to_color",
             SceneTransition::DipToWhite => "dip_to_white",
             SceneTransition::Morph => "morph",
+            SceneTransition::Stinger => "stinger",
         }
     }
 
@@ -1304,6 +1307,7 @@ impl SceneTransition {
             "fade_to_color" | "dip_to_black" => Some(SceneTransition::FadeToColor),
             "dip_to_white" => Some(SceneTransition::DipToWhite),
             "morph" => Some(SceneTransition::Morph),
+            "stinger" => Some(SceneTransition::Stinger),
             _ => None,
         }
     }

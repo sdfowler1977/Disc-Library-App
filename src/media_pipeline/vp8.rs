@@ -1227,6 +1227,454 @@ impl Vp8Encoder {
     }
 }
 
+/// Decoded 8-bit 4:2:0 YCbCr picture produced by [`decode_vp8_keyframe`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedVp8Frame {
+    pub width: usize,
+    pub height: usize,
+    pub y: Vec<u8>,
+    pub u: Vec<u8>,
+    pub v: Vec<u8>,
+}
+
+/// RFC 6386 Section 7.3 binary arithmetic decoder paired with [`BoolEncoder`].
+struct BoolDecoder<'a> {
+    data: &'a [u8],
+    pos: usize,
+    range: u32,
+    value: u32,
+    bit_count: i32,
+}
+
+impl<'a> BoolDecoder<'a> {
+    fn new(data: &'a [u8]) -> Result<Self, String> {
+        if data.len() < 2 {
+            return Err("VP8 boolean partition is truncated".into());
+        }
+        let value = (u32::from(data[0]) << 8) | u32::from(data[1]);
+        Ok(Self {
+            data,
+            pos: 2,
+            range: 255,
+            value,
+            bit_count: 8,
+        })
+    }
+
+    fn read_bool(&mut self, prob: u8) -> bool {
+        let split = 1 + (((self.range - 1) * u32::from(prob)) >> 8);
+        let big_split = split << 8;
+        let bit = if self.value >= big_split {
+            self.range -= split;
+            self.value -= big_split;
+            true
+        } else {
+            self.range = split;
+            false
+        };
+        while self.range < 128 {
+            self.range <<= 1;
+            self.value <<= 1;
+            self.bit_count -= 1;
+            if self.bit_count == 0 {
+                let next = self.data.get(self.pos).copied().unwrap_or(0);
+                self.pos = self.pos.saturating_add(1);
+                self.value |= u32::from(next);
+                self.bit_count = 8;
+            }
+        }
+        bit
+    }
+
+    fn read_flag(&mut self) -> bool {
+        self.read_bool(128)
+    }
+
+    fn read_literal(&mut self, bits: u32) -> u32 {
+        let mut out = 0u32;
+        for _ in 0..bits {
+            out = (out << 1) | u32::from(self.read_flag());
+        }
+        out
+    }
+
+    fn read_signed_literal(&mut self, bits: u32) -> i32 {
+        let mag = self.read_literal(bits) as i32;
+        if self.read_flag() { -mag } else { mag }
+    }
+}
+
+fn decode_kf_y_mode(dec: &mut BoolDecoder<'_>) -> Result<IntraMode, String> {
+    // Keyframe luma mode tree: B_PRED(0), then DC(100), V(101), H(110), TM(111).
+    if !dec.read_bool(145) {
+        return Err("VP8 B_PRED 4x4 subblock intra mode is not supported".into());
+    }
+    if !dec.read_bool(156) {
+        if !dec.read_bool(163) {
+            Ok(IntraMode::Dc)
+        } else {
+            Ok(IntraMode::V)
+        }
+    } else if !dec.read_bool(128) {
+        Ok(IntraMode::H)
+    } else {
+        Ok(IntraMode::Tm)
+    }
+}
+
+fn decode_kf_uv_mode(dec: &mut BoolDecoder<'_>) -> IntraMode {
+    if !dec.read_bool(142) {
+        IntraMode::Dc
+    } else if !dec.read_bool(114) {
+        IntraMode::V
+    } else if !dec.read_bool(183) {
+        IntraMode::H
+    } else {
+        IntraMode::Tm
+    }
+}
+
+fn decode_extra_bits(dec: &mut BoolDecoder<'_>, probs: &[u8]) -> u32 {
+    let mut val = 0u32;
+    for &prob in probs {
+        val = (val << 1) | u32::from(dec.read_bool(prob));
+    }
+    val
+}
+
+fn decode_coeff_block(
+    dec: &mut BoolDecoder<'_>,
+    coeff_probs: &[[[[u8; 11]; 3]; 8]; 4],
+    plane_type: usize,
+    first_coeff: usize,
+    initial_ctx: usize,
+) -> ([i32; 16], u8) {
+    let mut qcoeffs = [0i32; 16];
+    let mut ctx = initial_ctx;
+    let mut prev_zero = false;
+    let mut has_nz = 0u8;
+
+    for pos in first_coeff..16 {
+        let probs = &coeff_probs[plane_type][COEFF_BANDS[pos]][ctx];
+        if !prev_zero && !dec.read_bool(probs[0]) {
+            break;
+        }
+        if !dec.read_bool(probs[1]) {
+            ctx = 0;
+            prev_zero = true;
+            continue;
+        }
+        let mag: u32 = if !dec.read_bool(probs[2]) {
+            ctx = 1;
+            1
+        } else {
+            ctx = 2;
+            if !dec.read_bool(probs[3]) {
+                if !dec.read_bool(probs[4]) {
+                    2
+                } else if !dec.read_bool(probs[5]) {
+                    3
+                } else {
+                    4
+                }
+            } else if !dec.read_bool(probs[6]) {
+                if !dec.read_bool(probs[7]) {
+                    5 + decode_extra_bits(dec, P_CAT1)
+                } else {
+                    7 + decode_extra_bits(dec, P_CAT2)
+                }
+            } else if !dec.read_bool(probs[8]) {
+                if !dec.read_bool(probs[9]) {
+                    11 + decode_extra_bits(dec, P_CAT3)
+                } else {
+                    19 + decode_extra_bits(dec, P_CAT4)
+                }
+            } else if !dec.read_bool(probs[10]) {
+                35 + decode_extra_bits(dec, P_CAT5)
+            } else {
+                67 + decode_extra_bits(dec, P_CAT6)
+            }
+        };
+        let sign = dec.read_flag();
+        qcoeffs[ZIGZAG[pos]] = if sign { -(mag as i32) } else { mag as i32 };
+        has_nz = 1;
+        prev_zero = false;
+    }
+
+    (qcoeffs, has_nz)
+}
+
+/// Decode a standalone RFC 6386 VP8 keyframe packet into 8-bit YUV420p planes.
+pub fn decode_vp8_keyframe(frame: &[u8]) -> Result<DecodedVp8Frame, String> {
+    if frame.len() < 10 {
+        return Err("VP8 frame is shorter than the 10-byte keyframe header".into());
+    }
+    let tag = u32::from(frame[0]) | (u32::from(frame[1]) << 8) | (u32::from(frame[2]) << 16);
+    let is_keyframe = (tag & 1) == 0;
+    if !is_keyframe {
+        return Err("VP8 frame is not a keyframe".into());
+    }
+    let part0_len = (tag >> 5) as usize;
+    if &frame[3..6] != &[0x9D, 0x01, 0x2A] {
+        return Err("VP8 keyframe start code 0x9D 0x01 0x2A is missing".into());
+    }
+    let raw_w = u16::from_le_bytes([frame[6], frame[7]]);
+    let raw_h = u16::from_le_bytes([frame[8], frame[9]]);
+    let width = usize::from(raw_w & 0x3FFF);
+    let height = usize::from(raw_h & 0x3FFF);
+    if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
+        return Err(format!("VP8 keyframe carries invalid dimensions {width}x{height}"));
+    }
+    let part0_end = 10usize
+        .checked_add(part0_len)
+        .ok_or("VP8 partition 0 length overflow")?;
+    if part0_end >= frame.len() {
+        return Err("VP8 frame ends before DCT token partition".into());
+    }
+    let mut p0 = BoolDecoder::new(&frame[10..part0_end])?;
+    let _color_space = p0.read_flag();
+    let _clamping_type = p0.read_flag();
+    let segmentation_enabled = p0.read_flag();
+    if segmentation_enabled {
+        return Err("VP8 segmented keyframes are not supported".into());
+    }
+    let _filter_type = p0.read_flag();
+    let _loop_filter_level = p0.read_literal(6);
+    let _sharpness_level = p0.read_literal(3);
+    let mode_ref_lf_delta = p0.read_flag();
+    if mode_ref_lf_delta && p0.read_flag() {
+        for _ in 0..4 {
+            if p0.read_flag() {
+                let _ = p0.read_signed_literal(6);
+            }
+        }
+        for _ in 0..4 {
+            if p0.read_flag() {
+                let _ = p0.read_signed_literal(6);
+            }
+        }
+    }
+    let log2_partitions = p0.read_literal(2);
+    if log2_partitions != 0 {
+        return Err("VP8 multi-partition DCT streams are not supported".into());
+    }
+    let y_ac_qi = p0.read_literal(7) as i32;
+    let y_dc_delta = if p0.read_flag() { p0.read_signed_literal(4) } else { 0 };
+    let y2_dc_delta = if p0.read_flag() { p0.read_signed_literal(4) } else { 0 };
+    let y2_ac_delta = if p0.read_flag() { p0.read_signed_literal(4) } else { 0 };
+    let uv_dc_delta = if p0.read_flag() { p0.read_signed_literal(4) } else { 0 };
+    let uv_ac_delta = if p0.read_flag() { p0.read_signed_literal(4) } else { 0 };
+    let _refresh_entropy_probs = p0.read_flag();
+
+    let mut coeff_probs = DEFAULT_COEFF_PROBS;
+    for (p_idx, plane) in COEFF_UPDATE_PROBS.iter().enumerate() {
+        for (b_idx, band) in plane.iter().enumerate() {
+            for (c_idx, ctx) in band.iter().enumerate() {
+                for (t_idx, &upd_prob) in ctx.iter().enumerate() {
+                    if p0.read_bool(upd_prob) {
+                        coeff_probs[p_idx][b_idx][c_idx][t_idx] = p0.read_literal(8) as u8;
+                    }
+                }
+            }
+        }
+    }
+    let mb_no_skip_coeff = p0.read_flag();
+    let prob_skip_false = if mb_no_skip_coeff {
+        p0.read_literal(8) as u8
+    } else {
+        0
+    };
+
+    let clamp_q = |delta: i32| -> usize { (y_ac_qi + delta).clamp(0, 127) as usize };
+    let _y1_dc_q = DC_QLOOKUP[clamp_q(y_dc_delta)];
+    let y1_ac_q = AC_QLOOKUP[clamp_q(0)];
+    let y2_dc_q = DC_QLOOKUP[clamp_q(y2_dc_delta)] * 2;
+    let y2_ac_q = (AC_QLOOKUP[clamp_q(y2_ac_delta)] * 155 / 100).max(8);
+    let uv_dc_q = DC_QLOOKUP[clamp_q(uv_dc_delta)].min(132);
+    let uv_ac_q = AC_QLOOKUP[clamp_q(uv_ac_delta)];
+
+    let mb_cols = width.div_ceil(16);
+    let mb_rows = height.div_ceil(16);
+    let coded_w = mb_cols * 16;
+    let coded_h = mb_rows * 16;
+    let coded_cw = mb_cols * 8;
+    let coded_ch = mb_rows * 8;
+
+    let mut rec_y = vec![128u8; coded_w * coded_h];
+    let mut rec_u = vec![128u8; coded_cw * coded_ch];
+    let mut rec_v = vec![128u8; coded_cw * coded_ch];
+
+    let mut p1 = BoolDecoder::new(&frame[part0_end..])?;
+    let mut above_y2 = vec![0u8; mb_cols];
+    let mut above_y = vec![0u8; mb_cols * 4];
+    let mut above_u = vec![0u8; mb_cols * 2];
+    let mut above_v = vec![0u8; mb_cols * 2];
+
+    for mb_y in 0..mb_rows {
+        let mut left_y2 = 0u8;
+        let mut left_y = [0u8; 4];
+        let mut left_u = [0u8; 2];
+        let mut left_v = [0u8; 2];
+        for mb_x in 0..mb_cols {
+            let skip = mb_no_skip_coeff && p0.read_bool(prob_skip_false);
+            let y_mode = decode_kf_y_mode(&mut p0)?;
+            let uv_mode = decode_kf_uv_mode(&mut p0);
+
+            let y0 = mb_y * 16;
+            let x0 = mb_x * 16;
+            let cy0 = mb_y * 8;
+            let cx0 = mb_x * 8;
+            let has_above = mb_y > 0;
+            let has_left = mb_x > 0;
+
+            let mut above_row_y = [127u8; 16];
+            if has_above {
+                above_row_y.copy_from_slice(&rec_y[(y0 - 1) * coded_w + x0..(y0 - 1) * coded_w + x0 + 16]);
+            }
+            let mut left_col_y = [129u8; 16];
+            if has_left {
+                for r in 0..16 {
+                    left_col_y[r] = rec_y[(y0 + r) * coded_w + (x0 - 1)];
+                }
+            }
+            let above_left_y = if !has_above {
+                127
+            } else if !has_left {
+                129
+            } else {
+                rec_y[(y0 - 1) * coded_w + (x0 - 1)]
+            };
+            let pred_y = predict_intra(y_mode, has_above, has_left, &above_row_y, &left_col_y, above_left_y);
+
+            let mut above_row_u = [127u8; 8];
+            let mut above_row_v = [127u8; 8];
+            if has_above {
+                above_row_u.copy_from_slice(&rec_u[(cy0 - 1) * coded_cw + cx0..(cy0 - 1) * coded_cw + cx0 + 8]);
+                above_row_v.copy_from_slice(&rec_v[(cy0 - 1) * coded_cw + cx0..(cy0 - 1) * coded_cw + cx0 + 8]);
+            }
+            let mut left_col_u = [129u8; 8];
+            let mut left_col_v = [129u8; 8];
+            if has_left {
+                for r in 0..8 {
+                    left_col_u[r] = rec_u[(cy0 + r) * coded_cw + (cx0 - 1)];
+                    left_col_v[r] = rec_v[(cy0 + r) * coded_cw + (cx0 - 1)];
+                }
+            }
+            let (above_left_u, above_left_v) = if !has_above {
+                (127, 127)
+            } else if !has_left {
+                (129, 129)
+            } else {
+                (
+                    rec_u[(cy0 - 1) * coded_cw + (cx0 - 1)],
+                    rec_v[(cy0 - 1) * coded_cw + (cx0 - 1)],
+                )
+            };
+            let pred_u = predict_intra(uv_mode, has_above, has_left, &above_row_u, &left_col_u, above_left_u);
+            let pred_v = predict_intra(uv_mode, has_above, has_left, &above_row_v, &left_col_v, above_left_v);
+
+            if skip {
+                above_y2[mb_x] = 0;
+                left_y2 = 0;
+                for bx in 0..4 { above_y[mb_x * 4 + bx] = 0; }
+                left_y = [0; 4];
+                for bx in 0..2 { above_u[mb_x * 2 + bx] = 0; above_v[mb_x * 2 + bx] = 0; }
+                left_u = [0; 2];
+                left_v = [0; 2];
+                for r in 0..16 {
+                    rec_y[(y0 + r) * coded_w + x0..(y0 + r) * coded_w + x0 + 16].copy_from_slice(&pred_y[r]);
+                }
+                for r in 0..8 {
+                    rec_u[(cy0 + r) * coded_cw + cx0..(cy0 + r) * coded_cw + cx0 + 8].copy_from_slice(&pred_u[r]);
+                    rec_v[(cy0 + r) * coded_cw + cx0..(cy0 + r) * coded_cw + cx0 + 8].copy_from_slice(&pred_v[r]);
+                }
+                continue;
+            }
+
+            let y2_ctx = usize::from(above_y2[mb_x] + left_y2);
+            let (y2_q, y2_nz) = decode_coeff_block(&mut p1, &coeff_probs, 1, 0, y2_ctx);
+            above_y2[mb_x] = y2_nz;
+            left_y2 = y2_nz;
+            let mut y2_dq = [0i32; 16];
+            y2_dq[0] = y2_q[0] * y2_dc_q;
+            for i in 1..16 {
+                y2_dq[i] = y2_q[i] * y2_ac_q;
+            }
+            let y2_rec_dc = iwht4x4(&y2_dq);
+
+            for by in 0..4 {
+                for bx in 0..4 {
+                    let idx = by * 4 + bx;
+                    let ctx = usize::from(above_y[mb_x * 4 + bx] + left_y[by]);
+                    let (y1_q, nz) = decode_coeff_block(&mut p1, &coeff_probs, 0, 1, ctx);
+                    above_y[mb_x * 4 + bx] = nz;
+                    left_y[by] = nz;
+                    let mut y1_dq = [0i32; 16];
+                    y1_dq[0] = y2_rec_dc[idx];
+                    for i in 1..16 {
+                        y1_dq[i] = y1_q[i] * y1_ac_q;
+                    }
+                    let residual = idct4x4(&y1_dq);
+                    for r in 0..4 {
+                        for c in 0..4 {
+                            let recon = (i32::from(pred_y[by * 4 + r][bx * 4 + c]) + residual[r * 4 + c])
+                                .clamp(0, 255) as u8;
+                            rec_y[(y0 + by * 4 + r) * coded_w + (x0 + bx * 4 + c)] = recon;
+                        }
+                    }
+                }
+            }
+
+            for (pred_c, rec_c, above_c, left_c) in [
+                (&pred_u, &mut rec_u, &mut above_u, &mut left_u),
+                (&pred_v, &mut rec_v, &mut above_v, &mut left_v),
+            ] {
+                for by in 0..2 {
+                    for bx in 0..2 {
+                        let ctx = usize::from(above_c[mb_x * 2 + bx] + left_c[by]);
+                        let (cq, nz) = decode_coeff_block(&mut p1, &coeff_probs, 2, 0, ctx);
+                        above_c[mb_x * 2 + bx] = nz;
+                        left_c[by] = nz;
+                        let mut cdq = [0i32; 16];
+                        cdq[0] = cq[0] * uv_dc_q;
+                        for i in 1..16 {
+                            cdq[i] = cq[i] * uv_ac_q;
+                        }
+                        let residual = idct4x4(&cdq);
+                        for r in 0..4 {
+                            for c in 0..4 {
+                                let recon = (i32::from(pred_c[by * 4 + r][bx * 4 + c]) + residual[r * 4 + c])
+                                    .clamp(0, 255) as u8;
+                                rec_c[(cy0 + by * 4 + r) * coded_cw + (cx0 + bx * 4 + c)] = recon;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let cw = width / 2;
+    let ch = height / 2;
+    let mut y_out = Vec::with_capacity(width * height);
+    for row in 0..height {
+        y_out.extend_from_slice(&rec_y[row * coded_w..row * coded_w + width]);
+    }
+    let mut u_out = Vec::with_capacity(cw * ch);
+    let mut v_out = Vec::with_capacity(cw * ch);
+    for row in 0..ch {
+        u_out.extend_from_slice(&rec_u[row * coded_cw..row * coded_cw + cw]);
+        v_out.extend_from_slice(&rec_v[row * coded_cw..row * coded_cw + cw]);
+    }
+    Ok(DecodedVp8Frame {
+        width,
+        height,
+        y: y_out,
+        u: u_out,
+        v: v_out,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1269,5 +1717,46 @@ mod tests {
         assert_eq!(&frame[3..6], &[0x9D, 0x01, 0x2A], "VP8 start code");
         assert_eq!(u16::from_le_bytes([frame[6], frame[7]]) & 0x3FFF, 128);
         assert_eq!(u16::from_le_bytes([frame[8], frame[9]]) & 0x3FFF, 96);
+    }
+
+    #[test]
+    fn vp8_keyframe_encode_and_decode_round_trips_luma_and_chroma() {
+        let width = 64usize;
+        let height = 32usize;
+        let mut enc = Vp8Encoder::new(width, height, 12, 1600);
+        let mut y = vec![0u8; width * height];
+        for row in 0..height {
+            for col in 0..width {
+                y[row * width + col] = if col < width / 2 { 64 } else { 196 };
+            }
+        }
+        let u = vec![96u8; (width / 2) * (height / 2)];
+        let v = vec![164u8; (width / 2) * (height / 2)];
+        let packet = enc.encode_keyframe(&y, &u, &v);
+        let decoded = decode_vp8_keyframe(&packet).expect("decode VP8 keyframe");
+        assert_eq!((decoded.width, decoded.height), (width, height));
+        assert_eq!(decoded.y.len(), width * height);
+        assert_eq!(decoded.u.len(), (width / 2) * (height / 2));
+        assert_eq!(decoded.v.len(), (width / 2) * (height / 2));
+
+        let mut left_sum = 0f64;
+        let mut right_sum = 0f64;
+        for row in 0..height {
+            for col in 0..width {
+                let sample = f64::from(decoded.y[row * width + col]);
+                if col < width / 2 {
+                    left_sum += sample;
+                } else {
+                    right_sum += sample;
+                }
+            }
+        }
+        let half = (width * height / 2) as f64;
+        assert!((left_sum / half - 64.0).abs() < 6.0, "left luma drifted");
+        assert!((right_sum / half - 196.0).abs() < 6.0, "right luma drifted");
+        let u_mean = decoded.u.iter().map(|&b| f64::from(b)).sum::<f64>() / decoded.u.len() as f64;
+        let v_mean = decoded.v.iter().map(|&b| f64::from(b)).sum::<f64>() / decoded.v.len() as f64;
+        assert!((u_mean - 96.0).abs() < 6.0, "U chroma drifted: {u_mean}");
+        assert!((v_mean - 164.0).abs() < 6.0, "V chroma drifted: {v_mean}");
     }
 }

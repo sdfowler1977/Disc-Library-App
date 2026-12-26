@@ -432,7 +432,7 @@ impl StudioState {
             let doc: V = serde_json::from_str(raw)
                 .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
             let (studio_widget, pad_widget) =
-                crate::dazzle_capture_studio_widgets::validate_persisted_document(&doc)
+                crate::capture_studio_widgets::validate_persisted_document(&doc)
                     .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
             settings.studio.fps = studio_widget.frame_rate();
             settings.basic.fps = studio_widget.frame_rate();
@@ -817,6 +817,7 @@ fn validate_studio_action_schema(action: &Action) -> R<()> {
             check_allowed_keys(&["transition"])?;
             let tr = require_non_empty("transition")?;
             if !has_template_placeholder(tr)
+                && !tr.eq_ignore_ascii_case("stinger")
                 && crate::scene_transitions::TransitionKind::parse(tr).is_none()
             {
                 return Err(format!(
@@ -2440,6 +2441,16 @@ impl Studio {
         transition_override: Option<&str>,
         duration_override: Option<u64>,
     ) -> R<V> {
+        self.scene_switch_with_request(target, transition_override, duration_override, None)
+    }
+
+    fn scene_switch_with_request(
+        &self,
+        target: &str,
+        transition_override: Option<&str>,
+        duration_override: Option<u64>,
+        extra: Option<&V>,
+    ) -> R<V> {
         let (result, event) = {
             let mut st = self.lock();
             let index = match target.parse::<usize>() {
@@ -2453,9 +2464,9 @@ impl Studio {
             let tr_kind = match transition_override {
                 Some(tr) => {
                     let lower = tr.to_ascii_lowercase();
-                    if crate::scene_transitions::TransitionKind::parse(&lower).is_none() {
+                    if lower != "stinger" && crate::scene_transitions::TransitionKind::parse(&lower).is_none() {
                         return Err(format!(
-                            "The transition '{tr}' is not one of the transitions the engine names: cut, cross_fade, fade, dissolve, swipe, wipe, slide, luma_wipe, fade_to_color, dip_to_black, dip_to_white or morph"
+                            "The transition '{tr}' is not one of the transitions the engine names: cut, cross_fade, fade, dissolve, swipe, wipe, slide, luma_wipe, fade_to_color, dip_to_black, dip_to_white, morph or stinger"
                         ));
                     }
                     st.transition = lower.clone();
@@ -2483,19 +2494,113 @@ impl Studio {
                     .unwrap_or(300)
                     .max(0) as u64
             });
+            let str_opt = |key: &str, setting: &str, fallback: &str| -> String {
+                extra
+                    .and_then(|v| v.get(key))
+                    .and_then(V::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        st.limits
+                            .get_text(setting)
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| fallback.to_owned())
+            };
+            let path_opt = |keys: &[&str], setting: &str| -> Option<String> {
+                for key in keys {
+                    if let Some(s) = extra
+                        .and_then(|v| v.get(*key))
+                        .and_then(V::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        return Some(s.to_owned());
+                    }
+                }
+                st.limits
+                    .get_text(setting)
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            };
+            let u64_opt = |key: &str, setting: &str| -> Option<u64> {
+                extra
+                    .and_then(|v| v.get(key))
+                    .and_then(V::as_u64)
+                    .or_else(|| {
+                        st.limits
+                            .get_int(setting)
+                            .ok()
+                            .filter(|&v| v > 0)
+                            .map(|v| v as u64)
+                    })
+            };
+            let easing = str_opt("easing", "video.transition_easing", "linear");
+            if crate::scene_transitions::Easing::parse(&easing).is_none() {
+                return Err(format!("Unknown live transition easing '{easing}'"));
+            }
+            let direction = str_opt("direction", "video.transition_direction", "right");
+            if crate::scene_transitions::Direction::parse(&direction).is_none() {
+                return Err(format!("Unknown live transition direction '{direction}'"));
+            }
+            let softness_px = u64_opt("softness_px", "video.transition_softness_px")
+                .map(|v| u32::try_from(v).map_err(|_| "softness_px overflow".to_string()))
+                .transpose()?;
+            let stinger_path = path_opt(&["stinger", "stinger_path"], "video.transition_stinger_path");
+            let matte_kind = str_opt("matte", "video.transition_matte_kind", "none");
+            if !matches!(
+                matte_kind.as_str(),
+                "none" | "ramp" | "pattern" | "animated" | "side_by_side" | "stacked"
+            ) {
+                return Err(format!("Unknown live track matte '{matte_kind}'"));
+            }
+            let matte_path = path_opt(&["matte_clip", "matte_path"], "video.transition_matte_path");
+            let matte_mode = str_opt("matte_mode", "video.transition_matte_mode", "luma");
+            if crate::scene_transitions::TrackMatteMode::parse(&matte_mode).is_none() {
+                return Err(format!("Unknown live track matte mode '{matte_mode}'"));
+            }
+            let matte_invert = extra
+                .and_then(|v| v.get("matte_invert"))
+                .and_then(V::as_bool)
+                .unwrap_or_else(|| st.limits.get_bool("video.transition_matte_invert").unwrap_or(false));
+            let stinger_point_ms = u64_opt("stinger_point_ms", "video.transition_stinger_point_ms");
+            let stinger_fade_in_ms = u64_opt("stinger_fade_in_ms", "video.transition_stinger_fade_in_ms");
+            let stinger_fade_out_ms = u64_opt("stinger_fade_out_ms", "video.transition_stinger_fade_out_ms");
+
+            let req = crate::screen_capture::studio::recorder::LiveTransitionRequest {
+                kind: tr_kind.clone(),
+                duration_ms: tr_dur,
+                easing: easing.clone(),
+                direction: direction.clone(),
+                softness_px,
+                stinger_path: stinger_path.clone(),
+                stinger_point_ms,
+                stinger_fade_in_ms,
+                stinger_fade_out_ms,
+                matte_kind: matte_kind.clone(),
+                matte_path: matte_path.clone(),
+                matte_mode: matte_mode.clone(),
+                matte_invert,
+            };
+            let effective_dur = if tr_kind == "stinger" || matches!(matte_kind.as_str(), "pattern" | "animated") {
+                req.into_spec()?.effective_duration_ms()
+            } else {
+                tr_dur
+            };
+
             st.scenes.active = index;
             let name = st.scenes.scenes[index].name.clone();
             {
                 let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
                 ctrl.scene = Some(name.clone());
-                ctrl.pending_transition = Some((tr_kind.clone(), tr_dur));
+                ctrl.pending_transition = Some(req);
             }
             st.scenes.save()?;
             crate::output_projector::notify_live_refresh();
             let event = self.log(
                 &mut st,
                 "scene_switched",
-                &format!("index={index} name={name} transition={tr_kind} duration_ms={tr_dur}"),
+                &format!("index={index} name={name} transition={tr_kind} duration_ms={effective_dur}"),
             );
             (
                 json!({
@@ -2503,7 +2608,11 @@ impl Studio {
                     "name": name,
                     "count": st.scenes.scenes.len(),
                     "transition": tr_kind,
-                    "duration_ms": tr_dur,
+                    "duration_ms": effective_dur,
+                    "easing": easing,
+                    "matte": matte_kind,
+                    "stinger": stinger_path,
+                    "matte_clip": matte_path,
                 }),
                 event,
             )
@@ -3849,10 +3958,10 @@ impl Studio {
         Ok(json!({"events": events, "count": st.events.len(), "next_seq": st.next_seq}))
     }
 
-    fn live_runtime_state(&self) -> crate::dazzle_capture_studio_widgets::LiveRuntimeState {
+    fn live_runtime_state(&self) -> crate::capture_studio_widgets::LiveRuntimeState {
         let st = self.lock();
         let window = st.replay.lock().unwrap_or_else(|p| p.into_inner()).inspect();
-        crate::dazzle_capture_studio_widgets::LiveRuntimeState {
+        crate::capture_studio_widgets::LiveRuntimeState {
             recording: st.capture.is_some(),
             streaming: st.stream.is_some(),
             retained_packets: window.packet_count as u64,
@@ -3903,7 +4012,7 @@ impl Studio {
                             if let Some(cs) = doc
                                 .get_mut("state")
                                 .and_then(|s| {
-                                    s.get_mut(crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
+                                    s.get_mut(crate::capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
                                 })
                                 .and_then(V::as_object_mut)
                             {
@@ -4013,9 +4122,11 @@ impl Studio {
     }
 
     fn select_transition(&self, transition: &str) -> R<V> {
-        if crate::scene_transitions::TransitionKind::parse(transition).is_none() {
+        if !transition.eq_ignore_ascii_case("stinger")
+            && crate::scene_transitions::TransitionKind::parse(transition).is_none()
+        {
             return Err(format!(
-                "The transition '{transition}' is not one of the transitions the engine names: cut, cross_fade, fade, dissolve, swipe, wipe, slide, luma_wipe, fade_to_color, dip_to_black, dip_to_white or morph"
+                "The transition '{transition}' is not one of the transitions the engine names: cut, cross_fade, fade, dissolve, swipe, wipe, slide, luma_wipe, fade_to_color, dip_to_black, dip_to_white, morph or stinger"
             ));
         }
         let mut st = self.lock();
@@ -4103,7 +4214,7 @@ impl Studio {
 
     fn apply_widget_settings(
         &self,
-        studio: &crate::dazzle_capture_studio_widgets::CaptureStudioState,
+        studio: &crate::capture_studio_widgets::CaptureStudioState,
     ) -> R<()> {
         self.refresh_settings()?;
         self.set_mode(&studio.mode().label().to_ascii_lowercase())?;
@@ -4123,7 +4234,7 @@ impl Studio {
         let state = result
             .get("state")
             .and_then(|state| {
-                state.get(crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
+                state.get(crate::capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
             })
             .cloned()
             .unwrap_or(V::Null);
@@ -4645,7 +4756,7 @@ impl State {
     }
     pub(crate) fn studio_apply_widget_settings(
         &self,
-        studio: &crate::dazzle_capture_studio_widgets::CaptureStudioState,
+        studio: &crate::capture_studio_widgets::CaptureStudioState,
     ) -> R<()> {
         self.shared.studio.apply_widget_settings(studio)
     }
@@ -4867,7 +4978,7 @@ impl State {
         // The serve bridge answers widget commands against the shipped widget
         // documents, so the declarations are proven to match the binding before
         // the server takes a single command.
-        crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
+        crate::capture_studio_widgets::validate_shipped_declarations()
             .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
         crate::dazzle_studio_shell::validate_shipped_studio_shell()
             .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
@@ -5325,7 +5436,7 @@ impl Desktop {
 
     fn build_tools(&self, include_discovered_devices: bool) -> Vec<V> {
         let transition_spec = format!(
-            "scene transition?:{} duration_ms?:n",
+            "scene transition?:{} duration_ms?:n easing?:linear|ease_in|ease_out|ease_in_out direction?:right|left|down|up softness_px?:n stinger? stinger_point_ms?:n stinger_fade_in_ms?:n stinger_fade_out_ms?:n matte?:none|ramp|pattern|animated|side_by_side|stacked matte_clip? matte_mode?:luma|alpha matte_invert?:b",
             crate::settings_registry::LIVE_TRANSITIONS.join("|")
         );
         let discovered = include_discovered_devices.then(device_ids);
@@ -5906,6 +6017,38 @@ impl Desktop {
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == "radio_podcast" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": crate::radio_podcast::ACTIONS},
+                    "url": {"type": "string"},
+                    "stations": {"type": "array", "items": {"type": "string"}},
+                    "station_name": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "output_format": {"type": "string", "enum": crate::radio_podcast::OUTPUT_FORMAT_CHOICES},
+                    "bitrate_kbps": {"type": "integer", "minimum": 32, "maximum": 510},
+                    "write_tags": {"type": "boolean"},
+                    "skip_duplicates": {"type": "boolean"},
+                    "artist_filter": {"type": "string"},
+                    "title_filter": {"type": "string"},
+                    "genre_filter": {"type": "string"},
+                    "max_tracks": {"type": "integer", "minimum": 1},
+                    "max_bytes": {"type": "integer", "minimum": 1024},
+                    "max_duration_seconds": {"type": "integer", "minimum": 1},
+                    "timeout_ms": {"type": "integer", "minimum": 500},
+                    "plan_id": {"type": "string"},
+                    "name": {"type": "string"},
+                    "feed_url": {"type": "string"},
+                    "subscription_id": {"type": "string"},
+                    "guid": {"type": "string"},
+                    "episode_index": {"type": "integer", "minimum": 0},
+                    "enclosure_url": {"type": "string"},
+                    "max_episodes": {"type": "integer", "minimum": 1},
+                    "sync_all": {"type": "boolean"},
+                    "overwrite": {"type": "boolean"},
+                    "catalog_path": {"type": "string"}
+                });
             } else if name == "audio_track_splitter" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -6453,7 +6596,7 @@ impl App for Desktop {
                 let merged = crate::engine_cli::operation_input(k, &input, false)?;
                 let live = self.studio.live_runtime_state();
                 let playbooks = self.studio.playbook_stems();
-                let mut result = crate::dazzle_capture_studio_widgets::operation_with_live(
+                let mut result = crate::capture_studio_widgets::operation_with_live(
                     &merged,
                     live,
                     &playbooks,
@@ -6462,7 +6605,7 @@ impl App for Desktop {
                 let after = self.studio.live_runtime_state();
                 // Rebuild tallies against actual post-apply live studio state.
                 if let Ok((mut studio_state, mut pad_state)) =
-                    crate::dazzle_capture_studio_widgets::states_from_document(&result)
+                    crate::capture_studio_widgets::states_from_document(&result)
                 {
                     studio_state.sync_live_state(
                         after.recording,
@@ -6470,13 +6613,13 @@ impl App for Desktop {
                         after.retained_packets,
                         after.retained_bytes,
                     );
-                    crate::dazzle_capture_studio_widgets::sync_tallies(
+                    crate::capture_studio_widgets::sync_tallies(
                         &studio_state,
                         &mut pad_state,
                     );
                     result["state"] = json!({
-                        crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_WIDGET: studio_state.to_state(),
-                        crate::dazzle_capture_studio_widgets::STREAM_DECK_PAD_WIDGET: pad_state.to_state(),
+                        crate::capture_studio_widgets::CAPTURE_STUDIO_WIDGET: studio_state.to_state(),
+                        crate::capture_studio_widgets::STREAM_DECK_PAD_WIDGET: pad_state.to_state(),
                     });
                 }
                 result["live"] = json!({
@@ -7048,10 +7191,11 @@ impl App for Desktop {
                 }
                 Ok(result)
             },
-            "scene_switch" | "studio_transition" => self.studio.scene_switch_with_transition(
+            "scene_switch" | "studio_transition" => self.studio.scene_switch_with_request(
                 field(x, "scene")?,
                 x["transition"].as_str().filter(|v| !v.is_empty()),
                 x["duration_ms"].as_u64(),
+                Some(x),
             ),
             "scene_new" => self.studio.scene_new(
                 field(x, "name")?,

@@ -30,11 +30,13 @@ use crate::crash_safe_mp4::{self, Sample as FragSample, Summary as FragSummary, 
 use crate::media_pipeline::{
     aac::{AacEncoder, AacPcmStream},
     ac3,
-    color::{rgb24_to_yuv420p, rgb24_to_yuv420p_bt2020, rgb24_to_yuv420p_bt709},
+    color::{
+        rgb24_to_yuv420p, rgb24_to_yuv420p_bt2020, rgb24_to_yuv420p_bt709, rgba16_to_yuv420p,
+    },
     compute::ComputeTopology,
     h264::{
         EncoderPreference as H264Pref, EnhancementMode, H264EncoderConfig, RateControlMode,
-        RealH264Encoder, TextureCleanup,
+        RealH264Encoder, TextureCleanup, TwoPassRatePlan,
     },
     mp4::{AudioTrackSpec, Mp4Writer, SubtitleTrackSpec},
     types::{MarkerKind, MarkerSpan, MediaTags, MemoryPolicy},
@@ -258,6 +260,20 @@ pub struct ContainerEncodeOptions {
     pub full_range: bool,
     pub par: (u32, u32),
     pub memory_budget_mb: u64,
+    pub two_pass_plan: Option<TwoPassRatePlan>,
+}
+
+/// Measured bitrate and pass telemetry from a finished [`ContainerMediaSink`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContainerEncodeStats {
+    pub rate_control: String,
+    pub multipass: String,
+    pub target_bitrate_kbps: u32,
+    pub max_bitrate_kbps: Option<u32>,
+    pub average_bitrate_kbps: u32,
+    pub peak_bitrate_kbps: u32,
+    pub passes_executed: u8,
+    pub pass1_frames: usize,
 }
 
 impl ContainerEncodeOptions {
@@ -315,6 +331,7 @@ impl ContainerEncodeOptions {
             full_range: false,
             par: (1, 1),
             memory_budget_mb: 0,
+            two_pass_plan: None,
         }
     }
 
@@ -1430,8 +1447,11 @@ impl ContainerMediaSink {
                     hcfg.use_cabac = !options.profile.eq_ignore_ascii_case("baseline");
                     hcfg.rate_control = match options.rate_control.to_ascii_lowercase().as_str() {
                         "cbr" => RateControlMode::Cbr,
-                        "cqp" | "crf" => RateControlMode::Cqp {
+                        "cqp" => RateControlMode::Cqp {
                             qp: options.qp_crf.clamp(0, 51),
+                        },
+                        "crf" => RateControlMode::Crf {
+                            crf: options.qp_crf.clamp(0, 51),
                         },
                         "lossless" => {
                             hcfg.qp_min = 0;
@@ -1456,7 +1476,11 @@ impl ContainerMediaSink {
                             }
                         }
                     }
-                    if matches!(options.multipass.as_str(), "quarter_res" | "full_res") {
+                    if matches!(
+                        options.multipass.to_ascii_lowercase().as_str(),
+                        "quarter_res" | "full_res" | "two_pass" | "2pass"
+                    ) || options.two_pass_plan.is_some()
+                    {
                         hcfg.max_ref_frames = hcfg.max_ref_frames.max(2);
                         hcfg.enhancement_mode = EnhancementMode::Adaptive;
                     }
@@ -1469,7 +1493,11 @@ impl ContainerMediaSink {
                         hcfg.full_range = options.full_range;
                     }
                     hcfg.encoder_preference = H264Pref::PreferHardware;
-                    VideoCoder::H264(RealH264Encoder::with_config(hcfg))
+                    let mut enc = RealH264Encoder::with_config(hcfg);
+                    if let Some(plan) = options.two_pass_plan.clone() {
+                        enc.set_two_pass_plan(plan);
+                    }
+                    VideoCoder::H264(enc)
                 }
                 RecordingVideoCodec::Hevc => {
                     VideoCoder::Hevc(HevcIntraEncoder::new(options.width, options.height, options.fps))
@@ -2204,6 +2232,31 @@ impl ContainerMediaSink {
         self.write_video_sample_to_backend(&sample_bytes, keyframe, seg_pts_us, self.options.fps.1)
     }
 
+    /// Encode and mux one 16-bit RGBA frame directly into planar YUV420p without
+    /// intermediate 8-bit RGB24 quantization, preserving 16-bit precision end-to-end.
+    pub fn push_rgba16(&mut self, rgba16: &[u16]) -> R<()> {
+        let pixels = self
+            .options
+            .width
+            .checked_mul(self.options.height)
+            .ok_or("Picture dimensions overflow")?;
+        if rgba16.len() != pixels.checked_mul(4).ok_or("Picture dimensions overflow")? {
+            return Err(format!(
+                "Picture has invalid RGBA16 sample length {} (expected {})",
+                rgba16.len(),
+                pixels * 4
+            ));
+        }
+        let (y, u, v) = rgba16_to_yuv420p(
+            rgba16,
+            self.options.width,
+            self.options.height,
+            self.options.matrix_coefficients,
+            self.options.full_range,
+        )?;
+        self.push_yuv420p(&y, &u, &v)
+    }
+
     /// Encode and mux one top-down BGRA8888 frame (`width * height * 4` bytes).
     pub fn push_bgra(&mut self, bgra: &[u8]) -> R<()> {
         let pixels = self
@@ -2835,7 +2888,12 @@ impl ContainerMediaSink {
         Ok(())
     }
 
-    pub fn finish(mut self) -> R<()> {
+    pub fn finish(self) -> R<()> {
+        self.finish_with_stats().map(|_| ())
+    }
+
+    /// Finalize the output container and return measured bitrate and pass statistics.
+    pub fn finish_with_stats(mut self) -> R<ContainerEncodeStats> {
         if self.frame_index == 0 {
             return Err("The movie contains no pictures".into());
         }
@@ -2880,6 +2938,33 @@ impl ContainerMediaSink {
                 / u128::from(self.options.fps.0.max(1))) as f64
         };
 
+        let stats = match &self.video_coder {
+            VideoCoder::H264(enc) => ContainerEncodeStats {
+                rate_control: self.options.rate_control.clone(),
+                multipass: self.options.multipass.clone(),
+                target_bitrate_kbps: self.options.video_bitrate_kbps,
+                max_bitrate_kbps: self.options.max_bitrate_kbps,
+                average_bitrate_kbps: enc.rate_ctrl.average_bitrate_kbps(),
+                peak_bitrate_kbps: enc.rate_ctrl.peak_bitrate_kbps(),
+                passes_executed: enc.rate_ctrl.passes_executed(),
+                pass1_frames: enc.rate_ctrl.pass1_frames(),
+            },
+            _ => ContainerEncodeStats {
+                rate_control: self.options.rate_control.clone(),
+                multipass: self.options.multipass.clone(),
+                target_bitrate_kbps: self.options.video_bitrate_kbps,
+                max_bitrate_kbps: self.options.max_bitrate_kbps,
+                average_bitrate_kbps: self.options.video_bitrate_kbps,
+                peak_bitrate_kbps: self.options.video_bitrate_kbps,
+                passes_executed: if self.options.two_pass_plan.is_some() { 2 } else { 1 },
+                pass1_frames: self
+                    .options
+                    .two_pass_plan
+                    .as_ref()
+                    .map_or(0, |p| p.stats.len()),
+            },
+        };
+
         let mut backend = self.backend.take().ok_or("Recording already finished")?;
         if !self.options.cfr && !self.vfr_durations.is_empty() {
             if let MuxBackend::StandardMp4(ref mut writer, _, _, _) = backend {
@@ -2890,7 +2975,8 @@ impl ContainerMediaSink {
             self.abort_marker_session();
             return Err(err);
         }
-        self.close_marker_session()
+        self.close_marker_session()?;
+        Ok(stats)
     }
 
     /// Give the last segment of the recording its chapters, close its journal,

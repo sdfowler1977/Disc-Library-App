@@ -875,6 +875,10 @@ pub(crate) fn read_matroska_picture_only(path: &Path) -> Result<Clip, String> {
     read_matroska_with_sound(path, false)
 }
 
+pub(crate) fn read_matroska_audio_only(path: &Path) -> Result<Vec<Soundtrack>, String> {
+    Ok(read_matroska(path)?.audio)
+}
+
 fn read_matroska_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     let mut tracks = Vec::new();

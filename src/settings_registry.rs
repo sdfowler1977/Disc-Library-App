@@ -3737,6 +3737,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
     ),
     (
+        "radio_podcast",
+        "Internet radio ICY capture, wishlist recording plans, and RSS/Atom podcast subscriptions (capture_radio, plan_add, plan_list, plan_remove, plan_run, podcast_subscribe, podcast_unsubscribe, podcast_list, podcast_refresh, podcast_episodes, podcast_download, status)",
+        r#"{"output_format":"source","bitrate_kbps":192,"write_tags":true,"skip_duplicates":true}"#,
+    ),
+    (
         "crash_safe_recover",
         "Crash-safe MP4 recovery (finish the interrupted hybrid recordings at a path, then report what each holds)",
         r#"{}"#,
@@ -3803,10 +3808,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Live transitions use a name alone. File-backed stingers also require a clip.
+/// Live transitions supported by Studio Mode, Capture Studio, and live RPC switching,
+/// including OBS-compatible video stingers and animated track-matte stingers.
 pub const LIVE_TRANSITIONS: &[&str] = &[
     "cut", "cross_fade", "fade", "dissolve", "swipe", "wipe", "slide", "luma_wipe",
-    "fade_to_color", "dip_to_black", "dip_to_white", "morph",
+    "fade_to_color", "dip_to_black", "dip_to_white", "morph", "stinger",
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -3847,6 +3853,36 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Bool,
         Unit::None,
         SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "video.transition_stinger_path",
+        "Default live stinger video clip path",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "video.transition_matte_path",
+        "Default live animated/pattern track-matte clip path",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "video.transition_matte_invert",
+        "Invert live track-matte mask polarity",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
         Rule::Boolean,
         BOTH_MODES,
         2,
@@ -4488,7 +4524,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.rate_control",
             "Video rate control",
             "vbr",
-            &["cbr", "vbr", "cqp", "crf", "lossless", "abr"],
+            &["cbr", "vbr", "vbr_1pass", "vbr_2pass", "cqp", "crf", "lossless", "abr"],
         ),
         (
             "output.encoder_preset",
@@ -4506,7 +4542,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.multipass",
             "Multipass encoding mode",
             "single",
-            &["single", "quarter_res", "full_res"],
+            &["single", "quarter_res", "full_res", "two_pass"],
         ),
         (
             "output.split_mode",
@@ -4591,6 +4627,30 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "Default scene transition",
             "fade",
             LIVE_TRANSITIONS,
+        ),
+        (
+            "video.transition_easing",
+            "Default live transition easing curve",
+            "linear",
+            &["linear", "ease_in", "ease_out", "ease_in_out"],
+        ),
+        (
+            "video.transition_direction",
+            "Default live wipe/slide transition direction",
+            "right",
+            &["right", "left", "down", "up"],
+        ),
+        (
+            "video.transition_matte_kind",
+            "Default live track-matte stinger mode",
+            "none",
+            &["none", "ramp", "pattern", "animated", "side_by_side", "stacked"],
+        ),
+        (
+            "video.transition_matte_mode",
+            "Default live track-matte mask channel",
+            "luma",
+            &["luma", "alpha"],
         ),
         (
             "hotkeys.focus_behavior",
@@ -4883,6 +4943,10 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("video.sdr_white_nits", "SDR reference white level", 300, Unit::Nits, Rule::Positive),
         ("video.hdr_nominal_peak_nits", "HDR nominal peak luminance", 1000, Unit::Nits, Rule::Positive),
         ("video.transition_duration_ms", "Scene transition duration", 300, Unit::Milliseconds, Rule::NonNegative),
+        ("video.transition_softness_px", "Live transition edge softness", 0, Unit::Pixels, Rule::NonNegative),
+        ("video.transition_stinger_point_ms", "Live stinger transition point (zero auto)", 0, Unit::Milliseconds, Rule::NonNegative),
+        ("video.transition_stinger_fade_in_ms", "Live stinger clip fade-in", 0, Unit::Milliseconds, Rule::NonNegative),
+        ("video.transition_stinger_fade_out_ms", "Live stinger clip fade-out", 0, Unit::Milliseconds, Rule::NonNegative),
         ("disc.optical_read_retries", "Optical sector read retries", 4, Unit::Count, Rule::NonNegative),
         ("disc.drive_speed_limit", "Optical drive speed limit (zero auto)", 0, Unit::Count, Rule::NonNegative),
         ("vhs.chroma_shift_x", "Analog chroma horizontal shift", 0, Unit::Pixels, Rule::AnyInt),

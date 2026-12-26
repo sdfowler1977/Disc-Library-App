@@ -4,9 +4,9 @@
 //! the uncapped rate controls, the live record, stream and replay-save state,
 //! the configurable macro grid, the tally, the playbook and the instant clip.
 
-use disc_library::dazzle_capture_studio_widgets;
+use disc_library::capture_studio_widgets;
 
-use dazzle_capture_studio_widgets::{
+use capture_studio_widgets::{
     canonical_digest, classes_for, forbidden_label, validate_declaration, version_number,
     well_formed_stable_id, BindingError, CaptureStudioState, PadCommandOutcome, ProductMode,
     SceneTransition, SourceEntry, SourceKind, StudioCommandOutcome, StreamDeckPadState, TallyState,
@@ -75,7 +75,7 @@ fn sorted_strings(value: Option<&Value>) -> Vec<String> {
 
 #[test]
 fn capture_studio_declaration_validates_against_the_binding() {
-    let document = dazzle_capture_studio_widgets::capture_studio_declaration()
+    let document = capture_studio_widgets::capture_studio_declaration()
         .expect("the capture studio declaration validates");
     assert_eq!(
         document.get("id").and_then(|v| v.as_str()),
@@ -96,7 +96,7 @@ fn capture_studio_declaration_validates_against_the_binding() {
 
 #[test]
 fn stream_deck_pad_declaration_validates_against_the_binding() {
-    let document = dazzle_capture_studio_widgets::stream_deck_pad_declaration()
+    let document = capture_studio_widgets::stream_deck_pad_declaration()
         .expect("the macro pad declaration validates");
     assert_eq!(
         document.get("id").and_then(|v| v.as_str()),
@@ -1362,7 +1362,35 @@ fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
         "media output is empty: {}",
         path.display()
     );
-    let probe = std::process::Command::new("ffprobe")
+    // Pure-Rust in-process ISO BMFF + H.264 decode verification (always runs, R1).
+    {
+        let tracks = disc_library::media_pipeline::mp4::read_tracks(path)
+            .unwrap_or_else(|e| panic!("pure-Rust MP4 track read failed on {}: {e}", path.display()));
+        let video = tracks
+            .iter()
+            .find(|t| t.is_video())
+            .unwrap_or_else(|| panic!("no video track in {}", path.display()));
+        assert!(
+            video.width > 0 && video.height > 0 && !video.sizes.is_empty(),
+            "invalid video track in {}: {}x{}, {} frames",
+            path.display(),
+            video.width,
+            video.height,
+            video.sizes.len()
+        );
+        let mut decoder =
+            disc_library::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.avcc_record)
+                .unwrap_or_else(|e| panic!("H.264 decoder init failed on {}: {e}", path.display()));
+        let mut file = std::fs::File::open(path).expect("open saved clip");
+        let sample = disc_library::media_pipeline::mp4::read_sample(&mut file, video, 0)
+            .expect("read first video sample");
+        let frame = decoder
+            .decode_avcc_sample(&sample)
+            .unwrap_or_else(|e| panic!("H.264 decode failed on {}: {e}", path.display()));
+        assert_eq!(frame.width, video.width as usize);
+        assert_eq!(frame.height, video.height as usize);
+    }
+    if let Ok(probe) = std::process::Command::new("ffprobe")
         .args([
             "-v",
             "error",
@@ -1373,35 +1401,37 @@ fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
         ])
         .arg(path)
         .output()
-        .expect("ffprobe must be installed to verify media output");
-    assert!(
-        probe.status.success(),
-        "ffprobe failed on {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&probe.stderr)
-    );
-    let info: Value = serde_json::from_slice(&probe.stdout).expect("ffprobe JSON");
-    let streams = info["streams"].as_array().expect("streams array");
-    let video = streams
-        .iter()
-        .find(|s| s["codec_type"] == "video")
-        .unwrap_or_else(|| panic!("no video stream in {}: {info}", path.display()));
-    assert!(
-        video["width"].as_u64().unwrap_or(0) > 0 && video["height"].as_u64().unwrap_or(0) > 0,
-        "invalid video dimensions: {video}"
-    );
-    let decode = std::process::Command::new("ffmpeg")
+    {
+        assert!(
+            probe.status.success(),
+            "ffprobe failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let info: Value = serde_json::from_slice(&probe.stdout).expect("ffprobe JSON");
+        let streams = info["streams"].as_array().expect("streams array");
+        let video = streams
+            .iter()
+            .find(|s| s["codec_type"] == "video")
+            .unwrap_or_else(|| panic!("no video stream in {}: {info}", path.display()));
+        assert!(
+            video["width"].as_u64().unwrap_or(0) > 0 && video["height"].as_u64().unwrap_or(0) > 0,
+            "invalid video dimensions: {video}"
+        );
+    }
+    if let Ok(decode) = std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(path)
         .args(["-f", "null", "-"])
         .output()
-        .expect("ffmpeg must be installed to decode-verify media output");
-    assert!(
-        decode.status.success(),
-        "ffmpeg decode failed on {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&decode.stderr)
-    );
+    {
+        assert!(
+            decode.status.success(),
+            "ffmpeg decode failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&decode.stderr)
+        );
+    }
 }
 
 fn start_serve_process(
@@ -2133,7 +2163,7 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
     let empty_cwd = root.join("empty-widgets");
     std::fs::create_dir_all(empty_cwd.join("design").join("widgets")).unwrap();
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[empty_cwd.clone(), manifest.clone()],
             CAPTURE_STUDIO_DOCUMENT_PATH,
         ),
@@ -2152,7 +2182,7 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
     )
     .unwrap();
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[incomplete_pad.clone(), manifest.clone()],
             STREAM_DECK_PAD_DOCUMENT_PATH,
         ),
@@ -2177,7 +2207,7 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
     std::fs::create_dir_all(file_cwd.join("design")).unwrap();
     std::fs::write(file_cwd.join("design").join("widgets"), "not-a-directory").unwrap();
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[file_cwd.clone(), manifest.clone()],
             CAPTURE_STUDIO_DOCUMENT_PATH,
         ),
@@ -2197,7 +2227,7 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
         )
         .unwrap();
         assert_eq!(
-            dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+            capture_studio_widgets::resolve_widget_document_path_in(
                 &[broken_link_cwd.clone(), manifest.clone()],
                 CAPTURE_STUDIO_DOCUMENT_PATH,
             ),
@@ -2217,7 +2247,7 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
     std::fs::copy(bin, &standalone_bin).unwrap();
     assert_all_entrypoints_fail(&standalone_bin, &empty_cwd, "standalone-empty-cwd");
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[standalone_dir, clean_cwd],
             CAPTURE_STUDIO_DOCUMENT_PATH,
         ),

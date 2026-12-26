@@ -1041,6 +1041,39 @@ pub fn deformable_align_gpu(
     }
 }
 
+/// Blend two 16-bit RGBA images on a verified GPU at full float32 precision
+/// (`out[i] = round(clamp(a[i] + (b[i] - a[i]) * weights[i / 4], 0, 65535))`).
+///
+/// - Windows (x64 & ARM64): DirectML float32 graph (NVIDIA, AMD, Intel, Adreno)
+/// - Linux (x86_64/ARM64): CUDA PTX float32 FMA kernel
+///
+/// Returns `(blended_rgba16, device_id)` on actual verified GPU execution.
+pub fn blend_rgba16_gpu(
+    a: &[u16],
+    b: &[u16],
+    weights: &[f32],
+) -> Result<(Vec<u16>, String), String> {
+    if a.len() != b.len() || a.is_empty() || a.len() % 4 != 0 || weights.len() != a.len() / 4 {
+        return Err("GPU blend buffer lengths do not match".into());
+    }
+    if weights.iter().any(|w| !w.is_finite()) {
+        return Err("GPU blend weights contain non-finite values".into());
+    }
+    #[cfg(windows)]
+    {
+        execution::blend_rgba16(a, b, weights)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        driver::blend_rgba16(a, b, weights)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (a, b, weights);
+        Err("no supported GPU blend execution path on this platform".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1561,3 +1561,120 @@ pub(super) fn deformable_align(
     }
     res
 }
+
+const BLEND_RGBA_F32_PTX: &str = r#".version 6.0
+.target sm_50
+.address_size 64
+.visible .entry blend_rgba_f32(
+    .param .u64 a_ptr,
+    .param .u64 b_ptr,
+    .param .u64 w_ptr,
+    .param .u64 out_ptr,
+    .param .u32 elems
+) {
+.reg .pred %p1;
+.reg .u32 %r<6>;
+.reg .u64 %rd<10>;
+.reg .f32 %f<5>;
+ld.param.u64 %rd1,[a_ptr]; ld.param.u64 %rd2,[b_ptr];
+ld.param.u64 %rd3,[w_ptr]; ld.param.u64 %rd4,[out_ptr];
+ld.param.u32 %r1,[elems];
+mov.u32 %r2,%ctaid.x; shl.b32 %r2,%r2,8; mov.u32 %r3,%tid.x; add.u32 %r2,%r2,%r3;
+setp.ge.u32 %p1,%r2,%r1; @%p1 bra done;
+shr.u32 %r4,%r2,2;
+mul.wide.u32 %rd5,%r2,4;
+mul.wide.u32 %rd6,%r4,4;
+add.u64 %rd7,%rd1,%rd5; ld.global.f32 %f1,[%rd7];
+add.u64 %rd8,%rd2,%rd5; ld.global.f32 %f2,[%rd8];
+add.u64 %rd9,%rd3,%rd6; ld.global.f32 %f3,[%rd9];
+sub.f32 %f4,%f2,%f1;
+fma.rn.f32 %f4,%f4,%f3,%f1;
+add.u64 %rd7,%rd4,%rd5; st.global.f32 [%rd7],%f4;
+done: ret;
+}
+"#;
+
+pub(super) fn blend_rgba16(
+    a: &[u16],
+    b: &[u16],
+    weights: &[f32],
+) -> Result<(Vec<u16>, String), String> {
+    if a.len() != b.len() || a.is_empty() || a.len() % 4 != 0 || weights.len() != a.len() / 4 {
+        return Err("CUDA blend buffer lengths do not match".into());
+    }
+    let api = Api::open()?;
+    let devices = verified_devices(&api)?;
+    let a_f32: Vec<f32> = a.iter().map(|&v| f32::from(v)).collect();
+    let b_f32: Vec<f32> = b.iter().map(|&v| f32::from(v)).collect();
+    let device = select_device(&api, devices, &a_f32, weights.len(), 4)?;
+    let device_id = device_info(&api, device)
+        .map(|info| format!("gpu:{}", info.id))
+        .unwrap_or_else(|_| format!("gpu:{device}"));
+    let mut elems = u32::try_from(a_f32.len()).map_err(|_| "CUDA blend elements overflow")?;
+    let rgba_bytes = a_f32.len().checked_mul(4).ok_or("CUDA blend bytes overflow")?;
+    let w_bytes = weights.len().checked_mul(4).ok_or("CUDA blend weight bytes overflow")?;
+
+    let mut context = null_mut();
+    let mut module = null_mut();
+    let mut d_a = 0;
+    let mut d_b = 0;
+    let mut d_w = 0;
+    let mut d_out = 0;
+    let res = (|| {
+        unsafe {
+            Api::check((api.context_create)(&mut context, 0, device), "blend ctx")?;
+            let prog = CString::new(BLEND_RGBA_F32_PTX).map_err(|_| "invalid blend PTX")?;
+            Api::check((api.module_load)(&mut module, prog.as_ptr().cast()), "blend load")?;
+            let mut func = null_mut();
+            Api::check((api.function)(&mut func, module, c"blend_rgba_f32".as_ptr()), "blend fn")?;
+            Api::check((api.alloc)(&mut d_a, rgba_bytes), "blend alloc A")?;
+            Api::check((api.alloc)(&mut d_b, rgba_bytes), "blend alloc B")?;
+            Api::check((api.alloc)(&mut d_w, w_bytes), "blend alloc W")?;
+            Api::check((api.alloc)(&mut d_out, rgba_bytes), "blend alloc out")?;
+            Api::check((api.upload)(d_a, a_f32.as_ptr().cast(), rgba_bytes), "blend upload A")?;
+            Api::check((api.upload)(d_b, b_f32.as_ptr().cast(), rgba_bytes), "blend upload B")?;
+            Api::check((api.upload)(d_w, weights.as_ptr().cast(), w_bytes), "blend upload W")?;
+            let mut args = [
+                &mut d_a as *mut Address as *mut c_void,
+                &mut d_b as *mut Address as *mut c_void,
+                &mut d_w as *mut Address as *mut c_void,
+                &mut d_out as *mut Address as *mut c_void,
+                &mut elems as *mut u32 as *mut c_void,
+            ];
+            Api::check(
+                (api.launch)(
+                    func,
+                    elems.div_ceil(256),
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    null_mut(),
+                    args.as_mut_ptr(),
+                    null_mut(),
+                ),
+                "blend launch",
+            )?;
+            Api::check((api.sync)(), "blend sync")?;
+            let mut out = vec![0.0f32; a_f32.len()];
+            Api::check((api.download)(out.as_mut_ptr().cast(), d_out, rgba_bytes), "blend download")?;
+            Ok(out)
+        }
+    })();
+    unsafe {
+        if d_out != 0 { let _ = (api.free)(d_out); }
+        if d_w != 0 { let _ = (api.free)(d_w); }
+        if d_b != 0 { let _ = (api.free)(d_b); }
+        if d_a != 0 { let _ = (api.free)(d_a); }
+        if !module.is_null() { let _ = (api.module_unload)(module); }
+        if !context.is_null() { let _ = (api.context_destroy)(context); }
+    }
+    let out_f32 = res?;
+    let out_u16: Vec<u16> = out_f32
+        .into_iter()
+        .map(|v| v.round().clamp(0.0, 65535.0) as u16)
+        .collect();
+    Ok((out_u16, device_id))
+}

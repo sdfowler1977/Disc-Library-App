@@ -4105,6 +4105,7 @@ fn operation_result_lines(
                 | "library_catalog"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "radio_podcast"
                 | "layout_scaling"
                 | "vhs_calibration"
                 | "vhs_restore"
@@ -4308,12 +4309,28 @@ impl OperationPanel {
         let mut fields = widget_list(self.kind, "fields");
         if self.kind == "scene_transitions" {
             let stinger = self.field("style") == "stinger";
+            let luma_wipe = self.field("style") == "luma_wipe";
+            let matte = self.field("matte");
+            let needs_matte_clip = matches!(matte, "pattern" | "animated");
+            let needs_matte_mode = matches!(matte, "animated" | "side_by_side" | "stacked");
+            let needs_matte_dir = matte == "ramp";
+            let needs_matte_soft = matches!(matte, "ramp" | "pattern");
             fields.retain(|spec| {
                 let key = spec.split(':').next().unwrap_or_default();
-                if key.starts_with("stinger") || key == "matte" {
+                if key.starts_with("stinger") {
                     stinger
+                } else if key == "matte" {
+                    stinger || luma_wipe
+                } else if key == "matte_clip" {
+                    (stinger || luma_wipe) && needs_matte_clip
+                } else if matches!(key, "matte_mode" | "matte_invert") {
+                    stinger && needs_matte_mode
+                } else if stinger && key == "direction" {
+                    needs_matte_dir
+                } else if stinger && key == "softness_px" {
+                    needs_matte_soft
                 } else {
-                    !stinger || !matches!(key, "duration_seconds" | "color" | "easing")
+                    !stinger || !matches!(key, "duration_seconds" | "color")
                 }
             });
         } else if self.kind == "dvd_nav" {

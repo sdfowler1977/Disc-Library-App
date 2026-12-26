@@ -1055,7 +1055,10 @@ fn read_matroska_inner(
         });
     }
     if let Some(video) = video {
-        if !matches!(video.codec.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC") {
+        if !matches!(
+            video.codec.as_str(),
+            "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC" | "V_VP8"
+        ) {
             return Err(format!("Unsupported Matroska video codec {}", video.codec));
         }
     }
@@ -1178,9 +1181,23 @@ fn read_matroska_inner(
     }
     let (width, height, fps) = if let Some(video) = video {
         if decoder.is_none() {
-            let (w, h, decoded) = hevc::decode_hvcc_samples(&video.private, &video_samples)?;
-            shape = Some((w, h));
-            frames = decoded;
+            if video.codec == "V_VP8" {
+                for pkt in &video_samples {
+                    let dec = crate::media_pipeline::vp8::decode_vp8_keyframe(pkt)?;
+                    let dims = (dec.width, dec.height);
+                    if shape.is_some_and(|prev| prev != dims) {
+                        return Err("WebM VP8 picture dimensions change".into());
+                    }
+                    shape = Some(dims);
+                    frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
+                        &dec.y, &dec.u, &dec.v, dec.width, dec.height,
+                    )?);
+                }
+            } else {
+                let (w, h, decoded) = hevc::decode_hvcc_samples(&video.private, &video_samples)?;
+                shape = Some((w, h));
+                frames = decoded;
+            }
         }
         if frames.is_empty() {
             return Err("Matroska contains no decodable pictures".into());

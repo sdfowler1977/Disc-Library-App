@@ -2497,6 +2497,7 @@ pub fn read_tracks(path: &Path) -> R<Vec<Mp4Track>> {
         Some(u32::from_be_bytes(header.get(at..at + 4)?.try_into().ok()?))
     });
     let mut tracks = Vec::new();
+    let mut track_ids = Vec::new();
     for (code, (start, end)) in boxes(moov) {
         if &code != b"trak" {
             continue;
@@ -2517,13 +2518,201 @@ pub fn read_tracks(path: &Path) -> R<Vec<Mp4Track>> {
                     ).map_err(|_| "Movie start delay overflow")?;
                 }
             }
+            let tid = find_box(trak, b"tkhd")
+                .and_then(|tkhd| {
+                    let at = if *tkhd.first()? == 1 { 20 } else { 12 };
+                    Some(u32::from_be_bytes(tkhd.get(at..at + 4)?.try_into().ok()?))
+                })
+                .unwrap_or((tracks.len() + 1) as u32);
+            track_ids.push(tid);
             tracks.push(track);
         }
     }
     if tracks.is_empty() {
         return Err("The MP4 file has no tracks".into());
     }
+    if tracks.iter().all(|t| t.sizes.is_empty()) {
+        populate_fragmented_tracks(path, moov, &track_ids, &mut tracks)?;
+    }
     Ok(tracks)
+}
+
+/// Populate sample tables for fragmented ISO BMFF (`.fmp4` / unfinalized hybrid MP4)
+/// files by scanning top-level `moof` (`traf`/`tfhd`/`trun`) boxes against `mvex`/`trex`.
+fn populate_fragmented_tracks(
+    path: &Path,
+    moov: &[u8],
+    track_ids: &[u32],
+    tracks: &mut [Mp4Track],
+) -> R<()> {
+    let mut trex_defaults: std::collections::HashMap<u32, (u32, u32, u32)> =
+        std::collections::HashMap::new();
+    if let Some(mvex) = find_box(moov, b"mvex") {
+        for (code, (start, end)) in boxes(mvex) {
+            if &code == b"trex" {
+                let body = &mvex[start..end];
+                if body.len() >= 24 {
+                    let tid = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                    let def_dur = u32::from_be_bytes([body[12], body[13], body[14], body[15]]);
+                    let def_size = u32::from_be_bytes([body[16], body[17], body[18], body[19]]);
+                    let def_flags = u32::from_be_bytes([body[20], body[21], body[22], body[23]]);
+                    trex_defaults.insert(tid, (def_dur, def_size, def_flags));
+                }
+            }
+        }
+    }
+
+    let mut file = File::open(path).map_err(|e| format!("Cannot open MP4 fragments: {e}"))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Cannot stat MP4 fragments: {e}"))?
+        .len();
+    let mut pos = 0u64;
+    while pos + 8 <= file_len {
+        file.seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("Cannot seek MP4 fragment: {e}"))?;
+        let mut hdr = [0u8; 8];
+        file.read_exact(&mut hdr)
+            .map_err(|e| format!("Cannot read MP4 box header: {e}"))?;
+        let raw_size = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let tag = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (box_size, header_len) = if raw_size == 1 {
+            let mut ext = [0u8; 8];
+            file.read_exact(&mut ext)
+                .map_err(|e| format!("Cannot read 64-bit MP4 box size: {e}"))?;
+            (u64::from_be_bytes(ext), 16u64)
+        } else if raw_size == 0 {
+            (file_len.saturating_sub(pos), 8u64)
+        } else {
+            (raw_size, 8u64)
+        };
+        if box_size < header_len || pos + box_size > file_len {
+            break;
+        }
+        if &tag == b"moof" {
+            let body_len = usize::try_from(box_size - header_len)
+                .map_err(|_| "Fragment moof box too large".to_string())?;
+            let mut moof = vec![0u8; body_len];
+            file.read_exact(&mut moof)
+                .map_err(|e| format!("Cannot read moof box: {e}"))?;
+            for (code, (start, end)) in boxes(&moof) {
+                if &code != b"traf" {
+                    continue;
+                }
+                let traf = &moof[start..end];
+                let Some(tfhd) = find_box(traf, b"tfhd") else {
+                    continue;
+                };
+                if tfhd.len() < 8 {
+                    continue;
+                }
+                let tf_flags = u32::from_be_bytes([0, tfhd[1], tfhd[2], tfhd[3]]);
+                let tid = u32::from_be_bytes([tfhd[4], tfhd[5], tfhd[6], tfhd[7]]);
+                let Some(track_idx) = track_ids.iter().position(|&id| id == tid) else {
+                    continue;
+                };
+                let (mut def_dur, mut def_size, mut def_flags) =
+                    trex_defaults.get(&tid).copied().unwrap_or((0, 0, 0));
+                let mut cursor = 8usize;
+                let mut base_offset = pos;
+                if (tf_flags & 0x000001) != 0 && cursor + 8 <= tfhd.len() {
+                    base_offset = u64::from_be_bytes(tfhd[cursor..cursor + 8].try_into().unwrap());
+                    cursor += 8;
+                }
+                if (tf_flags & 0x000002) != 0 && cursor + 4 <= tfhd.len() {
+                    cursor += 4; // sample_description_index
+                }
+                if (tf_flags & 0x000008) != 0 && cursor + 4 <= tfhd.len() {
+                    def_dur = u32::from_be_bytes(tfhd[cursor..cursor + 4].try_into().unwrap());
+                    cursor += 4;
+                }
+                if (tf_flags & 0x000010) != 0 && cursor + 4 <= tfhd.len() {
+                    def_size = u32::from_be_bytes(tfhd[cursor..cursor + 4].try_into().unwrap());
+                    cursor += 4;
+                }
+                if (tf_flags & 0x000020) != 0 && cursor + 4 <= tfhd.len() {
+                    def_flags = u32::from_be_bytes(tfhd[cursor..cursor + 4].try_into().unwrap());
+                }
+
+                let track = &mut tracks[track_idx];
+                let mut cur_offset = base_offset;
+                for (tcode, (ts, te)) in boxes(traf) {
+                    if &tcode != b"trun" {
+                        continue;
+                    }
+                    let trun = &traf[ts..te];
+                    if trun.len() < 8 {
+                        continue;
+                    }
+                    let version = trun[0];
+                    let tr_flags = u32::from_be_bytes([0, trun[1], trun[2], trun[3]]);
+                    let count = u32::from_be_bytes([trun[4], trun[5], trun[6], trun[7]]) as usize;
+                    let mut p = 8usize;
+                    if (tr_flags & 0x000001) != 0 && p + 4 <= trun.len() {
+                        let data_off =
+                            i32::from_be_bytes(trun[p..p + 4].try_into().unwrap()) as i64;
+                        cur_offset = (base_offset as i64).saturating_add(data_off).max(0) as u64;
+                        p += 4;
+                    }
+                    let first_flags = if (tr_flags & 0x000004) != 0 && p + 4 <= trun.len() {
+                        let f = u32::from_be_bytes(trun[p..p + 4].try_into().unwrap());
+                        p += 4;
+                        Some(f)
+                    } else {
+                        None
+                    };
+                    for i in 0..count {
+                        let dur = if (tr_flags & 0x000100) != 0 && p + 4 <= trun.len() {
+                            let v = u32::from_be_bytes(trun[p..p + 4].try_into().unwrap());
+                            p += 4;
+                            v
+                        } else {
+                            def_dur
+                        };
+                        let size = if (tr_flags & 0x000200) != 0 && p + 4 <= trun.len() {
+                            let v = u32::from_be_bytes(trun[p..p + 4].try_into().unwrap());
+                            p += 4;
+                            v
+                        } else {
+                            def_size
+                        };
+                        let flags = if (tr_flags & 0x000400) != 0 && p + 4 <= trun.len() {
+                            let v = u32::from_be_bytes(trun[p..p + 4].try_into().unwrap());
+                            p += 4;
+                            v
+                        } else if i == 0 {
+                            first_flags.unwrap_or(def_flags)
+                        } else {
+                            def_flags
+                        };
+                        let cts = if (tr_flags & 0x000800) != 0 && p + 4 <= trun.len() {
+                            let raw = u32::from_be_bytes(trun[p..p + 4].try_into().unwrap());
+                            p += 4;
+                            if version == 0 { raw as i32 } else { raw as i32 }
+                        } else {
+                            0
+                        };
+                        let sample_num = (track.sizes.len() + 1) as u32;
+                        track.sizes.push(size);
+                        track.offsets.push(cur_offset);
+                        track.sample_durations.push(dur.max(1));
+                        track.duration_ticks = track.duration_ticks.saturating_add(u64::from(dur.max(1)));
+                        track.composition_offsets.push(cts);
+                        // Bit 16 (sample_is_non_sync_sample) == 0 indicates sync/keyframe.
+                        if (flags & 0x0001_0000) == 0 && (flags & 0x0C00_0000) == 0 {
+                            track.sync_samples.push(sample_num);
+                        }
+                        cur_offset = cur_offset.saturating_add(u64::from(size));
+                    }
+                }
+                if track.sample_delta == 0 {
+                    track.sample_delta = track.sample_durations.first().copied().unwrap_or(1);
+                }
+            }
+        }
+        pos = pos.saturating_add(box_size);
+    }
+    Ok(())
 }
 
 fn edit_start(trak: &[u8]) -> Option<(u64, u64)> {

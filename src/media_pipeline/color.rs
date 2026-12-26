@@ -481,6 +481,185 @@ pub fn rgb24_to_yuv420p_bt2020(
     Ok((y, cb, cr))
 }
 
+/// Convert planar YUV420p directly into 16-bit RGBA (`0..=65535`) using full
+/// floating-point colorimetry (BT.601 / BT.709 / BT.2020, limited or full range),
+/// avoiding intermediate 8-bit RGB24 rounding before 16-bit transition compositing.
+pub fn yuv420p_to_rgba16(
+    y: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    width: usize,
+    height: usize,
+    matrix_coefficients: u16,
+    full_range: bool,
+) -> R<Vec<u16>> {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err("A planar picture requires positive even dimensions".into());
+    }
+    if y.len() < width * height || cb.len() < width * height / 4 || cr.len() < width * height / 4 {
+        return Err("The picture does not hold the planes it needs".into());
+    }
+    let (kr, kb) = match matrix_coefficients {
+        1 => (0.2126_f64, 0.0722_f64),   // BT.709
+        9 => (0.2627_f64, 0.0593_f64),   // BT.2020 NCL
+        _ => (0.299_f64, 0.114_f64),     // BT.601
+    };
+    let kg = 1.0 - kr - kb;
+    let r_v = 2.0 * (1.0 - kr);
+    let b_u = 2.0 * (1.0 - kb);
+    let g_u = -2.0 * kb * (1.0 - kb) / kg;
+    let g_v = -2.0 * kr * (1.0 - kr) / kg;
+
+    let mut out = vec![0u16; width * height * 4];
+    let chroma_width = width / 2;
+    let out_ptr = super::compute::SyncPtr(out.as_mut_ptr());
+    let run_rows = |y0: usize, y1: usize| {
+        for row in y0..y1 {
+            let chroma_row = (row / 2) * chroma_width;
+            let y_row = row * width;
+            for column in 0..width {
+                let chroma = chroma_row + column / 2;
+                let (yn, un, vn) = if full_range {
+                    (
+                        f64::from(y[y_row + column]) / 255.0,
+                        (f64::from(cb[chroma]) - 128.0) / 255.0,
+                        (f64::from(cr[chroma]) - 128.0) / 255.0,
+                    )
+                } else {
+                    (
+                        (f64::from(y[y_row + column]) - 16.0) / 219.0,
+                        (f64::from(cb[chroma]) - 128.0) / 224.0,
+                        (f64::from(cr[chroma]) - 128.0) / 224.0,
+                    )
+                };
+                let r = ((yn + r_v * vn) * 65535.0).round().clamp(0.0, 65535.0) as u16;
+                let g = ((yn + g_u * un + g_v * vn) * 65535.0)
+                    .round()
+                    .clamp(0.0, 65535.0) as u16;
+                let b = ((yn + b_u * un) * 65535.0).round().clamp(0.0, 65535.0) as u16;
+                let at = (y_row + column) * 4;
+                // SAFETY: row ranges [y0..y1) are disjoint across tasks.
+                unsafe {
+                    *out_ptr.offset(at) = r;
+                    *out_ptr.offset(at + 1) = g;
+                    *out_ptr.offset(at + 2) = b;
+                    *out_ptr.offset(at + 3) = u16::MAX;
+                }
+            }
+        }
+    };
+    if height >= 32 {
+        let band = 16usize;
+        let bands = height.div_ceil(band);
+        super::compute::parallel_for(bands, |b| {
+            let y0 = b * band;
+            let y1 = (y0 + band).min(height);
+            run_rows(y0, y1);
+        });
+    } else {
+        run_rows(0, height);
+    }
+    Ok(out)
+}
+
+/// Convert 16-bit RGBA (`width * height * 4` `u16` samples) directly into planar
+/// YUV420p (BT.601 / BT.709 / BT.2020, limited or full range) with zero intermediate
+/// 8-bit RGB24 quantization.
+pub fn rgba16_to_yuv420p(
+    rgba16: &[u16],
+    width: usize,
+    height: usize,
+    matrix_coefficients: u16,
+    full_range: bool,
+) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err("A planar picture requires positive even dimensions".into());
+    }
+    if rgba16.len() < width * height * 4 {
+        return Err("The 16-bit picture does not hold the RGBA samples it needs".into());
+    }
+    let (kr, kb) = match matrix_coefficients {
+        1 => (0.2126_f64, 0.0722_f64),   // BT.709
+        9 => (0.2627_f64, 0.0593_f64),   // BT.2020 NCL
+        _ => (0.299_f64, 0.114_f64),     // BT.601
+    };
+    let kg = 1.0 - kr - kb;
+    let inv_u = 0.5 / (1.0 - kb);
+    let inv_v = 0.5 / (1.0 - kr);
+
+    let mut y = vec![0u8; width * height];
+    let mut cb = vec![0u8; width * height / 4];
+    let mut cr = vec![0u8; width * height / 4];
+    let chroma_width = width / 2;
+    let chroma_height = height / 2;
+    let y_ptr = super::compute::SyncPtr(y.as_mut_ptr());
+    let cb_ptr = super::compute::SyncPtr(cb.as_mut_ptr());
+    let cr_ptr = super::compute::SyncPtr(cr.as_mut_ptr());
+    let run_chroma_rows = |cy0: usize, cy1: usize| {
+        for cy in cy0..cy1 {
+            let r0 = cy * 2;
+            let r1 = r0 + 1;
+            let y0_off = r0 * width;
+            let y1_off = r1 * width;
+            let c_off = cy * chroma_width;
+            for cx in 0..chroma_width {
+                let col0 = cx * 2;
+                let mut u_sum = 0.0_f64;
+                let mut v_sum = 0.0_f64;
+                for (y_off, c_add) in [(y0_off, 0usize), (y0_off, 1), (y1_off, 0), (y1_off, 1)] {
+                    let px = y_off + col0 + c_add;
+                    let at = px * 4;
+                    let r = f64::from(rgba16[at]) / 65535.0;
+                    let g = f64::from(rgba16[at + 1]) / 65535.0;
+                    let b = f64::from(rgba16[at + 2]) / 65535.0;
+                    let yn = kr * r + kg * g + kb * b;
+                    let y8 = if full_range {
+                        (yn * 255.0).round().clamp(0.0, 255.0) as u8
+                    } else {
+                        (16.0 + yn * 219.0).round().clamp(16.0, 235.0) as u8
+                    };
+                    // SAFETY: chroma row bands cover disjoint luma rows [2*cy0..2*cy1).
+                    unsafe {
+                        *y_ptr.offset(px) = y8;
+                    }
+                    u_sum += (b - yn) * inv_u;
+                    v_sum += (r - yn) * inv_v;
+                }
+                let u_avg = u_sum * 0.25;
+                let v_avg = v_sum * 0.25;
+                let (cb8, cr8) = if full_range {
+                    (
+                        (128.0 + u_avg * 255.0).round().clamp(0.0, 255.0) as u8,
+                        (128.0 + v_avg * 255.0).round().clamp(0.0, 255.0) as u8,
+                    )
+                } else {
+                    (
+                        (128.0 + u_avg * 224.0).round().clamp(16.0, 240.0) as u8,
+                        (128.0 + v_avg * 224.0).round().clamp(16.0, 240.0) as u8,
+                    )
+                };
+                // SAFETY: chroma row bands [cy0..cy1) are disjoint across tasks.
+                unsafe {
+                    *cb_ptr.offset(c_off + cx) = cb8;
+                    *cr_ptr.offset(c_off + cx) = cr8;
+                }
+            }
+        }
+    };
+    if chroma_height >= 16 {
+        let band = 8usize;
+        let bands = chroma_height.div_ceil(band);
+        super::compute::parallel_for(bands, |b| {
+            let cy0 = b * band;
+            let cy1 = (cy0 + band).min(chroma_height);
+            run_chroma_rows(cy0, cy1);
+        });
+    } else {
+        run_chroma_rows(0, chroma_height);
+    }
+    Ok((y, cb, cr))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

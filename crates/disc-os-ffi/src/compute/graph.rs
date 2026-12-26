@@ -889,3 +889,246 @@ pub(super) fn compile_model(
         library,
     })
 }
+
+#[repr(C)]
+struct ElementWiseBinary {
+    a: *const Tensor,
+    b: *const Tensor,
+    output: *const Tensor,
+}
+
+/// Compiled DirectML float32 per-pixel blend graph: `out = A + (B - A) * W`.
+/// Runs at full 24-bit mantissa float32 precision so 16-bit RGBA samples suffer
+/// zero half-precision quantization loss.
+pub(super) struct CompiledBlendGraph {
+    pub(super) dml_device: Raw,
+    pub(super) compiled: Raw,
+    pub(super) rgba_bytes: u64,
+    pub(super) weight_bytes: u64,
+    library: Raw,
+}
+
+impl Drop for CompiledBlendGraph {
+    fn drop(&mut self) {
+        unsafe {
+            release(self.compiled);
+            release(self.dml_device);
+            FreeLibrary(self.library);
+        }
+    }
+}
+
+fn tensor_f32(sizes: &[u32; 4], strides: Option<&[u32; 4]>) -> Result<BufferTensor, String> {
+    let elements = match strides {
+        Some([0, 0, 1, 0]) => u64::from(sizes[2]),
+        _ => sizes
+            .iter()
+            .try_fold(1_u64, |n, &s| n.checked_mul(u64::from(s)))
+            .ok_or("f32 tensor size overflow")?,
+    };
+    let bytes = elements.checked_mul(4).ok_or("f32 tensor byte overflow")?;
+    Ok(BufferTensor {
+        data_type: 1, // DML_TENSOR_DATA_TYPE_FLOAT32
+        flags: 0,
+        dimension_count: 4,
+        sizes: sizes.as_ptr(),
+        strides: strides.map_or(null(), |s| s.as_ptr()),
+        bytes: (bytes + 3) & !3,
+        alignment: 0,
+    })
+}
+
+/// Compile a 3-node DirectML float32 graph computing `out = A + (B - A) * W`
+/// over `pixels` RGBA16 pixels with per-pixel weights `W` broadcast across RGBA.
+pub(super) fn compile_blend(d3d_device: Raw, pixels: u32) -> Result<CompiledBlendGraph, String> {
+    if d3d_device.is_null() || pixels == 0 {
+        return Err("invalid DirectML blend graph inputs".into());
+    }
+    let rgba_shape = [1u32, 1, pixels, 4];
+    let weight_strides = [0u32, 0, 1, 0];
+    let rgba_buf = tensor_f32(&rgba_shape, None)?;
+    let weight_buf = tensor_f32(&rgba_shape, Some(&weight_strides))?;
+    let rgba_t = Tensor {
+        kind: 1,
+        desc: &rgba_buf as *const _ as _,
+    };
+    let weight_t = Tensor {
+        kind: 1,
+        desc: &weight_buf as *const _ as _,
+    };
+
+    let sub_desc_body = ElementWiseBinary {
+        a: &rgba_t,
+        b: &rgba_t,
+        output: &rgba_t,
+    };
+    let mul_desc_body = ElementWiseBinary {
+        a: &rgba_t,
+        b: &weight_t,
+        output: &rgba_t,
+    };
+    let add_desc_body = ElementWiseBinary {
+        a: &rgba_t,
+        b: &rgba_t,
+        output: &rgba_t,
+    };
+    let sub_op_desc = Operator {
+        kind: 30, // DML_OPERATOR_ELEMENT_WISE_SUBTRACT
+        desc: &sub_desc_body as *const _ as _,
+    };
+    let mul_op_desc = Operator {
+        kind: 24, // DML_OPERATOR_ELEMENT_WISE_MULTIPLY
+        desc: &mul_desc_body as *const _ as _,
+    };
+    let add_op_desc = Operator {
+        kind: 4, // DML_OPERATOR_ELEMENT_WISE_ADD
+        desc: &add_desc_body as *const _ as _,
+    };
+
+    let name: Vec<u16> = "DirectML.dll\0".encode_utf16().collect();
+    let library = unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), 0x800) };
+    if library.is_null() {
+        return Err("DirectML system library unavailable".into());
+    }
+    let create = unsafe { GetProcAddress(library, b"DMLCreateDevice1\0".as_ptr()) };
+    if create.is_null() {
+        unsafe { FreeLibrary(library) };
+        return Err("DirectML device entry unavailable".into());
+    }
+    let create: unsafe extern "system" fn(Raw, u32, u32, *const Guid, *mut Raw) -> i32 =
+        unsafe { core::mem::transmute(create) };
+    let mut dml_device = null_mut();
+    let mut hr = unsafe { create(d3d_device, 0, 0x6200, &IID_DEVICE, &mut dml_device) };
+    if hr < 0 || dml_device.is_null() {
+        unsafe { release(dml_device) };
+        dml_device = null_mut();
+        hr = unsafe { create(d3d_device, 0, 0x2100, &IID_DEVICE, &mut dml_device) };
+    }
+    if hr < 0 || dml_device.is_null() {
+        unsafe {
+            release(dml_device);
+            FreeLibrary(library);
+        }
+        return Err(format!("DirectML device creation failed: {hr:#x}"));
+    }
+    let base = dml_device;
+    let query: unsafe extern "system" fn(Raw, *const Guid, *mut Raw) -> i32 =
+        unsafe { method(base, 0) };
+    dml_device = null_mut();
+    let hr = unsafe { query(base, &IID_GRAPH_DEVICE, &mut dml_device) };
+    unsafe { release(base) };
+    if hr < 0 || dml_device.is_null() {
+        unsafe {
+            release(dml_device);
+            FreeLibrary(library);
+        }
+        return Err(format!("DirectML graph interface unavailable: {hr:#x}"));
+    }
+    let create_op: unsafe extern "system" fn(Raw, *const Operator, *const Guid, *mut Raw) -> i32 =
+        unsafe { method(dml_device, 8) };
+    let mut sub_op = null_mut();
+    let mut mul_op = null_mut();
+    let mut add_op = null_mut();
+    let hr_sub = unsafe { create_op(dml_device, &sub_op_desc, &IID_OPERATOR, &mut sub_op) };
+    let hr_mul = if hr_sub >= 0 && !sub_op.is_null() {
+        unsafe { create_op(dml_device, &mul_op_desc, &IID_OPERATOR, &mut mul_op) }
+    } else {
+        hr_sub
+    };
+    let hr_add = if hr_mul >= 0 && !mul_op.is_null() {
+        unsafe { create_op(dml_device, &add_op_desc, &IID_OPERATOR, &mut add_op) }
+    } else {
+        hr_mul
+    };
+    if hr_sub < 0 || hr_mul < 0 || hr_add < 0 || sub_op.is_null() || mul_op.is_null() || add_op.is_null() {
+        unsafe {
+            release(add_op);
+            release(mul_op);
+            release(sub_op);
+            release(dml_device);
+            FreeLibrary(library);
+        }
+        return Err(format!("DirectML blend operator creation failed: {hr_add:#x}"));
+    }
+
+    let node_desc = [
+        OperatorNode { operator: sub_op, name: null() }, // 0: B - A
+        OperatorNode { operator: mul_op, name: null() }, // 1: (B - A) * W
+        OperatorNode { operator: add_op, name: null() }, // 2: A + delta
+    ];
+    let nodes = [
+        Node { kind: 1, desc: &node_desc[0] as *const _ as _ },
+        Node { kind: 1, desc: &node_desc[1] as *const _ as _ },
+        Node { kind: 1, desc: &node_desc[2] as *const _ as _ },
+    ];
+    // Graph inputs: 0 = A, 1 = B, 2 = W
+    let input_desc = [
+        InputEdge { graph_input: 1, to_node: 0, to_input: 0, name: null() }, // B -> sub.A
+        InputEdge { graph_input: 0, to_node: 0, to_input: 1, name: null() }, // A -> sub.B
+        InputEdge { graph_input: 2, to_node: 1, to_input: 1, name: null() }, // W -> mul.B
+        InputEdge { graph_input: 0, to_node: 2, to_input: 0, name: null() }, // A -> add.A
+    ];
+    let inputs = [
+        Edge { kind: 1, desc: &input_desc[0] as *const _ as _ },
+        Edge { kind: 1, desc: &input_desc[1] as *const _ as _ },
+        Edge { kind: 1, desc: &input_desc[2] as *const _ as _ },
+        Edge { kind: 1, desc: &input_desc[3] as *const _ as _ },
+    ];
+    let inter_desc = [
+        IntermediateEdge { from_node: 0, from_output: 0, to_node: 1, to_input: 0, name: null() },
+        IntermediateEdge { from_node: 1, from_output: 0, to_node: 2, to_input: 1, name: null() },
+    ];
+    let intermediates = [
+        Edge { kind: 3, desc: &inter_desc[0] as *const _ as _ },
+        Edge { kind: 3, desc: &inter_desc[1] as *const _ as _ },
+    ];
+    let output_desc = OutputEdge {
+        from_node: 2,
+        from_output: 0,
+        graph_output: 0,
+        name: null(),
+    };
+    let outputs = [Edge { kind: 2, desc: &output_desc as *const _ as _ }];
+
+    let graph = Graph {
+        input_count: 3,
+        output_count: 1,
+        node_count: 3,
+        nodes: nodes.as_ptr(),
+        input_edge_count: 4,
+        inputs: inputs.as_ptr(),
+        output_edge_count: 1,
+        outputs: outputs.as_ptr(),
+        intermediate_edge_count: 2,
+        intermediates: intermediates.as_ptr(),
+    };
+    let compile_graph: unsafe extern "system" fn(
+        Raw,
+        *const Graph,
+        u32,
+        *const Guid,
+        *mut Raw,
+    ) -> i32 = unsafe { method(dml_device, 17) };
+    let mut compiled = null_mut();
+    let hr = unsafe { compile_graph(dml_device, &graph, 0, &IID_COMPILED, &mut compiled) };
+    unsafe {
+        release(add_op);
+        release(mul_op);
+        release(sub_op);
+    }
+    if hr < 0 || compiled.is_null() {
+        unsafe {
+            release(compiled);
+            release(dml_device);
+            FreeLibrary(library);
+        }
+        return Err(format!("DirectML blend graph compilation failed: {hr:#x}"));
+    }
+    Ok(CompiledBlendGraph {
+        dml_device,
+        compiled,
+        rgba_bytes: rgba_buf.bytes,
+        weight_bytes: weight_buf.bytes,
+        library,
+    })
+}
