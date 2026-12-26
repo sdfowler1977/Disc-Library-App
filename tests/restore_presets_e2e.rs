@@ -1668,7 +1668,7 @@ fn the_operations_widget_carries_restore_presets_with_validated_fields() {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("design")
             .join("widgets")
-            .join("widget.disc-library.operations.dzv3"),
+            .join("widget.disc-library.operations.json"),
     )
     .expect("the operations widget is on disk");
     let widget: Value = serde_json::from_str(&text).expect("the widget is JSON");

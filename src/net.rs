@@ -217,7 +217,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
     // resolve documents locally, so their wire fields carry the contents.
     static FORM: std::sync::OnceLock<V> = std::sync::OnceLock::new();
     let form = FORM.get_or_init(|| serde_json::from_str(
-        include_str!("../design/widgets/widget.disc-library.operations.dzv3")
+        include_str!("../design/widgets/widget.disc-library.operations.json")
     ).expect("Operations form"));
     for entry in &mut t {
         let name = entry["name"].as_str().unwrap_or_default().to_owned();
@@ -285,12 +285,18 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
         match name.as_str() {
             "dvd_remote" => {
                 props["button"]["description"] = json!(format!(
-                    "A saved alias or one of {}", disc_library::dvd_remote::BUTTONS.join(", ")
+                    "A saved alias, one of {}, or extended buttons {}",
+                    disc_library::dvd_remote::BUTTONS.join(", "),
+                    disc_library::dvd_remote::EXTENDED_BUTTONS.join(", ")
                 ));
                 for key in ["default_audio_language", "default_subtitle_language"] {
                     props[key]["minLength"] = json!(0);
                 }
                 props["subtitle"]["description"] = json!("Stream number, or zero for off");
+                props["contract_version"]["description"] = json!(format!(
+                    "Negotiated remote contract revision ({:?})",
+                    disc_library::dvd_remote::SUPPORTED_CONTRACT_VERSIONS
+                ));
             }
             "dvd_nav" => {
                 props["action"] = json!({"type":"string","enum":[
@@ -817,7 +823,13 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
         });
         if !ok || !enum_ok {
             if k == "dvd_remote" && ok && !enum_ok {
-                let field = if key == "keymap" { "keymap mode" } else { "dvd_remote action" };
+                let field = if key == "keymap" {
+                    "keymap mode"
+                } else if key == "window" {
+                    "window mode"
+                } else {
+                    "dvd_remote action"
+                };
                 return Err((-32602, format!("Unknown {field} {v}")));
             }
             if d["enum"].is_array() {

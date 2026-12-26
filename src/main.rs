@@ -168,6 +168,7 @@ fn main() {
             output_projector::save_layouts_on_exit();
             output_projector::close_all_native_windows_on_exit();
         }
+        dvd_remote_window::close_active_window();
         return;
     }
     if a.get(1).is_some_and(|s| s == "--providers") {

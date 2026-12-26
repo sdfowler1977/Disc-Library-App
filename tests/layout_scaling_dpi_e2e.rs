@@ -1395,7 +1395,7 @@ fn live_linux_xft_dpi_and_saved_layout_settings_precedence() {
 fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
     // 1. operations.dzv3 declares screen_width/screen_height and its canonical digest matches.
     let ops_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.dzv3");
+        .join("design/widgets/widget.disc-library.operations.json");
     let ops: Value =
         serde_json::from_str(&std::fs::read_to_string(&ops_path).expect("read operations.dzv3"))
             .expect("parse operations.dzv3");
@@ -1611,7 +1611,7 @@ fn strict_schema_validation_and_operations_digest_hold_across_cli_and_mcp() {
 #[test]
 fn pixel_and_margin_bounds_overflow_refusal_and_pinned_agreement_e2e() {
     let ops_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.dzv3");
+        .join("design/widgets/widget.disc-library.operations.json");
     let ops: Value =
         serde_json::from_str(&std::fs::read_to_string(&ops_path).expect("read operations.dzv3"))
             .expect("parse operations.dzv3");

@@ -3692,8 +3692,58 @@ mod engine_cli {
 }
 
 #[cfg(windows)]
-#[path = "../src/virtual_camera.rs"]
-mod streaming_backend;
+mod streaming_backend {
+    use disc_library::streaming_outputs::{CameraConfig, Frame, PixelFormat, VirtualCamera};
+    use std::sync::{Mutex, OnceLock};
+
+    struct LiveVcamState {
+        camera: VirtualCamera,
+        config: CameraConfig,
+    }
+
+    static LIVE_VCAM_RING: OnceLock<Mutex<Option<LiveVcamState>>> = OnceLock::new();
+
+    pub(crate) fn publish_live_recorder_vcam_frame(
+        sequence: u64,
+        width: u32,
+        height: u32,
+        fps: u32,
+        pts_ms: u64,
+        bgra: &[u8],
+    ) {
+        let Ok(config) = CameraConfig::new(
+            width,
+            height,
+            fps.max(1),
+            4,
+            PixelFormat::Rgba,
+            vec![PixelFormat::Rgba, PixelFormat::Nv12, PixelFormat::I420],
+        ) else {
+            return;
+        };
+        let mut rgba = Vec::with_capacity(bgra.len());
+        for px in bgra.chunks_exact(4) {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+        let frame = Frame::new(sequence, width, height, PixelFormat::Rgba, rgba);
+        let mut guard = LIVE_VCAM_RING
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let needs_reinit = guard
+            .as_ref()
+            .is_none_or(|st| st.config.width != width || st.config.height != height);
+        if needs_reinit {
+            if let Ok(mut cam) = VirtualCamera::new(config.clone()) {
+                let _ = cam.start();
+                *guard = Some(LiveVcamState { camera: cam, config });
+            }
+        }
+        if let Some(st) = guard.as_mut() {
+            let _ = st.camera.publish(&frame, pts_ms);
+        }
+    }
+}
 
 /// The capture leaf modules the multi-monitor geometry lives in.
 mod screen_capture {

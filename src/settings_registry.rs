@@ -3763,8 +3763,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "dvd_remote",
-        "DVD or Blu-ray virtual remote. Inspect or check status with source, press a button or alias, jump to a title, chapter, angle, audio or subtitle, or load and apply a keymap.",
-        r#"{}"#,
+        "DVD or Blu-ray virtual remote and live playback engine. Accepts directories, ISO/IMG images, or optical drives; supports inspect, status, press, jump, keymap, frame export, and native remote window control.",
+        r#"{"contract_version":2}"#,
     ),
     (
         "vhs_calibration",

@@ -434,7 +434,7 @@ fn whep_studio_mcp_surface_serves_whip_ingest_whep_egress_and_whep_viewer_client
 #[test]
 fn whep_studio_operations_widget_declares_the_control_with_valid_digest() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.dzv3");
+        .join("design/widgets/widget.disc-library.operations.json");
     let raw = fs::read_to_string(&path).expect("the operations widget ships");
     let declaration: Value = serde_json::from_str(&raw).expect("the widget is JSON");
     let digest = declaration["content_digest"]

@@ -1783,11 +1783,11 @@ fn operations_widget_preserves_master_controls_and_valid_digest() {
     use sha2::{Digest, Sha256};
 
     let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.dzv3");
+        .join("design/widgets/widget.disc-library.operations.json");
     let ops: Value = serde_json::from_str(
-        &fs::read_to_string(&ops_path).expect("read widget.disc-library.operations.dzv3"),
+        &fs::read_to_string(&ops_path).expect("read widget.disc-library.operations.json"),
     )
-    .expect("parse widget.disc-library.operations.dzv3");
+    .expect("parse widget.disc-library.operations.json");
     let controls = ops["controls"]
         .as_object()
         .expect("operations widget carries controls object");

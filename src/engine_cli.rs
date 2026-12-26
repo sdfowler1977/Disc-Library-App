@@ -6262,13 +6262,42 @@ fn live_layout_context(
     Ok((request.clone(), monitors))
 }
 
+pub(crate) fn gui_dvd_remote_with_frame(
+    input: &str,
+) -> R<(Value, Option<crate::dvd_remote::DecodedFrame>)> {
+    let x = operation_input("dvd_remote", input, true)?;
+    if x["action"] == "window" {
+        let report = crate::dvd_remote_window::window_operation(&x, &crate::queue::home())?;
+        return Ok((report, None));
+    }
+    let (report, frame) = crate::dvd_remote::operation_with_frame(&x, &crate::queue::home())?;
+    if let Some(source) = report["source"].as_str() {
+        crate::dvd_remote_window::notify_window_update(Path::new(source), &report, frame.as_ref());
+    }
+    Ok((report, frame))
+}
+
 fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
     use crate::*;
     let x = operation_input(name, input, gui)?;
     sync_memory_budget_settings()?;
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
-        "dvd_remote" => dvd_remote::operation_in(&x, &queue::home()),
+        "dvd_remote" => {
+            if x["action"] == "window" {
+                dvd_remote_window::window_operation(&x, &queue::home())
+            } else {
+                let (report, frame) = dvd_remote::operation_with_frame(&x, &queue::home())?;
+                if let Some(source) = report["source"].as_str() {
+                    dvd_remote_window::notify_window_update(
+                        Path::new(source),
+                        &report,
+                        frame.as_ref(),
+                    );
+                }
+                Ok(report)
+            }
+        }
         "render_queue" => render::operation(&x),
         "disc_mastering" => disc_mastering::operation(&x),
         "transport_srt" => stream::operation(&x),
