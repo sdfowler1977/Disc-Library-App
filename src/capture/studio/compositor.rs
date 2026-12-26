@@ -389,11 +389,8 @@ fn parse_video_options(
         opts.codec = "hevc_intra".into();
     }
 
-    // For lossless all-intra mezzanine codecs (`hevc_intra`, `b64a`), do NOT
-    // inherit lossy VBR/bitrate/GOP defaults from SettingsRegistry unless the
-    // caller explicitly passed them (in which case validate_for_format refuses
-    // unsupported controls truthfully instead of silently ignoring them).
-    if matches!(opts.codec.as_str(), "hevc_intra" | "b64a") {
+    // For uncompressed 16-bit ARGB (`b64a`), never inherit lossy defaults.
+    if opts.codec == "b64a" {
         opts.rate_control = "lossless".into();
         opts.passes = 1;
         opts.keyframe_interval = 1;
@@ -401,9 +398,29 @@ fn parse_video_options(
         opts.bitrate_kbps = 0;
         opts.max_bitrate_kbps = None;
         opts.qp = None;
-        opts.profile = if opts.codec == "b64a" {
-            "mezzanine".into()
-        } else if opts.bit_depth == 10 {
+        opts.profile = "mezzanine".into();
+    } else if opts.codec == "hevc_intra" {
+        opts.keyframe_interval = 1;
+        opts.b_frames = 0;
+        opts.profile = if opts.bit_depth == 10 {
+            "main10".into()
+        } else {
+            "main".into()
+        };
+        let has_explicit_rc = object.contains_key("rate_control")
+            || object.contains_key("bitrate_kbps")
+            || object.contains_key("max_bitrate_kbps")
+            || object.contains_key("qp")
+            || object.contains_key("crf");
+        if !has_explicit_rc {
+            opts.rate_control = "lossless".into();
+            opts.passes = 1;
+            opts.bitrate_kbps = 0;
+            opts.max_bitrate_kbps = None;
+            opts.qp = None;
+        }
+    } else if opts.codec == "hevc" {
+        opts.profile = if opts.bit_depth == 10 {
             "main10".into()
         } else {
             "main".into()
@@ -421,6 +438,14 @@ fn parse_video_options(
             opts.bitrate_kbps = 0;
             opts.max_bitrate_kbps = None;
             opts.qp = None;
+            if matches!(opts.codec.as_str(), "hevc" | "hevc_intra")
+                && !object.contains_key("keyframe_interval")
+            {
+                opts.keyframe_interval = 1;
+                if !object.contains_key("b_frames") {
+                    opts.b_frames = 0;
+                }
+            }
         }
     }
     if let Some(passes) = object.get("passes") {
@@ -463,6 +488,9 @@ fn parse_video_options(
     }
     if let Some(cfr) = opt_bool(object, "cfr")? {
         opts.cfr = cfr;
+        if !cfr && !object.contains_key("b_frames") {
+            opts.b_frames = 0;
+        }
     }
     if let Some(durs_val) = object.get("frame_durations_ms") {
         let arr = durs_val

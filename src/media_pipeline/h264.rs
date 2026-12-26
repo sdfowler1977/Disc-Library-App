@@ -2323,6 +2323,7 @@ impl RealH264Encoder {
         force_keyframe: bool,
     ) -> (CompressedFrame, ExecReceipt) {
         self.rate_ctrl.set_planned_qp(None);
+        self.display_index = self.pictures_coded;
         let is_idr = self.picture_is_idr(y, force_keyframe);
         self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr)
     }
@@ -2340,6 +2341,7 @@ impl RealH264Encoder {
         planned_qp: u8,
     ) -> (CompressedFrame, ExecReceipt) {
         self.rate_ctrl.set_planned_qp(Some(planned_qp));
+        self.display_index = self.pictures_coded;
         let is_idr = self.picture_is_idr(y, force_keyframe);
         let out = self.encode_picture_slice(topo, y, u, v, pts_us, PictureKind::Anchor, is_idr);
         self.rate_ctrl.set_planned_qp(None);
@@ -2353,6 +2355,7 @@ impl RealH264Encoder {
         if !self.has_ref {
             return None;
         }
+        self.display_index = self.pictures_coded;
         let qp = self.rate_ctrl.select_qp(false);
         let qp_delta = i32::from(qp) - 26;
         let total_mbs = self.mb_w * self.mb_h;

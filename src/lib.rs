@@ -74,6 +74,8 @@ pub mod media_pipeline {
     #[path = "h264_deblock.rs"]
     pub mod h264_deblock;
     pub use crate::hevc_root::hevc;
+    #[path = "hevc_enc.rs"]
+    pub mod hevc_enc;
     #[path = "legacy.rs"]
     pub mod legacy;
     #[path = "metadata.rs"]

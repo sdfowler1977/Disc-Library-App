@@ -1826,8 +1826,9 @@ impl App {
         let row_step = 34;
         let page_size = ((list_avail / row_step).max(1) as usize).min(7);
         let total_pages = list.len().div_ceil(page_size).max(1);
-        let current_page = (self.pb_scroll / page_size).min(total_pages - 1);
-        self.pb_scroll = current_page * page_size;
+        let current_page = self.pb_scroll.min(total_pages - 1);
+        self.pb_scroll = current_page;
+        let page_start = current_page * page_size;
         c.txt(
             x,
             t + 98,
@@ -1871,7 +1872,7 @@ impl App {
         for (slot, (idx, name)) in list
             .iter()
             .enumerate()
-            .skip(self.pb_scroll)
+            .skip(page_start)
             .take(page_size)
             .enumerate()
         {
@@ -2187,8 +2188,9 @@ impl App {
             let row_step = 34;
             let page_size = (((bottom - 58 - list_top).max(row_step) / row_step).max(1) as usize).min(6);
             let total_pages = bindings.len().div_ceil(page_size).max(1);
-            let current_page = (self.hk_scroll / page_size).min(total_pages - 1);
-            self.hk_scroll = current_page * page_size;
+            let current_page = self.hk_scroll.min(total_pages - 1);
+            self.hk_scroll = current_page;
+            let page_start = current_page * page_size;
             if total_pages > 1 {
                 c.txt(
                     right - 122,
@@ -2252,8 +2254,8 @@ impl App {
             for (slot, (idx, binding)) in bindings
                 .iter()
                 .enumerate()
-                .skip(self.hk_scroll)
-                .take(visible)
+                .skip(page_start)
+                .take(page_size)
                 .enumerate()
             {
                 let y = list_top + slot as i32 * row_step;
@@ -2391,8 +2393,9 @@ impl App {
             let row_step = 34;
             let page_size = (((bottom - 58 - list_top).max(row_step) / row_step).max(1) as usize).min(6);
             let total_pages = rules.len().div_ceil(page_size).max(1);
-            let current_page = (self.hk_rule_scroll / page_size).min(total_pages - 1);
-            self.hk_rule_scroll = current_page * page_size;
+            let current_page = self.hk_rule_scroll.min(total_pages - 1);
+            self.hk_rule_scroll = current_page;
+            let page_start = current_page * page_size;
             if total_pages > 1 {
                 c.txt(
                     right - 122,
@@ -2451,8 +2454,8 @@ impl App {
             for (slot, (idx, rule)) in rules
                 .iter()
                 .enumerate()
-                .skip(self.hk_rule_scroll)
-                .take(visible)
+                .skip(page_start)
+                .take(page_size)
                 .enumerate()
             {
                 let y = list_top + slot as i32 * row_step;
@@ -2758,12 +2761,10 @@ impl App {
                 self.pb_note = format!("Loaded {} playbook(s).", self.pb_list.len());
             }
             "scroll_prev" => {
-                self.pb_scroll = self.pb_scroll.saturating_sub(7);
+                self.pb_scroll = self.pb_scroll.saturating_sub(1);
             }
             "scroll_next" => {
-                if self.pb_scroll + 7 < self.pb_list.len() {
-                    self.pb_scroll += 7;
-                }
+                self.pb_scroll = self.pb_scroll.saturating_add(1);
             }
             "auto_toggle" => {
                 self.pb_auto = !self.pb_auto;
@@ -3052,20 +3053,16 @@ impl App {
                 self.hk_editing.clear();
             }
             "scroll_prev" => {
-                self.hk_scroll = self.hk_scroll.saturating_sub(6);
+                self.hk_scroll = self.hk_scroll.saturating_sub(1);
             }
             "scroll_next" => {
-                if self.hk_scroll + 6 < self.hk_profile.bindings.len() {
-                    self.hk_scroll += 6;
-                }
+                self.hk_scroll = self.hk_scroll.saturating_add(1);
             }
             "rule_prev" => {
-                self.hk_rule_scroll = self.hk_rule_scroll.saturating_sub(6);
+                self.hk_rule_scroll = self.hk_rule_scroll.saturating_sub(1);
             }
             "rule_next" => {
-                if self.hk_rule_scroll + 6 < self.hk_profile.rules.len() {
-                    self.hk_rule_scroll += 6;
-                }
+                self.hk_rule_scroll = self.hk_rule_scroll.saturating_add(1);
             }
             "focus_cycle" => {
                 self.hk_focus_policy = match self.hk_focus_policy.as_str() {

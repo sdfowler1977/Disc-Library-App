@@ -1344,14 +1344,15 @@ pub fn encode_still(
                     opts.qp = None;
                     opts.profile = "main10".into();
                 } else if matches!(opts.codec.as_str(), "hevc" | "hevc_intra") {
-                    opts.codec = "hevc_intra".into();
-                    opts.rate_control = "lossless".into();
-                    opts.passes = 1;
-                    opts.keyframe_interval = 1;
-                    opts.b_frames = 0;
-                    opts.bitrate_kbps = 0;
-                    opts.max_bitrate_kbps = None;
-                    opts.qp = None;
+                    if opts.codec == "hevc_intra" {
+                        opts.rate_control = "lossless".into();
+                        opts.passes = 1;
+                        opts.keyframe_interval = 1;
+                        opts.b_frames = 0;
+                        opts.bitrate_kbps = 0;
+                        opts.max_bitrate_kbps = None;
+                        opts.qp = None;
+                    }
                     opts.profile = "main".into();
                 } else if opts.profile == "main" {
                     opts.profile = "high".into();
@@ -1528,7 +1529,10 @@ impl CompositorVideoEncodeOptions {
                 mp.trim().to_ascii_lowercase().as_str(),
                 "quarter_res" | "full_res" | "two_pass" | "2pass" | "2"
             ) && matches!(opts.rate_control.as_str(), "vbr" | "cbr")
-                && matches!(opts.codec.as_str(), "h264" | "h264_intra")
+                && matches!(
+                    opts.codec.as_str(),
+                    "h264" | "h264_intra" | "hevc" | "hevc_intra"
+                )
             {
                 opts.passes = 2;
             }
@@ -1588,6 +1592,7 @@ impl CompositorVideoEncodeOptions {
             || self.keyframe_interval == 1
     }
 
+    #[allow(dead_code)]
     pub fn validate(&self) -> R<()> {
         self.validate_for_format(CaptureOutputFormat::Mov)
     }
@@ -1663,6 +1668,12 @@ impl CompositorVideoEncodeOptions {
             if self.frame_durations_ms.iter().any(|&d| d == 0) {
                 return Err("Every frame_durations_ms entry must be positive".into());
             }
+            if self.b_frames > 0 {
+                return Err(
+                    "VFR export (cfr=false) requires b_frames=0 so per-frame stts durations match display order"
+                        .into(),
+                );
+            }
         }
 
         match self.codec.as_str() {
@@ -1710,36 +1721,6 @@ impl CompositorVideoEncodeOptions {
                         self.bit_depth
                     ));
                 }
-                if self.rate_control != "lossless" {
-                    return Err(format!(
-                        "Owned HEVC compositor export executes lossless all-intra PCM (rate_control='lossless', keyframe_interval=1, b_frames=0); rate_control {:?} is unsupported for HEVC (use codec='h264' or 'h264_intra' for VBR/CBR/CQP/CRF)",
-                        self.rate_control
-                    ));
-                }
-                if self.passes != 1 {
-                    return Err(
-                        "Two-pass encoding is supported for h264 and h264_intra; owned HEVC is single-pass lossless all-intra"
-                            .into(),
-                    );
-                }
-                if self.keyframe_interval != 1 {
-                    return Err(format!(
-                        "Owned HEVC compositor export emits all-intra IDR frames (keyframe_interval=1); keyframe_interval={} is unsupported for HEVC",
-                        self.keyframe_interval
-                    ));
-                }
-                if self.b_frames != 0 {
-                    return Err(format!(
-                        "Owned HEVC compositor export emits all-intra IDR frames (b_frames=0); b_frames={} is unsupported for HEVC",
-                        self.b_frames
-                    ));
-                }
-                if self.bitrate_kbps != 0 || self.max_bitrate_kbps.is_some() || self.qp.is_some() {
-                    return Err(
-                        "Owned HEVC lossless PCM export does not consume bitrate_kbps, max_bitrate_kbps, qp, or crf; omit them or select codec='h264'/'h264_intra'"
-                            .into(),
-                    );
-                }
                 match (self.bit_depth, self.profile.as_str()) {
                     (8, "main" | "mezzanine") | (10, "main10" | "mezzanine") => {}
                     (8, other) => {
@@ -1753,6 +1734,76 @@ impl CompositorVideoEncodeOptions {
                         ));
                     }
                     _ => unreachable!(),
+                }
+                let all_intra = self.codec == "hevc_intra"
+                    || self.profile.eq_ignore_ascii_case("mezzanine")
+                    || self.rate_control == "lossless"
+                    || self.keyframe_interval == 1;
+                if self.codec == "hevc_intra" && self.keyframe_interval != 1 {
+                    return Err(format!(
+                        "All-intra codec 'hevc_intra' requires keyframe_interval=1, got {}",
+                        self.keyframe_interval
+                    ));
+                }
+                if all_intra && self.b_frames > 0 {
+                    return Err(format!(
+                        "All-intra/lossless HEVC does not support B-frames (b_frames must be 0, got {})",
+                        self.b_frames
+                    ));
+                }
+                if self.rate_control == "lossless" {
+                    if self.passes != 1 {
+                        return Err(
+                            "Two-pass encoding requires vbr or cbr rate_control, not \"lossless\""
+                                .into(),
+                        );
+                    }
+                    if self.keyframe_interval != 1 {
+                        return Err(format!(
+                            "Lossless HEVC PCM export emits all-intra IDR frames (keyframe_interval=1); keyframe_interval={} is unsupported for lossless HEVC",
+                            self.keyframe_interval
+                        ));
+                    }
+                    if self.bitrate_kbps != 0
+                        || self.max_bitrate_kbps.is_some()
+                        || self.qp.is_some()
+                    {
+                        return Err(
+                            "Lossless HEVC PCM export does not consume bitrate_kbps, max_bitrate_kbps, qp, or crf; omit them or choose vbr/cbr/cqp/crf"
+                                .into(),
+                        );
+                    }
+                } else {
+                    if self.passes == 2 && !matches!(self.rate_control.as_str(), "vbr" | "cbr") {
+                        return Err(format!(
+                            "Two-pass encoding requires vbr or cbr rate_control, not {:?}",
+                            self.rate_control
+                        ));
+                    }
+                    if matches!(self.rate_control.as_str(), "vbr" | "cbr") && self.bitrate_kbps == 0
+                    {
+                        return Err(
+                            "bitrate_kbps must be positive for vbr/cbr rate control".into(),
+                        );
+                    }
+                    if let Some(max_br) = self.max_bitrate_kbps {
+                        if max_br == 0 {
+                            return Err("max_bitrate_kbps must be positive".into());
+                        }
+                        if matches!(self.rate_control.as_str(), "vbr" | "cbr")
+                            && max_br < self.bitrate_kbps
+                        {
+                            return Err(format!(
+                                "max_bitrate_kbps ({max_br}) must be greater than or equal to bitrate_kbps ({})",
+                                self.bitrate_kbps
+                            ));
+                        }
+                    }
+                    if let Some(q) = self.qp {
+                        if q > 51 {
+                            return Err(format!("qp/crf value {q} must be between 0 and 51"));
+                        }
+                    }
                 }
             }
             _ => {
@@ -1862,6 +1913,8 @@ pub struct CompositorEncodeReceipt {
     pub full_range: bool,
     pub frames_encoded: usize,
     pub idr_frames: usize,
+    pub p_frames_encoded: usize,
+    pub b_frames_encoded: usize,
     pub total_video_bytes: u64,
     pub audio_tracks: usize,
     pub audio_resync: Option<serde_json::Value>,
@@ -1903,6 +1956,8 @@ impl CompositorEncodeReceipt {
             "full_range": self.full_range,
             "frames_encoded": self.frames_encoded,
             "idr_frames": self.idr_frames,
+            "p_frames_encoded": self.p_frames_encoded,
+            "b_frames_encoded": self.b_frames_encoded,
             "total_video_bytes": self.total_video_bytes,
             "audio_tracks": self.audio_tracks,
             "audio_resync": self.audio_resync,
@@ -2364,6 +2419,8 @@ pub fn encode_compositor_video(
     let effective_kf = if mezzanine { 1 } else { options.keyframe_interval.max(1) };
     let effective_bframes = if mezzanine { 0 } else { options.b_frames };
     let mut pass1_analyzed_frames = 0usize;
+    let mut p_frames_encoded = 0usize;
+    let mut b_frames_encoded = 0usize;
     let mut qp_samples: Vec<u8> = Vec::new();
     let pixel_format: &'static str;
 
@@ -2376,22 +2433,18 @@ pub fn encode_compositor_video(
             writer.write_video_sample(&sample, true)?;
         }
     } else if matches!(options.codec.as_str(), "hevc" | "hevc_intra") {
-        let enc = crate::container_recording::HevcIntraEncoder::new_with_config(
-            w,
-            h,
-            (options.fps_num, options.fps_den),
-            options.bit_depth,
-            Some((primaries as u8, transfer as u8, matrix as u8, options.full_range)),
-        );
-        writer.set_video_codec(*b"hvc1", *b"hvcC", enc.hvcc().to_vec());
+        use crate::media_pipeline::hevc_enc::{
+            encode_hevc_1pass, encode_hevc_2pass, HevcEncoderConfig, HevcFramePlanes,
+            HevcRateControlMode,
+        };
+        let mut hevc_frames = Vec::with_capacity(frames_pixels.len());
         if options.bit_depth == 10 {
             pixel_format = "yuv420p10le";
             for pixels in frames_pixels {
                 check()?;
                 let (y, u, v) =
                     rgba_f32_to_yuv420p10(pixels, w, h, &options.color_space, options.full_range);
-                let sample = enc.encode_idr_hvcc_10bit(&y, &u, &v);
-                writer.write_video_sample(&sample, true)?;
+                hevc_frames.push(HevcFramePlanes { y, u, v });
             }
         } else {
             pixel_format = "yuv420p";
@@ -2399,10 +2452,76 @@ pub fn encode_compositor_video(
                 check()?;
                 let (y, u, v) =
                     rgba_f32_to_yuv420p8(pixels, w, h, &options.color_space, options.full_range);
-                let sample = enc.encode_idr_hvcc(&y, &u, &v);
-                writer.write_video_sample(&sample, true)?;
+                hevc_frames.push(HevcFramePlanes::from_u8(&y, &u, &v));
             }
         }
+
+        let lossless = options.rate_control == "lossless";
+        let (rc_mode, max_br) = match options.rate_control.as_str() {
+            "cbr" => (HevcRateControlMode::Cbr, Some(options.bitrate_kbps)),
+            "cqp" => (
+                HevcRateControlMode::Cqp {
+                    qp: options.qp.unwrap_or(18),
+                },
+                options.max_bitrate_kbps,
+            ),
+            "crf" => (
+                HevcRateControlMode::Crf {
+                    crf: options.qp.unwrap_or(18),
+                },
+                options.max_bitrate_kbps,
+            ),
+            "lossless" => (HevcRateControlMode::Cqp { qp: 0 }, None),
+            _ => {
+                let mbr = options
+                    .max_bitrate_kbps
+                    .unwrap_or_else(|| options.bitrate_kbps.saturating_add(options.bitrate_kbps / 2))
+                    .max(options.bitrate_kbps);
+                (HevcRateControlMode::Vbr, Some(mbr))
+            }
+        };
+
+        let hevc_cfg = HevcEncoderConfig {
+            width: w,
+            height: h,
+            bit_depth: options.bit_depth,
+            fps_num: options.fps_num,
+            fps_den: options.fps_den,
+            fixed_frame_rate: options.cfr,
+            rate_control: rc_mode,
+            lossless,
+            bitrate_kbps: options.bitrate_kbps,
+            max_bitrate_kbps: max_br,
+            keyframe_interval: if lossless { 1 } else { effective_kf },
+            b_frames: if lossless { 0 } else { effective_bframes },
+            qp_min: if mezzanine { 4 } else { 4 },
+            qp_max: 51,
+            color_primaries: Some(primaries as u8),
+            transfer_characteristics: Some(transfer as u8),
+            matrix_coefficients: Some(matrix as u8),
+            full_range: options.full_range,
+        };
+
+        let (hvcc, encoded, report) = if options.passes == 2 {
+            encode_hevc_2pass(hevc_cfg, &hevc_frames, check)?
+        } else {
+            encode_hevc_1pass(hevc_cfg, &hevc_frames, check)?
+        };
+        writer.set_video_codec(*b"hvc1", *b"hvcC", hvcc);
+        for frame in &encoded {
+            check()?;
+            if !lossless {
+                qp_samples.push(frame.qp_used);
+            }
+            writer.write_video_sample_at(
+                &frame.hvcc_sample,
+                frame.keyframe,
+                frame.composition_offset_frames,
+            )?;
+        }
+        pass1_analyzed_frames = report.pass1_analyzed_frames;
+        p_frames_encoded = report.p_frames;
+        b_frames_encoded = report.b_frames;
     } else {
         pixel_format = "yuv420p";
         let mut yuv_frames = Vec::with_capacity(frames_pixels.len());
@@ -2634,6 +2753,14 @@ pub fn encode_compositor_video(
 
     let measured_mezzanine = measured_idr_frames == measured_frames && !has_ctts_bframes;
     let measured_b_frames = if has_ctts_bframes { effective_bframes } else { 0 };
+    if p_frames_encoded == 0 && b_frames_encoded == 0 && measured_frames > measured_idr_frames {
+        let non_idr = measured_frames - measured_idr_frames;
+        if has_ctts_bframes {
+            b_frames_encoded = non_idr;
+        } else {
+            p_frames_encoded = non_idr;
+        }
+    }
     let measured_kf = if measured_mezzanine { 1 } else { effective_kf };
     let target_bitrate_kbps = if matches!(options.rate_control.as_str(), "vbr" | "cbr") {
         Some(options.bitrate_kbps)
@@ -2681,6 +2808,8 @@ pub fn encode_compositor_video(
         full_range: options.full_range,
         frames_encoded: measured_frames,
         idr_frames: measured_idr_frames,
+        p_frames_encoded,
+        b_frames_encoded,
         total_video_bytes,
         audio_tracks: audio_tracks_written,
         audio_resync: audio_resync_receipt,

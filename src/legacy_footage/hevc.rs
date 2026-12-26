@@ -9,7 +9,7 @@
 pub mod dec;
 mod dsp;
 mod syntax;
-mod tables;
+pub(crate) mod tables;
 
 use crate::hevc_av1::{
     parse_hvcc, parse_nal_header, remove_emulation_prevention, PICTURE_PARAMETER_SET,

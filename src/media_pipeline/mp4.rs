@@ -3134,6 +3134,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         codec,
         width,
         height,
+        video_depth,
         avcc_record,
         field_order,
         audio_specific_config,

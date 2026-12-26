@@ -1591,74 +1591,93 @@ fn sync_one_podcast(
 
 /// Strict JSON Schema for MCP / ACP / A2A interoperability tools.
 pub fn input_schema() -> Value {
+    let mut props = Map::new();
+    props.insert(
+        "action".into(),
+        json!({
+            "type": "string",
+            "enum": [
+                "status",
+                "add_station",
+                "remove_station",
+                "list_stations",
+                "discover_stations",
+                "record_station",
+                "record_parallel",
+                "subscribe_podcast",
+                "remove_podcast",
+                "list_podcasts",
+                "fetch_feed",
+                "download_episode",
+                "sync_podcasts",
+                "schedule_add",
+                "schedule_list",
+                "schedule_remove",
+                "schedule_due",
+                "schedule_run_due"
+            ]
+        }),
+    );
+    for key in [
+        "store_path",
+        "id",
+        "station_id",
+        "podcast_id",
+        "name",
+        "url",
+        "feed_url",
+        "directory_url",
+        "output_dir",
+        "target_id",
+    ] {
+        props.insert(key.into(), json!({"type": "string", "minLength": 1}));
+    }
+    for key in ["query", "genre", "country", "language", "codec", "guid", "time_of_day_utc"] {
+        props.insert(key.into(), json!({"type": "string"}));
+    }
+    for key in ["station_ids", "ad_keywords", "weekdays"] {
+        props.insert(key.into(), json!({"type": ["array", "string"]}));
+    }
+    for key in [
+        "import_discovered",
+        "icy_metadata",
+        "auto_download",
+        "split_tracks",
+        "skip_ads",
+        "enabled",
+    ] {
+        props.insert(key.into(), json!({"type": "boolean"}));
+    }
+    for key in [
+        "bitrate_kbps",
+        "min_bitrate_kbps",
+        "episode_index",
+        "duration_seconds",
+        "start_epoch_s",
+        "now_epoch_s",
+    ] {
+        props.insert(key.into(), json!({"type": "integer", "minimum": 0}));
+    }
+    for key in ["max_episodes", "max_bytes", "min_track_bytes", "max_workers"] {
+        props.insert(key.into(), json!({"type": "integer", "minimum": 1}));
+    }
+    props.insert("timeout_ms".into(), json!({"type": "integer", "minimum": 100}));
+    props.insert(
+        "output_format".into(),
+        json!({"type": "string", "enum": ["auto", "mp3", "aac", "m4a", "ogg", "opus", "flac", "wav", "raw"]}),
+    );
+    props.insert(
+        "target_kind".into(),
+        json!({"type": "string", "enum": ["station", "podcast"]}),
+    );
+    props.insert(
+        "mode".into(),
+        json!({"type": "string", "enum": ["once", "daily", "weekly"]}),
+    );
     json!({
         "type": "object",
         "additionalProperties": false,
-        "properties": {
-            "action": {
-                "type": "string",
-                "enum": [
-                    "status",
-                    "add_station",
-                    "remove_station",
-                    "list_stations",
-                    "discover_stations",
-                    "record_station",
-                    "record_parallel",
-                    "subscribe_podcast",
-                    "remove_podcast",
-                    "list_podcasts",
-                    "fetch_feed",
-                    "download_episode",
-                    "sync_podcasts",
-                    "schedule_add",
-                    "schedule_list",
-                    "schedule_remove",
-                    "schedule_due",
-                    "schedule_run_due"
-                ]
-            },
-            "store_path": {"type": "string", "minLength": 1},
-            "id": {"type": "string", "minLength": 1},
-            "station_id": {"type": "string", "minLength": 1},
-            "station_ids": {"type": ["array", "string"]},
-            "podcast_id": {"type": "string", "minLength": 1},
-            "name": {"type": "string", "minLength": 1},
-            "url": {"type": "string", "minLength": 1},
-            "feed_url": {"type": "string", "minLength": 1},
-            "directory_url": {"type": "string", "minLength": 1},
-            "import_discovered": {"type": "boolean"},
-            "query": {"type": "string"},
-            "genre": {"type": "string"},
-            "country": {"type": "string"},
-            "language": {"type": "string"},
-            "codec": {"type": "string"},
-            "bitrate_kbps": {"type": "integer", "minimum": 0},
-            "min_bitrate_kbps": {"type": "integer", "minimum": 0},
-            "icy_metadata": {"type": "boolean"},
-            "auto_download": {"type": "boolean"},
-            "max_episodes": {"type": "integer", "minimum": 1},
-            "episode_index": {"type": "integer", "minimum": 0},
-            "guid": {"type": "string"},
-            "output_dir": {"type": "string", "minLength": 1},
-            "output_format": {"type": "string", "enum": ["auto", "mp3", "aac", "m4a", "ogg", "opus", "flac", "wav", "raw"]},
-            "duration_seconds": {"type": "integer", "minimum": 0},
-            "max_bytes": {"type": "integer", "minimum": 1},
-            "timeout_ms": {"type": "integer", "minimum": 100},
-            "split_tracks": {"type": "boolean"},
-            "skip_ads": {"type": "boolean"},
-            "ad_keywords": {"type": ["array", "string"]},
-            "min_track_bytes": {"type": "integer", "minimum": 1},
-            "max_workers": {"type": "integer", "minimum": 1},
-            "target_kind": {"type": "string", "enum": ["station", "podcast"]},
-            "target_id": {"type": "string", "minLength": 1},
-            "mode": {"type": "string", "enum": ["once", "daily", "weekly"]},
-            "start_epoch_s": {"type": "integer", "minimum": 0},
-            "time_of_day_utc": {"type": "string"},
-            "weekdays": {"type": ["array", "string"]},
-            "enabled": {"type": "boolean"},
-            "now_epoch_s": {"type": "integer", "minimum": 0}
-        }
+        "properties": Value::Object(props)
     })
 }
 

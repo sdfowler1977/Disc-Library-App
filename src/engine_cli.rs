@@ -5051,6 +5051,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "live_chapter_markers"
             | "scene_collections"
             | "studio_compositor"
+            | "radio_podcast"
             | "disc_mastering"
             | "whep_studio"
     ) {
@@ -5939,7 +5940,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     // the request map before the settings merge: for an operation whose
     // saved settings are defaults rather than redirects, a field the panel
     // names itself must survive the merge.
-    let named_request_keys: Vec<String> = if gui && matches!(name, "restore_presets" | "studio_compositor") {
+    let named_request_keys: Vec<String> = if gui && matches!(name, "restore_presets" | "studio_compositor" | "radio_podcast") {
         explicit.keys().cloned().collect()
     } else {
         Vec::new()

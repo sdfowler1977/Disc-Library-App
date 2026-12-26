@@ -84,16 +84,16 @@ pub fn eject_optical_device(dev: &std::path::Path, mount_root: &std::path::Path)
     use std::os::unix::ffi::OsStrExt;
 
     extern "C" {
-        fn open(path: *const std::ffi::c_char, oflag: i32) -> i32;
-        fn close(fd: i32) -> i32;
-        fn ioctl(fd: i32, request: usize, ...) -> i32;
-        fn umount2(target: *const std::ffi::c_char, flags: i32) -> i32;
+        fn open(path: *const std::ffi::c_char, oflag: std::ffi::c_int, ...) -> std::ffi::c_int;
+        fn close(fd: std::ffi::c_int) -> std::ffi::c_int;
+        fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
+        fn umount2(target: *const std::ffi::c_char, flags: std::ffi::c_int) -> std::ffi::c_int;
     }
 
-    const O_RDONLY: i32 = 0;
-    const O_NONBLOCK: i32 = 0o4000;
-    const CDROMEJECT: usize = 0x5309;
-    const CDROM_LOCKDOOR: usize = 0x5329;
+    const O_RDONLY: std::ffi::c_int = 0;
+    const O_NONBLOCK: std::ffi::c_int = 0o4000;
+    const CDROMEJECT: std::ffi::c_ulong = 0x5309;
+    const CDROM_LOCKDOOR: std::ffi::c_ulong = 0x5329;
 
     if !mount_root.as_os_str().is_empty() {
         if let Ok(mnt) = CString::new(mount_root.as_os_str().as_bytes()) {

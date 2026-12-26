@@ -117,9 +117,8 @@ fn detect_cpu_vector_matrix_caps() -> CpuVectorMatrixCaps {
         features.push("avx512bf16");
     }
 
-    // SAFETY: CPUID is universally available on x86_64.
-    let max_leaf = unsafe { __cpuid_count(0, 0) }.eax;
-    let leaf1 = unsafe { __cpuid_count(1, 0) };
+    let max_leaf = __cpuid_count(0, 0).eax;
+    let leaf1 = __cpuid_count(1, 0);
     let clflush_chunks = (leaf1.ebx >> 8) & 0xFF;
     let cache_line_bytes = if clflush_chunks > 0 {
         clflush_chunks * 8
@@ -141,13 +140,12 @@ fn detect_cpu_vector_matrix_caps() -> CpuVectorMatrixCaps {
     let mut matrix_tile_bytes = 0u32;
 
     if max_leaf >= 7 {
-        // SAFETY: max_leaf >= 7 verified above.
-        let leaf7_0 = unsafe { __cpuid_count(7, 0) };
+        let leaf7_0 = __cpuid_count(7, 0);
         amx_tile = (leaf7_0.edx & (1 << 24)) != 0;
         amx_int8 = (leaf7_0.edx & (1 << 25)) != 0;
         amx_bf16 = (leaf7_0.edx & (1 << 22)) != 0;
         if leaf7_0.eax >= 1 {
-            let leaf7_1 = unsafe { __cpuid_count(7, 1) };
+            let leaf7_1 = __cpuid_count(7, 1);
             amx_fp16 = (leaf7_1.eax & (1 << 21)) != 0;
         }
     }
@@ -159,10 +157,9 @@ fn detect_cpu_vector_matrix_caps() -> CpuVectorMatrixCaps {
     let mut amx_os_enabled = amx_hw_present && ((xcr0 & XCR0_AMX_MASK) == XCR0_AMX_MASK);
 
     if amx_tile && max_leaf >= 0x1D {
-        // SAFETY: max_leaf >= 0x1D verified above.
-        let leaf1d_0 = unsafe { __cpuid_count(0x1D, 0) };
+        let leaf1d_0 = __cpuid_count(0x1D, 0);
         if leaf1d_0.eax >= 1 {
-            let leaf1d_1 = unsafe { __cpuid_count(0x1D, 1) };
+            let leaf1d_1 = __cpuid_count(0x1D, 1);
             let bytes_per_tile = (leaf1d_1.eax >> 16) & 0xFFFF;
             matrix_tile_bytes = bytes_per_tile;
             if bytes_per_tile < 1024 {
@@ -484,7 +481,7 @@ unsafe fn quantize_f32_to_u8_avx512f(src: &[[f32; 4]], dst: &mut [[u8; 4]], bgra
         let rounded = _mm512_add_ps(_mm512_mul_ps(clamped, scale), half);
         let ints = _mm512_cvttps_epi32(rounded);
         let mut tmp = [0i32; 16];
-        _mm512_storeu_si512(tmp.as_mut_ptr() as *mut i32, ints);
+        _mm512_storeu_si512(tmp.as_mut_ptr() as *mut __m512i, ints);
         for k in 0..4 {
             let b = k * 4;
             if bgra {
@@ -642,7 +639,7 @@ unsafe fn quantize_f32_to_u16_avx512f(src: &[[f32; 4]], dst: &mut [[u16; 4]]) {
         let rounded = _mm512_add_ps(_mm512_mul_ps(clamped, scale), half);
         let ints = _mm512_cvttps_epi32(rounded);
         let mut tmp = [0i32; 16];
-        _mm512_storeu_si512(tmp.as_mut_ptr() as *mut i32, ints);
+        _mm512_storeu_si512(tmp.as_mut_ptr() as *mut __m512i, ints);
         for k in 0..4 {
             let b = k * 4;
             dst[i + k] = [tmp[b] as u16, tmp[b + 1] as u16, tmp[b + 2] as u16, tmp[b + 3] as u16];

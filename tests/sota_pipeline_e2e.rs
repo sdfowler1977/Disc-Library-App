@@ -96,6 +96,7 @@ mod media_pipeline {
     mod h264_cabac;
     #[path = "../../src/media_pipeline/h264_deblock.rs"]
     mod h264_deblock;
+    pub use disc_library::media_pipeline::hevc_enc;
     #[path = "../../src/media_pipeline/legacy.rs"]
     pub mod legacy;
     #[path = "../../src/media_pipeline/metadata.rs"]
@@ -3693,18 +3694,6 @@ mod engine_cli {
         }
         std::fs::write(&path, registry.to_json_string()).map_err(|e| e.to_string())
     }
-}
-
-#[cfg(windows)]
-mod streaming_backend {
-    pub(crate) fn publish_live_recorder_vcam_frame(
-        _sequence: u64,
-        _width: u32,
-        _height: u32,
-        _fps: u32,
-        _pts_ms: u64,
-        _bgra: &[u8],
-    ) {}
 }
 
 /// The capture leaf modules the multi-monitor geometry lives in.
