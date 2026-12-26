@@ -258,6 +258,7 @@ impl App {
         let cap_picks = vec![false; cap_displays.len()];
         let cap_windows = crate::capture_select::list_windows();
         let cap_picker_decl = crate::dazzle_monitor_picker::validate_shipped_declaration()
+            .or_else(|_| crate::dazzle_monitor_picker::validate())
             .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
         let mut jobs = history();
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));

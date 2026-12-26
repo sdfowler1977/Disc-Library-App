@@ -10,9 +10,10 @@ use crate::hw_encoder_tuning::{
 };
 
 /// The rate control modes the platform's encoders offer.
-const MODES: [RateControlMode; 3] = [
+const MODES: [RateControlMode; 4] = [
     RateControlMode::ConstantBitrate,
     RateControlMode::VariableBitrate,
+    RateControlMode::VariableBitrateTwoPass,
     RateControlMode::ConstantQuality,
 ];
 
@@ -99,9 +100,9 @@ pub fn tuned_format(format: PixelFormat) -> hw_encoder_tuning::PixelFormat {
 fn platform_mode(mode: RateControlMode) -> RateControl {
     match mode {
         RateControlMode::ConstantBitrate => RateControl::ConstantBitrate,
-        RateControlMode::VariableBitrate | RateControlMode::ConstantQuality => {
-            RateControl::VariableBitrate
-        }
+        RateControlMode::VariableBitrate
+        | RateControlMode::VariableBitrateTwoPass
+        | RateControlMode::ConstantQuality => RateControl::VariableBitrate,
         RateControlMode::ConstantQuantizer => RateControl::VariableBitrate,
     }
 }

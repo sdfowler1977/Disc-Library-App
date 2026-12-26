@@ -98,18 +98,6 @@ fn capture_test_duration(value: Option<&str>) -> R<u64> {
 }
 
 pub fn cli(a: &[String]) -> R<String> {
-    crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
-        .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-    crate::dazzle_studio_shell::validate_shipped_studio_shell()
-        .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
-    crate::dazzle_hdr_replay_widgets::validate_shipped_declarations()
-        .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
-    crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
-        .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
-    crate::dazzle_monitor_picker::validate_shipped_declaration()
-        .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
-    crate::dazzle_restore_widgets::validate_shipped_restore_declarations()
-        .map_err(|e| format!("the shipped restore declarations drifted: {e}"))?;
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     let mut a = crate::engine_cli::configure_and_strip_memory_budget_cli(a)?;
     a = capture_cli_overrides(&a)?;

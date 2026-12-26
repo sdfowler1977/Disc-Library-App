@@ -1440,13 +1440,13 @@ impl Default for DownmixSettings {
     }
 }
 
-/// One insert plugin slot on a track or bus (built-in native Rust DSP module
-/// OR an explicitly user-supplied local CLAP / native C-ABI plugin binary).
+/// One insert module slot on a track or bus (built-in pure-Rust DSP module
+/// or a user-supplied local declarative JSON DSP rack recipe).
 #[derive(Clone, Debug, PartialEq)]
 pub struct PluginSlotSettings {
-    /// Built-in module identifier (e.g. `"builtin:tape_saturator"`) or `"external"`.
+    /// Built-in module identifier (e.g. `"builtin:tape_saturator"`) or recipe id.
     pub id: String,
-    /// Optional explicit local file path for a user-supplied CLAP or native C-ABI library.
+    /// Optional explicit local file path for a declarative JSON DSP module recipe.
     pub path: Option<String>,
     /// Bypass this plugin slot cleanly without removing it from the rack.
     pub bypass: bool,
@@ -1523,6 +1523,20 @@ pub fn builtin_plugins_json() -> Vec<serde_json::Value> {
             "abi": "builtin",
             "latency_frames": 0,
             "parameters": ["cutoff_hz"]
+        }),
+        serde_json::json!({
+            "id": "builtin:waveshaper",
+            "name": "Asymmetric Harmonic Waveshaper",
+            "abi": "builtin",
+            "latency_frames": 0,
+            "parameters": ["drive", "asymmetry", "output_gain"]
+        }),
+        serde_json::json!({
+            "id": "builtin:de_hum",
+            "name": "Mains Hum Harmonic Notch Bank",
+            "abi": "builtin",
+            "latency_frames": 0,
+            "parameters": ["fundamental_hz", "harmonics", "q"]
         }),
     ]
 }
@@ -8452,7 +8466,7 @@ pub fn convert_layout(
 }
 
 // ============================================================================
-// Modular Insert Plugin Host (Built-in Rust DSP Modules + Optional CLAP/C-ABI)
+// Modular Insert DSP Rack (Built-in Rust DSP Modules + Local Declarative Recipes)
 // ============================================================================
 
 enum PluginBackend {
@@ -8484,7 +8498,17 @@ enum PluginBackend {
     DcBlocker {
         hp: Biquad,
     },
-    External(disc_os_ffi::plugin_host::LoadedAudioPlugin),
+    Waveshaper {
+        drive: f64,
+        asymmetry: f64,
+        output_gain: f64,
+    },
+    DeHum {
+        notches: Vec<Biquad>,
+    },
+    DeclarativeChain {
+        stages: Vec<PluginSlotState>,
+    },
 }
 
 struct PluginSlotState {
@@ -8501,21 +8525,78 @@ impl PluginSlotState {
         channels: usize,
         sample_rate: u32,
     ) -> Result<Self, MixerError> {
+        Self::new_with_depth(settings, channels, sample_rate, 0)
+    }
+
+    fn new_with_depth(
+        settings: &PluginSlotSettings,
+        channels: usize,
+        sample_rate: u32,
+        depth: usize,
+    ) -> Result<Self, MixerError> {
+        if depth > 4 {
+            return Err(MixerError::InvalidSetting {
+                field: "plugin.path",
+                reason: "declarative DSP module recipe nesting exceeds maximum depth",
+            });
+        }
         let ch = channels.max(1);
         let rate = sample_rate.max(1) as f64;
-        if let Some(ref ext_path) = settings.path {
-            let loaded = disc_os_ffi::plugin_host::LoadedAudioPlugin::load(Path::new(ext_path))
+        if let Some(ref recipe_path) = settings.path {
+            let loaded = disc_os_ffi::plugin_host::load_module_recipe(Path::new(recipe_path))
                 .map_err(|_| MixerError::InvalidSetting {
                     field: "plugin.path",
-                    reason: "external audio plugin library could not be validated or loaded",
+                    reason: "DSP module recipe path could not be validated or loaded (external binary modules are refused)",
                 })?;
-            let info = loaded.info().clone();
+            let doc: serde_json::Value =
+                serde_json::from_str(&loaded.contents).map_err(|_| MixerError::InvalidSetting {
+                    field: "plugin.path",
+                    reason: "declarative DSP module recipe is not valid JSON",
+                })?;
+            let obj = doc.as_object().ok_or(MixerError::InvalidSetting {
+                field: "plugin.path",
+                reason: "declarative DSP module recipe must be a JSON object",
+            })?;
+            let display_name = obj
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| loaded.stem.clone());
+            let mut stage_specs = Vec::new();
+            if let Some(stages_val) = obj.get("stages") {
+                let arr = stages_val.as_array().ok_or(MixerError::InvalidSetting {
+                    field: "plugin.path",
+                    reason: "declarative DSP module recipe stages must be an array",
+                })?;
+                if arr.is_empty() {
+                    return Err(MixerError::InvalidSetting {
+                        field: "plugin.path",
+                        reason: "declarative DSP module recipe must define at least one active stage",
+                    });
+                }
+                for item in arr {
+                    stage_specs.push(Self::parse_recipe_stage(item, &settings.params)?);
+                }
+            } else {
+                stage_specs.push(Self::parse_recipe_stage(&doc, &settings.params)?);
+            }
+            let mut stages = Vec::with_capacity(stage_specs.len());
+            for stage_cfg in &stage_specs {
+                stages.push(Self::new_with_depth(stage_cfg, ch, sample_rate, depth + 1)?);
+            }
+            let latency = stages
+                .iter()
+                .filter(|s| !s.settings.bypass)
+                .map(PluginSlotState::latency_frames)
+                .sum();
             return Ok(Self {
                 settings: settings.clone(),
-                display_name: info.name,
-                abi_name: info.abi.key().to_owned(),
-                latency: info.latency_frames,
-                backend: PluginBackend::External(loaded),
+                display_name,
+                abi_name: loaded.format.key().to_owned(),
+                latency,
+                backend: PluginBackend::DeclarativeChain { stages },
             });
         }
         let id = settings.id.trim().to_ascii_lowercase();
@@ -8608,6 +8689,37 @@ impl PluginSlotState {
                 hp.set(first_order_high_pass_coefficients(cutoff_hz, rate));
                 ("DC Blocker".to_owned(), PluginBackend::DcBlocker { hp })
             }
+            "builtin:waveshaper" | "waveshaper" => {
+                let drive = param("drive", 2.0).clamp(0.25, 24.0);
+                let asymmetry = param("asymmetry", 0.15).clamp(-0.5, 0.5);
+                let output_gain = param("output_gain", 1.0).clamp(0.1, 4.0);
+                (
+                    "Asymmetric Harmonic Waveshaper".to_owned(),
+                    PluginBackend::Waveshaper {
+                        drive,
+                        asymmetry,
+                        output_gain,
+                    },
+                )
+            }
+            "builtin:de_hum" | "de_hum" => {
+                let fundamental = param("fundamental_hz", 60.0).clamp(40.0, 120.0);
+                let harmonics = (param("harmonics", 4.0).round() as usize).clamp(1, 8);
+                let q = param("q", 24.0).clamp(2.0, 80.0);
+                let mut notches = Vec::with_capacity(harmonics);
+                for h in 1..=harmonics {
+                    let freq = fundamental * h as f64;
+                    if freq < rate * 0.45 {
+                        let mut bq = Biquad::new(ch);
+                        bq.set(notch_coefficients(freq, q, rate));
+                        notches.push(bq);
+                    }
+                }
+                (
+                    "Mains Hum Harmonic Notch Bank".to_owned(),
+                    PluginBackend::DeHum { notches },
+                )
+            }
             _ => {
                 return Err(MixerError::InvalidSetting {
                     field: "plugin.id",
@@ -8621,6 +8733,62 @@ impl PluginSlotState {
             abi_name: "builtin".to_owned(),
             latency: 0,
             backend,
+        })
+    }
+
+    fn parse_recipe_stage(
+        val: &serde_json::Value,
+        override_params: &BTreeMap<String, f64>,
+    ) -> Result<PluginSlotSettings, MixerError> {
+        let map = val.as_object().ok_or(MixerError::InvalidSetting {
+            field: "plugin.path",
+            reason: "declarative DSP module stage must be a JSON object",
+        })?;
+        let id = map
+            .get("id")
+            .or_else(|| map.get("kind"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(MixerError::InvalidSetting {
+                field: "plugin.path",
+                reason: "declarative DSP module stage requires non-empty id or kind",
+            })?
+            .to_owned();
+        if map.get("path").is_some_and(|p| !p.is_null()) {
+            return Err(MixerError::InvalidSetting {
+                field: "plugin.path",
+                reason: "declarative DSP module stage must reference a built-in DSP module, not a nested path",
+            });
+        }
+        let bypass = map
+            .get("bypass")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let mix = map
+            .get("mix")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+            .unwrap_or(1.0);
+        let mut params = BTreeMap::new();
+        if let Some(pobj) = map.get("params").and_then(serde_json::Value::as_object) {
+            for (k, v) in pobj {
+                if let Some(num) = v.as_f64().filter(|n| n.is_finite()) {
+                    params.insert(k.clone(), num);
+                }
+            }
+        }
+        for (k, &v) in override_params {
+            if v.is_finite() {
+                params.insert(k.clone(), v);
+            }
+        }
+        Ok(PluginSlotSettings {
+            id,
+            path: None,
+            bypass,
+            mix,
+            params,
         })
     }
 
@@ -8741,25 +8909,28 @@ impl PluginSlotState {
             PluginBackend::DcBlocker { hp } => {
                 hp.process(signal);
             }
-            PluginBackend::External(loaded) => {
-                let channels = signal.len();
-                let frames = signal[0].len();
-                let mut interleaved = vec![0.0f64; channels * frames];
-                for f in 0..frames {
-                    for c in 0..channels {
-                        interleaved[f * channels + c] = signal[c][f];
+            PluginBackend::Waveshaper {
+                drive,
+                asymmetry,
+                output_gain,
+            } => {
+                let norm = 1.0 / (drive.tanh().max(1e-6));
+                let dc = (*asymmetry * *drive).tanh() * norm;
+                for ch in signal.iter_mut() {
+                    for s in ch.iter_mut() {
+                        let shaped = ((*s + *asymmetry) * *drive).tanh() * norm - dc;
+                        *s = shaped * *output_gain;
                     }
                 }
-                let param_vals: Vec<f64> = self.settings.params.values().copied().collect();
-                if loaded
-                    .process_interleaved_f64(channels, sample_rate, &mut interleaved, &param_vals)
-                    .is_ok()
-                {
-                    for f in 0..frames {
-                        for c in 0..channels {
-                            signal[c][f] = interleaved[f * channels + c];
-                        }
-                    }
+            }
+            PluginBackend::DeHum { notches } => {
+                for notch in notches.iter_mut() {
+                    notch.process(signal);
+                }
+            }
+            PluginBackend::DeclarativeChain { stages } => {
+                for stage in stages.iter_mut() {
+                    stage.process(signal, sample_rate);
                 }
             }
         }

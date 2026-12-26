@@ -75,6 +75,8 @@ pub mod media_pipeline {
     pub mod legacy;
     #[path = "metadata.rs"]
     pub mod metadata;
+    #[path = "mezzanine.rs"]
+    pub mod mezzanine;
     #[path = "mkv.rs"]
     pub mod mkv;
     #[path = "mp2.rs"]

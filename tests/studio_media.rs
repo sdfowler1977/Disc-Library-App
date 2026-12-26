@@ -1514,3 +1514,80 @@ fn studio_audio_mixer_widget_actions_hardware_monitoring_workers_spatial_and_com
     assert_eq!(mcp_reset["state"], "idle");
     assert_eq!(mcp_reset["track_count"], 0);
 }
+
+#[test]
+fn mixer_reset_surfaces_persistence_errors_and_unrelated_widget_drift_never_blocks_cli_or_headless() {
+    let work = Work::new();
+
+    // 1. Corrupt an unrelated shipped widget declaration inside a fresh CWD
+    //    (simulating drifted/stale UI declaration files on disk) and verify that
+    //    CLI mixer operations AND headless --serve startup STILL succeed (closure-gate eradication).
+    let broken_widgets = work.file("design").join("widgets");
+    fs::create_dir_all(&broken_widgets).unwrap();
+    fs::write(
+        broken_widgets.join("widget.disc-library.capture-studio.dzv3"),
+        "{ this is intentionally corrupt non-safety declaration JSON",
+    )
+    .unwrap();
+
+    let out = work
+        .command()
+        .current_dir(work.file(""))
+        .args([
+            "--mixer-widgets",
+            r#"{"action":"list_plugins"}"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "CLI mixer operation must not be blocked by unrelated drifted widget declaration: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let plugins_json: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(plugins_json["plugin_count"].as_u64().unwrap_or(0) >= 8);
+
+    // Headless server startup in the same drifted-widget directory must still bind and serve mixer ops.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut child = work
+        .command()
+        .current_dir(work.file(""))
+        .args(["--serve", &port.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut first_line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut first_line)
+        .unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(
+        first_line.trim(),
+        format!("http://127.0.0.1:{port}/mcp"),
+        "headless server must start even when an unrelated widget declaration on disk is corrupt"
+    );
+
+    // 2. Corrupt studio.json so persisting reset_mixer_controls fails; the public action
+    //    must return a truthful error rather than claiming reset_controls: true.
+    let studio_json = work.file("studio.json");
+    fs::write(&studio_json, "{ corrupt json for studio.json").unwrap();
+    let bad_reset = work
+        .command()
+        .args([
+            "--mixer-widgets",
+            r#"{"action":"reset_mixer_controls"}"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_reset.status.success(),
+        "reset_mixer_controls must fail honestly when studio.json cannot be loaded/saved; stdout={}",
+        String::from_utf8_lossy(&bad_reset.stdout)
+    );
+}

@@ -2578,7 +2578,7 @@ fn plugin_rack_builtin_dsp_and_strict_external_path_validation() {
         .fold(0.0f32, f32::max);
     assert!(max_diff > 0.05, "tape saturator must measurably shape signal: {max_diff}");
 
-    // Strict fail-fast refusal of parent-traversal external plugin library paths.
+    // Strict fail-fast refusal of parent-traversal and external binary plugin paths.
     let mut m_bad = Mixer::new(RATE);
     let b_bad = m_bad.add_bus(BusSettings::default()).unwrap();
     let err = m_bad
@@ -2598,4 +2598,67 @@ fn plugin_rack_builtin_dsp_and_strict_external_path_validation() {
         err.to_string().contains("plugin.path"),
         "expected plugin.path refusal, got {err}"
     );
+
+    // Local declarative JSON DSP recipe runs in pure Rust (zero dynamic library loading)
+    // and binary payloads (including .clap/.dll/.so or disguised ELF/PE magic) are refused.
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("disc-mixer-recipe-{stamp}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let recipe_path = dir.join("warm_rack.json");
+    std::fs::write(
+        &recipe_path,
+        r#"{"name":"Warm Rack","stages":[{"id":"builtin:waveshaper","params":{"drive":4.0,"asymmetry":0.1}},{"id":"builtin:dc_blocker","params":{"cutoff_hz":20.0}}]}"#,
+    )
+    .unwrap();
+    let mut m_rec = Mixer::new(RATE);
+    let b_rec = m_rec.add_bus(BusSettings::default()).unwrap();
+    m_rec
+        .add_track(TrackSettings {
+            routes: vec![Route::post_fader(b_rec, 0.0)],
+            plugins: vec![PluginSlotSettings {
+                id: "recipe:warm_rack".into(),
+                path: Some(recipe_path.to_string_lossy().into_owned()),
+                bypass: false,
+                mix: 1.0,
+                params: std::collections::BTreeMap::new(),
+            }],
+            ..TrackSettings::default()
+        })
+        .unwrap();
+    let rec_rep = m_rec.mix(&[tone.clone()]).unwrap();
+    assert_eq!(rec_rep.plugin_reports.len(), 1);
+    assert_eq!(rec_rep.plugin_reports[0].abi, "declarative_dsp_recipe");
+    assert_eq!(rec_rep.plugin_reports[0].name, "Warm Rack");
+    let rec_diff = rec_rep
+        .output
+        .samples()
+        .iter()
+        .zip(tone.samples().iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(rec_diff > 0.05, "declarative DSP recipe must measurably shape signal: {rec_diff}");
+
+    // External binary file extension (.clap) must be refused cleanly, never reported as a silent no-op.
+    let fake_clap = dir.join("dummy.clap");
+    std::fs::write(&fake_clap, b"MZ\x90\x00").unwrap();
+    let mut m_bin = Mixer::new(RATE);
+    let b_bin = m_bin.add_bus(BusSettings::default()).unwrap();
+    assert!(m_bin
+        .add_track(TrackSettings {
+            routes: vec![Route::post_fader(b_bin, 0.0)],
+            plugins: vec![PluginSlotSettings {
+                id: "binary:dummy".into(),
+                path: Some(fake_clap.to_string_lossy().into_owned()),
+                bypass: false,
+                mix: 1.0,
+                params: std::collections::BTreeMap::new(),
+            }],
+            ..TrackSettings::default()
+        })
+        .is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

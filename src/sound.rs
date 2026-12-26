@@ -2476,37 +2476,46 @@ fn mixer_widget_action(action: &str, x: &Value) -> Result<Value, String> {
         "reset_mixer_controls" => {
             let mut mixer = load_mixer_widget_state()?;
             mixer.reset();
-            save_mixer_widget_state(&mixer)?;
             let studio_path = crate::queue::home().join("studio.json");
             if studio_path.is_file() {
-                if let Ok(mut reg) = crate::engine_cli::runtime_settings() {
-                    let _ = reg.set_user(
-                        "audio.mixer_preset",
-                        crate::settings_registry::SettingValue::Text("none".into()),
-                    );
-                    let _ = reg.set_user(
-                        "audio.eq_enabled",
-                        crate::settings_registry::SettingValue::Bool(false),
-                    );
-                    let _ = reg.set_user(
-                        "audio.noise_gate_enabled",
-                        crate::settings_registry::SettingValue::Bool(false),
-                    );
-                    let _ = reg.set_user(
-                        "audio.compressor_enabled",
-                        crate::settings_registry::SettingValue::Bool(false),
-                    );
-                    let _ = reg.set_user(
-                        "audio.sidechain_enabled",
-                        crate::settings_registry::SettingValue::Bool(false),
-                    );
-                    let _ = reg.set_user(
-                        "audio.de_esser_enabled",
-                        crate::settings_registry::SettingValue::Bool(false),
-                    );
-                    let _ = crate::engine_cli::save_runtime_settings(&reg);
-                }
+                let mut reg = crate::engine_cli::runtime_settings().map_err(|e| {
+                    format!("Failed to load runtime settings during mixer reset: {e}")
+                })?;
+                reg.set_user(
+                    "audio.mixer_preset",
+                    crate::settings_registry::SettingValue::Text("none".into()),
+                )
+                .map_err(|e| format!("Failed to reset audio.mixer_preset: {e}"))?;
+                reg.set_user(
+                    "audio.eq_enabled",
+                    crate::settings_registry::SettingValue::Bool(false),
+                )
+                .map_err(|e| format!("Failed to reset audio.eq_enabled: {e}"))?;
+                reg.set_user(
+                    "audio.noise_gate_enabled",
+                    crate::settings_registry::SettingValue::Bool(false),
+                )
+                .map_err(|e| format!("Failed to reset audio.noise_gate_enabled: {e}"))?;
+                reg.set_user(
+                    "audio.compressor_enabled",
+                    crate::settings_registry::SettingValue::Bool(false),
+                )
+                .map_err(|e| format!("Failed to reset audio.compressor_enabled: {e}"))?;
+                reg.set_user(
+                    "audio.sidechain_enabled",
+                    crate::settings_registry::SettingValue::Bool(false),
+                )
+                .map_err(|e| format!("Failed to reset audio.sidechain_enabled: {e}"))?;
+                reg.set_user(
+                    "audio.de_esser_enabled",
+                    crate::settings_registry::SettingValue::Bool(false),
+                )
+                .map_err(|e| format!("Failed to reset audio.de_esser_enabled: {e}"))?;
+                crate::engine_cli::save_runtime_settings(&reg).map_err(|e| {
+                    format!("Failed to persist reset mixer controls to studio.json: {e}")
+                })?;
             }
+            save_mixer_widget_state(&mixer)?;
             let mut out = mixer_widget_state_json("reset_mixer_controls", &mixer, None, None);
             out["reset_controls"] = json!(true);
             Ok(out)

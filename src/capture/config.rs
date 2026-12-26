@@ -271,9 +271,13 @@ pub struct BasicSettings {
     pub upscale_target: Option<u32>,
     /// The average video rate in kilobits a second. Any positive rate works.
     pub video_bitrate_kbps: u32,
-    /// The compressed picture codec: "h264", "hevc" or "av1".
+    /// Optional peak maximum video rate in kilobits a second for VBR 1-pass/2-pass (0 = auto).
+    pub video_max_bitrate_kbps: u32,
+    /// The video codec: "h264", "hevc", "av1", "prores", "prores_hq",
+    /// "prores_lt", "prores_proxy", "ffv1", or "v210".
     pub video_codec: String,
-    /// How the encoder holds the rate: "cbr", "vbr", "cqp" or "lossless".
+    /// How the encoder holds the rate: "cbr", "vbr", "vbr_1pass", "vbr_2pass",
+    /// "cqp", "crf", or "lossless".
     pub rate_control: String,
     /// Pictures the encoder may look ahead before it spends the rate.
     pub lookahead_frames: u32,
@@ -319,6 +323,7 @@ impl Default for BasicSettings {
             max_minutes: 0,
             upscale_target: None,
             video_bitrate_kbps: 8_000,
+            video_max_bitrate_kbps: 0,
             video_codec: "h264".to_owned(),
             rate_control: "vbr".to_owned(),
             lookahead_frames: 4,
@@ -345,11 +350,15 @@ pub struct StudioSettings {
     pub encoder: EncoderPreference,
     /// The average video rate in kilobits a second. Any positive rate works.
     pub video_bitrate_kbps: u32,
+    /// Optional peak maximum video rate in kilobits a second for VBR 1-pass/2-pass (0 = auto).
+    pub video_max_bitrate_kbps: u32,
     /// The average rate of the default audio track in kilobits a second.
     pub audio_bitrate_kbps: u32,
-    /// The compressed picture codec: "h264", "hevc" or "av1".
+    /// The video codec: "h264", "hevc", "av1", "prores", "prores_hq",
+    /// "prores_lt", "prores_proxy", "ffv1", or "v210".
     pub video_codec: String,
-    /// How the encoder holds the rate: "cbr", "vbr", "cqp" or "lossless".
+    /// How the encoder holds the rate: "cbr", "vbr", "vbr_1pass", "vbr_2pass",
+    /// "cqp", "crf", or "lossless".
     pub rate_control: String,
     /// Pictures the encoder may look ahead before it spends the rate.
     pub lookahead_frames: u32,
@@ -387,6 +396,7 @@ impl Default for StudioSettings {
             stream_endpoint: String::new(),
             encoder: EncoderPreference::default(),
             video_bitrate_kbps: 8_000,
+            video_max_bitrate_kbps: 0,
             audio_bitrate_kbps: 192,
             video_codec: "h264".to_owned(),
             rate_control: "vbr".to_owned(),
@@ -467,6 +477,9 @@ impl EngineSettings {
             out.push_str(&format!("cap.basic.upscale={target}\n"));
         }
         out.push_str(&format!("cap.basic.video_kbps={}\n", b.video_bitrate_kbps));
+        if b.video_max_bitrate_kbps > 0 {
+            out.push_str(&format!("cap.basic.video_max_kbps={}\n", b.video_max_bitrate_kbps));
+        }
         out.push_str(&format!("cap.basic.video_codec={}\n", b.video_codec));
         out.push_str(&format!("cap.basic.rate_control={}\n", b.rate_control));
         out.push_str(&format!("cap.basic.lookahead={}\n", b.lookahead_frames));
@@ -495,6 +508,9 @@ impl EngineSettings {
         }
         out.push_str(&format!("cap.adv.encoder={}\n", a.encoder.serialize()));
         out.push_str(&format!("cap.adv.video_kbps={}\n", a.video_bitrate_kbps));
+        if a.video_max_bitrate_kbps > 0 {
+            out.push_str(&format!("cap.adv.video_max_kbps={}\n", a.video_max_bitrate_kbps));
+        }
         out.push_str(&format!("cap.adv.audio_kbps={}\n", a.audio_bitrate_kbps));
         out.push_str(&format!("cap.adv.output_height={}\n", a.output_height));
         if let Some(target) = a.upscale_target {
@@ -559,6 +575,10 @@ impl EngineSettings {
                     self.basic.video_bitrate_kbps =
                         v.parse().unwrap_or(self.basic.video_bitrate_kbps)
                 }
+                "cap.basic.video_max_kbps" => {
+                    self.basic.video_max_bitrate_kbps =
+                        v.parse().unwrap_or(self.basic.video_max_bitrate_kbps)
+                }
                 "cap.basic.video_codec" => self.basic.video_codec = v.to_owned(),
                 "cap.basic.rate_control" => self.basic.rate_control = v.to_owned(),
                 "cap.basic.lookahead" => {
@@ -592,6 +612,10 @@ impl EngineSettings {
                 "cap.adv.video_kbps" => {
                     self.studio.video_bitrate_kbps =
                         v.parse().unwrap_or(self.studio.video_bitrate_kbps)
+                }
+                "cap.adv.video_max_kbps" => {
+                    self.studio.video_max_bitrate_kbps =
+                        v.parse().unwrap_or(self.studio.video_max_bitrate_kbps)
                 }
                 "cap.adv.audio_kbps" => {
                     self.studio.audio_bitrate_kbps =

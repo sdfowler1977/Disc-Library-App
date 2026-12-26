@@ -1603,6 +1603,7 @@ struct AudioMixDspState {
     cached_config: Option<AudioMixDspConfig>,
     cached_sample_rate: u32,
     strip: Option<disc_library::studio_audio_mixer::RealTimeStrip>,
+    stream_strip: Option<disc_library::studio_audio_mixer::RealTimeStrip>,
     norm_scratch: Vec<f64>,
     key_scratch: Vec<f64>,
 }
@@ -1947,25 +1948,33 @@ fn mix_scene_audio(
         *v *= master;
     }
 
-    // Apply live 5-stage pure-Rust Audio Restoration Rack (`audio.restoration_preset`) before dynamics.
+    // Apply live 5-stage pure-Rust Audio Restoration Rack (`audio.restoration_preset`) before dynamics
+    // on both the program recording bus and the separate streaming bus when active.
     apply_live_audio_restoration(&mut samples, &dsp.restoration_preset);
+    if need_separate_stream && !stream_samples.is_empty() {
+        apply_live_audio_restoration(&mut stream_samples, &dsp.restoration_preset);
+    }
 
     // Apply live pure-Rust Studio Audio DSP Rack (`studio_audio_mixer::RealTimeStrip`)
-    // whenever any EQ, gate, compressor, de-esser, sidechain, limiter, or preset chain is active.
+    // whenever any EQ, gate, compressor, de-esser, sidechain, limiter, or preset chain is active,
+    // using an independent stateful strip for the separate streaming bus so its envelopes and
+    // filters never cross-contaminate the program recording bus.
     let mix_rate = active_sample_rate.unwrap_or(48_000);
     if dsp.needs_rack() {
-        if dsp_state.cached_config.as_ref() != Some(dsp)
-            || dsp_state.cached_sample_rate != mix_rate
-            || dsp_state.strip.is_none()
-        {
+        let config_changed = dsp_state.cached_config.as_ref() != Some(dsp)
+            || dsp_state.cached_sample_rate != mix_rate;
+        if config_changed || dsp_state.strip.is_none() {
             dsp_state.strip = Some(dsp.build_realtime_strip(mix_rate));
+        }
+        if need_separate_stream && (config_changed || dsp_state.stream_strip.is_none()) {
+            dsp_state.stream_strip = Some(dsp.build_realtime_strip(mix_rate));
+        } else if !need_separate_stream {
+            dsp_state.stream_strip = None;
+        }
+        if config_changed {
             dsp_state.cached_config = Some(dsp.clone());
             dsp_state.cached_sample_rate = mix_rate;
         }
-        dsp_state.norm_scratch.clear();
-        dsp_state
-            .norm_scratch
-            .extend(samples.iter().map(|&s| s / 32768.0));
         let has_key = if dsp.sidechain_enabled {
             if let Some(m) = isolated_mic.as_ref() {
                 dsp_state.key_scratch.clear();
@@ -1979,12 +1988,30 @@ fn mix_scene_audio(
         } else {
             false
         };
+        let key_slice = has_key.then_some(dsp_state.key_scratch.as_slice());
+
+        dsp_state.norm_scratch.clear();
+        dsp_state
+            .norm_scratch
+            .extend(samples.iter().map(|&s| s / 32768.0));
         if let Some(strip) = dsp_state.strip.as_mut() {
-            let key_slice = has_key.then_some(dsp_state.key_scratch.as_slice());
             strip.process_interleaved(&mut dsp_state.norm_scratch, key_slice);
         }
         for (dst, &src) in samples.iter_mut().zip(dsp_state.norm_scratch.iter()) {
             *dst = (src * 32768.0).clamp(-32768.0, 32767.0);
+        }
+
+        if need_separate_stream && !stream_samples.is_empty() {
+            dsp_state.norm_scratch.clear();
+            dsp_state
+                .norm_scratch
+                .extend(stream_samples.iter().map(|&s| s / 32768.0));
+            if let Some(stream_strip) = dsp_state.stream_strip.as_mut() {
+                stream_strip.process_interleaved(&mut dsp_state.norm_scratch, key_slice);
+            }
+            for (dst, &src) in stream_samples.iter_mut().zip(dsp_state.norm_scratch.iter()) {
+                *dst = (src * 32768.0).clamp(-32768.0, 32767.0);
+            }
         }
     }
     let ceiling = if dsp.limiter_enabled {
@@ -4380,6 +4407,105 @@ mod tests {
             "live limiter ceiling exceeded: peak={peak} > {ceiling_i16}"
         );
         assert!(peak > 10_000, "live limiter output unexpectedly silent: {peak}");
+    }
+
+    #[test]
+    fn separate_stream_output_applies_full_dsp_rack_and_restoration() {
+        let mut session = session();
+        let mut dsp = AudioMixDspConfig::from_registry(None);
+        dsp.vod_track_enabled = true;
+        dsp.vod_track_index = 2; // exclude mic from stream_override while keeping desktop loopback on stream
+        dsp.compressor_enabled = true;
+        dsp.compressor_threshold_db = -24.0;
+        dsp.compressor_ratio = 8.0;
+        dsp.compressor_makeup_db = 0.0;
+        dsp.eq_enabled = true;
+        dsp.eq_high_pass_hz = 250.0;
+        dsp.sidechain_enabled = true;
+        dsp.sidechain_threshold_db = -30.0;
+        dsp.sidechain_depth_db = -18.0;
+        dsp.restoration_preset = "broadcast".into();
+        dsp.limiter_enabled = true;
+        dsp.limiter_ceiling_db = -6.0;
+
+        let mut state = AudioMixDspState::default();
+        let sr = 48_000u32;
+        let frames = 1024usize;
+        let mut desktop_pcm = Vec::with_capacity(frames * 2);
+        let mut mic_pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f64 / sr as f64;
+            // Loud low-frequency desktop tone (80 Hz) + 1 kHz tone so HPF + compressor + sidechain + limiter all engage.
+            let desk = ((2.0 * std::f64::consts::PI * 80.0 * t).sin() * 14_000.0
+                + (2.0 * std::f64::consts::PI * 1_000.0 * t).sin() * 14_000.0)
+                .round() as i16;
+            let mic = ((2.0 * std::f64::consts::PI * 400.0 * t).sin() * 16_000.0).round() as i16;
+            desktop_pcm.push(desk);
+            desktop_pcm.push(desk);
+            mic_pcm.push(mic);
+            mic_pcm.push(mic);
+        }
+        let raw_rms = (desktop_pcm
+            .iter()
+            .map(|&s| {
+                let v = f64::from(s) / 32768.0;
+                v * v
+            })
+            .sum::<f64>()
+            / desktop_pcm.len() as f64)
+            .sqrt();
+
+        let mut last_stream: Option<AudioChunk> = None;
+        for chunk_idx in 0..6u64 {
+            let res = mix_scene_audio(
+                &mut session,
+                chunk_idx * 21,
+                Some(AudioChunk {
+                    sample_rate: sr,
+                    channels: 2,
+                    samples: desktop_pcm.clone(),
+                }),
+                Some(AudioChunk {
+                    sample_rate: sr,
+                    channels: 2,
+                    samples: mic_pcm.clone(),
+                }),
+                &Default::default(),
+                &Default::default(),
+                &dsp,
+                &mut state,
+            )
+            .unwrap();
+            assert!(res.program.is_some());
+            last_stream = res.stream_override;
+        }
+        assert!(state.stream_strip.is_some(), "separate stream bus must own its own DSP strip");
+        let stream_chunk = last_stream.expect("separate stream_override chunk must be produced");
+        let stream_rms = (stream_chunk
+            .samples
+            .iter()
+            .map(|&s| {
+                let v = f64::from(s) / 32768.0;
+                v * v
+            })
+            .sum::<f64>()
+            / stream_chunk.samples.len() as f64)
+            .sqrt();
+        let ceiling_i16 = (10.0_f64.powf(dsp.limiter_ceiling_db / 20.0) * 32768.0).ceil() as u16 + 2;
+        let stream_peak = stream_chunk
+            .samples
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            stream_peak <= ceiling_i16,
+            "separate stream output must respect limiter ceiling: {stream_peak} > {ceiling_i16}"
+        );
+        assert!(
+            stream_rms < raw_rms * 0.55,
+            "separate stream output must be attenuated by enabled EQ/compressor/sidechain/restoration: stream_rms={stream_rms:.4} vs raw_rms={raw_rms:.4}"
+        );
     }
 
     #[test]

@@ -479,6 +479,7 @@ impl EncoderTelemetry {
         match mode {
             RateControlMode::ConstantBitrate => "constant bitrate",
             RateControlMode::VariableBitrate => "variable bitrate",
+            RateControlMode::VariableBitrateTwoPass => "two-pass variable bitrate",
             RateControlMode::ConstantQuality => "constant quality",
             RateControlMode::ConstantQuantizer => "constant quantizer",
         }

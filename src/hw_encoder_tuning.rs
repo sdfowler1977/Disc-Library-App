@@ -253,9 +253,13 @@ fn class_megapixels(height: u32) -> f64 {
 pub enum RateControlMode {
     /// Every picture group is given the same budget.
     ConstantBitrate,
-    /// The encoder may spend freely between the picture groups, up to the
-    /// ceiling.
+    /// Single-pass variable bitrate: the encoder may spend freely between the
+    /// picture groups up to the ceiling.
     VariableBitrate,
+    /// Independent two-pass variable bitrate: pass one measures complexity
+    /// across the sequence and pass two allocates bits to meet target and max
+    /// bitrate bounds.
+    VariableBitrateTwoPass,
     /// The encoder is given a quality target and works out the rate.
     ConstantQuality,
     /// The encoder is given a quantizer and spends what the picture needs.
@@ -297,11 +301,30 @@ impl RateProfile {
     /// ladder uses: the encoder may reach half again the target and the
     /// buffer holds two seconds at the target rate.
     pub fn for_bitrate(target_bitrate_kbps: u32, mode: RateControlMode) -> Self {
+        Self::for_vbr_bounds(
+            target_bitrate_kbps,
+            target_bitrate_kbps + target_bitrate_kbps / 2,
+            mode,
+        )
+    }
+
+    /// The rate settings for explicit target and peak maximum bitrate bounds
+    /// (used for 1-pass and 2-pass VBR, CBR, CQP, and CRF ingest profiles).
+    pub fn for_vbr_bounds(
+        target_bitrate_kbps: u32,
+        max_bitrate_kbps: u32,
+        mode: RateControlMode,
+    ) -> Self {
+        let ceiling = if mode == RateControlMode::ConstantBitrate {
+            target_bitrate_kbps
+        } else {
+            max_bitrate_kbps.max(target_bitrate_kbps)
+        };
         Self {
             mode,
             target_bitrate_kbps,
-            max_bitrate_kbps: target_bitrate_kbps + target_bitrate_kbps / 2,
-            buffer_size_kbits: target_bitrate_kbps * 2,
+            max_bitrate_kbps: ceiling,
+            buffer_size_kbits: target_bitrate_kbps.saturating_mul(2),
             min_quantizer: 10,
             max_quantizer: 51,
         }
@@ -635,6 +658,7 @@ impl HardwareCapabilities {
                 rate_control_modes: &[
                     RateControlMode::ConstantBitrate,
                     RateControlMode::VariableBitrate,
+                    RateControlMode::VariableBitrateTwoPass,
                     RateControlMode::ConstantQuality,
                 ],
                 max_b_frames: 3,
@@ -653,6 +677,7 @@ impl HardwareCapabilities {
                 rate_control_modes: &[
                     RateControlMode::ConstantBitrate,
                     RateControlMode::VariableBitrate,
+                    RateControlMode::VariableBitrateTwoPass,
                     RateControlMode::ConstantQuality,
                     RateControlMode::ConstantQuantizer,
                 ],
@@ -672,6 +697,7 @@ impl HardwareCapabilities {
                 rate_control_modes: &[
                     RateControlMode::ConstantBitrate,
                     RateControlMode::VariableBitrate,
+                    RateControlMode::VariableBitrateTwoPass,
                     RateControlMode::ConstantQuality,
                     RateControlMode::ConstantQuantizer,
                 ],
@@ -1024,6 +1050,7 @@ pub const fn mode_label(mode: RateControlMode) -> &'static str {
     match mode {
         RateControlMode::ConstantBitrate => "constant bitrate",
         RateControlMode::VariableBitrate => "variable bitrate",
+        RateControlMode::VariableBitrateTwoPass => "two-pass variable bitrate",
         RateControlMode::ConstantQuality => "constant quality",
         RateControlMode::ConstantQuantizer => "constant quantizer",
     }
@@ -1159,27 +1186,33 @@ pub struct RateControlSettings {
 impl RateControlSettings {
     /// The settings a negotiated profile and codec work with.
     ///
-    /// A quality target is met in two passes, because the encoder has to see
-    /// the whole picture before it can work out what the picture costs. A
-    /// rate target is met in one pass.
+    /// Two-pass VBR and constant-quality profiles run an analysis pass before
+    /// final bit allocation; single-pass VBR and CBR complete in one pass.
     pub fn for_profile(profile: &NegotiatedProfile, codec: &NegotiatedCodec) -> Self {
         Self::for_rate(&profile.rate, codec)
     }
 
     /// The settings a rate and a negotiated codec work with.
     ///
-    /// The rate the caller asked for is the target, half of it is the floor
-    /// the encoder may fall to, and the quantizer the encoder starts from is
-    /// the one the rate profile allows.
+    /// Preserves explicit target and peak maximum bitrate bounds and enables
+    /// two-pass encoding for independent two-pass VBR as well as constant-quality.
     pub fn for_rate(rate: &RateProfile, codec: &NegotiatedCodec) -> Self {
+        let max_bitrate_kbps = if codec.rate_control == RateControlMode::ConstantBitrate {
+            rate.target_bitrate_kbps
+        } else {
+            rate.max_bitrate_kbps.max(rate.target_bitrate_kbps)
+        };
         Self {
             mode: codec.rate_control,
             target_bitrate_kbps: rate.target_bitrate_kbps,
-            max_bitrate_kbps: rate.max_bitrate_kbps,
+            max_bitrate_kbps,
             min_bitrate_kbps: rate.target_bitrate_kbps / 2,
             quantizer: rate.max_quantizer,
             lookahead_frames: codec.lookahead_frames,
-            two_pass: codec.rate_control == RateControlMode::ConstantQuality,
+            two_pass: matches!(
+                codec.rate_control,
+                RateControlMode::VariableBitrateTwoPass | RateControlMode::ConstantQuality
+            ),
         }
     }
 }
@@ -2572,5 +2605,38 @@ mod tests {
         assert_eq!(settings.min_bitrate_kbps, 4_000);
         assert_eq!(settings.lookahead_frames, 3);
         assert!(settings.two_pass, "a quality target is met in two passes");
+    }
+
+    #[test]
+    fn independent_two_pass_vbr_preserves_target_and_max_bitrate_and_sets_two_pass() {
+        let vbr_2p = RateProfile::for_vbr_bounds(
+            12_000,
+            20_000,
+            RateControlMode::VariableBitrateTwoPass,
+        );
+        assert_eq!(vbr_2p.target_bitrate_kbps, 12_000);
+        assert_eq!(vbr_2p.max_bitrate_kbps, 20_000);
+        let codec_2p = NegotiatedCodec {
+            codec: VideoCodec::H264,
+            pixel_format: PixelFormat::Nv12,
+            bit_depth: 8,
+            hardware: true,
+            rate_control: RateControlMode::VariableBitrateTwoPass,
+            lookahead_frames: 4,
+            adjustments: Vec::new(),
+        };
+        let s2 = RateControlSettings::for_rate(&vbr_2p, &codec_2p);
+        assert!(s2.two_pass, "VariableBitrateTwoPass must enable two_pass");
+        assert_eq!(s2.target_bitrate_kbps, 12_000);
+        assert_eq!(s2.max_bitrate_kbps, 20_000);
+
+        let vbr_1p = RateProfile::for_vbr_bounds(12_000, 20_000, RateControlMode::VariableBitrate);
+        let codec_1p = NegotiatedCodec {
+            rate_control: RateControlMode::VariableBitrate,
+            ..codec_2p
+        };
+        let s1 = RateControlSettings::for_rate(&vbr_1p, &codec_1p);
+        assert!(!s1.two_pass, "single-pass VariableBitrate must stay one-pass");
+        assert_eq!(s1.max_bitrate_kbps, 20_000);
     }
 }

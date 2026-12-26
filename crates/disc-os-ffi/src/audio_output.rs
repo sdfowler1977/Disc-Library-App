@@ -1,9 +1,10 @@
 //! Safe OS audio monitoring output wrappers (Windows WASAPI Render + WinMM
-//! fallback; Linux PipeWire/PulseAudio + ALSA playback fallback).
+//! fallback; Linux direct kernel ALSA PCM character-device ioctl output).
 //!
 //! All `unsafe` OS FFI lives inside this crate so the audio mixer, UI, and
 //! live recorder route monitor mixes directly to real hardware endpoints
-//! without external programs or third-party audio crates.
+//! without external programs, sound servers, or dynamically loaded third-party
+//! runtime libraries.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -24,7 +25,7 @@ pub struct AudioOutputDevice {
     pub channels: u16,
     /// Native endpoint sample rate in hertz reported by the OS mixer.
     pub sample_rate: u32,
-    /// Active OS audio backend (`"wasapi"`, `"winmm"`, `"pipewire"`, `"pulseaudio"`, `"alsa"`).
+    /// Active OS audio backend (`"wasapi"`, `"winmm"`, `"alsa"`).
     pub backend: String,
 }
 
@@ -1002,16 +1003,30 @@ mod win_audio {
             cursor += take;
         }
         // Let the buffered frames drain cleanly to the DAC/endpoint.
+        let mut drained = false;
         while start.elapsed() < deadline {
-            let pad = session.current_padding().unwrap_or(0);
-            if pad == 0 {
-                break;
+            match session.current_padding() {
+                Ok(0) => {
+                    drained = true;
+                    break;
+                }
+                Ok(_) => thread::sleep(Duration::from_millis(4)),
+                Err(_) => break,
             }
-            thread::sleep(Duration::from_millis(4));
         }
         session.stop();
 
         let duration_ms = ((cursor as u64 * 1000) / session.sample_rate.max(1) as u64).max(1);
+        let delivered = cursor == total_dst_frames && cursor > 0 && drained;
+        let fallback_reason = if delivered {
+            None
+        } else if cursor < total_dst_frames {
+            Some(format!(
+                "WASAPI render timed out after writing {cursor} of {total_dst_frames} frames"
+            ))
+        } else {
+            Some("WASAPI endpoint did not confirm full buffer drain before deadline".into())
+        };
         Ok(MonitorPlaybackReceipt {
             backend: "wasapi".into(),
             device_id: device.id.clone(),
@@ -1021,8 +1036,8 @@ mod win_audio {
             source_frames,
             frames_written: cursor,
             duration_ms,
-            delivered_to_hardware: cursor > 0,
-            fallback_reason: None,
+            delivered_to_hardware: delivered,
+            fallback_reason,
         })
     }
 
@@ -1082,114 +1097,526 @@ mod win_audio {
 }
 
 // ============================================================================
-// Linux PipeWire/PulseAudio + ALSA Playback backend
+// Linux Direct Kernel ALSA PCM Output (zero dlopen, zero external libraries)
 // ============================================================================
+
+/// Hardware PCM sample format negotiated directly with Linux ALSA kernel PCM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelPcmFormat {
+    Float32Le,
+    S32Le,
+    S16Le,
+}
+
+impl KernelPcmFormat {
+    /// Linux `<sound/asound.h>` `SNDRV_PCM_FORMAT_*` enum code.
+    pub const fn alsa_format_id(self) -> u32 {
+        match self {
+            Self::S16Le => 2,
+            Self::S32Le => 10,
+            Self::Float32Le => 14,
+        }
+    }
+
+    /// Bytes per single interleaved channel sample.
+    pub const fn bytes_per_sample(self) -> usize {
+        match self {
+            Self::S16Le => 2,
+            Self::S32Le | Self::Float32Le => 4,
+        }
+    }
+}
+
+/// Convert normalized interleaved `f32` audio samples (`[-1.0, 1.0]`) into raw
+/// little-endian bytes for the negotiated kernel ALSA hardware format.
+pub fn pack_kernel_pcm_samples(samples: &[f32], fmt: KernelPcmFormat) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * fmt.bytes_per_sample());
+    match fmt {
+        KernelPcmFormat::Float32Le => {
+            for &s in samples {
+                let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                out.extend_from_slice(&clamped.to_le_bytes());
+            }
+        }
+        KernelPcmFormat::S32Le => {
+            for &s in samples {
+                let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                let scaled = (f64::from(clamped) * 2_147_483_647.0).round() as i32;
+                out.extend_from_slice(&scaled.to_le_bytes());
+            }
+        }
+        KernelPcmFormat::S16Le => {
+            for &s in samples {
+                let clamped = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                let scaled = (clamped * 32_767.0).round() as i16;
+                out.extend_from_slice(&scaled.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// Parse `/proc/asound/pcm` text into playback-capable ALSA hardware endpoints.
+///
+/// Format of each line in `/proc/asound/pcm`:
+/// `00-00: ALC897 Analog : ALC897 Analog : playback 1 : capture 1`
+pub fn parse_proc_asound_pcm_playback(text: &str) -> Vec<(u32, u32, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((prefix, rest)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let Some((card_s, dev_s)) = prefix.trim().split_once('-') else {
+            continue;
+        };
+        let (Ok(card), Ok(dev)) = (card_s.trim().parse::<u32>(), dev_s.trim().parse::<u32>()) else {
+            continue;
+        };
+        let segments: Vec<&str> = rest.split(':').map(str::trim).collect();
+        let has_playback = segments
+            .iter()
+            .any(|seg| seg.to_ascii_lowercase().starts_with("playback "));
+        if !has_playback {
+            continue;
+        }
+        let label = segments
+            .get(1)
+            .filter(|s| !s.is_empty() && !s.to_ascii_lowercase().starts_with("playback "))
+            .or_else(|| segments.first().filter(|s| !s.is_empty()))
+            .copied()
+            .unwrap_or("ALSA PCM");
+        out.push((card, dev, label.to_owned()));
+    }
+    out
+}
+
+/// Resolve an ALSA endpoint identifier (`hw:C,D`, `plughw:C,D`, or
+/// `/dev/snd/pcmC{C}D{D}p`) to its Linux kernel ALSA playback device path.
+pub fn resolve_alsa_playback_node(device_id: &str) -> Result<String, String> {
+    let trimmed = device_id.trim();
+    if let Some(rest) = trimmed.strip_prefix("/dev/snd/pcmC") {
+        if let Some((card_s, tail)) = rest.split_once('D') {
+            if let Some(dev_s) = tail.strip_suffix('p') {
+                if let (Ok(card), Ok(dev)) = (card_s.parse::<u32>(), dev_s.parse::<u32>()) {
+                    return Ok(format!("/dev/snd/pcmC{card}D{dev}p"));
+                }
+            }
+        }
+        return Err(format!("Invalid ALSA playback device node {device_id:?}"));
+    }
+    let pair = trimmed
+        .strip_prefix("hw:")
+        .or_else(|| trimmed.strip_prefix("plughw:"))
+        .ok_or_else(|| {
+            format!(
+                "Unsupported Linux audio output identifier {device_id:?} (expected hw:C,D, plughw:C,D, or /dev/snd/pcmC*D*p)"
+            )
+        })?;
+    let (card_s, dev_s) = pair
+        .split_once(',')
+        .ok_or_else(|| format!("Invalid ALSA card,device pair in {device_id:?}"))?;
+    let card = card_s
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("Invalid ALSA card index in {device_id:?}"))?;
+    let dev = dev_s
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("Invalid ALSA device index in {device_id:?}"))?;
+    Ok(format!("/dev/snd/pcmC{card}D{dev}p"))
+}
 
 #[cfg(target_os = "linux")]
 mod linux_audio {
     use super::*;
-    use std::ffi::{c_char, c_void, CString};
-    use std::ptr::{null, null_mut};
+    use std::ffi::c_void;
+    use std::fs::OpenOptions;
+    use std::os::unix::io::AsRawFd;
+    use std::path::Path;
 
-    type P = *mut c_void;
-
-    #[link(name = "dl")]
     extern "C" {
-        fn dlopen(name: *const c_char, flags: i32) -> P;
-        fn dlsym(lib: P, symbol: *const u8) -> P;
+        fn ioctl(fd: i32, request: usize, ...) -> i32;
     }
 
-    fn dl_open(name: &str) -> Option<P> {
-        let c = CString::new(name).ok()?;
-        // SAFETY: `c` is NUL-terminated; RTLD_LAZY (1) resolves symbols lazily.
-        let h = unsafe { dlopen(c.as_ptr(), 1) };
-        (!h.is_null()).then_some(h)
+    const IOC_NONE: usize = 0;
+    const IOC_WRITE: usize = 1;
+    const IOC_READ: usize = 2;
+
+    const fn ioc(dir: usize, ty: u8, nr: u8, size: usize) -> usize {
+        (dir << 30) | (size << 16) | ((ty as usize) << 8) | (nr as usize)
     }
 
-    fn dl_sym(handle: P, name: &str) -> Option<P> {
-        let c = CString::new(name).ok()?;
-        // SAFETY: `handle` came from `dlopen` and `c` is NUL-terminated.
-        let s = unsafe { dlsym(handle, c.as_ptr().cast()) };
-        (!s.is_null()).then_some(s)
-    }
+    const SNDRV_PCM_ACCESS_RW_INTERLEAVED: u32 = 3;
+    const SNDRV_PCM_SUBFORMAT_STD: u32 = 0;
 
-    const PA_STREAM_PLAYBACK: i32 = 1;
-    const PA_SAMPLE_FLOAT32LE: i32 = 5;
+    // Interval indices inside `snd_pcm_hw_params.intervals` (offset from FIRST_INTERVAL=8).
+    const IV_CHANNELS: usize = 2; // SNDRV_PCM_HW_PARAM_CHANNELS (10)
+    const IV_RATE: usize = 3; // SNDRV_PCM_HW_PARAM_RATE (11)
+    const IV_PERIOD_SIZE: usize = 5; // SNDRV_PCM_HW_PARAM_PERIOD_SIZE (13)
+    const IV_PERIODS: usize = 7; // SNDRV_PCM_HW_PARAM_PERIODS (15)
+    const IV_BUFFER_SIZE: usize = 9; // SNDRV_PCM_HW_PARAM_BUFFER_SIZE (17)
 
     #[repr(C)]
-    struct PaSampleSpec {
-        format: i32,
-        rate: u32,
-        channels: u8,
+    #[derive(Clone, Copy)]
+    struct SndMask {
+        bits: [u32; 8],
     }
 
-    type PaSimpleNew = unsafe extern "C" fn(
-        server: *const c_char,
-        name: *const c_char,
-        dir: i32,
-        dev: *const c_char,
-        stream_name: *const c_char,
-        ss: *const PaSampleSpec,
-        map: *const c_void,
-        attr: *const c_void,
-        error: *mut i32,
-    ) -> P;
-    type PaSimpleWrite = unsafe extern "C" fn(s: P, data: *const c_void, bytes: usize, error: *mut i32) -> i32;
-    type PaSimpleDrain = unsafe extern "C" fn(s: P, error: *mut i32) -> i32;
-    type PaSimpleFree = unsafe extern "C" fn(s: P);
-
-    struct PulseOut {
-        new: PaSimpleNew,
-        write: PaSimpleWrite,
-        drain: PaSimpleDrain,
-        free: PaSimpleFree,
-    }
-
-    fn load_pulse() -> Option<PulseOut> {
-        let lib = dl_open("libpulse-simple.so.0")?;
-        let new = dl_sym(lib, "pa_simple_new")?;
-        let write = dl_sym(lib, "pa_simple_write")?;
-        let drain = dl_sym(lib, "pa_simple_drain")?;
-        let free = dl_sym(lib, "pa_simple_free")?;
-        // SAFETY: Symbols from libpulse-simple.so.0 match published C ABI.
-        Some(unsafe {
-            PulseOut {
-                new: std::mem::transmute(new),
-                write: std::mem::transmute(write),
-                drain: std::mem::transmute(drain),
-                free: std::mem::transmute(free),
+    impl SndMask {
+        const fn all() -> Self {
+            Self {
+                bits: [u32::MAX; 8],
             }
-        })
+        }
+
+        const fn single(bit: u32) -> Self {
+            let mut bits = [0u32; 8];
+            let idx = (bit / 32) as usize;
+            if idx < 8 {
+                bits[idx] = 1u32 << (bit % 32);
+            }
+            Self { bits }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SndInterval {
+        min: u32,
+        max: u32,
+        flags: u32,
+    }
+
+    impl SndInterval {
+        const fn any() -> Self {
+            Self {
+                min: 0,
+                max: u32::MAX,
+                flags: 0,
+            }
+        }
+
+        const fn exact(val: u32) -> Self {
+            Self {
+                min: val,
+                max: val,
+                flags: 0x04, // SNDRV_INTERVAL_INTEGER
+            }
+        }
+
+        const fn range(min: u32, max: u32) -> Self {
+            Self {
+                min,
+                max,
+                flags: 0x04,
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SndPcmHwParams {
+        flags: u32,
+        masks: [SndMask; 3],
+        mres: [SndMask; 5],
+        intervals: [SndInterval; 12],
+        ires: [SndInterval; 9],
+        rmask: u32,
+        cmask: u32,
+        info: u32,
+        msbits: u32,
+        rate_num: u32,
+        rate_den: u32,
+        fifo_size: usize,
+        reserved: [u8; 64],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SndPcmSwParams {
+        tstamp_mode: i32,
+        period_step: u32,
+        sleep_min: u32,
+        avail_min: usize,
+        xfer_align: usize,
+        start_threshold: usize,
+        stop_threshold: usize,
+        silence_threshold: usize,
+        silence_size: usize,
+        boundary: usize,
+        proto: u32,
+        tstamp_type: u32,
+        reserved: [u8; 56],
+    }
+
+    #[repr(C)]
+    struct SndXferi {
+        result: isize,
+        buf: *mut c_void,
+        frames: usize,
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    const _: () = {
+        assert!(std::mem::size_of::<SndPcmHwParams>() == 608);
+        assert!(std::mem::size_of::<SndPcmSwParams>() == 136);
+        assert!(std::mem::size_of::<SndXferi>() == 24);
+    };
+
+    const SNDRV_PCM_IOCTL_HW_PARAMS: usize = ioc(
+        IOC_READ | IOC_WRITE,
+        b'A',
+        0x11,
+        std::mem::size_of::<SndPcmHwParams>(),
+    );
+    const SNDRV_PCM_IOCTL_SW_PARAMS: usize = ioc(
+        IOC_READ | IOC_WRITE,
+        b'A',
+        0x13,
+        std::mem::size_of::<SndPcmSwParams>(),
+    );
+    const SNDRV_PCM_IOCTL_PREPARE: usize = ioc(IOC_NONE, b'A', 0x40, 0);
+    const SNDRV_PCM_IOCTL_DROP: usize = ioc(IOC_NONE, b'A', 0x43, 0);
+    const SNDRV_PCM_IOCTL_DRAIN: usize = ioc(IOC_NONE, b'A', 0x44, 0);
+    const SNDRV_PCM_IOCTL_WRITEI_FRAMES: usize = ioc(
+        IOC_WRITE,
+        b'A',
+        0x50,
+        std::mem::size_of::<SndXferi>(),
+    );
+
+    const EPIPE: i32 = 32;
+    const ESTRPIPE: i32 = 86;
+
+    impl SndPcmHwParams {
+        fn new(format: KernelPcmFormat, channels: u32, rate: u32, period_frames: u32) -> Self {
+            let mut hw = Self {
+                flags: 0,
+                masks: [
+                    SndMask::single(SNDRV_PCM_ACCESS_RW_INTERLEAVED),
+                    SndMask::single(format.alsa_format_id()),
+                    SndMask::single(SNDRV_PCM_SUBFORMAT_STD),
+                ],
+                mres: [SndMask::all(); 5],
+                intervals: [SndInterval::any(); 12],
+                ires: [SndInterval::any(); 9],
+                rmask: u32::MAX,
+                cmask: 0,
+                info: 0,
+                msbits: 0,
+                rate_num: 0,
+                rate_den: 0,
+                fifo_size: 0,
+                reserved: [0u8; 64],
+            };
+            hw.intervals[IV_CHANNELS] = SndInterval::exact(channels);
+            hw.intervals[IV_RATE] = SndInterval::exact(rate);
+            hw.intervals[IV_PERIOD_SIZE] = SndInterval::range(period_frames.max(64), (period_frames * 4).max(256));
+            hw.intervals[IV_PERIODS] = SndInterval::range(2, 8);
+            hw.intervals[IV_BUFFER_SIZE] =
+                SndInterval::range(period_frames.saturating_mul(2).max(128), period_frames.saturating_mul(16).max(2048));
+            hw
+        }
+    }
+
+    struct AlsaKernelPcm {
+        file: std::fs::File,
+        format: KernelPcmFormat,
+        channels: u16,
+        sample_rate: u32,
+        period_frames: usize,
+    }
+
+    impl AlsaKernelPcm {
+        fn open(device: &AudioOutputDevice, preferred_rate: u32, preferred_ch: usize) -> Result<Self, String> {
+            let dev_path = resolve_alsa_playback_node(&device.id)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&dev_path)
+                .map_err(|e| format!("Failed to open ALSA kernel PCM device {dev_path}: {e}"))?;
+            let fd = file.as_raw_fd();
+
+            let mut rate_candidates = Vec::with_capacity(4);
+            for r in [preferred_rate, device.sample_rate, 48_000, 44_100] {
+                if r > 0 && !rate_candidates.contains(&r) {
+                    rate_candidates.push(r);
+                }
+            }
+            let mut ch_candidates = Vec::with_capacity(3);
+            for c in [preferred_ch as u32, u32::from(device.channels), 2, 1] {
+                if c > 0 && !ch_candidates.contains(&c) {
+                    ch_candidates.push(c);
+                }
+            }
+            let formats = [
+                KernelPcmFormat::Float32Le,
+                KernelPcmFormat::S32Le,
+                KernelPcmFormat::S16Le,
+            ];
+
+            let mut negotiated: Option<(KernelPcmFormat, SndPcmHwParams)> = None;
+            let mut last_err = std::io::Error::from_raw_os_error(0);
+            'outer: for &fmt in &formats {
+                for &rate in &rate_candidates {
+                    for &ch in &ch_candidates {
+                        let period = (rate / 50).clamp(128, 2048);
+                        let mut hw = SndPcmHwParams::new(fmt, ch, rate, period);
+                        // SAFETY: `fd` is a valid open ALSA PCM char device and `hw` matches kernel UAPI layout.
+                        let rc = unsafe { ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &mut hw) };
+                        if rc == 0 {
+                            negotiated = Some((fmt, hw));
+                            break 'outer;
+                        }
+                        last_err = std::io::Error::last_os_error();
+                    }
+                }
+            }
+            let (format, hw) = negotiated.ok_or_else(|| {
+                format!("ALSA kernel PCM hardware negotiation failed on {dev_path}: {last_err}")
+            })?;
+
+            let channels = hw.intervals[IV_CHANNELS].min.clamp(1, u16::MAX as u32) as u16;
+            let sample_rate = hw.intervals[IV_RATE].min.max(1);
+            let period_frames = (hw.intervals[IV_PERIOD_SIZE].min as usize).max(64);
+            let buffer_frames = (hw.intervals[IV_BUFFER_SIZE].min as usize).max(period_frames * 2);
+
+            let mut sw = SndPcmSwParams {
+                tstamp_mode: 0,
+                period_step: 1,
+                sleep_min: 0,
+                avail_min: period_frames,
+                xfer_align: 1,
+                start_threshold: period_frames.min(buffer_frames),
+                stop_threshold: buffer_frames,
+                silence_threshold: 0,
+                silence_size: 0,
+                boundary: buffer_frames,
+                proto: 0,
+                tstamp_type: 0,
+                reserved: [0u8; 56],
+            };
+            // SAFETY: `fd` is a configured ALSA PCM stream and `sw` matches kernel UAPI layout.
+            if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &mut sw) } < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!("ALSA kernel PCM SW_PARAMS failed on {dev_path}: {err}"));
+            }
+            // SAFETY: Prepares the configured ALSA PCM stream for playback frames.
+            if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) } < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!("ALSA kernel PCM PREPARE failed on {dev_path}: {err}"));
+            }
+
+            Ok(Self {
+                file,
+                format,
+                channels,
+                sample_rate,
+                period_frames,
+            })
+        }
+
+        fn write_interleaved_bytes(&self, bytes: &[u8], frames: usize) -> Result<usize, String> {
+            let frame_bytes = usize::from(self.channels) * self.format.bytes_per_sample();
+            if frames == 0 || frame_bytes == 0 {
+                return Ok(0);
+            }
+            if bytes.len() < frames * frame_bytes {
+                return Err("ALSA kernel PCM write buffer shorter than frame count".into());
+            }
+            let fd = self.file.as_raw_fd();
+            let mut offset_frames = 0usize;
+            while offset_frames < frames {
+                let remaining = frames - offset_frames;
+                let ptr = bytes[offset_frames * frame_bytes..].as_ptr() as *mut c_void;
+                let mut xfer = SndXferi {
+                    result: 0,
+                    buf: ptr,
+                    frames: remaining,
+                };
+                // SAFETY: `ptr` points to `remaining * frame_bytes` readable bytes for the kernel ioctl.
+                let rc = unsafe { ioctl(fd, SNDRV_PCM_IOCTL_WRITEI_FRAMES, &mut xfer) };
+                if rc == 0 {
+                    if xfer.result <= 0 {
+                        return Err("ALSA kernel PCM accepted zero frames during write".into());
+                    }
+                    offset_frames += xfer.result as usize;
+                    continue;
+                }
+                let err = std::io::Error::last_os_error();
+                let raw = err.raw_os_error().unwrap_or(0);
+                if raw == EPIPE || raw == ESTRPIPE {
+                    // Recover from underrun or suspend by re-preparing the kernel PCM stream.
+                    // SAFETY: `fd` is a valid configured ALSA PCM stream.
+                    if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) } < 0 {
+                        let prep_err = std::io::Error::last_os_error();
+                        return Err(format!("ALSA kernel PCM XRUN recovery failed: {prep_err}"));
+                    }
+                    continue;
+                }
+                return Err(format!("ALSA kernel PCM write failed: {err}"));
+            }
+            Ok(offset_frames)
+        }
+
+        fn drain(&self) -> Result<(), String> {
+            let fd = self.file.as_raw_fd();
+            // SAFETY: `fd` is an active ALSA kernel PCM playback descriptor.
+            if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_DRAIN) } < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(format!("ALSA kernel PCM drain failed: {err}"));
+            }
+            Ok(())
+        }
+
+        fn drop_stream(&self) {
+            let fd = self.file.as_raw_fd();
+            // SAFETY: Stops playback immediately on stream shutdown.
+            unsafe {
+                let _ = ioctl(fd, SNDRV_PCM_IOCTL_DROP);
+            }
+        }
     }
 
     pub fn enumerate_devices() -> Vec<AudioOutputDevice> {
-        let probe = crate::audio_linux::probe_linux_audio_stack();
         let mut out = Vec::new();
-        if probe.pulse_simple_available {
-            let backend = if probe.pipewire_runtime { "pipewire" } else { "pulseaudio" };
-            out.push(AudioOutputDevice {
-                id: "@DEFAULT_SINK@".into(),
-                name: if probe.pipewire_runtime {
-                    "Default PipeWire Monitor Output".into()
-                } else {
-                    "Default PulseAudio Monitor Output".into()
-                },
-                default: true,
-                channels: 2,
-                sample_rate: 48_000,
-                backend: backend.into(),
-            });
+        if let Ok(pcm_text) = std::fs::read_to_string("/proc/asound/pcm") {
+            for (card, dev, label) in parse_proc_asound_pcm_playback(&pcm_text) {
+                let node = format!("/dev/snd/pcmC{card}D{dev}p");
+                if Path::new(&node).exists() {
+                    out.push(AudioOutputDevice {
+                        id: format!("hw:{card},{dev}"),
+                        name: format!("ALSA {label} (hw:{card},{dev})"),
+                        default: out.is_empty(),
+                        channels: 2,
+                        sample_rate: 48_000,
+                        backend: "alsa".into(),
+                    });
+                }
+            }
         }
-        if probe.alsa_available {
-            for (idx, card) in probe.alsa_cards.iter().enumerate() {
-                out.push(AudioOutputDevice {
-                    id: format!("plughw:{idx},0"),
-                    name: format!("ALSA {card}"),
-                    default: out.is_empty(),
-                    channels: 2,
-                    sample_rate: 48_000,
-                    backend: "alsa".into(),
-                });
+        if out.is_empty() {
+            if let Ok(cards_text) = std::fs::read_to_string("/proc/asound/cards") {
+                for (idx, card) in crate::audio_linux::parse_proc_asound_cards(&cards_text)
+                    .into_iter()
+                    .enumerate()
+                {
+                    let node = format!("/dev/snd/pcmC{idx}D0p");
+                    if Path::new(&node).exists() {
+                        out.push(AudioOutputDevice {
+                            id: format!("hw:{idx},0"),
+                            name: format!("ALSA {card}"),
+                            default: out.is_empty(),
+                            channels: 2,
+                            sample_rate: 48_000,
+                            backend: "alsa".into(),
+                        });
+                    }
+                }
             }
         }
         out
@@ -1202,62 +1629,28 @@ mod linux_audio {
         src_samples: &[f32],
         source_frames: usize,
     ) -> Result<MonitorPlaybackReceipt, String> {
-        let Some(api) = load_pulse() else {
-            return Err("No Linux PulseAudio/PipeWire playback library available".into());
-        };
-        let dst_rate = device.sample_rate.max(1);
-        let dst_ch = device.channels.max(1) as usize;
+        let pcm = AlsaKernelPcm::open(device, src_rate, src_ch)?;
+        let dst_rate = pcm.sample_rate;
+        let dst_ch = usize::from(pcm.channels);
         let adapted = adapt_interleaved_f32(src_samples, src_rate, src_ch, dst_rate, dst_ch);
-        let frames = adapted.len() / dst_ch;
-        let app = CString::new("disc-library").unwrap();
-        let stream = CString::new("Audio Monitor").unwrap();
-        let dev_c = if device.id == "@DEFAULT_SINK@" {
-            None
-        } else {
-            CString::new(device.id.as_str()).ok()
-        };
-        let ss = PaSampleSpec {
-            format: PA_SAMPLE_FLOAT32LE,
-            rate: dst_rate,
-            channels: dst_ch.min(255) as u8,
-        };
-        let mut err = 0i32;
-        // SAFETY: Valid C strings and PaSampleSpec pointer.
-        let handle = unsafe {
-            (api.new)(
-                null(),
-                app.as_ptr(),
-                PA_STREAM_PLAYBACK,
-                dev_c.as_ref().map_or(null(), |c| c.as_ptr()),
-                stream.as_ptr(),
-                &ss,
-                null(),
-                null(),
-                &mut err,
-            )
-        };
-        if handle.is_null() {
-            return Err(format!("PulseAudio/PipeWire monitor stream open failed (code {err})"));
+        let total_frames = adapted.len() / dst_ch;
+        if total_frames == 0 {
+            return Err("Adapted monitor buffer is empty".into());
         }
-        let bytes = adapted.len() * std::mem::size_of::<f32>();
-        // SAFETY: `adapted` holds `bytes` readable bytes of f32 samples.
-        let w = unsafe { (api.write)(handle, adapted.as_ptr().cast(), bytes, &mut err) };
-        let _ = unsafe { (api.drain)(handle, &mut err) };
-        unsafe { (api.free)(handle) };
-        if w < 0 {
-            return Err(format!("PulseAudio/PipeWire monitor write failed (code {err})"));
-        }
-        let duration_ms = ((frames as u64 * 1000) / dst_rate as u64).max(1);
+        let encoded = pack_kernel_pcm_samples(&adapted, pcm.format);
+        let frames_written = pcm.write_interleaved_bytes(&encoded, total_frames)?;
+        pcm.drain()?;
+        let duration_ms = ((frames_written as u64 * 1000) / u64::from(dst_rate.max(1))).max(1);
         Ok(MonitorPlaybackReceipt {
-            backend: device.backend.clone(),
+            backend: "alsa".into(),
             device_id: device.id.clone(),
             device_name: device.name.clone(),
             sample_rate: dst_rate,
-            channels: dst_ch as u16,
+            channels: pcm.channels,
             source_frames,
-            frames_written: frames,
+            frames_written,
             duration_ms,
-            delivered_to_hardware: frames > 0,
+            delivered_to_hardware: frames_written == total_frames && frames_written > 0,
             fallback_reason: None,
         })
     }
@@ -1269,37 +1662,12 @@ mod linux_audio {
         frames_written: &AtomicU64,
         underruns: &AtomicU64,
     ) {
-        let Some(api) = load_pulse() else {
+        let Ok(pcm) = AlsaKernelPcm::open(device, device.sample_rate, usize::from(device.channels)) else {
             return;
         };
-        let dst_rate = device.sample_rate.max(1);
-        let dst_ch = device.channels.max(1) as usize;
-        let app = CString::new("disc-library").unwrap();
-        let stream = CString::new("Live Audio Monitor").unwrap();
-        let ss = PaSampleSpec {
-            format: PA_SAMPLE_FLOAT32LE,
-            rate: dst_rate,
-            channels: dst_ch.min(255) as u8,
-        };
-        let mut err = 0i32;
-        // SAFETY: Valid C strings and PaSampleSpec pointer.
-        let handle = unsafe {
-            (api.new)(
-                null(),
-                app.as_ptr(),
-                PA_STREAM_PLAYBACK,
-                null(),
-                stream.as_ptr(),
-                &ss,
-                null(),
-                null(),
-                &mut err,
-            )
-        };
-        if handle.is_null() {
-            return;
-        }
-        let chunk_samples = (dst_rate as usize / 50).max(128) * dst_ch;
+        let dst_ch = usize::from(pcm.channels);
+        let chunk_frames = pcm.period_frames.max(128);
+        let chunk_samples = chunk_frames * dst_ch;
         let mut buf = Vec::<f32>::with_capacity(chunk_samples);
         while !stop.load(Ordering::Acquire) {
             buf.clear();
@@ -1319,25 +1687,74 @@ mod linux_audio {
                 thread::sleep(Duration::from_millis(5));
                 continue;
             }
-            let bytes = buf.len() * std::mem::size_of::<f32>();
-            // SAFETY: buf holds `bytes` readable bytes.
-            let w = unsafe { (api.write)(handle, buf.as_ptr().cast(), bytes, &mut err) };
-            if w < 0 {
-                break;
+            let frames = pulled / dst_ch;
+            let encoded = pack_kernel_pcm_samples(&buf, pcm.format);
+            match pcm.write_interleaved_bytes(&encoded, frames) {
+                Ok(written) => {
+                    frames_written.fetch_add(written as u64, Ordering::Relaxed);
+                }
+                Err(_) => break,
             }
-            frames_written.fetch_add((pulled / dst_ch) as u64, Ordering::Relaxed);
         }
-        // SAFETY: Valid PulseAudio simple handle.
-        unsafe {
-            let _ = (api.drain)(handle, &mut err);
-            (api.free)(handle);
-        }
+        pcm.drop_stream();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_proc_asound_pcm_playback_streams_only() {
+        let sample = "\
+00-00: ALC897 Analog : ALC897 Analog : playback 1 : capture 1
+00-02: ALC897 Alt Analog : ALC897 Alt Analog : capture 1
+01-03: HDMI 0 : HDMI 0 : playback 1
+";
+        let streams = parse_proc_asound_pcm_playback(sample);
+        assert_eq!(
+            streams,
+            vec![
+                (0, 0, "ALC897 Analog".to_owned()),
+                (1, 3, "HDMI 0".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn maps_alsa_identifiers_to_kernel_playback_nodes() {
+        assert_eq!(
+            resolve_alsa_playback_node("hw:0,0").unwrap(),
+            "/dev/snd/pcmC0D0p"
+        );
+        assert_eq!(
+            resolve_alsa_playback_node("plughw:1,3").unwrap(),
+            "/dev/snd/pcmC1D3p"
+        );
+        assert_eq!(
+            resolve_alsa_playback_node("/dev/snd/pcmC2D4p").unwrap(),
+            "/dev/snd/pcmC2D4p"
+        );
+        assert!(resolve_alsa_playback_node("@DEFAULT_SINK@").is_err());
+        assert!(resolve_alsa_playback_node("/dev/snd/pcmC0D0c").is_err());
+    }
+
+    #[test]
+    fn packs_kernel_pcm_formats_with_clamping() {
+        let samples = [-1.5f32, 0.0, 0.5, 1.5, f32::NAN];
+        let s16 = pack_kernel_pcm_samples(&samples, KernelPcmFormat::S16Le);
+        assert_eq!(s16.len(), 10);
+        assert_eq!(i16::from_le_bytes([s16[0], s16[1]]), -32_767);
+        assert_eq!(i16::from_le_bytes([s16[2], s16[3]]), 0);
+        assert_eq!(i16::from_le_bytes([s16[6], s16[7]]), 32_767);
+        assert_eq!(i16::from_le_bytes([s16[8], s16[9]]), 0);
+
+        let f32b = pack_kernel_pcm_samples(&samples, KernelPcmFormat::Float32Le);
+        assert_eq!(f32b.len(), 20);
+        assert_eq!(f32::from_le_bytes(f32b[0..4].try_into().unwrap()), -1.0);
+        assert_eq!(f32::from_le_bytes(f32b[12..16].try_into().unwrap()), 1.0);
+        assert_eq!(f32::from_le_bytes(f32b[16..20].try_into().unwrap()), 0.0);
+    }
 
     #[test]
     fn adapt_resamples_and_folds_surround_to_stereo() {
