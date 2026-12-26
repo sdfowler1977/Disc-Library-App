@@ -1377,7 +1377,11 @@ impl TemporalDenoise {
             return;
         }
         let strength = strength.clamp(0.0, 1.0);
-        let weight = strength / (1.0 + strength);
+        // The reference is a running average. Give it up to two samples'
+        // weight at full strength so noisy stills can use the wider residual
+        // range of the motion compensator. Unmatched blocks stay unblended.
+        let history = strength * (1.0 + strength);
+        let weight = history / (1.0 + history);
         let field = measure_motion_with_workers(
             src,
             &self.previous,
@@ -4236,6 +4240,25 @@ mod tests {
             .filter(|(a, b)| **a >= 80 && **b < 80)
             .count();
         assert_eq!(invented, 0, "The filter must not invent speckle");
+    }
+
+    #[test]
+    fn temporal_denoise_retains_a_cut_after_accumulating_grain() {
+        let (w, h) = (48, 32);
+        let mut filter = TemporalDenoise::new(w, h);
+        let mut out = vec![0; w * h];
+        let mut unfiltered = TemporalDenoise::new(w, h);
+        let mut bypass = out.clone();
+        for seed in [101, 907, 1901, 3001, 4339] {
+            let frame = still(w, h, seed);
+            filter.apply(&frame, 1.0, 2, &mut out);
+            unfiltered.apply(&frame, 0.0, 2, &mut bypass);
+            assert_eq!(bypass, frame);
+        }
+        assert!(local_grain(&out, w, h) < local_grain(&bypass, w, h) * 0.9);
+        let cut = vec![12; w * h];
+        filter.apply(&cut, 1.0, 2, &mut out);
+        assert_eq!(out, cut);
     }
 
     #[test]
