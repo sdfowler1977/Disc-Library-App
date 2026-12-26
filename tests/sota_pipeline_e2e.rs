@@ -3528,6 +3528,39 @@ mod mp4_mux;
 #[cfg(windows)]
 #[path = "../src/replay_buffer.rs"]
 mod replay_buffer;
+#[cfg(windows)]
+#[path = "../src/streaming_backend/live_vcam.rs"]
+mod streaming_backend;
+
+#[cfg(windows)]
+#[test]
+fn legacy_hevc_intake_rejects_incomplete_parameter_sets() {
+    let incomplete = [0, 0, 0, 1, 0x40, 1];
+    assert!(legacy_footage::hevc::decode_annexb_timed(&incomplete).is_err());
+    assert!(legacy_footage::hevc::decode_hvcc_samples(&[1, 1], &[]).is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn recorder_frames_reach_the_streaming_camera_ring() {
+    use streaming_outputs::{CameraConfig, PixelFormat, VirtualCamera};
+    let config = CameraConfig::new(64, 48, 25, 4, PixelFormat::Rgba, vec![PixelFormat::Rgba]).unwrap();
+    let mut camera = VirtualCamera::new(config.clone()).unwrap();
+    camera.start().unwrap();
+    let slot = streaming_backend::live_vcam_slot();
+    *slot.lock().unwrap() = Some(streaming_backend::LiveVcamState {
+        camera,
+        config,
+        win_vcam: None,
+    });
+    let bgra = [11, 22, 33, 255].repeat(64 * 48);
+    streaming_backend::publish_live_recorder_vcam_frame(1, 64, 48, 25, 40, &bgra);
+    let mut state = slot.lock().unwrap().take().unwrap();
+    assert_eq!(state.camera.published_frames(), 1);
+    let pixels = state.camera.take_latest().unwrap();
+    assert_eq!(pixels.as_slice(), [33, 22, 11, 255].repeat(64 * 48));
+}
+
 // The planner's full tree reaches the queue, playback and provider stack,
 // which this standalone harness does not carry. The weights lookup the
 // quality module needs is copied verbatim from the source file.

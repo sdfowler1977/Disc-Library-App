@@ -21,8 +21,6 @@ mod tests;
 pub use source::{probe, SourceKind};
 pub use types::{MarkerSpan, MediaTags};
 
-use types::MemoryPolicy;
-
 use std::path::Path;
 
 /// A scratch directory for a test, emptied before the test uses it.
@@ -3358,6 +3356,7 @@ fn to_rgba(y: &[u8], u: &[u8], v: &[u8], width: usize, height: usize) -> Vec<u32
 mod active_topology_tests {
     use super::*;
     use crate::memory_budget::{BudgetConfig, ResourceMode};
+    use types::MemoryPolicy;
 
     #[test]
     fn active_topology_follows_standard_performance_and_yolo() {
