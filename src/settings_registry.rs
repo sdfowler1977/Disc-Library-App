@@ -3763,7 +3763,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "dvd_remote",
-        "Virtual remote over a DVD or Blu-ray structure (source, action, button, title, chapter, angle, audio, subtitle)",
+        "DVD or Blu-ray virtual remote. Inspect or check status with source, press a button or alias, jump to a title, chapter, angle, audio or subtitle, or load and apply a keymap.",
         r#"{}"#,
     ),
     (
@@ -3807,6 +3807,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
 ];
+
+pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
@@ -3992,7 +3994,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "Repeat delay of the virtual remote in milliseconds",
         ValueType::Int,
         Unit::None,
-        SettingValue::Int(250),
+        SettingValue::Int(DVD_REMOTE_REPEAT_DELAY_MS),
         Rule::NonNegative,
         BOTH_MODES,
         1,
@@ -5183,6 +5185,8 @@ pub fn setting_category(key: &str) -> &'static str {
     {
         "nle_color"
     } else if key.starts_with("disc.")
+        || key == "dvd_remote"
+        || key.starts_with("dvd_remote.")
         || key.starts_with("vhs.")
         || key.starts_with("organizer.")
         || key.starts_with("compute.")

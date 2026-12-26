@@ -283,6 +283,15 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             }
         }
         match name.as_str() {
+            "dvd_remote" => {
+                props["button"]["description"] = json!(format!(
+                    "A saved alias or one of {}", disc_library::dvd_remote::BUTTONS.join(", ")
+                ));
+                for key in ["default_audio_language", "default_subtitle_language"] {
+                    props[key]["minLength"] = json!(0);
+                }
+                props["subtitle"]["description"] = json!("Stream number, or zero for off");
+            }
             "dvd_nav" => {
                 props["action"] = json!({"type":"string","enum":[
                     "play","menu_picture","subpicture_png","next_chapter","previous_chapter",
@@ -807,6 +816,10 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
                         .is_some())
         });
         if !ok || !enum_ok {
+            if k == "dvd_remote" && ok && !enum_ok {
+                let field = if key == "keymap" { "keymap mode" } else { "dvd_remote action" };
+                return Err((-32602, format!("Unknown {field} {v}")));
+            }
             if d["enum"].is_array() {
                 let shown: String = v.to_string().chars().take(80).collect();
                 return Err((-32602, format!("Invalid {key}: {shown}")));

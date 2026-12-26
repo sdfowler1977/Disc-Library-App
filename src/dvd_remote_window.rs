@@ -52,6 +52,24 @@ fn key(v: usize) -> Option<Action> {
         _ => None,
     }
 }
+/// The operations panel shares the navigation keys with the preview window.
+/// Enter and space retain their usual focused-control behavior on the panel.
+pub(crate) fn navigation_button(code: usize) -> Option<&'static str> {
+    match key(code) {
+        Some(Navigate(1)) => Some("up"),
+        Some(Navigate(2)) => Some("down"),
+        Some(Navigate(3)) => Some("left"),
+        Some(Navigate(4)) => Some("right"),
+        Some(Menu) => Some("menu"),
+        Some(Next) => Some("title"),
+        _ => match code {
+            33 => Some("previous"),
+            34 => Some("next"),
+            36 => Some("top_menu"),
+            _ => None,
+        },
+    }
+}
 fn draw(
     c: &mut Canvas,
     title: &str,

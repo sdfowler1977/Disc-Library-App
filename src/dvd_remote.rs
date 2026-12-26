@@ -1,12 +1,5 @@
 //! The DVD/BD virtual remote: one operation over the real disc structures.
 //!
-//! Every crate root that declares `mod dvd_remote` compiles this file, so it
-//! references only the modules those roots already carry: `disc_optical` for
-//! the DVD-Video IFO structures, `bdmv_reader` for the Blu-ray BDMV
-//! structures, and `settings_registry` for the runtime settings the remote
-//! reads. The desktop window that mirrors these buttons lives in
-//! `dvd_remote_window`.
-//!
 //! The engine drives the navigation a physical remote drives: a title menu
 //! that lists the disc's titles, playback of one title chapter by chapter,
 //! and angle, audio and subtitle selection. The arrow keys move the highlight
@@ -24,28 +17,16 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Map, Value};
 
-use crate::bdmv_reader::{parse_playlist, BdmvRoot, MoviePlaylist, StreamGroup, TitleIndex};
-use crate::disc_optical::ifo::{read_dvd_structure, read_dvd_title_chapters, DvdSummary, TitleSummary};
+use crate::bdmv_reader::{parse_playlist, BdmvRoot, MoviePlaylist, StreamGroup};
+use crate::disc_optical::ifo::{
+    read_dvd_structure, read_dvd_title_chapters, DvdSummary, TitleSummary,
+};
 use crate::settings_registry::SettingsRegistry;
 
 /// The sixteen buttons every remote carries, in canonical order.
 pub const BUTTONS: [&str; 16] = [
-    "up",
-    "down",
-    "left",
-    "right",
-    "enter",
-    "select",
-    "menu",
-    "title",
-    "next",
-    "previous",
-    "angle",
-    "audio",
-    "subtitle",
-    "top_menu",
-    "play",
-    "pause",
+    "up", "down", "left", "right", "enter", "select", "menu", "title", "next", "previous", "angle",
+    "audio", "subtitle", "top_menu", "play", "pause",
 ];
 
 /// Drive one disc through the virtual remote.
@@ -57,24 +38,63 @@ pub const BUTTONS: [&str; 16] = [
 /// structures from disk and persists the session, so repeated invocations
 /// resume one session.
 pub fn operation(input: &Value) -> Result<Value, String> {
-    let action = input
-        .get("action")
-        .and_then(Value::as_str)
-        .unwrap_or("inspect");
-    let dir = data_dir();
+    let dir = crate::overrides::unified_data_dir();
+    if input["action"] == "keymap" {
+        return operation_in(input, &dir);
+    }
+    let registry = load_registry(&dir)?;
+    let mut fields = input
+        .as_object()
+        .cloned()
+        .ok_or("Expected a remote request")?;
+    for descriptor in registry.descriptors() {
+        let Some(field) = descriptor.key.strip_prefix("dvd_remote.") else {
+            continue;
+        };
+        if fields.contains_key(field) {
+            continue;
+        }
+        let value = match crate::overrides::studio_environment(descriptor.key)? {
+            Some((variable, raw)) => {
+                crate::settings_registry::parse_text_value(descriptor.kind, &raw)
+                    .map_err(|e| format!("{variable}: {e}"))?
+                    .to_json()
+            }
+            None => registry
+                .get(descriptor.key)
+                .map_err(|e| e.to_string())?
+                .to_json(),
+        };
+        fields.insert(field.to_owned(), value);
+    }
+    operation_in(&Value::Object(fields), &dir)
+}
+
+/// Execute an already merged request in the same store as the studio settings.
+pub fn operation_in(input: &Value, dir: &Path) -> Result<Value, String> {
+    let fields = input.as_object().ok_or("Expected a remote request")?;
+    validate_fields(fields, false)?;
+    let action = input["action"].as_str().unwrap_or("inspect");
     if action == "keymap" {
-        return keymap_operation(input, &dir);
+        return keymap_operation(input, dir);
     }
     if !matches!(action, "inspect" | "status" | "press" | "jump") {
         return Err(format!("Unknown dvd_remote action \"{action}\""));
     }
-    let registry = load_registry(&dir)?;
-    let settings = Settings::load(input, &registry)?;
-    let source = input
-        .get("source")
-        .and_then(Value::as_str)
+    let settings: Settings = serde_json::from_value(input.clone()).map_err(|e| e.to_string())?;
+    let source = input["source"]
+        .as_str()
+        .filter(|path| !path.trim().is_empty())
         .ok_or("Provide a source disc path")?;
-    let mut remote = Remote::open(Path::new(source), &dir, settings)?;
+    let disc = Disc::open(Path::new(source))?;
+    if disc.title_count() == 0 && matches!(action, "press" | "jump") {
+        return Err("the disc carries no titles".to_owned());
+    }
+    // Serialize the whole read/modify/write so concurrent peers cannot lose presses.
+    let _lock = state_lock(dir, "dvd-remote-session.lock")?;
+    let path = dir.join("dvd-remote-session.json");
+    let mut sessions = read_map(&path)?;
+    let mut remote = Remote::open(disc, dir, settings, &sessions);
     match action {
         "press" => {
             let button = resolve_button(input, &remote.keymap)?;
@@ -83,7 +103,12 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         "jump" => remote.jump(input)?,
         _ => {}
     }
-    remote.persist(&dir)?;
+    sessions.insert(
+        remote.disc.source.to_string_lossy().into_owned(),
+        remote.session.to_value(),
+    );
+    save_map(&path, &sessions)?;
+    drop(_lock);
     Ok(remote.report(action, input))
 }
 
@@ -103,32 +128,6 @@ fn resolve_button(input: &Value, keymap: &BTreeMap<String, String>) -> Result<St
     Err(format!("Unknown button \"{raw}\""))
 }
 
-/// The product data directory: `DISC_LIBRARY_DATA` when set, the platform
-/// default otherwise. The session and the keymap live beside the product's
-/// other runtime state, so an isolated data directory isolates them.
-fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("DISC_LIBRARY_DATA") {
-        return PathBuf::from(dir);
-    }
-    #[cfg(target_os = "linux")]
-    {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share")
-            })
-            .join("DiscLibrary")
-    }
-    #[cfg(windows)]
-    {
-        PathBuf::from(
-            std::env::var_os("LOCALAPPDATA")
-                .unwrap_or_else(|| std::env::temp_dir().into_os_string()),
-        )
-        .join("DiscLibrary")
-    }
-}
-
 /// The settings store beside the session: `studio.json` when the product
 /// wrote one, built-in defaults otherwise.
 fn load_registry(dir: &Path) -> Result<SettingsRegistry, String> {
@@ -139,53 +138,74 @@ fn load_registry(dir: &Path) -> Result<SettingsRegistry, String> {
                 serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
             SettingsRegistry::from_json_value(&document).map_err(|e| e.to_string())
         }
-        Err(_) => Ok(SettingsRegistry::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SettingsRegistry::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
 
 /// The runtime settings the remote reads for one operation.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
 struct Settings {
     default_audio_language: String,
     default_subtitle_language: String,
     auto_skip_warnings: bool,
     resume_last_position: bool,
+    #[serde(default = "repeat_delay_default")]
     repeat_delay_ms: i64,
 }
 
-impl Settings {
-    fn load(input: &Value, registry: &SettingsRegistry) -> Result<Settings, String> {
-        Ok(Settings {
-            default_audio_language: text_setting(input, registry, "default_audio_language")?,
-            default_subtitle_language: text_setting(input, registry, "default_subtitle_language")?,
-            auto_skip_warnings: bool_setting(input, registry, "auto_skip_warnings")?,
-            resume_last_position: bool_setting(input, registry, "resume_last_position")?,
-            repeat_delay_ms: int_setting(input, registry, "repeat_delay_ms")?,
-        })
-    }
+fn repeat_delay_default() -> i64 {
+    crate::settings_registry::DVD_REMOTE_REPEAT_DELAY_MS
 }
 
-/// The setting an operation was handed, or the saved setting behind its key.
-/// The engine merge hands saved and explicit values through the input, so the
-/// input wins and the registry only answers a direct call.
-fn text_setting(input: &Value, registry: &SettingsRegistry, field: &str) -> Result<String, String> {
-    if let Some(value) = input.get(field).and_then(Value::as_str) {
-        return Ok(value.to_owned());
-    }
-    registry.get_text(&format!("dvd_remote.{field}")).map_err(|e| e.to_string())
+pub fn validate_defaults(fields: &Map<String, Value>) -> Result<(), String> {
+    validate_fields(fields, true)
 }
 
-fn bool_setting(input: &Value, registry: &SettingsRegistry, field: &str) -> Result<bool, String> {
-    if let Some(value) = input.get(field).and_then(Value::as_bool) {
-        return Ok(value);
+fn validate_fields(fields: &Map<String, Value>, defaults: bool) -> Result<(), String> {
+    for (key, value) in fields {
+        let valid = match key.as_str() {
+            "source" | "action" | "alias" | "keymap" if !defaults => value.is_string(),
+            "button" | "default_audio_language" | "default_subtitle_language" => value.is_string(),
+            "auto_skip_warnings" | "resume_last_position" => value.is_boolean(),
+            "repeat_delay_ms" => value.as_i64().is_some_and(|delay| delay >= 0),
+            "title" | "chapter" | "angle" | "audio" | "subtitle" => {
+                value.is_u64() || value.is_null()
+            }
+            _ => return Err(format!("Unknown dvd_remote field {key:?}")),
+        };
+        if !valid {
+            return Err(format!("Invalid dvd_remote field {key:?}"));
+        }
     }
-    registry.get_bool(&format!("dvd_remote.{field}")).map_err(|e| e.to_string())
+    Ok(())
 }
 
-fn int_setting(input: &Value, registry: &SettingsRegistry, field: &str) -> Result<i64, String> {
-    if let Some(value) = input.get(field).and_then(Value::as_i64) {
-        return Ok(value);
-    }
-    registry.get_int(&format!("dvd_remote.{field}")).map_err(|e| e.to_string())
+fn state_lock(dir: &Path, name: &str) -> Result<fs::File, String> {
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let path = dir.join(name);
+    let file = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(file)
+}
+
+/// Explicit choices made on the menu take priority over the defaults applied
+/// when Play or Enter starts the title. Each choice can be made separately.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+struct MenuSelection {
+    chapter: bool,
+    angle: bool,
+    audio: bool,
+    subtitle: bool,
 }
 
 /// One disc's remote session: what the remote points at and where playback
@@ -193,6 +213,7 @@ fn int_setting(input: &Value, registry: &SettingsRegistry, field: &str) -> Resul
 /// one session.
 #[derive(Clone, Debug, PartialEq)]
 struct Session {
+    selected: MenuSelection,
     current_title: u32,
     current_chapter: u32,
     current_angle: u32,
@@ -208,6 +229,7 @@ impl Session {
     /// A freshly inserted disc: the first title highlighted on the title menu.
     fn fresh() -> Session {
         Session {
+            selected: MenuSelection::default(),
             current_title: 1,
             current_chapter: 1,
             current_angle: 1,
@@ -225,6 +247,7 @@ impl Session {
     /// selections stay, and playback restarts from the title menu.
     fn fresh_insertion_view(&self) -> Session {
         Session {
+            selected: MenuSelection::default(),
             current_title: self.current_title,
             current_chapter: 1,
             current_angle: self.current_angle,
@@ -239,6 +262,7 @@ impl Session {
 
     fn to_value(&self) -> Value {
         json!({
+            "selected": self.selected,
             "current_title": self.current_title,
             "current_chapter": self.current_chapter,
             "current_angle": self.current_angle,
@@ -255,6 +279,9 @@ impl Session {
     /// field the file does not carry cleanly.
     fn from_value(value: &Value) -> Session {
         let mut session = Session::fresh();
+        if let Some(selected) = value.get("selected") {
+            session.selected = serde_json::from_value(selected.clone()).unwrap_or_default();
+        }
         if let Some(number) = value.get("current_title").and_then(Value::as_u64) {
             session.current_title = number as u32;
         }
@@ -286,16 +313,17 @@ impl Session {
     }
 }
 
-/// The session the disc's last invocation left behind. The file always holds
-/// the real session; `resume_last_position` decides what a re-opened disc
-/// presents, which `report` answers through `Session::fresh_insertion_view`.
-fn load_session(dir: &Path, source: &str) -> Session {
-    fs::read_to_string(dir.join("dvd-remote-session.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| value.get(source).cloned())
-        .map(|value| Session::from_value(&value))
-        .unwrap_or_else(Session::fresh)
+fn read_map(path: &Path) -> Result<Map<String, Value>, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+fn save_map(path: &Path, map: &Map<String, Value>) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+    crate::render_queue::write_atomic(path, &(text + "\n"))
 }
 
 /// Pull a persisted session back inside what the disc carries: a title the
@@ -307,11 +335,15 @@ fn clamp_session(disc: &Disc, session: &mut Session) {
         return;
     }
     if session.current_title < 1 || session.current_title > count as u32 {
+        session.selected = MenuSelection::default();
         session.current_title = 1;
+        session.current_chapter = 1;
+        session.position_ms = 0;
     }
     let chapters = disc.title_chapters(session.current_title);
     if session.current_chapter < 1 || session.current_chapter > chapters {
         session.current_chapter = 1;
+        session.position_ms = disc.chapter_start_ms(session.current_title, 1);
     }
     let angles = disc.title_angles(session.current_title);
     if session.current_angle < 1 || session.current_angle > angles {
@@ -345,7 +377,9 @@ fn load_keymap(dir: &Path) -> BTreeMap<String, String> {
                 object
                     .iter()
                     .filter_map(|(key, mapped)| {
-                        mapped.as_str().map(|target| (key.clone(), target.to_owned()))
+                        mapped
+                            .as_str()
+                            .map(|target| (key.clone(), target.to_owned()))
                     })
                     .collect()
             })
@@ -356,7 +390,10 @@ fn load_keymap(dir: &Path) -> BTreeMap<String, String> {
 /// Answer a keymap request: `load` returns the effective aliases, `apply`
 /// maps one more alias onto a canonical button and persists it.
 fn keymap_operation(input: &Value, dir: &Path) -> Result<Value, String> {
-    let mode = input.get("keymap").and_then(Value::as_str).unwrap_or("load");
+    let mode = input
+        .get("keymap")
+        .and_then(Value::as_str)
+        .unwrap_or("load");
     match mode {
         "load" => Ok(json!({
             "operation": "dvd_remote",
@@ -376,12 +413,11 @@ fn keymap_operation(input: &Value, dir: &Path) -> Result<Value, String> {
             if !BUTTONS.contains(&button) {
                 return Err(format!("Unknown button \"{button}\""));
             }
-            fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            let _lock = state_lock(dir, "dvd-remote-keymap.lock")?;
             let path = dir.join("dvd-remote-keymap.json");
-            let mut saved = load_keymap(dir);
-            saved.insert(alias.to_owned(), button.to_owned());
-            let text = serde_json::to_string_pretty(&saved).map_err(|e| e.to_string())?;
-            fs::write(&path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))?;
+            let mut saved = read_map(&path)?;
+            saved.insert(alias.to_owned(), json!(button));
+            save_map(&path, &saved)?;
             Ok(json!({
                 "operation": "dvd_remote",
                 "action": "keymap",
@@ -414,7 +450,7 @@ struct DvdDisc {
 struct BlurayDisc {
     root: PathBuf,
     playlists: Vec<MoviePlaylist>,
-    index: Option<TitleIndex>,
+    title_order: Vec<usize>,
 }
 
 impl Disc {
@@ -438,28 +474,22 @@ impl Disc {
                 bluray: None,
             });
         }
-        match BlurayDisc::open(source) {
-            Ok(bluray) => {
-                let root = bluray.root.clone();
-                Ok(Disc {
-                    source: canonical,
-                    root,
-                    format: "bluray",
-                    dvd: None,
-                    bluray: Some(bluray),
-                })
-            }
-            Err(_) => Err(format!(
-                "no DVD or Blu-ray structure found at {}",
-                source.display()
-            )),
-        }
+        let found = BdmvRoot::discover(source)
+            .map_err(|_| format!("no DVD or Blu-ray structure found at {}", source.display()))?;
+        let bluray = BlurayDisc::open(found)?;
+        Ok(Disc {
+            source: canonical,
+            root: bluray.root.clone(),
+            format: "bluray",
+            dvd: None,
+            bluray: Some(bluray),
+        })
     }
 
     fn title_count(&self) -> usize {
         match (self.dvd.as_ref(), self.bluray.as_ref()) {
             (Some(dvd), _) => dvd.summary.titles.len(),
-            (None, Some(bluray)) => bluray.title_playlists().len(),
+            (None, Some(bluray)) => bluray.title_order.len(),
             (None, None) => 0,
         }
     }
@@ -479,9 +509,9 @@ impl Disc {
                 .dvd_title(number)
                 .map_or(1, |title| u32::from(title.chapters).max(1)),
             (None, Some(bluray)) => bluray
-                .title_playlists()
+                .title_order
                 .get(number.saturating_sub(1) as usize)
-                .and_then(|slot| *slot)
+                .copied()
                 .map(|index| bluray.playlists[index].chapter_positions_ms().len().max(1) as u32)
                 .unwrap_or(1),
             (None, None) => 1,
@@ -494,9 +524,9 @@ impl Disc {
                 .dvd_title(number)
                 .map_or(1, |title| u32::from(title.angles).max(1)),
             (None, Some(bluray)) => bluray
-                .title_playlists()
+                .title_order
                 .get(number.saturating_sub(1) as usize)
-                .and_then(|slot| *slot)
+                .copied()
                 .map(|index| {
                     bluray.playlists[index]
                         .play_items
@@ -527,23 +557,10 @@ impl Disc {
                 })
                 .unwrap_or_default(),
             (None, Some(bluray)) => bluray
-                .title_playlists()
+                .title_order
                 .get(number.saturating_sub(1) as usize)
-                .and_then(|slot| *slot)
-                .map(|index| {
-                    bluray.playlists[index]
-                        .play_items
-                        .iter()
-                        .flat_map(|item| item.streams.iter())
-                        .filter(|stream| stream.group == StreamGroup::Audio)
-                        .map(|stream| {
-                            stream
-                                .language
-                                .clone()
-                                .unwrap_or_else(|| "und".to_owned())
-                        })
-                        .collect()
-                })
+                .copied()
+                .map(|index| stream_languages(&bluray.playlists[index], StreamGroup::Audio))
                 .unwrap_or_default(),
             (None, None) => Vec::new(),
         }
@@ -564,22 +581,11 @@ impl Disc {
                 })
                 .unwrap_or_default(),
             (None, Some(bluray)) => bluray
-                .title_playlists()
+                .title_order
                 .get(number.saturating_sub(1) as usize)
-                .and_then(|slot| *slot)
+                .copied()
                 .map(|index| {
-                    bluray.playlists[index]
-                        .play_items
-                        .iter()
-                        .flat_map(|item| item.streams.iter())
-                        .filter(|stream| stream.group == StreamGroup::PresentationGraphic)
-                        .map(|stream| {
-                            stream
-                                .language
-                                .clone()
-                                .unwrap_or_else(|| "und".to_owned())
-                        })
-                        .collect()
+                    stream_languages(&bluray.playlists[index], StreamGroup::PresentationGraphic)
                 })
                 .unwrap_or_default(),
             (None, None) => Vec::new(),
@@ -650,9 +656,9 @@ impl Disc {
                 None => 0,
             },
             (None, Some(bluray)) => bluray
-                .title_playlists()
+                .title_order
                 .get(number.saturating_sub(1) as usize)
-                .and_then(|slot| *slot)
+                .copied()
                 .and_then(|index| {
                     bluray.playlists[index]
                         .chapter_positions_ms()
@@ -701,60 +707,32 @@ impl Disc {
                     })
                 })
                 .collect(),
-            (None, Some(bluray)) => (1..=bluray.title_playlists().len())
-                .map(|number| {
-                    let slot = bluray.title_playlists()[number - 1];
-                    match slot {
-                        Some(index) => {
-                            let playlist = &bluray.playlists[index];
-                            let audio: Vec<Value> = playlist
-                                .play_items
-                                .iter()
-                                .flat_map(|item| item.streams.iter())
-                                .filter(|stream| stream.group == StreamGroup::Audio)
-                                .enumerate()
-                                .map(|(position, stream)| {
-                                    json!({
-                                        "index": position as u32 + 1,
-                                        "language": stream.language.clone().unwrap_or_else(|| "und".to_owned()),
-                                    })
-                                })
-                                .collect();
-                            let subtitles = playlist
-                                .play_items
-                                .iter()
-                                .flat_map(|item| item.streams.iter())
-                                .filter(|stream| stream.group == StreamGroup::PresentationGraphic)
-                                .count() as u32;
-                            let angles = playlist
-                                .play_items
-                                .iter()
-                                .map(|item| item.angles.len())
-                                .max()
-                                .unwrap_or(1)
-                                .max(1) as u32;
-                            json!({
-                                "title": number,
-                                "chapters": playlist.chapter_positions_ms().len().max(1),
-                                "angles": angles,
-                                "aspect": if playlist.is_widescreen() { "16:9" } else { "4:3" },
-                                "audio_tracks": audio,
-                                "subtitle_tracks": subtitles,
-                                "menu": playlist.playback_type == 2,
-                                "duration_ms": playlist.duration_ms(),
-                            })
-                        }
-                        None => json!({
-                            "title": number,
-                            "chapters": 1,
-                            "angles": 1,
-                            "aspect": "16:9",
-                            "audio_tracks": [],
-                            "subtitle_tracks": 0,
-                            "menu": false,
-                            "duration_ms": 0,
-                        }),
-                    }
+            (None, Some(bluray)) => bluray.title_order.iter().enumerate()
+                .map(|(slot, &index)| {
+                    let number = slot + 1;
+                    let playlist = &bluray.playlists[index];
+                    let audio: Vec<Value> = stream_languages(playlist, StreamGroup::Audio)
+                        .into_iter().enumerate()
+                        .map(|(position, language)| json!({"index":position + 1, "language":language}))
+                        .collect();
+                    let subtitles = stream_languages(playlist, StreamGroup::PresentationGraphic).len();
+                    let angles = playlist
+                        .play_items
+                        .iter()
+                        .map(|item| item.angles.len())
+                        .max()
+                        .unwrap_or(1)
+                        .max(1) as u32;
+                    json!({
+                        "title": number,
+                        "chapters": playlist.chapter_positions_ms().len().max(1),
+                        "angles": angles,
+                        "aspect": if playlist.is_widescreen() { "16:9" } else { "4:3" },
+                        "audio_tracks": audio,
+                        "subtitle_tracks": subtitles,
+                        "menu": playlist.playback_type == 2,
+                        "duration_ms": playlist.duration_ms(),
+                    })
                 })
                 .collect(),
             (None, None) => Vec::new(),
@@ -786,9 +764,9 @@ impl Disc {
             }
             (None, Some(bluray)) => {
                 let slot = bluray
-                    .title_playlists()
+                    .title_order
                     .get(number.saturating_sub(1) as usize)
-                    .and_then(|slot| *slot)?;
+                    .copied()?;
                 let playlist = bluray.playlists.get(slot)?;
                 let entries: Vec<Value> = playlist
                     .chapter_positions_ms()
@@ -835,8 +813,7 @@ impl Disc {
                 }
             }
             (None, Some(bluray)) => {
-                for (index, slot) in bluray.title_playlists().iter().enumerate() {
-                    let Some(position) = slot else { continue };
+                for (index, position) in bluray.title_order.iter().enumerate() {
                     let playlist = &bluray.playlists[*position];
                     if playlist.playback_type == 2 {
                         warnings.push(json!({
@@ -870,7 +847,11 @@ impl DvdDisc {
     fn open(source: &Path, video_ts: &Path) -> Result<DvdDisc, String> {
         let summary = read_dvd_structure(source)?;
         let mut subtitles = BTreeMap::new();
-        let vts_numbers: BTreeSet<u8> = summary.titles.iter().map(|title| title.vts_number).collect();
+        let vts_numbers: BTreeSet<u8> = summary
+            .titles
+            .iter()
+            .map(|title| title.vts_number)
+            .collect();
         for vts_number in vts_numbers {
             let path = video_ts.join(format!("VTS_{vts_number:02}_0.IFO"));
             if let Ok(bytes) = fs::read(&path) {
@@ -889,40 +870,66 @@ impl DvdDisc {
 }
 
 impl BlurayDisc {
-    fn open(source: &Path) -> Result<BlurayDisc, String> {
-        let found = BdmvRoot::discover(source)?;
+    fn open(found: BdmvRoot) -> Result<Self, String> {
         let root = found.path().to_path_buf();
         let mut playlists = Vec::new();
+        let mut numbers = BTreeMap::new();
         for path in found.playlists()? {
             let bytes =
                 fs::read(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-            playlists.push(parse_playlist(&bytes)?);
+            if let Some(number) = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.parse::<u16>().ok())
+            {
+                numbers.insert(number, playlists.len());
+            }
+            playlists.push(parse_playlist(&bytes).map_err(|e| format!("{}: {e}", path.display()))?);
         }
-        let index = found.index()?;
-        Ok(BlurayDisc {
+        // An index can reference 00800.mpls even if there are only two files.
+        // Retain positional references for older structures without a matching file number.
+        let mut title_order = Vec::new();
+        if let Some(index) = found.index()? {
+            for title in index.titles.iter().filter(|title| title.names_playlist()) {
+                let number = title.playlist_ref;
+                if let Some(slot) = numbers.get(&number).copied().or_else(|| {
+                    (usize::from(number) < playlists.len()).then_some(usize::from(number))
+                }) {
+                    title_order.push(slot);
+                }
+            }
+        }
+        if title_order.is_empty() {
+            title_order.extend(0..playlists.len());
+        }
+        Ok(Self {
             root,
             playlists,
-            index,
+            title_order,
         })
     }
+}
 
-    /// The playlist each title plays, in title order. A disc without a title
-    /// index plays its playlists in order; a disc with one maps each named
-    /// title through its playlist reference.
-    fn title_playlists(&self) -> Vec<Option<usize>> {
-        match &self.index {
-            Some(index) if !index.titles.is_empty() => index
-                .titles
-                .iter()
-                .map(|title| {
-                    usize::try_from(title.playlist_ref)
-                        .ok()
-                        .filter(|reference| *reference < self.playlists.len())
-                })
-                .collect(),
-            _ => (0..self.playlists.len()).map(Some).collect(),
-        }
-    }
+/// A continuous stream can be listed in each clip of the same playlist.
+fn stream_languages(playlist: &MoviePlaylist, group: StreamGroup) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    playlist
+        .play_items
+        .iter()
+        .flat_map(|item| item.streams.iter())
+        .filter(|stream| stream.group == group)
+        .filter(|stream| {
+            stream.pid.is_none_or(|pid| {
+                seen.insert((
+                    pid,
+                    stream.sub_path_id,
+                    stream.sub_clip_id,
+                    stream.language.as_deref(),
+                ))
+            })
+        })
+        .map(|stream| stream.language.clone().unwrap_or_else(|| "und".to_owned()))
+        .collect()
 }
 
 /// Read the VTS subtitle pointer table: the stream count at 0x254 and
@@ -941,10 +948,7 @@ fn subtitle_languages(bytes: &[u8]) -> Vec<String> {
                 return None;
             }
             if bytes[entry + 2].is_ascii_alphabetic() && bytes[entry + 3].is_ascii_alphabetic() {
-                Some(
-                    String::from_utf8_lossy(&bytes[entry + 2..entry + 4])
-                        .to_ascii_lowercase(),
-                )
+                Some(String::from_utf8_lossy(&bytes[entry + 2..entry + 4]).to_ascii_lowercase())
             } else {
                 Some("und".to_owned())
             }
@@ -961,17 +965,19 @@ struct Remote {
 }
 
 impl Remote {
-    fn open(source: &Path, dir: &Path, settings: Settings) -> Result<Remote, String> {
-        let disc = Disc::open(source)?;
+    fn open(disc: Disc, dir: &Path, settings: Settings, sessions: &Map<String, Value>) -> Remote {
         let keymap = effective_keymap(dir);
-        let mut session = load_session(dir, &disc.source.to_string_lossy());
+        let mut session = sessions
+            .get(disc.source.to_string_lossy().as_ref())
+            .map(Session::from_value)
+            .unwrap_or_else(Session::fresh);
         clamp_session(&disc, &mut session);
-        Ok(Remote {
+        Remote {
             disc,
             session,
             keymap,
             settings,
-        })
+        }
     }
 
     fn press(&mut self, button: &str) -> Result<(), String> {
@@ -979,7 +985,7 @@ impl Remote {
             "up" | "left" => self.move_highlight(-1),
             "down" | "right" => self.move_highlight(1),
             "title" => self.select_title(1),
-            "enter" => self.enter(),
+            "enter" | "select" => self.enter(),
             "menu" | "top_menu" => {
                 self.open_menu();
                 Ok(())
@@ -1028,34 +1034,47 @@ impl Remote {
         let next = (i64::from(self.session.current_title) + i64::from(delta) - 1)
             .rem_euclid(count as i64)
             + 1;
-        self.session.current_title = next as u32;
-        if self.session.in_title {
-            self.anchor_title();
-        } else {
-            self.apply_title_defaults();
-        }
+        self.change_title(next as u32);
         Ok(())
     }
 
-    /// Point the remote at the current title without starting it: the first
-    /// chapter, the first angle, and the streams the settings default to.
-    fn apply_title_defaults(&mut self) {
-        let number = self.session.current_title;
-        self.session.current_chapter = 1;
-        self.session.current_angle = 1;
-        self.session.current_audio =
-            self.disc.default_audio(number, &self.settings.default_audio_language);
-        self.session.current_subtitle =
-            self.disc.default_subtitle(number, &self.settings.default_subtitle_language);
+    fn change_title(&mut self, number: u32) {
+        self.session.current_title = number;
+        self.session.selected = MenuSelection::default();
+        self.session.paused = false;
+        self.apply_title_defaults();
     }
 
-    /// Start the highlighted title: playback anchors on its first chapter.
+    fn apply_title_defaults(&mut self) {
+        let number = self.session.current_title;
+        let selected = std::mem::take(&mut self.session.selected);
+        if !selected.chapter {
+            self.session.current_chapter = 1;
+        }
+        self.session.position_ms = self
+            .disc
+            .chapter_start_ms(number, self.session.current_chapter);
+        if !selected.angle {
+            self.session.current_angle = 1;
+        }
+        if !selected.audio {
+            self.session.current_audio = self
+                .disc
+                .default_audio(number, &self.settings.default_audio_language);
+        }
+        if !selected.subtitle {
+            self.session.current_subtitle = self
+                .disc
+                .default_subtitle(number, &self.settings.default_subtitle_language);
+        }
+    }
+
+    /// Start the highlighted title at the selected chapter, or the first one.
     fn anchor_title(&mut self) {
         self.apply_title_defaults();
         self.session.in_title = true;
         self.session.menu_open = false;
         self.session.paused = false;
-        self.session.position_ms = self.disc.chapter_start_ms(self.session.current_title, 1);
     }
 
     fn enter(&mut self) -> Result<(), String> {
@@ -1083,8 +1102,9 @@ impl Remote {
         let next = (i64::from(self.session.current_chapter) + i64::from(delta))
             .clamp(1, i64::from(chapters));
         self.session.current_chapter = next as u32;
-        self.session.position_ms =
-            self.disc.chapter_start_ms(self.session.current_title, next as u32);
+        self.session.position_ms = self
+            .disc
+            .chapter_start_ms(self.session.current_title, next as u32);
     }
 
     fn cycle_angle(&mut self) -> Result<(), String> {
@@ -1096,6 +1116,7 @@ impl Remote {
             ));
         }
         self.session.current_angle = (self.session.current_angle % angles) + 1;
+        self.session.selected.angle = self.session.menu_open;
         Ok(())
     }
 
@@ -1109,6 +1130,7 @@ impl Remote {
         }
         let current = self.session.current_audio.min(count);
         self.session.current_audio = (current % count) + 1;
+        self.session.selected.audio = self.session.menu_open;
         Ok(())
     }
 
@@ -1123,6 +1145,7 @@ impl Remote {
         }
         let current = self.session.current_subtitle.min(count);
         self.session.current_subtitle = (current + 1) % (count + 1);
+        self.session.selected.subtitle = self.session.menu_open;
         Ok(())
     }
 
@@ -1153,7 +1176,9 @@ impl Remote {
         if let Some(title) = title {
             let count = self.disc.title_count() as u64;
             if title < 1 || title > count {
-                return Err(format!("title {title} is not on this disc ({count} titles)"));
+                return Err(format!(
+                    "title {title} is not on this disc ({count} titles)"
+                ));
             }
         }
         let target = title.unwrap_or(u64::from(self.session.current_title));
@@ -1191,17 +1216,19 @@ impl Remote {
         }
 
         if let Some(title) = title {
-            self.session.current_title = title as u32;
-            if self.session.in_title {
-                self.anchor_title();
-            } else {
-                self.apply_title_defaults();
-            }
+            self.change_title(title as u32);
+        }
+        if self.session.menu_open {
+            self.session.selected.chapter |= chapter.is_some();
+            self.session.selected.angle |= angle.is_some();
+            self.session.selected.audio |= audio.is_some();
+            self.session.selected.subtitle |= subtitle.is_some();
         }
         if let Some(chapter) = chapter {
             self.session.current_chapter = chapter as u32;
-            self.session.position_ms =
-                self.disc.chapter_start_ms(self.session.current_title, chapter as u32);
+            self.session.position_ms = self
+                .disc
+                .chapter_start_ms(self.session.current_title, chapter as u32);
         }
         if let Some(angle) = angle {
             self.session.current_angle = angle as u32;
@@ -1213,31 +1240,6 @@ impl Remote {
             self.session.current_subtitle = subtitle as u32;
         }
         Ok(())
-    }
-
-    /// Write the session back beside the product's other runtime state, under
-    /// the same lock the settings store uses.
-    fn persist(&self, dir: &Path) -> Result<(), String> {
-        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let lock_path = dir.join("dvd-remote-session.lock");
-        let lock = fs::File::options()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .map_err(|e| format!("{}: {e}", lock_path.display()))?;
-        lock.lock().map_err(|e| e.to_string())?;
-        let path = dir.join("dvd-remote-session.json");
-        let mut sessions: Map<String, Value> = fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        sessions.insert(
-            self.disc.source.to_string_lossy().into_owned(),
-            self.session.to_value(),
-        );
-        let text = serde_json::to_string_pretty(&Value::Object(sessions)).map_err(|e| e.to_string())?;
-        fs::write(&path, text + "\n").map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// The report every call answers with: the disc's structure, the session
@@ -1256,11 +1258,9 @@ impl Remote {
         report.insert("root".into(), json!(self.disc.root.to_string_lossy()));
         report.insert("title_count".into(), json!(self.disc.title_count()));
         report.insert("titles".into(), Value::Array(self.disc.title_reports()));
-        // Without resume a re-opened disc that was mid-playback presents
-        // itself as freshly inserted; the selections stay and playback
-        // restarts from the title menu. The persisted session keeps the real
-        // state, so the next press still drives the disc the remote holds.
-        let view = if matches!(action, "inspect" | "status")
+        // Inspect shows how the disc would open. Status always reports the
+        // live session shared by local and connected remotes.
+        let view = if action == "inspect"
             && !self.settings.resume_last_position
             && self.session.in_title
         {
@@ -1305,5 +1305,62 @@ fn optional_count(input: &Value, field: &str) -> Result<Option<u64>, String> {
             .as_u64()
             .map(Some)
             .ok_or_else(|| format!("{field} must be a whole number")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bdmv_reader::tests::{
+        chapter_mark, fixture_streams, play_item, playlist_bytes, stream_table, title_index_bytes,
+    };
+
+    #[test]
+    fn indexed_playlists_use_disc_numbers_and_count_continuous_tracks_once() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("remote-playlists");
+        let root = data.path.join("disc");
+        let bdmv = root.join("BDMV");
+        let lists = bdmv.join("PLAYLIST");
+        fs::create_dir_all(&lists).unwrap();
+        fs::write(bdmv.join("index.bdmv"), title_index_bytes()).unwrap();
+        let table = stream_table(&fixture_streams());
+        let opening = play_item("00001", &[], 0, 90_000, 0, 0, &table);
+        let closing = play_item("00002", &["00003"], 90_000, 180_000, 0, 0, &table);
+        let marks = [
+            chapter_mark(1, 0, 0, 0x1011),
+            chapter_mark(1, 1, 90_000, 0x1011),
+        ];
+        fs::write(
+            lists.join("00801.mpls"),
+            playlist_bytes(std::slice::from_ref(&opening), &[], &[]),
+        )
+        .unwrap();
+        fs::write(
+            lists.join("00800.mpls"),
+            playlist_bytes(&[opening, closing], &[], &marks),
+        )
+        .unwrap();
+        let inspect = operation(&json!({"source":root})).unwrap();
+        assert_eq!(inspect["disc"], "bluray");
+        assert_eq!(inspect["title_count"], 2);
+        assert_eq!(
+            inspect["titles"][0]["audio_tracks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(inspect["titles"][0]["subtitle_tracks"], 1);
+        let jump = operation(&json!({"source":root,"action":"jump","title":1,
+            "chapter":2,"angle":2,"audio":1,"subtitle":1}))
+        .unwrap();
+        assert_eq!(jump["position_ms"], 2000);
+        assert_eq!(jump["title"]["duration_ms"], 4000);
+        assert!(operation(&json!({"source":root,"action":"jump","audio":2})).is_err());
+        let next = operation(&json!({"source":root,"action":"press","button":"title"})).unwrap();
+        assert_eq!(next["current_title"], 2);
+        assert_eq!(next["position_ms"], 0);
+        assert_eq!(next["title"]["duration_ms"], 2000);
     }
 }

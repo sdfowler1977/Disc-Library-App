@@ -3,13 +3,10 @@
 //! against a synthetic two-title DVD, and the registry, widget and digest
 //! contracts that carry the operation are held to the same disc.
 
-use disc_library::{
-    disc_optical::ifo::{
-        build_vmg_ifo, build_vts_ifo, AspectRatio, AudioCoding, AudioRole, AudioTrack, CellSpec,
-        PgcSpec, VtsSpec,
-    },
-    settings_registry::{self, Origin, SettingValue, SettingsRegistry},
-};
+#[path = "support/remote_disc.rs"]
+mod remote_disc;
+use remote_disc::disc_fixture;
+use disc_library::settings_registry::{self, Origin, SettingValue, SettingsRegistry};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -21,16 +18,26 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-fn workspace(name: &str) -> PathBuf {
+struct Workspace(PathBuf);
+
+impl std::ops::Deref for Workspace {
+    type Target = Path;
+    fn deref(&self) -> &Path { &self.0 }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.0); }
+}
+
+fn workspace(name: &str) -> Workspace {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("the system clock runs")
         .as_micros();
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("bloat/tmp")
+    let root = std::env::temp_dir()
         .join(format!("dvd-remote-{name}-{}-{stamp}", std::process::id()));
     fs::create_dir_all(&root).expect("the workspace is created");
-    root
+    Workspace(root)
 }
 
 fn binary() -> &'static str {
@@ -38,7 +45,9 @@ fn binary() -> &'static str {
 }
 
 fn run_cli(data: &Path, args: &[String]) -> std::process::Output {
+    fs::create_dir_all(data).expect("the command data directory");
     Command::new(binary())
+        .current_dir(data)
         .args(args)
         .env("DISC_LIBRARY_DATA", data)
         .output()
@@ -89,13 +98,14 @@ impl Serve {
         fs::create_dir_all(data).expect("the data directory is created");
         fs::write(
             data.join("settings"),
-            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n\nadv.serve_acp=true\nadv.serve_a2a=true\n",
         )
         .expect("the settings enable MCP");
         let listener = TcpListener::bind("127.0.0.1:0").expect("a free port is bound");
         let port = listener.local_addr().expect("the port is known").port();
         drop(listener);
-        let mut child = Command::new(binary())
+        let child = Command::new(binary())
+            .current_dir(data)
             .arg("--serve")
             .arg(port.to_string())
             .env("DISC_LIBRARY_DATA", data)
@@ -103,20 +113,20 @@ impl Serve {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the RPC server starts");
+        let mut server = Self { child, port, key: String::new() };
         let mut address = String::new();
-        BufReader::new(child.stdout.take().expect("the server prints its address"))
+        BufReader::new(server.child.stdout.take().expect("the server prints its address"))
             .read_line(&mut address)
             .expect("the address line is read");
         assert!(
             address.starts_with("http://127.0.0.1:"),
             "the server printed {address:?}"
         );
-        let key =
-            fs::read_to_string(data.join("harness-v2.key")).expect("the harness key exists");
-        Self { child, port, key }
+        server.key = fs::read_to_string(data.join("server.key")).expect("the server key exists");
+        server
     }
 
-    fn request(&self, method: &str, params: Value) -> Value {
+    fn rpc(&self, route: &str, method: &str, params: Value) -> Value {
         let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
             .to_string();
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server accepts");
@@ -125,7 +135,7 @@ impl Serve {
             .expect("the read timeout is set");
         write!(
             stream,
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "POST /{route} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
             self.port,
             self.key.trim(),
             request.len(),
@@ -138,7 +148,11 @@ impl Serve {
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
             .expect("the reply has headers");
-        let reply: Value = serde_json::from_slice(&response[split + 4..]).expect("the JSON-RPC reply");
+        serde_json::from_slice(&response[split + 4..]).expect("the JSON-RPC reply")
+    }
+
+    fn request(&self, method: &str, params: Value) -> Value {
+        let reply = self.rpc("mcp", method, params);
         assert!(reply.get("error").is_none(), "RPC failed: {reply}");
         reply["result"].clone()
     }
@@ -159,82 +173,6 @@ impl Drop for Serve {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-/// A synthetic two-title DVD. Title one carries three chapters of one minute,
-/// two angles, English and French audio, English and French subtitles and one
-/// menu VM command; title two carries two chapters, one angle and Japanese
-/// audio. Every count and duration below is read back from the IFO bytes the
-/// builders write, never asserted from a constant alone.
-fn disc_fixture(root: &Path) -> PathBuf {
-    let disc = root.join("disc");
-    let video_ts = disc.join("VIDEO_TS");
-    fs::create_dir_all(&video_ts).expect("VIDEO_TS is created");
-    let first = VtsSpec {
-        vts_number: 1,
-        aspect: AspectRatio::Ratio16x9,
-        angles: 2,
-        audio_tracks: vec![
-            AudioTrack {
-                index: 0,
-                coding: AudioCoding::Ac3,
-                channels: 6,
-                language: "en".to_string(),
-                role: AudioRole::Normal,
-            },
-            AudioTrack {
-                index: 1,
-                coding: AudioCoding::Ac3,
-                channels: 2,
-                language: "fr".to_string(),
-                role: AudioRole::VisuallyImpaired,
-            },
-        ],
-        pgcs: vec![PgcSpec {
-            chapters: 3,
-            cells: vec![
-                CellSpec { vob_id: 1, cell_id: 1, first_sector: 0, last_sector: 90_000, duration_secs: 60 },
-                CellSpec { vob_id: 1, cell_id: 2, first_sector: 90_001, last_sector: 180_000, duration_secs: 60 },
-                CellSpec { vob_id: 1, cell_id: 3, first_sector: 180_001, last_sector: 270_000, duration_secs: 60 },
-            ],
-            vm_commands: vec![[0xE9, 0x01, 0, 0, 0, 0, 0, 0]],
-        }],
-    };
-    let second = VtsSpec {
-        vts_number: 2,
-        aspect: AspectRatio::Ratio4x3,
-        angles: 1,
-        audio_tracks: vec![AudioTrack {
-            index: 0,
-            coding: AudioCoding::Dts,
-            channels: 6,
-            language: "ja".to_string(),
-            role: AudioRole::Normal,
-        }],
-        pgcs: vec![PgcSpec {
-            chapters: 2,
-            cells: vec![
-                CellSpec { vob_id: 2, cell_id: 1, first_sector: 0, last_sector: 67_500, duration_secs: 45 },
-                CellSpec { vob_id: 2, cell_id: 2, first_sector: 67_501, last_sector: 135_000, duration_secs: 45 },
-            ],
-            vm_commands: vec![],
-        }],
-    };
-    fs::write(
-        video_ts.join("VIDEO_TS.IFO"),
-        build_vmg_ifo(&[first.clone(), second.clone()], &[]),
-    )
-    .expect("the VMG IFO is written");
-    let mut first_ifo = build_vts_ifo(&first);
-    // The VTS subtitle pointer table at 0x254: a stream count followed by
-    // six-byte entries whose language lives at entry + 2.
-    first_ifo[0x254..0x256].copy_from_slice(&2u16.to_be_bytes());
-    first_ifo[0x258..0x25A].copy_from_slice(b"en");
-    first_ifo[0x25E..0x260].copy_from_slice(b"fr");
-    fs::write(video_ts.join("VTS_01_0.IFO"), first_ifo).expect("the first VTS IFO is written");
-    fs::write(video_ts.join("VTS_02_0.IFO"), build_vts_ifo(&second))
-        .expect("the second VTS IFO is written");
-    disc
 }
 
 fn assert_structured_report(report: &Value) {
@@ -354,7 +292,7 @@ fn inspect_reports_the_real_disc_through_command_and_rpc() {
     let properties = &tool["inputSchema"]["properties"];
     assert_eq!(
         properties["action"]["enum"],
-        json!(["inspect", "press", "jump", "keymap"]),
+        json!(["inspect", "press", "jump", "keymap", "status"]),
         "{tool}"
     );
     for field in ["source", "button", "alias"] {
@@ -368,6 +306,154 @@ fn inspect_reports_the_real_disc_through_command_and_rpc() {
     for field in ["title", "chapter", "angle", "audio", "subtitle"] {
         assert_eq!(properties[field]["type"], "integer", "{field}: {tool}");
     }
+    for (field, kind) in [
+        ("default_audio_language", "string"),
+        ("default_subtitle_language", "string"),
+        ("auto_skip_warnings", "boolean"),
+        ("resume_last_position", "boolean"),
+        ("repeat_delay_ms", "integer"),
+    ] {
+        assert_eq!(properties[field]["type"], kind, "{field}: {tool}");
+    }
+}
+
+#[test]
+fn remote_sessions_span_studio_mcp_acp_and_a2a_and_recover_from_bad_input() {
+    let root = workspace("peers");
+    let disc = disc_fixture(&root);
+    let data = root.join("data");
+    // An incomplete local design tree must not take unrelated commands offline.
+    let widgets = data.join("design/widgets");
+    fs::create_dir_all(&widgets).unwrap();
+    fs::write(widgets.join("widget.disc-library.capture-monitor-picker.dzv3"), b"{}").unwrap();
+    let server = Serve::start(&data);
+    let connection = root.join("connection");
+    fs::write(&connection, format!("127.0.0.1:{}\n{}\n", server.port, server.key.trim())).unwrap();
+    let inspected = cli_json(&data, &[
+        "--studio".into(), connection.display().to_string(), "dvd_remote".into(),
+        json!({"source": disc}).to_string(),
+    ]);
+    assert_fresh_inspect(&inspected, &disc);
+
+    let card = server.rpc("a2a", "agent/card", json!({}));
+    assert!(card["result"]["skills"].as_array().unwrap().iter()
+        .any(|skill| skill["id"] == "dvd_remote"));
+    let hello = server.rpc("acp", "initialize", json!({"protocolVersion":"1"}));
+    assert!(hello.get("error").is_none(), "{hello}");
+    let session = server.rpc("acp", "session/new", json!({}));
+    let id = session["result"]["sessionId"].as_str().expect("ACP session");
+    let command = |args: Value| json!({"operation":"dvd_remote","arguments":args}).to_string();
+    let prompt = |args| server.rpc("acp", "session/prompt", json!({
+        "sessionId":id, "prompt":[{"type":"text","text":command(args)}]
+    }));
+    let send = |args| server.rpc("a2a", "message/send", json!({
+        "message":{"kind":"message","messageId":"remote","role":"user",
+                   "parts":[{"kind":"text","text":command(args)}]}
+    }));
+    let started = prompt(json!({"source":disc,"action":"press","button":"enter",
+        "default_audio_language":"fr","default_subtitle_language":"en"}));
+    let started: Value = serde_json::from_str(
+        started["result"]["content"][0]["text"].as_str().expect("ACP response")
+    ).unwrap();
+    assert_eq!(started["current_audio"], 2);
+    assert_eq!(started["current_subtitle"], 1);
+    let bad = json!({"source":disc,"action":"jump","chapter":4});
+    for refusal in [send(bad.clone()), prompt(bad)] {
+        assert_eq!(refusal["error"]["message"], "chapter 4 is not on title 1 (3 chapters)", "{refusal}");
+    }
+    let next = send(json!({"input":{"source":disc,"action":"press","button":"next"}}));
+    assert_eq!(next["result"]["status"]["state"], "completed", "{next}");
+    let advanced: Value = serde_json::from_str(
+        next["result"]["artifacts"][0]["parts"][0]["text"].as_str().unwrap()
+    ).unwrap();
+    assert_eq!(advanced["position_ms"], 60_060);
+    let status = server.structured("dvd_remote", json!({
+        "source":disc,"action":"status",
+        "auto_skip_warnings":true,"repeat_delay_ms":125
+    }));
+    assert_eq!(status["current_chapter"], 2);
+    assert_eq!(status["warnings"], json!([]));
+    assert_eq!(status["repeat_delay_ms"], 125);
+    let recovered = prompt(json!({"action":"keymap"}));
+    assert_eq!(recovered["result"]["stopReason"], "end_turn");
+    assert!(server.structured("list_jobs", json!({}))["jobs"].is_array());
+}
+
+#[test]
+fn settings_and_action_arguments_reach_the_same_remote() {
+    let root = workspace("preferences");
+    let disc = disc_fixture(&root);
+    let data = root.join("data");
+    let server = Serve::start(&data);
+    cli_json(&data, &["--settings-set".into(), "dvd_remote.default_audio_language=fr".into()]);
+    let saved = server.structured("settings_get", json!({"key":"dvd_remote.default_audio_language"}));
+    assert_eq!(saved["value"], "fr", "{saved}");
+    for (key, value) in [
+        ("default_subtitle_language", json!("fr")),
+        ("auto_skip_warnings", json!(true)),
+        ("resume_last_position", json!(true)),
+        ("repeat_delay_ms", json!(480)),
+    ] {
+        server.structured("settings_set", json!({"key":format!("dvd_remote.{key}"),"value":value}));
+    }
+    let entered = cli_json(&data, &["--dvd-remote".into(), "press".into(),
+        json!({"source":disc,"button":"enter"}).to_string()]);
+    assert_eq!(entered["current_audio"], 2);
+    assert_eq!(entered["current_subtitle"], 2);
+    assert_eq!(entered["warnings"], json!([]));
+    assert_eq!(entered["repeat_delay_ms"], 480);
+    let status = server.structured("dvd_remote", json!({"input":json!({"source":disc,"action":"status"}).to_string()}));
+    assert_eq!(status["in_title"], true);
+    let refused = server.call("settings_set", json!({"key":"dvd_remote","value":{"repeat_delay_ms":-1}}));
+    assert_eq!(refused["isError"], true, "{refused}");
+    let keymap = server.structured("dvd_remote", json!({
+        "action":"keymap","keymap":"apply","alias":"confirm","button":"select"
+    }));
+    assert_eq!(keymap["keymap"]["confirm"], "select");
+    press(&data, &disc, "menu");
+    assert_eq!(press(&data, &disc, "confirm")["in_title"], true);
+    for payload in [
+        json!({"action":"inspect","source":disc,"repeat_delay_ms":-1}),
+        json!({"action":"press","source":disc,"auto_skip_warnings":"yes"}),
+        json!({"action":"jump","source":disc,"chaper":2}),
+    ] {
+        assert_eq!(server.call("dvd_remote", json!({"input":payload}))["isError"], true);
+        cli_error(&data, &["--dvd-remote".into(),payload.to_string()]);
+    }
+    for (payload, expected) in [
+        (json!({"source":disc}), 180),
+        (json!({"source":disc,"repeat_delay_ms":0}), 0),
+    ] {
+        let result = Command::new(binary()).args(["--dvd-remote", "inspect", &payload.to_string()])
+            .env("DISC_LIBRARY_DATA", &data)
+            .env("DISC_LIBRARY_DVD_REMOTE_REPEAT_DELAY_MS", "180").output().unwrap();
+        assert!(result.status.success());
+        assert_eq!(serde_json::from_slice::<Value>(&result.stdout).unwrap()["repeat_delay_ms"], expected);
+    }
+    assert_eq!(remote_cli(&data, json!({"source":disc}))["repeat_delay_ms"], 480);
+}
+
+#[test]
+fn simultaneous_presses_advance_one_shared_session() {
+    let root = workspace("concurrent");
+    let data = root.join("data");
+    let disc = disc_fixture(&root);
+    press(&data, &disc, "enter");
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        let step = || {
+            barrier.wait();
+            disc_library::dvd_remote::operation_in(
+                &json!({"source":disc,"action":"press","button":"next"}), &data
+            ).unwrap()["current_chapter"].as_u64().unwrap()
+        };
+        let peer = scope.spawn(step);
+        let mut chapters = [step(), peer.join().unwrap()];
+        chapters.sort();
+        assert_eq!(chapters, [2, 3]);
+    });
+    let status = remote_cli(&data, json!({"source":disc,"action":"status","resume_last_position":true}));
+    assert_eq!(status["position_ms"], 120_120);
 }
 
 #[test]
@@ -556,6 +642,46 @@ fn jump_selects_validated_streams_and_refuses_the_rest() {
         assert_eq!(result["isError"], true, "{result}");
         assert_eq!(result["content"][0]["text"], message, "{result}");
     }
+}
+
+#[test]
+fn starting_a_title_keeps_menu_choices_and_status_reports_live_playback() {
+    let root = workspace("menu-choices");
+    let disc = disc_fixture(&root);
+    let data = root.join("data");
+    for button in ["play", "enter"] {
+        press(&data, &disc, "menu");
+        remote_cli(&data, json!({"source":disc,"action":"jump","title":1,"chapter":2,"angle":2}));
+        remote_cli(&data, json!({"source":disc,"action":"jump","audio":2,"subtitle":0}));
+        let started = remote_cli(&data, json!({
+            "source":disc,"action":"press","button":button,
+            "default_audio_language":"en","default_subtitle_language":"fr"
+        }));
+        assert_eq!(started["in_title"], true);
+        assert_eq!(started["current_chapter"], 2);
+        assert_eq!(started["position_ms"], 60_060);
+        assert_eq!(started["current_angle"], 2);
+        assert_eq!(started["current_audio"], 2);
+        assert_eq!(started["current_subtitle"], 0);
+        press(&data, &disc, "pause");
+        let live = remote_cli(&data, json!({"source":disc,"action":"status"}));
+        assert_eq!(live["current_chapter"], 2);
+        assert_eq!(live["paused"], true);
+    }
+    press(&data, &disc, "menu");
+    press(&data, &disc, "angle");
+    press(&data, &disc, "subtitle");
+    let entered = press(&data, &disc, "select");
+    assert_eq!(entered["current_angle"], 1);
+    assert_eq!(entered["current_subtitle"], 1);
+    assert_eq!(entered["current_chapter"], 1);
+    press(&data, &disc, "menu");
+    remote_cli(&data, json!({"source":disc,"action":"jump","chapter":3,"angle":2}));
+    press(&data, &disc, "down");
+    let other_title = press(&data, &disc, "enter");
+    assert_eq!(other_title["current_title"], 2);
+    assert_eq!(other_title["current_chapter"], 1);
+    assert_eq!(other_title["current_angle"], 1);
 }
 
 #[test]
@@ -813,7 +939,7 @@ fn widget_registry_and_catalog_carry_the_operation() {
     assert_eq!(control["label"], "Virtual remote", "{control}");
     assert_eq!(
         control["actions"],
-        json!(["inspect", "press", "jump", "keymap"]),
+        json!(["inspect", "press", "jump", "keymap", "status"]),
         "{control}"
     );
     let fields: Vec<String> = control["fields"]
@@ -900,7 +1026,7 @@ fn widget_registry_and_catalog_carry_the_operation() {
     // The panel's four actions all drive the real disc end to end.
     let data = workspace("widget-registry");
     let disc = disc_fixture(&data);
-    for action in ["inspect", "press", "jump", "keymap"] {
+    for action in ["inspect", "press", "jump", "keymap", "status"] {
         let mut payload = json!({"source": disc, "action": action});
         if action == "press" {
             payload["button"] = json!("enter");
