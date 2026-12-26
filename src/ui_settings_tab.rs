@@ -1031,6 +1031,8 @@ impl App {
                     | crate::settings_registry::Rule::Fraction
                     | crate::settings_registry::Rule::SoundLevel
                     | crate::settings_registry::Rule::SilenceThresholdDb
+                    | crate::settings_registry::Rule::BoundedInt { .. }
+                    | crate::settings_registry::Rule::MonitorIndex
                     | crate::settings_registry::Rule::DisplayDpi
                     | crate::settings_registry::Rule::PixelExtent { .. }
                     | crate::settings_registry::Rule::AudioBitrate
@@ -1453,7 +1455,9 @@ impl App {
                         | crate::settings_registry::Rule::Port => 1,
                         crate::settings_registry::Rule::AudioBitrate => 16,
                         crate::settings_registry::Rule::NonNegative
-                        | crate::settings_registry::Rule::NonNegativeU32 => 0,
+                        | crate::settings_registry::Rule::NonNegativeU32
+                        | crate::settings_registry::Rule::MonitorIndex => 0,
+                        crate::settings_registry::Rule::BoundedInt { min, .. } => min,
                         _ => i64::MIN / 2,
                     };
                     let mut next = if inc {
@@ -1466,6 +1470,14 @@ impl App {
                             next.min(i64::from(u32::MAX))
                         } else if rule == crate::settings_registry::Rule::AudioBitrate {
                             next.min(2304)
+                        } else if let crate::settings_registry::Rule::BoundedInt { max, .. } = rule
+                        {
+                            next.min(max)
+                        } else if rule == crate::settings_registry::Rule::MonitorIndex {
+                            next.min(
+                                disc_library::projector_limits::live_display_count()
+                                    .saturating_sub(1) as i64,
+                            )
                         } else {
                             next
                         }

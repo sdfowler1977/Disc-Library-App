@@ -128,7 +128,7 @@ impl ServeHarness {
             line.starts_with("http://127.0.0.1:"),
             "unexpected --serve startup banner: {line:?}"
         );
-        let key = fs::read_to_string(data_dir.join("harness-v2.key")).unwrap();
+        let key = fs::read_to_string(data_dir.join("server.key")).unwrap();
         Self { child, port, key }
     }
 

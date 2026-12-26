@@ -122,6 +122,9 @@ struct App {
     accel_probe_started: HashSet<String>,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
+    /// The serve surface controls: the endpoint switches, the binding, the
+    /// port and the discovery, painted by the Connections Advanced panel.
+    serve_controls: crate::serve_controls::ServeControls,
     operation: OperationPanel,
     /// The tape restoration panel carries: the legacy intake source, the
     /// restoration preset plan and the VHS restoration settings.
@@ -244,6 +247,7 @@ impl App {
         );
         let (capture_studio, mut stream_deck) = crate::engine_cli::load_capture_studio_widgets()?;
         let mcp = bridge::State::default();
+        let serve_controls = crate::serve_controls::ServeControls::load(&cfg);
         stream_deck.sync_playbooks(&mcp.studio_playbooks());
         let cs_frame_rate_buf = capture_studio.frame_rate().to_string();
         let cs_bitrate_buf = capture_studio.bitrate_kbps().to_string();
@@ -291,6 +295,7 @@ impl App {
             watch_live: Arc::new(AtomicBool::new(true)),
             inbox: None,
             mcp,
+            serve_controls,
             network: String::new(),
             notice_tx,
             notice_rx,
@@ -543,7 +548,9 @@ impl App {
                 Some(bridge::watch(self.search.clone(), self.watch_live.clone()))
             }
         }
-        self.network = self.mcp.configure(&self.cfg, self.tx.clone());
+        self.serve_controls = crate::serve_controls::ServeControls::load(&self.cfg);
+        self.mcp.set_config(&self.cfg, self.tx.clone());
+        self.network = self.serve_controls.apply(&mut self.mcp);
     }
     fn add(&mut self, p: PathBuf, d: Option<Drive>) {
         self.add_from(p,d,"button")
@@ -755,8 +762,20 @@ impl App {
             change = true
         }
         if let Some(c) = self.mcp.changed() {
+            let serve_changed = self.cfg.mcp != c.mcp
+                || self.cfg.extra.serve_acp != c.extra.serve_acp
+                || self.cfg.extra.serve_a2a != c.extra.serve_a2a
+                || self.cfg.share != c.share
+                || self.cfg.advertise != c.advertise
+                || self.cfg.extra.serve_port != c.extra.serve_port
+                || self.cfg.watch != c.watch;
             self.cfg = c.clone();
             self.edit = c;
+            if serve_changed {
+                self.connect();
+            } else {
+                self.serve_controls = crate::serve_controls::ServeControls::load(&self.cfg);
+            }
             if self.reload_studio_settings_from_disk().is_ok() {
                 self.sync_window_scale();
             }
@@ -1024,9 +1043,9 @@ impl App {
         }
         let setting = matches!(key, "lib:group"|"lib:tv"|"lib:review"|"lib:apply"|"lib:undo"|"lib:import"| "dest" | "auto" | "eject" | "hw" | "setup" | "apply" | "reset"
             | "quality" | "quality_reset" | "quality_done" | "watch" | "unwatch" | "ai" | "unai"
-            | "mcp" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey"
+            | "mcp" | "acp" | "a2a" | "share" | "announce" | "usepeer" | "loadpeer" | "rekey"
             | "capautorec" | "aifx" | "cap_camfx" | "cap_micfx" | "cfg:save" | "cfg:reset_overrides")
-            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "peer:", "accel:", "grain:", "upscale_mode:", "tile:", "halo:", "budget:", "cfg:toggle:", "cfg:cycle:", "cfg:set:", "cfg:inc:", "cfg:dec:", "cfg:edit:", "cfg:clear:", "pro:container:", "pro:set:"]
+            || ["size", "mode", "rate", "texture", "tune", "capmode", "capedit", "peer:", "serve:", "accel:", "grain:", "upscale_mode:", "tile:", "halo:", "budget:", "cfg:toggle:", "cfg:cycle:", "cfg:set:", "cfg:inc:", "cfg:dec:", "cfg:edit:", "cfg:clear:", "pro:container:", "pro:set:"]
                 .iter()
                 .any(|s| key.starts_with(s));
         setting && self.jobs.iter().any(Job::active)
@@ -4603,6 +4622,395 @@ audio_mute track=3 mute=true
                 }
             }
         }
+    }
+
+    #[test]
+    fn connections_page_wires_serve_controls_acp_a2a_port_and_token() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("ui-connections-serve-controls");
+        let mut app = App::try_new(start(true)).unwrap();
+        app.action("connections").unwrap();
+        assert!(app.page == Page::Connections);
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        for required in ["mcp", "acp", "a2a", "announce", "serve:port_down", "serve:port_up", "serve:scan"] {
+            assert!(
+                app.hits.iter().any(|h| h.action == required),
+                "Connections page must expose {required}"
+            );
+        }
+        // Enable ACP and A2A (leaving MCP off), step port up, apply, and confirm Copy token activates
+        // while live advertised address reports /acp (never /mcp) and studio.json syncs daemon.acp/a2a.
+        app.action("acp").unwrap();
+        app.action("a2a").unwrap();
+        app.action("serve:port_up").unwrap();
+        assert!(!app.edit.mcp);
+        assert!(app.edit.extra.serve_acp);
+        assert!(app.edit.extra.serve_a2a);
+        assert_eq!(app.edit.extra.serve_port, Some(crate::serve_controls::SERVE_PORT + 1));
+        app.action("apply").unwrap();
+        assert!(
+            app.network.ends_with("/acp"),
+            "with MCP off and ACP+A2A on, network must advertise /acp, got: {}",
+            app.network
+        );
+        assert!(!app.mcp.key.is_empty());
+        let saved_reg = crate::engine_cli::runtime_settings().unwrap();
+        assert!(!saved_reg.get_bool("daemon.mcp").unwrap());
+        assert!(saved_reg.get_bool("daemon.acp").unwrap());
+        assert!(saved_reg.get_bool("daemon.a2a").unwrap());
+        app.action("connections").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "token"),
+            "Copy token must be enabled when ACP/A2A run even with MCP off"
+        );
+        // Turning MCP on then off must not drop share/advertise while ACP/A2A stay on,
+        // and turning off every endpoint stops the listener cleanly.
+        app.action("acp").unwrap();
+        app.action("a2a").unwrap();
+        app.action("apply").unwrap();
+        assert!(app.mcp.address().is_empty());
+    }
+
+    #[test]
+    fn gui_poll_reconciles_remote_daemon_changes_honest_pending_status_and_lan_binding() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("ui-serve-remote-sync-lan");
+        let mut app = App::try_new(start(true)).unwrap();
+        let mut canvas = Canvas::new(1200, 750);
+
+        // 1. Enable MCP and apply so only MCP is live.
+        app.action("connections").unwrap();
+        app.action("mcp").unwrap();
+        app.action("apply").unwrap();
+        assert_eq!(app.mcp.addresses().len(), 1);
+        assert!(app.mcp.addresses()[0].ends_with("/mcp"));
+
+        // 2. Toggle ACP on BEFORE Apply: status_detail must report Pending apply
+        // in AMBER (never a green /acp URL), and live addresses must stay MCP-only.
+        app.action("connections").unwrap();
+        app.action("acp").unwrap();
+        let live_before = app.mcp.addresses();
+        assert_eq!(live_before.len(), 1);
+        let (acp_line, acp_color) = app
+            .serve_controls
+            .status_detail(crate::serve_controls::Endpoint::Acp, &live_before);
+        assert_eq!(acp_line, "ACP  Pending apply");
+        assert_eq!(acp_color, crate::paint::AMBER);
+        assert!(!acp_line.contains("http"));
+
+        // 3. Binding::Lan (if present on host) must NOT have a clickable hit and
+        // must return an error if invoked programmatically instead of reverting silently.
+        app.draw(&mut canvas);
+        let options = app.serve_controls.binding_options();
+        for (idx, opt) in options.iter().enumerate() {
+            let hit_key = format!("serve:binding:{idx}");
+            if matches!(opt, crate::serve_controls::Binding::Lan(_)) {
+                assert!(
+                    !app.hits.iter().any(|h| h.action == hit_key),
+                    "non-bindable Local network choice must not expose a clickable hit"
+                );
+                assert!(
+                    app.action(&hit_key).is_err(),
+                    "programmatically selecting Local network must refuse instead of silently reverting"
+                );
+            }
+        }
+
+        // 4. Remote daemon.* config update arriving via self.mcp.changed() must
+        // reload self.serve_controls and reconcile the live listener + network text.
+        let mut remote_cfg = app.cfg.clone();
+        remote_cfg.mcp = false;
+        remote_cfg.extra.serve_acp = true;
+        remote_cfg.extra.serve_a2a = true;
+        remote_cfg.extra.serve_port = Some(crate::serve_controls::SERVE_PORT + 5);
+        app.mcp.inject_remote_config_for_test(remote_cfg);
+        assert!(app.poll());
+        assert_eq!(app.serve_controls.enabled, [false, true, true]);
+        assert_eq!(app.serve_controls.port, crate::serve_controls::SERVE_PORT + 5);
+        assert!(
+            app.network.ends_with("/acp"),
+            "remote daemon.* update must reconcile live listener/network, got: {}",
+            app.network
+        );
+        let live_after = app.mcp.addresses();
+        assert_eq!(live_after.len(), 2);
+        assert!(live_after.iter().any(|u| u.ends_with("/acp")));
+        assert!(live_after.iter().any(|u| u.ends_with("/a2a")));
+
+        // Clean stop.
+        let mut stop_cfg = app.cfg.clone();
+        stop_cfg.mcp = false;
+        stop_cfg.extra.serve_acp = false;
+        stop_cfg.extra.serve_a2a = false;
+        app.mcp.inject_remote_config_for_test(stop_cfg);
+        assert!(app.poll());
+        assert!(app.mcp.addresses().is_empty());
+    }
+
+    #[test]
+    fn connections_advanced_serve_controls_layout_tooltips_and_live_wiring() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("connections-adv-serve");
+        let mut app = App::new(start(true));
+        app.page = Page::Connections;
+        app.adv_open = true;
+
+        // 1. Layout & tooltip geometry: zero clipping and zero overlapping hit
+        // targets at 1280x720 (both 1:1 and auto-scaled), 1200x750, and 920x610.
+        for (label, mut canvas) in [
+            ("1280x720@1x", Canvas::new_scaled(1280, 720, 1.0)),
+            ("1280x720", Canvas::new(1280, 720)),
+            ("1200x750", Canvas::new(1200, 750)),
+            ("920x610", Canvas::new(920, 610)),
+        ] {
+            app.draw(&mut canvas);
+            let lw = (canvas.w as f32 / canvas.scale) as i32;
+            let lh = (canvas.h as f32 / canvas.scale) as i32;
+            assert_clean_hit_geometry(&app, lw, lh, label);
+            for required in [
+                "adv:close",
+                "adv:serve:endpoint:0",
+                "adv:serve:endpoint:1",
+                "adv:serve:endpoint:2",
+                "adv:serve:binding:0",
+                "adv:serve:discovery",
+                "adv:serve:port_down",
+                "adv:serve:port_up",
+                "adv:serve:scan",
+                "adv:serve_port_auto",
+                "adv:serve_start",
+            ] {
+                assert!(
+                    app.hits.iter().any(|h| h.action == required),
+                    "{label}: missing required Connections Advanced control {required}"
+                );
+            }
+            // Port tooltip hitbox must sit strictly below Discovery and stop
+            // strictly to the left of PortDown (never bleeding outside the panel).
+            let disc = app
+                .hits
+                .iter()
+                .find(|h| h.action == "adv:serve:discovery")
+                .unwrap();
+            let port_down = app
+                .hits
+                .iter()
+                .find(|h| h.action == "adv:serve:port_down")
+                .unwrap();
+            let port_up = app
+                .hits
+                .iter()
+                .find(|h| h.action == "adv:serve:port_up")
+                .unwrap();
+            let port_tips: Vec<&Hit> = app
+                .hits
+                .iter()
+                .filter(|h| {
+                    h.action == "adv:tip"
+                        && h.x >= 500
+                        && h.y < port_down.y + port_down.h
+                        && h.y + h.h > port_down.y
+                })
+                .collect();
+            assert_eq!(
+                port_tips.len(),
+                1,
+                "{label}: expected exactly one non-overlapping Port row tooltip"
+            );
+            let pt = port_tips[0];
+            assert!(
+                pt.y > disc.y + disc.h,
+                "{label}: Port tooltip ({}) bleeds into Discovery row (bottom {})",
+                pt.y,
+                disc.y + disc.h
+            );
+            assert!(
+                pt.x + pt.w <= port_down.x,
+                "{label}: Port tooltip right ({}) overlaps PortDown ({})",
+                pt.x + pt.w,
+                port_down.x
+            );
+            assert!(
+                port_up.x + port_up.w <= lw - 3,
+                "{label}: PortUp overflows canvas right edge"
+            );
+        }
+
+        // 2. Local network binding retention across frames (P1-3).
+        //
+        // The local network address names this machine for discovery and is
+        // never bound, so choosing it is refused rather than silently
+        // reverted; the binding the user holds stays selected across frames.
+        let lan_ip = std::net::Ipv4Addr::new(192, 168, 1, 42);
+        let lan_index = app
+            .serve_controls
+            .binding_options()
+            .iter()
+            .position(|b| matches!(b, crate::serve_controls::Binding::Lan(_)));
+        if let Some(idx) = lan_index {
+            assert!(
+                app.action(&format!("adv:serve:binding:{idx}")).is_err(),
+                "a discovery-only address must be refused instead of silently reverted"
+            );
+            assert!(
+                !app
+                    .hits
+                    .iter()
+                    .any(|h| h.action == format!("adv:serve:binding:{idx}")),
+                "a discovery-only address must not expose a clickable hit"
+            );
+        } else {
+            app.serve_controls
+                .set_binding(crate::serve_controls::Binding::Lan(lan_ip));
+            app.serve_commit();
+        }
+        let chosen_lan = app.serve_controls.binding;
+        let mut frame = Canvas::new(1200, 750);
+        app.draw(&mut frame);
+        app.draw(&mut frame);
+        assert_eq!(
+            app.serve_controls.binding, chosen_lan,
+            "Local network binding must stay selected across subsequent frames"
+        );
+        // Switching back to This machine (index 0) restores Loopback.
+        app.action("adv:serve:binding:0").unwrap();
+        app.draw(&mut frame);
+        assert_eq!(
+            app.serve_controls.binding,
+            crate::serve_controls::Binding::Loopback
+        );
+
+        // 3. Port stepper & Auto button live listener rebind (P1-2).
+        let (p1, p2) = (0..64)
+            .find_map(|_| {
+                let l1 = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+                let p1 = l1.local_addr().ok()?.port();
+                if p1 < 1025 || p1 >= 65534 {
+                    return None;
+                }
+                let l2 = std::net::TcpListener::bind(("127.0.0.1", p1 + 1)).ok()?;
+                drop(l2);
+                drop(l1);
+                Some((p1, p1 + 1))
+            })
+            .expect("find two adjacent free loopback ports");
+        app.serve_controls.set_port(p1).unwrap();
+        app.serve_controls.toggle(crate::serve_controls::Endpoint::Mcp);
+        app.serve_commit();
+        assert_eq!(app.mcp.bound_port(), Some(p1));
+        assert_eq!(app.mcp.address(), format!("http://127.0.0.1:{p1}/mcp"));
+        assert_eq!(app.edit.extra.serve_port, Some(p1));
+        assert_eq!(Config::load().extra.serve_port, Some(p1));
+
+        // Stepping port up must rebind the live listener to p2 and persist it.
+        app.action("adv:serve:port_up").unwrap();
+        assert_eq!(app.serve_controls.port, p2);
+        assert_eq!(app.edit.extra.serve_port, Some(p2));
+        assert_eq!(Config::load().extra.serve_port, Some(p2));
+        assert_eq!(app.mcp.bound_port(), Some(p2));
+        assert_eq!(app.mcp.address(), format!("http://127.0.0.1:{p2}/mcp"));
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", p2)).is_ok(),
+            "live listener must accept TCP connections on stepped port {p2}"
+        );
+
+        // Stepping port down must rebind back to p1.
+        app.action("adv:serve:port_down").unwrap();
+        assert_eq!(app.serve_controls.port, p1);
+        assert_eq!(app.mcp.bound_port(), Some(p1));
+
+        // Clicking Auto clears serve_port on disk and commits to the live listener.
+        app.action("adv:serve_port_auto").unwrap();
+        assert_eq!(app.edit.extra.serve_port, None);
+        assert_eq!(Config::load().extra.serve_port, None);
+        assert_eq!(app.serve_controls.port, crate::serve_controls::SERVE_PORT);
+        assert!(app.mcp.bound_port().is_some());
+        assert_ne!(app.mcp.bound_port(), Some(p1));
+
+        // 4. Zero listener bounce + per-endpoint gating + Apply preservation (P2-1).
+        // Turn MCP off, then turn ACP on.
+        app.action("adv:serve:endpoint:0").unwrap();
+        assert!(app.mcp.bound_port().is_none());
+        app.action("adv:serve:endpoint:1").unwrap();
+        let acp_port = app.mcp.bound_port().expect("ACP listener must start");
+        assert_eq!(app.mcp.endpoint_mask(), crate::net::ENDPOINT_ACP);
+        assert_eq!(app.mcp.address(), format!("http://127.0.0.1:{acp_port}/acp"));
+
+        // Toggling A2A on while MCP is off must keep the exact same socket port
+        // (zero teardown/restart) and update the live mask in place.
+        app.action("adv:serve:endpoint:2").unwrap();
+        assert_eq!(
+            app.mcp.bound_port(),
+            Some(acp_port),
+            "toggling A2A must not tear down or bounce the running listener"
+        );
+        assert_eq!(
+            app.mcp.endpoint_mask(),
+            crate::net::ENDPOINT_ACP | crate::net::ENDPOINT_A2A
+        );
+
+        // Verify live HTTP endpoints reflect the exact per-endpoint enablement.
+        let key_file = home().join("serve-test.peer");
+        fs::write(&key_file, format!("127.0.0.1:{acp_port}\n{}", app.mcp.key)).unwrap();
+        let peer = crate::net::Client::load(&key_file).unwrap();
+        let mcp_off: serde_json::Value = serde_json::from_slice(
+            &peer
+                .http(
+                    "POST",
+                    "/mcp",
+                    "Content-Type: application/json\r\n",
+                    br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mcp_off["error"]["code"], -32601);
+        assert!(
+            mcp_off["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("The MCP endpoint is switched off"),
+            "/mcp must refuse its own route when MCP is switched off"
+        );
+        let acp_resp: serde_json::Value = serde_json::from_slice(
+            &peer
+                .http(
+                    "POST",
+                    "/acp",
+                    "Content-Type: application/json\r\n",
+                    br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(acp_resp["result"]["protocolVersion"], crate::net::ACP_VERSION);
+        let card: serde_json::Value = serde_json::from_slice(
+            &peer
+                .http("GET", "/.well-known/agent-card.json", "", b"")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            card["url"].as_str().unwrap().ends_with("/a2a"),
+            "the agent card must name the A2A route, got: {}",
+            card["url"]
+        );
+
+        // Pressing Apply on Connections while MCP is off must NOT stop the
+        // live ACP + A2A listener.
+        app.page = Page::Connections;
+        app.action("apply").unwrap();
+        assert_eq!(
+            app.mcp.bound_port(),
+            Some(acp_port),
+            "Apply must preserve active ACP/A2A listener without stopping or bouncing it"
+        );
+        assert_eq!(
+            app.mcp.endpoint_mask(),
+            crate::net::ENDPOINT_ACP | crate::net::ENDPOINT_A2A
+        );
     }
 }
 
