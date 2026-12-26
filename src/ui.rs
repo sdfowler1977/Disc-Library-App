@@ -65,7 +65,7 @@ struct App {
     focus: usize,
     status: String,
     stream: Option<Video>,
-    viewport: crate::dazzle_viewport::ViewportBridge,
+    viewport: crate::studio_viewport::ViewportBridge,
     /// The crop a peer proposed for the picture on the surface.
     crop: Option<Receiver<crate::smart_crop::CaptureBounds>>,
     paused: bool,
@@ -86,6 +86,9 @@ struct App {
     cap_sources: Vec<crate::capture::CaptureSource>,
     cap_idx: usize,
     cap_title: String,
+    guided_source: Option<PathBuf>,
+    guided_job: Option<Receiver<R<serde_json::Value>>>,
+    capture_details: bool,
     cap_is_tv: bool,
     cap_mode: crate::capture::CaptureMode,
     /// Which capture-workspace text field keyboard input routes to. Empty edits the capture
@@ -105,10 +108,10 @@ struct App {
     cap_region_text: String,
     /// The region the assistant proposed for the chosen source, as scope-relative x,y,w,h text.
     cap_ai_text: String,
-    /// Validated declaration bound from `dazzle_monitor_picker::validate_shipped_declaration()`.
-    cap_picker_decl: crate::dazzle_monitor_picker::Declaration,
+    /// Validated declaration bound from `monitor_picker::validate_shipped_declaration()`.
+    cap_picker_decl: crate::monitor_picker::Declaration,
     /// Live monitor picker widget state (`focus`, `crop`, `assist`).
-    cap_picker: crate::dazzle_monitor_picker::PickerState,
+    cap_picker: crate::monitor_picker::PickerState,
     /// Whether DPI-aware physical-pixel framing is enabled in the Capture tab.
     cap_dpi_framing: bool,
     /// Capture region mode (`Manual` or `Ai`) in the Capture tab.
@@ -120,6 +123,7 @@ struct App {
     accelerator_editing: Option<(&'static str, String)>,
     adv_open: bool,
     accel_probe_started: HashSet<String>,
+    encoder_selection: Option<EncoderSelection>,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
     /// The serve surface controls: the endpoint switches, the binding, the
@@ -133,11 +137,11 @@ struct App {
     /// uncapped frame rate, bitrate, codec and constant-frame-rate controls,
     /// the multi-track audio toggle, the scene transition selector and the
     /// live record, stream and replay-save state.
-    capture_studio: crate::dazzle_capture_studio_widgets::CaptureStudioState,
+    capture_studio: crate::capture_studio_widgets::CaptureStudioState,
     /// The macro pad widget's live state: the configurable macro-key grid,
     /// its live tally state, the playbook trigger and the instant-clip
     /// trigger.
-    stream_deck: crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+    stream_deck: crate::capture_studio_widgets::StreamDeckPadState,
     /// The live edit buffers for the Capture Studio's two text controls and
     /// the Macro Pad's clip-window control.
     cs_frame_rate_buf: String,
@@ -190,7 +194,7 @@ struct App {
     hk_focus_policy: String,
     hk_suppress_source: bool,
     hk_note: String,
-    audio_mastering: crate::dazzle_audio_sub_widgets::AudioMasteringSurface,
+    audio_mastering: crate::audio_sub_widgets::AudioMasteringSurface,
     am_source_buf: String,
     am_target_buf: String,
     /// Shared `studio.json` settings registry across Settings,
@@ -245,7 +249,14 @@ impl App {
             studio_settings.descriptors().len(),
             studio_settings.override_count()
         );
-        let (capture_studio, mut stream_deck) = crate::engine_cli::load_capture_studio_widgets()?;
+        let (mut capture_studio, mut stream_deck) = crate::engine_cli::load_capture_studio_widgets()?;
+        let product_mode = if crate::overrides::capture_mode_is_advanced(&cfg.extra) {
+            crate::capture_studio_widgets::ProductMode::Professional
+        } else {
+            crate::capture_studio_widgets::ProductMode::Basic
+        };
+        capture_studio.set_mode(product_mode);
+        stream_deck.set_mode(product_mode);
         let mcp = bridge::State::default();
         let serve_controls = crate::serve_controls::ServeControls::load(&cfg);
         stream_deck.sync_playbooks(&mcp.studio_playbooks());
@@ -255,12 +266,12 @@ impl App {
         let cap_displays = crate::capture_select::list_displays();
         let cap_picks = vec![false; cap_displays.len()];
         let cap_windows = crate::capture_select::list_windows();
-        let cap_picker_decl = crate::dazzle_monitor_picker::validate_shipped_declaration()
-            .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
+        let cap_picker_decl = crate::monitor_picker::load_runtime_declaration()
+            .map_err(|e| format!("the capture monitor picker declaration is unreadable: {e}"))?;
         let mut jobs = history();
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
         let audio_mastering =
-            crate::dazzle_audio_sub_widgets::AudioMasteringSurface::new(48_000, vec![Vec::new()]);
+            crate::audio_sub_widgets::AudioMasteringSurface::new(48_000, vec![Vec::new()]);
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -286,7 +297,7 @@ impl App {
             focus: usize::MAX,
             status: "Select a movie folder to get started.".into(),
             stream: None,
-            viewport: crate::dazzle_viewport::ViewportBridge::new(),
+            viewport: crate::studio_viewport::ViewportBridge::new(),
             crop: None,
             paused: false,
             ms: 0,
@@ -313,6 +324,9 @@ impl App {
             cap_sources: crate::capture::list_sources(),
             cap_idx: 0,
             cap_title: "Stream Capture".into(),
+            guided_source: None,
+            guided_job: None,
+            capture_details: false,
             cap_is_tv: false,
             cap_mode: crate::capture::CaptureMode::Window,
             cap_editing: String::new(),
@@ -323,7 +337,7 @@ impl App {
             cap_region_text: String::new(),
             cap_ai_text: String::new(),
             cap_picker_decl,
-            cap_picker: crate::dazzle_monitor_picker::PickerState::default(),
+            cap_picker: crate::monitor_picker::PickerState::default(),
             cap_dpi_framing: true,
             cap_region_mode: crate::capture_select::RegionMode::Manual,
             cap_display_page: 0,
@@ -331,6 +345,7 @@ impl App {
             accelerator_editing: None,
             adv_open: false,
             accel_probe_started: HashSet::new(),
+            encoder_selection: None,
             serve: None,
             operation: OperationPanel::default(),
             restore: RestorePanel::default(),
@@ -698,9 +713,9 @@ impl App {
     ) {
         // The compute devices are a live selection the shared document does
         // not carry, so they survive the reload.
-        let devices = self.studio_settings.compute_devices();
+        let devices = self.studio_settings.published_compute_devices().map(<[_]>::to_vec);
         self.studio_settings = refreshed;
-        if !devices.is_empty() {
+        if let Some(devices) = devices {
             self.studio_settings.set_compute_devices(devices);
         }
         self.studio_settings_stamp = Some(stamp);
@@ -739,6 +754,7 @@ impl App {
     }
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
+        change |= self.poll_guided();
         if self
             .studio_settings_checked
             .is_none_or(|checked| checked.elapsed() >= STUDIO_SETTINGS_CHECK_INTERVAL)
@@ -962,7 +978,7 @@ impl App {
                 prev = ms;
                 if !asked {
                     asked = true;
-                    let luma = crate::dazzle_viewport::luma_plane(&p);
+                    let luma = crate::studio_viewport::luma_plane(&p);
                     let sender = crop_tx.clone();
                     thread::spawn(move || {
                         let proposal = crate::smart_crop::Frame::new(size.0, size.1, &luma)
@@ -991,11 +1007,11 @@ impl App {
     /// The bounds a monitor reports are logical on a desktop that scales,
     /// so the density travels with them and the picture is placed with the
     /// size it has on that display.
-    fn display_targets() -> Vec<crate::dazzle_viewport::DisplayTarget> {
+    fn display_targets() -> Vec<crate::studio_viewport::DisplayTarget> {
         use disc_os_ffi::capture_devices as cd;
         cd::enumerate_monitors()
             .into_iter()
-            .map(|monitor| crate::dazzle_viewport::DisplayTarget {
+            .map(|monitor| crate::studio_viewport::DisplayTarget {
                 index: monitor.index,
                 bounds: crate::smart_crop::CaptureBounds {
                     x: monitor.bounds.x,
@@ -1867,12 +1883,17 @@ impl App {
             .unwrap_or_else(|_| if professional { "hybrid_mp4" } else { "mp4" }.into())
             .replace('_', " ")
             .to_uppercase();
+        let footer = if !professional && self.page == Page::Capture && !self.capture_details {
+            "Standard Auto   ·   DISC LIBRARY".to_owned()
+        } else {
+            format!("{mode_tag}   ·   {container_tag}   ·   DISC LIBRARY")
+        };
         c.text(
             w - 352,
             h - 23,
             334,
             20,
-            &format!("{mode_tag}   ·   {container_tag}   ·   DISC LIBRARY"),
+            &footer,
             11,
             true,
             MUTED,
@@ -1897,6 +1918,7 @@ include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
 include!("ui_restore_tab.rs");
 include!("ui_capture_tab.rs");
+include!("ui_guided.rs");
 include!("ui_pro_workspace.rs");
 include!("events.rs");
 
@@ -2262,6 +2284,32 @@ mod ui_tests {
     }
 
     #[test]
+    fn encoder_discovery_waits_off_thread_and_preserves_newer_settings() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("encoder-inventory");
+        let mut app = App::new(start(true));
+        let prior = app.studio_settings.get_text("enc.device").unwrap();
+        let (sender, inventory) = mpsc::channel();
+        app.encoder_selection = Some(EncoderSelection {
+            requested: "gpu:0000000000000001".into(),
+            prior: prior.clone(),
+            inventory,
+        });
+        app.finish_encoder_selection();
+        assert!(app.encoder_selection.is_some());
+        let newer = if prior == "auto" { "cpu" } else { "auto" };
+        app.studio_settings.set_user("enc.device",
+            crate::settings_registry::SettingValue::Text(newer.into())).unwrap();
+        sender.send(vec![crate::settings_registry::ComputeDevice {
+            id: "gpu:0000000000000001".into(), name: "Adapter".into(),
+            backend: "gpu".into(), available: true,
+        }]).unwrap();
+        app.finish_encoder_selection();
+        assert!(app.encoder_selection.is_none());
+        assert_eq!(app.studio_settings.get_text("enc.device").unwrap(), newer);
+    }
+
+    #[test]
     fn settings_page_opens_and_draws_without_blocking_probes() {
         let _env_lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("settings-nonblocking");
@@ -2532,9 +2580,11 @@ mod ui_tests {
             "restore:vhs:field:jitter_limit",
             "restore:vhs:field:workers",
             "restore:vhs:field:tune",
+            "restore:vhs:option:tbc:on",
         ] {
             assert!(pic_keys.contains(&k), "Missing picture sub-tab control {k}");
         }
+        a.action("restore:vhs:option:tbc:on").unwrap();
         a.restore.vhs_motion_text = 10.0f64.to_string();
         a.restore.vhs_luma_text = 0.4f64.to_string();
         a.restore.vhs_chroma_text = 0.5f64.to_string();
@@ -2553,6 +2603,7 @@ mod ui_tests {
             "restore:vhs:field:hum",
             "restore:vhs:option:hum_harmonics:3",
             "restore:vhs:field:hiss",
+            "restore:vhs:field:wow_flutter",
             "restore:vhs:field:click_threshold",
             "restore:vhs:option:clicks:on",
             "restore:vhs:option:dc:on",
@@ -2563,6 +2614,7 @@ mod ui_tests {
         a.action("restore:vhs:option:hum_harmonics:3").unwrap();
         a.restore.vhs_hiss_text = 0.35f64.to_string();
         a.restore.vhs_click_threshold_text = 4.5f64.to_string();
+        a.restore.vhs_wow_flutter_text = 0.4f64.to_string();
         a.restore.vhs_head_switch_text = "4".into();
 
         let tuned_out = data.path.join("gui_tuned.mp4");
@@ -2571,7 +2623,9 @@ mod ui_tests {
         assert!(
             a.restore.vhs_result.contains("advisor contributed")
                 && a.restore.vhs.settings().picture.jitter_limit == 12
-                && a.restore.vhs.settings().sound.hum_harmonics == 3,
+                && a.restore.vhs.settings().sound.hum_harmonics == 3
+                && a.restore.vhs.settings().picture.tbc
+                && (a.restore.vhs.settings().sound.wow_flutter - 0.4).abs() < 1e-9,
             "Deep picture/sound/tune settings must take effect: {}",
             a.restore.vhs_result
         );
@@ -2664,6 +2718,41 @@ mod ui_tests {
         assert_eq!(crate::accelerator::options().accelerator, "cpu");
         assert_eq!(crate::overrides::accelerator_options().unwrap(), ("cpu".into(), 192, 12, 8.25));
         assert_eq!(crate::overrides::denoise_grain_mode().unwrap(), "preserve");
+    }
+
+    #[test]
+    fn guided_controls_persist_across_modes_and_save_from_the_capture_pane() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("guided-ui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("capture_page").unwrap();
+        app.draw(&mut canvas);
+        for action in ["guided:record","guided:digitize","guided:source"] {
+            assert!(app.hits.iter().any(|h| h.action == action));
+        }
+        assert!(!app.hits.iter().any(|h| h.action.contains("bitrate") || h.action.contains("codec")));
+        app.action("cfg:toggle:capture.auto_start").unwrap();
+        app.action("capmode:professional").unwrap();
+        app.draw(&mut canvas);
+        for suffix in ["grab","crop","upscale","start","levels","calculate"] {
+            let key = format!("cfg:toggle:capture.auto_{suffix}");
+            assert!(app.hits.iter().any(|h| h.action == key),"{key}");
+        }
+        app.action("cfg:toggle:capture.auto_start").unwrap();
+        app.action("capmode:basic").unwrap();
+        assert!(crate::engine_cli::runtime_settings().unwrap().get_bool("capture.auto_start").unwrap());
+        app.guided_source = Some(crate::guided::tests::tape(&data.path));
+        app.action("guided:digitize").unwrap();
+        assert!(app.guided_job.is_some());
+        let started = Instant::now();
+        while !app.poll_guided() && started.elapsed() < Duration::from_secs(90) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(app.status.starts_with("Saved "), "{}",app.status);
+        let saved = crate::mp4_mux::probe_mp4(&app.jobs[0].saved).unwrap();
+        assert!(saved.tracks.iter().any(|t| (t.width,t.height)==(1440,1080)));
+        assert!(saved.tracks.iter().any(|t| t.handler==*b"soun"));
     }
 
     #[test]
@@ -2879,24 +2968,24 @@ mod ui_tests {
         app.action("cs_transition:swipe").unwrap();
         assert_eq!(app.capture_studio.frame_rate(), 30);
         assert_eq!(app.capture_studio.bitrate_kbps(), 9500);
-        assert_eq!(app.capture_studio.codec(), crate::dazzle_capture_studio_widgets::VideoCodec::H264);
+        assert_eq!(app.capture_studio.codec(), crate::capture_studio_widgets::VideoCodec::H264);
         assert!(app.capture_studio.constant_frame_rate());
         assert!(app.capture_studio.multi_track_audio());
         assert_eq!(
             app.capture_studio.transition(),
-            crate::dazzle_capture_studio_widgets::SceneTransition::Swipe
+            crate::capture_studio_widgets::SceneTransition::Swipe
         );
 
         // Test pad mode toggle (Basic -> Professional) and clip window below 30s & above 86,400s.
         app.action("pad_mode").unwrap();
         assert_eq!(
             app.stream_deck.mode(),
-            crate::dazzle_capture_studio_widgets::ProductMode::Basic
+            crate::capture_studio_widgets::ProductMode::Basic
         );
         app.action("pad_mode").unwrap();
         assert_eq!(
             app.stream_deck.mode(),
-            crate::dazzle_capture_studio_widgets::ProductMode::Professional
+            crate::capture_studio_widgets::ProductMode::Professional
         );
         app.action("capedit:pad_clip_window").unwrap();
         for _ in 0..app.pad_clip_window_buf.len() {
@@ -2911,7 +3000,7 @@ mod ui_tests {
         assert_eq!(app.stream_deck.clip_window_seconds(), 2);
 
         // Assign Macro Pad key 0 = start_capture, key 1 = stop_capture, key 2 = save_replay_clip via GUI controls.
-        let cmds = crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS;
+        let cmds = crate::capture_studio_widgets::PAD_KEY_COMMANDS;
         let assign_via_gui = |app: &mut App, key_idx: usize, want_cmd: &str| {
             app.pad_selected_key = key_idx;
             app.pad_cmd_idx = cmds.iter().position(|c| *c == want_cmd).unwrap();
@@ -2952,13 +3041,13 @@ mod ui_tests {
         assert_eq!(relaunched.capture_studio.bitrate_kbps(), 9500);
         assert_eq!(
             relaunched.capture_studio.codec(),
-            crate::dazzle_capture_studio_widgets::VideoCodec::H264
+            crate::capture_studio_widgets::VideoCodec::H264
         );
         assert!(relaunched.capture_studio.constant_frame_rate());
         assert!(relaunched.capture_studio.multi_track_audio());
         assert_eq!(
             relaunched.capture_studio.transition(),
-            crate::dazzle_capture_studio_widgets::SceneTransition::Swipe
+            crate::capture_studio_widgets::SceneTransition::Swipe
         );
         assert_eq!(relaunched.stream_deck.grid_size(), (5, 5));
         assert_eq!(
@@ -2982,7 +3071,7 @@ mod ui_tests {
         assert!(relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
-            crate::dazzle_capture_studio_widgets::TallyState::OnAir
+            crate::capture_studio_widgets::TallyState::OnAir
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut saved_clip = None;
@@ -3030,7 +3119,7 @@ mod ui_tests {
         assert!(!relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
-            crate::dazzle_capture_studio_widgets::TallyState::Off
+            crate::capture_studio_widgets::TallyState::Off
         );
 
         // Corrupt saved widget state MUST fail GUI startup explicitly.
@@ -3361,10 +3450,10 @@ mod ui_tests {
         let mut c = Canvas::new(1200, 750);
         a.page = Page::Capture;
 
-        // Bound declaration from dazzle_monitor_picker::validate_shipped_declaration().
+        // Bound declaration from monitor_picker::validate_shipped_declaration().
         assert_eq!(
             a.cap_picker_decl.id,
-            crate::dazzle_monitor_picker::WIDGET_ID,
+            crate::monitor_picker::WIDGET_ID,
             "Capture tab must validate and bind monitor picker declaration"
         );
 
@@ -3461,7 +3550,7 @@ mod ui_tests {
         assert!(a.cap_picks[2]);
         assert_eq!(
             a.cap_picker.focus,
-            crate::dazzle_monitor_picker::Focus::Single(2)
+            crate::monitor_picker::Focus::Single(2)
         );
         // DPI framing toggle changes physical readout (1920x1080 -> 1280x720) and persists to studio.json.
         assert!(a.cap_crop_line().contains("1920x1080"), "{}", a.cap_crop_line());
@@ -3472,7 +3561,7 @@ mod ui_tests {
         assert!(a.cap_dpi_framing);
 
         // Live region mode switch and declared assist-toggle / assist-share controls
-        // drive PickerState::{assist, max_shrink_percent} via dazzle_monitor_picker::set_assist
+        // drive PickerState::{assist, max_shrink_percent} via monitor_picker::set_assist
         // and persist to studio.json.
         assert!(!a.cap_picker.assist);
         assert_eq!(a.cap_picker.max_shrink_percent, 50);
@@ -3504,7 +3593,7 @@ mod ui_tests {
         assert!(home().join("studio.json").is_file());
         assert!(!home().join("capture-settings.json").exists());
 
-        // Apply crop & Reset crop wire directly through dazzle_monitor_picker::{set_crop, reset_crop}.
+        // Apply crop & Reset crop wire directly through monitor_picker::{set_crop, reset_crop}.
         a.cap_region_text = "11,21,401,301".into();
         a.action("cap_crop_apply").unwrap();
         let applied_crop = a.cap_picker.crop.expect("set_crop populated PickerState::crop");
@@ -3551,12 +3640,12 @@ mod ui_tests {
             a.action("cap_assist_toggle").unwrap();
             assert!(!a.cap_picker.assist);
             let (_, det_src) = a.propose_crop_for_frame(&resolved, &frame).unwrap();
-            assert_eq!(det_src, crate::dazzle_monitor_picker::DecisionSource::Deterministic);
+            assert_eq!(det_src, crate::monitor_picker::DecisionSource::Deterministic);
             // With assist-toggle back on, the adviser refines within max_shrink_percent.
             a.action("cap_assist_toggle").unwrap();
             assert!(a.cap_picker.assist);
             let (proposed, ref_src) = a.propose_crop_for_frame(&resolved, &frame).unwrap();
-            assert_eq!(ref_src, crate::dazzle_monitor_picker::DecisionSource::Refined);
+            assert_eq!(ref_src, crate::monitor_picker::DecisionSource::Refined);
             // Scope-relative: left=80, top=60 (NOT 1920+80 or -1920+80!).
             assert_eq!(proposed.left, 80);
             assert_eq!(proposed.top, 60);

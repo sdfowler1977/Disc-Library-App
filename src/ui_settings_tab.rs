@@ -3,29 +3,67 @@
 // Broadcast & Output, Audio & Video, NLE & Color, Disc/Tape/Compute and Studio JSON
 // editors in one cohesive pro studio design language (zero blocky pill buttons).
 // Included inside ui.rs.
+struct EncoderSelection {
+    requested: String,
+    prior: String,
+    inventory: Receiver<Vec<crate::settings_registry::ComputeDevice>>,
+}
+
 impl App {
+    // Only the UI thread commits a selection. A slow or disconnected device
+    // cannot hold a redraw, or overwrite a newer choice when it responds.
+    fn finish_encoder_selection(&mut self) {
+        let Some(pending) = &self.encoder_selection else { return };
+        let inventory = match pending.inventory.try_recv() {
+            Ok(inventory) => inventory,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status = "Encoder device discovery failed".into();
+                self.encoder_selection = None;
+                return;
+            }
+        };
+        let pending = self.encoder_selection.take().unwrap();
+        if self.studio_settings.get_text("enc.device").ok().as_ref() != Some(&pending.prior) {
+            return;
+        }
+        if let Err(error) = self.apply_studio_setting_with_inventory(
+            "enc.device", &pending.requested, Some(inventory)
+        ) {
+            self.status = error;
+        }
+    }
+
     fn start_settings_accelerator_probe(&mut self) {
         // Never spawn a contending NPU/HTP hardware probe while a local job
         // is actively rendering on the accelerator.
         if self.jobs.iter().any(|j| j.active()) {
             return;
         }
-        let requested = crate::accelerator::options().accelerator;
-        let status = crate::dazzle_viewport::accelerator_status();
-        let pending_compute = status
-            .get("reason")
-            .and_then(|v| v.as_str())
-            .is_some_and(|reason| reason.contains("probe pending"));
-        let pending_dsp =
-            requested == "dsp" && status.get("unsigned").is_none_or(serde_json::Value::is_null);
-        if (pending_compute || pending_dsp) && self.accel_probe_started.insert(requested.clone()) {
-            std::thread::spawn(move || {
-                if requested == "dsp" {
-                    let _ = crate::accelerator::probe();
-                } else {
-                    let _ = crate::accelerator::hardware_selected();
-                }
-            });
+        let requested = &self.edit.extra.accelerator;
+        if requested == "cpu" {
+            return;
+        }
+        let compute = disc_os_ffi::compute::probe_snapshot();
+        let memory = disc_os_ffi::accel::accelerator_snapshot();
+        if memory.age.is_none_or(|age| age.as_secs() >= 2) && !memory.refreshing {
+            let _ = disc_os_ffi::accel::request_accelerator_refresh();
+        }
+        if requested != "dsp"
+            && !compute.refreshing
+            && compute.age.is_none_or(|age| age.as_secs() >= 30)
+        {
+            let _ = disc_os_ffi::compute::request_probe_refresh();
+        }
+        if matches!(requested.as_str(), "auto" | "dsp")
+            && self.accel_probe_started.insert(requested.clone())
+        {
+            if std::thread::Builder::new()
+                .spawn(crate::accelerator::refresh_signal)
+                .is_err()
+            {
+                self.accel_probe_started.remove(requested);
+            }
         }
     }
 
@@ -85,6 +123,15 @@ impl App {
     }
 
     fn apply_studio_json_setting(&mut self, key: &str, raw: &str) -> R<()> {
+        self.apply_studio_setting_with_inventory(key, raw, None)
+    }
+
+    fn apply_studio_setting_with_inventory(
+        &mut self,
+        key: &str,
+        raw: &str,
+        inventory: Option<Vec<crate::settings_registry::ComputeDevice>>,
+    ) -> R<()> {
         if self.locked("apply") {
             return Err("Settings unlock when all jobs finish or stop.".into());
         }
@@ -130,12 +177,30 @@ impl App {
                 crate::engine_cli::validate_operation_defaults(key, raw)?;
             }
             crate::engine_cli::validate_dotted_operation_setting(key, &parsed)?;
-            if changing_encode_device
-                && !matches!(raw, "cpu" | "auto")
-                && crate::settings_registry::is_valid_compute_device_id(raw)
-            {
-                self.studio_settings
-                    .set_compute_devices(crate::engine_cli::compute_device_inventory_for(raw));
+            if changing_encode_device {
+                if let Some(devices) = inventory {
+                    self.studio_settings.set_compute_devices(devices);
+                } else if !matches!(raw, "cpu" | "auto")
+                    && crate::settings_registry::is_valid_compute_device_id(raw)
+                {
+                    if self.encoder_selection.is_some() {
+                        return Err("Encoder device discovery is already running".into());
+                    }
+                    let prior = self.studio_settings.get_text(key).map_err(|err| err.to_string())?;
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    let requested = raw.to_owned();
+                    std::thread::Builder::new().spawn(move || {
+                        let devices = crate::engine_cli::compute_device_inventory_for(&requested);
+                        let _ = sender.send(devices);
+                    }).map_err(|err| format!("Encoder discovery could not start: {err}"))?;
+                    self.encoder_selection = Some(EncoderSelection {
+                        requested: raw.to_owned(), prior, inventory: receiver,
+                    });
+                    self.status = "Checking encoder device availability".into();
+                    return Ok(());
+                } else {
+                    self.encoder_selection = None;
+                }
             }
             let set_res = self
                 .studio_settings
@@ -229,6 +294,7 @@ impl App {
     }
 
     fn draw_settings_tab(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        self.finish_encoder_selection();
         self.start_settings_accelerator_probe();
         let active = self.jobs.iter().filter(|j| j.active()).count();
         let changes = {
@@ -383,7 +449,7 @@ impl App {
             c.fill_rect(x, lb + 204, sw, 1, LINE);
             c.txt(x, lb + 214, sw, "Picture accelerator", 13, true, WHITE);
             let requested = self.edit.extra.accelerator.clone();
-            let mut choices: Vec<String> = crate::dazzle_catalog_widgets::accelerator_choices().iter().map(|v| (*v).to_owned()).collect();
+            let mut choices: Vec<String> = crate::catalog_widgets::accelerator_choices().iter().map(|v| (*v).to_owned()).collect();
             let devices = crate::accelerator::cached_devices();
             for device in &devices {
                 if device["available"] == true {
@@ -395,8 +461,8 @@ impl App {
             if !choices.contains(&requested) { choices.push(requested.clone()); }
             let accel_y = lb + 236;
             c.seg_track(x, accel_y, sw, 30);
-            let count = crate::dazzle_catalog_widgets::accelerator_choices().len().max(1) as i32;
-            for (i, value) in crate::dazzle_catalog_widgets::accelerator_choices().iter().enumerate() {
+            let count = crate::catalog_widgets::accelerator_choices().len().max(1) as i32;
+            for (i, value) in crate::catalog_widgets::accelerator_choices().iter().enumerate() {
                 let label = if *value == "auto" { "Auto".into() } else { value.to_uppercase() };
                 let sx = x + (i as i32 * sw) / count;
                 let nx = x + ((i as i32 + 1) * sw) / count;
@@ -408,9 +474,16 @@ impl App {
                 .and_then(|device| device["name"].as_str()).unwrap_or("");
             c.txt(x + 48, lb + 277, sw - 96, &format!("{}  {}  ({}/{})", requested, device_name, device_index + 1, choices.len()), 12, true, WHITE);
             self.btn(c, x + sw - 40, lb + 272, 40, 26, "accel:next", "›", 0);
-            let status = crate::dazzle_viewport::accelerator_status();
-            let actual = status.get("selected").and_then(|v| v.as_str()).unwrap_or("unknown");
-            let reason = status.get("reason").and_then(|v| v.as_str()).unwrap_or("No probe result");
+            let status = crate::studio_viewport::accelerator_status();
+            let actual = status
+                .get("selected")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown");
+            let reason = status
+                .pointer("/discovery/error")
+                .and_then(|v| v.as_str())
+                .or_else(|| status.get("reason").and_then(|v| v.as_str()))
+                .unwrap_or("No probe result");
             let busy_reason = active > 0 && reason.contains("probe pending");
             let engine_line = if busy_reason {
                 "Current engine: active render".to_owned()
@@ -734,7 +807,7 @@ impl App {
                 "All Settings",
                 1,
             );
-            let live_budget = crate::memory_budget::shared_status();
+            let live_budget = crate::memory_budget::cached_shared_status();
             let rt = live_budget.runtime_limits;
             let budget_line_1 = format!(
                 "Mode: {}  ·  Ceiling: {}  ·  Reserve: {}",
@@ -1117,7 +1190,7 @@ impl App {
             let jx = x + list_w + gap;
             let jw = w - list_w - gap;
             let jb = c.dock_pane(jx, y, jw, h, "CONFIGURATION SUMMARY", "VALIDATED", GREEN);
-            let live_budget = crate::memory_budget::shared_status();
+            let live_budget = crate::memory_budget::cached_shared_status();
             let rt = live_budget.runtime_limits;
             let mut summary_lines: Vec<(String, u32, bool)> = vec![
                 (

@@ -26,7 +26,7 @@ use std::collections::VecDeque;
 use crate::memory_budget::BudgetPolicy;
 use crate::net::R;
 use crate::npu_scheduler::{Engine, MemoryPool, TileShape};
-use disc_os_ffi::accel::{Device as OsDevice, Kind as OsKind};
+use disc_os_ffi::accel::{Accelerator as OsAccelerator, Kind as OsKind};
 
 // ---------------------------------------------------------------------------
 // Frame geometry, formats, specs, planes and frames
@@ -831,22 +831,34 @@ pub struct Tap {
 /// distances. The linear and cubic kernels sum to one exactly; the
 /// windowed sinc sums to one up to its windowing error.
 pub fn kernel_taps(kind: KernelKind, s: f64) -> Vec<Tap> {
-    let base = s.floor() as i64;
-    let (start, end): (i64, i64) = match kind {
-        KernelKind::Nearest => {
-            let at = (s + 0.5).floor() as i64;
-            return vec![Tap { at, weight: 1.0 }];
-        }
-        KernelKind::Bilinear => (0, 1),
-        KernelKind::Bicubic => (-1, 2),
-        KernelKind::Lanczos3 => (-2, 3),
+    axis_taps(kind, s).as_slice().to_vec()
+}
+
+// At most six taps. No per-pixel allocation, even for a one-pixel tile.
+struct AxisTaps {
+    values: [Tap; 6],
+    len: usize,
+}
+
+impl AxisTaps {
+    fn as_slice(&self) -> &[Tap] {
+        &self.values[..self.len]
+    }
+}
+
+fn axis_taps(kind: KernelKind, s: f64) -> AxisTaps {
+    let len = kind.taps_per_axis() as usize;
+    let mut values = [Tap { at: 0, weight: 0.0 }; 6];
+    let start = if kind == KernelKind::Nearest {
+        (s + 0.5).floor() as i64
+    } else {
+        s.floor() as i64 + 1 - len as i64 / 2
     };
-    (start..=end)
-        .map(|offset| Tap {
-            at: base + offset,
-            weight: kernel_weight(kind, (base + offset) as f64 - s),
-        })
-        .collect()
+    for (i, tap) in values[..len].iter_mut().enumerate() {
+        tap.at = start + i as i64;
+        tap.weight = kernel_weight(kind, tap.at as f64 - s);
+    }
+    AxisTaps { values, len }
 }
 
 // ---------------------------------------------------------------------------
@@ -884,24 +896,47 @@ impl TileRect {
     /// The row-major tile grid one geometry splits into, last tiles
     /// clipped to the frame edge.
     pub fn grid(width: u32, height: u32, tile: TileShape) -> Vec<TileRect> {
-        let mut out = Vec::new();
-        let mut y = 0;
-        while y < height {
-            let rect_height = tile.height.min(height - y);
-            let mut x = 0;
-            while x < width {
-                let rect_width = tile.width.min(width - x);
-                out.push(TileRect {
-                    x,
-                    y,
-                    width: rect_width,
-                    height: rect_height,
-                });
-                x += tile.width;
-            }
-            y += tile.height;
+        TileGrid::new(width, height, tile).iter().collect()
+    }
+}
+
+/// A row-major grid is a partition by construction. Random access also
+/// permits bounded receipt pages without scanning all preceding tiles.
+#[derive(Clone, Copy)]
+pub(crate) struct TileGrid {
+    width: u32,
+    height: u32,
+    tile: TileShape,
+    columns: u64,
+    pub(crate) count: u64,
+}
+
+impl TileGrid {
+    pub(crate) fn new(width: u32, height: u32, tile: TileShape) -> Self {
+        let columns = u64::from(width.div_ceil(tile.width));
+        let count = columns * u64::from(height.div_ceil(tile.height));
+        Self {
+            width,
+            height,
+            tile,
+            columns,
+            count,
         }
-        out
+    }
+
+    fn rect(self, index: u64) -> TileRect {
+        let x = (index % self.columns) as u32 * self.tile.width;
+        let y = (index / self.columns) as u32 * self.tile.height;
+        TileRect {
+            x,
+            y,
+            width: self.tile.width.min(self.width - x),
+            height: self.tile.height.min(self.height - y),
+        }
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = TileRect> {
+        (0..self.count).map(move |i| self.rect(i))
     }
 }
 
@@ -1114,10 +1149,33 @@ impl DispatchBudget {
     /// system pool is the system ceiling; the accelerator pool is the
     /// accelerator ceiling; a coherent pool is counted once.
     pub fn new(policy: &BudgetPolicy, pool: MemoryPool) -> Self {
-        let ceiling = match pool {
+        Self::with_device_bytes(policy, pool, 0)
+    }
+
+    /// A budget controller under the policy's ceiling for the pool,
+    /// additionally bounded by the mode-governed per-device share
+    /// (`policy.device_ceiling(measured)`: 50% in Standard, reserve-preserving
+    /// in Performance, full measured memory in YOLO). When the accelerator
+    /// pool aggregate is genuinely unmeasured (`accelerator_total == 0`) and
+    /// the device itself reports memory, the device's own mode-governed share
+    /// stands in so an unmeasured aggregate never starves a real device while
+    /// still honoring R16's 50% Standard cap and Performance reserve.
+    pub fn with_device_bytes(policy: &BudgetPolicy, pool: MemoryPool, device_bytes: u64) -> Self {
+        let pool_ceiling = match pool {
             MemoryPool::System => policy.system_ceiling(),
             MemoryPool::Accelerator => policy.accelerator_ceiling(),
-            MemoryPool::Unified => policy.combined_ceiling(),
+            MemoryPool::Unified => policy.system_ceiling(),
+        };
+        let ceiling = match device_bytes {
+            0 => pool_ceiling,
+            measured => {
+                let device_share = policy.device_ceiling(measured);
+                if pool == MemoryPool::Accelerator && policy.capacity.accelerator_total == 0 {
+                    device_share
+                } else {
+                    pool_ceiling.min(device_share)
+                }
+            }
         };
         Self {
             ceiling,
@@ -1272,8 +1330,12 @@ impl ComputeGraph {
 /// What one engine can carry, as measured. A zero vector length or a zero
 /// workgroup extent means unmeasured: the engine is present but the binding
 /// layer has not measured the figure it needs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineCapability {
+    /// The immutable pin supplied to the platform for every tile.
+    pub device_id: Option<String>,
+    pub pool: MemoryPool,
+    pub inventory_index: Option<usize>,
     /// The engine the capability describes.
     pub engine: Engine,
     /// Whether the engine is present on this machine.
@@ -1293,6 +1355,9 @@ impl EngineCapability {
     /// The CPU reference capability: always present and enabled.
     pub fn cpu() -> Self {
         Self {
+            device_id: None,
+            inventory_index: None,
+            pool: MemoryPool::System,
             engine: Engine::Cpu,
             present: true,
             enabled: true,
@@ -1306,6 +1371,9 @@ impl EngineCapability {
     /// zero records it as unmeasured.
     pub fn npu(vector_bytes: u32) -> Self {
         Self {
+            device_id: None,
+            inventory_index: None,
+            pool: MemoryPool::Accelerator,
             engine: Engine::Npu,
             present: true,
             enabled: true,
@@ -1319,6 +1387,9 @@ impl EngineCapability {
     /// are the measured figures; zeros record them as unmeasured.
     pub fn gpu(workgroup: (u32, u32, u32), device_bytes: u64) -> Self {
         Self {
+            device_id: None,
+            inventory_index: None,
+            pool: MemoryPool::Accelerator,
             engine: Engine::Gpu,
             present: true,
             enabled: true,
@@ -1332,6 +1403,9 @@ impl EngineCapability {
     /// the measured figures; zeros record them as unmeasured.
     pub fn vulkan(workgroup: (u32, u32, u32), device_bytes: u64) -> Self {
         Self {
+            device_id: None,
+            inventory_index: None,
+            pool: MemoryPool::Accelerator,
             engine: Engine::Vulkan,
             present: true,
             enabled: true,
@@ -1358,25 +1432,450 @@ impl EngineCapability {
     }
 }
 
-/// Report the engine capabilities the operating system exposes. Nothing is
-/// invented: an engine is present only when the OS exposes a device that
-/// can carry it. An NPU device makes the NPU path present; a GPU device makes
-/// the Vulkan path present, and on Windows also the GPU path. The measured
-/// vector length and workgroup limits stay zero here; the platform layer
-/// fills them when it measures the device.
-pub fn capability_scan(devices: &[OsDevice]) -> Vec<EngineCapability> {
+/// Retain *each* physical device. A graphics API being available on a host
+/// does not imply an executor for this filter. Keep legacy graph descriptions
+/// usable, but only advertise the backend that accepts real submissions.
+pub fn capability_scan(accelerators: &[OsAccelerator]) -> Vec<EngineCapability> {
     let mut capabilities = vec![EngineCapability::cpu()];
-    let has_npu = devices.iter().any(|device| device.kind == OsKind::Npu);
-    let has_gpu = devices.iter().any(|device| device.kind == OsKind::Gpu);
-    if has_npu {
-        capabilities.push(EngineCapability::npu(0));
+    for (index, device) in accelerators.iter().enumerate() {
+        let mut capability = match device.device.kind {
+            OsKind::Npu => EngineCapability::npu(device.vector_bytes),
+            OsKind::Gpu => {
+                let mut gpu = EngineCapability::gpu(device.workgroup, device.device_bytes);
+                if !cfg!(windows) {
+                    gpu.engine = Engine::Graphics;
+                }
+                gpu
+            }
+        };
+        capability.enabled &= device.backing != disc_os_ffi::accel::MemoryBacking::Unknown
+            && (device.device.kind != OsKind::Gpu || device.compute);
+        capability.device_id = device.dispatch_id();
+        capability.inventory_index = Some(index);
+        capability.device_bytes = device.device_bytes;
+        capability.pool = if device.unified {
+            MemoryPool::Unified
+        } else {
+            MemoryPool::Accelerator
+        };
+        capabilities.push(capability);
     }
-    if has_gpu {
-        capabilities.push(EngineCapability::vulkan((0, 0, 0), 0));
-        #[cfg(windows)]
-        capabilities.push(EngineCapability::gpu((0, 0, 0), 0));
-    }
+    capabilities[1..].sort_by_key(|c| {
+        (
+            c.engine != Engine::Npu,
+            c.engine != Engine::Npu && (c.workgroup.0 == 0 || c.workgroup.1 == 0),
+        )
+    });
     capabilities
+}
+
+fn apply_selection(caps: &mut [EngineCapability], devices: &[OsAccelerator], selection: &str) {
+    for cap in caps {
+        let Some(index) = cap.inventory_index else {
+            continue;
+        };
+        let device = &devices[index];
+        cap.enabled &= match selection {
+            "auto" => true,
+            "npu" => device.device.kind == OsKind::Npu,
+            "gpu" => device.device.kind == OsKind::Gpu,
+            "cpu" | "dsp" => false,
+            pin => device.dispatch_id_matches(pin),
+        };
+    }
+}
+
+fn compute_mode(policy: &BudgetPolicy) -> disc_os_ffi::compute::ComputeMemoryMode {
+    use crate::memory_budget::ResourceMode;
+    use disc_os_ffi::compute::ComputeMemoryMode;
+    match policy.mode {
+        ResourceMode::Standard => ComputeMemoryMode::Standard,
+        ResourceMode::Performance => ComputeMemoryMode::Performance,
+        ResourceMode::Yolo => ComputeMemoryMode::Yolo,
+    }
+}
+
+fn tile_reservation(
+    policy: &BudgetPolicy,
+    cap: &EngineCapability,
+    device: &OsAccelerator,
+    pin: &str,
+    kernel: KernelKind,
+    width: usize,
+    height: usize,
+) -> R<(crate::memory_budget::DispatchLease, u64, u64)> {
+    let shape = || -> Option<(u64, u64)> {
+        let (w, h) = (width as u64, height as u64);
+        let transfer = w.checked_mul(h)?.checked_mul(20)?; // f32 input + 2x f32 output
+        let border = u64::from(kernel.radius().max(1)) * 2;
+        let weights = (border + 1) * 8; // two f32 phase tables
+        let padded = w.checked_add(border)?.checked_mul(h.checked_add(border)?)?;
+        match cap.engine {
+            Engine::Gpu => {
+                // Both padded staging planes and the cropped result live
+                // across readback. Graph resources have an independent lease.
+                Some((transfer.checked_add(padded.checked_mul(20)?)?, 0))
+            }
+            Engine::Npu => {
+                let graph = padded
+                    .checked_mul(10)?
+                    .checked_add((border + 1).pow(2) * 8)?;
+                Some((transfer.checked_add(graph)?, graph))
+            }
+            _ => {
+                let bytes = transfer.checked_add(weights)?;
+                Some((bytes, bytes))
+            }
+        }
+    };
+    let (host, local) = shape().ok_or("tile memory accounting overflow")?;
+    // The graph cache owns the actual platform allocation and its lease.
+    // Preflight the minimum tensor footprint before invoking the provider.
+    let minimum = if cap.engine == Engine::Gpu {
+        let border = u64::from(kernel.radius().max(1)) * 2;
+        // The larger checked host estimate above already validated the dimensions.
+        (width as u64 + border) * (height as u64 + border) * 10
+    } else {
+        local
+    };
+    if cap.pool == MemoryPool::Accelerator && minimum > policy.device_ceiling(cap.device_bytes) {
+        return Err("device tile exceeds memory ceiling".into());
+    }
+    if device.dispatch_identity.as_deref() != Some(pin) {
+        return Err("device identity changed before reservation".into());
+    }
+    if disc_os_ffi::accel::dispatch_headroom(pin).is_some_and(|bytes| bytes < minimum) {
+        return Err("device tile exceeds measured memory headroom".into());
+    }
+    let (host, heap) = if cap.pool == MemoryPool::Unified {
+        (
+            host.checked_add(local)
+                .ok_or("shared tile accounting overflow")?,
+            None,
+        )
+    } else {
+        if cap.device_bytes == 0 {
+            return Err("device memory capacity unmeasured".into());
+        }
+        (host, Some((pin, local, cap.device_bytes)))
+    };
+    let lease = crate::memory_budget::reserve_dispatch(policy, host, heap)?;
+    Ok((lease, host, local))
+}
+
+/// Lower one job across eligible accelerator engines in priority order,
+/// enforcing R16 `DispatchBudget`, fallible host allocations, bounded tiled
+/// execution with clamp-to-edge halos, `[0.0, 1.0]` normalization, and exact
+/// numerical verification against the deterministic CPU reference.
+///
+/// An unmeasured, over-budget, failing, or verification-mismatched accelerator
+/// is recorded in `attempts` and cleanly fails over to the next eligible
+/// accelerator before falling back to the CPU reference.
+#[allow(clippy::too_many_arguments)]
+fn execute_bound(
+    capabilities: &[EngineCapability],
+    accelerators: &[OsAccelerator],
+    policy: &BudgetPolicy,
+    graph: &ComputeGraph,
+    tile: TileShape,
+    source: &Frame,
+    target: &FrameSpec,
+    reference: &Frame,
+    cancel: &AtomicBool,
+    mut run_device: impl FnMut(
+        &GraphBinding,
+        KernelKind,
+        &[f32],
+        usize,
+        usize,
+        usize,
+    ) -> Result<(Vec<f32>, String), String>,
+) -> serde_json::Value {
+    let Some(stage) = graph.stages().first() else {
+        return serde_json::json!({
+            "engine": Engine::Cpu.label(),
+            "backend": "CPU reference",
+            "bound": false,
+            "executed": false,
+            "verified": true,
+            "error": "compute graph carries no stages",
+            "attempts": [],
+        });
+    };
+    if graph.stages().len() != 1 {
+        return serde_json::json!({
+            "engine": Engine::Cpu.label(),
+            "backend": "CPU reference",
+            "kernel": stage.kernel.label(),
+            "bound": false,
+            "executed": false,
+            "verified": true,
+            "error": "device execution currently supports single-stage graphs only; using CPU reference",
+            "attempts": [],
+        });
+    }
+    let kernel = stage.kernel;
+    let src_width = source.spec().width();
+    let src_height = source.spec().height();
+    let dst_width = target.width();
+    let dst_height = target.height();
+    let scale = if src_width > 0
+        && src_height > 0
+        && dst_width == src_width.saturating_mul(2)
+        && dst_height == src_height.saturating_mul(2)
+    {
+        2usize
+    } else {
+        return serde_json::json!({
+            "engine": Engine::Cpu.label(),
+            "backend": "CPU reference",
+            "kernel": kernel.label(),
+            "bound": false,
+            "executed": false,
+            "verified": true,
+            "error": "device kernel execution requires 2x scaling; using CPU reference",
+            "attempts": [],
+        });
+    };
+    let source_samples = source.planes()[0].samples();
+    let reference_samples = reference.planes()[0].samples();
+    let out_len = match usize::try_from(u64::from(dst_width) * u64::from(dst_height)) {
+        Ok(len) if len == reference_samples.len() => len,
+        _ => {
+            return serde_json::json!({
+                "engine": Engine::Cpu.label(),
+                "backend": "CPU reference",
+                "kernel": kernel.label(),
+                "bound": false,
+                "executed": false,
+                "verified": true,
+                "error": "target dimensions overflow host address space; using CPU reference",
+                "attempts": [],
+            });
+        }
+    };
+    let grid = TileGrid::new(dst_width, dst_height, tile);
+    let halo = kernel.radius() as isize;
+    let mut attempts: Vec<serde_json::Value> = Vec::new();
+    let mut last_error: Option<String> = None;
+
+    for capability in capabilities
+        .iter()
+        .filter(|c| c.engine != Engine::Cpu && c.eligible())
+    {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let engine = capability.engine;
+        let Some(device) = capability.inventory_index.and_then(|i| accelerators.get(i)) else {
+            continue;
+        };
+        let pin = capability.device_id.as_deref();
+        let heap = if capability.pool == MemoryPool::Unified {
+            Some("system")
+        } else {
+            pin
+        };
+        let binding = match bind(engine, 0, graph, capability, tile) {
+            Ok(binding) => binding,
+            Err(error) => {
+                let message = error.to_string();
+                attempts.push(serde_json::json!({
+                    "engine": engine.label(), "device_id": pin, "heap": heap,
+                    "bound": false,
+                    "executed": false,
+                    "verified": false,
+                    "error": message,
+                }));
+                last_error = Some(message);
+                continue;
+            }
+        };
+        let bound_desc = binding.describe();
+        let Some(pin) = pin.filter(|id| device.dispatch_identity.as_deref() == Some(*id)) else {
+            let message = "device identity unavailable or changed";
+            attempts.push(serde_json::json!({"engine": engine.label(), "device_id": pin, "heap": heap, "bound": false, "executed": false, "error": message}));
+            last_error = Some(message.to_owned());
+            continue;
+        };
+        let pool = capability.pool;
+        let device_budget =
+            DispatchBudget::with_device_bytes(policy, pool, capability.device_bytes);
+        let budget_ceiling = device_budget.ceiling();
+        let tolerance: u8 = match engine {
+            Engine::Npu | Engine::Gpu => 2,
+            Engine::Graphics | Engine::Vulkan | Engine::Cpu => 1,
+        };
+
+        let mut max_abs_diff = 0u8;
+        let mut sum_abs_diff = 0u64;
+        let mut tiles_executed = 0u64;
+        let mut peak_host = 0u64;
+        let mut peak_device = 0u64;
+        let mut backend_label: Option<String> = None;
+        let mut tile_error: Option<String> = None;
+        for rect in grid.iter() {
+            if let Err(e) = check_cancel(cancel) {
+                tile_error = Some(e);
+                break;
+            }
+            let src_x0 = (rect.x / scale as u32) as isize;
+            let src_x1 = (rect.x + rect.width).div_ceil(scale as u32) as isize;
+            let src_y0 = (rect.y / scale as u32) as isize;
+            let src_y1 = (rect.y + rect.height).div_ceil(scale as u32) as isize;
+            let tw = (src_x1 - src_x0 + 2 * halo) as usize;
+            let th = (src_y1 - src_y0 + 2 * halo) as usize;
+
+            let tile_pixels = match tw.checked_mul(th) {
+                Some(n) if n > 0 => n,
+                _ => {
+                    tile_error = Some("device tile dimensions overflow".into());
+                    break;
+                }
+            };
+            // Input and readback overlap. The platform graph guard charges
+            // its own cached resources separately until actual eviction.
+            let lease = tile_reservation(policy, capability, device, pin, kernel, tw, th);
+            let (_lease, host, local) = match lease {
+                Ok(reservation) => reservation,
+                Err(err) => {
+                    tile_error = Some(err);
+                    break;
+                }
+            };
+            peak_host = peak_host.max(host);
+            peak_device = peak_device.max(local);
+            let mut tile_input = Vec::<f32>::new();
+            if tile_input.try_reserve_exact(tile_pixels).is_err() {
+                tile_error = Some(format!(
+                    "device tile host allocation failed ({} bytes)",
+                    tile_pixels.saturating_mul(4)
+                ));
+                break;
+            }
+            for ty in 0..th {
+                let sy = (src_y0 - halo + ty as isize).clamp(0, src_height as isize - 1) as usize;
+                let row_off = sy * src_width as usize;
+                for tx in 0..tw {
+                    let sx =
+                        (src_x0 - halo + tx as isize).clamp(0, src_width as isize - 1) as usize;
+                    tile_input.push(f32::from(source_samples[row_off + sx]) / 255.0);
+                }
+            }
+
+            let run_result = disc_os_ffi::compute::with_job_device(pin, || {
+                disc_os_ffi::compute::with_job_memory_mode(compute_mode(policy), || {
+                    run_device(&binding, kernel, &tile_input, tw, th, scale)
+                })
+            });
+            let (tile_out, label) = match run_result {
+                Ok(res) => res,
+                Err(err) => {
+                    tile_error = Some(err);
+                    break;
+                }
+            };
+            let expected_tile_out = tile_pixels.saturating_mul(scale * scale);
+            if tile_out.len() != expected_tile_out
+                || tile_out.iter().any(|v| !v.is_finite())
+            {
+                tile_error = Some(format!(
+                    "device returned invalid tile output ({} samples, expected {expected_tile_out})",
+                    tile_out.len()
+                ));
+                break;
+            }
+            if backend_label.as_ref().is_some_and(|first| first != &label) {
+                tile_error = Some("backend changed during pinned dispatch".into());
+                break;
+            }
+            backend_label = Some(label);
+            tiles_executed += 1;
+
+            let tile_out_stride = tw * scale;
+            let origin_x = (src_x0 - halo) * scale as isize;
+            let origin_y = (src_y0 - halo) * scale as isize;
+            for dy in rect.y..rect.y + rect.height {
+                let local_dy = (dy as isize - origin_y) as usize;
+                let dst_row = dy as usize * dst_width as usize;
+                let src_row = local_dy * tile_out_stride;
+                for dx in rect.x..rect.x + rect.width {
+                    let local_dx = (dx as isize - origin_x) as usize;
+                    let v = f64::from(tile_out[src_row + local_dx]);
+                    let sample = (v * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8;
+                    let diff = sample.abs_diff(reference_samples[dst_row + dx as usize]);
+                    max_abs_diff = max_abs_diff.max(diff);
+                    sum_abs_diff += u64::from(diff);
+                }
+            }
+        }
+
+        if let Some(error) = tile_error {
+            attempts.push(serde_json::json!({
+                "engine": engine.label(), "device_id": pin, "heap": heap,
+                "backend": backend_label, "tiles_executed": tiles_executed,
+                "bound": bound_desc,
+                "executed": false,
+                "verified": false,
+                "error": error,
+            }));
+            last_error = Some(error);
+            continue;
+        }
+
+        let mean_abs_diff = if out_len > 0 {
+            sum_abs_diff as f64 / out_len as f64
+        } else {
+            0.0
+        };
+        let backend_name = backend_label.unwrap_or_else(|| engine.label().to_string());
+        if max_abs_diff > tolerance {
+            let message = format!(
+                "device output failed numerical verification against CPU reference (max_abs_diff={max_abs_diff} > tolerance={tolerance})"
+            );
+            attempts.push(serde_json::json!({
+                "engine": engine.label(), "device_id": pin, "heap": heap,
+                "backend": backend_name,
+                "bound": bound_desc,
+                "executed": false,
+                "verified": false,
+                "max_abs_diff": max_abs_diff,
+                "mean_abs_diff": mean_abs_diff,
+                "error": message,
+            }));
+            last_error = Some(message);
+            continue;
+        }
+
+        return serde_json::json!({
+            "engine": engine.label(), "device_id": pin, "heap": heap,
+            "backend": backend_name,
+            "kernel": kernel.label(),
+            "bound": bound_desc,
+            "executed": true,
+            "verified": true,
+            "tiles_executed": tiles_executed,
+            "device_samples": out_len,
+            "peak_transfer_host_bytes": peak_host,
+            "peak_tile_device_bytes": peak_device,
+            "tile_range": {"first": 0, "count": tiles_executed, "device_id": pin, "heap": heap},
+            "device_budget_bytes": budget_ceiling,
+            "max_abs_diff": max_abs_diff,
+            "mean_abs_diff": mean_abs_diff,
+            "attempts": attempts,
+        });
+    }
+
+    serde_json::json!({
+        "engine": Engine::Cpu.label(),
+        "backend": "CPU reference",
+        "kernel": kernel.label(),
+        "bound": false,
+        "executed": false,
+        "verified": true,
+        "error": last_error.unwrap_or_else(|| "no eligible accelerator engine is exposed".into()),
+        "attempts": attempts,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1470,7 +1969,7 @@ impl GpuGraphBinding {
     /// A one-line truthful summary for logs.
     pub fn describe(&self) -> String {
         format!(
-            "{} binding for graph {}: {} pass(es)",
+            "{} plan for graph {}: {} pass(es), provider chooses actual workgroups",
             Engine::Gpu.label(),
             self.graph_id,
             self.passes.len()
@@ -1530,6 +2029,14 @@ impl VulkanGraphBinding {
 /// The compute graph binding of one engine.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GraphBinding {
+    /// The resampling kernel uses a one-dimensional block on the driver.
+    Graphics {
+        graph_id: u64,
+        stages: usize,
+        threads: u32,
+    },
+    /// The system neural graph owns vectorization and exposes no lane width.
+    Neural { graph_id: u64, stages: usize },
     /// The NPU binding.
     Npu(NpuGraphBinding),
     /// The GPU binding.
@@ -1539,10 +2046,28 @@ pub enum GraphBinding {
 }
 
 impl GraphBinding {
+    fn launch(&self, kernel: KernelKind) -> R<disc_os_ffi::compute::KernelLaunch> {
+        use disc_os_ffi::compute::KernelLaunch;
+        match self {
+            Self::Graphics { threads, stages: 1, .. } if *threads > 0 => {
+                Ok(KernelLaunch::Driver { threads: *threads })
+            }
+            Self::Gpu(plan) if plan.passes.len() == 1 && plan.passes[0].kernel == kernel => {
+                Ok(KernelLaunch::SystemGraphics)
+            }
+            Self::Neural { stages: 1, .. } => Ok(KernelLaunch::Neural),
+            Self::Npu(plan) if plan.nodes.len() == 1 && plan.nodes[0].kernel == kernel => {
+                Ok(KernelLaunch::Neural)
+            }
+            _ => Err("no matching single-stage resampling launch for this binding".into()),
+        }
+    }
+
     /// The engine the binding describes.
     pub fn engine(&self) -> Engine {
         match self {
-            GraphBinding::Npu(_) => Engine::Npu,
+            GraphBinding::Graphics { .. } => Engine::Graphics,
+            GraphBinding::Npu(_) | GraphBinding::Neural { .. } => Engine::Npu,
             GraphBinding::Gpu(_) => Engine::Gpu,
             GraphBinding::Vulkan(_) => Engine::Vulkan,
         }
@@ -1551,6 +2076,7 @@ impl GraphBinding {
     /// The node count of the binding.
     pub fn node_count(&self) -> usize {
         match self {
+            GraphBinding::Graphics { stages, .. } | GraphBinding::Neural { stages, .. } => *stages,
             GraphBinding::Npu(binding) => binding.nodes.len(),
             GraphBinding::Gpu(binding) => binding.passes.len(),
             GraphBinding::Vulkan(binding) => binding.nodes.len(),
@@ -1560,6 +2086,14 @@ impl GraphBinding {
     /// A one-line truthful summary for logs.
     pub fn describe(&self) -> String {
         match self {
+            GraphBinding::Graphics {
+                graph_id,
+                stages,
+                threads,
+            } => format!("GPU compute graph {graph_id}, {stages} stage(s), {threads}x1x1 threads"),
+            GraphBinding::Neural { graph_id, stages } => format!(
+                "Neural graph {graph_id}: {stages} stage(s), provider-managed vector width unknown"
+            ),
             GraphBinding::Npu(binding) => binding.describe(),
             GraphBinding::Gpu(binding) => binding.describe(),
             GraphBinding::Vulkan(binding) => binding.describe(),
@@ -1649,6 +2183,27 @@ pub fn bind(
     }
     match engine {
         Engine::Cpu => Err(BindingError::NotAnAccelerator { engine }),
+        Engine::Graphics => {
+            if capability.engine != engine {
+                return Err(BindingError::MismatchedCapability {
+                    engine,
+                    capability: capability.engine,
+                });
+            }
+            if !capability.eligible() {
+                return Err(BindingError::NotEligible { engine });
+            }
+            let threads = disc_os_ffi::compute::RESAMPLE_THREADS;
+            let (x, y, z) = capability.workgroup;
+            if x < threads || y == 0 || z == 0 {
+                return Err(BindingError::WorkgroupUnmeasured { engine });
+            }
+            Ok(GraphBinding::Graphics {
+                graph_id,
+                stages: graph.stages.len(),
+                threads,
+            })
+        }
         Engine::Npu => {
             if capability.engine != engine {
                 return Err(BindingError::MismatchedCapability {
@@ -1660,6 +2215,20 @@ pub fn bind(
                 return Err(BindingError::NotEligible { engine });
             }
             if capability.vector_bytes == 0 {
+                if cfg!(windows)
+                    && capability
+                        .device_id
+                        .as_deref()
+                        .and_then(|pin| pin.strip_prefix("npu:"))
+                        .is_some_and(|id| {
+                            id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                {
+                    return Ok(GraphBinding::Neural {
+                        graph_id,
+                        stages: graph.stages.len(),
+                    });
+                }
                 return Err(BindingError::VectorLengthUnmeasured { engine });
             }
             if !capability.vector_bytes.is_power_of_two() {
@@ -1692,7 +2261,10 @@ pub fn bind(
             if !capability.eligible() {
                 return Err(BindingError::NotEligible { engine });
             }
-            if capability.workgroup.0 == 0 || capability.workgroup.1 == 0 {
+            if capability.workgroup.0 == 0
+                || capability.workgroup.1 == 0
+                || capability.workgroup.2 == 0
+            {
                 return Err(BindingError::WorkgroupUnmeasured { engine });
             }
             let passes = graph
@@ -1700,8 +2272,8 @@ pub fn bind(
                 .iter()
                 .enumerate()
                 .map(|(index, stage)| {
-                    let group_x = tile.width.min(capability.workgroup.0);
-                    let group_y = tile.height.min(capability.workgroup.1);
+                    let group_x = tile.width.min(capability.workgroup.0).min(1024);
+                    let group_y = tile.height.min(capability.workgroup.1).min(1024 / group_x);
                     GpuPass {
                         pass: index as u32,
                         kernel: stage.kernel,
@@ -1736,8 +2308,8 @@ pub fn bind(
                 .iter()
                 .enumerate()
                 .map(|(index, stage)| {
-                    let group_x = tile.width.min(capability.workgroup.0);
-                    let group_y = tile.height.min(capability.workgroup.1);
+                    let group_x = tile.width.min(capability.workgroup.0).min(1024);
+                    let group_y = tile.height.min(capability.workgroup.1).min(1024 / group_x);
                     VulkanNode {
                         stage: index as u32,
                         kernel: stage.kernel,
@@ -1762,20 +2334,58 @@ pub fn bind(
 /// byte-identical for any worker count.
 const BAND_ROWS: u32 = 64;
 
-/// One band of one dispatch's work: which dispatch and which rows of its
-/// region the band covers.
-#[derive(Clone, Copy, Debug)]
-struct WorkItem {
-    dispatch: usize,
-    y0: u32,
-    y1: u32,
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+fn check_cancel(cancel: &AtomicBool) -> R<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("kernel dispatch cancelled".into());
+    }
+    Ok(())
 }
 
-/// One plane's computed band, held in an owned scratch until the merge.
-struct PlaneWork {
-    plane: usize,
-    rect: TileRect,
-    rows: Vec<u8>,
+static ACTIVE: Mutex<Vec<(u64, Arc<AtomicBool>)>> = Mutex::new(Vec::new());
+
+struct Job {
+    id: Option<u64>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Job {
+    fn begin(id: Option<u64>) -> R<Self> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(id) = id {
+            let mut jobs = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+            if jobs.iter().any(|(key, _)| *key == id) {
+                return Err(format!("dispatch job {id} already active"));
+            }
+            jobs.try_reserve(1)
+                .map_err(|_| "dispatch tracking allocation failed")?;
+            jobs.push((id, cancel.clone()));
+        }
+        Ok(Self { id, cancel })
+    }
+
+    fn cancel(id: u64) -> R<()> {
+        let jobs = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, flag) = jobs
+            .iter()
+            .find(|(key, _)| *key == id)
+            .ok_or_else(|| format!("no active dispatch job {id}"))?;
+        flag.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            ACTIVE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|(key, _)| *key != id);
+        }
+    }
 }
 
 /// The deterministic CPU reference executor. It runs the tile kernels over
@@ -1823,47 +2433,151 @@ impl ReferenceExecutor {
             ));
         }
         validate_regions(dispatches, target)?;
+        let cancel = AtomicBool::new(false);
+        let kernel = dispatches[0].kernel;
+        if dispatches.iter().all(|dispatch| dispatch.kernel == kernel) {
+            let (width, height) = (target.width(), target.height());
+            return self.execute_grid(
+                input,
+                target,
+                TileGrid::new(width, height, TileShape::new(width, height)?),
+                kernel,
+                &cancel,
+            );
+        }
         let mut out = Frame::try_blank(target.clone())?;
-        let items = work_items(dispatches);
-        let workers = self.worker_count(items.len());
-        let collected: Vec<Vec<PlaneWork>> = if workers <= 1 || items.len() <= 1 {
-            items
-                .iter()
-                .map(|item| compute_work_item(input, target, dispatches, item))
-                .collect::<R<Vec<_>>>()?
-        } else {
-            let chunk = items.len().div_ceil(workers);
-            std::thread::scope(|scope| -> R<Vec<Vec<PlaneWork>>> {
-                let mut handles = Vec::new();
-                let mut start = 0usize;
-                while start < items.len() {
-                    let end = (start + chunk).min(items.len());
-                    let band = &items[start..end];
-                    handles.push(scope.spawn(move || -> R<Vec<Vec<PlaneWork>>> {
-                        let mut out = Vec::with_capacity(band.len());
-                        for item in band {
-                            out.push(compute_work_item(input, target, dispatches, item)?);
-                        }
-                        Ok(out)
-                    }));
-                    start = end;
-                }
-                let mut slots: Vec<Vec<PlaneWork>> = Vec::with_capacity(items.len());
-                for handle in handles {
-                    // The join carries the worker's own result, so a panicked
-                    // worker and a failed computation are reported apart.
-                    let worker = handle
-                        .join()
-                        .map_err(|_| "a reference worker panicked".to_string())?;
-                    slots.extend(worker?);
-                }
-                Ok(slots)
-            })?
-        };
-        for work in collected {
-            merge_work_item(&mut out, work);
+        // The general entry point accepts arbitrary disjoint rectangles and
+        // different filters. Subsampled overlaps retain dispatch order.
+        for dispatch in dispatches {
+            self.render(input, &mut out, dispatch.kernel, dispatch.region, &cancel)?;
         }
         Ok(out)
+    }
+
+    fn execute_grid(
+        &self,
+        input: &Frame,
+        target: &FrameSpec,
+        grid: TileGrid,
+        kernel: KernelKind,
+        cancel: &AtomicBool,
+    ) -> R<Frame> {
+        check_cancel(cancel)?;
+        let mut out = Frame::try_blank(target.clone())?;
+        // Adjacent same-filter tiles share coordinates and edge handling.
+        // Coalesce into row bands instead of allocating a task per tile.
+        self.render(
+            input,
+            &mut out,
+            kernel,
+            TileRect {
+                x: 0,
+                y: 0,
+                width: grid.width,
+                height: grid.height,
+            },
+            cancel,
+        )?;
+        Ok(out)
+    }
+
+    fn render(
+        &self,
+        input: &Frame,
+        out: &mut Frame,
+        kernel: KernelKind,
+        region: TileRect,
+        cancel: &AtomicBool,
+    ) -> R<()> {
+        let plane0 = out.planes[0].layout;
+        for (index, plane) in out.planes.iter_mut().enumerate() {
+            let layout = plane.layout;
+            let Some(rect) = map_plane_rect(region, &layout, &plane0) else {
+                continue;
+            };
+            let source = &input.planes[index];
+            if source.layout.channels != layout.channels {
+                return Err("source and target channel counts differ".into());
+            }
+            let stride = layout.stride() as usize;
+            let begin = rect.y as usize * stride;
+            let end = begin + rect.height as usize * stride;
+            let rows = &mut plane.samples[begin..end];
+            let workers = self.worker_count(rect.height as usize);
+            let chunk_rows = (rect.height as usize).div_ceil(workers);
+            let chunk_bytes = chunk_rows * stride;
+            let process = |i: usize, block: &mut [u8]| -> R<()> {
+                let scale_x = source.layout.width as f64 / layout.width as f64;
+                let scale_y = source.layout.height as f64 / layout.height as f64;
+                let channels = layout.channels;
+                let src_stride = source.layout.stride() as usize;
+                for (offset, row) in block.chunks_exact_mut(stride).enumerate() {
+                    if offset % BAND_ROWS as usize == 0 {
+                        check_cancel(cancel)?;
+                    }
+                    let y = rect.y as usize + i * chunk_rows + offset;
+                    let yt = axis_taps(kernel, (y as f64 + 0.5) * scale_y - 0.5);
+                    for x in rect.x..rect.x + rect.width {
+                        if x % 4096 == 0 {
+                            check_cancel(cancel)?;
+                        }
+                        let xt = axis_taps(kernel, (f64::from(x) + 0.5) * scale_x - 0.5);
+                        for channel in 0..channels {
+                            let mut value = 0.0;
+                            for ty in yt.as_slice() {
+                                let sy =
+                                    ty.at.clamp(0, i64::from(source.layout.height) - 1) as usize;
+                                let mut horizontal = 0.0;
+                                for tx in xt.as_slice() {
+                                    let sx =
+                                        tx.at.clamp(0, i64::from(source.layout.width) - 1) as usize;
+                                    horizontal += tx.weight
+                                        * f64::from(
+                                            source.samples
+                                                [sy * src_stride + sx * channels + channel],
+                                        );
+                                }
+                                value += ty.weight * horizontal;
+                            }
+                            row[x as usize * channels + channel] =
+                                (value + 0.5).floor().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+                Ok(())
+            };
+            if workers == 1 {
+                process(0, rows)?;
+            } else {
+                std::thread::scope(|scope| -> R<()> {
+                    let mut handles = Vec::new();
+                    handles
+                        .try_reserve_exact(workers)
+                        .map_err(|_| "worker allocation failed")?;
+                    let mut blocks = rows.chunks_mut(chunk_bytes).enumerate();
+                    let (_, first) = blocks.next().ok_or("empty output band")?;
+                    let process = &process;
+                    for (index, block) in blocks {
+                        check_cancel(cancel)?;
+                        let handle = std::thread::Builder::new()
+                            .spawn_scoped(scope, move || process(index, block))
+                            .map_err(|error| {
+                                format!("reference worker creation failed: {error}")
+                            })?;
+                        handles.push(handle);
+                    }
+                    let mut result = process(0, first);
+                    for handle in handles {
+                        let worker = handle
+                            .join()
+                            .unwrap_or_else(|_| Err("reference worker panicked".into()));
+                        result = result.and(worker);
+                    }
+                    result
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// The worker count for one run: the requested ceiling or one worker
@@ -1906,17 +2620,31 @@ fn validate_regions(dispatches: &[KernelDispatch], target: &FrameSpec) -> R<()> 
             ));
         }
     }
-    for (position, first) in dispatches.iter().enumerate() {
-        for second in &dispatches[position + 1..] {
-            if first.region.intersects(&second.region) {
-                return Err(format!(
-                    "dispatches {} and {} overlap",
-                    first.id, second.id
-                ));
+    // Arbitrary external sets do not have the streaming grid's construction
+    // guarantee. Mark each pixel at most once and reject on first overlap.
+    let words = usize::try_from((frame_width * frame_height).div_ceil(64))
+        .map_err(|_| "coverage size overflow")?;
+    let mut coverage = Vec::new();
+    coverage
+        .try_reserve_exact(words)
+        .map_err(|_| "coverage allocation failed")?;
+    coverage.resize(words, 0u64);
+    let mut covered = 0u64;
+    for dispatch in dispatches {
+        let r = dispatch.region;
+        for y in r.y..r.y + r.height {
+            let start = u64::from(y) * frame_width + u64::from(r.x);
+            for pixel in start..start + u64::from(r.width) {
+                let word = &mut coverage[(pixel / 64) as usize];
+                let bit = 1 << (pixel % 64);
+                if *word & bit != 0 {
+                    return Err(format!("dispatch {} overlaps another region", dispatch.id));
+                }
+                *word |= bit;
             }
         }
+        covered += r.area();
     }
-    let covered: u64 = dispatches.iter().map(|dispatch| dispatch.region.area()).sum();
     if covered != frame_width * frame_height {
         return Err(format!(
             "the dispatch set covers {} of {} frame pixels",
@@ -1925,107 +2653,6 @@ fn validate_regions(dispatches: &[KernelDispatch], target: &FrameSpec) -> R<()> 
         ));
     }
     Ok(())
-}
-
-/// Split the dispatch set into fixed row bands, in dispatch order.
-fn work_items(dispatches: &[KernelDispatch]) -> Vec<WorkItem> {
-    let mut items = Vec::new();
-    for (index, dispatch) in dispatches.iter().enumerate() {
-        let end = dispatch.region.y + dispatch.region.height;
-        let mut y = dispatch.region.y;
-        while y < end {
-            let y1 = (y + BAND_ROWS).min(end);
-            items.push(WorkItem {
-                dispatch: index,
-                y0: y,
-                y1,
-            });
-            y = y1;
-        }
-    }
-    items
-}
-
-/// Compute one work band: every plane's mapped rect and its rows.
-fn compute_work_item(
-    input: &Frame,
-    target: &FrameSpec,
-    dispatches: &[KernelDispatch],
-    item: &WorkItem,
-) -> R<Vec<PlaneWork>> {
-    let dispatch = &dispatches[item.dispatch];
-    let band = TileRect {
-        x: dispatch.region.x,
-        y: item.y0,
-        width: dispatch.region.width,
-        height: item.y1 - item.y0,
-    };
-    let plane0 = target
-        .planes()
-        .first()
-        .ok_or_else(|| "the target carries no planes".to_string())?;
-    let mut work = Vec::new();
-    for (index, layout) in target.planes().iter().enumerate() {
-        let Some(rect) = map_plane_rect(band, layout, plane0) else {
-            continue;
-        };
-        let source_plane = &input.planes()[index];
-        let source_layout = source_plane.layout();
-        let scale_x = source_layout.width as f64 / layout.width as f64;
-        let scale_y = source_layout.height as f64 / layout.height as f64;
-        let x_taps: Vec<Vec<Tap>> = (rect.x..rect.x + rect.width)
-            .map(|dx| kernel_taps(dispatch.kernel, (f64::from(dx) + 0.5) * scale_x - 0.5))
-            .collect();
-        let channels = layout.channels as u64;
-        let out_stride = u64::from(rect.width) * channels;
-        let src_stride = u64::from(source_layout.width) * channels;
-        let mut rows = vec![0u8; (u64::from(rect.height) * out_stride) as usize];
-        for dy in rect.y..rect.y + rect.height {
-            let y_taps = kernel_taps(dispatch.kernel, (f64::from(dy) + 0.5) * scale_y - 0.5);
-            for (dx_index, dx) in (rect.x..rect.x + rect.width).enumerate() {
-                let x_taps = &x_taps[dx_index];
-                for channel in 0..layout.channels {
-                    let mut acc = 0.0f64;
-                    for tap in &y_taps {
-                        let source_y = tap.at.clamp(0, i64::from(source_layout.height) - 1) as usize;
-                        let row_base = source_y * src_stride as usize;
-                        let mut row_acc = 0.0f64;
-                        for xtap in x_taps {
-                            let source_x =
-                                xtap.at.clamp(0, i64::from(source_layout.width) - 1) as usize;
-                            row_acc += xtap.weight
-                                * f64::from(source_plane.samples[row_base + source_x * layout.channels + channel]);
-                        }
-                        acc += tap.weight * row_acc;
-                    }
-                    let value = (acc + 0.5).floor().clamp(0.0, 255.0);
-                    let offset = (u64::from(dy - rect.y) * out_stride
-                        + u64::from(dx - rect.x) * channels
-                        + channel as u64) as usize;
-                    rows[offset] = value as u8;
-                }
-            }
-        }
-        work.push(PlaneWork { plane: index, rect, rows });
-    }
-    Ok(work)
-}
-
-/// Merge one work band into the output frame, row by row.
-fn merge_work_item(out: &mut Frame, work: Vec<PlaneWork>) {
-    for PlaneWork { plane, rect, rows } in work {
-        let target_plane = &mut out.planes[plane];
-        let channels = target_plane.layout.channels as u64;
-        let dst_stride = u64::from(target_plane.layout.width) * channels;
-        let src_stride = u64::from(rect.width) * channels;
-        for row in 0..rect.height {
-            let start = (u64::from(rect.y) + u64::from(row)) * dst_stride
-                + u64::from(rect.x) * channels;
-            let end = start + src_stride;
-            let source = &rows[row as usize * src_stride as usize..(row as usize + 1) * src_stride as usize];
-            target_plane.samples.splice(start as usize..end as usize, source.iter().copied());
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2052,7 +2679,12 @@ fn merge_work_item(out: &mut Frame, work: Vec<PlaneWork>) {
 /// * `tile_width`, `tile_height` — the tile geometry the bindings and the
 ///   dispatch set use; the saved accelerator tile by default, clamped to
 ///   the target picture.
-const ACCEL_KERNELS_FIELDS: [&str; 6] = [
+/// * `receipt_offset` selects a row-major page of tile records. `job_id`
+///   identifies an active dispatch for a concurrent `cancel` request.
+const RECEIPT_PAGE: u64 = 128;
+const ACCEL_KERNELS_FIELDS: [&str; 8] = [
+    "job_id",
+    "receipt_offset",
     "action",
     "width",
     "height",
@@ -2134,8 +2766,26 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
         None | Some("scan") => "scan",
         Some("bind") => "bind",
         Some("dispatch") => "dispatch",
+        Some("cancel") => "cancel",
         Some(other) => return Err(format!("Unknown action {other:?}")),
     };
+    let optional_id = |key: &str| {
+        map.get(key)
+            .map(|v| {
+                v.as_u64()
+                    .ok_or_else(|| format!("{key} must be a non-negative integer"))
+            })
+            .transpose()
+    };
+    let job_id = optional_id("job_id")?;
+    let offset = optional_id("receipt_offset")?.unwrap_or(0);
+    if action == "cancel" {
+        let id = job_id.ok_or("cancel requires job_id")?;
+        Job::cancel(id)?;
+        return Ok(
+            serde_json::json!({"operation": "accel_kernels", "action": action, "job_id": id, "cancellation_requested": true}),
+        );
+    }
     let width = parse_positive_u32_field(map, "width")?.unwrap_or(320);
     let height = parse_positive_u32_field(map, "height")?.unwrap_or(240);
     let kernel = match parse_text_field(map, "kernel")? {
@@ -2162,9 +2812,19 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
             .unwrap_or(default_tile_h)
             .min(target_height),
     )?;
-    let devices = disc_os_ffi::accel::probe();
-    let capabilities = capability_scan(&devices);
-    let dispatch_policy = crate::memory_budget::shared_policy();
+    let selection = disc_os_ffi::compute::JOB_DEVICE
+        .with_borrow(Clone::clone)
+        .or_else(|| crate::overrides::get_cli_override("accelerator").map(|(_, value)| value))
+        .unwrap_or(saved.0);
+    let report = if action == "dispatch" && selection == "cpu" {
+        Vec::new()
+    } else {
+        disc_os_ffi::accel::accelerators()
+    };
+    let mut capabilities = capability_scan(&report);
+    apply_selection(&mut capabilities, &report, &selection);
+    let mut dispatch_policy = crate::memory_budget::shared_system_policy();
+    crate::memory_budget::measure_accelerators_from(&mut dispatch_policy.capacity, &report);
     let mut out = serde_json::json!({
         "operation": "accel_kernels",
         "action": action,
@@ -2173,19 +2833,40 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
             "mode": dispatch_policy.mode.key(),
             "system_total_bytes": dispatch_policy.capacity.system_total,
             "system_ceiling_bytes": dispatch_policy.system_ceiling(),
+            "accelerator_total_bytes": dispatch_policy.capacity.accelerator_total,
+            "accelerator_available_bytes": dispatch_policy.capacity.accelerator_available,
+            "accelerator_ceiling_bytes": dispatch_policy.accelerator_ceiling(),
+            "unified": dispatch_policy.capacity.unified,
         },
-        "devices": devices
+        "devices": report
             .iter()
-            .map(|device| serde_json::json!({
-                "kind": device.kind.label(),
-                "name": device.name,
-                "path": device.path,
+            .map(|accelerator| serde_json::json!({
+                "kind": accelerator.device.kind.label(),
+                "name": accelerator.device.name,
+                "path": accelerator.device.path,
+                "device_id": accelerator.dispatch_identity,
+                "headroom_bytes": accelerator.headroom_bytes,
+                "headroom_source": accelerator.headroom_source(),
+                "backing": accelerator.backing.label(),
+                "workgroup_source": if accelerator.workgroup.0 == 0 { "unmeasured" } else if cfg!(windows) { "feature-level limit" } else { "device attributes" },
+                "device_bytes": accelerator.device_bytes,
+                "available_bytes": accelerator.available_bytes,
+                "shared_bytes": accelerator.shared_bytes,
+                "unified": accelerator.unified,
+                "vector_bytes": accelerator.vector_bytes,
+                "workgroup": [
+                    accelerator.workgroup.0,
+                    accelerator.workgroup.1,
+                    accelerator.workgroup.2,
+                ],
             }))
             .collect::<Vec<_>>(),
         "engines": capabilities
             .iter()
             .map(|capability| serde_json::json!({
                 "engine": capability.engine.label(),
+                "device_id": capability.device_id,
+                "verified": false,
                 "present": capability.present,
                 "enabled": capability.enabled,
                 "eligible": capability.eligible(),
@@ -2204,30 +2885,19 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
     }
     let graph = ComputeGraph::new(vec![GraphStage::new(kernel, target_width, target_height)?])?;
     if action == "bind" {
-        let bindings = [Engine::Npu, Engine::Gpu, Engine::Vulkan, Engine::Cpu]
+        let bindings = capabilities
             .iter()
-            .map(|engine| {
-                let Some(capability) = capabilities
-                    .iter()
-                    .find(|capability| capability.engine == *engine)
-                else {
-                    return serde_json::json!({
-                        "engine": engine.label(),
-                        "bound": false,
-                        "error": format!("{} is not exposed by the operating system", engine.label()),
-                    });
-                };
-                match bind(*engine, 0, &graph, capability, tile) {
+            .map(|capability| {
+                let engine = capability.engine;
+                match bind(engine, 0, &graph, capability, tile) {
                     Ok(binding) => serde_json::json!({
-                        "engine": engine.label(),
-                        "bound": true,
-                        "describe": binding.describe(),
-                        "nodes": binding.node_count(),
+                        "engine": engine.label(), "device_id": capability.device_id,
+                        "bound": true, "executed": false,
+                        "describe": binding.describe(), "nodes": binding.node_count(),
                     }),
                     Err(error) => serde_json::json!({
-                        "engine": engine.label(),
-                        "bound": false,
-                        "error": error.to_string(),
+                        "engine": engine.label(), "device_id": capability.device_id,
+                        "bound": false, "executed": false, "error": error.to_string(),
                     }),
                 }
             })
@@ -2249,26 +2919,41 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
     }
     let source_spec = FrameSpec::new(FrameFormat::Gray8, width, height)?;
     let target = FrameSpec::new(FrameFormat::Gray8, target_width, target_height)?;
+    let job = Job::begin(job_id)?;
+    let grid = TileGrid::new(target_width, target_height, tile);
+    if offset >= grid.count {
+        return Err("receipt_offset exceeds the tile grid".into());
+    }
+    let page_end = offset.saturating_add(RECEIPT_PAGE).min(grid.count);
+    let pair_bytes = target
+        .bytes()
+        .checked_mul(2)
+        .ok_or("output pair size overflow")?;
+    // At most two targets coexist. Workers write nonoverlapping output
+    // slices directly. Only one page of JSON objects is materialized, after
+    // the comparison plane is released. Include the object maps, key/value
+    // storage and serialized copy in the page's peak estimate.
+    let page_bytes = (page_end - offset) * 4096;
     let required_bytes = source_spec
         .bytes()
-        .checked_add(target.bytes().saturating_mul(2))
-        .ok_or_else(|| "dispatch working set overflows 64 bits".to_string())?;
+        .checked_add(
+            pair_bytes.max(
+                target
+                    .bytes()
+                    .checked_add(page_bytes)
+                    .ok_or("receipt size overflow")?,
+            ),
+        )
+        .ok_or("dispatch working set overflows 64 bits")?;
     let system_ceiling = dispatch_policy.system_ceiling();
     if required_bytes > system_ceiling {
-        return Err(format!(
-            "dispatch requires {required_bytes} bytes, exceeding the {system_ceiling}-byte memory ceiling"
-        ));
+        return Err(format!("dispatch requires {required_bytes} bytes, exceeding the {system_ceiling}-byte memory ceiling"));
     }
-    let required_len = usize::try_from(required_bytes).map_err(|_| {
-        format!("dispatch allocation failed: {required_bytes} bytes exceeds host address space")
-    })?;
-    let mut working_set_probe = Vec::<u8>::new();
-    working_set_probe.try_reserve_exact(required_len).map_err(|_| {
-        format!(
-            "dispatch allocation failed: host could not allocate {required_bytes} bytes for {width}x{height} -> {target_width}x{target_height} working set"
-        )
-    })?;
-    drop(working_set_probe);
+    let available = dispatch_policy.capacity.system_available;
+    if available != 0 && required_bytes > available {
+        return Err(format!("dispatch allocation failed: {required_bytes} bytes exceed measured host availability {available}"));
+    }
+    let _lease = crate::memory_budget::reserve_dispatch(&dispatch_policy, required_bytes, None)?;
     let source_len = usize::try_from(source_spec.bytes()).map_err(|_| {
         format!(
             "dispatch source allocation failed: {} bytes exceeds host address space",
@@ -2283,43 +2968,50 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
         )
     })?;
     for index in 0..u64::from(width) * u64::from(height) {
+        if index % 65536 == 0 {
+            check_cancel(&job.cancel)?;
+        }
         let x = index % u64::from(width);
         let y = index / u64::from(width);
         source_samples.push(((x * 3 + y * 5) % 256) as u8);
     }
     let source = Frame::gray8(width, height, source_samples)?;
-    let dispatches = TileRect::grid(target_width, target_height, tile)
-        .iter()
-        .enumerate()
-        .map(|(index, region)| {
-            KernelDispatch::new(
-                index as u64,
-                kernel,
-                SlotRef { slot: 0, generation: 0 },
-                SlotRef { slot: 1, generation: 0 },
-                *region,
-            )
-        })
-        .collect::<R<Vec<_>>>()?;
-    let output = ReferenceExecutor::new(0).execute(&source, &dispatches, &target)?;
-    let single_worker = ReferenceExecutor::new(1).execute(&source, &dispatches, &target)?;
-    let receipts = dispatches
-        .iter()
-        .map(|dispatch| {
-            let resident = dispatch.resident_bytes(source.spec(), &target)?;
-            Ok(serde_json::json!({
-                "id": dispatch.id,
-                "kernel": dispatch.kernel.label(),
-                "region": {
-                    "x": dispatch.region.x,
-                    "y": dispatch.region.y,
-                    "width": dispatch.region.width,
-                    "height": dispatch.region.height,
-                },
-                "resident_bytes": resident,
-            }))
-        })
-        .collect::<R<Vec<_>>>()?;
+    let output =
+        ReferenceExecutor::new(0).execute_grid(&source, &target, grid, kernel, &job.cancel)?;
+    let comparison =
+        ReferenceExecutor::new(1).execute_grid(&source, &target, grid, kernel, &job.cancel)?;
+    let deterministic = output == comparison;
+    drop(comparison);
+    if !deterministic {
+        return Err("reference workers produced different output".into());
+    }
+    let mut receipts = Vec::new();
+    receipts
+        .try_reserve_exact((page_end - offset) as usize)
+        .map_err(|_| "receipt page allocation failed")?;
+    for id in offset..page_end {
+        check_cancel(&job.cancel)?;
+        let region = grid.rect(id);
+        let dispatch = KernelDispatch::new(
+            id,
+            kernel,
+            SlotRef {
+                slot: 0,
+                generation: 0,
+            },
+            SlotRef {
+                slot: 1,
+                generation: 0,
+            },
+            region,
+        )?;
+        let resident = dispatch.resident_bytes(source.spec(), &target)?;
+        receipts.push(serde_json::json!({
+            "id": id, "kernel": kernel.label(),
+            "region": { "x": region.x, "y": region.y, "width": region.width, "height": region.height },
+            "resident_bytes": resident,
+        }));
+    }
     out["kernel"] = serde_json::json!(kernel.label());
     out["source"] = serde_json::json!({
         "format": source.spec().format().label(),
@@ -2333,13 +3025,49 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
     });
     out["tile"] = serde_json::json!({ "width": tile.width, "height": tile.height });
     out["receipt"] = serde_json::json!({
-        "dispatches": receipts,
+        "total_dispatches": grid.count,
+        "receipt_offset": offset,
+        "next_offset": (page_end < grid.count).then_some(page_end),
+        "working_set_bytes": required_bytes,
         "output": {
             "planes": output.planes().len(),
             "bytes": output.spec().planes().iter().map(|layout| layout.bytes()).sum::<u64>(),
         },
-        "deterministic": output == single_worker,
+        "deterministic": deterministic,
     });
+    out["receipt"]["dispatches"] = serde_json::Value::Array(receipts);
+    // Lower and execute the bound graph over bounded tiles when an eligible
+    // accelerator is measured, enforcing R16 DispatchBudget, [0, 1]
+    // normalization, numerical verification against the CPU reference, and
+    // clean multi-engine failover before CPU fallback.
+    out["execution"] = execute_bound(
+        &capabilities,
+        &report,
+        &dispatch_policy,
+        &graph,
+        tile,
+        &source,
+        &target,
+        &output,
+        &job.cancel,
+        |binding, kernel_kind, pixels, w, h, scale| {
+            let rk = match kernel_kind {
+                KernelKind::Nearest => disc_os_ffi::compute::ResampleKernel::Nearest,
+                KernelKind::Bilinear => disc_os_ffi::compute::ResampleKernel::Bilinear,
+                KernelKind::Bicubic => disc_os_ffi::compute::ResampleKernel::Bicubic,
+                KernelKind::Lanczos3 => disc_os_ffi::compute::ResampleKernel::Lanczos3,
+            };
+            disc_os_ffi::compute::dispatch_bound_kernel(
+                binding.launch(kernel_kind)?,
+                rk,
+                pixels,
+                w,
+                h,
+                scale,
+            )
+        },
+    );
+    check_cancel(&job.cancel)?;
     Ok(out)
 }
 
@@ -2347,6 +3075,45 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
 mod tests {
     use super::*;
     use crate::memory_budget::{BudgetPolicy, MemoryCapacity, ResourceMode};
+    use disc_os_ffi::accel::{ComputePreference as OsPreference, Device as OsDevice};
+
+    /// One accelerator as the operating system reports it, with the
+    /// measured figures the test pins.
+    fn os_accelerator(
+        kind: OsKind,
+        vector_bytes: u32,
+        workgroup: (u32, u32, u32),
+        device_bytes: u64,
+    ) -> OsAccelerator {
+        OsAccelerator {
+            dispatch_identity: Some(
+                if kind == OsKind::Gpu {
+                    "gpu:test"
+                } else {
+                    "npu:test"
+                }
+                .into(),
+            ),
+            headroom_bytes: None,
+            backing: disc_os_ffi::accel::MemoryBacking::Device,
+            device: OsDevice {
+                kind,
+                name: "test-device".to_string(),
+                path: "node".to_string(),
+            },
+            vendor_id: 0,
+            device_id: 0,
+            device_bytes,
+            available_bytes: 0,
+            shared_bytes: 0,
+            vector_bytes,
+            workgroup,
+            unified: false,
+            compute: kind == OsKind::Gpu,
+            preference: OsPreference::Unspecified,
+            ml: None,
+        }
+    }
 
     fn standard_policy() -> BudgetPolicy {
         BudgetPolicy::new(
@@ -3264,10 +4031,10 @@ mod tests {
             DispatchBudget::new(&policy, MemoryPool::Accelerator).ceiling(),
             2 << 30
         );
-        // A separate pool counts both ceilings; a coherent pool counts once.
+        // Shared allocations can never spend the separate local heap.
         assert_eq!(
             DispatchBudget::new(&policy, MemoryPool::Unified).ceiling(),
-            6 << 30
+            4 << 30
         );
         let coherent = BudgetPolicy::new(
             ResourceMode::Standard,
@@ -3276,6 +4043,101 @@ mod tests {
         assert_eq!(
             DispatchBudget::new(&coherent, MemoryPool::Unified).ceiling(),
             4 << 30
+        );
+    }
+
+    #[test]
+    fn a_measured_device_memory_caps_or_stands_in_for_the_pool_ceiling() {
+        let policy = standard_policy();
+        // A device reporting no memory leaves the pool ceiling untouched, so
+        // the measured constructor agrees with the plain one.
+        assert_eq!(
+            DispatchBudget::with_device_bytes(&policy, MemoryPool::Accelerator, 0).ceiling(),
+            DispatchBudget::new(&policy, MemoryPool::Accelerator).ceiling(),
+        );
+        // A measured 2 GiB device under Standard mode enforces R16's 50% share
+        // (1 GiB), below the 4 GiB aggregate pool ceiling.
+        assert_eq!(
+            DispatchBudget::with_device_bytes(&policy, MemoryPool::Accelerator, 2 << 30).ceiling(),
+            1 << 30
+        );
+        // An 8 GiB device under Standard mode (pool ceiling 4 GiB) gets 4 GiB.
+        assert_eq!(
+            DispatchBudget::with_device_bytes(&policy, MemoryPool::Accelerator, 8 << 30).ceiling(),
+            4 << 30
+        );
+        // Dual 24 GiB workstation (48 GiB aggregate -> 24 GiB Standard pool
+        // ceiling): a single 24 GiB device is still capped at 12 GiB (50%).
+        let dual_cap = MemoryCapacity::new(64 << 30, 48 << 30, 48 << 30, 40 << 30, false);
+        assert_eq!(
+            DispatchBudget::with_device_bytes(
+                &BudgetPolicy::new(ResourceMode::Standard, dual_cap),
+                MemoryPool::Accelerator,
+                24 << 30,
+            )
+            .ceiling(),
+            12 << 30
+        );
+        assert_eq!(
+            DispatchBudget::with_device_bytes(
+                &BudgetPolicy::new(ResourceMode::Performance, dual_cap),
+                MemoryPool::Accelerator,
+                24 << 30,
+            )
+            .ceiling(),
+            22 << 30
+        );
+        assert_eq!(
+            DispatchBudget::with_device_bytes(
+                &BudgetPolicy::new(ResourceMode::Yolo, dual_cap),
+                MemoryPool::Accelerator,
+                24 << 30,
+            )
+            .ceiling(),
+            24 << 30
+        );
+        // An unmeasured accelerator pool (`accelerator_total == 0`) uses the
+        // device's mode-governed share: 4 GiB (Standard 50%), 6 GiB
+        // (Performance w/ 2 GiB reserve), 8 GiB (YOLO) for an 8 GiB device.
+        let unmeasured = MemoryCapacity::new(32 << 30, 24 << 30, 0, 0, false);
+        assert_eq!(
+            DispatchBudget::with_device_bytes(
+                &BudgetPolicy::new(ResourceMode::Standard, unmeasured),
+                MemoryPool::Accelerator,
+                8 << 30,
+            )
+            .ceiling(),
+            4 << 30
+        );
+        assert_eq!(
+            DispatchBudget::with_device_bytes(
+                &BudgetPolicy::new(ResourceMode::Performance, unmeasured),
+                MemoryPool::Accelerator,
+                8 << 30,
+            )
+            .ceiling(),
+            6 << 30
+        );
+        assert_eq!(
+            DispatchBudget::with_device_bytes(
+                &BudgetPolicy::new(ResourceMode::Yolo, unmeasured),
+                MemoryPool::Accelerator,
+                8 << 30,
+            )
+            .ceiling(),
+            8 << 30
+        );
+        // A tiny measured accelerator aggregate (`accelerator_total == 1`, where
+        // Standard ceiling is `1 / 2 == 0`) must NOT be treated as unmeasured.
+        let tiny_measured = MemoryCapacity::new(32 << 30, 24 << 30, 1, 1, false);
+        assert_eq!(
+            DispatchBudget::with_device_bytes(
+                &BudgetPolicy::new(ResourceMode::Standard, tiny_measured),
+                MemoryPool::Accelerator,
+                8 << 30,
+            )
+            .ceiling(),
+            0
         );
     }
 
@@ -3339,6 +4201,54 @@ mod tests {
     }
 
     #[test]
+    fn unmeasured_memory_and_vector_width_are_never_invented() {
+        let mut device = os_accelerator(OsKind::Gpu, 0, (1024, 1024, 64), 1 << 30);
+        device.backing = disc_os_ffi::accel::MemoryBacking::Unknown;
+        assert!(!capability_scan(&[device])[1].eligible());
+        let mut neural = EngineCapability::npu(0);
+        neural.device_id = Some("npu:0000000000000001".into());
+        let graph =
+            ComputeGraph::new(vec![GraphStage::new(KernelKind::Nearest, 512, 512).unwrap()])
+                .unwrap();
+        let tile = TileShape::new(256, 256).unwrap();
+        let binding = bind(Engine::Npu, 1, &graph, &neural, tile);
+        if cfg!(windows) {
+            assert!(binding.unwrap().describe().contains("unknown"));
+        } else {
+            assert!(matches!(
+                binding,
+                Err(BindingError::VectorLengthUnmeasured { .. })
+            ));
+        }
+        let gpu = EngineCapability::gpu((1024, 1024, 64), 1 << 30);
+        let GraphBinding::Gpu(plan) = bind(Engine::Gpu, 1, &graph, &gpu, tile).unwrap() else {
+            unreachable!()
+        };
+        assert!(plan
+            .passes
+            .iter()
+            .all(|pass| pass.thread_group_x * pass.thread_group_y <= 1024));
+    }
+
+    #[test]
+    fn submission_uses_the_bound_geometry_and_kernel() {
+        let driver = GraphBinding::Graphics { graph_id: 0, stages: 1, threads: 128 };
+        assert_eq!(
+            driver.launch(KernelKind::Nearest).unwrap(),
+            disc_os_ffi::compute::KernelLaunch::Driver { threads: 128 },
+        );
+        let graph = ComputeGraph::new(vec![GraphStage {
+            kernel: KernelKind::Bilinear, target_width: 16, target_height: 16,
+        }]).unwrap();
+        let plan = bind(Engine::Gpu, 0, &graph,
+            &EngineCapability::gpu((1024, 1024, 64), 4096),
+            TileShape::new(8, 8).unwrap()).unwrap();
+        assert!(plan.launch(KernelKind::Nearest).is_err());
+        assert_eq!(plan.launch(KernelKind::Bilinear).unwrap(),
+            disc_os_ffi::compute::KernelLaunch::SystemGraphics);
+    }
+
+    #[test]
     fn the_gpu_binding_sizes_its_thread_groups() {
         let graph = ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 7680, 4320).unwrap()])
             .unwrap();
@@ -3349,9 +4259,8 @@ mod tests {
             panic!("expected the GPU binding");
         };
         assert_eq!(gpu.passes()[0].thread_group_x, 128);
-        assert_eq!(gpu.passes()[0].thread_group_y, 128);
-        // 7680/128 = 60 columns and 4320/128 rounds up to 34 rows.
-        assert_eq!(gpu.passes()[0].dispatch_count, 60 * 34);
+        assert_eq!(gpu.passes()[0].thread_group_y, 8);
+        assert_eq!(gpu.passes()[0].dispatch_count, 60 * 540);
         assert!(gpu.describe().contains("GPU"));
 
         // A tile larger than the measured limit is clamped to it.
@@ -3361,9 +4270,8 @@ mod tests {
             panic!("expected the GPU binding");
         };
         assert_eq!(gpu.passes()[0].thread_group_x, 1024);
-        assert_eq!(gpu.passes()[0].thread_group_y, 1024);
-        // 7680/1024 rounds up to 8 and 4320/1024 rounds up to 5.
-        assert_eq!(gpu.passes()[0].dispatch_count, 8 * 5);
+        assert_eq!(gpu.passes()[0].thread_group_y, 1);
+        assert_eq!(gpu.passes()[0].dispatch_count, 8 * 4320);
     }
 
     #[test]
@@ -3383,7 +4291,7 @@ mod tests {
         assert_eq!(vulkan.nodes()[0].descriptor_set, 0);
         assert_eq!(vulkan.nodes()[1].descriptor_set, 1);
         assert_eq!(vulkan.nodes()[0].workgroup_x, 64);
-        assert_eq!(vulkan.nodes()[0].workgroup_y, 64);
+        assert_eq!(vulkan.nodes()[0].workgroup_y, 16);
         // 3840/64 = 60 columns and 2160/64 rounds up to 34 rows.
         assert_eq!(vulkan.nodes()[0].dispatch_count, 60 * 34);
         // 7680/64 = 120 columns and 4320/64 rounds up to 68 rows.
@@ -3404,7 +4312,7 @@ mod tests {
 
         let npu = EngineCapability::npu(1024);
         assert_eq!(
-            bind(Engine::Npu, 1, &graph, &npu.with_present(false), tile).unwrap_err(),
+            bind(Engine::Npu, 1, &graph, &npu.clone().with_present(false), tile).unwrap_err(),
             BindingError::NotEligible { engine: Engine::Npu }
         );
         assert_eq!(
@@ -3456,39 +4364,554 @@ mod tests {
         assert_eq!(empty[0].engine, Engine::Cpu);
         assert!(empty[0].eligible());
 
-        let npu = OsDevice {
-            kind: OsKind::Npu,
-            name: "test-npu".to_string(),
-            path: "/sys/class/accel/test-npu".to_string(),
-        };
-        let gpu = OsDevice {
-            kind: OsKind::Gpu,
-            name: "test-gpu".to_string(),
-            path: "/dev/dri/renderD128".to_string(),
-        };
+        let npu = os_accelerator(OsKind::Npu, 1024, (0, 0, 0), 0);
+        let gpu = os_accelerator(OsKind::Gpu, 0, (256, 256, 1), 8u64 << 30);
 
         let with_npu = capability_scan(&[npu.clone()]);
         assert_eq!(with_npu.len(), 2);
         assert_eq!(with_npu[1].engine, Engine::Npu);
         assert!(with_npu[1].eligible());
-        assert_eq!(with_npu[1].vector_bytes, 0);
+        // The scan carries the measured vector length the report reports.
+        assert_eq!(with_npu[1].vector_bytes, 1024);
 
         let with_gpu = capability_scan(&[gpu.clone()]);
-        // Windows also carries the GPU engine for a GPU, so the scan
-        // reports one extra entry there.
-        assert_eq!(with_gpu.len(), 2 + usize::from(cfg!(windows)));
-        assert_eq!(with_gpu[1].engine, Engine::Vulkan);
+        let graphics = if cfg!(windows) {
+            Engine::Gpu
+        } else {
+            Engine::Graphics
+        };
+        assert_eq!(with_gpu.len(), 2);
+        assert_eq!(with_gpu[1].engine, graphics);
         assert!(with_gpu[1].eligible());
+        // The scan carries the measured workgroup limits and device memory.
+        assert_eq!(with_gpu[1].workgroup, (256, 256, 1));
+        assert_eq!(with_gpu[1].device_bytes, 8u64 << 30);
 
         let with_both = capability_scan(&[gpu.clone(), npu.clone()]);
-        assert_eq!(with_both.len(), 3 + usize::from(cfg!(windows)));
+        assert_eq!(with_both.len(), 3);
         assert_eq!(with_both[1].engine, Engine::Npu);
-        assert_eq!(with_both[2].engine, Engine::Vulkan);
+        assert_eq!(with_both[2].engine, graphics);
+
+        // A device the platform has not measured keeps its figures zero.
+        let unmeasured = capability_scan(&[os_accelerator(OsKind::Gpu, 0, (0, 0, 0), 0)]);
+        assert_eq!(unmeasured[1].workgroup, (0, 0, 0));
+        assert_eq!(unmeasured[1].device_bytes, 0);
+
+        // A measured device governs the engine over an unmeasured one
+        // reported ahead of it: the capability carries the measured
+        // figures, because a measured device is one the engine can carry.
+        let mixed = capability_scan(&[
+            os_accelerator(OsKind::Gpu, 0, (0, 0, 0), 0),
+            os_accelerator(OsKind::Gpu, 0, (512, 512, 1), 4u64 << 30),
+        ]);
+        assert_eq!(mixed[1].workgroup, (512, 512, 1));
+        assert_eq!(mixed[1].device_bytes, 4u64 << 30);
 
         // GPU is a Windows platform path; the scan reports it only
         // where the platform carries it.
         let gpu_engine = with_gpu.iter().any(|cap| cap.engine == Engine::Gpu);
         assert_eq!(gpu_engine, cfg!(windows));
+    }
+
+    /// Reference software implementation of 2× normalized resampling used by
+    /// unit tests to simulate honest vs proxy/corrupt device kernels.
+    fn simulated_device_resample(
+        kernel: KernelKind,
+        pixels: &[f32],
+        width: usize,
+        height: usize,
+        scale: usize,
+    ) -> Vec<f32> {
+        let out_w = width * scale;
+        let out_h = height * scale;
+        let mut out = vec![0.0f32; out_w * out_h];
+        for dy in 0..out_h {
+            let sy = (dy as f64 + 0.5) / scale as f64 - 0.5;
+            let ytaps = kernel_taps(kernel, sy);
+            for dx in 0..out_w {
+                let sx = (dx as f64 + 0.5) / scale as f64 - 0.5;
+                let xtaps = kernel_taps(kernel, sx);
+                let mut acc = 0.0f64;
+                for yt in &ytaps {
+                    let y = yt.at.clamp(0, height as i64 - 1) as usize;
+                    let mut row = 0.0f64;
+                    for xt in &xtaps {
+                        let x = xt.at.clamp(0, width as i64 - 1) as usize;
+                        row += xt.weight * f64::from(pixels[y * width + x]);
+                    }
+                    acc += yt.weight * row;
+                }
+                out[dy * out_w + dx] = acc as f32;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_measured_capability_lowers_the_job_onto_the_device() {
+        let graphics = if cfg!(windows) {
+            Engine::Gpu
+        } else {
+            Engine::Graphics
+        };
+        let accelerators = [os_accelerator(OsKind::Gpu, 0, (256, 256, 1), 8u64 << 30)];
+        let capabilities = capability_scan(&accelerators);
+        let policy = standard_policy();
+        let source = ramp_gray8(8, 8);
+        let target = FrameSpec::new(FrameFormat::Gray8, 16, 16).unwrap();
+        let tile = TileShape::new(8, 8).unwrap();
+        for kernel in [
+            KernelKind::Nearest,
+            KernelKind::Bilinear,
+            KernelKind::Bicubic,
+            KernelKind::Lanczos3,
+        ] {
+            let graph = ComputeGraph::new(vec![GraphStage::new(kernel, 16, 16).unwrap()]).unwrap();
+            let dispatches: Vec<_> = TileRect::grid(16, 16, tile)
+                .into_iter()
+                .enumerate()
+                .map(|(idx, rect)| {
+                    KernelDispatch::new(
+                        idx as u64,
+                        kernel,
+                        SlotRef { slot: 0, generation: 0 },
+                        SlotRef { slot: 1, generation: 0 },
+                        rect,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let reference = ReferenceExecutor::new(1)
+                .execute(&source, &dispatches, &target)
+                .unwrap();
+
+            let mut calls: Vec<(Engine, KernelKind)> = Vec::new();
+            let execution = execute_bound(
+                &capabilities,
+                &accelerators,
+                &policy,
+                &graph,
+                tile,
+                &source,
+                &target,
+                &reference,
+                &AtomicBool::new(false),
+                |binding, k, pixels, w, h, scale| {
+                    let engine = binding.engine();
+                    let launch = binding.launch(k).unwrap();
+                    assert_eq!(launch, if cfg!(windows) {
+                        disc_os_ffi::compute::KernelLaunch::SystemGraphics
+                    } else {
+                        disc_os_ffi::compute::KernelLaunch::Driver {
+                            threads: disc_os_ffi::compute::RESAMPLE_THREADS,
+                        }
+                    });
+                    // Verify input is normalized to [0.0, 1.0], never raw 0..255.
+                    assert!(pixels.iter().all(|&p| (0.0..=1.0).contains(&p)));
+                    calls.push((engine, k));
+                    let out = simulated_device_resample(k, pixels, w, h, scale);
+                    // Simulate NPU/DirectML [0.0, 1.0] clamping to prove normalized values survive.
+                    let clamped = out.into_iter().map(|v| v.clamp(0.0, 1.0)).collect();
+                    Ok((clamped, format!("SimulatedBackend ({})", engine.label())))
+                },
+            );
+            assert_eq!(execution["engine"], graphics.label());
+            assert_eq!(
+                execution["backend"],
+                format!("SimulatedBackend ({})", graphics.label())
+            );
+            assert_eq!(execution["kernel"], kernel.label());
+            assert_eq!(execution["executed"], true);
+            assert_eq!(execution["verified"], true);
+            assert_eq!(execution["tiles_executed"], 4);
+            assert_eq!(execution["device_samples"], 256);
+            assert_eq!(execution["device_budget_bytes"], 4u64 << 30);
+            assert!(execution["max_abs_diff"].as_u64().unwrap() <= 1);
+            assert_eq!(calls.len(), 4);
+            assert!(calls.iter().all(|&(e, k)| e == graphics && k == kernel));
+            assert!(execution["bound"]
+                .as_str()
+                .unwrap()
+                .starts_with(graphics.label()));
+        }
+    }
+
+    #[test]
+    fn execute_bound_rejects_wrong_kernel_proxy_and_corrupted_output() {
+        let accelerators = [os_accelerator(OsKind::Gpu, 0, (256, 256, 1), 8u64 << 30)];
+        let capabilities = capability_scan(&accelerators);
+        let policy = standard_policy();
+        // High-contrast checkerboard where Bicubic/constant differs sharply from Nearest.
+        let samples: Vec<u8> = (0..64)
+            .map(|i| if ((i / 8) + (i % 8)) % 2 == 0 { 0 } else { 255 })
+            .collect();
+        let source = Frame::gray8(8, 8, samples).unwrap();
+        let target = FrameSpec::new(FrameFormat::Gray8, 16, 16).unwrap();
+        let tile = TileShape::new(16, 16).unwrap();
+        let graph =
+            ComputeGraph::new(vec![GraphStage::new(KernelKind::Nearest, 16, 16).unwrap()]).unwrap();
+        let dispatches = vec![KernelDispatch::new(
+            0,
+            KernelKind::Nearest,
+            SlotRef { slot: 0, generation: 0 },
+            SlotRef { slot: 1, generation: 0 },
+            TileRect { x: 0, y: 0, width: 16, height: 16 },
+        )
+        .unwrap()];
+        let reference = ReferenceExecutor::new(1)
+            .execute(&source, &dispatches, &target)
+            .unwrap();
+
+        // Proxy device ignores requested Nearest kernel and runs Bicubic instead.
+        let proxy_exec = execute_bound(
+            &capabilities,
+            &accelerators,
+            &policy,
+            &graph,
+            tile,
+            &source,
+            &target,
+            &reference,
+            &AtomicBool::new(false),
+            |_engine, _k, pixels, w, h, scale| {
+                let wrong = simulated_device_resample(KernelKind::Bicubic, pixels, w, h, scale);
+                Ok((wrong, "CUDA (Proxy)".into()))
+            },
+        );
+        assert_eq!(proxy_exec["executed"], false);
+        assert_eq!(proxy_exec["engine"], "CPU");
+        assert!(
+            proxy_exec["error"]
+                .as_str()
+                .unwrap()
+                .contains("numerical verification"),
+            "{proxy_exec}"
+        );
+    }
+
+    #[test]
+    fn execute_bound_fails_over_from_unmeasured_npu_and_overbudget_engine() {
+        let graphics = if cfg!(windows) {
+            Engine::Gpu
+        } else {
+            Engine::Graphics
+        };
+        // Unmeasured NPU (vector_bytes == 0) alongside a measured GPU:
+        // execute_bound must skip the unmeasured NPU and execute on the GPU.
+        let accelerators = [
+            os_accelerator(OsKind::Npu, 0, (0, 0, 0), 0),
+            os_accelerator(OsKind::Gpu, 0, (256, 256, 1), 8u64 << 30),
+        ];
+        let capabilities = capability_scan(&accelerators);
+        let policy = standard_policy();
+        let source = ramp_gray8(8, 8);
+        let target = FrameSpec::new(FrameFormat::Gray8, 16, 16).unwrap();
+        let tile = TileShape::new(16, 16).unwrap();
+        let graph =
+            ComputeGraph::new(vec![GraphStage::new(KernelKind::Bilinear, 16, 16).unwrap()])
+                .unwrap();
+        let dispatches = vec![KernelDispatch::new(
+            0,
+            KernelKind::Bilinear,
+            SlotRef { slot: 0, generation: 0 },
+            SlotRef { slot: 1, generation: 0 },
+            TileRect { x: 0, y: 0, width: 16, height: 16 },
+        )
+        .unwrap()];
+        let reference = ReferenceExecutor::new(1)
+            .execute(&source, &dispatches, &target)
+            .unwrap();
+
+        let execution = execute_bound(
+            &capabilities,
+            &accelerators,
+            &policy,
+            &graph,
+            tile,
+            &source,
+            &target,
+            &reference,
+            &AtomicBool::new(false),
+            |binding, k, pixels, w, h, scale| {
+                assert_eq!(binding.engine(), graphics);
+                Ok((
+                    simulated_device_resample(k, pixels, w, h, scale),
+                    "CUDA (RTX)".into(),
+                ))
+            },
+        );
+        assert_eq!(execution["executed"], true);
+        assert_eq!(execution["verified"], true);
+        assert_eq!(execution["engine"], graphics.label());
+        assert_eq!(execution["backend"], "CUDA (RTX)");
+        let attempts = execution["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0]["engine"], Engine::Npu.label());
+        assert_eq!(attempts[0]["bound"], false);
+
+        // Over-budget GPU under Standard mode (device_bytes = 256 B -> 128 B
+        // ceiling, smaller than tile VRAM requirement): refuses cleanly without
+        // invoking the device and falls back to CPU reference.
+        let tiny_accels = [os_accelerator(OsKind::Gpu, 0, (256, 256, 1), 256)];
+        let tiny_caps = capability_scan(&tiny_accels);
+        let mut called = 0usize;
+        let refused = execute_bound(
+            &tiny_caps,
+            &tiny_accels,
+            &policy,
+            &graph,
+            tile,
+            &source,
+            &target,
+            &reference,
+            &AtomicBool::new(false),
+            |_e, _k, _p, _w, _h, _s| {
+                called += 1;
+                Ok((Vec::new(), "never".into()))
+            },
+        );
+        assert_eq!(called, 0);
+        assert_eq!(refused["executed"], false);
+        assert_eq!(refused["engine"], "CPU");
+        assert!(
+            refused["error"].as_str().unwrap().contains("ceiling")
+                || refused["error"].as_str().unwrap().contains("budget"),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn an_unmeasured_capability_leaves_the_job_on_the_cpu_reference() {
+        let graphics = if cfg!(windows) {
+            Engine::Gpu
+        } else {
+            Engine::Graphics
+        };
+        let accelerators = [os_accelerator(OsKind::Gpu, 0, (0, 0, 0), 0)];
+        let capabilities = capability_scan(&accelerators);
+        let policy = standard_policy();
+        let source = ramp_gray8(4, 4);
+        let target = FrameSpec::new(FrameFormat::Gray8, 8, 8).unwrap();
+        let graph =
+            ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 8, 8).unwrap()]).unwrap();
+        let tile = TileShape::new(8, 8).unwrap();
+        let dispatches = vec![KernelDispatch::new(
+            0,
+            KernelKind::Bicubic,
+            SlotRef { slot: 0, generation: 0 },
+            SlotRef { slot: 1, generation: 0 },
+            TileRect { x: 0, y: 0, width: 8, height: 8 },
+        )
+        .unwrap()];
+        let reference = ReferenceExecutor::new(1)
+            .execute(&source, &dispatches, &target)
+            .unwrap();
+
+        let mut calls = 0;
+        let execution = execute_bound(
+            &capabilities,
+            &accelerators,
+            &policy,
+            &graph,
+            tile,
+            &source,
+            &target,
+            &reference,
+            &AtomicBool::new(false),
+            |_engine, _k, _pixels, _width, _height, _scale| {
+                calls += 1;
+                Ok((Vec::new(), "never".into()))
+            },
+        );
+        // The refused binding names its error and the device never runs.
+        assert_eq!(calls, 0);
+        assert_eq!(execution["engine"], "CPU");
+        assert_eq!(execution["bound"], false);
+        assert_eq!(execution["executed"], false);
+        assert!(execution["error"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("workgroup limits were never measured")));
+        let attempts = execution["attempts"].as_array().unwrap();
+        assert!(attempts.iter().any(|a| a["engine"] == graphics.label()));
+    }
+
+    #[test]
+    fn a_machine_without_an_accelerator_stays_on_the_cpu_reference() {
+        let capabilities = capability_scan(&[]);
+        let policy = standard_policy();
+        let source = ramp_gray8(4, 4);
+        let target = FrameSpec::new(FrameFormat::Gray8, 8, 8).unwrap();
+        let graph =
+            ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 8, 8).unwrap()]).unwrap();
+        let tile = TileShape::new(8, 8).unwrap();
+        let dispatches = vec![KernelDispatch::new(
+            0,
+            KernelKind::Bicubic,
+            SlotRef { slot: 0, generation: 0 },
+            SlotRef { slot: 1, generation: 0 },
+            TileRect { x: 0, y: 0, width: 8, height: 8 },
+        )
+        .unwrap()];
+        let reference = ReferenceExecutor::new(1)
+            .execute(&source, &dispatches, &target)
+            .unwrap();
+
+        let execution = execute_bound(
+            &capabilities,
+            &[],
+            &policy,
+            &graph,
+            tile,
+            &source,
+            &target,
+            &reference,
+            &AtomicBool::new(false),
+            |_engine, _k, _pixels, _width, _height, _scale| Ok((Vec::new(), "never".into())),
+        );
+        assert_eq!(execution["engine"], "CPU");
+        assert_eq!(execution["bound"], false);
+        assert_eq!(execution["executed"], false);
+        assert_eq!(execution["verified"], true);
+    }
+
+    #[test]
+    fn pinned_tiles_retry_with_the_second_devices_own_share() {
+        let mut large = os_accelerator(OsKind::Gpu, 0, (1024, 1024, 64), 24 << 30);
+        large.dispatch_identity = Some("gpu:large".into());
+        let mut small = large.clone();
+        small.device_bytes = 8 << 30;
+        small.dispatch_identity = Some("gpu:small".into());
+        let mut unknown = large.clone();
+        unknown.dispatch_identity = Some("gpu:unknown".into());
+        unknown.workgroup = (0, 0, 0);
+        let policy = BudgetPolicy::new(
+            ResourceMode::Standard,
+            MemoryCapacity::new(32 << 30, 28 << 30, 32 << 30, 24 << 30, false),
+        );
+        let input = ramp_gray8(6, 4);
+        let target = FrameSpec::new(FrameFormat::Gray8, 12, 8).unwrap();
+        let tile = TileShape::new(5, 3).unwrap();
+        let graph =
+            ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 12, 8).unwrap()]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let output = ReferenceExecutor::new(2)
+            .execute_grid(
+                &input,
+                &target,
+                TileGrid::new(12, 8, tile),
+                KernelKind::Bicubic,
+                &cancel,
+            )
+            .unwrap();
+        for reversed in [false, true] {
+            let mut inventory = vec![unknown.clone(), large.clone(), small.clone()];
+            if reversed {
+                inventory.reverse();
+            }
+            for selection in ["auto", "gpu:small", "gpu:large", "cpu", "gpu:absent"] {
+                let mut capabilities = capability_scan(&inventory);
+                apply_selection(&mut capabilities, &inventory, selection);
+                let mut calls = Vec::new();
+                let result = execute_bound(
+                    &capabilities,
+                    &inventory,
+                    &policy,
+                    &graph,
+                    tile,
+                    &input,
+                    &target,
+                    &output,
+                    &cancel,
+                    |_, kernel, data, w, h, scale| {
+                        let id = disc_os_ffi::compute::JOB_DEVICE
+                            .with_borrow(Clone::clone)
+                            .unwrap();
+                        calls.push(id.clone());
+                        match id.as_str() {
+                            "gpu:large" => Err("device lost".into()),
+                            "gpu:small" => {
+                                Ok((simulated_device_resample(kernel, data, w, h, scale), id))
+                            }
+                            _ => panic!("unadmitted device {id}"),
+                        }
+                    },
+                );
+                if matches!(selection, "auto" | "gpu:small") {
+                    assert_eq!(result["device_id"], "gpu:small");
+                    assert_eq!(result["device_budget_bytes"], 4u64 << 30);
+                    assert_eq!(result["tile_range"]["count"], 9);
+                    assert_eq!(calls.iter().filter(|id| *id == "gpu:small").count(), 9);
+                    assert_eq!(
+                        calls.len(),
+                        9 + usize::from(!reversed && selection == "auto")
+                    );
+                } else {
+                    assert_eq!(result["executed"], false);
+                    assert_eq!(calls.len(), usize::from(selection == "gpu:large"));
+                }
+                assert!(disc_os_ffi::compute::JOB_DEVICE.with_borrow(Option::is_none));
+            }
+        }
+    }
+
+    #[test]
+    fn grid_is_addressable_at_large_offsets_and_cancellation_is_scoped() {
+        let grid = TileGrid::new(4096, 4096, TileShape::new(1, 1).unwrap());
+        assert_eq!(grid.count, 16_777_216);
+        assert_eq!(
+            grid.rect(grid.count - 1),
+            TileRect {
+                x: 4095,
+                y: 4095,
+                width: 1,
+                height: 1
+            }
+        );
+        let job = Job::begin(Some(53)).unwrap();
+        assert!(Job::begin(Some(53)).is_err());
+        assert!(Job::cancel(54).is_err());
+        operation(&serde_json::json!({"action":"cancel","job_id":53})).unwrap();
+        let target = FrameSpec::new(FrameFormat::Gray8, 4096, 4096).unwrap();
+        assert!(ReferenceExecutor::new(2)
+            .execute_grid(
+                &ramp_gray8(1, 1),
+                &target,
+                grid,
+                KernelKind::Nearest,
+                &job.cancel
+            )
+            .unwrap_err()
+            .contains("cancelled"));
+        drop(job);
+        let retry = Job::begin(Some(53)).unwrap();
+        assert!(check_cancel(&retry.cancel).is_ok());
+    }
+
+    #[test]
+    fn shared_neural_memory_and_independent_local_storage_are_not_interchangeable() {
+        let mut npu = os_accelerator(OsKind::Npu, 128, (0, 0, 0), 0);
+        npu.unified = true;
+        npu.backing = disc_os_ffi::accel::MemoryBacking::System;
+        let gpu = os_accelerator(OsKind::Gpu, 0, (1024, 1024, 64), 16 << 30);
+        for inventory in [[npu.clone(), gpu.clone()], [gpu, npu]] {
+            let policy = BudgetPolicy::new(
+                ResourceMode::Standard,
+                MemoryCapacity::new(32 << 30, 30 << 30, 16 << 30, 8 << 30, false),
+            );
+            let caps = capability_scan(&inventory);
+            assert_eq!(caps[1].pool, MemoryPool::Unified);
+            assert_eq!(
+                DispatchBudget::new(&policy, caps[1].pool).ceiling(),
+                16 << 30
+            );
+            assert_eq!(
+                DispatchBudget::new(&policy, caps[2].pool).ceiling(),
+                8 << 30
+            );
+        }
+        let dedicated = os_accelerator(OsKind::Npu, 128, (0, 0, 0), 8 << 30);
+        assert_eq!(capability_scan(&[dedicated])[1].device_bytes, 8 << 30);
     }
 
     // -----------------------------------------------------------------------

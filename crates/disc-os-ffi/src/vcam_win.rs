@@ -84,11 +84,11 @@ mod win_impl {
         fn UnmapViewOfFile(base: P) -> i32;
         fn CreateEventW(attrs: P, manual_reset: i32, init_state: i32, name: *const u16) -> P;
         fn SetEvent(handle: P) -> i32;
-        fn CloseHandle(handle: P) -> i32;
         fn LoadLibraryW(name: *const u16) -> P;
         fn GetProcAddress(module: P, proc_name: *const u8) -> P;
         fn FreeLibrary(module: P) -> i32;
     }
+    use crate::win_kernel::CloseHandle;
 
     type MfIsVirtualCameraTypeSupportedFn = unsafe extern "system" fn(i32, *mut i32) -> i32;
     type MfCreateVirtualCameraFn = unsafe extern "system" fn(

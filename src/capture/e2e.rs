@@ -539,7 +539,7 @@ fn run_basic(
     // The picture the capture took is presented through the viewport bridge,
     // so the crop the surface draws over it is measured on the real picture
     // and not on the source the picture was read from.
-    let mut bridge = crate::dazzle_viewport::ViewportBridge::new();
+    let mut bridge = crate::studio_viewport::ViewportBridge::new();
     if let Some(frame) = held.as_ref() {
         bridge.publish_capture(frame.clone());
     }

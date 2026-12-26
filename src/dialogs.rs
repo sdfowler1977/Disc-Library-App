@@ -612,20 +612,20 @@ impl App {
             _ => Page::Main,
         }
     }
-    /// Build the `dazzle_monitor_picker::MonitorLayout` from the enumerated displays
+    /// Build the `monitor_picker::MonitorLayout` from the enumerated displays
     /// using the live DPI framing setting.
-    fn cap_picker_layout(&self) -> crate::dazzle_monitor_picker::MonitorLayout {
-        let displays: Vec<crate::dazzle_monitor_picker::Display> = self
+    fn cap_picker_layout(&self) -> crate::monitor_picker::MonitorLayout {
+        let displays: Vec<crate::monitor_picker::Display> = self
             .cap_displays
             .iter()
             .map(|display| display.picker(self.cap_dpi_framing))
             .collect();
-        crate::dazzle_monitor_picker::MonitorLayout::measure(&displays)
+        crate::monitor_picker::MonitorLayout::measure(&displays)
     }
-    /// Synchronize `self.cap_picker` (`PickerState`) through `dazzle_monitor_picker`'s
+    /// Synchronize `self.cap_picker` (`PickerState`) through `monitor_picker`'s
     /// `select_focus`, `set_assist`, `set_crop`, and `reset_crop`.
     fn sync_cap_picker_state(&mut self) {
-        use crate::dazzle_monitor_picker as picker;
+        use crate::monitor_picker as picker;
         let layout = self.cap_picker_layout();
         let chosen: Vec<usize> = self
             .cap_picks
@@ -965,14 +965,14 @@ impl App {
         let top = ((ay.min(by) - base.scope.y).clamp(0, sh - 2)) & !1;
         let right = (((ax.max(bx) - base.scope.x).clamp(left + 2, sw)) + 1) & !1;
         let bottom = (((ay.max(by) - base.scope.y).clamp(top + 2, sh)) + 1) & !1;
-        let raw = crate::dazzle_monitor_picker::Crop {
+        let raw = crate::monitor_picker::Crop {
             left,
             top,
             right: right.min(sw).max(left + 2),
             bottom: bottom.min(sh).max(top + 2),
         };
         let layout = self.cap_picker_layout();
-        let placed = match crate::dazzle_monitor_picker::set_crop(&self.cap_picker, &layout, &raw) {
+        let placed = match crate::monitor_picker::set_crop(&self.cap_picker, &layout, &raw) {
             Ok(next) => {
                 self.cap_picker = next;
                 next.crop.unwrap_or(raw)
@@ -1053,14 +1053,14 @@ impl App {
                 _ => return,
             }
         }
-        let raw = crate::dazzle_monitor_picker::Crop {
+        let raw = crate::monitor_picker::Crop {
             left: x,
             top: y,
             right: x + w,
             bottom: y + h,
         };
         let layout = self.cap_picker_layout();
-        let placed = match crate::dazzle_monitor_picker::set_crop(&self.cap_picker, &layout, &raw) {
+        let placed = match crate::monitor_picker::set_crop(&self.cap_picker, &layout, &raw) {
             Ok(next) => {
                 self.cap_picker = next;
                 next.crop.unwrap_or(raw)
@@ -1175,13 +1175,13 @@ impl App {
     }
     /// Compute the scope-relative proposed region for a frame grabbed at
     /// `resolved.grab` inside `resolved.scope`, clamped through
-    /// `dazzle_monitor_picker::crop_overlay`.
+    /// `monitor_picker::crop_overlay`.
     fn propose_crop_for_frame(
         &self,
         resolved: &crate::capture_select::ResolvedCapture,
         frame: &crate::capture_select::GrabbedFrame,
-    ) -> R<(crate::dazzle_monitor_picker::Crop, crate::dazzle_monitor_picker::DecisionSource)> {
-        use crate::dazzle_monitor_picker as picker;
+    ) -> R<(crate::monitor_picker::Crop, crate::monitor_picker::DecisionSource)> {
+        use crate::monitor_picker as picker;
         let luma = frame.luma();
         let advisor = crate::capture_select::ContentAdvisor::new(&luma, frame.width as usize);
         let detect_state = picker::PickerState {
@@ -1204,7 +1204,7 @@ impl App {
         Ok((clamped, verified.source))
     }
     /// Measures the content region of the chosen source via
-    /// `dazzle_monitor_picker::apply_crop` and stores the scope-relative
+    /// `monitor_picker::apply_crop` and stores the scope-relative
     /// advisory proposal so "Use proposed" aligns accurately on multi-monitor
     /// virtual desktops.
     fn detect_cap_region(&mut self) {
@@ -1244,8 +1244,8 @@ impl App {
             Ok((proposed, source)) => {
                 self.cap_ai_text = crate::capture_select::format_region(&proposed);
                 let src_label = match source {
-                    crate::dazzle_monitor_picker::DecisionSource::Deterministic => "deterministic",
-                    crate::dazzle_monitor_picker::DecisionSource::Refined => "refined",
+                    crate::monitor_picker::DecisionSource::Deterministic => "deterministic",
+                    crate::monitor_picker::DecisionSource::Refined => "refined",
                 };
                 self.status = format!(
                     "Advisory proposal {} · {} · the measured crop stands on its own",
@@ -1673,7 +1673,7 @@ impl App {
             crate::settings_registry::SettingValue::Int(i64::from(effective_port)),
         );
         crate::engine_cli::save_runtime_settings(&self.studio_settings)?;
-        crate::accelerator::configure(
+        crate::accelerator::configure_from_settings(
             &accelerator.accelerator,
             accelerator.accelerator_tile,
             accelerator.accelerator_halo,
@@ -1719,6 +1719,9 @@ impl App {
         self.focus = usize::MAX;
         if self.locked(key) {
             return Err("Settings unlock when all jobs finish or stop.".into());
+        }
+        if let Some(action) = key.strip_prefix("guided:") {
+            return self.guided_action(action);
         }
         if let Some(res) = self.handle_settings_studio_json_action(key) {
             return res;
@@ -2054,12 +2057,13 @@ impl App {
                 );
             }
             "capmode:basic" => {
+                self.capture_details = false;
                 self.edit.extra.capture_mode = "basic".into();
                 self.studio_settings.set_mode(crate::settings_registry::Mode::Basic);
                 self.capture_studio
-                    .set_mode(crate::dazzle_capture_studio_widgets::ProductMode::Basic);
+                    .set_mode(crate::capture_studio_widgets::ProductMode::Basic);
                 self.stream_deck
-                    .set_mode(crate::dazzle_capture_studio_widgets::ProductMode::Basic);
+                    .set_mode(crate::capture_studio_widgets::ProductMode::Basic);
                 let _ = crate::engine_cli::save_runtime_settings(&self.studio_settings);
                 let _ = self.mcp.studio_set_mode("basic");
                 self.refresh_settings_validation();
@@ -2070,9 +2074,9 @@ impl App {
                 self.edit.extra.capture_mode = "professional".into();
                 self.studio_settings.set_mode(crate::settings_registry::Mode::Professional);
                 self.capture_studio
-                    .set_mode(crate::dazzle_capture_studio_widgets::ProductMode::Professional);
+                    .set_mode(crate::capture_studio_widgets::ProductMode::Professional);
                 self.stream_deck
-                    .set_mode(crate::dazzle_capture_studio_widgets::ProductMode::Professional);
+                    .set_mode(crate::capture_studio_widgets::ProductMode::Professional);
                 let _ = crate::engine_cli::save_runtime_settings(&self.studio_settings);
                 let _ = self.mcp.studio_set_mode("professional");
                 self.refresh_settings_validation();
@@ -2084,7 +2088,9 @@ impl App {
                 self.status = "Professional Mode active — full multi-pane studio workspace (Hybrid MP4 default).".into();
             }
             "capautorec" => {
-                self.edit.extra.capture_auto_record = !self.edit.extra.capture_auto_record;
+                let next = !self.studio_settings.get_bool("studio.auto_record_when_streaming").unwrap_or(false);
+                self.apply_studio_json_setting("studio.auto_record_when_streaming", if next { "true" } else { "false" })?;
+                self.edit.extra.capture_auto_record = next;
             }
             "aifx" => self.edit.extra.ai_assist = !self.edit.extra.ai_assist,
             "cap_camfx" => {
@@ -2142,7 +2148,7 @@ impl App {
                 self.cap_src_page = 0;
                 self.refresh_cap_picker();
             }
-            // The monitor picker bound to `dazzle_monitor_picker`: displays, pagination,
+            // The monitor picker bound to `monitor_picker`: displays, pagination,
             // windows, manual/AI crop, DPI framing and region mode.
             k if k.starts_with("cap_mon:") => {
                 let prev_picks = self.cap_picks.clone();
@@ -2257,7 +2263,7 @@ impl App {
                 }
             }
             "cap_region_clear" => {
-                self.cap_picker = crate::dazzle_monitor_picker::reset_crop(&self.cap_picker);
+                self.cap_picker = crate::monitor_picker::reset_crop(&self.cap_picker);
                 self.cap_region_text.clear();
                 self.cap_editing.clear();
                 if self.try_apply_cap_selection().is_ok() {
@@ -2267,7 +2273,7 @@ impl App {
             "cap_crop_apply" => {
                 let text = self.cap_region_text.trim().to_owned();
                 if text.is_empty() {
-                    self.cap_picker = crate::dazzle_monitor_picker::reset_crop(&self.cap_picker);
+                    self.cap_picker = crate::monitor_picker::reset_crop(&self.cap_picker);
                     if let Err(e) = self.try_apply_cap_selection() {
                         self.status = e;
                     } else {
@@ -2291,7 +2297,7 @@ impl App {
                                         self.cap_region_text =
                                             crate::capture_select::format_region(&placed);
                                         let layout = self.cap_picker_layout();
-                                        if let Ok(next) = crate::dazzle_monitor_picker::set_crop(
+                                        if let Ok(next) = crate::monitor_picker::set_crop(
                                             &self.cap_picker,
                                             &layout,
                                             &placed,
@@ -2323,13 +2329,13 @@ impl App {
                     crate::capture_select::parse_region(self.cap_ai_text.trim())
                 {
                     let layout = self.cap_picker_layout();
-                    let raw = crate::dazzle_monitor_picker::Crop {
+                    let raw = crate::monitor_picker::Crop {
                         left: x,
                         top: y,
                         right: x.saturating_add(w as i32),
                         bottom: y.saturating_add(h as i32),
                     };
-                    let placed = match crate::dazzle_monitor_picker::set_crop(
+                    let placed = match crate::monitor_picker::set_crop(
                         &self.cap_picker,
                         &layout,
                         &raw,
@@ -2381,7 +2387,7 @@ impl App {
                 let prev_mode = self.cap_region_mode;
                 let prev_picker = self.cap_picker;
                 let next_assist = !self.cap_picker.assist;
-                if let Ok(next) = crate::dazzle_monitor_picker::set_assist(
+                if let Ok(next) = crate::monitor_picker::set_assist(
                     &self.cap_picker,
                     next_assist,
                     self.cap_picker.max_shrink_percent,
@@ -2427,7 +2433,7 @@ impl App {
                 } else {
                     current.saturating_add(5).min(max_share)
                 };
-                match crate::dazzle_monitor_picker::set_assist(
+                match crate::monitor_picker::set_assist(
                     &self.cap_picker,
                     self.cap_picker.assist,
                     next_share,
@@ -2521,6 +2527,13 @@ impl App {
                     }
                 } else {
                     self.pro_confirm_stop_record = false;
+                    if self.is_professional() && self.automation_selected() {
+                        if !self.studio_settings.get_bool("capture.auto_grab").unwrap_or(false) {
+                            self.try_apply_cap_selection()?;
+                        }
+                        return self.start_real_engine_capture(
+                            crate::screen_capture::engine::EngineMode::Studio, "Studio");
+                    }
                     // Validate and persist the picker's selection and region
                     // upfront so an out-of-bounds crop is refused before any
                     // output path or settings store is touched.
@@ -2590,7 +2603,7 @@ impl App {
                             if !self.capture_studio.recording() {
                                 let _ = self.capture_studio.start_recording();
                             }
-                            crate::dazzle_capture_studio_widgets::sync_tallies(
+                            crate::capture_studio_widgets::sync_tallies(
                                 &self.capture_studio,
                                 &mut self.stream_deck,
                             );
@@ -2651,11 +2664,11 @@ impl App {
             // and persisted state.
             "cs_mode" | "pad_mode" => {
                 let next = match self.capture_studio.mode() {
-                    crate::dazzle_capture_studio_widgets::ProductMode::Basic => {
-                        crate::dazzle_capture_studio_widgets::ProductMode::Professional
+                    crate::capture_studio_widgets::ProductMode::Basic => {
+                        crate::capture_studio_widgets::ProductMode::Professional
                     }
-                    crate::dazzle_capture_studio_widgets::ProductMode::Professional => {
-                        crate::dazzle_capture_studio_widgets::ProductMode::Basic
+                    crate::capture_studio_widgets::ProductMode::Professional => {
+                        crate::capture_studio_widgets::ProductMode::Basic
                     }
                 };
                 self.capture_studio.set_mode(next);
@@ -2678,27 +2691,27 @@ impl App {
             }
             "cs_rescan" => {
                 self.cap_sources = crate::capture::list_sources();
-                let mut discovered: Vec<crate::dazzle_capture_studio_widgets::SourceEntry> = self
+                let mut discovered: Vec<crate::capture_studio_widgets::SourceEntry> = self
                     .cap_sources
                     .iter()
-                    .map(|source| crate::dazzle_capture_studio_widgets::SourceEntry {
-                        kind: crate::dazzle_capture_studio_widgets::SourceKind::parse(
+                    .map(|source| crate::capture_studio_widgets::SourceEntry {
+                        kind: crate::capture_studio_widgets::SourceKind::parse(
                             source.id.split(':').next().unwrap_or(""),
                         )
-                        .unwrap_or(crate::dazzle_capture_studio_widgets::SourceKind::Screen),
+                        .unwrap_or(crate::capture_studio_widgets::SourceKind::Screen),
                         name: source.label.clone(),
                     })
                     .collect();
-                if !discovered.iter().any(|s| s.kind == crate::dazzle_capture_studio_widgets::SourceKind::Color) {
-                    discovered.push(crate::dazzle_capture_studio_widgets::SourceEntry {
-                        kind: crate::dazzle_capture_studio_widgets::SourceKind::Color,
+                if !discovered.iter().any(|s| s.kind == crate::capture_studio_widgets::SourceKind::Color) {
+                    discovered.push(crate::capture_studio_widgets::SourceEntry {
+                        kind: crate::capture_studio_widgets::SourceKind::Color,
                         name: "Color".into(),
                     });
                 }
                 match self.capture_studio.rescan_sources(discovered) {
                     Ok(()) => {
                         let count = self.capture_studio.source_count();
-                        if count > 0 && self.capture_studio.mode() == crate::dazzle_capture_studio_widgets::ProductMode::Professional {
+                        if count > 0 && self.capture_studio.mode() == crate::capture_studio_widgets::ProductMode::Professional {
                             let _ = self
                                 .capture_studio
                                 .select_source(self.cap_idx.min(count - 1));
@@ -2762,6 +2775,9 @@ impl App {
                     }
                 } else {
                     self.pro_confirm_stop_record = false;
+                    if !self.is_professional() && !self.capture_details {
+                        return self.guided_action("record");
+                    }
                     if let Err(e) = self.start_real_studio_capture() {
                         self.status = format!("Capture error: {e}");
                     }
@@ -2791,7 +2807,7 @@ impl App {
             }
             k if k.starts_with("cs_codec:") => {
                 let name = &k["cs_codec:".len()..];
-                match crate::dazzle_capture_studio_widgets::VideoCodec::parse(name) {
+                match crate::capture_studio_widgets::VideoCodec::parse(name) {
                     Some(codec) => match self.capture_studio.set_codec(codec) {
                         Ok(()) => {
                             self.edit.extra.capture_codec = codec.label().into();
@@ -2808,7 +2824,7 @@ impl App {
             }
             k if k.starts_with("cs_transition:") => {
                 let name = &k["cs_transition:".len()..];
-                match crate::dazzle_capture_studio_widgets::SceneTransition::parse(name) {
+                match crate::capture_studio_widgets::SceneTransition::parse(name) {
                     Some(transition) => match self.capture_studio.set_transition(transition) {
                         Ok(()) => {
                             let _ = self.studio_settings.set_user(
@@ -2845,11 +2861,11 @@ impl App {
                 self.pad_selected_key = (self.pad_selected_key + 1) % count;
             }
             "pad_cmd_prev" => {
-                let count = crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS.len();
+                let count = crate::capture_studio_widgets::PAD_KEY_COMMANDS.len();
                 self.pad_cmd_idx = (self.pad_cmd_idx + count - 1) % count;
             }
             "pad_cmd_next" => {
-                let count = crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS.len();
+                let count = crate::capture_studio_widgets::PAD_KEY_COMMANDS.len();
                 self.pad_cmd_idx = (self.pad_cmd_idx + 1) % count;
             }
             "pad_assign" => {
@@ -2858,12 +2874,12 @@ impl App {
                     self.status = "Macro pad holds no keys.".into();
                 } else {
                     let index = self.pad_selected_key.min(count - 1);
-                    let cmds = crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS;
+                    let cmds = crate::capture_studio_widgets::PAD_KEY_COMMANDS;
                     let cmd = cmds[self.pad_cmd_idx % cmds.len()];
                     let label = Self::pad_command_label(cmd);
                     match self.stream_deck.assign(index, label, cmd) {
                         Ok(()) => {
-                            crate::dazzle_capture_studio_widgets::sync_tallies(
+                            crate::capture_studio_widgets::sync_tallies(
                                 &self.capture_studio,
                                 &mut self.stream_deck,
                             );
@@ -2906,7 +2922,7 @@ impl App {
             "pad_run_playbook" => {
                 self.stream_deck.sync_playbooks(&self.mcp.studio_playbooks());
                 match self.stream_deck.run_command("run_playbook", None) {
-                    Ok(crate::dazzle_capture_studio_widgets::PadCommandOutcome::PlaybookRun {
+                    Ok(crate::capture_studio_widgets::PadCommandOutcome::PlaybookRun {
                         receipt,
                     }) => {
                         self.run_real_playbook(&receipt.name);
@@ -2952,22 +2968,22 @@ impl App {
                             self.pad_selected_key = index;
                         }
                         match self.stream_deck.press(index) {
-                            Ok(crate::dazzle_capture_studio_widgets::PadCommandOutcome::CommandForwarded {
+                            Ok(crate::capture_studio_widgets::PadCommandOutcome::CommandForwarded {
                                 command,
                             }) => {
                                 self.execute_forwarded_pad_command(&command);
                             }
-                            Ok(crate::dazzle_capture_studio_widgets::PadCommandOutcome::ClipSaved {
+                            Ok(crate::capture_studio_widgets::PadCommandOutcome::ClipSaved {
                                 receipt,
                             }) => {
                                 self.save_real_replay_clip(receipt.requested_seconds);
                             }
-                            Ok(crate::dazzle_capture_studio_widgets::PadCommandOutcome::PlaybookRun {
+                            Ok(crate::capture_studio_widgets::PadCommandOutcome::PlaybookRun {
                                 receipt,
                             }) => {
                                 self.run_real_playbook(&receipt.name);
                             }
-                            Ok(crate::dazzle_capture_studio_widgets::PadCommandOutcome::PlaybookSelected {
+                            Ok(crate::capture_studio_widgets::PadCommandOutcome::PlaybookSelected {
                                 name,
                             }) => {
                                 self.persist_capture_studio_widgets();
@@ -2983,7 +2999,7 @@ impl App {
                     }
                     Err(_) => self.status = "The macro pad holds no key at that position.".into(),
                 }
-                crate::dazzle_capture_studio_widgets::sync_tallies(
+                crate::capture_studio_widgets::sync_tallies(
                     &self.capture_studio,
                     &mut self.stream_deck,
                 );
@@ -3582,14 +3598,15 @@ impl App {
         if !self.capture_studio.recording() {
             let _ = self.capture_studio.start_recording();
         }
-        crate::dazzle_capture_studio_widgets::sync_tallies(
+        crate::capture_studio_widgets::sync_tallies(
             &self.capture_studio,
             &mut self.stream_deck,
         );
-        self.status = format!(
-            "{mode_label} capture running ({} at {} fps, {} kbps).",
-            settings.studio.video_codec, settings.studio.fps, settings.studio.video_bitrate_kbps
-        );
+        self.status = if settings.automation.start {
+            "Waiting for playback or sound.".into()
+        } else {
+            format!("{mode_label} capture starting.")
+        };
         Ok(())
     }
 
@@ -3627,7 +3644,7 @@ impl App {
             if self.capture_studio.recording() {
                 let _ = self.capture_studio.stop_recording();
             }
-            crate::dazzle_capture_studio_widgets::sync_tallies(
+            crate::capture_studio_widgets::sync_tallies(
                 &self.capture_studio,
                 &mut self.stream_deck,
             );
@@ -3662,12 +3679,12 @@ impl App {
                     );
                 }
                 Err(e) => {
-                    self.status = format!("Capture error: {e}");
+                    self.status = self.recording_error(&e);
                 }
             }
         } else if self.capture_studio.recording() {
             let _ = self.capture_studio.stop_recording();
-            crate::dazzle_capture_studio_widgets::sync_tallies(
+            crate::capture_studio_widgets::sync_tallies(
                 &self.capture_studio,
                 &mut self.stream_deck,
             );
@@ -3694,7 +3711,7 @@ impl App {
                 if !self.capture_studio.streaming() {
                     let _ = self.capture_studio.start_streaming();
                 }
-                crate::dazzle_capture_studio_widgets::sync_tallies(
+                crate::capture_studio_widgets::sync_tallies(
                     &self.capture_studio,
                     &mut self.stream_deck,
                 );
@@ -3713,7 +3730,7 @@ impl App {
                 if self.capture_studio.streaming() {
                     let _ = self.capture_studio.stop_streaming();
                 }
-                crate::dazzle_capture_studio_widgets::sync_tallies(
+                crate::capture_studio_widgets::sync_tallies(
                     &self.capture_studio,
                     &mut self.stream_deck,
                 );
@@ -3724,7 +3741,7 @@ impl App {
                 if self.capture_studio.streaming() {
                     let _ = self.capture_studio.stop_streaming();
                 }
-                crate::dazzle_capture_studio_widgets::sync_tallies(
+                crate::capture_studio_widgets::sync_tallies(
                     &self.capture_studio,
                     &mut self.stream_deck,
                 );
@@ -3748,7 +3765,7 @@ impl App {
                 let packet_count = val["packet_count"].as_u64().unwrap_or(0);
                 let byte_count = val["byte_count"].as_u64().unwrap_or(0);
                 let retention_grown = val["retention_grown"].as_bool().unwrap_or(false);
-                let receipt = crate::dazzle_capture_studio_widgets::ClipReceipt {
+                let receipt = crate::capture_studio_widgets::ClipReceipt {
                     requested_seconds: window_seconds,
                     retention_grown,
                     packet_count,
@@ -3810,24 +3827,24 @@ impl App {
             }
             "select_codec" => {
                 let next = match self.capture_studio.codec() {
-                    crate::dazzle_capture_studio_widgets::VideoCodec::H264 => "cs_codec:hevc",
-                    crate::dazzle_capture_studio_widgets::VideoCodec::Hevc => "cs_codec:av1",
-                    crate::dazzle_capture_studio_widgets::VideoCodec::Av1 => "cs_codec:h264",
+                    crate::capture_studio_widgets::VideoCodec::H264 => "cs_codec:hevc",
+                    crate::capture_studio_widgets::VideoCodec::Hevc => "cs_codec:av1",
+                    crate::capture_studio_widgets::VideoCodec::Av1 => "cs_codec:h264",
                 };
                 let _ = self.action(next);
             }
             "select_transition" => {
                 let next = match self.capture_studio.transition() {
-                    crate::dazzle_capture_studio_widgets::SceneTransition::Cut => {
+                    crate::capture_studio_widgets::SceneTransition::Cut => {
                         "cs_transition:fade"
                     }
-                    crate::dazzle_capture_studio_widgets::SceneTransition::Fade => {
+                    crate::capture_studio_widgets::SceneTransition::Fade => {
                         "cs_transition:swipe"
                     }
-                    crate::dazzle_capture_studio_widgets::SceneTransition::Swipe => {
+                    crate::capture_studio_widgets::SceneTransition::Swipe => {
                         "cs_transition:luma_wipe"
                     }
-                    crate::dazzle_capture_studio_widgets::SceneTransition::LumaWipe => {
+                    crate::capture_studio_widgets::SceneTransition::LumaWipe => {
                         "cs_transition:cut"
                     }
                 };

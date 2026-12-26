@@ -1,7 +1,8 @@
 //! DirectML graph construction for the tile convolution and spatial shuffle.
 //! The caller owns command recording, resource binding, and readback.
 
-use super::interpolation::phase_weights;
+use super::interpolation::{kernel_phase_weights, kernel_radius};
+use super::ResampleKernel;
 use core::ffi::{c_char, c_void};
 use core::ptr::{null, null_mut};
 
@@ -223,15 +224,25 @@ fn tensor(sizes: &[u32; 4]) -> Result<BufferTensor, String> {
     })
 }
 
-/// Compiles denoise with a fused ReLU or signed bicubic phases followed by spatial shuffle.
-/// `d3d_device` must be a live ID3D12Device on the selected adapter.
-pub(super) fn compile(
+/// Compiles a 2× spatial resampling graph for the requested filter kernel
+/// (Nearest, Bilinear, Bicubic, or Lanczos3) followed by DepthToSpace(2).
+pub(super) fn compile_kernel(
     d3d_device: Raw,
     width: u32,
     height: u32,
     scale: u32,
+    resample_kernel: ResampleKernel,
 ) -> Result<CompiledGraph, String> {
-    compile_inner(d3d_device, width, height, 1, scale * scale, scale, false)
+    compile_inner(
+        d3d_device,
+        width,
+        height,
+        1,
+        scale * scale,
+        scale,
+        false,
+        resample_kernel,
+    )
 }
 
 pub(super) fn compile_convolution(
@@ -249,6 +260,7 @@ pub(super) fn compile_convolution(
         output_channels,
         1,
         true,
+        ResampleKernel::Bicubic,
     )
 }
 
@@ -260,6 +272,7 @@ fn compile_inner(
     output_channels: u32,
     scale: u32,
     learned: bool,
+    resample_kernel: ResampleKernel,
 ) -> Result<CompiledGraph, String> {
     if d3d_device.is_null()
         || width == 0
@@ -274,7 +287,11 @@ fn compile_inner(
     let out_height = height.checked_mul(scale).ok_or("output height overflow")?;
     let channels = output_channels;
     let input_shape = [1, input_channels, height, width];
-    let kernel = if !learned && scale == 2 { 5 } else { 3 };
+    let kernel = if !learned && scale == 2 {
+        (kernel_radius(resample_kernel) * 2 + 1) as u32
+    } else {
+        3
+    };
     let filter_shape = [channels, input_channels, kernel, kernel];
     let conv_shape = [1, channels, height, width];
     let output_shape = [1, if learned { channels } else { 1 }, out_height, out_width];
@@ -528,8 +545,8 @@ fn compile_inner(
         for phase in 0..channels {
             let x = phase % scale;
             let y = phase / scale;
-            let horizontal = phase_weights(x, scale);
-            let vertical = phase_weights(y, scale);
+            let horizontal = kernel_phase_weights(resample_kernel, x, scale);
+            let vertical = kernel_phase_weights(resample_kernel, y, scale);
             for row in vertical {
                 for &col in &horizontal {
                     filters.push(super::half::to_f16(row * col));
