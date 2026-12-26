@@ -129,6 +129,7 @@ impl App {
             if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
                 crate::engine_cli::validate_operation_defaults(key, raw)?;
             }
+            crate::engine_cli::validate_dotted_operation_setting(key, &parsed)?;
             if changing_encode_device
                 && !matches!(raw, "cpu" | "auto")
                 && crate::settings_registry::is_valid_compute_device_id(raw)
@@ -1029,6 +1030,7 @@ impl App {
                     | crate::settings_registry::Rule::Port
                     | crate::settings_registry::Rule::Fraction
                     | crate::settings_registry::Rule::SoundLevel
+                    | crate::settings_registry::Rule::SilenceThresholdDb
                     | crate::settings_registry::Rule::DisplayDpi
                     | crate::settings_registry::Rule::PixelExtent { .. }
                     | crate::settings_registry::Rule::AudioBitrate
@@ -1454,7 +1456,7 @@ impl App {
                         | crate::settings_registry::Rule::NonNegativeU32 => 0,
                         _ => i64::MIN / 2,
                     };
-                    let next = if inc {
+                    let mut next = if inc {
                         let next = n.saturating_add(step);
                         if matches!(
                             rule,
@@ -1470,6 +1472,9 @@ impl App {
                     } else {
                         (n - step).max(floor)
                     };
+                    if setting_key == "audio_track_splitter.padding_ms" {
+                        next = next.clamp(0, 10_000);
+                    }
                     next.to_string()
                 }
                 (
@@ -1477,14 +1482,20 @@ impl App {
                     rule,
                     crate::settings_registry::SettingValue::Float(f),
                 ) => {
-                    let step = match rule {
-                        crate::settings_registry::Rule::Fraction => 0.05,
-                        crate::settings_registry::Rule::DisplayDpi => 24.0,
-                        _ => 1.0,
+                    let step = if setting_key == "audio_track_splitter.min_silence_seconds" {
+                        if f < 2.0 { 0.1 } else { 0.5 }
+                    } else {
+                        match rule {
+                            crate::settings_registry::Rule::Fraction => 0.05,
+                            crate::settings_registry::Rule::DisplayDpi => 24.0,
+                            _ => 1.0,
+                        }
                     };
                     let mut next = if inc { f + step } else { f - step };
                     if rule == crate::settings_registry::Rule::SoundLevel {
                         next = next.clamp(-70.0, 0.0);
+                    } else if rule == crate::settings_registry::Rule::SilenceThresholdDb {
+                        next = next.clamp(-120.0, 0.0);
                     } else if rule == crate::settings_registry::Rule::Fraction {
                         next = next.clamp(0.0, 1.0);
                     } else if rule == crate::settings_registry::Rule::DisplayDpi {
@@ -1497,6 +1508,11 @@ impl App {
                         next = next.clamp(0.0, 250.0);
                     } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
                         next = 0.5;
+                    }
+                    if setting_key == "audio_track_splitter.silence_threshold_db" {
+                        next = next.clamp(-120.0, 0.0);
+                    } else if setting_key == "audio_track_splitter.min_silence_seconds" {
+                        next = next.clamp(0.1, 30.0);
                     }
                     format!("{next:.2}")
                 }
