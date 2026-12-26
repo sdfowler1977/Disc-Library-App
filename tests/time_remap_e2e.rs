@@ -1040,10 +1040,23 @@ fn audio_curve_retimes_real_samples_without_a_video_track() {
         (decoded.frames(), decoded.channels, decoded.sample_rate),
         (14_884, 2, 48_000)
     );
+    // Default pitch-preserving mode produces non-silent stereo audio of exact length.
+    let energy: f64 = decoded.samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    assert!(energy > 1.0, "pitch-preserving retimed audio lost energy");
+
+    // Explicit `audio_mode: "resample"` preserves exact varispeed sample mapping.
+    let resampled_path = work.file("resampled.wav");
+    let resample_receipt = work.cli(
+        "time_remap",
+        json!({"source_path":source, "output":resampled_path,
+        "speed_points":points,"format":"wav","audio_mode":"resample"}),
+    );
+    assert_eq!(resample_receipt["frames"], 14_884);
+    let resampled = audio_mastering::read_wave(&resampled_path).unwrap();
     for (out_frame, in_frame) in [(0, 0), (4500, 3000), (8500, 5000)] {
         for channel in 0..2 {
             assert!(
-                (decoded.samples[out_frame * 2 + channel]
+                (resampled.samples[out_frame * 2 + channel]
                     - original.samples[in_frame * 2 + channel])
                     .abs()
                     < 0.0001
@@ -1136,7 +1149,26 @@ fn strict_validation_refuses_before_writing_any_file() {
     case(json!({"unknown": 1}), "Unknown time_remap field");
     case(json!({"media": "yes"}), "Invalid media");
     case(json!({"bitrate_kbps": -1}), "Invalid bitrate_kbps");
-    case(json!({"format": "wav"}), "requires MP4");
+    case(json!({"format": "wav"}), "requires a video container");
+    case(
+        json!({"bitrate_kbps": 4000, "max_bitrate_kbps": 2000}),
+        "max_bitrate_kbps",
+    );
+    case(json!({"rate_control": "magic"}), "Unknown rate_control");
+    case(json!({"video_codec": "bogus"}), "Unknown video_codec");
+    case(json!({"audio_codec": "bogus"}), "Unknown audio_codec");
+    case(json!({"audio_mode": "bogus"}), "Unknown audio_mode");
+    case(json!({"direction": "sideways"}), "Unknown direction");
+    case(json!({"ramp_shape": "zigzag"}), "Unknown ramp_shape");
+    case(json!({"bit_depth": 9}), "Invalid bit_depth");
+    case(json!({"chroma": "411"}), "Unknown chroma");
+    case(json!({"qp": 99}), "Invalid qp");
+    case(json!({"crf": 60.0}), "Invalid crf");
+    case(json!({"passes": 3}), "Invalid passes");
+    case(json!({"accelerator": "quantum"}), "Unknown accelerator");
+    case(json!({"audio_resync": "guess"}), "Unknown audio_resync");
+    case(json!({"video_codec": "v210"}), "requires MOV");
+    case(json!({"video_codec": "vp8"}), "requires WebM");
     case(
         json!({"speed_points": []}),
         "speed_points must not be empty",
@@ -1171,7 +1203,7 @@ fn strict_validation_refuses_before_writing_any_file() {
     // A fresh output path with an unsupported suffix is refused.
     case(
         json!({"output": work.file("bad-suffix.xyz")}),
-        "Output requires a .mp4 path",
+        "Unsupported video output",
     );
 
     // Missing and conflicting paths. The two collision cases name paths that
@@ -1233,7 +1265,7 @@ fn strict_validation_refuses_before_writing_any_file() {
         malformed.contains("Expected a JSON object"),
         "{malformed} (refusal #{refused})"
     );
-    assert_eq!(refused, 31, "every refusal case ran");
+    assert_eq!(refused, 47, "every refusal case ran");
     let duplicate = work.cli_fail("time_remap", r#"{"speed":1,"speed":2}"#);
     assert!(
         duplicate.to_lowercase().contains("duplicate"),
@@ -1408,4 +1440,503 @@ fn wave(path: &Path, phase: usize) {
         bytes.extend_from_slice(&(-value).to_le_bytes());
     }
     fs::write(path, bytes).unwrap();
+}
+
+fn tone_wave(path: &Path, freq_hz: f64, frames: usize) {
+    let rate = 48_000u32;
+    let mut samples = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let s = (2.0 * std::f64::consts::PI * freq_hz * i as f64 / f64::from(rate)).sin() as f32 * 0.4;
+        samples.push(s);
+        samples.push(s);
+    }
+    let track = Soundtrack::new(rate, 2, samples);
+    audio_mastering::write_wave(path, &track, audio_mastering::WaveFormat::Float32).unwrap();
+}
+
+fn spectral_strength(samples: &[f32], channels: usize, freq_hz: f64, rate: f64) -> f64 {
+    let n = samples.len() / channels.max(1);
+    let mut real = 0.0f64;
+    let mut imag = 0.0f64;
+    for i in 0..n {
+        let s = f64::from(samples[i * channels]);
+        let angle = 2.0 * std::f64::consts::PI * freq_hz * i as f64 / rate;
+        real += s * angle.cos();
+        imag -= s * angle.sin();
+    }
+    real.hypot(imag) / (n.max(1) as f64)
+}
+
+#[test]
+fn multi_container_and_multitrack_audio_export_round_trips() {
+    let work = Work::new("multi-container");
+    let source = work.file("six-track.mp4");
+    let mut clip = synth_clip(64, 32, 8, (25, 1), 48_000, 2, 15_360, 0);
+    clip.audio[0].name = "Track 1".into();
+    clip.audio[0].language = *b"eng";
+    for (idx, lang) in [b"fra", b"deu", b"spa", b"ita", b"jpn"].iter().enumerate() {
+        let mut tr = clip.audio[0].clone();
+        tr.name = format!("Track {}", idx + 2);
+        tr.language = **lang;
+        clip.audio.push(tr);
+    }
+    footage::write(&source, &clip, 800).unwrap();
+
+    // 1. QuickTime MOV with PCM audio preserving all 6 audio tracks
+    let mov_out = work.file("out.mov");
+    let r_mov = work.cli(
+        "time_remap",
+        json!({"source": source, "output": mov_out, "speed": 1.5, "audio_codec": "pcm", "audio_bit_depth": 24}),
+    );
+    assert_receipt_shape(&r_mov);
+    assert_eq!(r_mov["video_frames"], 12);
+    assert_eq!(r_mov["audio_tracks"], 6);
+    let mov_bytes = fs::read(&mov_out).unwrap();
+    assert_eq!(&mov_bytes[4..12], b"ftypqt  ");
+    assert!(mov_bytes.windows(4).any(|w| w == b"in24"));
+    let mov_dec = footage::read(&mov_out).unwrap();
+    assert_eq!(mov_dec.frames.len(), 12);
+    assert_eq!(mov_dec.audio.len(), 6);
+
+    // 2. Matroska MKV with FLAC audio preserving all 6 audio tracks + zero provenance
+    let mkv_out = work.file("out.mkv");
+    let r_mkv = work.cli(
+        "time_remap",
+        json!({"source": source, "output": mkv_out, "speed": 1.5, "audio_codec": "flac"}),
+    );
+    assert_eq!(r_mkv["video_frames"], 12);
+    assert_eq!(r_mkv["audio_tracks"], 6);
+    let mkv_bytes = fs::read(&mkv_out).unwrap();
+    assert_eq!(&mkv_bytes[..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+    assert!(mkv_bytes.windows(6).any(|w| w == b"A_FLAC"));
+    let mkv_dec = footage::read(&mkv_out).unwrap();
+    assert_eq!(mkv_dec.frames.len(), 12);
+    assert_eq!(mkv_dec.audio.len(), 6);
+
+    // 3. WebM (VP8 + Vorbis)
+    let webm_out = work.file("out.webm");
+    let r_webm = work.cli(
+        "time_remap",
+        json!({"source": source, "output": webm_out, "speed": 1.5}),
+    );
+    assert_eq!(r_webm["video_frames"], 12);
+    let webm_bytes = fs::read(&webm_out).unwrap();
+    assert_eq!(&webm_bytes[..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+    assert!(webm_bytes.windows(4).any(|w| w == b"webm"));
+    assert!(webm_bytes.windows(5).any(|w| w == b"V_VP8"));
+    assert!(webm_bytes.windows(8).any(|w| w == b"A_VORBIS"));
+
+    // 4. AVI (H.264 + 6-track PCM)
+    let avi_out = work.file("out.avi");
+    let r_avi = work.cli(
+        "time_remap",
+        json!({"source": source, "output": avi_out, "speed": 1.5}),
+    );
+    assert_eq!(r_avi["video_frames"], 12);
+    assert_eq!(r_avi["audio_tracks"], 6);
+    let avi_dec = footage::read(&avi_out).unwrap();
+    assert_eq!(avi_dec.frames.len(), 12);
+    assert_eq!(avi_dec.audio.len(), 6);
+
+    // 5. MPEG-TS and FLV
+    let ts_out = work.file("out.ts");
+    let r_ts = work.cli(
+        "time_remap",
+        json!({"source": source, "output": ts_out, "speed": 1.5}),
+    );
+    assert_eq!(r_ts["video_frames"], 12);
+    let ts_bytes = fs::read(&ts_out).unwrap();
+    assert!(ts_bytes.len() >= 188 && ts_bytes[0] == 0x47 && ts_bytes[188] == 0x47);
+
+    let flv_out = work.file("out.flv");
+    let r_flv = work.cli(
+        "time_remap",
+        json!({"source": source, "output": flv_out, "speed": 1.5}),
+    );
+    assert_eq!(r_flv["video_frames"], 12);
+    let flv_bytes = fs::read(&flv_out).unwrap();
+    assert_eq!(&flv_bytes[..4], b"FLV\x01");
+    let flv_dec = footage::read(&flv_out).unwrap();
+    assert_eq!(flv_dec.frames.len(), 12);
+
+    // 6. Hybrid MP4 and Fragmented MP4
+    let fmp4_out = work.file("out-fmp4.mp4");
+    let r_fmp4 = work.cli(
+        "time_remap",
+        json!({"source": source, "output": fmp4_out, "speed": 1.5, "container": "fmp4"}),
+    );
+    assert_eq!(r_fmp4["video_frames"], 12);
+    let fmp4_bytes = fs::read(&fmp4_out).unwrap();
+    assert!(fmp4_bytes.windows(4).any(|w| w == b"moof"));
+}
+
+#[test]
+fn rate_control_modes_vbr_1pass_2pass_cbr_cqp_crf_lossless_and_cfr_fps() {
+    let work = Work::new("rate-control");
+    let source = synth_movie(&work, "source.mp4");
+
+    // VBR 1-pass and VBR 2-pass with target + max bitrate
+    let vbr1 = work.file("vbr1.mp4");
+    let r1 = work.cli(
+        "time_remap",
+        json!({"source": source, "output": vbr1, "speed": 1.0, "rate_control": "vbr_1pass",
+               "bitrate_kbps": 1200, "max_bitrate_kbps": 2000}),
+    );
+    assert_eq!(r1["video_frames"], 24);
+    assert_eq!(footage::read(&vbr1).unwrap().frames.len(), 24);
+
+    let vbr2 = work.file("vbr2.mp4");
+    let r2 = work.cli(
+        "time_remap",
+        json!({"source": source, "output": vbr2, "speed": 1.0, "rate_control": "vbr_2pass",
+               "bitrate_kbps": 1200, "max_bitrate_kbps": 2000}),
+    );
+    assert_eq!(r2["video_frames"], 24);
+    assert_eq!(footage::read(&vbr2).unwrap().frames.len(), 24);
+
+    // CBR
+    let cbr = work.file("cbr.mp4");
+    work.cli(
+        "time_remap",
+        json!({"source": source, "output": cbr, "speed": 1.0, "rate_control": "cbr", "bitrate_kbps": 1500}),
+    );
+    assert_eq!(footage::read(&cbr).unwrap().frames.len(), 24);
+
+    // CQP low vs high QP changes bitrate significantly
+    let cqp_hi = work.file("cqp-hi.mp4");
+    let cqp_lo = work.file("cqp-lo.mp4");
+    work.cli(
+        "time_remap",
+        json!({"source": source, "output": cqp_hi, "speed": 1.0, "rate_control": "cqp", "qp": 14}),
+    );
+    work.cli(
+        "time_remap",
+        json!({"source": source, "output": cqp_lo, "speed": 1.0, "rate_control": "cqp", "qp": 40}),
+    );
+    assert!(
+        fs::metadata(&cqp_hi).unwrap().len() > fs::metadata(&cqp_lo).unwrap().len(),
+        "CQP 14 must be larger than CQP 40"
+    );
+
+    // CRF low vs high CRF changes bitrate significantly
+    let crf_hi = work.file("crf-hi.mp4");
+    let crf_lo = work.file("crf-lo.mp4");
+    work.cli(
+        "time_remap",
+        json!({"source": source, "output": crf_hi, "speed": 1.0, "rate_control": "crf", "crf": 14.0}),
+    );
+    work.cli(
+        "time_remap",
+        json!({"source": source, "output": crf_lo, "speed": 1.0, "rate_control": "crf", "crf": 38.0}),
+    );
+    assert!(
+        fs::metadata(&crf_hi).unwrap().len() > fs::metadata(&crf_lo).unwrap().len(),
+        "CRF 14.0 must be larger than CRF 38.0"
+    );
+
+    // Lossless + H.264 intraframe (every frame is an IDR sync sample in stss!)
+    let intra = work.file("intra.mp4");
+    work.cli(
+        "time_remap",
+        json!({"source": source, "output": intra, "speed": 1.0,
+               "video_codec": "h264_intra", "rate_control": "lossless"}),
+    );
+    let tracks = media_pipeline::mp4::read_tracks(&intra).unwrap();
+    let vtrack = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(vtrack.sizes.len(), 24);
+    assert_eq!(
+        vtrack.sync_samples.len(),
+        24,
+        "h264_intra must mark every frame as an IDR keyframe"
+    );
+
+    // Target CFR frame rate conversion (25 fps -> 50 fps doubles frame count; 24000/1001 writes exact rational clock)
+    let fps50 = work.file("cfr50.mp4");
+    let r50 = work.cli(
+        "time_remap",
+        json!({"source": source, "output": fps50, "speed": 1.0, "target_fps": 50, "cfr": true}),
+    );
+    assert_eq!(r50["video_frames"], 48);
+    let dec50 = footage::read(&fps50).unwrap();
+    assert_eq!(dec50.frames.len(), 48);
+    assert_eq!(dec50.fps, (50, 1));
+
+    let ntsc = work.file("ntsc.mp4");
+    work.cli(
+        "time_remap",
+        json!({"source": source, "output": ntsc, "speed": 1.0, "target_fps": "24000/1001"}),
+    );
+    let dec_ntsc = footage::read(&ntsc).unwrap();
+    assert_eq!(dec_ntsc.fps, (24_000, 1001));
+}
+
+#[test]
+fn precision_mezzanine_10bit_12bit_422_444_alpha_and_hdr_survive_end_to_end() {
+    use disc_library::time_remap::{ChromaSubsampling, ColorMetadata, Colour, Picture, YuvPicture};
+    use media_pipeline::mp4::{Mp4Brand, Mp4Writer};
+
+    let work = Work::new("precision");
+    let w = 32usize;
+    let h = 16usize;
+
+    // 1. 10-bit 4:2:2 v210 MOV with BT.2020 PQ colr -> time_remap -> verify sub-8-bit 10-bit values & HDR survive
+    let v210_src = work.file("src-v210.mov");
+    let pq = ColorMetadata::bt2020_pq();
+    {
+        let mut writer = Mp4Writer::create(&v210_src, w as u32, h as u32, 24, &MediaTags::default(), &[]).unwrap();
+        writer.set_brand(Mp4Brand::QuickTime);
+        writer.set_picture_rate(24, 1).unwrap();
+        writer.set_video_codec(*b"v210", [0; 4], Vec::new());
+        writer.set_color_info(pq.primaries, pq.transfer_characteristics, pq.matrix_coefficients, pq.full_range);
+        for i in 0..4u16 {
+            let y_val = 501 + i * 2; // odd 10-bit codes (501, 503, 505, 507) -> midpoint 502!
+            let yuv = YuvPicture::new(
+                w as u32,
+                h as u32,
+                10,
+                ChromaSubsampling::Yuv422,
+                pq,
+                vec![y_val; w * h],
+                vec![401 + i * 2; (w / 2) * h],
+                vec![601 + i * 2; (w / 2) * h],
+                None,
+            )
+            .unwrap();
+            writer.write_video_sample(&footage::pack_v210(&yuv).unwrap(), true).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let v210_out = work.file("out-v210.mov");
+    work.cli(
+        "time_remap",
+        json!({"source": v210_src, "output": v210_out, "speed": 2.0, "interpolation": "blend"}),
+    );
+    let dec_v210 = footage::read_precision(&v210_out).unwrap();
+    assert_eq!(dec_v210.bit_depth, 10);
+    assert_eq!(dec_v210.chroma, ChromaSubsampling::Yuv422);
+    assert_eq!(dec_v210.color, pq);
+    assert_eq!(dec_v210.frames.len(), 8);
+    match &dec_v210.frames[1] {
+        footage::PrecisionFrame::Yuv(frame) => {
+            assert_eq!(frame.bit_depth(), 10);
+            assert_eq!(frame.chroma(), ChromaSubsampling::Yuv422);
+            assert_eq!(frame.y()[0], 502, "10-bit midpoint 502 must survive without 8-bit quantization");
+        }
+        _ => panic!("expected Yuv frame from v210 MOV"),
+    }
+
+    // 2. 12-bit 4:4:4 HEVC intraframe MKV with BT.2020 HLG -> decode back with full 12-bit 4:4:4 precision
+    let hevc_out = work.file("out-hevc12.mkv");
+    work.cli(
+        "time_remap",
+        json!({"source": v210_src, "output": hevc_out, "speed": 2.0,
+               "video_codec": "hevc_intra", "bit_depth": 12, "chroma": "444", "interpolation": "blend"}),
+    );
+    let dec_hevc = footage::read_precision(&hevc_out).unwrap();
+    assert_eq!(dec_hevc.bit_depth, 12);
+    assert_eq!(dec_hevc.chroma, ChromaSubsampling::Yuv444);
+    assert_eq!(dec_hevc.color, pq);
+    assert_eq!(dec_hevc.frames.len(), 8);
+
+    // 3. 16-bit RGBA+Alpha b64a MOV -> time_remap -> verify 16-bit alpha survives end-to-end
+    let alpha_src = work.file("src-alpha.mov");
+    {
+        let mut writer = Mp4Writer::create(&alpha_src, w as u32, h as u32, 24, &MediaTags::default(), &[]).unwrap();
+        writer.set_brand(Mp4Brand::QuickTime);
+        writer.set_picture_rate(24, 1).unwrap();
+        writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        for i in 0..4u16 {
+            let pic = Picture::with_alpha(
+                w as u32,
+                h as u32,
+                vec![Colour::new(10_000 + i * 2000, 20_000, 30_000); w * h],
+                Some(vec![12_000 + i * 10_000; w * h]),
+            )
+            .unwrap();
+            writer.write_video_sample(&footage::pack_b64a(&pic), true).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let alpha_out = work.file("out-alpha.mov");
+    work.cli(
+        "time_remap",
+        json!({"source": alpha_src, "output": alpha_out, "speed": 2.0, "interpolation": "blend"}),
+    );
+    let dec_alpha = footage::read_precision(&alpha_out).unwrap();
+    assert!(dec_alpha.has_alpha, "b64a output must preserve alpha channel");
+    assert_eq!(dec_alpha.bit_depth, 16);
+    assert_eq!(dec_alpha.frames.len(), 8);
+    match &dec_alpha.frames[1] {
+        footage::PrecisionFrame::Rgb16(pic) => {
+            let a = pic.alpha_at(0, 0).expect("alpha plane");
+            assert!(
+                (i32::from(a) - 17_000).abs() <= 4,
+                "interpolated 16-bit alpha should be ~17000, got {a}"
+            );
+        }
+        _ => panic!("expected Rgb16 frame from b64a MOV"),
+    }
+}
+
+#[test]
+fn reverse_hold_bezier_segments_pitch_preserving_audio_and_premiere_resync() {
+    let work = Work::new("curves-resync");
+
+    // Source movie with strictly increasing brightness per frame so reverse/hold/bezier are directly observable.
+    let src_path = work.file("ramp-src.mp4");
+    let frames: Vec<Vec<u8>> = (0..12u8)
+        .map(|i| vec![30 + i * 16; 32 * 32 * 3])
+        .collect();
+    let audio_frames = 24_000usize;
+    let audio_samples: Vec<f32> = (0..audio_frames)
+        .flat_map(|i| {
+            let s = (2.0 * std::f64::consts::PI * 468.75 * i as f64 / 48_000.0).sin() as f32 * 0.35;
+            [s, s]
+        })
+        .collect();
+    footage::write(
+        &src_path,
+        &Clip {
+            width: 32,
+            height: 32,
+            fps: (24, 1),
+            frames,
+            audio: vec![Soundtrack::new(48_000, 2, audio_samples)],
+        },
+        1500,
+    )
+    .unwrap();
+
+    // 1. Reverse playback walks brightness backwards
+    let rev_out = work.file("reverse.mp4");
+    work.cli(
+        "time_remap",
+        json!({"source": src_path, "output": rev_out, "speed": 1.0, "direction": "reverse", "interpolation": "blend"}),
+    );
+    let rev_dec = footage::read(&rev_out).unwrap();
+    assert_eq!(rev_dec.frames.len(), 12);
+    let luma = |f: &[u8]| f.iter().step_by(3).map(|&b| u64::from(b)).sum::<u64>() / (f.len() as u64 / 3);
+    assert!(
+        luma(&rev_dec.frames[0]) > luma(&rev_dec.frames[11]) + 80,
+        "reverse playback must start bright and end dark"
+    );
+
+    // 2. Explicit segments: Play forward -> Hold freeze -> Play reverse
+    let seg_out = work.file("segments.mp4");
+    let r_seg = work.cli(
+        "time_remap",
+        json!({
+            "source": src_path,
+            "output": seg_out,
+            "interpolation": "blend",
+            "segments": [
+                {"kind": "play", "start": 0.0, "end": 0.25, "from_speed": 1.0, "to_speed": 2.0, "shape": "ease_in_out"},
+                {"kind": "hold", "at": 0.25, "duration": 0.25},
+                {"kind": "play", "start": 0.25, "end": 0.5, "speed": 1.0, "direction": "reverse"}
+            ]
+        }),
+    );
+    // 0.25 * 1.5 + 0.25 + 0.25 * 1.0 = 0.875 s * 24 fps = 21 frames
+    assert_eq!(r_seg["video_frames"], 21);
+    let seg_dec = footage::read(&seg_out).unwrap();
+    assert_eq!(seg_dec.frames.len(), 21);
+
+    // 3. Pitch-preserving audio on pure 468.75 Hz tone at speed 2.0 (Phase & WSOLA keep 468.75 Hz, Resample halves to 234.375 Hz)
+    let tone_src = work.file("tone.wav");
+    tone_wave(&tone_src, 468.75, 24_000);
+    for mode in ["phase", "wsola"] {
+        let out = work.file(&format!("tone-{mode}.wav"));
+        work.cli(
+            "time_remap",
+            json!({"source": tone_src, "output": out, "speed": 2.0, "audio_mode": mode}),
+        );
+        let dec = audio_mastering::read_wave(&out).unwrap();
+        assert_eq!(dec.frames(), 48_000);
+        let at_orig = spectral_strength(&dec.samples, 2, 468.75, 48_000.0);
+        let at_half = spectral_strength(&dec.samples, 2, 234.375, 48_000.0);
+        assert!(
+            at_orig > at_half * 5.0,
+            "{mode} must preserve 468.75 Hz pitch at speed 2.0: {at_orig} vs {at_half}"
+        );
+    }
+    let varispeed = work.file("tone-resample.wav");
+    work.cli(
+        "time_remap",
+        json!({"source": tone_src, "output": varispeed, "speed": 2.0, "audio_mode": "resample"}),
+    );
+    let vs_dec = audio_mastering::read_wave(&varispeed).unwrap();
+    let vs_orig = spectral_strength(&vs_dec.samples, 2, 468.75, 48_000.0);
+    let vs_half = spectral_strength(&vs_dec.samples, 2, 234.375, 48_000.0);
+    assert!(
+        vs_half > vs_orig * 5.0,
+        "resample varispeed should halve pitch to 234.375 Hz: {vs_half} vs {vs_orig}"
+    );
+
+    // 4. Premiere-style audio resync: +40 ms shift adds exactly 1,920 samples at 48 kHz,
+    // and GCC-PHAT `sync_reference` recovers and removes a waveform delay automatically.
+    let shifted_out = work.file("resync-offset.wav");
+    work.cli(
+        "time_remap",
+        json!({"source": tone_src, "output": shifted_out, "speed": 1.0, "audio_sync_offset_ms": 40}),
+    );
+    let shifted_dec = audio_mastering::read_wave(&shifted_out).unwrap();
+    assert_eq!(shifted_dec.frames(), 24_000 + 1_920);
+    let head_peak = shifted_dec.samples[..1920 * 2]
+        .iter()
+        .map(|s| s.abs())
+        .fold(0.0f32, f32::max);
+    assert!(head_peak < 1e-6, "positive 40ms offset should prepend clean silence");
+
+    // Broadband burst source delayed by +50 ms -> auto-resynced against original reference via GCC-PHAT.
+    let burst_ref = work.file("burst-ref.wav");
+    let burst_frames = 24_000usize;
+    let mut burst_samples = vec![0.0f32; burst_frames * 2];
+    for i in 4800..9600 {
+        let t = i as f64 / 48_000.0;
+        let v = ((t * 310.0 * std::f64::consts::TAU).sin()
+            + 0.7 * (t * 733.0 * std::f64::consts::TAU).sin()
+            + 0.5 * (t * 1190.0 * std::f64::consts::TAU).cos()) as f32
+            * 0.25;
+        burst_samples[i * 2] = v;
+        burst_samples[i * 2 + 1] = v;
+    }
+    audio_mastering::write_wave(
+        &burst_ref,
+        &Soundtrack::new(48_000, 2, burst_samples),
+        audio_mastering::WaveFormat::Float32,
+    )
+    .unwrap();
+    let burst_delayed = work.file("burst-delayed.wav");
+    work.cli(
+        "time_remap",
+        json!({"source": burst_ref, "output": burst_delayed, "speed": 1.0, "audio_sync_offset_ms": 50}),
+    );
+    let burst_aligned = work.file("burst-aligned.wav");
+    work.cli(
+        "time_remap",
+        json!({"source": burst_delayed, "output": burst_aligned, "speed": 1.0,
+               "audio_resync": "auto", "sync_reference": burst_ref}),
+    );
+    let aligned_dec = audio_mastering::read_wave(&burst_aligned).unwrap();
+    let delayed_dec = audio_mastering::read_wave(&burst_delayed).unwrap();
+    assert!(
+        aligned_dec.frames() < delayed_dec.frames() - 1_800,
+        "GCC-PHAT sync_reference must trim the ~50ms delay (delayed={}, aligned={})",
+        delayed_dec.frames(),
+        aligned_dec.frames()
+    );
+
+    // 5. Accelerator override (`auto` vs `cpu`) produces clean deterministic outputs
+    let auto_out = work.file("accel-auto.mp4");
+    let cpu_out = work.file("accel-cpu.mp4");
+    work.cli(
+        "time_remap",
+        json!({"source": src_path, "output": auto_out, "speed": 1.5, "accelerator": "auto"}),
+    );
+    work.cli(
+        "time_remap",
+        json!({"source": src_path, "output": cpu_out, "speed": 1.5, "accelerator": "cpu"}),
+    );
+    assert_eq!(footage::read(&auto_out).unwrap().frames.len(), 18);
+    assert_eq!(footage::read(&cpu_out).unwrap().frames.len(), 18);
 }

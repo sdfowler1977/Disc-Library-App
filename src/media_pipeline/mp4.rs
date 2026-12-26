@@ -40,6 +40,8 @@ pub enum AudioCodec {
     Ac3,
     /// Apple Lossless (ALAC) with the 24-byte `ALACSpecificConfig` magic cookie.
     Alac { magic_cookie: Vec<u8> },
+    /// Uncompressed Linear PCM (`sowt` 16-bit LE or `in24` 24-bit BE).
+    Pcm { bits_per_sample: u16 },
 }
 
 /// Everything the writer needs to know about one audio track.
@@ -99,6 +101,24 @@ impl AudioTrackSpec {
             sample_rate,
             channels,
             codec: AudioCodec::Alac { magic_cookie },
+        }
+    }
+
+    pub fn pcm(
+        name: impl Into<String>,
+        language_iso639_2: [u8; 3],
+        sample_rate: u32,
+        channels: u16,
+        bits_per_sample: u16,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            language_iso639_2,
+            sample_rate,
+            channels,
+            codec: AudioCodec::Pcm {
+                bits_per_sample: if bits_per_sample >= 24 { 24 } else { 16 },
+            },
         }
     }
 
@@ -1038,7 +1058,17 @@ impl Mp4Writer {
         let vmhd = full_box(b"vmhd", 0, 1, &[0u8; 8]);
         let dinf = write_dinf();
 
-        let cfg_box = box_wrap(&self.video_config_fourcc, &self.avcc_record);
+        let has_cfg = self.video_config_fourcc != [0; 4];
+        let cfg_box = if has_cfg {
+            box_wrap(&self.video_config_fourcc, &self.avcc_record)
+        } else {
+            Vec::new()
+        };
+        let visual_depth: u16 = if self.video_fourcc == *b"b64a" {
+            0x0020
+        } else {
+            0x0018
+        };
         let mut vis_body = Vec::with_capacity(78 + cfg_box.len());
         vis_body.extend_from_slice(&[0u8; 6]);
         vis_body.extend_from_slice(&1u16.to_be_bytes());
@@ -1050,7 +1080,7 @@ impl Mp4Writer {
         vis_body.extend_from_slice(&0u32.to_be_bytes());
         vis_body.extend_from_slice(&1u16.to_be_bytes());
         vis_body.extend_from_slice(&[0u8; 32]);
-        vis_body.extend_from_slice(&0x0018u16.to_be_bytes());
+        vis_body.extend_from_slice(&visual_depth.to_be_bytes());
         vis_body.extend_from_slice(&(-1i16).to_be_bytes());
         vis_body.extend_from_slice(&cfg_box);
         if let Some((primaries, transfer, matrix, full_range)) = self.color_nclx {
@@ -1199,6 +1229,11 @@ impl Mp4Writer {
             AudioCodec::Alac { magic_cookie } => {
                 let bits = magic_cookie.get(5).copied().map(u16::from).unwrap_or(24);
                 (b"alac", bits, full_box(b"alac", 0, 0, magic_cookie))
+            }
+            AudioCodec::Pcm { bits_per_sample } => {
+                let bits = if *bits_per_sample >= 24 { 24u16 } else { 16u16 };
+                let tag = if bits >= 24 { b"in24" } else { b"sowt" };
+                (tag, bits, Vec::new())
             }
         };
 
@@ -1850,6 +1885,7 @@ pub struct Mp4Track {
     pub channels: u16,
     pub avcc_record: Vec<u8>,
     pub field_order: Option<(u8, u8)>,
+    pub color_nclx: Option<(u16, u16, u16, bool)>,
     pub audio_specific_config: [u8; 2],
     pub audio_specific_config_raw: Vec<u8>,
     pub alac_cookie: Vec<u8>,
@@ -2723,6 +2759,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         height,
         avcc_record,
         field_order,
+        color_nclx,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
@@ -2898,6 +2935,7 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         channels,
         avcc_record,
         field_order,
+        color_nclx,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
@@ -2955,6 +2993,7 @@ type StsdInfo = (
     u32,
     Vec<u8>,
     Option<(u8, u8)>,
+    Option<(u16, u16, u16, bool)>,
     [u8; 2],
     Vec<u8>,
     Vec<u8>,
@@ -2975,6 +3014,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut height = 0u32;
     let mut avcc_record = Vec::new();
     let mut field_order = None;
+    let mut color_nclx = None;
     let mut audio_specific_config = [0u8; 2];
     let mut audio_specific_config_raw = Vec::new();
     let mut alac_cookie = Vec::new();
@@ -2982,7 +3022,10 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut is_ac3 = false;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
-    if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"mp4v" | b"m2v1" | b"mp2v") {
+    if matches!(
+        &code,
+        b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"mp4v" | b"m2v1" | b"mp2v" | b"v210" | b"b64a"
+    ) {
         body.get(..28)?;
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
@@ -2995,6 +3038,20 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         if let Some(fiel) = find_child_box(body, 78, b"fiel") {
             if fiel.len() >= 2 {
                 field_order = Some((fiel[0], fiel[1]));
+            }
+        }
+        if let Some(colr) = find_child_box(body, 78, b"colr") {
+            if colr.len() >= 11 && &colr[..4] == b"nclx" {
+                let primaries = u16::from_be_bytes([colr[4], colr[5]]);
+                let transfer = u16::from_be_bytes([colr[6], colr[7]]);
+                let matrix = u16::from_be_bytes([colr[8], colr[9]]);
+                let full_range = (colr[10] & 0x80) != 0;
+                color_nclx = Some((primaries, transfer, matrix, full_range));
+            } else if colr.len() >= 10 && &colr[..4] == b"nclc" {
+                let primaries = u16::from_be_bytes([colr[4], colr[5]]);
+                let transfer = u16::from_be_bytes([colr[6], colr[7]]);
+                let matrix = u16::from_be_bytes([colr[8], colr[9]]);
+                color_nclx = Some((primaries, transfer, matrix, false));
             }
         }
     } else if matches!(
@@ -3109,6 +3166,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         height,
         avcc_record,
         field_order,
+        color_nclx,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,

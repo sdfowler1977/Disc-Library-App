@@ -4884,7 +4884,7 @@ pub fn help() -> String {
 --transport-srt receive '{"role":"rendezvous","bind":"127.0.0.1:9001","peer":"127.0.0.1:9000","output":"received.m2v"}'
 --time-remap '{"source":"movie.mp4","output":"retimed.mp4","speed_points":[{"at_seconds":0,"speed":1},{"at_seconds":2,"speed":0.5}],"interpolation":"motion"}'
 --time-remap '{"source":"track.wav","output":"short.wav","speed":0.5}'
-Time remap settings include time_remap.speed, time_remap.interpolation, time_remap.search_radius and time_remap.window_radius.
+Time remap settings include time_remap.speed, time_remap.direction, time_remap.ramp_shape, time_remap.interpolation, time_remap.refinements, time_remap.search_radius, time_remap.window_radius, time_remap.container, time_remap.video_codec, time_remap.audio_codec, time_remap.rate_control, time_remap.bitrate_kbps, time_remap.max_bitrate_kbps, time_remap.qp, time_remap.crf, time_remap.passes, time_remap.target_fps, time_remap.cfr, time_remap.bit_depth, time_remap.chroma, time_remap.preserve_alpha, time_remap.audio_mode, time_remap.audio_resync, time_remap.audio_sync_offset_ms, time_remap.audio_bitrate_kbps, time_remap.audio_bit_depth and time_remap.accelerator.
 --render-queue render   '{"source":"source.m2v","output":"movie.mp4"}'
 --render-queue submit   '{"source":"source.m2v","output":"movie.mp4"}'
 --render-queue run
@@ -5482,6 +5482,11 @@ pub(crate) fn validate_dotted_operation_setting(
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
     }
+    if let Some(field) = key.strip_prefix("time_remap.") {
+        let mut map = serde_json::Map::new();
+        map.insert(field.to_owned(), value.to_json());
+        crate::sound::validate_remap_options(&map)?;
+    }
     Ok(())
 }
 
@@ -5897,7 +5902,34 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 }
                 None if origin == Origin::BuiltInDefault
                     && (fields.contains_key(field)
-                        || (name == "time_remap" && matches!(field, "search_radius" | "window_radius"))
+                        || (name == "time_remap"
+                            && matches!(
+                                field,
+                                "search_radius"
+                                    | "window_radius"
+                                    | "direction"
+                                    | "ramp_shape"
+                                    | "audio_mode"
+                                    | "audio_resync"
+                                    | "audio_sync_offset_ms"
+                                    | "container"
+                                    | "video_codec"
+                                    | "audio_codec"
+                                    | "rate_control"
+                                    | "bitrate_kbps"
+                                    | "max_bitrate_kbps"
+                                    | "qp"
+                                    | "crf"
+                                    | "passes"
+                                    | "target_fps"
+                                    | "cfr"
+                                    | "bit_depth"
+                                    | "chroma"
+                                    | "preserve_alpha"
+                                    | "audio_bitrate_kbps"
+                                    | "audio_bit_depth"
+                                    | "accelerator"
+                            ))
                         || saved.to_json() == ""
                         || name == "output_projector"
                         || (name == "network_delivery" && field == "chunk_bytes")
@@ -5960,10 +5992,19 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             fields.insert(field.into(), value);
         }
     }
-    // A constant in the request replaces a saved curve. A curve supplied in
-    // the same request is applied with the other explicit fields below.
-    if name == "time_remap" && explicit.contains_key("speed") {
-        fields.remove("speed_points");
+    // A constant in the request replaces a saved curve/segment list. A curve
+    // or segment list supplied in the same request replaces conflicting saved curves.
+    if name == "time_remap" {
+        if explicit.contains_key("speed") {
+            fields.remove("speed_points");
+            fields.remove("segments");
+        }
+        if explicit.contains_key("speed_points") {
+            fields.remove("segments");
+        }
+        if explicit.contains_key("segments") {
+            fields.remove("speed_points");
+        }
     }
     if name == "capture_studio_widgets" {
         merge_widget_state_layer(&mut fields, explicit);

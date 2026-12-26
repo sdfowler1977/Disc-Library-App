@@ -3617,7 +3617,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "time_remap",
-        "Time remap (source or source_path, output, speed as a duration ratio, speed_points with at_seconds and speed, interpolation motion or blend, refinements, search_radius, window_radius, bitrate_kbps, format, media)",
+        "Time remap (source or source_path, output, speed, direction, ramp_shape, speed_points, segments, interpolation, refinements, search_radius, window_radius, container, video_codec, audio_codec, rate_control, bitrate_kbps, max_bitrate_kbps, qp, crf, passes, target_fps, cfr, bit_depth, chroma, preserve_alpha, audio_mode, audio_resync, audio_sync_offset_ms, sync_reference, accelerator)",
         r#"{"speed":1}"#,
     ),
     (
@@ -3870,8 +3870,112 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Float(1.0), Rule::Positive, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
+        "time_remap.direction", "Playback direction", ValueType::Text, Unit::Choice,
+        SettingValue::Text("forward".into()), Rule::Choice(&["forward", "reverse"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.ramp_shape", "Speed ramp curve shape", ValueType::Text, Unit::Choice,
+        SettingValue::Text("linear".into()),
+        Rule::Choice(&["linear", "bezier", "ease_in", "ease_out", "ease_in_out"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
         "time_remap.interpolation", "Frame interpolation", ValueType::Text, Unit::Choice,
         SettingValue::Text("motion".into()), Rule::Choice(&["motion", "blend"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_mode", "Audio time-stretch mode", ValueType::Text, Unit::Choice,
+        SettingValue::Text("phase".into()), Rule::Choice(&["phase", "wsola", "resample"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_resync", "Audio resynchronization mode", ValueType::Text, Unit::Choice,
+        SettingValue::Text("exact".into()), Rule::Choice(&["exact", "auto", "none"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_sync_offset_ms", "Audio sync offset in milliseconds", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::BoundedInt { min: -60_000, max: 60_000 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.container", "Video output container", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "mp4", "hybrid_mp4", "fmp4", "mov", "mkv", "webm", "avi", "ts", "flv"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.video_codec", "Video output codec", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "h264", "h264_intra", "hevc_intra", "v210", "rgba16", "vp8"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_codec", "Audio output codec", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "aac", "pcm", "flac", "alac", "ac3", "vorbis"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.rate_control", "Bitrate control mode", ValueType::Text, Unit::Choice,
+        SettingValue::Text("vbr_1pass".into()),
+        Rule::Choice(&["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf", "lossless"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.bitrate_kbps", "Target video bitrate (automatic when zero)", ValueType::Int, Unit::KilobitsPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.max_bitrate_kbps", "Maximum video bitrate (automatic when zero)", ValueType::Int, Unit::KilobitsPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.qp", "Constant quantizer level", ValueType::Int, Unit::Level,
+        SettingValue::Int(18), Rule::BoundedInt { min: 0, max: 51 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.crf", "Constant rate factor", ValueType::Float, Unit::Level,
+        SettingValue::Float(18.0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.passes", "Rate-control encoding passes", ValueType::Int, Unit::Count,
+        SettingValue::Int(1), Rule::BoundedInt { min: 1, max: 2 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.target_fps", "Target constant frame rate (empty keeps source)", ValueType::Text, Unit::FramesPerSecond,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.cfr", "Enforce constant frame rate output", ValueType::Bool, Unit::None,
+        SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.bit_depth", "Output bit depth", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "8", "10", "12", "16"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.chroma", "Output chroma subsampling", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "420", "422", "444"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.preserve_alpha", "Preserve source alpha channel when supported", ValueType::Bool, Unit::None,
+        SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_bitrate_kbps", "Audio bitrate in kbps (automatic when zero)", ValueType::Int, Unit::KilobitsPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.audio_bit_depth", "Uncompressed or lossless audio bit depth", ValueType::Int, Unit::Level,
+        SettingValue::Int(16), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "time_remap.accelerator", "Compute route for time remap", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "gpu", "npu", "cpu"]),
+        BOTH_MODES, 2,
     ));
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),

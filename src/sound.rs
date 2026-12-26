@@ -1798,6 +1798,9 @@ fn restore_track(input: &Soundtrack, options: &Value) -> Result<(Soundtrack, Val
 fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
     use crate::footage::Clip;
     let mut sources = Vec::new();
+    if name == "time_remap" {
+        return remap::execute_video(x);
+    }
     if name == "audio_restoration" {
         let path = field(x, "source")?;
         let mut clip = media_source(path)?;
@@ -2083,12 +2086,6 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
                 frames,
                 audio,
             }
-        }
-        "time_remap" => {
-            let path = field(x, "source")?;
-            refuse_parent_dir_segments(path, "source")?;
-            sources.push(path.into());
-            remap::video(x, path)?
         }
         "multicam_sync" => {
             let mut specs: Vec<Value> = x

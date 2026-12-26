@@ -27,6 +27,212 @@ pub struct Clip {
     pub audio: Vec<Soundtrack>,
 }
 
+/// Decoded high-precision picture preserved across container I/O without 8-bit
+/// RGB24 truncation.
+#[derive(Debug, Clone)]
+pub enum PrecisionFrame {
+    Yuv(disc_library::time_remap::YuvPicture),
+    Rgb16(disc_library::time_remap::Picture),
+}
+
+/// Decoded studio clip preserving bit depth (8/10/12/16-bit), chroma subsampling
+/// (4:2:0 / 4:2:2 / 4:4:4), alpha, and colourimetry alongside all audio tracks.
+#[derive(Debug, Clone)]
+pub struct PrecisionClip {
+    pub width: usize,
+    pub height: usize,
+    pub fps: (u32, u32),
+    pub bit_depth: u8,
+    pub chroma: disc_library::time_remap::ChromaSubsampling,
+    pub has_alpha: bool,
+    pub color: disc_library::time_remap::ColorMetadata,
+    pub frames: Vec<PrecisionFrame>,
+    pub audio: Vec<Soundtrack>,
+}
+
+/// Pack a 10-bit 4:2:2 planar YCbCr picture into Apple QuickTime / Premiere `v210`
+/// (6 pixels per four 32-bit little-endian words, 128-byte row stride).
+pub fn pack_v210(frame: &disc_library::time_remap::YuvPicture) -> Result<Vec<u8>, String> {
+    let w = frame.width() as usize;
+    let h = frame.height() as usize;
+    if w == 0 || h == 0 || w % 2 != 0 {
+        return Err("v210 requires nonzero even width and nonzero height".into());
+    }
+    let converted;
+    let src = if frame.bit_depth() == 10
+        && frame.chroma() == disc_library::time_remap::ChromaSubsampling::Yuv422
+    {
+        frame
+    } else {
+        converted = frame.convert(10, disc_library::time_remap::ChromaSubsampling::Yuv422);
+        &converted
+    };
+    let cw = w / 2;
+    let row_bytes = w.div_ceil(48) * 128;
+    let groups = w.div_ceil(6);
+    let mut out = vec![0u8; row_bytes * h];
+    let y_all = src.y();
+    let cb_all = src.cb();
+    let cr_all = src.cr();
+    for row in 0..h {
+        let y_row = &y_all[row * w..(row + 1) * w];
+        let cb_row = &cb_all[row * cw..(row + 1) * cw];
+        let cr_row = &cr_all[row * cw..(row + 1) * cw];
+        let dst = &mut out[row * row_bytes..(row + 1) * row_bytes];
+        for g in 0..groups {
+            let x = g * 6;
+            let cx = g * 3;
+            let y_at = |i: usize| u32::from(y_row[i.min(w - 1)] & 0x3FF);
+            let cb_at = |i: usize| u32::from(cb_row[i.min(cw - 1)] & 0x3FF);
+            let cr_at = |i: usize| u32::from(cr_row[i.min(cw - 1)] & 0x3FF);
+            let w0 = cb_at(cx) | (y_at(x) << 10) | (cr_at(cx) << 20);
+            let w1 = y_at(x + 1) | (cb_at(cx + 1) << 10) | (y_at(x + 2) << 20);
+            let w2 = cr_at(cx + 1) | (y_at(x + 3) << 10) | (cb_at(cx + 2) << 20);
+            let w3 = y_at(x + 4) | (cr_at(cx + 2) << 10) | (y_at(x + 5) << 20);
+            let off = g * 16;
+            dst[off..off + 4].copy_from_slice(&w0.to_le_bytes());
+            dst[off + 4..off + 8].copy_from_slice(&w1.to_le_bytes());
+            dst[off + 8..off + 12].copy_from_slice(&w2.to_le_bytes());
+            dst[off + 12..off + 16].copy_from_slice(&w3.to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
+/// Unpack a `v210` 10-bit 4:2:2 picture frame into a 10-bit planar `YuvPicture`.
+pub fn unpack_v210(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    color: disc_library::time_remap::ColorMetadata,
+) -> Result<disc_library::time_remap::YuvPicture, String> {
+    if width == 0 || height == 0 || width % 2 != 0 {
+        return Err("v210 requires nonzero even width and nonzero height".into());
+    }
+    let row_bytes = width.div_ceil(48) * 128;
+    let needed = row_bytes
+        .checked_mul(height)
+        .ok_or("v210 frame size overflow")?;
+    if data.len() < needed {
+        return Err(format!(
+            "Truncated v210 frame ({} bytes, expected at least {needed})",
+            data.len()
+        ));
+    }
+    let cw = width / 2;
+    let mut y = vec![0u16; width * height];
+    let mut cb = vec![512u16; cw * height];
+    let mut cr = vec![512u16; cw * height];
+    let groups = width.div_ceil(6);
+    for row in 0..height {
+        let src = &data[row * row_bytes..(row + 1) * row_bytes];
+        let y_row = &mut y[row * width..(row + 1) * width];
+        let cb_row = &mut cb[row * cw..(row + 1) * cw];
+        let cr_row = &mut cr[row * cw..(row + 1) * cw];
+        for g in 0..groups {
+            let off = g * 16;
+            let w0 = u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
+            let w1 = u32::from_le_bytes([src[off + 4], src[off + 5], src[off + 6], src[off + 7]]);
+            let w2 = u32::from_le_bytes([src[off + 8], src[off + 9], src[off + 10], src[off + 11]]);
+            let w3 = u32::from_le_bytes([src[off + 12], src[off + 13], src[off + 14], src[off + 15]]);
+            let x = g * 6;
+            let cx = g * 3;
+            if x < width {
+                y_row[x] = ((w0 >> 10) & 0x3FF) as u16;
+            }
+            if x + 1 < width {
+                y_row[x + 1] = (w1 & 0x3FF) as u16;
+            }
+            if x + 2 < width {
+                y_row[x + 2] = ((w1 >> 20) & 0x3FF) as u16;
+            }
+            if x + 3 < width {
+                y_row[x + 3] = ((w2 >> 10) & 0x3FF) as u16;
+            }
+            if x + 4 < width {
+                y_row[x + 4] = (w3 & 0x3FF) as u16;
+            }
+            if x + 5 < width {
+                y_row[x + 5] = ((w3 >> 20) & 0x3FF) as u16;
+            }
+            if cx < cw {
+                cb_row[cx] = (w0 & 0x3FF) as u16;
+                cr_row[cx] = ((w0 >> 20) & 0x3FF) as u16;
+            }
+            if cx + 1 < cw {
+                cb_row[cx + 1] = ((w1 >> 10) & 0x3FF) as u16;
+                cr_row[cx + 1] = (w2 & 0x3FF) as u16;
+            }
+            if cx + 2 < cw {
+                cb_row[cx + 2] = ((w2 >> 20) & 0x3FF) as u16;
+                cr_row[cx + 2] = ((w3 >> 10) & 0x3FF) as u16;
+            }
+        }
+    }
+    disc_library::time_remap::YuvPicture::new(
+        width as u32,
+        height as u32,
+        10,
+        disc_library::time_remap::ChromaSubsampling::Yuv422,
+        color,
+        y,
+        cb,
+        cr,
+        None,
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// Pack a 16-bit RGB(+Alpha) picture into QuickTime `b64a` (16-bit big-endian ARGB).
+pub fn pack_b64a(picture: &disc_library::time_remap::Picture) -> Vec<u8> {
+    let w = picture.width() as usize;
+    let h = picture.height() as usize;
+    let mut out = Vec::with_capacity(w * h * 8);
+    for y in 0..h {
+        for x in 0..w {
+            let a = picture.alpha_at(x as u32, y as u32).unwrap_or(65535);
+            let rgb = picture.rgb_at(x, y);
+            out.extend_from_slice(&a.to_be_bytes());
+            out.extend_from_slice(&rgb[0].to_be_bytes());
+            out.extend_from_slice(&rgb[1].to_be_bytes());
+            out.extend_from_slice(&rgb[2].to_be_bytes());
+        }
+    }
+    out
+}
+
+/// Unpack a QuickTime `b64a` (16-bit big-endian ARGB) frame into a 16-bit `Picture` with alpha.
+pub fn unpack_b64a(
+    data: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<disc_library::time_remap::Picture, String> {
+    let pixels_count = width
+        .checked_mul(height)
+        .ok_or("b64a frame dimensions overflow")?;
+    let expected = pixels_count
+        .checked_mul(8)
+        .ok_or("b64a frame byte size overflow")?;
+    if data.len() < expected {
+        return Err(format!(
+            "Truncated b64a frame ({} bytes, expected {expected})",
+            data.len()
+        ));
+    }
+    let mut rgb = Vec::with_capacity(pixels_count);
+    let mut alpha = Vec::with_capacity(pixels_count);
+    for px in data[..expected].chunks_exact(8) {
+        alpha.push(u16::from_be_bytes([px[0], px[1]]));
+        rgb.push(disc_library::time_remap::Colour::new(
+            u16::from_be_bytes([px[2], px[3]]),
+            u16::from_be_bytes([px[4], px[5]]),
+            u16::from_be_bytes([px[6], px[7]]),
+        ));
+    }
+    disc_library::time_remap::Picture::with_alpha(width as u32, height as u32, rgb, Some(alpha))
+        .map_err(|e| e.to_string())
+}
+
 pub(crate) fn pcm_from_ac3(bytes: &[u8]) -> Result<Soundtrack, String> {
     let pcm = ac3::decode_pcm(bytes)?;
     let frames = pcm.planes.first().map_or(0, Vec::len);
@@ -172,7 +378,10 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
     let video = tracks.iter().find(|t| t.is_video());
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let (width, height, fps, frames) = if let Some(video) = video {
-        if !matches!(video.codec.as_str(), "avc1" | "avc3" | "hvc1" | "hev1") {
+        if !matches!(
+            video.codec.as_str(),
+            "avc1" | "avc3" | "hvc1" | "hev1" | "v210" | "b64a"
+        ) {
             return Err(format!("Video codec {} is not decodable", video.codec));
         }
         if video.timescale == 0
@@ -183,7 +392,32 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
         }
         let mut timed = Vec::with_capacity(video.sizes.len());
         let mut decode_tick = 0i128;
-        let pictures = if matches!(video.codec.as_str(), "hvc1" | "hev1") {
+        let color_meta = video
+            .color_nclx
+            .map(|(p, t, m, f)| disc_library::time_remap::ColorMetadata {
+                primaries: p,
+                transfer_characteristics: t,
+                matrix_coefficients: m,
+                full_range: f,
+            })
+            .unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
+        let pictures = if video.codec == "v210" {
+            let mut pictures = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let yuv = unpack_v210(&sample, video.width as usize, video.height as usize, color_meta)?;
+                pictures.push(yuv.to_rgb24());
+            }
+            pictures
+        } else if video.codec == "b64a" {
+            let mut pictures = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let pic = unpack_b64a(&sample, video.width as usize, video.height as usize)?;
+                pictures.push(pic.to_rgb24());
+            }
+            pictures
+        } else if matches!(video.codec.as_str(), "hvc1" | "hev1") {
             let mut samples = Vec::with_capacity(video.sizes.len());
             for index in 0..video.sizes.len() {
                 samples.push(mp4::read_sample(&mut file, video, index)?);
@@ -366,6 +600,247 @@ pub(crate) fn read_picture_only(path: &Path) -> Result<Clip, String> {
         Ok(SourceKind::Matroska) => crate::legacy_footage::read_matroska_picture_only(path),
         _ => read(path),
     }
+}
+
+fn read_mp4_precision(path: &Path) -> Result<PrecisionClip, String> {
+    let tracks = mp4::read_tracks(path)?;
+    let video = tracks.iter().find(|t| t.is_video());
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let (width, height, fps, bit_depth, chroma, has_alpha, color, frames) = if let Some(video) = video {
+        if !matches!(
+            video.codec.as_str(),
+            "avc1" | "avc3" | "hvc1" | "hev1" | "v210" | "b64a"
+        ) {
+            return Err(format!("Video codec {} is not decodable", video.codec));
+        }
+        if video.timescale == 0
+            || video.sample_durations.len() != video.sizes.len()
+            || video.sample_durations.iter().any(|duration| *duration == 0)
+        {
+            return Err("The movie has an invalid picture clock".into());
+        }
+        let container_color = video.color_nclx.map(|(p, t, m, f)| disc_library::time_remap::ColorMetadata {
+            primaries: p,
+            transfer_characteristics: t,
+            matrix_coefficients: m,
+            full_range: f,
+        });
+        let fallback_color = container_color.unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
+        let (bit_depth, chroma, has_alpha, final_color, raw_frames) = if video.codec == "v210" {
+            let mut out = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                out.push(PrecisionFrame::Yuv(unpack_v210(
+                    &sample,
+                    video.width as usize,
+                    video.height as usize,
+                    fallback_color,
+                )?));
+            }
+            (
+                10u8,
+                disc_library::time_remap::ChromaSubsampling::Yuv422,
+                false,
+                fallback_color,
+                out,
+            )
+        } else if video.codec == "b64a" {
+            let mut out = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                out.push(PrecisionFrame::Rgb16(unpack_b64a(
+                    &sample,
+                    video.width as usize,
+                    video.height as usize,
+                )?));
+            }
+            (
+                16u8,
+                disc_library::time_remap::ChromaSubsampling::Yuv444,
+                true,
+                fallback_color,
+                out,
+            )
+        } else if matches!(video.codec.as_str(), "hvc1" | "hev1") {
+            let mut samples = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                samples.push(mp4::read_sample(&mut file, video, index)?);
+            }
+            let (w, h, decoded) =
+                crate::legacy_footage::hevc::decode_hvcc_precision(&video.avcc_record, &samples)?;
+            if w != video.width as usize || h != video.height as usize {
+                return Err("HEVC picture dimensions differ from the track".into());
+            }
+            let first = decoded.first().ok_or("HEVC stream contains no pictures")?;
+            let bd = first.bit_depth;
+            let ch = first.chroma;
+            let col = container_color.unwrap_or(first.color);
+            let mut out = Vec::with_capacity(decoded.len());
+            for f in decoded {
+                out.push(PrecisionFrame::Yuv(
+                    disc_library::time_remap::YuvPicture::new(
+                        f.width as u32,
+                        f.height as u32,
+                        f.bit_depth,
+                        f.chroma,
+                        col,
+                        f.y,
+                        f.cb,
+                        f.cr,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?,
+                ));
+            }
+            (bd, ch, false, col, out)
+        } else {
+            let mut decoder =
+                crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.avcc_record)?;
+            let mut out = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let frame = decoder.decode_avcc_sample(&sample)?;
+                out.push(PrecisionFrame::Yuv(
+                    disc_library::time_remap::YuvPicture::from_yuv420p8(
+                        frame.width,
+                        frame.height,
+                        fallback_color,
+                        &frame.y,
+                        &frame.u,
+                        &frame.v,
+                    )
+                    .map_err(|e| e.to_string())?,
+                ));
+            }
+            (
+                8u8,
+                disc_library::time_remap::ChromaSubsampling::Yuv420,
+                false,
+                fallback_color,
+                out,
+            )
+        };
+        if raw_frames.len() != video.sizes.len() {
+            return Err("Video decoder returned an incomplete picture sequence".into());
+        }
+        let mut timed = Vec::with_capacity(raw_frames.len());
+        let mut decode_tick = 0i128;
+        for (index, picture) in raw_frames.into_iter().enumerate() {
+            let display_tick = decode_tick
+                + i128::from(video.composition_offsets.get(index).copied().unwrap_or(0));
+            timed.push((display_tick, index, picture));
+            decode_tick += i128::from(video.sample_durations[index]);
+        }
+        if timed.is_empty() {
+            return Err("The movie contains no decodable pictures".into());
+        }
+        timed.sort_by_key(|(tick, index, _)| (*tick, *index));
+        let frames = timed.into_iter().map(|(_, _, picture)| picture).collect();
+        let uniform = video
+            .sample_durations
+            .iter()
+            .all(|duration| *duration == video.sample_delta);
+        let fps = if uniform {
+            (video.timescale, video.sample_delta)
+        } else {
+            let mut numerator = u128::from(video.timescale) * video.sizes.len() as u128;
+            let mut denominator = u128::from(video.duration_ticks);
+            if denominator == 0 {
+                return Err("The movie has an invalid picture duration".into());
+            }
+            let (mut left, mut right) = (numerator, denominator);
+            while right != 0 {
+                (left, right) = (right, left % right);
+            }
+            numerator /= left;
+            denominator /= left;
+            (
+                u32::try_from(numerator).map_err(|_| "Picture rate exceeds clip precision")?,
+                u32::try_from(denominator)
+                    .map_err(|_| "Picture duration exceeds clip precision")?,
+            )
+        };
+        (
+            video.width as usize,
+            video.height as usize,
+            fps,
+            bit_depth,
+            chroma,
+            has_alpha,
+            final_color,
+            frames,
+        )
+    } else {
+        (
+            0,
+            0,
+            (0, 1),
+            8,
+            disc_library::time_remap::ChromaSubsampling::Yuv420,
+            false,
+            disc_library::time_remap::ColorMetadata::bt709(),
+            Vec::new(),
+        )
+    };
+    let sound_only = read_mp4_with_sound(path, true)?;
+    let audio = sound_only.audio;
+    if frames.is_empty() && audio.is_empty() {
+        return Err("The file has no decodable picture or sound track".into());
+    }
+    Ok(PrecisionClip {
+        width,
+        height,
+        fps,
+        bit_depth,
+        chroma,
+        has_alpha,
+        color,
+        frames,
+        audio,
+    })
+}
+
+/// Read a media file while preserving native planar bit depth (8/10/12/16-bit),
+/// chroma subsampling (4:2:0 / 4:2:2 / 4:4:4), alpha, and colourimetry when
+/// carried by the source container (MP4, MOV, MKV, AVI), and falling back
+/// cleanly across all legacy formats (MPEG-2, TS, FLV, DV, Bink, Smacker, ASF,
+/// audio-only).
+pub fn read_precision(path: &Path) -> Result<PrecisionClip, String> {
+    if path.extension().is_some_and(|ext| {
+        ["mov", "m4v", "m4a", "m4b", "alac", "3gp", "3g2"]
+            .iter()
+            .any(|alias| ext.eq_ignore_ascii_case(alias))
+    }) && mp4::read_tracks(path).is_ok()
+    {
+        return read_mp4_precision(path);
+    }
+    if let Ok(kind) = source::detect(path) {
+        match kind {
+            SourceKind::Mp4 => return read_mp4_precision(path),
+            SourceKind::Matroska => return crate::legacy_footage::read_matroska_precision(path),
+            SourceKind::Avi => return crate::legacy_footage::read_avi_precision(path),
+            _ => {}
+        }
+    }
+    let clip = read(path)?;
+    let mut frames = Vec::with_capacity(clip.frames.len());
+    for rgb in &clip.frames {
+        frames.push(PrecisionFrame::Rgb16(
+            disc_library::time_remap::Picture::from_rgb24(clip.width, clip.height, rgb)
+                .map_err(|e| e.to_string())?,
+        ));
+    }
+    Ok(PrecisionClip {
+        width: clip.width,
+        height: clip.height,
+        fps: clip.fps,
+        bit_depth: 8,
+        chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
+        has_alpha: false,
+        color: disc_library::time_remap::ColorMetadata::bt709(),
+        frames,
+        audio: clip.audio,
+    })
 }
 
 pub(crate) struct CompressedAudioTrack {

@@ -190,7 +190,9 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
     let mpeg2 = matches!(&video.handler, b"MPG2" | b"mpg2" | b"MPEG");
     let digital_video = matches!(&video.handler, b"dvsd" | b"DVSD" | b"dv25" | b"DV25");
     let avc = matches!(&video.handler, b"H264" | b"h264" | b"AVC1" | b"avc1");
-    if !mpeg2 && !digital_video && !avc && video.handler != [0; 4] && video.handler != *b"DIB " {
+    let v210 = matches!(&video.handler, b"v210" | b"V210")
+        || video.format.get(16..20).is_some_and(|c| c == b"v210" || c == b"V210");
+    if !mpeg2 && !digital_video && !avc && !v210 && video.handler != [0; 4] && video.handler != *b"DIB " {
         return Err(format!(
             "Unsupported AVI video codec {}",
             String::from_utf8_lossy(&video.handler)
@@ -203,7 +205,7 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
     let raw_height = u32le(&video.format, 8)? as i32;
     let mut height = raw_height.unsigned_abs() as usize;
     let depth = u16le(&video.format, 14)?;
-    if width == 0 || height == 0 || (!mpeg2 && !digital_video && !avc && (!matches!(depth, 24 | 32) || u32le(&video.format, 16)? != 0)) {
+    if width == 0 || height == 0 || (!mpeg2 && !digital_video && !avc && !v210 && (!matches!(depth, 24 | 32) || u32le(&video.format, 16)? != 0)) {
         return Err("Unsupported AVI bitmap format".into());
     }
     if video.scale == 0 || video.rate == 0 {
@@ -245,6 +247,9 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
                 let picture = decoder.decode_avcc_sample(payload)?;
                 if (picture.width, picture.height) != (width, height) { return Err("AVI AVC picture dimensions change".into()); }
                 frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(&picture.y, &picture.u, &picture.v, width, height)?);
+            } else if v210 {
+                let yuv = crate::footage::unpack_v210(payload, width, height, disc_library::time_remap::ColorMetadata::bt709())?;
+                frames.push(yuv.to_rgb24());
             } else { frames.push(frame_rgb(payload, width, height, depth, raw_height < 0)?); }
         }
         if &tag[2..] == b"wb" {
@@ -698,6 +703,9 @@ struct MkvTrack {
     language: [u8; 3],
     name: String,
     default_track: bool,
+    uncompressed_fourcc: [u8; 4],
+    color: Option<disc_library::time_remap::ColorMetadata>,
+    video_bits_per_channel: u8,
 }
 fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
     let mut t = MkvTrack {
@@ -749,6 +757,41 @@ fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
                 match id {
                     0xB0 => t.width = ebml_uint(value)? as usize,
                     0xBA => t.height = ebml_uint(value)? as usize,
+                    0x2EB524 if value.len() >= 4 => {
+                        t.uncompressed_fourcc.copy_from_slice(&value[..4]);
+                    }
+                    0x55B0 => {
+                        let mut col = disc_library::time_remap::ColorMetadata::bt709();
+                        let mut seen = false;
+                        elements(value, 0, value.len(), |cid, cval| {
+                            match cid {
+                                0x55B1 => {
+                                    col.matrix_coefficients = ebml_uint(cval)? as u16;
+                                    seen = true;
+                                }
+                                0x55B2 => {
+                                    t.video_bits_per_channel = ebml_uint(cval)? as u8;
+                                }
+                                0x55B9 => {
+                                    col.full_range = ebml_uint(cval)? == 2;
+                                    seen = true;
+                                }
+                                0x55BA => {
+                                    col.transfer_characteristics = ebml_uint(cval)? as u16;
+                                    seen = true;
+                                }
+                                0x55BB => {
+                                    col.primaries = ebml_uint(cval)? as u16;
+                                    seen = true;
+                                }
+                                _ => {}
+                            }
+                            Ok(())
+                        })?;
+                        if seen {
+                            t.color = Some(col);
+                        }
+                    }
                     _ => {}
                 }
                 Ok(())
@@ -1055,7 +1098,10 @@ fn read_matroska_inner(
         });
     }
     if let Some(video) = video {
-        if !matches!(video.codec.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC") {
+        if !matches!(
+            video.codec.as_str(),
+            "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC" | "V_UNCOMPRESSED"
+        ) {
             return Err(format!("Unsupported Matroska video codec {}", video.codec));
         }
     }
@@ -1178,9 +1224,41 @@ fn read_matroska_inner(
     }
     let (width, height, fps) = if let Some(video) = video {
         if decoder.is_none() {
-            let (w, h, decoded) = hevc::decode_hvcc_samples(&video.private, &video_samples)?;
-            shape = Some((w, h));
-            frames = decoded;
+            if video.codec == "V_UNCOMPRESSED" {
+                let fourcc = if video.uncompressed_fourcc != [0; 4] {
+                    video.uncompressed_fourcc
+                } else if video.private.len() >= 4 {
+                    [video.private[0], video.private[1], video.private[2], video.private[3]]
+                } else {
+                    return Err("Matroska V_UNCOMPRESSED lacks FourCC".into());
+                };
+                let col = video
+                    .color
+                    .unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
+                shape = Some((video.width, video.height));
+                for sample in &video_samples {
+                    match &fourcc {
+                        b"b64a" => {
+                            let pic = crate::footage::unpack_b64a(sample, video.width, video.height)?;
+                            frames.push(pic.to_rgb24());
+                        }
+                        b"v210" => {
+                            let yuv = crate::footage::unpack_v210(sample, video.width, video.height, col)?;
+                            frames.push(yuv.to_rgb24());
+                        }
+                        _ => {
+                            return Err(format!(
+                                "Unsupported Matroska uncompressed FourCC {}",
+                                String::from_utf8_lossy(&fourcc)
+                            ));
+                        }
+                    }
+                }
+            } else {
+                let (w, h, decoded) = hevc::decode_hvcc_samples(&video.private, &video_samples)?;
+                shape = Some((w, h));
+                frames = decoded;
+            }
         }
         if frames.is_empty() {
             return Err("Matroska contains no decodable pictures".into());
@@ -1414,6 +1492,591 @@ pub(crate) fn read_hevc_annexb(path: &Path) -> Result<Clip, String> {
         return Err("HEVC elementary stream has no usable picture timing or frames".into());
     }
     Ok(Clip { width, height, fps: (numerator, denominator), frames, audio: Vec::new() })
+}
+
+/// Precision reader for RIFF AVI preserving 10-bit 4:2:2 `v210`, 32-bit BGRA alpha,
+/// and planar H.264 YUV without unnecessary RGB24 truncation.
+pub(crate) fn read_avi_precision(path: &Path) -> Result<crate::footage::PrecisionClip, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    if data.get(..4) != Some(b"RIFF") || data.get(8..12) != Some(b"AVI ") {
+        return Err("Not an AVI file".into());
+    }
+    let end = 8usize
+        .checked_add(u32le(&data, 4)? as usize)
+        .ok_or("AVI size overflow")?;
+    if end > data.len() {
+        return Err("Truncated AVI RIFF".into());
+    }
+    let mut streams = Vec::new();
+    let mut movie = None;
+    chunks(&data, 12, end, |tag, payload| {
+        if tag == b"LIST" {
+            let kind = payload.get(..4).ok_or("Truncated AVI list")?;
+            if kind == b"hdrl" {
+                chunks(payload, 4, payload.len(), |child, body| {
+                    if child == b"LIST" && body.get(..4) == Some(b"strl") {
+                        streams.push(stream(&body[4..])?);
+                    }
+                    Ok(())
+                })?;
+            } else if kind == b"movi" {
+                movie = Some(&payload[4..]);
+            }
+        }
+        Ok(())
+    })?;
+    let video_index = streams
+        .iter()
+        .position(|s| s.kind == *b"vids")
+        .ok_or("AVI has no video stream")?;
+    let video = &streams[video_index];
+    let v210 = matches!(&video.handler, b"v210" | b"V210")
+        || video.format.get(16..20).is_some_and(|c| c == b"v210" || c == b"V210");
+    let raw_dib = (video.handler == [0; 4] || video.handler == *b"DIB ") && video.format.len() >= 40;
+    let depth = if video.format.len() >= 16 { u16le(&video.format, 14)? } else { 0 };
+    if v210 || (raw_dib && depth == 32 && u32le(&video.format, 16)? == 0) {
+        let width = u32le(&video.format, 4)? as usize;
+        let raw_height = u32le(&video.format, 8)? as i32;
+        let height = raw_height.unsigned_abs() as usize;
+        let top_down = raw_height < 0;
+        let movi = movie.ok_or("AVI has no movie data")?;
+        let mut frames = Vec::new();
+        chunks(movi, 0, movi.len(), |tag, payload| {
+            let index = std::str::from_utf8(&tag[..2])
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok());
+            if index == Some(video_index) && (&tag[2..] == b"db" || &tag[2..] == b"dc") {
+                if v210 {
+                    let yuv = crate::footage::unpack_v210(
+                        payload,
+                        width,
+                        height,
+                        disc_library::time_remap::ColorMetadata::bt709(),
+                    )?;
+                    frames.push(crate::footage::PrecisionFrame::Yuv(yuv));
+                } else {
+                    let stride = (width * 4 + 3) & !3;
+                    if payload.len() < stride * height {
+                        return Err("Truncated 32-bit BGRA AVI frame".into());
+                    }
+                    let mut rgb = Vec::with_capacity(width * height);
+                    let mut alpha = Vec::with_capacity(width * height);
+                    for y in 0..height {
+                        let sy = if top_down { y } else { height - 1 - y };
+                        for x in 0..width {
+                            let at = sy * stride + x * 4;
+                            rgb.push(disc_library::time_remap::Colour::new(
+                                u16::from(payload[at + 2]) * 257,
+                                u16::from(payload[at + 1]) * 257,
+                                u16::from(payload[at]) * 257,
+                            ));
+                            alpha.push(u16::from(payload[at + 3]) * 257);
+                        }
+                    }
+                    frames.push(crate::footage::PrecisionFrame::Rgb16(
+                        disc_library::time_remap::Picture::with_alpha(
+                            width as u32,
+                            height as u32,
+                            rgb,
+                            Some(alpha),
+                        )
+                        .map_err(|e| e.to_string())?,
+                    ));
+                }
+            }
+            Ok(())
+        })?;
+        if frames.is_empty() {
+            return Err("AVI contains no decodable frames".into());
+        }
+        let standard = read_avi(path)?;
+        return Ok(crate::footage::PrecisionClip {
+            width,
+            height,
+            fps: (video.rate, video.scale),
+            bit_depth: if v210 { 10 } else { 8 },
+            chroma: if v210 {
+                disc_library::time_remap::ChromaSubsampling::Yuv422
+            } else {
+                disc_library::time_remap::ChromaSubsampling::Yuv444
+            },
+            has_alpha: !v210,
+            color: disc_library::time_remap::ColorMetadata::bt709(),
+            frames,
+            audio: standard.audio,
+        });
+    }
+    let standard = read_avi(path)?;
+    let mut frames = Vec::with_capacity(standard.frames.len());
+    for rgb in &standard.frames {
+        frames.push(crate::footage::PrecisionFrame::Rgb16(
+            disc_library::time_remap::Picture::from_rgb24(standard.width, standard.height, rgb)
+                .map_err(|e| e.to_string())?,
+        ));
+    }
+    Ok(crate::footage::PrecisionClip {
+        width: standard.width,
+        height: standard.height,
+        fps: standard.fps,
+        bit_depth: 8,
+        chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
+        has_alpha: false,
+        color: disc_library::time_remap::ColorMetadata::bt709(),
+        frames,
+        audio: standard.audio,
+    })
+}
+
+/// Precision reader for Matroska preserving 10/12-bit HEVC, 4:2:2/4:4:4 chroma,
+/// 16-bit RGBA `b64a` / 10-bit `v210`, planar AVC, and EBML `Colour` metadata.
+pub(crate) fn read_matroska_precision(path: &Path) -> Result<crate::footage::PrecisionClip, String> {
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    let mut tracks = Vec::new();
+    let mut clusters = Vec::new();
+    let mut scale = 1_000_000u64;
+    elements(&data, 0, data.len(), |id, p| {
+        if id == 0x18538067 {
+            elements(p, 0, p.len(), |child, body| {
+                match child {
+                    0x1549A966 => elements(body, 0, body.len(), |id, value| {
+                        if id == 0x2AD7B1 {
+                            scale = ebml_uint(value)?;
+                        }
+                        Ok(())
+                    })?,
+                    0x1654AE6B => elements(body, 0, body.len(), |id, value| {
+                        if id == 0xAE {
+                            tracks.push(mkv_track(value)?);
+                        }
+                        Ok(())
+                    })?,
+                    0x1F43B675 => clusters.push(body.to_vec()),
+                    _ => {}
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    })?;
+    let audio = read_matroska_audio_only(path).unwrap_or_default();
+    let Some(video) = tracks.iter().find(|t| t.kind == 1) else {
+        if audio.is_empty() {
+            return Err("Matroska has no video or audio track".into());
+        }
+        return Ok(crate::footage::PrecisionClip {
+            width: 0,
+            height: 0,
+            fps: (0, 1),
+            bit_depth: 8,
+            chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
+            has_alpha: false,
+            color: disc_library::time_remap::ColorMetadata::bt709(),
+            frames: Vec::new(),
+            audio,
+        });
+    };
+    let mut video_samples = Vec::new();
+    let mut ticks = Vec::new();
+    let default_frame_ticks = (video.default_duration > 0 && scale > 0)
+        .then(|| video.default_duration / scale)
+        .filter(|v| *v > 0);
+    for cluster in clusters {
+        let mut base = 0u64;
+        elements(&cluster, 0, cluster.len(), |id, p| {
+            if id == 0xE7 {
+                base = ebml_uint(p)?;
+            }
+            let block_and_dur = if id == 0xA3 {
+                Some((p.to_vec(), None))
+            } else if id == 0xA0 {
+                let mut blk = None;
+                let mut dur = None;
+                elements(p, 0, p.len(), |child, body| {
+                    match child {
+                        0xA1 => blk = Some(body.to_vec()),
+                        0x9B => dur = Some(ebml_uint(body)?),
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+                blk.map(|b| (b, dur))
+            } else {
+                None
+            };
+            if let Some((blk, dur)) = block_and_dur {
+                let (number, relative, parts) = block_frames(&blk)?;
+                if number == video.number {
+                    let time = i64::try_from(base)
+                        .map_err(|_| "Matroska timestamp overflow")?
+                        .checked_add(i64::from(relative))
+                        .ok_or("Matroska timestamp overflow")?;
+                    let duration = dur.or_else(|| {
+                        default_frame_ticks.and_then(|t| t.checked_mul(parts.len() as u64))
+                    });
+                    for (idx, body) in parts.iter().enumerate() {
+                        video_samples.push(body.to_vec());
+                        let offset = duration.unwrap_or(0).saturating_mul(idx as u64)
+                            / parts.len().max(1) as u64;
+                        ticks.push(time.saturating_add(offset as i64));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+    let container_color = video.color;
+    let fallback_color = container_color.unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
+    let (width, height, bit_depth, chroma, has_alpha, color, mut frames) = match video.codec.as_str() {
+        "V_MPEGH/ISO/HEVC" => {
+            let (w, h, decoded) = hevc::decode_hvcc_precision(&video.private, &video_samples)?;
+            let first = decoded.first().ok_or("Matroska HEVC stream contains no pictures")?;
+            let bd = first.bit_depth;
+            let ch = first.chroma;
+            let col = container_color.unwrap_or(first.color);
+            let mut out = Vec::with_capacity(decoded.len());
+            for f in decoded {
+                out.push(crate::footage::PrecisionFrame::Yuv(
+                    disc_library::time_remap::YuvPicture::new(
+                        f.width as u32,
+                        f.height as u32,
+                        f.bit_depth,
+                        f.chroma,
+                        col,
+                        f.y,
+                        f.cb,
+                        f.cr,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?,
+                ));
+            }
+            (w, h, bd, ch, false, col, out)
+        }
+        "V_MPEG4/ISO/AVC" => {
+            let mut dec =
+                crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.private)?;
+            let mut out = Vec::with_capacity(video_samples.len());
+            let mut dims = None;
+            for sample in &video_samples {
+                let f = dec.decode_avcc_sample(sample)?;
+                dims = Some((f.width, f.height));
+                out.push(crate::footage::PrecisionFrame::Yuv(
+                    disc_library::time_remap::YuvPicture::from_yuv420p8(
+                        f.width,
+                        f.height,
+                        fallback_color,
+                        &f.y,
+                        &f.u,
+                        &f.v,
+                    )
+                    .map_err(|e| e.to_string())?,
+                ));
+            }
+            let (w, h) = dims.ok_or("Matroska AVC contains no pictures")?;
+            (
+                w,
+                h,
+                8u8,
+                disc_library::time_remap::ChromaSubsampling::Yuv420,
+                false,
+                fallback_color,
+                out,
+            )
+        }
+        "V_UNCOMPRESSED" => {
+            let fourcc = if video.uncompressed_fourcc != [0; 4] {
+                video.uncompressed_fourcc
+            } else if video.private.len() >= 4 {
+                [video.private[0], video.private[1], video.private[2], video.private[3]]
+            } else {
+                return Err("Matroska V_UNCOMPRESSED lacks FourCC".into());
+            };
+            match &fourcc {
+                b"b64a" => {
+                    let mut out = Vec::with_capacity(video_samples.len());
+                    for sample in &video_samples {
+                        out.push(crate::footage::PrecisionFrame::Rgb16(
+                            crate::footage::unpack_b64a(sample, video.width, video.height)?,
+                        ));
+                    }
+                    (
+                        video.width,
+                        video.height,
+                        16u8,
+                        disc_library::time_remap::ChromaSubsampling::Yuv444,
+                        true,
+                        fallback_color,
+                        out,
+                    )
+                }
+                b"v210" => {
+                    let mut out = Vec::with_capacity(video_samples.len());
+                    for sample in &video_samples {
+                        out.push(crate::footage::PrecisionFrame::Yuv(
+                            crate::footage::unpack_v210(sample, video.width, video.height, fallback_color)?,
+                        ));
+                    }
+                    (
+                        video.width,
+                        video.height,
+                        10u8,
+                        disc_library::time_remap::ChromaSubsampling::Yuv422,
+                        false,
+                        fallback_color,
+                        out,
+                    )
+                }
+                _ => {
+                    return Err(format!(
+                        "Unsupported Matroska uncompressed FourCC {}",
+                        String::from_utf8_lossy(&fourcc)
+                    ));
+                }
+            }
+        }
+        other => return Err(format!("Unsupported Matroska video codec {other}")),
+    };
+    if frames.is_empty() {
+        return Err("Matroska contains no decodable pictures".into());
+    }
+    if frames.len() == ticks.len() && frames.len() > 1 {
+        let mut ordered: Vec<(i64, usize, crate::footage::PrecisionFrame)> = ticks
+            .iter()
+            .copied()
+            .enumerate()
+            .zip(frames)
+            .map(|((idx, tick), frame)| (tick, idx, frame))
+            .collect();
+        ordered.sort_by_key(|(tick, idx, _)| (*tick, *idx));
+        ticks.clear();
+        frames = Vec::with_capacity(ordered.len());
+        for (tick, _, frame) in ordered {
+            ticks.push(tick);
+            frames.push(frame);
+        }
+    }
+    let fps = if video.default_duration > 0 {
+        let num = 1_000_000_000u64;
+        let den = video.default_duration;
+        let (mut a, mut b) = (num, den);
+        while b != 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+        (
+            u32::try_from(num / a).unwrap_or(25),
+            u32::try_from(den / a).unwrap_or(1),
+        )
+    } else if ticks.len() > 1 {
+        let elapsed = ticks.last().copied().unwrap_or(0) - ticks[0];
+        if elapsed <= 0 || scale == 0 {
+            (25, 1)
+        } else {
+            let num = (ticks.len() as u64 - 1).saturating_mul(1_000_000_000);
+            let den = (elapsed as u64).saturating_mul(scale);
+            let (mut a, mut b) = (num, den);
+            while b != 0 {
+                let r = a % b;
+                a = b;
+                b = r;
+            }
+            (
+                u32::try_from(num / a).unwrap_or(25),
+                u32::try_from(den / a).unwrap_or(1),
+            )
+        }
+    } else {
+        (25, 1)
+    };
+    Ok(crate::footage::PrecisionClip {
+        width,
+        height,
+        fps,
+        bit_depth,
+        chroma,
+        has_alpha,
+        color,
+        frames,
+        audio,
+    })
+}
+
+/// Video codec payload carried by the owned RIFF AVI writer.
+pub(crate) enum AviVideoCodec<'a> {
+    /// Uncompressed 24-bit BGR (`DIB `).
+    Rgb24,
+    /// Uncompressed 32-bit BGRA with alpha (`DIB `).
+    Rgba32,
+    /// 10-bit 4:2:2 packed `v210`.
+    V210,
+    /// Length-prefixed H.264/AVC samples with `avcC` configuration extra bytes.
+    H264 { avcc: &'a [u8] },
+}
+
+/// Write a playback-only RIFF AVI file with zero provenance metadata supporting
+/// `DIB ` (RGB24 / RGBA32), `v210` (10-bit 4:2:2), or `H264` video plus
+/// multi-track PCM (16-bit or 24-bit LE) audio.
+pub(crate) fn write_avi(
+    path: &Path,
+    width: usize,
+    height: usize,
+    fps: (u32, u32),
+    codec: AviVideoCodec<'_>,
+    video_frames: &[Vec<u8>],
+    audio_tracks: &[(&Soundtrack, u16)],
+) -> Result<(), String> {
+    if path.exists() {
+        return Err("The output already exists".into());
+    }
+    if width == 0 || height == 0 || fps.0 == 0 || fps.1 == 0 || video_frames.is_empty() {
+        return Err("Invalid AVI video parameters".into());
+    }
+    fn avi_chunk(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len() + (body.len() & 1));
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() & 1 != 0 {
+            out.push(0);
+        }
+        out
+    }
+    fn avi_list(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut content = Vec::with_capacity(4 + body.len());
+        content.extend_from_slice(kind);
+        content.extend_from_slice(body);
+        avi_chunk(b"LIST", &content)
+    }
+
+    let (handler, bi_bits, bi_comp, extra_fmt, chunk_suffix): ([u8; 4], u16, [u8; 4], &[u8], &[u8; 2]) = match codec {
+        AviVideoCodec::Rgb24 => (*b"DIB ", 24, [0; 4], &[], b"db"),
+        AviVideoCodec::Rgba32 => (*b"DIB ", 32, [0; 4], &[], b"db"),
+        AviVideoCodec::V210 => (*b"v210", 20, *b"v210", &[], b"db"),
+        AviVideoCodec::H264 { avcc } => (*b"H264", 24, *b"H264", avcc, b"dc"),
+    };
+
+    let num_streams = (1 + audio_tracks.len()) as u32;
+    let max_frame_size = video_frames.iter().map(Vec::len).max().unwrap_or(0) as u32;
+    let usec_per_frame =
+        ((u64::from(fps.1) * 1_000_000) / u64::from(fps.0.max(1))).clamp(1, u64::from(u32::MAX)) as u32;
+
+    let mut avih = vec![0u8; 56];
+    avih[0..4].copy_from_slice(&usec_per_frame.to_le_bytes());
+    avih[16..20].copy_from_slice(&(video_frames.len() as u32).to_le_bytes());
+    avih[24..28].copy_from_slice(&num_streams.to_le_bytes());
+    avih[28..32].copy_from_slice(&max_frame_size.to_le_bytes());
+    avih[32..36].copy_from_slice(&(width as u32).to_le_bytes());
+    avih[36..40].copy_from_slice(&(height as u32).to_le_bytes());
+
+    let mut v_strh = vec![0u8; 56];
+    v_strh[0..4].copy_from_slice(b"vids");
+    v_strh[4..8].copy_from_slice(&handler);
+    v_strh[20..24].copy_from_slice(&fps.1.to_le_bytes());
+    v_strh[24..28].copy_from_slice(&fps.0.to_le_bytes());
+    v_strh[32..36].copy_from_slice(&(video_frames.len() as u32).to_le_bytes());
+    v_strh[36..40].copy_from_slice(&max_frame_size.to_le_bytes());
+
+    let mut v_strf = vec![0u8; 40 + extra_fmt.len()];
+    v_strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    v_strf[4..8].copy_from_slice(&(width as u32).to_le_bytes());
+    // Negative height signals top-down RGB/RGBA DIB rows so we avoid unnecessary vertical flips.
+    let stored_h: i32 = match codec {
+        AviVideoCodec::Rgb24 | AviVideoCodec::Rgba32 => -(height as i32),
+        _ => height as i32,
+    };
+    v_strf[8..12].copy_from_slice(&stored_h.to_le_bytes());
+    v_strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+    v_strf[14..16].copy_from_slice(&bi_bits.to_le_bytes());
+    v_strf[16..20].copy_from_slice(&bi_comp);
+    v_strf[20..24].copy_from_slice(&max_frame_size.to_le_bytes());
+    if !extra_fmt.is_empty() {
+        v_strf[40..].copy_from_slice(extra_fmt);
+    }
+
+    let mut hdrl_body = avi_chunk(b"avih", &avih);
+    hdrl_body.extend_from_slice(&avi_list(
+        b"strl",
+        &[avi_chunk(b"strh", &v_strh), avi_chunk(b"strf", &v_strf)].concat(),
+    ));
+
+    let mut pcm_buffers: Vec<Vec<u8>> = Vec::with_capacity(audio_tracks.len());
+    for (sound, bits_req) in audio_tracks {
+        let bits = if *bits_req >= 24 { 24u16 } else { 16u16 };
+        let bps = usize::from(bits / 8);
+        let ch = sound.channels.max(1);
+        let block_align = (ch * bps) as u16;
+        let avg_bytes_per_sec = sound.sample_rate.saturating_mul(u32::from(block_align));
+        let frame_count = sound.samples.len() / ch;
+        let mut raw = Vec::with_capacity(sound.samples.len() * bps);
+        if bits == 24 {
+            for &s in &sound.samples {
+                let v = (f64::from(s.clamp(-1.0, 1.0)) * 8_388_607.0).round() as i32;
+                let le = v.to_le_bytes();
+                raw.extend_from_slice(&le[..3]);
+            }
+        } else {
+            for &s in &sound.samples {
+                let v = (f64::from(s.clamp(-1.0, 1.0)) * 32_767.0).round() as i16;
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let mut a_strh = vec![0u8; 56];
+        a_strh[0..4].copy_from_slice(b"auds");
+        a_strh[20..24].copy_from_slice(&u32::from(block_align).to_le_bytes());
+        a_strh[24..28].copy_from_slice(&avg_bytes_per_sec.to_le_bytes());
+        a_strh[32..36].copy_from_slice(&(frame_count as u32).to_le_bytes());
+        a_strh[44..48].copy_from_slice(&u32::from(block_align).to_le_bytes());
+        let mut a_strf = vec![0u8; 16];
+        a_strf[0..2].copy_from_slice(&1u16.to_le_bytes()); // PCM
+        a_strf[2..4].copy_from_slice(&(ch as u16).to_le_bytes());
+        a_strf[4..8].copy_from_slice(&sound.sample_rate.to_le_bytes());
+        a_strf[8..12].copy_from_slice(&avg_bytes_per_sec.to_le_bytes());
+        a_strf[12..14].copy_from_slice(&block_align.to_le_bytes());
+        a_strf[14..16].copy_from_slice(&bits.to_le_bytes());
+        hdrl_body.extend_from_slice(&avi_list(
+            b"strl",
+            &[avi_chunk(b"strh", &a_strh), avi_chunk(b"strf", &a_strf)].concat(),
+        ));
+        pcm_buffers.push(raw);
+    }
+
+    let mut movi_body = Vec::new();
+    let v_tag = [b'0', b'0', chunk_suffix[0], chunk_suffix[1]];
+    for frame in video_frames {
+        movi_body.extend_from_slice(&avi_chunk(&v_tag, frame));
+    }
+    for (idx, pcm) in pcm_buffers.iter().enumerate() {
+        let stream_num = idx + 1;
+        if stream_num > 99 {
+            break;
+        }
+        let tag = [
+            b'0' + (stream_num / 10) as u8,
+            b'0' + (stream_num % 10) as u8,
+            b'w',
+            b'b',
+        ];
+        movi_body.extend_from_slice(&avi_chunk(&tag, pcm));
+    }
+
+    let mut body = avi_list(b"hdrl", &hdrl_body);
+    body.extend_from_slice(&avi_list(b"movi", &movi_body));
+    let riff_size = u32::try_from(body.len() + 4)
+        .map_err(|_| "AVI output exceeds 4 GiB RIFF limit")?;
+    let mut out = Vec::with_capacity(12 + body.len());
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"AVI ");
+    out.extend_from_slice(&body);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("Cannot create AVI output: {e}"))?;
+    std::io::Write::write_all(&mut file, &out)
+        .map_err(|e| format!("Cannot write AVI output: {e}"))?;
+    Ok(())
 }
 
 #[cfg(test)]

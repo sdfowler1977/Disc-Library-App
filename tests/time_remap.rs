@@ -594,3 +594,176 @@ fn a_frame_is_rendered_from_the_motion_or_from_the_blend() {
     let difference = mean_absolute_difference(&blended, &moved).expect("the pictures agree");
     assert!(difference > 0.0, "the two ways of building a frame differ");
 }
+
+#[test]
+fn alpha_channel_is_interpolated_and_motion_warped_at_16bit_precision() {
+    let mut first_pixels = vec![Colour::new(4000, 8000, 12000); (WIDTH * HEIGHT) as usize];
+    let mut second_pixels = vec![Colour::new(4000, 8000, 12000); (WIDTH * HEIGHT) as usize];
+    let mut first_alpha = vec![1000u16; (WIDTH * HEIGHT) as usize];
+    let mut second_alpha = vec![1000u16; (WIDTH * HEIGHT) as usize];
+    for y in 4..12 {
+        for x in 4..10 {
+            let i1 = (y * WIDTH + x) as usize;
+            let i2 = (y * WIDTH + x + 4) as usize;
+            first_pixels[i1] = Colour::new(50_000, 30_000, 10_000);
+            second_pixels[i2] = Colour::new(50_000, 30_000, 10_000);
+            first_alpha[i1] = 55_123;
+            second_alpha[i2] = 55_123;
+        }
+    }
+    let p1 = Picture::with_alpha(WIDTH, HEIGHT, first_pixels, Some(first_alpha)).unwrap();
+    let p2 = Picture::with_alpha(WIDTH, HEIGHT, second_pixels, Some(second_alpha)).unwrap();
+    let blended = blend(&p1, &p2, 0.5).unwrap();
+    assert!(blended.has_alpha());
+    let mid_alpha = blended.alpha_at(6, 8).unwrap();
+    assert!(
+        (i32::from(mid_alpha) - 28_062).abs() <= 2,
+        "16-bit alpha blend mismatch: {mid_alpha}"
+    );
+    let settings = MotionSettings::for_picture(WIDTH, HEIGHT);
+    let motion = estimate_motion_pair(&p1, &p2, settings).unwrap();
+    let warped = synthesize(&p1, &p2, 0.5, &motion).unwrap();
+    assert!(warped.has_alpha());
+    let moved_alpha = warped.alpha_at(8, 8).unwrap();
+    assert!(
+        moved_alpha > 40_000,
+        "motion-warped 16-bit alpha sprite should carry opaque foreground alpha: {moved_alpha}"
+    );
+}
+
+#[test]
+fn high_bit_depth_yuv_422_and_444_preserve_sub8bit_precision_and_hdr_metadata() {
+    use time_remap::{
+        blend_yuv, render_yuv_samples_with_smoother, ChromaSubsampling, ColorMetadata, YuvPicture,
+    };
+    let w = 16u32;
+    let h = 16u32;
+    let hdr = ColorMetadata::bt2020_pq();
+    // 10-bit 4:2:2 with non-8-bit-aligned values (513 and 515 -> midpoint 514, not divisible by 4!)
+    let y1 = vec![513u16; (w * h) as usize];
+    let cb1 = vec![401u16; ((w / 2) * h) as usize];
+    let cr1 = vec![603u16; ((w / 2) * h) as usize];
+    let y2 = vec![515u16; (w * h) as usize];
+    let cb2 = vec![405u16; ((w / 2) * h) as usize];
+    let cr2 = vec![607u16; ((w / 2) * h) as usize];
+    let f1 = YuvPicture::new(w, h, 10, ChromaSubsampling::Yuv422, hdr, y1, cb1, cr1, None).unwrap();
+    let f2 = YuvPicture::new(w, h, 10, ChromaSubsampling::Yuv422, hdr, y2, cb2, cr2, None).unwrap();
+    let mid = blend_yuv(&f1, &f2, 0.5).unwrap();
+    assert_eq!(mid.bit_depth(), 10);
+    assert_eq!(mid.chroma(), ChromaSubsampling::Yuv422);
+    assert_eq!(mid.color(), hdr);
+    assert_eq!(mid.y()[0], 514);
+    assert_eq!(mid.cb()[0], 403);
+    assert_eq!(mid.cr()[0], 605);
+
+    // 12-bit 4:4:4 through motion-compensated renderer
+    let y1_12 = vec![2049u16; (w * h) as usize];
+    let cb1_12 = vec![1537u16; (w * h) as usize];
+    let cr1_12 = vec![2561u16; (w * h) as usize];
+    let y2_12 = vec![2053u16; (w * h) as usize];
+    let cb2_12 = vec![1541u16; (w * h) as usize];
+    let cr2_12 = vec![2565u16; (w * h) as usize];
+    let hlg = ColorMetadata::bt2020_hlg();
+    let p1 = YuvPicture::new(w, h, 12, ChromaSubsampling::Yuv444, hlg, y1_12, cb1_12, cr1_12, None).unwrap();
+    let p2 = YuvPicture::new(w, h, 12, ChromaSubsampling::Yuv444, hlg, y2_12, cb2_12, cr2_12, None).unwrap();
+    let ramp = SpeedRamp::constant(2.0 / 24.0, 2.0).unwrap().layout();
+    let samples = sample_frames(&ramp, 2, 24.0, 24.0).unwrap();
+    let rendered = render_yuv_samples_with_smoother(
+        &[p1, p2],
+        &samples,
+        Interpolation::Motion,
+        MotionSettings::for_picture(w, h),
+        None,
+    )
+    .unwrap();
+    assert_eq!(rendered.len(), samples.len());
+    assert_eq!(rendered[1].bit_depth(), 12);
+    assert_eq!(rendered[1].chroma(), ChromaSubsampling::Yuv444);
+    assert_eq!(rendered[1].color(), hlg);
+    assert_eq!(rendered[1].y()[0], 2051);
+}
+
+#[test]
+fn curve_aware_phase_and_wsola_preserve_pitch_across_ramps_reverse_and_hold() {
+    use time_remap::{stretch_audio_layout, AudioStretchMode};
+    let sr = 48_000.0;
+    let freq = 468.75; // bin-aligned for clean spectral check
+    let src_len = 24_000usize; // 0.5 s
+    let tone: Vec<f64> = (0..src_len)
+        .map(|i| (2.0 * std::f64::consts::PI * freq * i as f64 / sr).sin() * 0.5)
+        .collect();
+
+    // 1. Speed ramp (1.0 -> 2.0) with Phase and WSOLA preserves pitch at 468.75 Hz
+    let mut ramp = SpeedRamp::new();
+    ramp.push(RampSegment::Play {
+        start: 0.0,
+        end: 0.5,
+        direction: Direction::Forward,
+        profile: SpeedProfile::Ramp {
+            from: 1.0,
+            to: 2.0,
+            shape: RampShape::Bezier { first: 1.0, second: 2.0 },
+        },
+    })
+    .unwrap();
+    let layout = ramp.layout();
+    let out_len = (layout.output_duration() * sr).ceil() as usize;
+    for mode in [AudioStretchMode::Phase, AudioStretchMode::Wsola] {
+        let stretched = stretch_audio_layout(&tone, sr, &layout, out_len, mode).unwrap();
+        assert_eq!(stretched.len(), out_len);
+        let at_orig = strength_at(&stretched, freq, sr);
+        let at_shifted = strength_at(&stretched, freq / 1.5, sr);
+        assert!(
+            at_orig > at_shifted * 5.0,
+            "{mode:?} should preserve pitch across Bezier ramp: {at_orig} vs {at_shifted}"
+        );
+    }
+
+    // 2. Fast-forward (ratio 0.5) preserves pitch with Phase and WSOLA
+    let fast = SpeedRamp::constant(0.5, 0.5).unwrap().layout();
+    let fast_len = (fast.output_duration() * sr).ceil() as usize;
+    for mode in [AudioStretchMode::Phase, AudioStretchMode::Wsola] {
+        let squeezed = stretch_audio_layout(&tone, sr, &fast, fast_len, mode).unwrap();
+        assert_eq!(squeezed.len(), fast_len);
+        let at_orig = strength_at(&squeezed, freq, sr);
+        let at_doubled = strength_at(&squeezed, freq * 2.0, sr);
+        assert!(
+            at_orig > at_doubled * 4.0,
+            "{mode:?} fast-forward should preserve pitch: {at_orig} vs {at_doubled}"
+        );
+    }
+
+    // 3. Reverse + Hold produces silence during the hold and preserves pitch during reverse playback
+    let mut combo = SpeedRamp::new();
+    combo
+        .push(RampSegment::Play {
+            start: 0.0,
+            end: 0.25,
+            direction: Direction::Reverse,
+            profile: SpeedProfile::Constant(1.5),
+        })
+        .unwrap();
+    combo
+        .push(RampSegment::Hold {
+            at: 0.25,
+            seconds: 0.1,
+        })
+        .unwrap();
+    let combo_layout = combo.layout();
+    let combo_len = (combo_layout.output_duration() * sr).ceil() as usize;
+    let out = stretch_audio_layout(&tone, sr, &combo_layout, combo_len, AudioStretchMode::Phase)
+        .unwrap();
+    assert_eq!(out.len(), combo_len);
+    let play_samples = (0.25 * 1.5 * sr).round() as usize;
+    let at_orig = strength_at(&out[..play_samples], freq, sr);
+    let at_shifted = strength_at(&out[..play_samples], freq / 1.5, sr);
+    assert!(
+        at_orig > at_shifted * 5.0,
+        "reverse playback should preserve pitch: {at_orig} vs {at_shifted}"
+    );
+    let hold_peak = out[play_samples + 128..]
+        .iter()
+        .map(|s| s.abs())
+        .fold(0.0f64, f64::max);
+    assert!(hold_peak < 1e-9, "hold region must be clean silence (got {hold_peak})");
+}

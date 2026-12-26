@@ -5325,11 +5325,13 @@ impl App {
                 if row.is_empty() {
                     return Err("Enter a row before adding it".into());
                 }
-                if self.operation.kind == "time_remap" && field == "speed_points" {
-                    let mut points = self.operation.rows.get(&field).cloned().unwrap_or_default();
-                    points.push(OperationValue::Object(row.clone()));
+                if self.operation.kind == "time_remap"
+                    && matches!(field.as_str(), "speed_points" | "segments")
+                {
+                    let mut rows = self.operation.rows.get(&field).cloned().unwrap_or_default();
+                    rows.push(OperationValue::Object(row.clone()));
                     let mut options = serde_json::Map::new();
-                    options.insert(field.clone(), OperationValue::Array(points));
+                    options.insert(field.clone(), OperationValue::Array(rows));
                     crate::sound::validate_remap_options(&options)?;
                 }
                 self.operation
@@ -5401,6 +5403,24 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "time_remap" {
+                let cfr = self
+                    .operation
+                    .remap_defaults
+                    .get("cfr")
+                    .and_then(OperationValue::as_bool)
+                    .unwrap_or(true);
+                let preserve_alpha = self
+                    .operation
+                    .remap_defaults
+                    .get("preserve_alpha")
+                    .and_then(OperationValue::as_bool)
+                    .unwrap_or(true);
+                self.operation.bool_defaults.insert("cfr".into(), cfr);
+                self.operation
+                    .bool_defaults
+                    .insert("preserve_alpha".into(), preserve_alpha);
+            }
             if value == "disc_mastering" {
                 let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
                 let verify = settings.get_bool("burn.verify_after_burn").unwrap_or(true);
@@ -5944,9 +5964,20 @@ impl App {
         let hint = if self.operation.kind == "time_remap" {
             let defaults = &self.operation.remap_defaults;
             match key {
-                "speed" if defaults["speed_points"].is_array() => "Saved curve".to_owned(),
+                "speed" if defaults["speed_points"].is_array() || defaults["segments"].is_array() => {
+                    "Saved curve".to_owned()
+                }
                 _ if defaults[key].is_number() => format!("Default   {}", defaults[key]),
-                "search_radius" | "window_radius" | "bitrate_kbps" => "Automatic".to_owned(),
+                _ if defaults[key].as_str().is_some_and(|s| !s.is_empty()) => {
+                    format!("Default   {}", defaults[key].as_str().unwrap_or_default())
+                }
+                "search_radius"
+                | "window_radius"
+                | "bitrate_kbps"
+                | "max_bitrate_kbps"
+                | "audio_bitrate_kbps"
+                | "keyframe_interval"
+                | "target_fps" => "Automatic".to_owned(),
                 _ => "Click to enter".to_owned(),
             }
         } else {
@@ -6552,7 +6583,12 @@ impl App {
             if kind == "list" {
                 let rows = self.operation.rows.get(key).map_or(0, Vec::len);
                 let label = if self.operation.kind == "time_remap" {
-                    "Speed points".to_owned()
+                    match key {
+                        "speed_points" => "Speed points",
+                        "segments" => "Timeline segments",
+                        _ => key,
+                    }
+                    .to_owned()
                 } else {
                     key.replace('_', " ")
                 };
@@ -6589,7 +6625,22 @@ impl App {
                 );
             } else if kind == "choice" {
                 let label = if self.operation.kind == "time_remap" {
-                    "Interpolation".to_owned()
+                    match key {
+                        "interpolation" => "Interpolation",
+                        "direction" => "Playback direction",
+                        "ramp_shape" => "Ramp curve",
+                        "audio_mode" => "Audio stretch",
+                        "audio_resync" => "Audio resync",
+                        "container" => "Container",
+                        "video_codec" => "Video codec",
+                        "audio_codec" => "Audio codec",
+                        "rate_control" => "Rate control",
+                        "bit_depth" => "Bit depth",
+                        "chroma" => "Chroma sampling",
+                        "accelerator" => "Compute route",
+                        _ => key,
+                    }
+                    .to_owned()
                 } else {
                     key.replace('_', " ")
                 };
@@ -6695,9 +6746,19 @@ impl App {
                         "output" => "Output",
                         "speed" => "Duration ratio",
                         "refinements" => "Motion refinements",
-                        "bitrate_kbps" => "Bitrate (kbps)",
+                        "bitrate_kbps" => "Target bitrate (kbps)",
+                        "max_bitrate_kbps" => "Max bitrate (kbps)",
                         "search_radius" => "Search radius (px)",
                         "window_radius" => "Window radius (px)",
+                        "audio_sync_offset_ms" => "Audio sync offset (ms)",
+                        "sync_reference" => "Sync reference",
+                        "target_fps" => "Target frame rate",
+                        "qp" => "Quantizer (QP)",
+                        "crf" => "Quality factor (CRF)",
+                        "passes" => "VBR passes (1 or 2)",
+                        "keyframe_interval" => "Keyframe interval",
+                        "audio_bitrate_kbps" => "Audio bitrate (kbps)",
+                        "audio_bit_depth" => "Audio bit depth (16/24)",
                         _ => key,
                     }.to_owned()
                 } else if self.operation.action == "menu_picture" {
@@ -8324,6 +8385,44 @@ mod operation_tests {
         let delivered = crate::unified_pipeline::studio(&source, &data.path.join("studio.mp4"), &steps).unwrap();
         assert_eq!(delivered["steps"][0]["frames"], 4);
         assert_eq!(delivered["frames"], 4);
+
+        // Pages 1-3 expose curve, resync, container/codec/rate-control, precision,
+        // and accelerator controls without scrolling, and build valid payloads.
+        app.action("op:kind:time_remap").unwrap();
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for hit in [
+            "op:choice:direction:reverse",
+            "op:list:segments",
+            "op:choice:audio_mode:wsola",
+            "op:choice:audio_resync:auto",
+            "op:field:audio_sync_offset_ms",
+            "op:field:target_fps",
+            "op:toggle:cfr",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == hit), "Page 1 missing {hit}");
+        }
+        app.action("op:choice:direction:reverse").unwrap();
+        app.action("op:choice:audio_mode:wsola").unwrap();
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        for hit in [
+            "op:field:max_bitrate_kbps",
+            "op:field:qp",
+            "op:field:crf",
+            "op:field:passes",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == hit), "Page 2 missing {hit}");
+        }
+        app.action("op:fields:3").unwrap();
+        app.draw(&mut canvas);
+        for hit in ["op:toggle:preserve_alpha", "op:field:audio_bitrate_kbps", "op:field:audio_bit_depth"] {
+            assert!(app.hits.iter().any(|h| h.action == hit), "Page 3 missing {hit}");
+        }
+        let payload = app.operation.payload().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["direction"], "reverse");
+        assert_eq!(parsed["audio_mode"], "wsola");
     }
 
     #[test]

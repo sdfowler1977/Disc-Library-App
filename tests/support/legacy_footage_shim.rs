@@ -1187,6 +1187,35 @@ pub(crate) fn read_hevc_annexb(path: &Path) -> Result<Clip, String> {
     Ok(Clip { width, height, fps: (numerator, denominator), frames, audio: Vec::new() })
 }
 
+fn clip_to_precision(clip: Clip) -> Result<crate::footage::PrecisionClip, String> {
+    let mut frames = Vec::with_capacity(clip.frames.len());
+    for rgb in &clip.frames {
+        frames.push(crate::footage::PrecisionFrame::Rgb16(
+            disc_library::time_remap::Picture::from_rgb24(clip.width, clip.height, rgb)
+                .map_err(|e| e.to_string())?,
+        ));
+    }
+    Ok(crate::footage::PrecisionClip {
+        width: clip.width,
+        height: clip.height,
+        fps: clip.fps,
+        bit_depth: 8,
+        chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
+        has_alpha: false,
+        color: disc_library::time_remap::ColorMetadata::bt709(),
+        frames,
+        audio: clip.audio,
+    })
+}
+
+pub(crate) fn read_matroska_precision(path: &Path) -> Result<crate::footage::PrecisionClip, String> {
+    clip_to_precision(read_matroska(path)?)
+}
+
+pub(crate) fn read_avi_precision(path: &Path) -> Result<crate::footage::PrecisionClip, String> {
+    clip_to_precision(read_avi(path)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

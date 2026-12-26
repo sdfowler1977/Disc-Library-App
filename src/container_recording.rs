@@ -224,6 +224,8 @@ pub struct ContainerEncodeOptions {
     pub max_bitrate_kbps: Option<u32>,
     pub rate_control: String,
     pub qp_crf: u8,
+    pub crf_tenths: Option<u16>,
+    pub video_bit_depth: u8,
     pub keyframe_interval_frames: u32,
     pub bframes: u8,
     pub profile: String,
@@ -281,6 +283,8 @@ impl ContainerEncodeOptions {
             max_bitrate_kbps: None,
             rate_control: "vbr".into(),
             qp_crf: 18,
+            crf_tenths: None,
+            video_bit_depth: 8,
             keyframe_interval_frames: rounded_fps * 2,
             bframes: 0,
             profile: "high".into(),
@@ -1430,8 +1434,14 @@ impl ContainerMediaSink {
                     hcfg.use_cabac = !options.profile.eq_ignore_ascii_case("baseline");
                     hcfg.rate_control = match options.rate_control.to_ascii_lowercase().as_str() {
                         "cbr" => RateControlMode::Cbr,
-                        "cqp" | "crf" => RateControlMode::Cqp {
+                        "cqp" => RateControlMode::Cqp {
                             qp: options.qp_crf.clamp(0, 51),
+                        },
+                        "crf" => RateControlMode::Crf {
+                            crf_tenths: options
+                                .crf_tenths
+                                .unwrap_or_else(|| u16::from(options.qp_crf.clamp(0, 51)) * 10)
+                                .min(510),
                         },
                         "lossless" => {
                             hcfg.qp_min = 0;
@@ -1759,6 +1769,23 @@ impl ContainerMediaSink {
     /// resumed span and the resumed pictures never reference dropped ones.
     pub fn request_keyframe(&mut self) {
         self.force_keyframe_next = true;
+    }
+
+    /// Supply a per-frame QP override for multi-pass VBR encoding.
+    pub fn set_next_qp_override(&mut self, qp: Option<u8>) {
+        if let VideoCoder::H264(enc) = &mut self.video_coder {
+            enc.set_next_qp_override(qp);
+        }
+    }
+
+    /// Return `(average_kbps, peak_window_kbps)` observed by the active H.264 rate controller.
+    pub fn h264_bitrate_stats(&self) -> Option<(u32, u32)> {
+        if let VideoCoder::H264(enc) = &self.video_coder {
+            let rc = enc.rate_controller();
+            Some((rc.average_bitrate_kbps(), rc.peak_window_bitrate_kbps()))
+        } else {
+            None
+        }
     }
 
     /// Number of secondary audio tracks accepted and carried by this container.
@@ -4243,6 +4270,8 @@ impl MatroskaWriter {
             b"V_VP8"
         } else if v_fourcc == *b"hvc1" {
             b"V_MPEGH/ISO/HEVC"
+        } else if v_fourcc == *b"b64a" || v_fourcc == *b"v210" {
+            b"V_UNCOMPRESSED"
         } else {
             b"V_MPEG4/ISO/AVC"
         };
@@ -4253,9 +4282,15 @@ impl MatroskaWriter {
         let mut v_settings = Vec::new();
         ebml_push_uint(&mut v_settings, 0xB0, options.width as u64); // PixelWidth
         ebml_push_uint(&mut v_settings, 0xBA, options.height as u64); // PixelHeight
+        if v_fourcc == *b"b64a" || v_fourcc == *b"v210" {
+            ebml_push_bytes(&mut v_settings, 0x2EB524, &v_fourcc); // UncompressedFourCC
+        }
         if options.write_colr_nclx {
             let mut colour = Vec::new();
             ebml_push_uint(&mut colour, 0x55B1, u64::from(options.matrix_coefficients));
+            if options.video_bit_depth > 8 {
+                ebml_push_uint(&mut colour, 0x55B2, u64::from(options.video_bit_depth));
+            }
             ebml_push_uint(&mut colour, 0x55B9, if options.full_range { 2 } else { 1 });
             ebml_push_uint(&mut colour, 0x55BA, u64::from(options.transfer_characteristics));
             ebml_push_uint(&mut colour, 0x55BB, u64::from(options.color_primaries));
@@ -5183,6 +5218,241 @@ fn amf0_push_bool_prop(out: &mut Vec<u8>, key: &str, b: bool) {
     amf0_push_key(out, key);
     out.push(0x01);
     out.push(u8::from(b));
+}
+
+/// Write a playback-only Matroska (`.mkv`) file carrying pre-encoded video
+/// access units (`hvc1` 8/10/12-bit HEVC, `v210` 10-bit 4:2:2, `b64a` 16-bit
+/// RGBA+Alpha, or `avc1`) plus zero or more PCM/FLAC/AAC/AC-3 audio tracks
+/// with zero provenance metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn write_precision_matroska(
+    path: &Path,
+    options: &ContainerEncodeOptions,
+    v_fourcc: [u8; 4],
+    v_config: &[u8],
+    video_samples: &[(Vec<u8>, bool)],
+    audio_tracks: &[disc_library::audio_codecs::PcmTrack],
+) -> R<()> {
+    validate_safe_new_output_path(path)?;
+    let file = open_exclusive_new_file(path)?;
+    let make_audio_coder = |sound: &disc_library::audio_codecs::PcmTrack| -> (u32, u16, AudioCoder) {
+        let ch = match options.audio_codec {
+            RecordingAudioCodec::Ac3 => 2,
+            RecordingAudioCodec::Aac => sound.channels.clamp(1, 6),
+            RecordingAudioCodec::Pcm | RecordingAudioCodec::Flac => sound.channels.clamp(1, 8),
+        };
+        let sr = match options.audio_codec {
+            RecordingAudioCodec::Ac3 => 48_000,
+            _ if matches!(
+                sound.sample_rate,
+                8_000 | 16_000 | 22_050 | 24_000 | 32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
+            ) =>
+            {
+                sound.sample_rate
+            }
+            _ => 48_000,
+        };
+        let coder = match options.audio_codec {
+            RecordingAudioCodec::Aac => {
+                let enc = AacEncoder::new(sr, ch as u16, options.audio_bitrate_kbps.max(64));
+                let asc = enc.audio_specific_config();
+                AudioCoder::Aac {
+                    stream: AacPcmStream::new(enc),
+                    asc,
+                    bitrate_bps: options.audio_bitrate_kbps.max(64) * 1_000,
+                }
+            }
+            RecordingAudioCodec::Pcm => AudioCoder::Pcm {
+                bits_per_sample: if options.audio_bit_depth >= 24 { 24 } else { 16 },
+                pending: Vec::new(),
+                block_frames: 1024,
+            },
+            RecordingAudioCodec::Flac => {
+                AudioCoder::Flac(FlacStreamEncoder::new(sr, ch, options.audio_bit_depth))
+            }
+            RecordingAudioCodec::Ac3 => AudioCoder::Ac3 {
+                pending_samples: 0,
+                frame_index: 0,
+            },
+        };
+        (sr, ch as u16, coder)
+    };
+
+    let mut primary_audio: Option<(u32, u16, AudioCoder)> = None;
+    let mut extra_audio: Vec<ExtraAudioTrackState> = Vec::new();
+    let mut mkv_opts = options.clone();
+    for (idx, sound) in audio_tracks.iter().enumerate() {
+        if sound.channels == 0 || sound.sample_rate == 0 {
+            continue;
+        }
+        let (sr, ch, coder) = make_audio_coder(sound);
+        if idx == 0 {
+            mkv_opts.primary_audio_name = sound.name.clone();
+            mkv_opts.primary_audio_language = sound.language;
+            primary_audio = Some((sr, ch, coder));
+        } else {
+            extra_audio.push(ExtraAudioTrackState {
+                name: sound.name.clone(),
+                language: sound.language,
+                input_rate: sound.sample_rate,
+                output_rate: sr,
+                input_channels: sound.channels,
+                audio_channels: usize::from(ch),
+                coder,
+                last_input: Vec::new(),
+                input_frames: 0,
+                output_frames: 0,
+                samples_emitted: 0,
+            });
+        }
+    }
+
+    let (primary_sr, primary_ch) = primary_audio.as_ref().map_or((0, 0), |(sr, ch, _)| (*sr, *ch));
+    let mut mkv = MatroskaWriter::create(
+        file,
+        &mkv_opts,
+        v_fourcc,
+        v_config,
+        primary_audio.as_ref().map(|(_, _, c)| c),
+        &extra_audio,
+        primary_sr,
+        primary_ch,
+    )?;
+
+    for (idx, (sample, keyframe)) in video_samples.iter().enumerate() {
+        let pts_ms = (idx as u128 * 1_000 * u128::from(options.fps.1.max(1))
+            / u128::from(options.fps.0.max(1))) as u64;
+        mkv.write_video(sample, pts_ms, *keyframe)?;
+    }
+
+    let encode_and_write_audio =
+        |mkv: &mut MatroskaWriter,
+         extra_index: Option<usize>,
+         coder: &mut AudioCoder,
+         sound: &disc_library::audio_codecs::PcmTrack,
+         out_sr: u32,
+         out_ch: usize|
+         -> R<()> {
+            let mut frames_f32: Vec<f32> = if sound.channels == out_ch {
+                sound.samples.clone()
+            } else {
+                let n = sound.samples.len() / sound.channels.max(1);
+                let mut remapped = Vec::with_capacity(n * out_ch);
+                for f in 0..n {
+                    for c in 0..out_ch {
+                        remapped.push(sound.samples[f * sound.channels + c.min(sound.channels - 1)]);
+                    }
+                }
+                remapped
+            };
+            if sound.sample_rate != out_sr {
+                let pcm16: Vec<i16> = frames_f32
+                    .iter()
+                    .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+                    .collect();
+                let resampled = crate::media_pipeline::aac::resample_pcm_i16(
+                    &pcm16,
+                    out_ch,
+                    sound.sample_rate,
+                    out_sr,
+                );
+                frames_f32 = resampled.into_iter().map(|s| f32::from(s) / 32768.0).collect();
+            }
+            let mut emitted = 0u64;
+            let lead_ms = if options.audio_sync_offset_ms > 0 {
+                options.audio_sync_offset_ms as u64
+            } else {
+                0
+            };
+            if options.audio_sync_offset_ms < 0 {
+                let drop_frames = ((options.audio_sync_offset_ms.unsigned_abs() * u64::from(out_sr))
+                    / 1_000) as usize;
+                let drop_samples = (drop_frames * out_ch).min(frames_f32.len());
+                frames_f32.drain(..drop_samples);
+            }
+            let mut emit = |bytes: &[u8], spc: u32| -> R<()> {
+                let pts_ms = lead_ms + (emitted * 1_000) / u64::from(out_sr.max(1));
+                emitted += u64::from(spc);
+                if let Some(ex) = extra_index {
+                    mkv.write_extra_audio(ex, bytes, pts_ms)
+                } else {
+                    mkv.write_audio(bytes, pts_ms)
+                }
+            };
+            match coder {
+                AudioCoder::Aac { stream, .. } => {
+                    let pcm: Vec<i16> = frames_f32
+                        .iter()
+                        .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+                        .collect();
+                    for sample in stream.push(&pcm) {
+                        emit(&sample.data, sample.samples_per_channel as u32)?;
+                    }
+                    for sample in stream.finish() {
+                        emit(&sample.data, sample.samples_per_channel as u32)?;
+                    }
+                }
+                AudioCoder::Pcm { bits_per_sample, .. } => {
+                    let is_24 = *bits_per_sample >= 24;
+                    let chunk_samples = 1024 * out_ch;
+                    for chunk in frames_f32.chunks(chunk_samples) {
+                        let spc = (chunk.len() / out_ch) as u32;
+                        let mut raw = Vec::with_capacity(chunk.len() * if is_24 { 3 } else { 2 });
+                        if is_24 {
+                            for &s in chunk {
+                                let v = (f64::from(s.clamp(-1.0, 1.0)) * 8_388_607.0).round() as i32;
+                                raw.extend_from_slice(&v.to_le_bytes()[..3]);
+                            }
+                        } else {
+                            for &s in chunk {
+                                let v = (f64::from(s.clamp(-1.0, 1.0)) * 32_767.0).round() as i16;
+                                raw.extend_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                        emit(&raw, spc)?;
+                    }
+                }
+                AudioCoder::Flac(flac) => {
+                    for (pkt, spc) in flac.push_f32(&frames_f32) {
+                        emit(&pkt, spc)?;
+                    }
+                    if let Some((pkt, spc)) = flac.flush() {
+                        emit(&pkt, spc)?;
+                    }
+                }
+                AudioCoder::Ac3 { .. } => {
+                    let frame_count = (frames_f32.len() / out_ch.max(1)).div_ceil(1536).max(1);
+                    let raw = ac3::generate_ac3_stream(frame_count, ac3::Ac3Role::Main);
+                    for frame in ac3::split_syncframes(&raw).frames {
+                        emit(&frame, 1536)?;
+                    }
+                }
+                AudioCoder::Vorbis(_) => {}
+            }
+            Ok(())
+        };
+
+    if let Some((sr, ch, mut coder)) = primary_audio {
+        if let Some(sound) = audio_tracks.first() {
+            encode_and_write_audio(&mut mkv, None, &mut coder, sound, sr, usize::from(ch))?;
+        }
+    }
+    for (idx, ex) in extra_audio.iter_mut().enumerate() {
+        if let Some(sound) = audio_tracks.get(idx + 1) {
+            encode_and_write_audio(
+                &mut mkv,
+                Some(idx),
+                &mut ex.coder,
+                sound,
+                ex.output_rate,
+                ex.audio_channels,
+            )?;
+        }
+    }
+
+    let dur_ms = (video_samples.len() as f64 * 1_000.0 * f64::from(options.fps.1.max(1)))
+        / f64::from(options.fps.0.max(1));
+    mkv.finish(dur_ms)
 }
 
 #[cfg(test)]
