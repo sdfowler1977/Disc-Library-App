@@ -358,6 +358,7 @@ pub fn cli(a: &[String]) -> R<String> {
  },
  "--scan"=>Ok(scan(Path::new(arg(2)?))?.iter().map(|j|j.summary()).collect::<Vec<_>>().join("\n")),
  "--convert"=>{
+     crate::engine_cli::sync_memory_budget_settings()?;
      let src=std::path::absolute(arg(2)?).msg()?;
      let dst=std::path::absolute(arg(3)?).msg()?;
      let mut req=crate::file_convert::ConvertRequest::new(src.clone(),dst.clone());
@@ -406,15 +407,19 @@ pub fn cli(a: &[String]) -> R<String> {
          })?;
          Ok(serde_json::json!({
              "converted": report.converted,
+             "parallel_files": report.parallel_files,
+             "resource_mode": req.resources.mode.key(),
              "failed": report.failed,
              "outputs": report.outputs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
              "errors": report.errors,
          }).to_string())
      } else {
-         crate::file_convert::convert_file(&req,|f|{
+         let (summary, resources) = crate::file_convert::convert_measured(&req,|f|{
              eprintln!("Converting {:.0}%",f*100.0);
              Ok(())
-         })
+         })?;
+         eprintln!("Conversion resources {resources}");
+         Ok(summary)
      }
  },
  "--import"=>{

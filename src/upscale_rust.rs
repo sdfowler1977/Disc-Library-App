@@ -882,10 +882,20 @@ impl ParallelNeuralPool {
         let Some(path) = weights.filter(|p| p.is_file()) else {
             return Ok(None);
         };
-        let workers = sr_engine::ModelBackend::parallel_workers();
+        let mut workers = sr_engine::ModelBackend::parallel_workers();
         let resolved_mode = crate::temporal_vsr::resolve_effective_mode(configured_mode, &workers);
         if resolved_mode == crate::temporal_vsr::ResolvedUpscaleMode::Fast || workers.is_empty() {
             return Ok(None);
+        }
+        // Resolve the quality tier against the original hardware first.
+        // Conversions share eligible devices across files and independent
+        // tiles. Ordered temporal state and the selected backend stay intact.
+        if let Some(schedule) = crate::media_pipeline::compute::ConversionSchedule::current() {
+            schedule.assign_devices(&mut workers);
+            if workers.len() > 1 && workers.iter().all(|(b, _)| *b == sr_engine::ModelBackend::Gpu) {
+                let ids = workers.iter().filter_map(|(_, id)| id.clone()).collect();
+                let _ = schedule.tile_devices.set(ids);
+            }
         }
         let route_note = if backend_command.trim().is_empty() {
             "built-in model".to_owned()

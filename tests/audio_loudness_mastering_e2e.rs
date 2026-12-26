@@ -3981,3 +3981,152 @@ fn bs1770_overlap_lra_surround_roles_linked_dynamics_and_early_output_guards_e2e
 
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn conversion_profiles_remux_the_same_recording_through_the_cli() {
+    let dir = scratch("recording-profiles");
+    let input = dir.join("stereo.wav");
+    tone(&input, 48_000, 2, 2, 440.0, 0.3);
+    let server = serve(&dir);
+    let saved = server.call(
+        "replay_save",
+        json!({"duration_seconds":2, "width":64, "height":48,
+            "name":"recording", "source_wav":input}),
+    );
+    assert_eq!(saved["isError"], false, "{saved}");
+    let movie = PathBuf::from(saved["structuredContent"]["saved"].as_str().unwrap());
+    let mut reference = None;
+    for mode in ["standard", "performance", "yolo"] {
+        let output = dir.join(format!("{mode}.mkv"));
+        let run = process(&dir)
+            .arg("--convert")
+            .arg(&movie)
+            .arg(&output)
+            .args(["--lossless", "--memory-budget-mode", mode])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{log}");
+        let receipt: Value = serde_json::from_str(
+            log.lines()
+                .find_map(|s| s.strip_prefix("Conversion resources "))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["mode"], mode);
+        assert!(receipt["workers_used"].as_u64().unwrap() > 0);
+        assert!(receipt["largest_transfer_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(decode_and_check(&dir, &output, 2, 1.5)["has_video"], true);
+        let bytes = fs::read(&output).unwrap();
+        assert!(reference.get_or_insert_with(|| bytes.clone()) == &bytes);
+    }
+    drop(server);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn conversion_profiles_follow_rpc_saved_settings_cli_precedence_and_real_audio_work() {
+    let dir = scratch("conversion-profiles");
+    let input = dir.join("source.wav");
+    tone(&input, 48_000, 2, 1, 440.0, 0.4);
+    let server = serve(&dir);
+    let mut reference = None;
+    let mut master = None;
+    let mut observed = Vec::new();
+    for mode in ["standard", "performance", "yolo"] {
+        let set = server.rpc(
+            "settings.set",
+            json!({"key":"memory_budget.mode", "value":mode}),
+        );
+        assert_eq!(set["value"], mode, "{set}");
+        let status = server.call("memory_budget", json!({"action":"status"}));
+        let budget = &status["structuredContent"];
+        assert_eq!(budget["conversion"]["mode"], mode, "{status}");
+        let converted = dir.join(format!("{mode}.flac"));
+        let run = process(&dir)
+            .arg("--convert")
+            .arg(&input)
+            .arg(&converted)
+            .args(["--bit-depth", "24"])
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&run.stderr);
+        assert!(run.status.success(), "{log}");
+        let receipt: Value = serde_json::from_str(
+            log.lines()
+                .find_map(|s| s.strip_prefix("Conversion resources "))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(receipt["mode"], mode);
+        let workers = receipt["workers_used"].as_u64().unwrap();
+        assert!(workers > 0 && workers <= receipt["worker_slots"].as_u64().unwrap());
+        assert!(receipt["largest_transfer_bytes"].as_u64().unwrap() > 0);
+        observed.push(workers);
+        if mode == "yolo" {
+            assert!(receipt["ceiling_bytes"].is_null());
+            assert_eq!(receipt["software_caps_lifted"], true);
+            assert_eq!(
+                workers,
+                budget["runtime"]["cpu_cores"].as_u64().unwrap().min(12)
+            );
+        } else {
+            let ceiling = receipt["ceiling_bytes"].as_u64().unwrap();
+            let reserved = receipt["reserved_bytes"].as_u64().unwrap();
+            assert!(reserved <= ceiling && reserved <= receipt["headroom_bytes"].as_u64().unwrap());
+            if mode == "standard" {
+                assert_eq!(
+                    ceiling,
+                    budget["measured"]["system_total"].as_u64().unwrap() / 2
+                );
+                assert!(workers <= 2 && reserved < ceiling / 10);
+            }
+        }
+        let bytes = fs::read(converted).unwrap();
+        assert!(bytes.starts_with(b"fLaC"));
+        assert!(reference.get_or_insert_with(|| bytes.clone()) == &bytes);
+        let output = dir.join(format!("master-{mode}.wav"));
+        let params = json!({"source":input,"output":output,"target_lufs":-16.0});
+        let reply = server.call("audio_mastering", json!({"input":params.to_string()}));
+        assert_eq!(reply["isError"], false, "{reply}");
+        assert_eq!(reply["structuredContent"]["resource_budget"]["mode"], mode);
+        let bytes = fs::read(output).unwrap();
+        assert!(master.get_or_insert_with(|| bytes.clone()) == &bytes);
+    }
+    assert!(observed.windows(2).all(|pair| pair[0] <= pair[1]));
+    if observed[2] > 2 {
+        assert!(observed[0] < observed[1]);
+    }
+
+    // A per-call flag takes precedence over the saved mode. The tiny
+    // configured budget remains intact when the uncapped run finishes.
+    cli(&dir, &["--settings-set", "memory_budget.ceiling_bytes=1"]);
+    let dest = dir.join("protected.flac");
+    fs::write(&dest, b"prior output").unwrap();
+    let run = |flag| {
+        process(&dir)
+            .arg("--convert")
+            .arg(&input)
+            .arg(&dest)
+            .args(["--bit-depth", "24", flag])
+            .output()
+            .unwrap()
+    };
+    for flag in [
+        "--memory-budget-mode=standard",
+        "--memory-budget-mode=performance",
+    ] {
+        let result = run(flag);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("memory budget"));
+        assert_eq!(fs::read(&dest).unwrap(), b"prior output");
+    }
+    assert!(run("--yolo").status.success());
+    assert!(fs::read(&dest).unwrap() == reference.unwrap());
+    assert_eq!(
+        cli(&dir, &["--settings-get", "memory_budget.ceiling_bytes"])["value"],
+        1
+    );
+    drop(server);
+    fs::remove_dir_all(dir).unwrap();
+}

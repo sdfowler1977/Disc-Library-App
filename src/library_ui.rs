@@ -199,6 +199,9 @@ impl App {
             self.lib.settings = Some(Shelves::load(std::path::Path::new(&self.cfg.dest)));
         }
         self.lib.convert_view = true;
+        if let Err(error) = crate::engine_cli::sync_memory_budget_settings() {
+            self.lib.note = error;
+        }
         self.lib.stream_view = false;
         self.lib.resync_view = false;
         self.lib.library_view = false;
@@ -713,6 +716,7 @@ impl App {
                         .lib
                         .convert_format
                         .min(crate::file_convert::TargetFormat::ALL.len() - 1)];
+                    crate::engine_cli::sync_memory_budget_settings()?;
                     let mut req = crate::file_convert::ConvertRequest::new(src.clone(), out.clone());
                     req.lossless = self.lib.convert_lossless && !fmt.is_audio_only();
                     req.height = if req.lossless { 0 } else { self.lib.convert_height };
@@ -747,7 +751,7 @@ impl App {
                     let (tx, rx) = mpsc::channel();
                     self.lib.convert_job = Some(rx);
                     self.lib.convert_pct = 0.0;
-                    self.lib.note = "Starting conversion…".into();
+                    self.lib.note = format!("Starting conversion · {} resources", req.resources.mode.label());
                     thread::spawn(move || {
                         let res = if src.is_dir() {
                             let tx_p = tx.clone();
@@ -1834,6 +1838,16 @@ impl App {
             c.txt(x, t + 572, span, &self.lib.note, 14, false, AMBER);
 
             let busy = self.lib.convert_job.is_some();
+            use crate::memory_budget::ResourceMode;
+            let active = crate::memory_budget::shared_config().mode;
+            let width = ((span - 212) / 3).min(150);
+            for (i, mode) in [ResourceMode::Standard, ResourceMode::Performance, ResourceMode::Yolo]
+                .into_iter().enumerate()
+            {
+                let action = format!("cfg:set:memory_budget.mode:{}", mode.key());
+                self.btn(c, x + (width + 8) * i as i32, bottom - 58, width, 38,
+                    if busy { "" } else { &action }, mode.label(), if mode == active { 2 } else { 0 });
+            }
             self.btn(
                 c,
                 right - 180,
@@ -3748,6 +3762,13 @@ fn universal_file_converter_gui_layout_and_e2e() {
     }
 
     // Run real GUI conversion: 24-bit WAV -> 24-bit compressed FLAC @ -16 LUFS EBU R128!
+    for mode in ["performance", "yolo", "standard"] {
+        let action = format!("cfg:set:memory_budget.mode:{mode}");
+        assert!(app.hits.iter().any(|h| h.action == action));
+        app.action(&action).unwrap();
+        assert_eq!(crate::memory_budget::shared_config().mode.key(), mode);
+        assert_eq!(app.studio_settings.get_text("memory_budget.mode").unwrap(), mode);
+    }
     app.lib.convert_src = src_wav.display().to_string();
     app.action("lib:convert-fmt:3").unwrap(); // FLAC
     app.action("lib:convert-bits:24").unwrap();

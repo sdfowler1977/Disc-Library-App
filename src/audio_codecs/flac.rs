@@ -48,7 +48,7 @@ fn crc16(data: &[u8]) -> u16 {
 }
 
 /// Minimal RFC 1321 MD5 for FLAC STREAMINFO PCM checksum.
-struct Md5 {
+pub struct Md5 {
     state: [u32; 4],
     count: u64,
     buf: [u8; 64],
@@ -56,7 +56,7 @@ struct Md5 {
 }
 
 impl Md5 {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             state: [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476],
             count: 0,
@@ -65,7 +65,7 @@ impl Md5 {
         }
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub fn update(&mut self, mut data: &[u8]) {
         self.count += data.len() as u64;
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(data.len());
@@ -89,7 +89,7 @@ impl Md5 {
         }
     }
 
-    fn finalize(mut self) -> [u8; 16] {
+    pub fn finalize(mut self) -> [u8; 16] {
         let bit_len = self.count.wrapping_mul(8);
         self.update(&[0x80]);
         let pad = if self.buf_len <= 56 {
@@ -713,7 +713,10 @@ pub fn encode_flac_packets(track: &PcmTrack) -> Result<(Vec<u8>, Vec<(Vec<u8>, u
         ));
     }
     if track.sample_rate == 0 || track.sample_rate > 655_350 {
-        return Err(format!("Unsupported FLAC sample rate {}", track.sample_rate));
+        return Err(format!(
+            "Unsupported FLAC sample rate {}",
+            track.sample_rate
+        ));
     }
     let total_frames = track.frames();
     let channels = track.channels;
@@ -721,47 +724,49 @@ pub fn encode_flac_packets(track: &PcmTrack) -> Result<(Vec<u8>, Vec<(Vec<u8>, u
 
     // Quantize to 24-bit signed PCM and compute exact RFC 1321 MD5
     let mut md5 = Md5::new();
-    let mut pcm = Vec::with_capacity(total_frames * channels);
-    let mut md5_chunk = Vec::with_capacity(3 * channels);
-    for frame in 0..total_frames {
-        md5_chunk.clear();
-        for ch in 0..channels {
-            let s = f32_to_i24(track.samples[frame * channels + ch]);
-            pcm.push(i64::from(s));
-            md5_chunk.push((s & 0xFF) as u8);
-            md5_chunk.push(((s >> 8) & 0xFF) as u8);
-            md5_chunk.push(((s >> 16) & 0xFF) as u8);
-        }
-        md5.update(&md5_chunk);
-    }
-    let digest = md5.finalize();
-
     let mut packets = Vec::with_capacity(total_frames.div_ceil(DEFAULT_BLOCK_SIZE));
     let mut min_frame = u32::MAX;
     let mut max_frame = 0u32;
     let mut min_block = u16::MAX;
     let mut max_block = 0u16;
-    let mut pos = 0usize;
-    let mut frame_index = 0u64;
-    while pos < total_frames {
-        let count = DEFAULT_BLOCK_SIZE.min(total_frames - pos);
+    let schedule = crate::media_pipeline::compute::ConversionSchedule::current();
+    let encode = |frame_index: usize| {
+        let pos = frame_index * DEFAULT_BLOCK_SIZE;
+        let count = (total_frames - pos).min(DEFAULT_BLOCK_SIZE);
         let mut ch_blocks = vec![Vec::with_capacity(count); channels];
+        let mut raw = Vec::with_capacity(3 * channels * count);
         for i in 0..count {
             let base = (pos + i) * channels;
             for ch in 0..channels {
-                ch_blocks[ch].push(pcm[base + ch]);
+                let sample = f32_to_i24(track.samples[base + ch]);
+                ch_blocks[ch].push(i64::from(sample));
+                raw.extend_from_slice(&sample.to_le_bytes()[..3]);
             }
         }
-        let frame_bytes = encode_frame(&ch_blocks, track.sample_rate, frame_index, bps);
-        let len = frame_bytes.len() as u32;
-        min_frame = min_frame.min(len);
-        max_frame = max_frame.max(len);
-        min_block = min_block.min(count as u16);
-        max_block = max_block.max(count as u16);
-        packets.push((frame_bytes, count as u32));
-        pos += count;
-        frame_index += 1;
+        (
+            encode_frame(&ch_blocks, track.sample_rate, frame_index as u64, bps),
+            count,
+            raw,
+        )
+    };
+    let width = schedule.as_ref().map_or(1, |s| s.workers);
+    let blocks = total_frames.div_ceil(DEFAULT_BLOCK_SIZE);
+    for base in (0..blocks).step_by(width) {
+        let frames = match &schedule {
+            Some(s) => s.ordered(width.min(blocks - base), |i| encode(base + i)),
+            None => vec![encode(base)],
+        };
+        for (frame_bytes, count, raw) in frames {
+            md5.update(&raw);
+            let len = frame_bytes.len() as u32;
+            min_frame = min_frame.min(len);
+            max_frame = max_frame.max(len);
+            min_block = min_block.min(count as u16);
+            max_block = max_block.max(count as u16);
+            packets.push((frame_bytes, count as u32));
+        }
     }
+    let digest = md5.finalize();
 
     let streaminfo = build_streaminfo(
         track.sample_rate,

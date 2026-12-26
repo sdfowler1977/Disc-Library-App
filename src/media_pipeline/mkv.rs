@@ -169,7 +169,8 @@ impl MkvWriter {
     pub fn create(output: &Path, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
         let file = File::create(output)
             .map_err(|e| format!("Cannot create Matroska file {}: {e}", output.display()))?;
-        let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+        let chunk = super::compute::ConversionSchedule::current().map_or(4 * 1024 * 1024, |s| s.io_bytes);
+        let mut writer = BufWriter::with_capacity(chunk, file);
 
         // 1. EBML Header (0x1A45DFA3)
         let mut ebml_body = Vec::new();
@@ -912,8 +913,11 @@ pub fn remux_transport_to_mkv_with_chapters(
     let mut mkv = MkvWriter::create(output, title, &specs)?;
 
     // Pass 2 (streaming 4 MB chunks): copy every video, audio, and PGS Display Set cleanly.
-    let mut reader = BufReader::with_capacity(4 * 1024 * 1024, File::open(source).map_err(|e| e.to_string())?);
-    let mut chunk = vec![0u8; pkt_size * 20_000]; // ~3.84 MB exact packet multiple
+    let schedule = super::compute::ConversionSchedule::current();
+    let chunk = schedule.as_ref().map_or(4 * 1024 * 1024, |s| s.io_bytes);
+    let mut reader = BufReader::with_capacity(chunk, File::open(source).map_err(|e| e.to_string())?);
+    let packets = schedule.as_ref().map_or(20_000, |s| (s.io_bytes / pkt_size).max(1));
+    let mut chunk = vec![0u8; pkt_size * packets];
     let mut pending: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
     let mut pgs_assemblers: BTreeMap<u16, crate::pgs_subtitles::PgsAssembler> = BTreeMap::new();
     let mut last_pts_ms: BTreeMap<u16, u64> = BTreeMap::new();
@@ -1107,35 +1111,39 @@ pub fn remux_mp4_to_mkv(
         }
     }
     let mut mkv = MkvWriter::create(output, title, &specs)?;
-    let mut file = File::open(source).map_err(|e| format!("Open MP4: {e}"))?;
     let total_samples: usize = track_map
         .iter()
         .map(|&(idx, _)| tracks[idx].sizes.len())
         .sum();
     let mut done = 0usize;
-    // Collect (pts_ms, track_idx, mkv_track_num, sample_idx, keyframe) and interleave in PTS order.
-    let mut events: Vec<(u64, usize, u64, usize, bool)> = Vec::with_capacity(total_samples);
+    // One cursor per track. Merge by presentation timestamp and track
+    // number, exactly matching the prior stable order even at equal PTS.
+    let mut pending = std::collections::BinaryHeap::new();
     for &(idx, tnum) in &track_map {
-        let tr = &tracks[idx];
-        let ts_scale = u64::from(tr.timescale.max(1));
-        let delta = u64::from(tr.sample_delta.max(1));
-        for s in 0..tr.sizes.len() {
-            let pts_ms = (s as u64 * delta * 1000) / ts_scale;
-            let key = !tr.is_video()
-                || tr.sync_samples.is_empty()
-                || tr.sync_samples.contains(&((s + 1) as u32));
-            events.push((pts_ms, idx, tnum, s, key));
+        if !tracks[idx].sizes.is_empty() {
+            pending.push(std::cmp::Reverse((0u64, tnum, idx, 0usize)));
         }
     }
-    events.sort_by_key(|e| (e.0, e.2));
-    for (pts_ms, idx, tnum, s, key) in events {
-        let bytes = mp4::read_sample(&mut file, &tracks[idx], s)?;
-        mkv.write_block(tnum, pts_ms, key, &bytes)?;
+    let events = std::iter::from_fn(|| {
+        let std::cmp::Reverse((pts, tnum, idx, s)) = pending.pop()?;
+        let tr = &tracks[idx];
+        if s + 1 < tr.sizes.len() {
+            let next = (s + 1) as u64 * u64::from(tr.sample_delta.max(1)) * 1000
+                / u64::from(tr.timescale.max(1));
+            pending.push(std::cmp::Reverse((next, tnum, idx, s + 1)));
+        }
+        let key = !tr.is_video() || tr.sync_samples.is_empty()
+            || tr.sync_samples.contains(&((s + 1) as u32));
+        Some((tr, s, (pts, tnum, key)))
+    });
+    mp4::visit_samples(source, events, |(pts_ms, tnum, key), sample| {
+        mkv.write_block(tnum, pts_ms, key, &sample)?;
         done += 1;
         if done % 512 == 0 && total_samples > 0 {
             progress(done as f32 / total_samples as f32)?;
         }
-    }
+        Ok(())
+    })?;
     let frames = video.sizes.len() as u64;
     let dur_ms = mkv.max_ts_ms.saturating_add(default_dur_ns / 1_000_000);
     let chapters = mp4::read_chapters(source).unwrap_or_default();
