@@ -2001,10 +2001,14 @@ pub(crate) fn run_dtls12_srtp_client_handshake(
     let mut got_server_ccs = false;
     let mut got_server_fin = false;
     last_retransmit = Instant::now();
+    // Start the response timeout after sending this flight. Preparing the
+    // client's reply can consume the entire first flight's wait on a busy
+    // host. Retransmissions and keepalives must not extend this deadline.
+    let finished_deadline = last_retransmit + timeout;
     retransmit_interval = Duration::from_millis(500);
 
     while !got_server_fin {
-        if Instant::now() >= deadline {
+        if Instant::now() >= finished_deadline {
             return Err("Timed out waiting for DTLS 1.2 Server Finished".into());
         }
         let _ = socket.set_read_timeout(Some(Duration::from_millis(200)));
