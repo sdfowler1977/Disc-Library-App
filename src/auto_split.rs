@@ -279,10 +279,17 @@ impl SplitTick {
     }
 }
 
+/// Maximum possible value of per-frame `motion_energy` reported by
+/// `screen_capture::analysis::analyze_frame` (`mean_channel_motion`), which
+/// averages `|dR| + |dG| + |dB|` per sampled pixel (`3 * 255 = 765`).
+pub const MAX_MOTION_ENERGY: u32 = 3 * 255;
+
 /// The motion a picture has to reach before it counts as a scene change on
-/// its own. Without a floor a still picture would read as a change against a
-/// quiet average.
-const SCENE_FLOOR: u32 = 2_000;
+/// its own. Calibrated to the `0..=765` `mean_channel_motion` scale (~10% of
+/// full-scale RGB shift, i.e., an average delta of 25 per channel) so real
+/// scene transitions trigger while still desktops, noise, and small scrolling
+/// bands do not false-trigger against a quiet average.
+pub const SCENE_FLOOR: u32 = 75;
 
 /// How many pictures in a row have to carry the motion before the change is
 /// taken for a scene change and not for a shake of the camera.
@@ -354,7 +361,12 @@ impl BoundaryDetector {
             return None;
         }
         let scene = self.take_scene_boundary(tick);
-        self.update_motion_average(tick);
+        // Do not pollute the baseline moving average with an unconfirmed
+        // candidate spike frame, otherwise high `scene_ratio_percent` values
+        // (up to 2000%) can suppress the confirmation frame.
+        if self.motion_samples == 0 || self.scene_streak_frames == 0 {
+            self.update_motion_average(tick);
+        }
         let silence = self.take_silence_boundary(tick);
         let episode = self.take_episode_boundary(tick);
         // A new title for the programme is the strongest signal, a run of
@@ -394,9 +406,13 @@ impl BoundaryDetector {
 
     /// A cut point where the picture moved by more than it usually moves.
     fn take_scene_boundary(&mut self, tick: &SplitTick) -> Option<Boundary> {
+        if self.motion_samples == 0 {
+            return None;
+        }
         let ratio = f64::from(self.rules.scene_ratio_percent) / 100.0;
         let average = self.motion_average.max(1.0);
-        let hot = tick.motion_energy >= SCENE_FLOOR && f64::from(tick.motion_energy) >= average * ratio;
+        let hot =
+            tick.motion_energy >= SCENE_FLOOR && f64::from(tick.motion_energy) >= average * ratio;
         if hot {
             self.scene_streak_frames += 1;
             if self.scene_streak_frames == 1 {
@@ -771,12 +787,16 @@ pub fn name_segments(
 }
 
 /// The path the recorder writes the file of a segment to.
-fn segment_path(base: &Path, stem: &str, extension: &str, index: u32) -> PathBuf {
+///
+/// Segment 1 is written directly to `base` (`{stem}.{extension}`), and every
+/// rotated segment written by `ContainerMediaSink` / `Mp4Sink` is numbered
+/// from 2 (`{stem}_part2.{extension}`, `{stem}_part3.{extension}`, ...).
+pub fn segment_path(base: &Path, stem: &str, extension: &str, index: u32) -> PathBuf {
     let folder = base.parent().unwrap_or_else(|| Path::new("."));
     if index <= 1 {
         return base.to_path_buf();
     }
-    folder.join(format!("{stem}_part{}.{extension}", index - 1))
+    folder.join(format!("{stem}_part{index}.{extension}"))
 }
 
 #[cfg(test)]
@@ -973,5 +993,129 @@ mod tests {
         assert_eq!(SplitUnit::parse("chapter"), Some(SplitUnit::Chapter));
         assert_eq!(SplitUnit::parse("album"), None);
         assert_eq!(SplitUnit::all().len(), 3);
+    }
+
+    #[test]
+    fn scene_change_triggers_within_real_channel_motion_range() {
+        assert!(
+            SCENE_FLOOR < MAX_MOTION_ENERGY,
+            "scene floor ({SCENE_FLOOR}) must lie within 0..={MAX_MOTION_ENERGY}"
+        );
+        let mut detector = BoundaryDetector::new(rules());
+        // Typical active video motion on the 0..=765 mean_channel_motion scale.
+        for step in 0..30 {
+            assert!(detector.feed(&tick(step * 100, Some(-200), 15)).is_none());
+        }
+        // Real scene transition within 0..=765 (e.g. average 80/channel delta = 240).
+        assert!(detector.feed(&tick(3_000, Some(-200), 240)).is_none());
+        let boundary = detector
+            .feed(&tick(3_100, Some(-200), 240))
+            .expect("scene change in 0..=765 metric range must trigger");
+        assert_eq!(boundary.kind, BoundaryKind::SceneChange);
+        assert_eq!(boundary.at_ms, 3_000);
+    }
+
+    #[test]
+    fn scene_change_triggers_even_at_high_configured_scene_ratio() {
+        let mut high_ratio = rules();
+        high_ratio.scene_ratio_percent = 1_500; // 15x
+        let mut detector = BoundaryDetector::new(high_ratio);
+        for step in 0..20 {
+            assert!(detector.feed(&tick(step * 100, Some(-200), 10)).is_none());
+        }
+        // 300 >= 10 * 15 (150) and 300 <= 765.
+        assert!(detector.feed(&tick(2_000, Some(-200), 300)).is_none());
+        let boundary = detector
+            .feed(&tick(2_100, Some(-200), 300))
+            .expect("high scene_ratio_percent must still confirm on tick 2");
+        assert_eq!(boundary.kind, BoundaryKind::SceneChange);
+        assert_eq!(boundary.at_ms, 2_000);
+    }
+
+    #[test]
+    fn subtle_motion_below_scene_floor_does_not_false_trigger_on_still_desktop() {
+        let mut detector = BoundaryDetector::new(rules());
+        for step in 0..20 {
+            assert!(detector.feed(&tick(step * 100, Some(-200), 0)).is_none());
+        }
+        // Small cursor/UI motion below SCENE_FLOOR must not trigger even against 0 baseline.
+        for step in 20..30 {
+            assert!(detector.feed(&tick(step * 100, Some(-200), 40)).is_none());
+        }
+        assert!(detector.boundaries().is_empty());
+    }
+
+    #[test]
+    fn segment_paths_align_with_recorder_part_numbering() {
+        let base = Path::new("recordings/show.mp4");
+        assert_eq!(
+            segment_path(base, "show", "mp4", 1),
+            PathBuf::from("recordings/show.mp4")
+        );
+        assert_eq!(
+            segment_path(base, "show", "mp4", 2),
+            PathBuf::from("recordings/show_part2.mp4")
+        );
+        assert_eq!(
+            segment_path(base, "show", "mp4", 3),
+            PathBuf::from("recordings/show_part3.mp4")
+        );
+    }
+
+    #[test]
+    fn name_segments_renames_three_recorder_parts_in_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "dl-auto-split-parts-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("stream.mp4");
+        let part2 = dir.join("stream_part2.mp4");
+        let part3 = dir.join("stream_part3.mp4");
+        std::fs::write(&base, b"seg1").unwrap();
+        std::fs::write(&part2, b"seg2").unwrap();
+        std::fs::write(&part3, b"seg3").unwrap();
+
+        let segments = plan(
+            &[
+                Boundary {
+                    at_ms: 5_000,
+                    kind: BoundaryKind::SceneChange,
+                    title: None,
+                    pre_roll_ms: 0,
+                    post_roll_ms: 0,
+                },
+                Boundary {
+                    at_ms: 10_000,
+                    kind: BoundaryKind::Silence,
+                    title: None,
+                    pre_roll_ms: 0,
+                    post_roll_ms: 0,
+                },
+            ],
+            15_000,
+            &rules(),
+        );
+        assert_eq!(segments.len(), 3);
+        let template = FileNameTemplate::parse("{scene}-{index}").unwrap();
+        let renamed = name_segments(
+            &base,
+            &segments,
+            &template,
+            "2026-12-26",
+            "20-00-00",
+            "Show",
+            "Studio",
+        )
+        .unwrap();
+        assert_eq!(renamed.len(), 3);
+        assert_eq!(std::fs::read(&renamed[0]).unwrap(), b"seg1");
+        assert_eq!(std::fs::read(&renamed[1]).unwrap(), b"seg2");
+        assert_eq!(std::fs::read(&renamed[2]).unwrap(), b"seg3");
+        assert_eq!(renamed[0].file_name().unwrap(), "Show-1.mp4");
+        assert_eq!(renamed[1].file_name().unwrap(), "Show-2.mp4");
+        assert_eq!(renamed[2].file_name().unwrap(), "Show-3.mp4");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

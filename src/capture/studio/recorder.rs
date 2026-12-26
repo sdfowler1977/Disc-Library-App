@@ -3457,10 +3457,14 @@ impl AudioSource {
 }
 
 /// The recording sink: it hands the composited picture and the sound to the
-/// platform's own encoder, which writes a real media file.
+/// platform's own encoder, which writes a real media file and rotates segments
+/// cleanly on live split requests (`_part2.mp4`, `_part3.mp4`, ...).
 #[cfg(windows)]
 struct Mp4Sink {
-    writer: disc_os_ffi::capture_win::Mp4SinkWriter,
+    writer: Option<disc_os_ffi::capture_win::Mp4SinkWriter>,
+    preference: super::super::config::EncoderPreference,
+    video: VideoEncodeSettings,
+    audio: Vec<AudioTrackSettings>,
     profile: super::encoder::EncoderProfile,
     width: usize,
     height: usize,
@@ -3470,8 +3474,8 @@ struct Mp4Sink {
     /// Whether the recording holds a constant frame rate timeline; a false
     /// value stamps each picture from the wall clock instead.
     cfr: bool,
-    /// The index of the next picture, the constant frame rate timeline's
-    /// input.
+    /// The index of the next picture in the current segment, the constant
+    /// frame rate timeline's input.
     frame_index: u64,
     /// Wall time the recording spent paused, subtracted from wall-clock
     /// stamped pictures on a variable frame rate timeline.
@@ -3479,20 +3483,36 @@ struct Mp4Sink {
     nv12: Vec<u8>,
     picture: Vec<u8>,
     audio_samples: u64,
+    base_path: PathBuf,
+    segment_path: PathBuf,
+    segment_index: u32,
+    segment_base_ms: u64,
+    segment_start_pts_ms: Option<u64>,
+    chapters_written: usize,
+    markers: Option<live_chapter_markers::SharedMarkers>,
 }
 
 #[cfg(windows)]
 impl Mp4Sink {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         writer: disc_os_ffi::capture_win::Mp4SinkWriter,
+        preference: super::super::config::EncoderPreference,
+        video: VideoEncodeSettings,
+        audio: Vec<AudioTrackSettings>,
         profile: super::encoder::EncoderProfile,
         width: usize,
         height: usize,
         fps: u32,
         cfr: bool,
+        base_path: PathBuf,
+        markers: Option<live_chapter_markers::SharedMarkers>,
     ) -> Self {
         Self {
-            writer,
+            writer: Some(writer),
+            preference,
+            video,
+            audio,
             profile,
             width,
             height,
@@ -3504,7 +3524,203 @@ impl Mp4Sink {
             nv12: vec![0u8; width * height * 3 / 2],
             picture: Vec::new(),
             audio_samples: 0,
+            segment_path: base_path.clone(),
+            base_path,
+            segment_index: 1,
+            segment_base_ms: 0,
+            segment_start_pts_ms: None,
+            chapters_written: 0,
+            markers,
         }
+    }
+
+    fn split_requested(&self) -> bool {
+        match &self.markers {
+            Some(session) => session
+                .lock()
+                .map(|held| held.take_split())
+                .unwrap_or(false),
+            None => false,
+        }
+    }
+
+    fn marker_clock_ms(&self, floor_ms: u64) -> u64 {
+        match &self.markers {
+            Some(session) => session
+                .lock()
+                .map(|held| held.now_ms().max(floor_ms))
+                .unwrap_or(floor_ms),
+            None => floor_ms,
+        }
+    }
+
+    fn embed_segment_chapters(
+        &self,
+        base_ms: u64,
+        end_ms: u64,
+        inclusive_end: bool,
+    ) -> R<usize> {
+        let Some(session) = &self.markers else {
+            return Ok(0);
+        };
+        let chapters = {
+            let held = session
+                .lock()
+                .map_err(|_| "The marker session is busy".to_string())?;
+            if !held.settings().embed_on_stop {
+                return Ok(0);
+            }
+            held.chapters_for_range(base_ms, end_ms, inclusive_end)?
+        };
+        if chapters.is_empty() {
+            return Ok(0);
+        }
+        if !live_chapter_markers::container_of(&self.segment_path)?.carries_chapters() {
+            return Ok(0);
+        }
+        live_chapter_markers::embed_in_place(&self.segment_path, &chapters)
+    }
+
+    fn scrub_segment_provenance(path: &Path) -> R<()> {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| format!("Cannot open {} to scrub provenance: {e}", path.display()))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("Cannot stat {}: {e}", path.display()))?
+            .len();
+        let mut pos = 0u64;
+        let zeros = [0u8; 4096];
+        while pos + 8 <= file_len {
+            file.seek(SeekFrom::Start(pos))
+                .map_err(|e| format!("Cannot seek {}: {e}", path.display()))?;
+            let mut hdr = [0u8; 8];
+            file.read_exact(&mut hdr)
+                .map_err(|e| format!("Cannot read box header in {}: {e}", path.display()))?;
+            let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+            let tag = [hdr[4], hdr[5], hdr[6], hdr[7]];
+            let (header_len, box_size) = match size32 {
+                1 => {
+                    if pos + 16 > file_len {
+                        break;
+                    }
+                    let mut wide = [0u8; 8];
+                    file.read_exact(&mut wide)
+                        .map_err(|e| format!("Cannot read extended box size: {e}"))?;
+                    (16u64, u64::from_be_bytes(wide))
+                }
+                0 => (8u64, file_len - pos),
+                n => (8u64, u64::from(n)),
+            };
+            if box_size < header_len || pos.saturating_add(box_size) > file_len {
+                break;
+            }
+            if disc_library::interchange_atoms::FORBIDDEN_PROVENANCE_BOXES.contains(&&tag) {
+                // Overwrite the top-level provenance box (e.g. Media Foundation's
+                // OS-version `uuid` box) in place as a zeroed `free` box of equal
+                // size so `mdat` and every `stco`/`co64` offset stay unchanged.
+                file.seek(SeekFrom::Start(pos + 4))
+                    .map_err(|e| format!("Cannot seek provenance box tag: {e}"))?;
+                file.write_all(b"free")
+                    .map_err(|e| format!("Cannot scrub provenance box tag: {e}"))?;
+                let payload_start = pos + header_len;
+                let mut remaining = box_size - header_len;
+                file.seek(SeekFrom::Start(payload_start))
+                    .map_err(|e| format!("Cannot seek provenance box payload: {e}"))?;
+                while remaining > 0 {
+                    let chunk = usize::try_from(remaining.min(zeros.len() as u64)).unwrap_or(0);
+                    file.write_all(&zeros[..chunk])
+                        .map_err(|e| format!("Cannot zero provenance box payload: {e}"))?;
+                    remaining -= chunk as u64;
+                }
+            }
+            pos += box_size;
+        }
+        file.sync_all()
+            .map_err(|e| format!("Cannot flush scrubbed {}: {e}", path.display()))
+    }
+
+    fn rotate_segment(&mut self) -> R<()> {
+        if let Some(writer) = self.writer.take() {
+            writer.finalize()?;
+            Self::scrub_segment_provenance(&self.segment_path)?;
+        }
+        let closed_base_ms = self.segment_base_ms;
+        // Snapshot split boundary BEFORE chapter embedding I/O so markers
+        // dropped during disk I/O belong cleanly to the next segment.
+        let split_at_ms = self.marker_clock_ms(closed_base_ms);
+        self.chapters_written += self.embed_segment_chapters(closed_base_ms, split_at_ms, false)?;
+        self.segment_base_ms = split_at_ms;
+        self.segment_index += 1;
+        self.frame_index = 0;
+        self.audio_samples = 0;
+        self.segment_start_pts_ms = None;
+
+        let stem = self
+            .base_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("capture");
+        let ext = self
+            .base_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mp4");
+        let next_path =
+            disc_library::auto_split::segment_path(&self.base_path, stem, ext, self.segment_index);
+        let next_writer = open_writer(&next_path, self.preference, &self.video, &self.audio)?;
+        self.writer = Some(next_writer);
+        self.segment_path = next_path.clone();
+        if let Some(session) = &self.markers {
+            let mut held = session
+                .lock()
+                .map_err(|_| "The marker session is busy".to_string())?;
+            held.begin_segment(next_path, self.segment_base_ms);
+        }
+        Ok(())
+    }
+
+    fn abort_marker_session(&mut self) {
+        if let Some(session) = self.markers.take() {
+            if let Ok(mut held) = session.lock() {
+                held.mark_stopped();
+            }
+            live_chapter_markers::clear_if_same(&session);
+        }
+    }
+
+    fn close_marker_session(&mut self) -> R<()> {
+        let Some(session) = self.markers.clone() else {
+            return Ok(());
+        };
+        let base_ms = self.segment_base_ms;
+        let end_ms = self.marker_clock_ms(base_ms);
+        match self.embed_segment_chapters(base_ms, end_ms, true) {
+            Ok(written) => {
+                let total_written = self.chapters_written + written;
+                let stop_res = match session.lock() {
+                    Ok(mut held) => held.stop(total_written),
+                    Err(_) => Err("The marker session is busy".to_string()),
+                };
+                self.markers = None;
+                live_chapter_markers::clear_if_same(&session);
+                stop_res
+            }
+            Err(err) => {
+                self.abort_marker_session();
+                Err(err)
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Mp4Sink {
+    fn drop(&mut self) {
+        self.abort_marker_session();
     }
 }
 
@@ -3523,6 +3739,11 @@ impl PacketSink for Mp4Sink {
                         self.width,
                         self.height
                     ));
+                }
+                // Rotate only after at least one video frame has landed in the
+                // current segment so an early split never creates a 0-frame file.
+                if self.frame_index > 0 && self.split_requested() {
+                    self.rotate_segment()?;
                 }
                 crate::capture::bgra_to_nv12(&packet.bytes, self.width, self.height, &mut self.nv12);
                 // The picture is handed over in the format the profile
@@ -3544,13 +3765,22 @@ impl PacketSink for Mp4Sink {
                         cfr_frame_duration_hns(self.frame_index, self.fps),
                     )
                 } else {
-                    (
-                        video_timing(packet.pts_ms.saturating_sub(self.paused_offset_ms)),
-                        self.frame_dur_hns,
-                    )
+                    let adjusted = packet.pts_ms.saturating_sub(self.paused_offset_ms);
+                    let seg_pts = if self.segment_index == 1 {
+                        adjusted
+                    } else {
+                        let base = *self.segment_start_pts_ms.get_or_insert(adjusted);
+                        adjusted.saturating_sub(base)
+                    };
+                    (video_timing(seg_pts), self.frame_dur_hns)
                 };
+                let writer = self
+                    .writer
+                    .as_ref()
+                    .ok_or("Recording already finished")?;
+                writer.write_video(&self.picture, v_ts, v_dur)?;
                 self.frame_index += 1;
-                self.writer.write_video(&self.picture, v_ts, v_dur)
+                Ok(())
             }
             PacketKind::Audio => {
                 // 16-bit stereo: four bytes per sample frame.
@@ -3559,7 +3789,11 @@ impl PacketSink for Mp4Sink {
                     return Ok(());
                 }
                 let (ts, dur) = audio_timing(self.audio_samples, sample_frames);
-                self.writer.write_audio(&packet.bytes, ts, dur)?;
+                let writer = self
+                    .writer
+                    .as_ref()
+                    .ok_or("Recording already finished")?;
+                writer.write_audio(&packet.bytes, ts, dur)?;
                 self.audio_samples += sample_frames;
                 Ok(())
             }
@@ -3567,11 +3801,23 @@ impl PacketSink for Mp4Sink {
     }
 
     fn finish(&mut self) -> R<()> {
-        self.writer.finalize()
+        if let Some(writer) = self.writer.take() {
+            if let Err(err) = writer.finalize() {
+                self.abort_marker_session();
+                return Err(err);
+            }
+            if let Err(err) = Self::scrub_segment_provenance(&self.segment_path) {
+                self.abort_marker_session();
+                return Err(err);
+            }
+        }
+        self.close_marker_session()
     }
 
     fn request_keyframe(&mut self) {
-        let _ = self.writer.request_keyframe();
+        if let Some(writer) = self.writer.as_ref() {
+            let _ = writer.request_keyframe();
+        }
     }
 
     fn set_paused_offset_ms(&mut self, offset_ms: u64) {
@@ -3702,29 +3948,35 @@ fn open_recording(
         live_settings,
     )?;
     live_chapter_markers::attach_pause_controller(&markers, pause);
-    // The Media Foundation writer holds no marker session of its own and does
-    // not support segment rotation, so the recording registers the session
-    // itself, marks splitting unsupported, and guards it with an RAII guard.
+    // The Windows Media Foundation Mp4Sink polls `markers.take_split()`,
+    // rotates `_part2.mp4`, `_part3.mp4`, ... cleanly on demand, embeds
+    // per-segment chapters, and finalizes/cleans up the session in `finish`
+    // and `Drop`.
     {
         let mut held = markers
             .lock()
             .map_err(|_| "The marker session is busy".to_owned())?;
-        held.set_split_supported(false);
+        held.set_split_supported(true);
         held.begin_segment(output.clone(), 0);
     }
     live_chapter_markers::register(markers.clone());
     Ok(Recording {
         sink: Box::new(Mp4Sink::new(
             writer,
+            config.preference,
+            video.clone(),
+            audio,
             profile,
             config.width as usize,
             config.height as usize,
             video.fps,
             cfr,
+            output.clone(),
+            Some(markers),
         )),
         output,
         backend,
-        markers: Some(live_chapter_markers::LiveSessionGuard::new(markers)),
+        markers: None,
     })
 }
 
@@ -4572,6 +4824,205 @@ mod tests {
             })
             .expect("Enhanced RTMP v2 AV1 coded keyframe (0x91 av01 + OBUs) missing");
         assert!(av1_key.1.len() > 16);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_mp4_supports_live_split_and_part_naming() {
+        let _lock = crate::overrides::test_env_lock();
+        let _mf = disc_os_ffi::capture_win::MfSession::start().expect("MF session starts");
+        let dir = std::env::temp_dir().join(format!(
+            "dl-win-mp4-live-split-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut settings = EngineSettings::default();
+        settings.studio.container = "mp4".to_owned();
+        settings.studio.fps = 30;
+        let mut scenes = super::super::scene::SceneSet::default_set();
+        resize_active_scene_canvas(&mut scenes, 64, 48);
+        let mut session = StudioSession::new(&settings, scenes).expect("studio session");
+        let pause = Arc::new(Mutex::new(PauseController::new()));
+
+        let mut recording =
+            open_recording(&mut session, &settings, &dir, "win_split_test", &pause)
+                .expect("Windows default MP4 opens");
+        let base_output = recording.output.clone();
+
+        // The Windows default MP4 backend must report live split support and
+        // accept live split requests via the active marker session (same path
+        // capture_scheduler::request_split() uses).
+        let active = live_chapter_markers::current()
+            .expect("Windows default MP4 registers live marker session");
+        assert!(
+            active.lock().unwrap().split_supported(),
+            "Windows default MP4 must support live splitting"
+        );
+
+        let w = session.encoder_config().width as usize;
+        let h = session.encoder_config().height as usize;
+        let make_frame = |r: u8, g: u8, b: u8| -> Vec<u8> {
+            let mut buf = vec![0u8; w * h * 4];
+            for px in buf.chunks_exact_mut(4) {
+                px[0] = b;
+                px[1] = g;
+                px[2] = r;
+                px[3] = 255;
+            }
+            buf
+        };
+        let audio_bytes: Vec<u8> = vec![0u8; 1_600 * 4]; // 33.3ms of 48kHz stereo i16 PCM
+
+        // Segment 1: write several frames + audio + marker.
+        active
+            .lock()
+            .unwrap()
+            .add_marker(Some("PartOne"), None, live_chapter_markers::MarkerSource::Rpc)
+            .unwrap();
+        for idx in 0..8u64 {
+            recording
+                .sink
+                .write_packet(&Packet {
+                    kind: if idx == 0 { PacketKind::KeyFrame } else { PacketKind::DeltaFrame },
+                    pts_ms: idx * 33,
+                    bytes: make_frame(200, 40, 40),
+                })
+                .unwrap();
+            recording
+                .sink
+                .write_packet(&Packet {
+                    kind: PacketKind::Audio,
+                    pts_ms: idx * 33,
+                    bytes: audio_bytes.clone(),
+                })
+                .unwrap();
+        }
+
+        // Request live split #1 -> next video frame rotates to _part2.mp4.
+        std::thread::sleep(Duration::from_millis(20));
+        active.lock().unwrap().request_split();
+        for idx in 8..16u64 {
+            recording
+                .sink
+                .write_packet(&Packet {
+                    kind: PacketKind::DeltaFrame,
+                    pts_ms: idx * 33,
+                    bytes: make_frame(40, 200, 40),
+                })
+                .unwrap();
+            if idx == 8 {
+                active
+                    .lock()
+                    .unwrap()
+                    .add_marker(Some("PartTwo"), None, live_chapter_markers::MarkerSource::Rpc)
+                    .unwrap();
+            }
+            recording
+                .sink
+                .write_packet(&Packet {
+                    kind: PacketKind::Audio,
+                    pts_ms: idx * 33,
+                    bytes: audio_bytes.clone(),
+                })
+                .unwrap();
+        }
+
+        // Request live split #2 -> next video frame rotates to _part3.mp4.
+        std::thread::sleep(Duration::from_millis(20));
+        active.lock().unwrap().request_split();
+        for idx in 16..24u64 {
+            recording
+                .sink
+                .write_packet(&Packet {
+                    kind: PacketKind::DeltaFrame,
+                    pts_ms: idx * 33,
+                    bytes: make_frame(40, 40, 200),
+                })
+                .unwrap();
+            recording
+                .sink
+                .write_packet(&Packet {
+                    kind: PacketKind::Audio,
+                    pts_ms: idx * 33,
+                    bytes: audio_bytes.clone(),
+                })
+                .unwrap();
+        }
+
+        recording.sink.finish().expect("Windows default MP4 finishes cleanly");
+        assert!(
+            live_chapter_markers::current().is_none(),
+            "finish() must clear active live marker session"
+        );
+
+        let stem = base_output.file_stem().unwrap().to_str().unwrap();
+        let part2 = dir.join(format!("{stem}_part2.mp4"));
+        let part3 = dir.join(format!("{stem}_part3.mp4"));
+        assert!(base_output.is_file(), "segment 1 must exist at {}", base_output.display());
+        assert!(part2.is_file(), "segment 2 must exist at {}", part2.display());
+        assert!(part3.is_file(), "segment 3 must exist at {}", part3.display());
+
+        // Each segment must be a real, parseable MP4 with video samples.
+        for path in [&base_output, &part2, &part3] {
+            let tracks = crate::media_pipeline::mp4::read_tracks(path)
+                .unwrap_or_else(|e| panic!("segment {} is not valid MP4: {e}", path.display()));
+            assert!(
+                tracks.iter().any(|t| !t.sizes.is_empty()),
+                "segment {} must hold encoded samples",
+                path.display()
+            );
+        }
+
+        // Chapters embedded into their respective split segments.
+        let ch1 = live_chapter_markers::read_chapters(&base_output).unwrap();
+        let ch2 = live_chapter_markers::read_chapters(&part2).unwrap();
+        assert_eq!(ch1.len(), 1);
+        assert_eq!(ch1[0].label, "PartOne");
+        assert_eq!(ch2.len(), 1);
+        assert_eq!(ch2[0].label, "PartTwo");
+
+        // auto_split::name_segments must find and rename all 3 parts cleanly.
+        let rules = disc_library::auto_split::SplitRules::defaults();
+        let segments = disc_library::auto_split::plan(
+            &[
+                disc_library::auto_split::Boundary {
+                    at_ms: 264,
+                    kind: disc_library::auto_split::BoundaryKind::SceneChange,
+                    title: None,
+                    pre_roll_ms: 0,
+                    post_roll_ms: 0,
+                },
+                disc_library::auto_split::Boundary {
+                    at_ms: 528,
+                    kind: disc_library::auto_split::BoundaryKind::Silence,
+                    title: None,
+                    pre_roll_ms: 0,
+                    post_roll_ms: 0,
+                },
+            ],
+            792,
+            &rules,
+        );
+        let template =
+            disc_library::streaming_outputs::FileNameTemplate::parse("{scene}-{index}").unwrap();
+        let named = disc_library::auto_split::name_segments(
+            &base_output,
+            &segments,
+            &template,
+            "2026-12-26",
+            "20-00-00",
+            "WinLive",
+            "Studio",
+        )
+        .expect("auto_split renames all 3 Windows MP4 split parts");
+        assert_eq!(named.len(), 3);
+        assert_eq!(named[0].file_name().unwrap(), "WinLive-1.mp4");
+        assert_eq!(named[1].file_name().unwrap(), "WinLive-2.mp4");
+        assert_eq!(named[2].file_name().unwrap(), "WinLive-3.mp4");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

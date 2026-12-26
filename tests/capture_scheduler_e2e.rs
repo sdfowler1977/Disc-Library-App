@@ -762,6 +762,12 @@ fn the_served_product_exposes_the_scheduler() {
         "the refusal names the field: {message}"
     );
 
+    // The served product arms and disarms cleanly without deadlocking.
+    let armed = server.call("capture_scheduler", json!({"action": "arm"}));
+    assert_eq!(armed["armed"], json!(true));
+    let disarmed = server.call("capture_scheduler", json!({"action": "disarm"}));
+    assert_eq!(disarmed["armed"], json!(false));
+
     // The direct JSON-RPC method answers too.
     let direct = server.rpc("capture_scheduler", json!({"action": "status"}));
     assert!(
@@ -813,34 +819,35 @@ fn the_split_engine_cuts_a_recording_into_its_parts() {
         silence.at_ms
     );
 
-    // A jump in the picture is a cut as well.
+    // A jump in the picture within the real 0..=765 mean_channel_motion metric
+    // range is a cut as well.
     let mut detector = BoundaryDetector::new(rules.clone());
     detector.feed(&SplitTick {
         at_ms: 0,
         audio_dbfs_tenths: Some(-200),
-        motion_energy: 0,
+        motion_energy: 12,
         episode_title: None,
     });
     detector.feed(&SplitTick {
         at_ms: 1_000,
         audio_dbfs_tenths: Some(-200),
-        motion_energy: 0,
+        motion_energy: 14,
         episode_title: None,
     });
     detector.feed(&SplitTick {
         at_ms: 31_000,
         audio_dbfs_tenths: Some(-200),
-        motion_energy: 3_000,
+        motion_energy: 280,
         episode_title: None,
     });
     let scene = detector
         .feed(&SplitTick {
             at_ms: 32_000,
             audio_dbfs_tenths: Some(-200),
-            motion_energy: 9_000,
+            motion_energy: 310,
             episode_title: None,
         })
-        .expect("the change in the picture is a boundary");
+        .expect("the change in the picture within 0..=765 is a boundary");
     assert_eq!(scene.kind, BoundaryKind::SceneChange);
 
     // The parts are planned with the fade-safe overlap around each cut.
@@ -858,12 +865,13 @@ fn the_split_engine_cuts_a_recording_into_its_parts() {
     assert_eq!(segments[0].end_ms - segments[1].start_ms, 500);
 
     // The parts are named with the template the operator chose, and the
-    // files on disk are renamed to those names.
+    // files on disk (segment 1 at base, rotated segments at _part2, _part3, ...)
+    // are renamed to those names.
     let scratch = Scratch::new("names");
     let folder = scratch.0.join("recordings");
     fs::create_dir_all(&folder).expect("the folder is made");
     let base = folder.join("capture.mp4");
-    let second = folder.join("capture_part1.mp4");
+    let second = folder.join("capture_part2.mp4");
     fs::write(&base, b"first").expect("the first file is written");
     fs::write(&second, b"second").expect("the second file is written");
 
@@ -887,6 +895,8 @@ fn the_split_engine_cuts_a_recording_into_its_parts() {
         names[1].file_name().expect("the name reads").to_string_lossy(),
         "Evening-news-2.mp4"
     );
+    assert_eq!(fs::read(&names[0]).unwrap(), b"first");
+    assert_eq!(fs::read(&names[1]).unwrap(), b"second");
     for name in &names {
         assert!(
             name.exists(),

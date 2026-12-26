@@ -40,9 +40,10 @@ use disc_library::auto_split::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -550,17 +551,62 @@ impl CaptureState {
     }
 }
 
+/// Wakeable stop signal shared between [`Scheduler`] and its clock thread.
+///
+/// Lock ordering: the inner `Mutex<bool>` is strictly a leaf lock — it is
+/// never held while acquiring `scheduler()`, and `run_scheduler` never holds
+/// `scheduler()` while waiting on `wake`.
+struct StopSignal {
+    stopped: AtomicBool,
+    lock: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl StopSignal {
+    fn new() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            lock: Mutex::new(false),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn signal(&self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Ok(mut flag) = self.lock.lock() {
+            *flag = true;
+            self.wake.notify_all();
+        }
+    }
+
+    fn wait_timeout(&self, duration: Duration) {
+        if self.is_stopped() {
+            return;
+        }
+        if let Ok(flag) = self.lock.lock() {
+            let _ = self
+                .wake
+                .wait_timeout_while(flag, duration, |stopped| !*stopped);
+        }
+    }
+}
+
 /// The scheduler that runs in this process.
 pub struct Scheduler {
     armed: bool,
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
     worker: Option<JoinHandle<()>>,
     running: Vec<RunningCapture>,
-    /// The minute of the day each schedule last fired in, so a schedule
-    /// fires once a minute and not once a tick.
-    fired: Vec<(String, u32)>,
+    /// The absolute minute since `UNIX_EPOCH` (`epoch_secs / 60`) each
+    /// schedule last fired in, so a schedule fires once per due occurrence
+    /// minute without suppressing subsequent days or weeks.
+    fired: BTreeMap<String, u64>,
     /// The second of the epoch each signal schedule last fired in.
-    fired_signal: Vec<(String, u64)>,
+    fired_signal: BTreeMap<String, u64>,
     /// The watch on the picture, so the "record when it starts" schedule
     /// knows when the thing being recorded began.
     probe: Option<ContentProbe>,
@@ -572,16 +618,27 @@ impl Default for Scheduler {
     }
 }
 
+impl Drop for Scheduler {
+    fn drop(&mut self) {
+        // Signal the worker without blocking on join inside Drop so dropping
+        // a Scheduler while a lock is held can never deadlock.
+        self.stop.signal();
+        for capture in self.running.drain(..) {
+            capture.stop.store(true, Ordering::Release);
+        }
+    }
+}
+
 impl Scheduler {
     /// A scheduler that is not armed.
     pub fn new() -> Self {
         Self {
             armed: false,
-            stop: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(StopSignal::new()),
             worker: None,
             running: Vec::new(),
-            fired: Vec::new(),
-            fired_signal: Vec::new(),
+            fired: BTreeMap::new(),
+            fired_signal: BTreeMap::new(),
             probe: None,
         }
     }
@@ -598,24 +655,39 @@ impl Scheduler {
 
     /// Arm the scheduler, so it looks at the clock.
     pub fn arm(&mut self) {
+        self.arm_with_interval(TICK_INTERVAL);
+    }
+
+    fn arm_with_interval(&mut self, interval: Duration) {
         if self.armed {
             return;
         }
         self.armed = true;
-        self.stop = Arc::new(AtomicBool::new(false));
-        let stop = self.stop.clone();
-        self.worker = Some(std::thread::spawn(move || run_scheduler(stop)));
+        let stop = Arc::new(StopSignal::new());
+        self.stop = stop.clone();
+        self.worker = Some(std::thread::spawn(move || run_scheduler(stop, interval)));
+    }
+
+    /// Transition the scheduler to disarmed, signal its clock thread and
+    /// running captures to stop, and return the worker handle so the caller
+    /// can `join()` AFTER releasing any mutex guarding `self`.
+    fn begin_disarm(&mut self) -> Option<JoinHandle<()>> {
+        self.armed = false;
+        self.stop.signal();
+        for capture in self.running.drain(..) {
+            capture.stop.store(true, Ordering::Release);
+        }
+        self.worker.take()
     }
 
     /// Disarm the scheduler, so it stops looking at the clock.
+    ///
+    /// Callers holding the process-global `scheduler()` mutex must use
+    /// `begin_disarm()` and join the returned handle after releasing the lock.
+    #[allow(dead_code)]
     pub fn disarm(&mut self) {
-        self.armed = false;
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take() {
+        if let Some(worker) = self.begin_disarm() {
             let _ = worker.join();
-        }
-        for capture in self.running.drain(..) {
-            capture.stop.store(true, Ordering::Relaxed);
         }
     }
 
@@ -653,9 +725,58 @@ impl Scheduler {
             .is_some_and(|probe| probe.content_stands())
     }
 
+    /// Decide which schedules in `store` are newly due to fire at `now`,
+    /// advancing and pruning per-occurrence deduplication state so a schedule
+    /// fires once within its due minute and fires again on every subsequent
+    /// interval, day, or week.
+    fn collect_due(&mut self, store: &ScheduleStore, now: SystemTime) -> Vec<CaptureSchedule> {
+        let epoch_secs = now
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let epoch_minute = epoch_secs / 60;
+        let minute = (epoch_minute % MINUTES_PER_DAY as u64) as u32;
+        // Prune previous-minute markers so recurring schedules fire again on
+        // subsequent days/weeks and memory stays bounded.
+        self.fired.retain(|_, fired_at| *fired_at == epoch_minute);
+        self.fired_signal.retain(|_, fired_at| {
+            epoch_secs >= *fired_at && epoch_secs.saturating_sub(*fired_at) < SIGNAL_COOLDOWN_SECONDS
+        });
+        let mut fired = Vec::new();
+        for schedule in store.due_at(minute) {
+            if self.fired.get(&schedule.id).copied() == Some(epoch_minute) {
+                continue;
+            }
+            self.fired.insert(schedule.id.clone(), epoch_minute);
+            fired.push(schedule.clone());
+        }
+        for schedule in store.schedules.iter().filter(|s| s.enabled) {
+            let ScheduleTrigger::OnStart { signal } = &schedule.trigger else {
+                continue;
+            };
+            let stands = match signal {
+                // The content signal is measured from the picture itself, so
+                // the scheduler reads the display and asks whether anything
+                // is playing.
+                StartSignal::Content => self.content_stands(),
+                other => signal_stands(other),
+            };
+            if !stands {
+                continue;
+            }
+            if self.fired_signal.get(&schedule.id).is_some_and(|at| {
+                epoch_secs >= *at && epoch_secs.saturating_sub(*at) < SIGNAL_COOLDOWN_SECONDS
+            }) {
+                continue;
+            }
+            self.fired_signal.insert(schedule.id.clone(), epoch_secs);
+            fired.push(schedule.clone());
+        }
+        fired
+    }
+
     /// Look at the clock and start what is due.
     pub fn tick(&mut self, now: SystemTime) {
-
         if !self.armed {
             return;
         }
@@ -663,7 +784,13 @@ impl Scheduler {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let minute = ((epoch_secs / 60) % MINUTES_PER_DAY as u64) as u32;
+        let epoch_minute = epoch_secs / 60;
+        // Always prune stale fired markers as time advances, even while a
+        // recording is running.
+        self.fired.retain(|_, fired_at| *fired_at == epoch_minute);
+        self.fired_signal.retain(|_, fired_at| {
+            epoch_secs >= *fired_at && epoch_secs.saturating_sub(*fired_at) < SIGNAL_COOLDOWN_SECONDS
+        });
         // A recording that has run its length stops itself, and one that
         // failed on its own gives the recorder back.
         let finished: Vec<String> = self
@@ -692,7 +819,7 @@ impl Scheduler {
                 .position(|capture| capture.schedule_id == id)
             {
                 let capture = self.running.remove(position);
-                capture.stop.store(true, Ordering::Relaxed);
+                capture.stop.store(true, Ordering::Release);
             }
         }
         if !self.running.is_empty() {
@@ -701,37 +828,7 @@ impl Scheduler {
             return;
         }
         let store = ScheduleStore::load();
-        let mut fired = Vec::new();
-        for schedule in store.due_at(minute) {
-            if self.fired.iter().any(|(id, at)| *id == schedule.id && *at == minute) {
-                continue;
-            }
-            self.fired.push((schedule.id.clone(), minute));
-            fired.push(schedule.clone());
-        }
-        for schedule in store.schedules.iter().filter(|s| s.enabled) {
-            let ScheduleTrigger::OnStart { signal } = &schedule.trigger else {
-                continue;
-            };
-            let stands = match signal {
-                // The content signal is measured from the picture itself, so
-                // the scheduler reads the display and asks whether anything
-                // is playing.
-                StartSignal::Content => self.content_stands(),
-                other => signal_stands(other),
-            };
-            if !stands {
-                continue;
-            }
-            if self.fired_signal.iter().any(|(id, at)| {
-                *id == schedule.id && epoch_secs.saturating_sub(*at) < SIGNAL_COOLDOWN_SECONDS
-            }) {
-                continue;
-            }
-            self.fired_signal
-                .push((schedule.id.clone(), epoch_secs));
-            fired.push(schedule.clone());
-        }
+        let fired = self.collect_due(&store, now);
         for schedule in fired {
             let _ = self.start(&schedule);
         }
@@ -745,12 +842,17 @@ fn scheduler() -> &'static Mutex<Scheduler> {
 }
 
 /// The loop the armed scheduler runs.
-fn run_scheduler(stop: Arc<AtomicBool>) {
-    while !stop.load(Ordering::Relaxed) {
-        if let Ok(mut held) = scheduler().lock() {
-            held.tick(SystemTime::now());
+fn run_scheduler(stop: Arc<StopSignal>, interval: Duration) {
+    while !stop.is_stopped() {
+        {
+            if let Ok(mut held) = scheduler().lock() {
+                if stop.is_stopped() {
+                    break;
+                }
+                held.tick(SystemTime::now());
+            }
         }
-        std::thread::sleep(TICK_INTERVAL);
+        stop.wait_timeout(interval);
     }
 }
 
@@ -872,18 +974,22 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
             .unwrap_or_default();
         let split = worker_schedule.split && rules.enabled && worker_schedule.can_split();
         let mut splitter = LiveSplitter::new(rules.clone());
-        while !worker_stop.load(Ordering::Relaxed) {
+        let mut last_metrics_pts: Option<u64> = None;
+        while !worker_stop.load(Ordering::Acquire) {
             if split {
                 if let Some(metrics) = control.lock().ok().and_then(|held| held.latest_metrics.clone())
                 {
-                    let tick = SplitTick {
-                        at_ms: metrics.pts_ms,
-                        audio_dbfs_tenths: Some(metrics.audio_rms_dbfs_tenths),
-                        motion_energy: metrics.motion_energy,
-                        episode_title: None,
-                    };
-                    if splitter.observe(&tick).is_some() {
-                        request_split();
+                    if last_metrics_pts != Some(metrics.pts_ms) {
+                        last_metrics_pts = Some(metrics.pts_ms);
+                        let tick = SplitTick {
+                            at_ms: metrics.pts_ms,
+                            audio_dbfs_tenths: Some(metrics.audio_rms_dbfs_tenths),
+                            motion_energy: metrics.motion_energy,
+                            episode_title: None,
+                        };
+                        if splitter.observe(&tick).is_some() {
+                            request_split();
+                        }
                     }
                 }
             }
@@ -891,15 +997,20 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
         }
         let summary = handle.stop();
         if let Ok(mut held) = worker_state.lock() {
-            *held = CaptureState::Finished;
+            *held = match &summary {
+                Ok(_) => CaptureState::Finished,
+                Err(reason) => CaptureState::Failed(reason.clone()),
+            };
         }
         if split {
-            if let (Ok(summary), Some(registry)) = (summary, registry.as_ref()) {
+            if let Ok(summary) = summary {
+                let default_registry = disc_library::settings_registry::SettingsRegistry::default();
+                let reg = registry.as_ref().unwrap_or(&default_registry);
                 let _ = name_the_parts(
                     &summary,
                     splitter.boundaries(),
                     rules,
-                    registry,
+                    reg,
                     started,
                     &worker_schedule.name,
                 );
@@ -1212,11 +1323,20 @@ fn arm() -> R<Value> {
 }
 
 /// Disarm the scheduler.
+///
+/// The mutex guard is released BEFORE joining the clock worker thread so a
+/// worker blocked on `scheduler().lock()` can acquire the lock, observe its
+/// stop signal, and exit cleanly without deadlocking.
 fn disarm() -> R<Value> {
-    let mut held = scheduler()
-        .lock()
-        .map_err(|_| "The scheduler is busy".to_owned())?;
-    held.disarm();
+    let worker = {
+        let mut held = scheduler()
+            .lock()
+            .map_err(|_| "The scheduler is busy".to_owned())?;
+        held.begin_disarm()
+    };
+    if let Some(worker) = worker {
+        let _ = worker.join();
+    }
     Ok(json!({ "action": "disarm", "armed": false }))
 }
 
@@ -1797,5 +1917,144 @@ mod tests {
         let fields = json!({ "action": "list" });
         assert!(validate_request("list", fields.as_object().unwrap()).is_ok());
         assert!(validate_request("whenever", fields.as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn recurring_and_daily_schedules_fire_on_subsequent_days_and_weeks() {
+        let mut sched = Scheduler::new();
+        let mut store = ScheduleStore::default();
+        store.schedules.push(schedule(
+            "daily-news",
+            ScheduleTrigger::At { minute: 600 },
+            Some(30),
+        ));
+        store.schedules.push(schedule(
+            "repeating-show",
+            ScheduleTrigger::Every {
+                every_minutes: 360,
+                from_minute: 720,
+            },
+            Some(30),
+        ));
+
+        let at_day_minute = |day: u64, minute: u64, extra_secs: u64| {
+            UNIX_EPOCH + Duration::from_secs(day * 86_400 + minute * 60 + extra_secs)
+        };
+
+        // Day 1 at minute 600: daily-news fires once, then deduplicates within the same minute.
+        let d1_600 = sched.collect_due(&store, at_day_minute(20_000, 600, 0));
+        assert_eq!(d1_600.len(), 1);
+        assert_eq!(d1_600[0].id, "daily-news");
+        assert!(
+            sched.collect_due(&store, at_day_minute(20_000, 600, 15)).is_empty(),
+            "must not double-fire within the same minute on day 1"
+        );
+        assert!(
+            sched.collect_due(&store, at_day_minute(20_000, 600, 59)).is_empty(),
+            "must not double-fire before minute boundary"
+        );
+
+        // Day 1 repeating slots at minutes 720 and 1080 both fire once.
+        let d1_720 = sched.collect_due(&store, at_day_minute(20_000, 720, 0));
+        assert_eq!(d1_720.len(), 1);
+        assert_eq!(d1_720[0].id, "repeating-show");
+        assert!(sched.collect_due(&store, at_day_minute(20_000, 720, 30)).is_empty());
+
+        let d1_1080 = sched.collect_due(&store, at_day_minute(20_000, 1080, 0));
+        assert_eq!(d1_1080.len(), 1);
+        assert_eq!(d1_1080[0].id, "repeating-show");
+
+        // Day 2 at minute 600 and 720: must fire again (not stuck after day 1).
+        let d2_600 = sched.collect_due(&store, at_day_minute(20_001, 600, 0));
+        assert_eq!(d2_600.len(), 1, "daily schedule must fire on day 2");
+        assert_eq!(d2_600[0].id, "daily-news");
+        assert!(sched.collect_due(&store, at_day_minute(20_001, 600, 20)).is_empty());
+
+        let d2_720 = sched.collect_due(&store, at_day_minute(20_001, 720, 0));
+        assert_eq!(d2_720.len(), 1, "repeating schedule must fire on day 2");
+        assert_eq!(d2_720[0].id, "repeating-show");
+
+        // Day 8 (one week later): must still fire and keep fired map bounded.
+        let d8_600 = sched.collect_due(&store, at_day_minute(20_007, 600, 0));
+        assert_eq!(d8_600.len(), 1, "schedule must fire again on week 2");
+        assert_eq!(d8_600[0].id, "daily-news");
+        assert_eq!(
+            sched.fired.len(),
+            1,
+            "stale fired entries from prior minutes/days must be pruned"
+        );
+    }
+
+    #[test]
+    fn disarm_releases_scheduler_mutex_before_joining_worker_without_deadlock() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..40 {
+                {
+                    let mut held = scheduler().lock().expect("scheduler lock");
+                    held.arm_with_interval(Duration::from_millis(1));
+                }
+                // Let the worker contend on `scheduler().lock()` across ticks.
+                std::thread::sleep(Duration::from_millis(2));
+                // Acquire lock while worker is spinning, then immediately call
+                // disarm() to exercise the exact worker-waiting-on-lock race.
+                let res = disarm();
+                assert!(res.is_ok(), "disarm failed: {res:?}");
+            }
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("disarm() deadlocked against run_scheduler worker lock");
+        handle.join().expect("stress thread panicked");
+        assert!(!scheduler().lock().unwrap().armed());
+    }
+
+    #[test]
+    fn scene_change_from_real_analyze_frame_triggers_live_splitter() {
+        use crate::screen_capture::analysis::analyze_frame;
+        let mut rules = SplitRules::defaults();
+        rules.min_segment_ms = 1_000;
+        let mut splitter = LiveSplitter::new(rules);
+
+        let dark = Frame::solid([20, 20, 20, 255], 32, 32, 0);
+        let transition = Frame::solid([180, 180, 180, 255], 32, 32, 0);
+        let bright = Frame::solid([40, 220, 240, 255], 32, 32, 0);
+
+        // Steady baseline scene for 2 seconds.
+        for step in 0..20 {
+            let analysis = analyze_frame(&dark, Some(&dark), None);
+            assert!(splitter
+                .observe(&SplitTick {
+                    at_ms: step * 100,
+                    audio_dbfs_tenths: Some(-200),
+                    motion_energy: analysis.motion_energy,
+                    episode_title: None,
+                })
+                .is_none());
+        }
+        // Two consecutive real scene-transition frame pairs measured by analyze_frame.
+        let a1 = analyze_frame(&transition, Some(&dark), None);
+        assert!(a1.motion_energy <= auto_split::MAX_MOTION_ENERGY);
+        assert!(splitter
+            .observe(&SplitTick {
+                at_ms: 2_000,
+                audio_dbfs_tenths: Some(-200),
+                motion_energy: a1.motion_energy,
+                episode_title: None,
+            })
+            .is_none());
+
+        let a2 = analyze_frame(&bright, Some(&transition), None);
+        assert!(a2.motion_energy <= auto_split::MAX_MOTION_ENERGY);
+        let boundary = splitter
+            .observe(&SplitTick {
+                at_ms: 2_100,
+                audio_dbfs_tenths: Some(-200),
+                motion_energy: a2.motion_energy,
+                episode_title: None,
+            })
+            .expect("real analyze_frame scene transition must trigger LiveSplitter");
+        assert_eq!(boundary.kind, auto_split::BoundaryKind::SceneChange);
     }
 }
