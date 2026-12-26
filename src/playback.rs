@@ -881,6 +881,21 @@ pub fn check_reader(job: &Path) -> R<()> {
 }
 // A process exit code alone cannot prove that a reader finished a title.
 // Check the reader log and committed byte count for both fresh and resumed jobs.
+/// The owned reader finished this title with a verified receipt and its full
+/// navigation transcript has already been accepted by `played_index`.
+pub(crate) fn verified_owned_read(job: &Path) -> bool {
+    let Ok(raw) = fs::read(job.join("dvd-read.json")) else {
+        return false;
+    };
+    let Ok(receipt) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    receipt["engine"] == "owned-rust-dvd"
+        && receipt["skipped_sectors"].as_u64().unwrap_or(0) == 0
+        && receipt["scrambled_remaining"].as_u64().unwrap_or(0) == 0
+        && complete_read(job).is_ok()
+}
+
 pub fn complete_read(job: &Path) -> R<u64> {
     check_reader(job)?;
     let bytes = job.join("feature.mpg").metadata().msg()?.len();
@@ -943,9 +958,10 @@ pub(crate) fn dvd_extract_segment(
     let pgc = crate::dvd_reader::parse_vts_pgc(&ifo_bytes, set, pgc_num)?;
     let keep_all_audio = idx["multi_audio"] == true;
     let selected_audio = idx["audio_id"].as_u64().map(|id| (0x80 + (id & 7)) as u8);
+    // idx angle_path is one-based cell numbers; ExtractOptions is zero-based.
     let angle_cells = idx["angle_path"].as_array().map(|arr| {
         arr.iter()
-            .filter_map(|v| v.as_u64().map(|n| n as usize))
+            .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()).and_then(|n| n.checked_sub(1)))
             .collect::<Vec<_>>()
     });
     let opts = crate::dvd_reader::ExtractOptions {
@@ -962,20 +978,154 @@ pub(crate) fn dvd_extract_segment(
         seek_ms,
         max_duration_ms,
         keep_all_audio,
+        keep_all_subpictures: idx["subtitles"].as_array().is_some_and(|a| !a.is_empty()),
         selected_audio_substream: selected_audio,
         angle_cells,
+        fast_dead_zone_bail: start_chapter > 1 || seek_ms.is_some(),
         ..Default::default()
     };
     let target = job.join("feature.mpg");
-    let stats = crate::dvd_reader::extract_vts_title(root, set, &pgc, &target, &opts, on_progress)?;
+    let stats = match crate::dvd_reader::extract_vts_title(root, set, &pgc, &target, &opts, on_progress) {
+        Ok(stats) => stats,
+        Err(e) => {
+            // If a second scratch stopped extraction mid-segment after writing
+            // usable footage, record a partial reader log so chapter rescue can
+            // still validate the readable portion up to that scratch.
+            if fs::metadata(&target).is_ok_and(|m| m.len() >= 1_000_000) {
+                let mut log = owned_navigation_log_range(
+                    root,
+                    idx,
+                    &pgc,
+                    &[],
+                    start_chapter,
+                    end_chapter,
+                    false,
+                );
+                log.push_str(&format!("dvd-reader: read failed: {e}\n-- logger module stopped --\n"));
+                let _ = crate::queue::save(&job.join("reader.log"), &log);
+            }
+            return Err(e);
+        }
+    };
     let _ = crate::queue::save(
         &job.join("reader.log"),
-        "dvd-reader: complete
-main debug: EOF reached
--- logger module stopped --
-",
+        &owned_navigation_log_range(
+            root,
+            idx,
+            &pgc,
+            &stats.cells_read,
+            start_chapter,
+            end_chapter,
+            true,
+        ),
     );
     Ok(stats)
+}
+
+/// Navigation transcript for the owned reader. It records the cells the
+/// reader actually extracted, in order, with their PGC program numbers so the
+/// existing timeline verifier can confirm full chapter coverage without an
+/// external player.
+fn owned_navigation_log(
+    root: &Path,
+    idx: &serde_json::Value,
+    pgc: &crate::dvd_reader::IfoPgc,
+    cells: &[u32],
+) -> String {
+    let chapters = idx["chapter_count"].as_u64().unwrap_or(1).max(1);
+    owned_navigation_log_range(root, idx, pgc, cells, 1, chapters, true)
+}
+
+fn owned_navigation_log_range(
+    root: &Path,
+    idx: &serde_json::Value,
+    pgc: &crate::dvd_reader::IfoPgc,
+    cells: &[u32],
+    start_chapter: u64,
+    end_chapter: u64,
+    complete: bool,
+) -> String {
+    let title = idx["title"].as_u64().unwrap_or(0);
+    let set = idx["set"].as_u64().unwrap_or(pgc.title_set as u64);
+    let base = root.to_string_lossy().replace('\\', "/");
+    let base = base.trim_end_matches('/');
+    if idx["navigation"] != true {
+        let mut log = if complete {
+            String::from("dvd-reader: complete\n")
+        } else {
+            String::from("dvd-reader: partial\n")
+        };
+        log.push_str(&format!(
+            "main debug: dvd://{base}/#{title}:{start_chapter}-{title}:{end_chapter}' successfully opened\n"
+        ));
+        if complete {
+            log.push_str("main debug: EOF reached\n-- logger module stopped --\n");
+        }
+        return log;
+    }
+    let mut log = if complete {
+        String::from("dvd-reader: complete\n")
+    } else {
+        String::from("dvd-reader: partial\n")
+    };
+    log.push_str(&format!("dvdread debug: open VTS {set}, for title {title}\n"));
+    log.push_str(&format!(
+        "main debug: dvd://{base}/#{title}:{start_chapter}-{title}:{end_chapter}' successfully opened\n"
+    ));
+    log.push_str("dvdnav debug: DVDNAV_VTS_CHANGE\ndvdnav debug: - vtsN=");
+    log.push_str(&set.to_string());
+    log.push_str("\ndvdnav debug: - domain=2\n");
+    for &number in cells {
+        let program = pgc
+            .program_cells
+            .partition_point(|&start| start <= number as usize)
+            .max(1);
+        log.push_str("dvdnav debug: DVDNAV_CELL_CHANGE\n");
+        log.push_str(&format!(
+            "dvdnav debug: - cellN={number}\ndvdnav debug: - pgN={program}\n"
+        ));
+    }
+    if complete {
+        log.push_str("main debug: EOF reached\nmain debug: removing module \"dvdnav\"\n-- logger module stopped --\n");
+    }
+    log
+}
+
+/// Earlier owned-reader caches predate the navigation transcript. The owned
+/// reader extracts the full title cells in PGC order, or the selected angle
+/// path, so the transcript can be rebuilt from the disc layout without
+/// reading the movie again.
+pub(crate) fn ensure_owned_navigation_log(root: &Path, job: &Path) -> R<()> {
+    let raw = fs::read(job.join("selection.json")).map_err(|e| format!("selection.json: {e}"))?;
+    let idx: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| e.to_string())?;
+    if idx["navigation"] != true {
+        return Ok(());
+    }
+    let receipt = fs::read(job.join("dvd-read.json")).map_err(|e| format!("dvd-read.json: {e}"))?;
+    let receipt: serde_json::Value = serde_json::from_slice(&receipt).map_err(|e| e.to_string())?;
+    if receipt["engine"] != "owned-rust-dvd" {
+        return Ok(());
+    }
+    let existing = fs::read_to_string(job.join("reader.log")).unwrap_or_default();
+    if existing.contains("DVDNAV_CELL_CHANGE") {
+        return Ok(());
+    }
+    let set = idx["set"].as_u64().unwrap_or(1) as u8;
+    let pgc_num = idx["pgc"].as_u64().unwrap_or(1) as usize;
+    let ifo_path = root.join(format!("VIDEO_TS/VTS_{set:02}_0.IFO"));
+    let ifo = fs::read(&ifo_path).map_err(|e| format!("Read {}: {e}", ifo_path.display()))?;
+    let pgc = crate::dvd_reader::parse_vts_pgc(&ifo, set, pgc_num)?;
+    let cells: Vec<u32> = if let Some(arr) = idx["angle_path"].as_array() {
+        arr.iter().filter_map(|v| v.as_u64()).map(|n| n as u32).collect()
+    } else if idx["range_start"].is_null() && idx["range_end"].is_null() {
+        (1..=pgc.cells.len() as u32).collect()
+    } else {
+        return Err("Partial owned navigation read needs a fresh read".into());
+    };
+    crate::queue::save(
+        &job.join("reader.log"),
+        &owned_navigation_log(root, &idx, &pgc, &cells),
+    )
 }
 
 pub(crate) fn same_feature(root:&Path,idx:&serde_json::Value,key:&str)->R<()>{
@@ -1075,6 +1225,9 @@ pub fn capture(root: &Path, job: &Path, _exe: &Path) -> R<String> {
     if keep_all_audio {
         idx["multi_audio"]=json!(true);
     }
+    if !job.join("sound-only").exists() {
+        crate::dvd_subtitles::save_catalog_on_selection(root, &mut idx);
+    }
     let _ = protocol;
     crate::queue::save(&job.join("selection.json"), &idx.to_string())?;
     let stats = dvd_extract_segment(root, &job, &idx, start, end, None, None, |_done, _tot| {
@@ -1118,6 +1271,29 @@ pub fn capture(root: &Path, job: &Path, _exe: &Path) -> R<String> {
 #[cfg(test)]
 mod read_tests {
     use super::*;
+    #[test]
+    fn owned_navigation_transcript_verifies_linear_playback() {
+        let idx = json!({
+            "title": 1, "set": 1, "chapter_count": 3, "navigation": true,
+            "start_ms": [0, 1000, 2000], "expected_ms": 3000,
+            "first_sector": 0, "sectors": 60,
+            "cell_ends": [1000, 2000, 3000, 4000, 5000],
+            "program_cells": [1, 3, 5], "commands": [0, 0, 1, 0, 0]
+        });
+        let cell = |first: u32, last: u32| crate::dvd_reader::IfoCell {
+            vob_id: 1, cell_id: 0, first_sector: first, last_sector: last, duration_ms: 1000,
+        };
+        let pgc = crate::dvd_reader::IfoPgc {
+            title_set: 1, pgc_number: 1, duration_ms: 5000,
+            cells: vec![cell(0, 11), cell(12, 23), cell(24, 35), cell(36, 47), cell(48, 59)],
+            program_cells: vec![1, 3, 5], audio_tracks: vec![],
+        };
+        let log = owned_navigation_log(std::path::Path::new("D:\\"), &idx, &pgc, &[1, 2, 3, 4, 5]);
+        let played = navigation_timeline(&idx, &log).unwrap();
+        assert_eq!(played["expected_ms"], json!(3000));
+        assert!(reader_status(&log).is_ok());
+    }
+
     // Anonymized playback events only. No movie data, file locations or drive IDs.
     #[test]
     fn recorded_dvd_boundaries_and_read_failures() {

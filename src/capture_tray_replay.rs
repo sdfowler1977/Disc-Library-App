@@ -526,7 +526,7 @@ impl ReplaySaveAdapter {
                 self.accounting.delta_frames += 1;
                 self.accounting.delta_frame_bytes += size;
             }
-            PacketKind::Audio => {
+            PacketKind::Audio | PacketKind::AudioAux(_) => {
                 self.accounting.audio_blocks += 1;
                 self.accounting.audio_bytes += size;
             }

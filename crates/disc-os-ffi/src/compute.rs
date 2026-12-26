@@ -57,6 +57,18 @@ pub struct Report {
     pub direct_ml: Result<String, String>,
 }
 
+/// One convolution layer of a full model graph executed on the NPU.
+/// Weights are laid out `[out_c][in_c][3][3]`; `prelu` carries one slope per
+/// output channel when the layer is followed by a parametric ReLU.
+#[derive(Debug, Clone, Copy)]
+pub struct ModelLayer<'a> {
+    pub weights: &'a [f32],
+    pub bias: &'a [f32],
+    pub prelu: Option<&'a [f32]>,
+    pub in_channels: usize,
+    pub out_channels: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
     pub id: String,
@@ -64,6 +76,110 @@ pub struct DeviceInfo {
     pub backend: String,
     pub dedicated_bytes: Option<u64>,
     pub shared_bytes: Option<u64>,
+}
+
+/// Hardware acceleration capability summary for unified Disc/File and Live
+/// Capture VSR engine selection (Standard Mode automation & Pro Mode hints).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HardwareProfile {
+    pub has_npu: bool,
+    pub npu_name: String,
+    pub gpu_count: usize,
+    pub primary_gpu_name: String,
+    pub max_gpu_dedicated_bytes: u64,
+    pub total_gpu_dedicated_bytes: u64,
+    pub max_gpu_shared_bytes: u64,
+}
+
+impl HardwareProfile {
+    /// Effective usable VRAM capacity (dedicated VRAM on discrete RTX/Radeon/Arc
+    /// GPUs, or unified GPU memory on NVIDIA DGX Spark GB10 / Apple-style UMA).
+    pub fn effective_gpu_memory_bytes(&self) -> u64 {
+        let lower = self.primary_gpu_name.to_ascii_lowercase();
+        let is_high_uma_cuda = lower.contains("gb10")
+            || lower.contains("spark")
+            || lower.contains("grace")
+            || lower.contains("blackwell");
+        if self.max_gpu_dedicated_bytes > 0 {
+            self.max_gpu_dedicated_bytes
+        } else if is_high_uma_cuda {
+            self.max_gpu_shared_bytes
+        } else {
+            0
+        }
+    }
+
+    /// True on 16+ GiB workstation GPUs (RTX 3090/4090/5090, dual 3090s,
+    /// NVIDIA DGX Spark GB10) capable of One-Step Streaming Diffusion VSR and
+    /// full-width Deformable/Mamba 4K VSR.
+    pub fn has_high_vram_gpu(&self) -> bool {
+        self.gpu_count > 0 && self.effective_gpu_memory_bytes() >= (16u64 << 30)
+    }
+
+    /// True on discrete desktop/mobile GPUs (>= 6 GiB VRAM) capable of
+    /// full-frame Deformable/Mamba Fidelity VSR.
+    pub fn has_discrete_gpu(&self) -> bool {
+        self.gpu_count > 0 && self.effective_gpu_memory_bytes() >= (6u64 << 30)
+    }
+
+    /// Human-readable one-line summary for Settings UI and CLI diagnostics.
+    pub fn summary(&self) -> String {
+        if self.has_high_vram_gpu() {
+            let gb = self.effective_gpu_memory_bytes() / (1u64 << 30);
+            if self.gpu_count >= 2 {
+                format!(
+                    "{}x {} ({} GiB each · multi-GPU)",
+                    self.gpu_count, self.primary_gpu_name, gb
+                )
+            } else {
+                format!("{} ({} GiB VRAM)", self.primary_gpu_name, gb)
+            }
+        } else if self.has_npu {
+            if self.npu_name.is_empty() {
+                "Hexagon NPU".into()
+            } else {
+                self.npu_name.clone()
+            }
+        } else if self.gpu_count > 0 {
+            let gb = self.effective_gpu_memory_bytes() / (1u64 << 30);
+            if gb > 0 {
+                format!("{} ({} GiB)", self.primary_gpu_name, gb)
+            } else {
+                self.primary_gpu_name.clone()
+            }
+        } else {
+            "CPU only".into()
+        }
+    }
+}
+
+/// Derive a [`HardwareProfile`] from an already-completed probe [`Report`].
+pub fn hardware_profile_from(report: &Report) -> HardwareProfile {
+    let mut prof = HardwareProfile::default();
+    prof.has_npu = report.npu.is_ok();
+    for d in &report.devices {
+        if d.backend == "npu" && prof.npu_name.is_empty() {
+            prof.npu_name = d.name.clone();
+        } else if d.backend == "gpu" && report.gpu.is_ok() {
+            prof.gpu_count += 1;
+            let ded = d.dedicated_bytes.unwrap_or(0);
+            let shr = d.shared_bytes.unwrap_or(0);
+            prof.total_gpu_dedicated_bytes = prof.total_gpu_dedicated_bytes.saturating_add(ded);
+            if ded > prof.max_gpu_dedicated_bytes || prof.primary_gpu_name.is_empty() {
+                prof.max_gpu_dedicated_bytes = prof.max_gpu_dedicated_bytes.max(ded);
+                prof.max_gpu_shared_bytes = prof.max_gpu_shared_bytes.max(shr);
+                prof.primary_gpu_name = d.name.clone();
+            }
+        }
+    }
+    prof
+}
+
+/// Non-blocking cached hardware profile (never blocks GUI threads on HTP lock).
+pub fn cached_hardware_profile() -> HardwareProfile {
+    cached_probe()
+        .map(|r| hardware_profile_from(&r))
+        .unwrap_or_default()
 }
 
 #[cfg(windows)]
@@ -74,9 +190,6 @@ mod driver;
 mod execution;
 #[cfg(windows)]
 mod graph;
-#[cfg(windows)]
-pub(crate) mod half;
-#[cfg(all(test, not(windows)))]
 pub(crate) mod half;
 #[cfg(windows)]
 pub(crate) mod interpolation;
@@ -657,6 +770,277 @@ pub fn convolve(
     }
 }
 
+/// Return the last QNN HTP execution detail recorded on this thread, if any.
+pub fn last_npu_detail() -> Option<String> {
+    #[cfg(windows)]
+    {
+        NPU_DETAIL.with_borrow(|d| d.clone())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Return the precomputed 65,536-entry IEEE 754 binary16 -> f32 lookup table.
+pub fn f16_to_f32_lut() -> &'static [f32; 65536] {
+    half::from_f16_lut()
+}
+
+/// Execute an entire 3×3 convolution + bias + PReLU model as one NPU graph,
+/// reusing caller-owned FP16 input/output buffers to avoid per-frame large
+/// OS heap allocations across video frames.
+pub fn convolve_model_nhwc_f16_into(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    layers: &[ModelLayer],
+    input_channels: usize,
+    output_channels: usize,
+    model_key: [u64; 2],
+    input_buf: &mut Vec<u16>,
+    output_buf: &mut Vec<u16>,
+) -> Result<(), String> {
+    if layers.is_empty()
+        || width == 0
+        || height == 0
+        || input_channels == 0
+        || output_channels == 0
+        || pixels.len() != width * height * input_channels
+    {
+        return Err("model graph dimensions do not match input".into());
+    }
+    if layers[0].in_channels != input_channels
+        || layers[layers.len() - 1].out_channels != output_channels
+        || layers
+            .windows(2)
+            .any(|pair| pair[0].out_channels != pair[1].in_channels)
+    {
+        return Err("model graph layers do not form one channel chain".into());
+    }
+    if pixels.iter().any(|value| !value.is_finite()) {
+        return Err("model graph input contains non-finite values".into());
+    }
+    #[cfg(windows)]
+    {
+        let device = select_npu_for_dispatch()?;
+        let detail = npu_tiles::convolve_model_nhwc_f16_into(
+            pixels,
+            width,
+            height,
+            layers,
+            input_channels,
+            output_channels,
+            model_key,
+            input_buf,
+            output_buf,
+        )?;
+        NPU_DETAIL.set(Some(format!("device={}; {detail}", device.id)));
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            pixels,
+            width,
+            height,
+            layers,
+            input_channels,
+            output_channels,
+            model_key,
+            input_buf,
+            output_buf,
+        );
+        Err("no supported model graph NPU execution path".into())
+    }
+}
+
+/// Execute an entire 3×3 convolution + bias + PReLU model as one NPU graph,
+/// returning the raw NHWC binary16 output directly so callers can fuse
+/// PixelShuffle/unpack in one parallel pass without an intermediate CHW buffer.
+pub fn convolve_model_nhwc_f16(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    layers: &[ModelLayer],
+    input_channels: usize,
+    output_channels: usize,
+    model_key: [u64; 2],
+) -> Result<Vec<u16>, String> {
+    let mut input_buf = Vec::new();
+    let mut output_buf = Vec::new();
+    convolve_model_nhwc_f16_into(
+        pixels,
+        width,
+        height,
+        layers,
+        input_channels,
+        output_channels,
+        model_key,
+        &mut input_buf,
+        &mut output_buf,
+    )?;
+    Ok(output_buf)
+}
+
+/// Execute an entire 3×3 convolution + bias + PReLU model as one NPU graph.
+/// The input and output are signed planar CHW float slices; intermediate
+/// activations stay in the device graph instead of crossing the CPU boundary
+/// after every layer.
+pub fn convolve_model(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    layers: &[ModelLayer],
+    input_channels: usize,
+    output_channels: usize,
+    model_key: [u64; 2],
+) -> Result<Vec<f32>, String> {
+    if layers.is_empty()
+        || width == 0
+        || height == 0
+        || input_channels == 0
+        || output_channels == 0
+        || pixels.len() != width * height * input_channels
+    {
+        return Err("model graph dimensions do not match input".into());
+    }
+    if layers[0].in_channels != input_channels
+        || layers[layers.len() - 1].out_channels != output_channels
+        || layers.windows(2).any(|pair| pair[0].out_channels != pair[1].in_channels)
+    {
+        return Err("model graph layers do not form one channel chain".into());
+    }
+    if pixels.iter().any(|value| !value.is_finite()) {
+        return Err("model graph input contains non-finite values".into());
+    }
+    #[cfg(windows)]
+    {
+        let device = select_npu_for_dispatch()?;
+        let (values, detail) = npu_tiles::convolve_model(
+            pixels,
+            width,
+            height,
+            layers,
+            input_channels,
+            output_channels,
+            model_key,
+        )?;
+        NPU_DETAIL.set(Some(format!("device={}; {detail}", device.id)));
+        Ok(values)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pixels, width, height, layers, input_channels, output_channels, model_key);
+        Err("no supported model graph NPU execution path".into())
+    }
+}
+
+/// Execute an entire 3×3 convolution + bias + PReLU neural SR model as one
+/// fused GPU graph:
+/// - Windows (x64 & ARM64): DirectML fused graph (RTX 3090/4090/5090, AMD, Intel, Adreno)
+/// - Linux (x86_64): Persistent VRAM-resident CUDA PTX graph (RTX 3090/4090/5090+)
+pub fn convolve_model_gpu(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    layers: &[ModelLayer],
+    input_channels: usize,
+    output_channels: usize,
+    model_key: [u64; 2],
+) -> Result<Vec<f32>, String> {
+    if layers.is_empty()
+        || width == 0
+        || height == 0
+        || input_channels == 0
+        || output_channels == 0
+        || pixels.len() != width * height * input_channels
+    {
+        return Err("GPU model graph dimensions do not match input".into());
+    }
+    if layers[0].in_channels != input_channels
+        || layers[layers.len() - 1].out_channels != output_channels
+        || layers
+            .windows(2)
+            .any(|pair| pair[0].out_channels != pair[1].in_channels)
+    {
+        return Err("GPU model graph layers do not form one channel chain".into());
+    }
+    if pixels.iter().any(|value| !value.is_finite()) {
+        return Err("GPU model graph input contains non-finite values".into());
+    }
+    #[cfg(windows)]
+    {
+        execution::convolve_model(pixels, width, height, layers, output_channels, model_key)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        driver::convolve_model(pixels, width, height, layers, output_channels, model_key)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (
+            pixels,
+            width,
+            height,
+            layers,
+            input_channels,
+            output_channels,
+            model_key,
+        );
+        Err("no supported GPU model graph execution path".into())
+    }
+}
+
+/// Execute a dense matrix multiplication `C[m x n] = A[m x k] * B[k x n]` on a
+/// verified GPU (Linux CUDA tiled shared-memory PTX kernel on RTX 3090/4090/5090
+/// and DGX Spark GB10), used by pure-Rust DiT / Mamba / Attention VSR blocks.
+pub fn matmul_gpu(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>, String> {
+    if m == 0 || k == 0 || n == 0 || a.len() != m * k || b.len() != k * n {
+        return Err("GPU matmul dimensions do not match input buffers".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        driver::matmul(a, b, m, k, n)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (a, b, m, k, n);
+        Err("GPU matmul PTX kernel is Linux CUDA only; use CPU SIMD path".into())
+    }
+}
+
+/// Execute 9-tap bilinear deformable alignment over CHW features `[c][h][w]`
+/// using learned offsets `[18][h][w]` (`dy0, dx0, ..., dy8, dx8`) and modulation
+/// masks `[9][h][w]` on a verified Linux CUDA GPU.
+pub fn deformable_align_gpu(
+    features: &[f32],
+    offsets: &[f32],
+    masks: &[f32],
+    channels: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<f32>, String> {
+    let plane = width.checked_mul(height).ok_or("deformable plane overflow")?;
+    if plane == 0
+        || channels == 0
+        || features.len() != channels * plane
+        || offsets.len() != 18 * plane
+        || masks.len() != 9 * plane
+    {
+        return Err("GPU deformable alignment dimensions do not match".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        driver::deformable_align(features, offsets, masks, channels, height, width)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (features, offsets, masks, channels, height, width);
+        Err("GPU deformable alignment PTX kernel is Linux CUDA only; use CPU SIMD path".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -724,5 +1108,57 @@ mod tests {
         });
         assert!(unwound.is_err());
         assert_eq!(npu_graph::session_scope_depth(), 0);
+    }
+
+    #[test]
+    fn hardware_profile_classifies_npu_rtx_and_dgx_spark_accurately() {
+        let npu_prof = hardware_profile_from(&sample_report(Ok("Hexagon NPU")));
+        assert!(npu_prof.has_npu);
+        assert!(!npu_prof.has_high_vram_gpu());
+        assert!(!npu_prof.has_discrete_gpu());
+
+        let rtx3090 = Report {
+            adapters: vec!["NVIDIA GeForce RTX 3090".into()],
+            devices: vec![
+                DeviceInfo {
+                    id: "0000:01:00.0".into(),
+                    name: "NVIDIA GeForce RTX 3090".into(),
+                    backend: "gpu".into(),
+                    dedicated_bytes: Some(24u64 << 30),
+                    shared_bytes: None,
+                },
+                DeviceInfo {
+                    id: "0000:02:00.0".into(),
+                    name: "NVIDIA GeForce RTX 3090".into(),
+                    backend: "gpu".into(),
+                    dedicated_bytes: Some(24u64 << 30),
+                    shared_bytes: None,
+                },
+            ],
+            npu: Err("none".into()),
+            gpu: Ok("ok".into()),
+            direct_ml: Ok("ok".into()),
+        };
+        let rtx_prof = hardware_profile_from(&rtx3090);
+        assert!(rtx_prof.has_high_vram_gpu());
+        assert!(rtx_prof.has_discrete_gpu());
+        assert_eq!(rtx_prof.gpu_count, 2);
+        assert!(rtx_prof.summary().contains("2x"));
+
+        let spark = Report {
+            adapters: vec!["NVIDIA GB10 DGX Spark".into()],
+            devices: vec![DeviceInfo {
+                id: "0000:00:00.0".into(),
+                name: "NVIDIA GB10 DGX Spark".into(),
+                backend: "gpu".into(),
+                dedicated_bytes: None,
+                shared_bytes: Some(128u64 << 30),
+            }],
+            npu: Err("none".into()),
+            gpu: Ok("ok".into()),
+            direct_ml: Err("linux".into()),
+        };
+        let spark_prof = hardware_profile_from(&spark);
+        assert!(spark_prof.has_high_vram_gpu());
     }
 }

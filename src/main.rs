@@ -6,6 +6,7 @@ mod restore_presets;
 mod upscale_rust;
 mod ai_providers;
 mod unified_pipeline;
+mod audio_io;
 #[allow(dead_code)]
 mod audio_mastering;
 mod autopilot;
@@ -36,10 +37,12 @@ mod dazzle_queue_widgets;
 mod drive_health;
 #[allow(dead_code)] mod legacy_intake;
 mod drive_watcher;
-#[allow(dead_code)] mod overrides;
+pub use disc_library::overrides;
 mod css;
+#[allow(dead_code)] mod aacs;
 mod dvd_reader;
-#[allow(dead_code)] mod layout_scaling;
+#[allow(dead_code)] mod dvd_subtitles;
+pub use disc_library::pgs_subtitles;
 mod library;
 mod library_catalog;
 #[allow(dead_code)] mod mp4_mux;
@@ -51,7 +54,9 @@ mod series;
 mod subtitles_chapters;
 mod series_planner;
 #[allow(dead_code)] mod sr_engine;
-#[allow(dead_code)] mod dazzle_scaling_widgets;
+#[allow(dead_code)] mod temporal_vsr;
+#[allow(dead_code)] mod vsr_engine;
+#[allow(dead_code)] mod frame_repair;
 #[allow(dead_code)] mod dazzle_library_widgets;
 #[allow(dead_code)] mod dazzle_studio_widgets;
 #[allow(dead_code)]
@@ -60,10 +65,12 @@ mod delivery_profiles;
 mod detail;
 mod detail_reconstruct;
 mod engine_cli;
+mod streaming_backend;
 mod disc;
 mod bdmv_reader;
 mod disc_identity;
 mod file_intake;
+mod file_convert;
 #[allow(dead_code)]
 mod hevc_av1;
 #[allow(dead_code)]
@@ -71,15 +78,18 @@ mod hdr_color;
 mod hdr_dynamic_meta;
 mod hdr_gainmap;
 mod hw_encoder_tuning;
+mod hw_matrix;
 mod reliability;
 #[cfg(windows)] mod media;
 #[cfg(target_os="linux")] #[path="linux_media.rs"] mod media;
 #[cfg(windows)] #[path="win_platform.rs"] mod native;
 #[cfg(target_os="linux")] #[path="linux_platform.rs"] mod native;
-mod memory_budget;
 #[allow(dead_code)] mod dazzle_catalog_widgets;
 mod net;
 mod network_delivery;
+mod output_projector;
+mod projector_feed;
+mod projector_window;
 #[allow(dead_code)] mod npu_scheduler;
 #[allow(dead_code)] mod accel_kernels;
 mod paint;
@@ -87,16 +97,18 @@ mod snapshot_png;
 mod quality;
 mod recipe_history;
 mod restoration;
+mod tape_media;
+mod vhs_calibration;
 mod vhs_restore;
 #[allow(dead_code)] mod vhs_tbc;
 mod grain_dither;
 mod footage;
 mod legacy_footage;
+mod captions_operation;
 mod edit;
 mod sound;
 mod picture;
 mod render;
-mod stream;
 mod playback;
 mod overlay_removal;
 mod dvd_remote;
@@ -108,10 +120,11 @@ mod picture_clock;
 #[allow(dead_code)] mod preview_viewport;
 mod dazzle_viewport;
 mod queue;
-#[allow(dead_code)] mod serve_controls;
-use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, settings_registry, transport_srt};
+mod serve_controls;
+use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, transport_srt};
+use disc_library::{dazzle_scaling_widgets, memory_budget};
 use disc_library::{streaming_outputs, dazzle_hdr_replay_widgets, dazzle_monitor_picker, dazzle_studio_mixer_widgets, dazzle_studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, media_organizer, motion_graphics, audio_restoration, render_queue};
+use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, disc_mastering, render_queue, scene_collections, captions_engine};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/container_input.rs"]
@@ -146,6 +159,12 @@ fn main() {
             eprintln!("{e}");
             std::process::exit(1)
         }
+        // The projectors that asked for their layout to be saved keep it
+        // when the server stops.
+        if output_projector::has_session_activity() {
+            output_projector::save_layouts_on_exit();
+            output_projector::close_all_native_windows_on_exit();
+        }
         return;
     }
     if a.get(1).is_some_and(|s| s == "--providers") {
@@ -157,8 +176,150 @@ fn main() {
         println!("{}", file_intake::cli(&a).unwrap_or_default());
         return;
     }
-    if a.get(1).is_some_and(|s| s == "--legacy-intake") {
-        println!("{}", legacy_intake::cli(&a).unwrap_or_default());
+    if a.get(1).is_some_and(|s| s == "--stream-ingest") {
+        match disc_library::stream_ingest::cli(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--hw-verify") {
+        let quick = a.iter().any(|s| s == "--quick");
+        match hw_matrix::run_hw_verify(quick) {
+            Ok(v) => println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default()),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--vcam-status") {
+        let caps = disc_os_ffi::vcam_win::probe_windows_virtual_camera();
+        let json = serde_json::json!({
+            "mf_virtual_camera_api_present": caps.mf_virtual_camera_api_present,
+            "software_camera_supported": caps.software_camera_supported,
+            "provider_clsid": disc_os_ffi::vcam_com::VCAM_PROVIDER_CLSID_STR,
+            "registered_source_clsid": caps.registered_source_clsid,
+            "registered_provider_dll": caps.registered_provider_dll,
+            "shared_mapping_name": caps.shared_mapping_name,
+        });
+        println!("{}", serde_json::to_string_pretty(&json).unwrap_or_default());
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--vcam-register") {
+        let dll_path = a
+            .get(2)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("disc_vcam_source.dll")))
+                    .unwrap_or_else(|| std::path::PathBuf::from("disc_vcam_source.dll"))
+            });
+        match disc_os_ffi::vcam_com::register_vcam_com_server(&dll_path) {
+            Ok(()) => println!(
+                "Registered {} -> {}",
+                disc_os_ffi::vcam_com::VCAM_PROVIDER_CLSID_STR,
+                dll_path.display()
+            ),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--vcam-unregister") {
+        match disc_os_ffi::vcam_com::unregister_vcam_com_server() {
+            Ok(()) => println!(
+                "Unregistered {}",
+                disc_os_ffi::vcam_com::VCAM_PROVIDER_CLSID_STR
+            ),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--aacs-status") {
+        let st = aacs::keydb_status(a.get(2).map(String::as_str));
+        let json = serde_json::json!({
+            "ready": st.ready(),
+            "primary_path": st.primary_path.map(|p| p.display().to_string()),
+            "default_install_path": st.default_install_path.display().to_string(),
+            "found_paths": st.found_paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "total_discs": st.total_discs,
+            "unit_key_discs": st.unit_key_discs,
+            "vuk_discs": st.vuk_discs,
+            "media_key_discs": st.media_key_discs,
+            "processing_keys": st.processing_keys,
+            "bdplus_tables": st.bdplus_tables,
+        });
+        println!("{}", serde_json::to_string_pretty(&json).unwrap_or_default());
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--aacs-import") {
+        let Some(src) = a.get(2) else {
+            eprintln!("Usage: disc-library --aacs-import <path-to-KEYDB.cfg>");
+            std::process::exit(1);
+        };
+        match aacs::import_keydb(std::path::Path::new(src)) {
+            Ok(st) => {
+                let json = serde_json::json!({
+                    "imported": true,
+                    "ready": st.ready(),
+                    "installed_path": st.default_install_path.display().to_string(),
+                    "primary_path": st.primary_path.map(|p| p.display().to_string()),
+                    "total_discs": st.total_discs,
+                    "unit_key_discs": st.unit_key_discs,
+                    "vuk_discs": st.vuk_discs,
+                    "media_key_discs": st.media_key_discs,
+                    "processing_keys": st.processing_keys,
+                    "bdplus_tables": st.bdplus_tables,
+                });
+                println!("{}", serde_json::to_string_pretty(&json).unwrap_or_default());
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    // The tape tools answer both shapes: the positional command line the tool
+    // documents, and the JSON object the operations pipeline speaks. The JSON
+    // shape falls through to command::cli, which routes it to the operation of
+    // the same name, exactly as --dvd-nav does.
+    if a.get(1).is_some_and(|s| s == "--legacy-intake")
+        && !a.get(2).is_some_and(|s| s.trim_start().starts_with('{'))
+    {
+        if let Err(e) = dazzle_restore_widgets::validate_shipped_restore_declarations() {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        let text = legacy_intake::cli(&a).unwrap_or_default();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+                eprintln!("{err}");
+                std::process::exit(1);
+            }
+            if let Some(files) = v.get("files").and_then(|f| f.as_array()) {
+                if !files.is_empty()
+                    && files
+                        .iter()
+                        .all(|f| f.get("error").is_some() || f.get("packet_error").is_some())
+                {
+                    println!("{text}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        println!("{text}");
         return;
     }
     if a.get(1).is_some_and(|s| s == "--autopilot") {
@@ -217,8 +378,38 @@ fn main() {
             eprintln!("{e}");
             std::process::exit(1);
         }
-    } else if a.len() > 1 && a[1] == "--vhs-restore" {
-        match vhs_restore::run(&a) {
+    } else if a.len() > 1
+        && a[1] == "--vhs-restore"
+        && !a.get(2).is_some_and(|s| s.trim_start().starts_with('{'))
+    {
+        if let Err(e) = dazzle_restore_widgets::validate_shipped_restore_declarations() {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        match vhs_restore::run(&a[1..]) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+    } else if a.len() > 1 && a[1] == "--vhs-calibrate" {
+        if let Err(e) = dazzle_restore_widgets::validate_shipped_restore_declarations() {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        let answer = match a.get(2) {
+            Some(value) if value.trim_start().starts_with('{') => {
+                crate::engine_cli::operation_arguments("vhs_calibration", &a[2..]).and_then(
+                    |input| {
+                        crate::engine_cli::operation("vhs_calibration", &input)
+                            .map(|report| report.to_string())
+                    },
+                )
+            }
+            _ => vhs_calibration::run(&a[1..]),
+        };
+        match answer {
             Ok(s) => println!("{s}"),
             Err(e) => {
                 eprintln!("{e}");
@@ -226,16 +417,26 @@ fn main() {
             }
         }
     } else if a.len() > 1 {
-        match command::cli(&a) {
+        let result = command::cli(&a);
+        // Only persist/close projector layouts if this CLI process actually
+        // opened, restored, or mutated projector sessions; unrelated commands
+        // and read-only queries never touch output_projector.json.
+        if output_projector::has_session_activity() {
+            output_projector::save_layouts_on_exit();
+            output_projector::close_all_native_windows_on_exit();
+        }
+        match result {
             Ok(s) => println!("{s}"),
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1)
             }
         }
-    } else if let Err(e) = ui::run(None, None, "") {
-        eprintln!("{e}");
-        std::process::exit(1);
+    } else {
+        if let Err(e) = ui::run(None, None, "") {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
     }
 }
 #[cfg(test)]

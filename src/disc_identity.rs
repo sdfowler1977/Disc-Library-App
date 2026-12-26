@@ -454,7 +454,7 @@ const GENERIC_KEYS: [&str; 17] = [
 /// label as it is stated, before the pressing tokens come off its tail, so
 /// a generic label does not lose its last word to the tail strip and read
 /// as a title.
-fn reads_generic(text: &str) -> bool {
+pub(crate) fn reads_generic(text: &str) -> bool {
     let upper = text.to_uppercase();
     let key = upper.trim_end_matches(|c: char| c.is_numeric() || c == ' ' || c == '-');
     key.is_empty() || GENERIC_KEYS.contains(&key) || upper.starts_with("VTS ")
