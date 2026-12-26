@@ -97,11 +97,13 @@ const CATALOG_NODE_ID: &str = "content.disc-library.restore_presets.catalog";
 pub const RESTORE_PRESETS_COMMANDS: [&str; 3] = ["apply_preset", "refine_preset", "export_plan"];
 
 /// The commands the VHS restore widget dispatches.
-pub const VHS_RESTORE_COMMANDS: [&str; 6] = [
+pub const VHS_RESTORE_COMMANDS: [&str; 8] = [
     "select_field_order",
     "select_deinterlace",
     "set_head_switch",
     "set_chroma_alignment",
+    "set_tbc",
+    "set_wow_flutter",
     "restore_capture",
     "export_report",
 ];
@@ -491,6 +493,19 @@ impl VhsRestoreSurface {
         Ok(())
     }
 
+    /// Set whether the pass rebuilds the tape's timing with the subpixel
+    /// time-base correction engine.
+    pub fn set_tbc(&mut self, field: &str) -> R<()> {
+        self.settings.picture.tbc = match field.trim().to_ascii_lowercase().as_str() {
+            "true" | "on" | "yes" => true,
+            "false" | "off" | "no" => false,
+            other => return Err(format!("Use on or off for tbc, got {other}")),
+        };
+        self.report = None;
+        self.exported = None;
+        Ok(())
+    }
+
     fn parse_bounded_f64(raw: &str, name: &str, lo: f64, hi: f64) -> R<f64> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -610,6 +625,15 @@ impl VhsRestoreSurface {
         Ok(())
     }
 
+    /// Set how much the pass corrects capstan speed drift on the sound.
+    pub fn set_wow_flutter(&mut self, field: &str) -> R<()> {
+        self.settings.sound.wow_flutter =
+            Self::parse_bounded_f64(field, "wow_flutter", 0.0, 1.0)?;
+        self.report = None;
+        self.exported = None;
+        Ok(())
+    }
+
     pub fn set_clicks(&mut self, field: &str) -> R<()> {
         self.settings.sound.clicks = match field.trim().to_ascii_lowercase().as_str() {
             "true" | "on" | "yes" => true,
@@ -695,6 +719,8 @@ impl VhsRestoreSurface {
             "select_deinterlace" => self.set_deinterlace(field),
             "set_head_switch" => self.set_head_switch(field),
             "set_chroma_alignment" => self.set_chroma_alignment(field),
+            "set_tbc" => self.set_tbc(field),
+            "set_wow_flutter" => self.set_wow_flutter(field),
             "restore_capture" => self.restore().map(|_| ()),
             "export_report" => self.export().map(|_| ()),
             _ => Err(format!("The VHS restore widget does not dispatch {command}")),
@@ -874,12 +900,12 @@ mod tests {
     }
 
     #[test]
-    fn the_correction_switches_name_their_engine_fields() {
+    fn the_correction_controls_name_their_engine_fields() {
         let declaration = vhs_restore_declaration();
         let index = node_index(declaration, "content.disc-library.vhs_restore.correction")
             .expect("the correction group");
         let children = declaration.children(index);
-        assert_eq!(children.len(), 2);
+        assert_eq!(children.len(), 4);
         let head_switch = children
             .iter()
             .find(|node| node.text("field") == Some("head_switch"))
@@ -890,6 +916,16 @@ mod tests {
             .find(|node| node.text("field") == Some("chroma_alignment"))
             .expect("the chroma alignment is declared");
         assert_eq!(chroma.text("command"), Some("set_chroma_alignment"));
+        let tbc = children
+            .iter()
+            .find(|node| node.text("field") == Some("tbc"))
+            .expect("the tbc control is declared");
+        assert_eq!(tbc.text("command"), Some("set_tbc"));
+        let wow_flutter = children
+            .iter()
+            .find(|node| node.text("field") == Some("wow_flutter"))
+            .expect("the wow flutter control is declared");
+        assert_eq!(wow_flutter.text("command"), Some("set_wow_flutter"));
     }
 
     /// The command names one declaration carries, sorted and deduplicated.
@@ -955,6 +991,9 @@ mod tests {
             .expect("the head switch takes a value");
         vhs.run("set_chroma_alignment", "on")
             .expect("the chroma switch takes a value");
+        vhs.run("set_tbc", "on").expect("the tbc switch takes a value");
+        vhs.run("set_wow_flutter", "0.4")
+            .expect("the wow flutter stepper takes a value");
         let error = vhs
             .run("set_head_switch", "head_switch")
             .expect_err("a field name is not a switch value");
@@ -1123,6 +1162,7 @@ mod tests {
                 "hum_frequency" => settings.sound.hum_frequency,
                 "hum_harmonics" => settings.sound.hum_harmonics as f64,
                 "hiss" => settings.sound.hiss,
+                "wow_flutter" => settings.sound.wow_flutter,
                 "click_threshold" => settings.sound.click_threshold,
                 other => panic!("the sound bounds name {other}, which the surface does not know"),
             };

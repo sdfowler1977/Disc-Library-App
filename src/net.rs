@@ -219,7 +219,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             props["head_switch"] = json!({"type":["number","string"]});
             props["hum"] = json!({"type":["number","string"]});
             props["motion"] = json!({"type":"number","minimum":1.0,"maximum":40.0});
-            for unit_key in ["luma", "chroma", "temporal", "tracking", "hiss"] {
+            for unit_key in ["luma", "chroma", "temporal", "tracking", "hiss", "wow_flutter"] {
                 props[unit_key] = json!({"type":"number","minimum":0.0,"maximum":1.0});
             }
             props["jitter_limit"] = json!({"type":"integer","minimum":1,"maximum":32});

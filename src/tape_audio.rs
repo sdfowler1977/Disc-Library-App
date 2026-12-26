@@ -646,7 +646,9 @@ fn correlate_hum(samples: &[f64], sample_rate: f64, hertz: f64) -> f64 {
 /// whose zeros sit on the unit circle at the notch frequency, so the steady
 /// state at the notch frequency is exactly zero, and whose poles sit just
 /// inside it. The pole radius follows from `bandwidth_hz`: a narrow notch
-/// needs a radius close to one.
+/// needs a radius close to one. Every section runs zero-phase, forward and
+/// then backward over a periodic extension of the signal, so the removal
+/// leaves no start-up transient behind in the notched output.
 pub fn notch_hum(
     samples: &mut [f64],
     sample_rate: f64,
@@ -675,22 +677,66 @@ pub fn notch_hum(
     applied
 }
 
-/// One second-order notch at `hertz` with the pole radius `radius`, in
-/// direct form II transposed, which keeps its state to two numbers.
+/// One second-order notch at `hertz` with the pole radius `radius`, run
+/// zero-phase: the section is filtered forward and then backward, which
+/// squares its response and leaves the programme phase untouched. Both passes
+/// start from rest, and each would stamp its start-up transient into the
+/// signal, so the section runs over an extension of the samples that keeps the
+/// hum phase-continuous across both boundaries: the signal is wrapped at the
+/// notch period on each side, so the hum sinusoid and its harmonics continue
+/// smoothly into the padding instead of jumping phase at a copy boundary, and
+/// only the middle copy is kept, by which point both transients have decayed
+/// into the periodic steady state that carries it.
 fn apply_notch(samples: &mut [f64], hertz: f64, sample_rate: f64, radius: f64) {
+    let n = samples.len();
+    if n == 0 {
+        return;
+    }
     let omega = TWO_PI * hertz / sample_rate;
     let cos = omega.cos();
-    let b0 = 1.0;
     let b1 = -2.0 * cos;
-    let b2 = 1.0;
     let a1 = -2.0 * radius * cos;
     let a2 = radius * radius;
+
+    if n < 8 {
+        let mut s1 = samples[0];
+        let mut s2 = s1;
+        for sample in samples.iter_mut() {
+            let input = *sample;
+            let output = input + s1;
+            s1 = b1 * input + s2 - a1 * output;
+            s2 = input - a2 * output;
+            *sample = output;
+        }
+        return;
+    }
+
+    let period = ((sample_rate / hertz).round() as usize).clamp(2, n);
+    let pad = ((sample_rate * 0.45) as usize).clamp(32, 32_768);
+    let total = n + 2 * pad;
+    let mut buf = vec![0.0f64; total];
+    for i in 0..pad {
+        buf[pad - 1 - i] = samples[(period - 1 - (i % period)).min(n - 1)];
+        buf[pad + n + i] = samples[(n - period + (i % period)).min(n - 1)];
+    }
+    buf[pad..pad + n].copy_from_slice(samples);
+    notch_section(&mut buf, b1, a1, a2);
+    buf.reverse();
+    notch_section(&mut buf, b1, a1, a2);
+    buf.reverse();
+    samples.copy_from_slice(&buf[pad..pad + n]);
+}
+
+/// One forward pass of the notch section in direct form II transposed, which
+/// keeps its state to two numbers. The numerator is the fixed unit-circle zero
+/// pair of the notch, so only the feedback coefficients vary.
+fn notch_section(samples: &mut [f64], b1: f64, a1: f64, a2: f64) {
     let (mut s1, mut s2) = (0.0, 0.0);
     for sample in samples.iter_mut() {
         let input = *sample;
-        let output = b0 * input + s1;
+        let output = input + s1;
         s1 = b1 * input + s2 - a1 * output;
-        s2 = b2 * input - a2 * output;
+        s2 = input - a2 * output;
         *sample = output;
     }
 }
