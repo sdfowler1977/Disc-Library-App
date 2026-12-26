@@ -710,7 +710,7 @@ impl App {
 
             let layout = self.cap_picker_layout();
             let overlay = self.cap_picker.crop.and_then(|crop| {
-                crate::capture_monitor_picker::crop_overlay(&layout, self.cap_picker.focus, &crop)
+                crate::monitor_picker::crop_overlay(&layout, self.cap_picker.focus, &crop)
                     .ok()
             });
             let (gx, gy, gw, gh) = if let Some(crop) = overlay.filter(|_| region.is_none()) {
@@ -749,7 +749,7 @@ impl App {
     }
 
     /// The physical crop the picker's selection, region, and DPI framing
-    /// resolve to through `capture_monitor_picker`, as the line under the controls.
+    /// resolve to through `monitor_picker`, as the line under the controls.
     fn cap_crop_line(&self) -> String {
         let selection = self.cap_selection();
         let region = match crate::capture_select::parse_region(self.cap_region_text.trim()) {
@@ -770,7 +770,7 @@ impl App {
         };
         let layout = self.cap_picker_layout();
         let overlay = self.cap_picker.crop.and_then(|crop| {
-            crate::capture_monitor_picker::crop_overlay(&layout, self.cap_picker.focus, &crop).ok()
+            crate::monitor_picker::crop_overlay(&layout, self.cap_picker.focus, &crop).ok()
         });
         let owner = match &selection {
             crate::capture_select::SourceSelection::Monitor(index) => {
@@ -1138,7 +1138,7 @@ impl App {
         let cs_bitrate = self.capture_studio.bitrate_kbps();
         let cs_last_clip = self.capture_studio.last_clip().cloned();
 
-        let cs_mode_full = if cs_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional {
+        let cs_mode_full = if cs_mode == crate::capture_studio_widgets::ProductMode::Professional {
             "Professional Mode"
         } else {
             "Standard Mode"
@@ -1182,7 +1182,7 @@ impl App {
             24,
             "cs_mode",
             cs_mode_full,
-            if cs_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional { 2 } else { 0 },
+            if cs_mode == crate::capture_studio_widgets::ProductMode::Professional { 2 } else { 0 },
         );
         c.txt(
             cs_ix + 136,
@@ -1197,7 +1197,7 @@ impl App {
         // Rate / Bitrate / CFR / Multi-audio row
         let fy = cs_body + 38;
         let mut fx = cs_ix;
-        for field in crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_FIELDS.iter().copied() {
+        for field in crate::capture_studio_widgets::CAPTURE_STUDIO_FIELDS.iter().copied() {
             let buf: String = match field {
                 "frame_rate" => self.cs_frame_rate_buf.clone(),
                 "bitrate" => self.cs_bitrate_buf.clone(),
@@ -1223,9 +1223,9 @@ impl App {
             192,
             26,
             &[
-                ("cs_codec:h264", "H.264", cs_codec == crate::dazzle_capture_studio_widgets::VideoCodec::H264),
-                ("cs_codec:hevc", "HEVC", cs_codec == crate::dazzle_capture_studio_widgets::VideoCodec::Hevc),
-                ("cs_codec:av1", "AV1", cs_codec == crate::dazzle_capture_studio_widgets::VideoCodec::Av1),
+                ("cs_codec:h264", "H.264", cs_codec == crate::capture_studio_widgets::VideoCodec::H264),
+                ("cs_codec:hevc", "HEVC", cs_codec == crate::capture_studio_widgets::VideoCodec::Hevc),
+                ("cs_codec:av1", "AV1", cs_codec == crate::capture_studio_widgets::VideoCodec::Av1),
             ],
         );
         self.seg_row(
@@ -1235,10 +1235,10 @@ impl App {
             (cs_iw - 202).max(160),
             26,
             &[
-                ("cs_transition:cut", "Cut", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::Cut),
-                ("cs_transition:fade", "Fade", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::Fade),
-                ("cs_transition:swipe", "Swipe", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::Swipe),
-                ("cs_transition:luma_wipe", "Luma wipe", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::LumaWipe),
+                ("cs_transition:cut", "Cut", cs_transition == crate::capture_studio_widgets::SceneTransition::Cut),
+                ("cs_transition:fade", "Fade", cs_transition == crate::capture_studio_widgets::SceneTransition::Fade),
+                ("cs_transition:swipe", "Swipe", cs_transition == crate::capture_studio_widgets::SceneTransition::Swipe),
+                ("cs_transition:luma_wipe", "Luma wipe", cs_transition == crate::capture_studio_widgets::SceneTransition::LumaWipe),
             ],
         );
 
@@ -1610,7 +1610,7 @@ impl App {
             .stream_deck
             .tallies()
             .iter()
-            .filter(|t| **t == crate::dazzle_capture_studio_widgets::TallyState::OnAir)
+            .filter(|t| **t == crate::capture_studio_widgets::TallyState::OnAir)
             .count();
         let pad_selected_pb = self
             .stream_deck
@@ -1622,7 +1622,7 @@ impl App {
             .pad_selected_key
             .min(pad_keys.len().saturating_sub(1));
         self.pad_selected_key = pad_selected_key;
-        let cmds = crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS;
+        let cmds = crate::capture_studio_widgets::PAD_KEY_COMMANDS;
         let selected_cmd = cmds[self.pad_cmd_idx % cmds.len()];
 
         let body_y = c.dock_pane(
@@ -1638,7 +1638,7 @@ impl App {
         let inner_w = (pad_w - 20).max(200);
 
         // Top control row: grid page + mode toggle (never truncated).
-        let pad_mode_full = if pad_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional {
+        let pad_mode_full = if pad_mode == crate::capture_studio_widgets::ProductMode::Professional {
             "Professional Mode"
         } else {
             "Standard Mode"
@@ -1653,7 +1653,7 @@ impl App {
             24,
             "pad_mode",
             pad_mode_full,
-            if pad_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional { 2 } else { 0 },
+            if pad_mode == crate::capture_studio_widgets::ProductMode::Professional { 2 } else { 0 },
         );
 
         let ctrl_block_h = 84;
@@ -1695,13 +1695,13 @@ impl App {
             let tally = self
                 .stream_deck
                 .tally(key.index)
-                .unwrap_or(crate::dazzle_capture_studio_widgets::TallyState::Off);
+                .unwrap_or(crate::capture_studio_widgets::TallyState::Off);
             let hot = self.hit(c, kx, ky, key_w, key_h, &format!("pad_key:{}", key.index));
             let selected = key.index == pad_selected_key;
             let bg = match tally {
-                crate::dazzle_capture_studio_widgets::TallyState::OnAir => 0x5c1f28,
-                crate::dazzle_capture_studio_widgets::TallyState::Preview => 0x523b1c,
-                crate::dazzle_capture_studio_widgets::TallyState::Off => FIELD,
+                crate::capture_studio_widgets::TallyState::OnAir => 0x5c1f28,
+                crate::capture_studio_widgets::TallyState::Preview => 0x523b1c,
+                crate::capture_studio_widgets::TallyState::Off => FIELD,
             };
             let border = if hot {
                 CYAN
@@ -1795,7 +1795,7 @@ impl App {
         let span = sw - 48;
         let right = x + span;
         let bottom = t + sh;
-        let pb_decl = crate::dazzle_catalog_widgets::capture_playbooks_widget();
+        let pb_decl = crate::catalog_widgets::capture_playbooks_widget();
         c.panel(l, t, sw, sh, 18, PANEL, 0x3c536a);
         c.txt(
             x,
@@ -2056,7 +2056,7 @@ impl App {
         let span = sw - 48;
         let right = x + span;
         let bottom = t + sh;
-        let hk_decl = crate::dazzle_catalog_widgets::hotkey_macros_widget();
+        let hk_decl = crate::catalog_widgets::hotkey_macros_widget();
         c.panel(l, t, sw, sh, 18, PANEL, 0x3c536a);
         c.txt(
             x,

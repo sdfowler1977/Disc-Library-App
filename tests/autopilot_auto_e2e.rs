@@ -579,7 +579,7 @@ fn agent_protocols_share_one_plan_history_and_isolate_refusals() {
     let scratch = Scratch::new("agents");
     let clip = scratch.clip("Field recording.m2v");
     // A stale design copy at the working directory must not close any endpoint.
-    let widget = scratch.path(disc_library::capture_monitor_picker::DOCUMENT_PATH);
+    let widget = scratch.path(disc_library::monitor_picker::DOCUMENT_PATH);
     fs::create_dir_all(widget.parent().unwrap()).unwrap();
     fs::write(&widget, r#"{"content_digest":"stale"}"#).unwrap();
     assert_eq!(scratch.cli(&["--autopilot"])["filed"], 0);

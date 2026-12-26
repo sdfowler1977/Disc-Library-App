@@ -9,10 +9,10 @@
 //! way every check in this tree is proved: a mutation that should fail the
 //! contract must fail it, and a mutation that should not must not.
 
-#[path = "../src/dazzle_studio_mixer_widgets.rs"]
-mod dazzle_studio_mixer_widgets;
+#[path = "../src/studio_mixer_widgets.rs"]
+mod studio_mixer_widgets;
 
-use dazzle_studio_mixer_widgets::{
+use studio_mixer_widgets::{
     canonical_json, forbidden_label, parse_declaration, parse_json, parse_json_declaration,
     sha256_hex, version_number, Json, StudioAudioMixer, StudioMode, TimelineScopes,
     TimelineState, AUDIO_MIXER_SOURCE, AUDIO_MIXER_WIDGET_FILE, AUDIO_MIXER_WIDGET_ID,
@@ -24,13 +24,13 @@ use dazzle_studio_mixer_widgets::{
 };
 
 /// The audio mixer declaration as this tree ships it.
-fn mixer_declaration() -> dazzle_studio_mixer_widgets::Declaration {
+fn mixer_declaration() -> studio_mixer_widgets::Declaration {
     parse_declaration(AUDIO_MIXER_SOURCE, AUDIO_MIXER_WIDGET_ID)
         .expect("the audio mixer declaration reads")
 }
 
 /// The timeline and scopes declaration as this tree ships it.
-fn timeline_declaration() -> dazzle_studio_mixer_widgets::Declaration {
+fn timeline_declaration() -> studio_mixer_widgets::Declaration {
     parse_declaration(TIMELINE_SCOPES_SOURCE, TIMELINE_SCOPES_WIDGET_ID)
         .expect("the timeline declaration reads")
 }
@@ -163,7 +163,7 @@ fn every_declaration_slot_matches_the_catalog_position_by_position() {
 
 #[test]
 fn the_catalog_constants_name_the_product_contract() {
-    assert_eq!(dazzle_studio_mixer_widgets::SOURCE_FORMAT, "dazzle.source.v3");
+    assert_eq!(studio_mixer_widgets::SOURCE_FORMAT, "dazzle.source.v3");
     assert_eq!(WIDGET_CATALOG_NAME, "slot_catalog.widget");
     assert_eq!(WIDGET_CATALOG_SCHEMA, 2);
     assert_eq!(
@@ -402,10 +402,10 @@ fn the_mode_control_matches_the_binding_modes() {
 fn the_labels_name_the_modes_and_states_in_product_words() {
     assert_eq!(StudioMode::Basic.label(), "Standard Mode");
     assert_eq!(StudioMode::Professional.label(), "Professional Mode");
-    assert_eq!(dazzle_studio_mixer_widgets::MixerState::Idle.label(), "idle");
-    assert_eq!(dazzle_studio_mixer_widgets::MixerState::Mixing.label(), "mixing");
+    assert_eq!(studio_mixer_widgets::MixerState::Idle.label(), "idle");
+    assert_eq!(studio_mixer_widgets::MixerState::Mixing.label(), "mixing");
     assert_eq!(
-        dazzle_studio_mixer_widgets::MixerState::Monitored.label(),
+        studio_mixer_widgets::MixerState::Monitored.label(),
         "monitored"
     );
     assert_eq!(TimelineState::Empty.label(), "stopped");
@@ -418,7 +418,7 @@ fn the_state_matrices_match_the_bindings() {
     let mixer = mixer_declaration();
     assert_eq!(
         mixer.state_matrix,
-        dazzle_studio_mixer_widgets::MixerState::all()
+        studio_mixer_widgets::MixerState::all()
             .iter()
             .map(|state| state.id().to_owned())
             .collect::<Vec<_>>()
@@ -507,7 +507,7 @@ fn the_mixer_state_round_trips_in_the_professional_mode() {
         .expect("the measurement runs");
     assert!(reading.is_some());
     mixer.monitor_mix();
-    assert_eq!(mixer.state(), dazzle_studio_mixer_widgets::MixerState::Monitored);
+    assert_eq!(mixer.state(), studio_mixer_widgets::MixerState::Monitored);
 
     let document = mixer.to_state_json();
     assert!(
@@ -597,7 +597,7 @@ fn an_unknown_track_is_refused() {
     mixer.add_track();
     assert_eq!(
         mixer.set_fader_db(4, 0.0).expect_err("the track is not in the mix"),
-        dazzle_studio_mixer_widgets::MixerError::UnknownTrack { index: 4 }
+        studio_mixer_widgets::MixerError::UnknownTrack { index: 4 }
     );
     assert!(mixer.track(4).is_none());
 }
@@ -610,7 +610,7 @@ fn a_fader_of_no_finite_level_is_refused() {
         mixer
             .set_fader_db(first, f64::NAN)
             .expect_err("the level is not finite"),
-        dazzle_studio_mixer_widgets::MixerError::FaderNotFinite { held } if held.is_nan()
+        studio_mixer_widgets::MixerError::FaderNotFinite { held } if held.is_nan()
     ));
     // The offset control is shown in the professional mode only, so the
     // professional mode must hold before the finiteness refusal can be read.
@@ -619,7 +619,7 @@ fn a_fader_of_no_finite_level_is_refused() {
         mixer
             .set_sync_offset_ms(first, f64::INFINITY)
             .expect_err("the offset is not finite"),
-        dazzle_studio_mixer_widgets::MixerError::SyncOffsetNotFinite { held }
+        studio_mixer_widgets::MixerError::SyncOffsetNotFinite { held }
             if held.is_infinite()
     ));
     assert_eq!(
@@ -639,7 +639,7 @@ fn the_mixer_starts_at_the_values_the_mix_starts_from() {
     let mixer = StudioAudioMixer::new();
     assert_eq!(mixer.mode(), StudioMode::Basic);
     assert_eq!(mixer.track_count(), 0);
-    assert_eq!(mixer.state(), dazzle_studio_mixer_widgets::MixerState::Idle);
+    assert_eq!(mixer.state(), studio_mixer_widgets::MixerState::Idle);
     assert!(mixer.loudness_lufs().is_none());
     let first = {
         let mut mixer = mixer.clone();
@@ -650,7 +650,7 @@ fn the_mixer_starts_at_the_values_the_mix_starts_from() {
     let index = mixer.add_track();
     mixer.set_fader_db(index, -12.0).expect("the fader takes");
     mixer.set_muted(index, true).expect("the mute takes");
-    assert_eq!(mixer.state(), dazzle_studio_mixer_widgets::MixerState::Mixing);
+    assert_eq!(mixer.state(), studio_mixer_widgets::MixerState::Mixing);
     mixer.reset();
     assert_eq!(mixer, StudioAudioMixer::new());
     assert_eq!(mixer.mode(), StudioMode::Basic);
@@ -672,7 +672,7 @@ fn the_loudness_measurement_matches_the_published_filter() {
     // published K-weighting filter over a full-scale one kilohertz tone: the
     // engine and the mirror agree on the coefficients and the gates, so the
     // reading matches to well within a tenth of a loudness unit.
-    let reading = dazzle_studio_mixer_widgets::gated_loudness_lufs(
+    let reading = studio_mixer_widgets::gated_loudness_lufs(
         &sine(1000.0, 1.0, 2.0, 48000),
         48000,
     )
@@ -686,15 +686,15 @@ fn the_loudness_measurement_matches_the_published_filter() {
 #[test]
 fn the_loudness_measurement_is_deterministic_and_monotone() {
     let signal = sine(1000.0, 1.0, 2.0, 48000);
-    let first = dazzle_studio_mixer_widgets::gated_loudness_lufs(&signal, 48000);
-    let second = dazzle_studio_mixer_widgets::gated_loudness_lufs(&signal, 48000);
+    let first = studio_mixer_widgets::gated_loudness_lufs(&signal, 48000);
+    let second = studio_mixer_widgets::gated_loudness_lufs(&signal, 48000);
     assert_eq!(first, second, "the measurement is deterministic");
-    let louder = dazzle_studio_mixer_widgets::gated_loudness_lufs(
+    let louder = studio_mixer_widgets::gated_loudness_lufs(
         &sine(1000.0, 2.0, 2.0, 48000),
         48000,
     )
     .expect("the louder tone reads");
-    let quieter = dazzle_studio_mixer_widgets::gated_loudness_lufs(
+    let quieter = studio_mixer_widgets::gated_loudness_lufs(
         &sine(1000.0, 0.5, 2.0, 48000),
         48000,
     )
@@ -708,7 +708,7 @@ fn the_loudness_measurement_is_deterministic_and_monotone() {
         (base - quieter - 6.0206).abs() < 0.01,
         "halving the level takes six decibels: {base} against {quieter}"
     );
-    let low = dazzle_studio_mixer_widgets::gated_loudness_lufs(
+    let low = studio_mixer_widgets::gated_loudness_lufs(
         &sine(100.0, 1.0, 2.0, 48000),
         48000,
     )
@@ -719,7 +719,7 @@ fn the_loudness_measurement_is_deterministic_and_monotone() {
     );
     // A derived rate reads the same published reading: the derived
     // coefficients at forty-eight kHz are close to the published pair.
-    let derived = dazzle_studio_mixer_widgets::gated_loudness_lufs(
+    let derived = studio_mixer_widgets::gated_loudness_lufs(
         &sine(1000.0, 1.0, 2.0, 48001),
         48001,
     )
@@ -750,11 +750,11 @@ fn a_silent_mix_reports_no_loudness() {
         mixer
             .measure_loudness(&sine(1000.0, 1.0, 1.0, 48000), 0)
             .expect_err("the rate must stand above zero"),
-        dazzle_studio_mixer_widgets::MixerError::SampleRateNotPositive { held: 0 }
+        studio_mixer_widgets::MixerError::SampleRateNotPositive { held: 0 }
     );
     assert!(mixer.loudness_lufs().is_none());
     assert_eq!(
-        dazzle_studio_mixer_widgets::gated_loudness_lufs(&[0.0; 10], 0),
+        studio_mixer_widgets::gated_loudness_lufs(&[0.0; 10], 0),
         None
     );
 }
@@ -847,7 +847,7 @@ fn a_timeline_tool_is_refused_in_the_basic_mode() {
     for refusal in refusals {
         assert!(matches!(
             refusal,
-            dazzle_studio_mixer_widgets::TimelineError::RequiresProfessionalMode {
+            studio_mixer_widgets::TimelineError::RequiresProfessionalMode {
                 ..
             }
         ));
@@ -876,13 +876,13 @@ fn the_transport_moves_the_playhead_only_while_it_runs() {
     assert_eq!(timeline.state(), TimelineState::Empty);
     assert_eq!(
         timeline.advance_ms(100.0).expect_err("the transport is stopped"),
-        dazzle_studio_mixer_widgets::TimelineError::NotPlaying
+        studio_mixer_widgets::TimelineError::NotPlaying
     );
     timeline.play().expect("the transport runs");
     assert_eq!(timeline.state(), TimelineState::Playing);
     assert_eq!(
         timeline.play().expect_err("the transport already runs"),
-        dazzle_studio_mixer_widgets::TimelineError::AlreadyPlaying
+        studio_mixer_widgets::TimelineError::AlreadyPlaying
     );
     timeline.advance_ms(100.0).expect("the playhead advances");
     assert_eq!(timeline.playhead_ms(), 100.0);
@@ -890,7 +890,7 @@ fn the_transport_moves_the_playhead_only_while_it_runs() {
     assert_eq!(timeline.state(), TimelineState::Paused);
     assert_eq!(
         timeline.advance_ms(10.0).expect_err("the transport holds"),
-        dazzle_studio_mixer_widgets::TimelineError::NotPlaying
+        studio_mixer_widgets::TimelineError::NotPlaying
     );
     timeline
         .move_playhead_to(500.0)
@@ -929,7 +929,7 @@ fn a_cut_lands_where_the_playhead_rests() {
     timeline.set_mode(StudioMode::Professional);
     assert_eq!(
         timeline.cut_at_playhead().expect_err("the cut tool is not in use"),
-        dazzle_studio_mixer_widgets::TimelineError::CutToolNotInUse
+        studio_mixer_widgets::TimelineError::CutToolNotInUse
     );
     timeline.set_cut_tool(true).expect("the cut tool takes");
     timeline.move_playhead_to(1000.0).expect("the playhead moves");
@@ -957,7 +957,7 @@ fn the_ripple_delete_closes_the_tail() {
     // The ripple tool is not in use yet: the delete is refused.
     assert_eq!(
         timeline.ripple_delete().expect_err("the ripple tool is not in use"),
-        dazzle_studio_mixer_widgets::TimelineError::RippleToolNotInUse
+        studio_mixer_widgets::TimelineError::RippleToolNotInUse
     );
     timeline.set_ripple_edit(true).expect("the ripple tool takes");
     assert!(timeline.ripple_edit(), "the ripple tool is in use");
@@ -969,7 +969,7 @@ fn the_ripple_delete_closes_the_tail() {
     timeline.set_ripple_edit(false).expect("the tool takes");
     assert_eq!(
         timeline.ripple_delete().expect_err("the ripple tool is not in use"),
-        dazzle_studio_mixer_widgets::TimelineError::RippleToolNotInUse
+        studio_mixer_widgets::TimelineError::RippleToolNotInUse
     );
 }
 

@@ -661,8 +661,8 @@ fn parse_export_rate_control(
             if !crf.is_finite() || !(0.0..=51.0).contains(&crf) {
                 return Err(format!("CRF value {crf} must be between 0.0 and 51.0"));
             }
-            let crf_tenths = (crf * 10.0).round().clamp(0.0, 510.0) as u16;
-            Ok(("crf".into(), RateControlMode::Crf { crf_tenths }, 1))
+            let crf_u8 = crf.round().clamp(0.0, 51.0) as u8;
+            Ok(("crf".into(), RateControlMode::Crf { crf: crf_u8 }, 1))
         }
         other => Err(format!(
             "Unsupported rate_control {other:?}. Use vbr_1pass, vbr_2pass, cbr, cqp, or crf"

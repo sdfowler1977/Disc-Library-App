@@ -832,7 +832,7 @@ pub fn measure_motion_with_workers(
     measure_motion_with_cap(current, reference, width, height, block, range, workers, 11.0)
 }
 
-fn measure_motion_with_cap(
+pub fn measure_motion_with_cap(
     current: &[u8],
     reference: &[u8],
     width: usize,
@@ -1156,6 +1156,30 @@ pub fn compensate_with_workers(
     workers: usize,
     out: &mut [u8],
 ) {
+    let clamped = weight.clamp(0.0, 1.0) as f32;
+    let (sigma, hard_cut): (f32, f32) = if clamped > 0.55 {
+        (14.0, 26.0)
+    } else {
+        (5.5, 13.0)
+    };
+    compensate_with_gate(
+        current, reference, field, width, height, weight, workers, sigma, hard_cut, out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compensate_with_gate(
+    current: &[u8],
+    reference: &[u8],
+    field: &MotionField,
+    width: usize,
+    height: usize,
+    weight: f64,
+    workers: usize,
+    sigma: f32,
+    hard_cut: f32,
+    out: &mut [u8],
+) {
     let weight = weight.clamp(0.0, 1.0) as f32;
     let block = field.block;
     let sub = MOTION_SUB_BLOCK.min(block);
@@ -1165,11 +1189,7 @@ pub fn compensate_with_workers(
     let static_sub_limit = (limit + 8.0).max(20.0);
     // Smooth per-pixel Gaussian consistency gate: guarantees zero hard 4x4/8x8
     // mosaic block boundaries and zero ghost tracers on dark or bright motion.
-    let (motion_sigma, motion_hard_cut): (f32, f32) = if weight > 0.55 {
-        (14.0, 26.0)
-    } else {
-        (5.5, 13.0)
-    };
+    let (motion_sigma, motion_hard_cut): (f32, f32) = (sigma.max(1.0), hard_cut.max(1.0));
     let motion_inv_2sigma2 = 0.5 / (motion_sigma * motion_sigma);
     let (static_sigma, static_hard_cut): (f32, f32) = (28.0, 45.0);
     let static_inv_2sigma2 = 0.5 / (static_sigma * static_sigma);

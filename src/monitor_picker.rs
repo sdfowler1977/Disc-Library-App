@@ -905,18 +905,26 @@ pub fn validate_shipped_declaration() -> Result<Declaration, BindingError> {
     validate()
 }
 
-/// Validate one declaration document against the product contract.
+/// Load the embedded capture monitor picker declaration for live runtime UI
+/// construction without gating on a non-safety `content_digest` hash or
+/// working-directory files.
+pub fn load_runtime_declaration() -> Result<Declaration, BindingError> {
+    validate_source_runtime(DECLARATION)
+}
+
+/// Validate one declaration document structurally for live runtime surface
+/// construction without gating on a non-safety `content_digest` hash.
+pub fn validate_source_runtime(source: &str) -> Result<Declaration, BindingError> {
+    validate_source_inner(source, false)
+}
+
+/// Validate one declaration document against the product contract, including
+/// its authoring `content_digest` bookkeeping hash.
 pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
-    bind_source(source, true)
+    validate_source_inner(source, true)
 }
 
-/// The compiled layout can supply the controls even if an optional copy on
-/// disk is damaged. Its digest is checked separately by declaration audits.
-pub fn embedded_layout() -> Result<Declaration, BindingError> {
-    bind_source(DECLARATION, false)
-}
-
-fn bind_source(source: &str, verify_digest: bool) -> Result<Declaration, BindingError> {
+fn validate_source_inner(source: &str, verify_digest: bool) -> Result<Declaration, BindingError> {
     let value = parse_json(source).map_err(BindingError::Parse)?;
     let object = value
         .as_object()

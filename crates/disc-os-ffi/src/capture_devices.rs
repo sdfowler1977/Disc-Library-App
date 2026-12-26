@@ -610,9 +610,9 @@ mod platform {
         fn FreeLibrary(module: P) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> P;
         fn QueryFullProcessImageNameW(process: P, flags: u32, name: *mut u16, size: *mut u32) -> i32;
-        fn CloseHandle(handle: P) -> i32;
         fn SetThreadExecutionState(flags: u32) -> u32;
     }
+    use crate::win_kernel::CloseHandle;
 
     #[link(name = "advapi32")]
     extern "system" {

@@ -99,10 +99,11 @@ pub fn tuned_format(format: PixelFormat) -> hw_encoder_tuning::PixelFormat {
 fn platform_mode(mode: RateControlMode) -> RateControl {
     match mode {
         RateControlMode::ConstantBitrate => RateControl::ConstantBitrate,
-        RateControlMode::VariableBitrate | RateControlMode::ConstantQuality => {
-            RateControl::VariableBitrate
-        }
-        RateControlMode::ConstantQuantizer => RateControl::VariableBitrate,
+        RateControlMode::VariableBitrate
+        | RateControlMode::VariableBitrateTwoPass
+        | RateControlMode::ConstantRateFactor
+        | RateControlMode::ConstantQuality
+        | RateControlMode::ConstantQuantizer => RateControl::VariableBitrate,
     }
 }
 

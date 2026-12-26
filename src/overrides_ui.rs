@@ -945,7 +945,7 @@ impl App {
             if self.locked(key) {
                 return Some(Err("Settings unlock when all jobs finish or stop.".into()));
             }
-            let mut choices: Vec<String> = crate::dazzle_catalog_widgets::accelerator_choices().iter().map(|v| (*v).to_owned()).collect();
+            let mut choices: Vec<String> = crate::catalog_widgets::accelerator_choices().iter().map(|v| (*v).to_owned()).collect();
             for device in crate::accelerator::cached_devices() {
                 if device["available"] == true {
                     if let Some(id) = device["id"].as_str() {

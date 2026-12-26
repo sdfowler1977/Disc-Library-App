@@ -753,17 +753,34 @@ impl Declaration {
     }
 }
 
-/// Read one declaration source and check it against the catalog.
+/// Read one declaration source and check it against the catalog, including
+/// its authoring `content_digest` bookkeeping hash.
 pub fn parse_declaration(source: &str, expected_id: &str) -> Result<Declaration, String> {
     let document =
         parse_json(source).map_err(|error| format!("the declaration is not JSON: {error}"))?;
     parse_json_declaration(&document, expected_id)
 }
 
+/// Read one declaration source for runtime surface construction without
+/// gating execution on a non-safety `content_digest` bookkeeping hash.
+pub fn parse_declaration_runtime(source: &str, expected_id: &str) -> Result<Declaration, String> {
+    let document =
+        parse_json(source).map_err(|error| format!("the declaration is not JSON: {error}"))?;
+    parse_json_declaration_inner(&document, expected_id, false)
+}
+
 /// Check one parsed declaration against the catalog it claims.
 pub fn parse_json_declaration(
     document: &Json,
     expected_id: &str,
+) -> Result<Declaration, String> {
+    parse_json_declaration_inner(document, expected_id, true)
+}
+
+fn parse_json_declaration_inner(
+    document: &Json,
+    expected_id: &str,
+    verify_digest: bool,
 ) -> Result<Declaration, String> {
     let object = match document {
         Json::Object(_) => document,
@@ -878,7 +895,9 @@ pub fn parse_json_declaration(
         state_matrix,
     };
     check_bounds(&declaration)?;
-    check_digest(document)?;
+    if verify_digest {
+        check_digest(document)?;
+    }
     Ok(declaration)
 }
 
