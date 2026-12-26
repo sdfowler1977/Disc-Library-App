@@ -518,6 +518,11 @@ impl Packetizer {
         self.audio_packets
     }
 
+    /// The last scheduled audio packet timestamp, once audio has started.
+    pub fn last_audio_pts(&self) -> Option<u64> {
+        self.audio_started.then_some(self.last_audio_pts)
+    }
+
     /// The kind of the next video packet at `pts_ms`.
     pub fn next_video(&mut self, pts_ms: u64) -> R<PacketKind> {
         if self.video_started && pts_ms <= self.last_video_pts {

@@ -2208,6 +2208,9 @@ impl PacketSink for SrtStreamSink {
     }
 
     fn finish(&mut self) -> R<()> {
+        if let Some(ref mut link) = self.link {
+            let _ = link.drain(Duration::from_millis(500));
+        }
         Ok(())
     }
 }

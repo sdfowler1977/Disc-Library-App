@@ -559,6 +559,10 @@ pub enum Rule {
     LimiterReleaseMs,
     /// A peak-limiter look-ahead window in milliseconds ([0.0, 250.0]).
     LimiterLookaheadMs,
+    /// A dynamics hold window in milliseconds ([0.0, 5000.0]).
+    HoldTimeMs,
+    /// A signed audio stage gain adjustment in decibels ([-32.0, 32.0]).
+    GainDb,
     /// One of a fixed set of names.
     Choice(&'static [&'static str]),
     /// A current picture compute route, including an exact discovered device.
@@ -738,6 +742,18 @@ impl Rule {
             Rule::LimiterLookaheadMs => match value {
                 SettingValue::Float(v) if !v.is_finite() || *v < 0.0 || *v > 250.0 => {
                     Err("limiter lookahead_ms must be between 0 and 250 ms".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::HoldTimeMs => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v < 0.0 || *v > 5000.0 => {
+                    Err("hold time must be between 0 and 5000 ms".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::GainDb => match value {
+                SettingValue::Float(v) if !v.is_finite() || *v < -32.0 || *v > 32.0 => {
+                    Err("stage output gain must be between -32.0 and 32.0 dB".to_owned())
                 }
                 _ => Ok(()),
             },
@@ -1128,6 +1144,14 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::LimiterLookaheadMs => UpperBound::PhysicalMaximum {
             value: SettingValue::Float(250.0),
             quantity: "quarter-second peak limiter look-ahead buffer",
+        },
+        Rule::HoldTimeMs => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(5000.0),
+            quantity: "five-second dynamics hold window",
+        },
+        Rule::GainDb => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(32.0),
+            quantity: "32 dB stage output gain range",
         },
         Rule::Mpeg1Layer3Bitrate => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(320),
@@ -4476,13 +4500,13 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.video_encoder",
             "Video encoder codec",
             "h264",
-            &["auto", "h264", "hevc", "av1"],
+            &["auto", "h264", "hevc", "av1", "prores", "prores_hq", "avc_intra", "mjpeg"],
         ),
         (
             "output.rate_control",
             "Video rate control",
             "vbr",
-            &["cbr", "vbr", "cqp", "crf", "lossless", "abr"],
+            &["cbr", "vbr", "vbr_1pass", "vbr_2pass", "cqp", "crf", "lossless", "abr"],
         ),
         (
             "output.encoder_preset",
@@ -4500,7 +4524,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.multipass",
             "Multipass encoding mode",
             "single",
-            &["single", "quarter_res", "full_res"],
+            &["single", "quarter_res", "full_res", "two_pass"],
         ),
         (
             "output.split_mode",
@@ -4525,6 +4549,24 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "Audio channel layout",
             "stereo",
             &["mono", "stereo", "surround_2_1", "surround_4_0", "surround_5_1", "surround_7_1"],
+        ),
+        (
+            "audio.noise_suppression_method",
+            "Audio noise suppression algorithm",
+            "adaptive",
+            &["spectral_gate", "adaptive", "wiener"],
+        ),
+        (
+            "audio.expander_preset",
+            "Audio expander mode",
+            "expander",
+            &["expander", "gate"],
+        ),
+        (
+            "audio.expander_detector",
+            "Audio expander level detector",
+            "rms",
+            &["rms", "peak"],
         ),
         (
             "audio.meter_decay_rate",
@@ -4801,12 +4843,15 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("output.psycho_visual_tuning", "Psychovisual encoder tuning", true),
         ("output.replay_buffer_enabled", "Enable live replay buffer", true),
         ("output.virtual_camera_enabled", "Enable virtual camera feed", false),
+        ("audio.noise_suppression_enabled", "Audio noise suppression filter", false),
         ("audio.noise_gate_enabled", "Audio noise gate filter", false),
+        ("audio.expander_enabled", "Audio downward expander filter", false),
         ("audio.compressor_enabled", "Audio downward compressor", false),
         ("audio.limiter_enabled", "Master true-peak limiter", true),
         ("audio.eq_enabled", "Parametric channel equalizer", false),
         ("capture.auto_skip_ads", "Automatically pause recording during detected commercials", false),
         ("capture.auto_chapter_markers", "Automatically log chapter markers on scene/content shifts", true),
+        ("capture.auto_split_tracks", "Automatically segment and tag captured audio tracks", false),
         ("nle.timecode_drop_frame", "Drop-frame timecode counting", false),
         ("nle.hdr_metadata_passthrough", "Preserve HDR mastering metadata", true),
         ("nle.write_nclx_colr_atom", "Write NCLX color and aspect atoms", true),
@@ -4868,6 +4913,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.sample_rate_hz", "Audio sample rate", 48000, Unit::Hertz, Rule::Positive),
         ("audio.bit_depth", "Audio sample bit depth", 24, Unit::Count, Rule::Positive),
         ("audio.sync_offset_ms", "Audio sync offset", 0, Unit::Milliseconds, Rule::AnyInt),
+        ("audio.compressor_sidechain_track", "Compressor sidechain ducking track (zero off)", 0, Unit::Count, Rule::NonNegative),
         ("video.canvas_width", "Base canvas width", 1920, Unit::Pixels, Rule::PictureSize),
         ("video.canvas_height", "Base canvas height", 1080, Unit::Pixels, Rule::PictureSize),
         ("video.output_width", "Output scaled width", 1920, Unit::Pixels, Rule::PictureSize),
@@ -4902,10 +4948,22 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     }
 
     let studio_floats: &[(&str, &str, f64, Unit, Rule)] = &[
+        ("audio.noise_suppression_level_db", "Noise suppression level", -30.0, Unit::Decibels, Rule::SoundLevel),
         ("audio.noise_gate_close_db", "Noise gate close threshold", -45.0, Unit::Decibels, Rule::SoundLevel),
         ("audio.noise_gate_open_db", "Noise gate open threshold", -32.0, Unit::Decibels, Rule::SoundLevel),
+        ("audio.noise_gate_attack_ms", "Noise gate attack time", 25.0, Unit::Milliseconds, Rule::LimiterAttackMs),
+        ("audio.noise_gate_hold_ms", "Noise gate hold time", 200.0, Unit::Milliseconds, Rule::HoldTimeMs),
+        ("audio.noise_gate_release_ms", "Noise gate release time", 150.0, Unit::Milliseconds, Rule::LimiterReleaseMs),
+        ("audio.expander_threshold_db", "Expander threshold", -40.0, Unit::Decibels, Rule::SoundLevel),
+        ("audio.expander_ratio", "Expander ratio", 2.0, Unit::Ratio, Rule::Positive),
+        ("audio.expander_attack_ms", "Expander attack time", 10.0, Unit::Milliseconds, Rule::LimiterAttackMs),
+        ("audio.expander_release_ms", "Expander release time", 50.0, Unit::Milliseconds, Rule::LimiterReleaseMs),
+        ("audio.expander_output_gain_db", "Expander output gain", 0.0, Unit::Decibels, Rule::GainDb),
         ("audio.compressor_threshold_db", "Compressor threshold", -18.0, Unit::Decibels, Rule::SoundLevel),
         ("audio.compressor_ratio", "Compressor ratio", 4.0, Unit::Ratio, Rule::Positive),
+        ("audio.compressor_attack_ms", "Compressor attack time", 6.0, Unit::Milliseconds, Rule::LimiterAttackMs),
+        ("audio.compressor_release_ms", "Compressor release time", 60.0, Unit::Milliseconds, Rule::LimiterReleaseMs),
+        ("audio.compressor_output_gain_db", "Compressor output gain", 0.0, Unit::Decibels, Rule::GainDb),
     ];
     for &(key, label, value, unit, rule) in studio_floats {
         entries.push(descriptor(
@@ -4925,6 +4983,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.server", "Stream ingest URL", ""),
         ("stream.extra_endpoints", "Additional simulcast endpoints (semicolon-separated RTMP/RTMPS/SRT/WHIP URLs)", ""),
         ("stream.whip_bearer_token", "WHIP ingest bearer token (RFC 9725 Authorization)", ""),
+        ("stream.whip_audio_tracks", "WHIP audio track indices (empty follows primary stream track)", ""),
         ("stream.key_ref", "Stream key secret reference", ""),
         ("stream.bind_ip", "Outgoing network bind IP", ""),
         ("output.directory", "Recording output folder", ""),

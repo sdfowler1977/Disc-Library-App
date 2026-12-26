@@ -563,9 +563,9 @@ impl App {
             162,
             26,
             &[
-                ("cs_codec:h264", "H.264", cs_codec == crate::dazzle_capture_studio_widgets::VideoCodec::H264),
-                ("cs_codec:hevc", "HEVC", cs_codec == crate::dazzle_capture_studio_widgets::VideoCodec::Hevc),
-                ("cs_codec:av1", "AV1", cs_codec == crate::dazzle_capture_studio_widgets::VideoCodec::Av1),
+                ("cs_codec:h264", "H.264", cs_codec == crate::capture_studio_widgets::VideoCodec::H264),
+                ("cs_codec:hevc", "HEVC", cs_codec == crate::capture_studio_widgets::VideoCodec::Hevc),
+                ("cs_codec:av1", "AV1", cs_codec == crate::capture_studio_widgets::VideoCodec::Av1),
             ],
         );
         let fps_buf = self.cs_frame_rate_buf.clone();
@@ -584,11 +584,11 @@ impl App {
             let tally = self
                 .stream_deck
                 .tally(key.index)
-                .unwrap_or(crate::dazzle_capture_studio_widgets::TallyState::Off);
+                .unwrap_or(crate::capture_studio_widgets::TallyState::Off);
             let style = match tally {
-                crate::dazzle_capture_studio_widgets::TallyState::OnAir => 4,
-                crate::dazzle_capture_studio_widgets::TallyState::Preview => 2,
-                crate::dazzle_capture_studio_widgets::TallyState::Off => 0,
+                crate::capture_studio_widgets::TallyState::OnAir => 4,
+                crate::capture_studio_widgets::TallyState::Preview => 2,
+                crate::capture_studio_widgets::TallyState::Off => 0,
             };
             self.btn(c, qx + slot as i32 * (qk_w + 6), qb + 40, qk_w, 26, &format!("pad_key:{}", key.index), &key.label, style);
         }
@@ -1142,10 +1142,10 @@ impl App {
             .unwrap_or(300);
         let avail = (y + h - 4) - body;
         let transitions = [
-            ("cs_transition:cut", "Cut", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Cut),
-            ("cs_transition:fade", "Fade", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Fade),
-            ("cs_transition:swipe", "Swipe", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Swipe),
-            ("cs_transition:luma_wipe", "Luma wipe", tr == crate::dazzle_capture_studio_widgets::SceneTransition::LumaWipe),
+            ("cs_transition:cut", "Cut", tr == crate::capture_studio_widgets::SceneTransition::Cut),
+            ("cs_transition:fade", "Fade", tr == crate::capture_studio_widgets::SceneTransition::Fade),
+            ("cs_transition:swipe", "Swipe", tr == crate::capture_studio_widgets::SceneTransition::Swipe),
+            ("cs_transition:luma_wipe", "Luma wipe", tr == crate::capture_studio_widgets::SceneTransition::LumaWipe),
         ];
         let containers = [
             ("pro:container:hybrid_mp4", "Hybrid MP4", container == "hybrid_mp4"),

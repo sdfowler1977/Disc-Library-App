@@ -4,9 +4,9 @@
 //! the uncapped rate controls, the live record, stream and replay-save state,
 //! the configurable macro grid, the tally, the playbook and the instant clip.
 
-use disc_library::dazzle_capture_studio_widgets;
+use disc_library::capture_studio_widgets;
 
-use dazzle_capture_studio_widgets::{
+use capture_studio_widgets::{
     canonical_digest, classes_for, forbidden_label, validate_declaration, version_number,
     well_formed_stable_id, BindingError, CaptureStudioState, PadCommandOutcome, ProductMode,
     SceneTransition, SourceEntry, SourceKind, StudioCommandOutcome, StreamDeckPadState, TallyState,
@@ -75,7 +75,7 @@ fn sorted_strings(value: Option<&Value>) -> Vec<String> {
 
 #[test]
 fn capture_studio_declaration_validates_against_the_binding() {
-    let document = dazzle_capture_studio_widgets::capture_studio_declaration()
+    let document = capture_studio_widgets::capture_studio_declaration()
         .expect("the capture studio declaration validates");
     assert_eq!(
         document.get("id").and_then(|v| v.as_str()),
@@ -96,7 +96,7 @@ fn capture_studio_declaration_validates_against_the_binding() {
 
 #[test]
 fn stream_deck_pad_declaration_validates_against_the_binding() {
-    let document = dazzle_capture_studio_widgets::stream_deck_pad_declaration()
+    let document = capture_studio_widgets::stream_deck_pad_declaration()
         .expect("the macro pad declaration validates");
     assert_eq!(
         document.get("id").and_then(|v| v.as_str()),
@@ -1921,7 +1921,7 @@ fn relocated_binary_keeps_cli_serve_and_gui_available_with_broken_widget_files()
     )
     .unwrap();
     let text = std::fs::read_to_string(widgets_dir.join("widget.disc-library.capture-studio.dzv3")).unwrap();
-    assert!(dazzle_capture_studio_widgets::validate_declaration(
+    assert!(capture_studio_widgets::validate_declaration(
         &text, CAPTURE_STUDIO_WIDGET, &CAPTURE_STUDIO_COMMANDS
     ).is_err());
     let cli = std::process::Command::new(&reloc_bin)
@@ -2116,7 +2116,7 @@ fn incomplete_widget_directories_remain_diagnosable_without_blocking_execution()
     let empty_cwd = root.join("empty-widgets");
     std::fs::create_dir_all(empty_cwd.join("design").join("widgets")).unwrap();
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[empty_cwd.clone(), manifest.clone()],
             CAPTURE_STUDIO_DOCUMENT_PATH,
         ),
@@ -2135,7 +2135,7 @@ fn incomplete_widget_directories_remain_diagnosable_without_blocking_execution()
     )
     .unwrap();
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[incomplete_pad.clone(), manifest.clone()],
             STREAM_DECK_PAD_DOCUMENT_PATH,
         ),
@@ -2160,7 +2160,7 @@ fn incomplete_widget_directories_remain_diagnosable_without_blocking_execution()
     std::fs::create_dir_all(file_cwd.join("design")).unwrap();
     std::fs::write(file_cwd.join("design").join("widgets"), "not-a-directory").unwrap();
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[file_cwd.clone(), manifest.clone()],
             CAPTURE_STUDIO_DOCUMENT_PATH,
         ),
@@ -2180,7 +2180,7 @@ fn incomplete_widget_directories_remain_diagnosable_without_blocking_execution()
         )
         .unwrap();
         assert_eq!(
-            dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+            capture_studio_widgets::resolve_widget_document_path_in(
                 &[broken_link_cwd.clone(), manifest.clone()],
                 CAPTURE_STUDIO_DOCUMENT_PATH,
             ),
@@ -2199,7 +2199,7 @@ fn incomplete_widget_directories_remain_diagnosable_without_blocking_execution()
     std::fs::copy(bin, &standalone_bin).unwrap();
     check_entrypoints(&standalone_bin, &empty_cwd, "standalone-empty-cwd");
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[standalone_dir, clean_cwd],
             CAPTURE_STUDIO_DOCUMENT_PATH,
         ),

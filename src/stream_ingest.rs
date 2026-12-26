@@ -2067,6 +2067,858 @@ pub fn cli(args: &[String]) -> R<String> {
     .to_string())
 }
 
+// ---------------------------------------------------------------------------
+// Parallel Internet Radio / ICY Stream Capture, Song Segmentation & Tagging
+// ---------------------------------------------------------------------------
+
+/// One internet radio station target for single or parallel capture.
+#[derive(Clone, Debug)]
+pub struct RadioStationSpec {
+    pub url: String,
+    pub station_name: Option<String>,
+    pub genre: Option<String>,
+}
+
+/// Configuration for live radio / audio stream capture with automatic song
+/// segmentation, metadata tagging, and library organization.
+#[derive(Clone, Debug)]
+pub struct RadioCaptureConfig {
+    pub output_root: PathBuf,
+    pub max_bytes_per_station: Option<usize>,
+    pub max_tracks_per_station: Option<usize>,
+    pub write_tags: bool,
+    pub write_track_sheet: bool,
+    pub silence_split_fallback: bool,
+    pub timeout: Duration,
+    pub headers: Vec<(String, String)>,
+}
+
+impl RadioCaptureConfig {
+    pub fn new(output_root: PathBuf) -> Self {
+        Self {
+            output_root,
+            max_bytes_per_station: None,
+            max_tracks_per_station: None,
+            write_tags: true,
+            write_track_sheet: true,
+            silence_split_fallback: true,
+            timeout: Duration::from_secs(15),
+            headers: Vec::new(),
+        }
+    }
+}
+
+/// One automatically segmented and tagged song captured from a live radio stream.
+#[derive(Clone, Debug)]
+pub struct RadioTrackArtifact {
+    pub track_number: usize,
+    pub artist: String,
+    pub title: String,
+    pub album: String,
+    pub genre: String,
+    pub path: PathBuf,
+    pub bytes_written: u64,
+    pub tagged: bool,
+    pub split_reason: String,
+}
+
+/// Result summary for one captured radio station.
+#[derive(Clone, Debug)]
+pub struct RadioStationSummary {
+    pub url: String,
+    pub station_name: String,
+    pub genre: String,
+    pub content_type: String,
+    pub icy_metaint: Option<usize>,
+    pub tracks: Vec<RadioTrackArtifact>,
+    pub track_sheet: Option<PathBuf>,
+    pub bytes_written: u64,
+}
+
+/// Aggregate result summary for parallel multi-station radio capture.
+#[derive(Clone, Debug)]
+pub struct ParallelRadioSummary {
+    pub stations: Vec<RadioStationSummary>,
+    pub total_tracks: usize,
+    pub total_bytes: u64,
+    pub workers_used: usize,
+}
+
+fn sanitize_radio_segment(raw: &str, fallback: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0'..='\x1F' => ' ',
+            _ => c,
+        })
+        .collect();
+    let collapsed = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed.trim_matches('.').trim();
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.chars().take(96).collect()
+    }
+}
+
+/// Extract `StreamTitle='...'` from an Icecast/Shoutcast ICY inline metadata block.
+pub fn parse_icy_stream_title(meta_bytes: &[u8]) -> Option<String> {
+    let trimmed = meta_bytes
+        .iter()
+        .copied()
+        .take_while(|&b| b != 0)
+        .collect::<Vec<_>>();
+    let text = String::from_utf8_lossy(&trimmed);
+    let key = "StreamTitle='";
+    let start = text.find(key)? + key.len();
+    let rest = &text[start..];
+    let end = rest
+        .find("';")
+        .or_else(|| rest.rfind('\''))
+        .unwrap_or(rest.len());
+    let title = rest[..end].trim();
+    (!title.is_empty()).then(|| title.to_owned())
+}
+
+/// Split a live ICY `StreamTitle` (`"Artist - Title"`) into `(artist, title)`.
+pub fn split_icy_artist_title(
+    stream_title: &str,
+    station: &str,
+    track_number: usize,
+) -> (String, String) {
+    let trimmed = stream_title.trim();
+    if let Some((artist, title)) = trimmed.split_once(" - ") {
+        let a = artist.trim();
+        let t = title.trim();
+        if !a.is_empty() && !t.is_empty() {
+            return (a.to_owned(), t.to_owned());
+        }
+    }
+    if !trimmed.is_empty() {
+        return (station.to_owned(), trimmed.to_owned());
+    }
+    (station.to_owned(), format!("Track {track_number:02}"))
+}
+
+fn radio_extension_for_content_type(content_type: &str, url_path: &str) -> &'static str {
+    let ct = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match ct.as_str() {
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/aac" | "audio/aacp" | "audio/x-aac" => "aac",
+        "audio/ogg" | "application/ogg" => "ogg",
+        "audio/flac" | "audio/x-flac" => "flac",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+        "audio/mp4" | "audio/m4a" => "m4a",
+        _ => {
+            let p = url_path.split('?').next().unwrap_or("").to_ascii_lowercase();
+            if p.ends_with(".flac") {
+                "flac"
+            } else if p.ends_with(".ogg") || p.ends_with(".opus") {
+                "ogg"
+            } else if p.ends_with(".wav") {
+                "wav"
+            } else if p.ends_with(".aac") {
+                "aac"
+            } else if p.ends_with(".m4a") {
+                "m4a"
+            } else {
+                "mp3"
+            }
+        }
+    }
+}
+
+/// Build a standard ID3v2.3 UTF-8 metadata header carrying Title (`TIT2`),
+/// Artist (`TPE1`), Album (`TALB`), Genre (`TCON`), and Track (`TRCK`).
+fn build_id3v2_tag(
+    title: &str,
+    artist: &str,
+    album: &str,
+    genre: &str,
+    track_number: usize,
+) -> Vec<u8> {
+    let mut frames = Vec::new();
+    let track_str = track_number.to_string();
+    for (id, value) in [
+        (*b"TIT2", title),
+        (*b"TPE1", artist),
+        (*b"TALB", album),
+        (*b"TCON", genre),
+        (*b"TRCK", track_str.as_str()),
+    ] {
+        if value.trim().is_empty() {
+            continue;
+        }
+        let body_len = 1 + value.len();
+        frames.extend_from_slice(&id);
+        frames.extend_from_slice(&(body_len as u32).to_be_bytes());
+        frames.extend_from_slice(&[0u8, 0u8]); // flags
+        frames.push(3u8); // UTF-8 encoding
+        frames.extend_from_slice(value.as_bytes());
+    }
+    let size = frames.len() as u32;
+    let syncsafe = [
+        ((size >> 21) & 0x7F) as u8,
+        ((size >> 14) & 0x7F) as u8,
+        ((size >> 7) & 0x7F) as u8,
+        (size & 0x7F) as u8,
+    ];
+    let mut out = Vec::with_capacity(10 + frames.len());
+    out.extend_from_slice(b"ID3");
+    out.extend_from_slice(&[4, 0, 0]); // ID3v2.4 header
+    out.extend_from_slice(&syncsafe);
+    out.extend_from_slice(&frames);
+    out
+}
+
+enum RadioSocket {
+    Plain(TcpStream),
+    Tls(disc_os_ffi::tls_http::TlsStream),
+}
+
+impl Read for RadioSocket {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for RadioSocket {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
+
+fn write_and_tag_radio_track(
+    station_dir: &Path,
+    station_name: &str,
+    genre: &str,
+    ext: &str,
+    track_number: usize,
+    artist: &str,
+    title: &str,
+    audio_bytes: &[u8],
+    write_tags: bool,
+    split_reason: &str,
+) -> R<RadioTrackArtifact> {
+    let safe_artist = sanitize_radio_segment(artist, "Unknown Artist");
+    let safe_title = sanitize_radio_segment(title, &format!("Track {track_number:02}"));
+    let artist_dir = station_dir.join(&safe_artist);
+    fs::create_dir_all(&artist_dir).map_err(|e| format!("create radio track folder: {e}"))?;
+    let path = artist_dir.join(format!("{track_number:02} - {safe_title}.{ext}"));
+
+    let mut tagged = false;
+    if write_tags && matches!(ext, "mp3" | "aac") {
+        let id3 = build_id3v2_tag(title, artist, station_name, genre, track_number);
+        let mut combined = Vec::with_capacity(id3.len() + audio_bytes.len());
+        combined.extend_from_slice(&id3);
+        combined.extend_from_slice(audio_bytes);
+        fs::write(&path, &combined).map_err(|e| format!("write {}: {e}", path.display()))?;
+        tagged = true;
+    } else {
+        fs::write(&path, audio_bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+        if write_tags {
+            let tag_req = serde_json::json!({
+                "action": "tag",
+                "input": path.display().to_string(),
+                "output": path.display().to_string(),
+                "tags": {
+                    "title": title,
+                    "artist": artist,
+                    "album": station_name,
+                    "genre": genre,
+                    "track": track_number as u32,
+                }
+            });
+            if crate::audio_track_splitter::operation(&tag_req).is_ok() {
+                tagged = true;
+            }
+        }
+    }
+    let bytes_written = fs::metadata(&path).map(|m| m.len()).unwrap_or(audio_bytes.len() as u64);
+    Ok(RadioTrackArtifact {
+        track_number,
+        artist: artist.to_owned(),
+        title: title.to_owned(),
+        album: station_name.to_owned(),
+        genre: genre.to_owned(),
+        path,
+        bytes_written,
+        tagged,
+        split_reason: split_reason.to_owned(),
+    })
+}
+
+/// Capture one live internet radio / HTTP audio stream with Icecast/Shoutcast
+/// `Icy-MetaData: 1` inline song-boundary detection, automatic track tagging,
+/// optional acoustic silence/fade segmentation fallback via `audio_track_splitter`,
+/// and canonical `<output_root>/Radio/<Station>/<Artist>/<NN - Title>.<ext>` layout.
+pub fn capture_radio_station(
+    spec: &RadioStationSpec,
+    cfg: &RadioCaptureConfig,
+    stop: &AtomicBool,
+) -> R<RadioStationSummary> {
+    let parsed = ParsedUrl::parse(&spec.url)?;
+    if !matches!(parsed.scheme.as_str(), "http" | "https") {
+        return Err(format!(
+            "Radio capture requires an http:// or https:// stream URL, got {}",
+            spec.url
+        ));
+    }
+    let clean_host = parsed.host.trim_start_matches('[').trim_end_matches(']');
+    let mut sock = if parsed.scheme == "https" {
+        let tls = disc_os_ffi::tls_http::TlsStream::connect(clean_host, parsed.port, cfg.timeout, true)
+            .map_err(|e| format!("Connect HTTPS radio stream {}: {e}", spec.url))?;
+        RadioSocket::Tls(tls)
+    } else {
+        let addr = (clean_host, parsed.port)
+            .to_socket_addrs()
+            .map_err(|e| format!("Resolve {}:{}: {e}", parsed.host, parsed.port))?
+            .next()
+            .ok_or_else(|| format!("Host {} resolved to no addresses", parsed.host))?;
+        let tcp = TcpStream::connect_timeout(&addr, cfg.timeout)
+            .map_err(|e| format!("Connect radio stream {}: {e}", spec.url))?;
+        let _ = tcp.set_read_timeout(Some(cfg.timeout));
+        let _ = tcp.set_write_timeout(Some(cfg.timeout));
+        RadioSocket::Plain(tcp)
+    };
+
+    let mut req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}:{}\r\nUser-Agent: DiscLibraryRadio\r\nIcy-MetaData: 1\r\nAccept: */*\r\nConnection: close\r\n",
+        parsed.path, parsed.host, parsed.port
+    );
+    for (k, v) in &cfg.headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    sock.write_all(req.as_bytes())
+        .and_then(|_| sock.flush())
+        .map_err(|e| format!("Send radio HTTP request: {e}"))?;
+
+    // Read HTTP/ICY response header block.
+    let mut head_buf = Vec::new();
+    let mut one = [0u8; 1024];
+    let header_end = loop {
+        if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if head_buf.len() >= 32 * 1024 {
+            return Err("Radio stream HTTP response headers exceeded 32 KiB".into());
+        }
+        let n = sock
+            .read(&mut one)
+            .map_err(|e| format!("Read radio HTTP headers: {e}"))?;
+        if n == 0 {
+            return Err("Radio stream closed before completing HTTP headers".into());
+        }
+        head_buf.extend_from_slice(&one[..n]);
+    };
+    let head_text = String::from_utf8_lossy(&head_buf[..header_end]).into_owned();
+    let mut lines = head_text.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|tok| tok.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..300).contains(&status_code) {
+        return Err(format!(
+            "Radio stream {} returned HTTP status {status_code} ({status_line})",
+            spec.url
+        ));
+    }
+    let mut icy_name = None;
+    let mut icy_genre = None;
+    let mut icy_metaint: Option<usize> = None;
+    let mut content_type = String::from("audio/mpeg");
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            match key.as_str() {
+                "icy-name" if !val.is_empty() => icy_name = Some(val.to_owned()),
+                "icy-genre" if !val.is_empty() => icy_genre = Some(val.to_owned()),
+                "icy-metaint" => {
+                    icy_metaint = val.parse::<usize>().ok().filter(|&n| n > 0);
+                }
+                "content-type" if !val.is_empty() => content_type = val.to_owned(),
+                _ => {}
+            }
+        }
+    }
+
+    let station_name = spec
+        .station_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or(icy_name)
+        .unwrap_or_else(|| sanitize_radio_segment(&parsed.host, "Radio Station"));
+    let genre = spec
+        .genre
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .or(icy_genre)
+        .unwrap_or_else(|| "Radio".to_owned());
+    let ext = radio_extension_for_content_type(&content_type, &parsed.path);
+    let safe_station = sanitize_radio_segment(&station_name, "Radio Station");
+    let station_dir = cfg.output_root.join("Radio").join(&safe_station);
+    fs::create_dir_all(&station_dir).map_err(|e| format!("create radio station dir: {e}"))?;
+
+    // Stream body reader starting from any leftover bytes already read past `\r\n\r\n`.
+    let mut leftover = head_buf[header_end + 4..].to_vec();
+    let mut leftover_pos = 0usize;
+    let mut total_audio_bytes = 0usize;
+    let max_bytes = cfg.max_bytes_per_station.unwrap_or(usize::MAX);
+    let max_tracks = cfg.max_tracks_per_station.unwrap_or(usize::MAX);
+
+    let read_more = |sock: &mut RadioSocket, dst: &mut [u8], leftover: &[u8], pos: &mut usize| -> std::io::Result<usize> {
+        if *pos < leftover.len() {
+            let take = dst.len().min(leftover.len() - *pos);
+            dst[..take].copy_from_slice(&leftover[*pos..*pos + take]);
+            *pos += take;
+            return Ok(take);
+        }
+        sock.read(dst)
+    };
+
+    let read_exact_stream = |sock: &mut RadioSocket, mut dst: &mut [u8], leftover: &[u8], pos: &mut usize| -> std::io::Result<usize> {
+        let mut got = 0usize;
+        while !dst.is_empty() {
+            match read_more(sock, dst, leftover, pos) {
+                Ok(0) => break,
+                Ok(n) => {
+                    got += n;
+                    dst = &mut dst[n..];
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(got)
+    };
+
+    let mut tracks = Vec::<RadioTrackArtifact>::new();
+    let mut current_buf = Vec::<u8>::new();
+    let mut current_title = String::new();
+    let mut next_track_num = 1usize;
+
+    if let Some(metaint) = icy_metaint {
+        let mut audio_chunk = vec![0u8; metaint];
+        while !stop.load(Ordering::Relaxed)
+            && total_audio_bytes < max_bytes
+            && tracks.len() < max_tracks
+        {
+            let want = metaint.min(max_bytes - total_audio_bytes);
+            let got = match read_exact_stream(
+                &mut sock,
+                &mut audio_chunk[..want],
+                &leftover,
+                &mut leftover_pos,
+            ) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    break
+                }
+                Err(e) => return Err(format!("Read radio audio stream: {e}")),
+            };
+            current_buf.extend_from_slice(&audio_chunk[..got]);
+            total_audio_bytes += got;
+            if got < metaint {
+                break;
+            }
+            // Read 1-byte ICY metadata length prefix (`len_byte * 16` bytes).
+            let mut len_byte = [0u8; 1];
+            match read_exact_stream(&mut sock, &mut len_byte, &leftover, &mut leftover_pos) {
+                Ok(1) => {
+                    let meta_len = usize::from(len_byte[0]) * 16;
+                    if meta_len > 0 {
+                        let mut meta = vec![0u8; meta_len];
+                        let mgot = read_exact_stream(&mut sock, &mut meta, &leftover, &mut leftover_pos)
+                            .unwrap_or(0);
+                        if mgot == meta_len {
+                            if let Some(new_title) = parse_icy_stream_title(&meta) {
+                                if !current_title.is_empty()
+                                    && new_title != current_title
+                                    && !current_buf.is_empty()
+                                {
+                                    let (artist, title) = split_icy_artist_title(
+                                        &current_title,
+                                        &station_name,
+                                        next_track_num,
+                                    );
+                                    let artifact = write_and_tag_radio_track(
+                                        &station_dir,
+                                        &station_name,
+                                        &genre,
+                                        ext,
+                                        next_track_num,
+                                        &artist,
+                                        &title,
+                                        &current_buf,
+                                        cfg.write_tags,
+                                        "icy_stream_title",
+                                    )?;
+                                    tracks.push(artifact);
+                                    next_track_num += 1;
+                                    current_buf.clear();
+                                }
+                                current_title = new_title;
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        if !current_buf.is_empty() && tracks.len() < max_tracks {
+            let (artist, title) =
+                split_icy_artist_title(&current_title, &station_name, next_track_num);
+            let artifact = write_and_tag_radio_track(
+                &station_dir,
+                &station_name,
+                &genre,
+                ext,
+                next_track_num,
+                &artist,
+                &title,
+                &current_buf,
+                cfg.write_tags,
+                if current_title.is_empty() {
+                    "stream_end"
+                } else {
+                    "icy_stream_title"
+                },
+            )?;
+            tracks.push(artifact);
+        }
+    } else {
+        // Continuous audio stream without inline ICY metadata: capture raw bytes
+        // and optionally segment songs acoustically via `audio_track_splitter`.
+        let mut buf = [0u8; 8192];
+        while !stop.load(Ordering::Relaxed) && total_audio_bytes < max_bytes {
+            let want = buf.len().min(max_bytes - total_audio_bytes);
+            match read_more(&mut sock, &mut buf[..want], &leftover, &mut leftover_pos) {
+                Ok(0) => break,
+                Ok(n) => {
+                    current_buf.extend_from_slice(&buf[..n]);
+                    total_audio_bytes += n;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    break
+                }
+                Err(e) => return Err(format!("Read radio stream: {e}")),
+            }
+        }
+        leftover.clear();
+        if !current_buf.is_empty() {
+            let raw_path = station_dir.join(format!("_session_capture.{ext}"));
+            fs::write(&raw_path, &current_buf)
+                .map_err(|e| format!("write raw radio capture: {e}"))?;
+            let mut split_succeeded = false;
+            if cfg.silence_split_fallback {
+                let split_req = serde_json::json!({
+                    "action": "split",
+                    "input": raw_path.display().to_string(),
+                    "output_dir": station_dir.display().to_string(),
+                    "output_format": "source",
+                    "write_tags": cfg.write_tags,
+                    "track_sheet": false,
+                    "tags": {
+                        "artist": station_name,
+                        "album": station_name,
+                        "genre": genre,
+                    }
+                });
+                if let Ok(resp) = crate::audio_track_splitter::operation(&split_req) {
+                    if let Some(arr) = resp.get("tracks").and_then(|v| v.as_array()) {
+                        if !arr.is_empty() {
+                            for (idx, item) in arr.iter().take(max_tracks).enumerate() {
+                                if let Some(p_str) = item.get("output").and_then(|v| v.as_str()) {
+                                    let p = PathBuf::from(p_str);
+                                    let bytes_written =
+                                        fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                                    tracks.push(RadioTrackArtifact {
+                                        track_number: idx + 1,
+                                        artist: station_name.clone(),
+                                        title: item
+                                            .get("title")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("Track")
+                                            .to_owned(),
+                                        album: station_name.clone(),
+                                        genre: genre.clone(),
+                                        path: p,
+                                        bytes_written,
+                                        tagged: cfg.write_tags,
+                                        split_reason: "acoustic_silence_fade".into(),
+                                    });
+                                }
+                            }
+                            split_succeeded = !tracks.is_empty();
+                            if split_succeeded {
+                                let _ = fs::remove_file(&raw_path);
+                            }
+                        }
+                    }
+                }
+            }
+            if !split_succeeded {
+                let _ = fs::remove_file(&raw_path);
+                let artifact = write_and_tag_radio_track(
+                    &station_dir,
+                    &station_name,
+                    &genre,
+                    ext,
+                    1,
+                    &station_name,
+                    &format!("{station_name} Capture"),
+                    &current_buf,
+                    cfg.write_tags,
+                    "continuous_stream",
+                )?;
+                tracks.push(artifact);
+            }
+        }
+    }
+
+    let bytes_written: u64 = tracks.iter().map(|t| t.bytes_written).sum();
+    let track_sheet = if cfg.write_track_sheet && !tracks.is_empty() {
+        let sheet_path = station_dir.join("tracks.json");
+        let payload = serde_json::json!({
+            "station": station_name,
+            "url": spec.url,
+            "genre": genre,
+            "content_type": content_type,
+            "icy_metaint": icy_metaint,
+            "tracks": tracks.iter().map(|t| serde_json::json!({
+                "track_number": t.track_number,
+                "artist": t.artist,
+                "title": t.title,
+                "album": t.album,
+                "genre": t.genre,
+                "path": t.path.display().to_string(),
+                "bytes_written": t.bytes_written,
+                "tagged": t.tagged,
+                "split_reason": t.split_reason,
+            })).collect::<Vec<_>>(),
+        });
+        let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+        fs::write(&sheet_path, text).map_err(|e| format!("write radio track sheet: {e}"))?;
+        Some(sheet_path)
+    } else {
+        None
+    };
+
+    Ok(RadioStationSummary {
+        url: spec.url.clone(),
+        station_name,
+        genre,
+        content_type,
+        icy_metaint,
+        tracks,
+        track_sheet,
+        bytes_written,
+    })
+}
+
+/// Capture multiple internet radio / audio streams in parallel across bounded
+/// multicore worker threads with deterministic station ordering.
+pub fn capture_parallel_radio_streams(
+    stations: &[RadioStationSpec],
+    cfg: &RadioCaptureConfig,
+    stop: &AtomicBool,
+) -> R<ParallelRadioSummary> {
+    if stations.is_empty() {
+        return Err("At least one radio station URL is required".into());
+    }
+    let hw_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .max(1);
+    let workers_used = stations.len().min(hw_threads.max(2)).min(16);
+    let mut results: Vec<Option<R<RadioStationSummary>>> = (0..stations.len()).map(|_| None).collect();
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results_mu = std::sync::Mutex::new(&mut results);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers_used {
+            scope.spawn(|| loop {
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                if idx >= stations.len() {
+                    break;
+                }
+                let res = capture_radio_station(&stations[idx], cfg, stop);
+                if let Ok(mut guard) = results_mu.lock() {
+                    guard[idx] = Some(res);
+                }
+            });
+        }
+    });
+
+    let mut ordered = Vec::with_capacity(stations.len());
+    for (idx, slot) in results.into_iter().enumerate() {
+        let summary = slot
+            .ok_or_else(|| format!("Radio capture worker missing result for station {}", idx + 1))??;
+        ordered.push(summary);
+    }
+    let total_tracks = ordered.iter().map(|s| s.tracks.len()).sum();
+    let total_bytes = ordered.iter().map(|s| s.bytes_written).sum();
+    Ok(ParallelRadioSummary {
+        stations: ordered,
+        total_tracks,
+        total_bytes,
+        workers_used,
+    })
+}
+
+/// Headless JSON operation entrypoint for parallel radio capture + song segmentation/tagging.
+pub fn radio_capture_operation(input: &serde_json::Value) -> R<serde_json::Value> {
+    let out_dir = input
+        .get("output_dir")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let mut stations = Vec::new();
+    if let Some(arr) = input.get("stations").and_then(|v| v.as_array()) {
+        for entry in arr {
+            if let Some(url) = entry.as_str() {
+                stations.push(RadioStationSpec {
+                    url: url.to_owned(),
+                    station_name: None,
+                    genre: None,
+                });
+            } else if let Some(url) = entry.get("url").and_then(|v| v.as_str()) {
+                stations.push(RadioStationSpec {
+                    url: url.to_owned(),
+                    station_name: entry.get("name").and_then(|v| v.as_str()).map(str::to_owned),
+                    genre: entry.get("genre").and_then(|v| v.as_str()).map(str::to_owned),
+                });
+            }
+        }
+    } else if let Some(url) = input.get("url").and_then(|v| v.as_str()) {
+        stations.push(RadioStationSpec {
+            url: url.to_owned(),
+            station_name: input.get("name").and_then(|v| v.as_str()).map(str::to_owned),
+            genre: input.get("genre").and_then(|v| v.as_str()).map(str::to_owned),
+        });
+    }
+    if stations.is_empty() {
+        return Err("radio_capture requires `url` or non-empty `stations` array".into());
+    }
+    let mut cfg = RadioCaptureConfig::new(out_dir);
+    if let Some(mb) = input.get("max_bytes_per_station").and_then(|v| v.as_u64()) {
+        cfg.max_bytes_per_station = Some(mb as usize);
+    }
+    if let Some(mt) = input.get("max_tracks_per_station").and_then(|v| v.as_u64()) {
+        cfg.max_tracks_per_station = Some(mt as usize);
+    }
+    if let Some(wt) = input.get("write_tags").and_then(|v| v.as_bool()) {
+        cfg.write_tags = wt;
+    }
+    if let Some(ws) = input.get("write_track_sheet").and_then(|v| v.as_bool()) {
+        cfg.write_track_sheet = ws;
+    }
+    let stop = AtomicBool::new(false);
+    let summary = capture_parallel_radio_streams(&stations, &cfg, &stop)?;
+    Ok(serde_json::json!({
+        "workers_used": summary.workers_used,
+        "total_tracks": summary.total_tracks,
+        "total_bytes": summary.total_bytes,
+        "stations": summary.stations.iter().map(|s| serde_json::json!({
+            "url": s.url,
+            "station_name": s.station_name,
+            "genre": s.genre,
+            "content_type": s.content_type,
+            "icy_metaint": s.icy_metaint,
+            "bytes_written": s.bytes_written,
+            "track_sheet": s.track_sheet.as_ref().map(|p| p.display().to_string()),
+            "tracks": s.tracks.iter().map(|t| serde_json::json!({
+                "track_number": t.track_number,
+                "artist": t.artist,
+                "title": t.title,
+                "album": t.album,
+                "genre": t.genre,
+                "path": t.path.display().to_string(),
+                "bytes_written": t.bytes_written,
+                "tagged": t.tagged,
+                "split_reason": t.split_reason,
+            })).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+/// CLI entrypoint (`disc-library --radio-capture <url> [<url2> ...] [--out <dir>] [--max-bytes <n>] [--max-tracks <n>]`).
+pub fn cli_radio_capture(args: &[String]) -> R<String> {
+    let mut urls = Vec::new();
+    let mut out_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut max_bytes: Option<u64> = None;
+    let mut max_tracks: Option<usize> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" if i + 1 < args.len() => {
+                out_dir = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--max-bytes" if i + 1 < args.len() => {
+                max_bytes = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--max-tracks" if i + 1 < args.len() => {
+                max_tracks = args[i + 1].parse().ok();
+                i += 2;
+            }
+            tok if !tok.starts_with("--") => {
+                urls.push(tok.to_owned());
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let req = serde_json::json!({
+        "stations": urls,
+        "output_dir": out_dir.display().to_string(),
+        "max_bytes_per_station": max_bytes,
+        "max_tracks_per_station": max_tracks,
+    });
+    let resp = radio_capture_operation(&req)?;
+    serde_json::to_string_pretty(&resp).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2345,5 +3197,120 @@ seg0.ts
         let err = guard.observe(2, 4, true).unwrap_err();
         assert!(err.contains("DRM black-frame guard tripped"));
         assert!(guard.is_tripped());
+    }
+
+    #[test]
+    fn parallel_radio_icy_capture_segments_tags_and_organizes_songs_e2e() {
+        fn build_icy_block(title: &str) -> Vec<u8> {
+            let meta = format!("StreamTitle='{title}';");
+            let blocks = meta.len().div_ceil(16).max(1);
+            let mut out = vec![blocks as u8];
+            out.extend_from_slice(meta.as_bytes());
+            out.resize(1 + blocks * 16, 0);
+            out
+        }
+        fn spawn_icy_station(
+            name: &'static str,
+            genre: &'static str,
+            songs: Vec<(&'static str, u8)>,
+        ) -> (u16, std::thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                let Ok((mut s, _)) = listener.accept() else {
+                    return;
+                };
+                let mut req = [0u8; 2048];
+                let n = s.read(&mut req).unwrap_or(0);
+                let req_text = String::from_utf8_lossy(&req[..n]);
+                assert!(
+                    req_text.to_ascii_lowercase().contains("icy-metadata: 1"),
+                    "radio client must request Icy-MetaData: 1"
+                );
+                let metaint = 128usize;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: audio/mpeg\r\n\
+                     icy-name: {name}\r\n\
+                     icy-genre: {genre}\r\n\
+                     icy-metaint: {metaint}\r\n\
+                     Connection: close\r\n\r\n"
+                );
+                let _ = s.write_all(hdr.as_bytes());
+                for (idx, (title, fill)) in songs.iter().enumerate() {
+                    // Emit audio block + metadata header announcing current/next song.
+                    let payload = vec![*fill; metaint];
+                    let _ = s.write_all(&payload);
+                    let meta_title = if idx == 0 {
+                        songs[0].0
+                    } else {
+                        *title
+                    };
+                    let _ = s.write_all(&build_icy_block(meta_title));
+                    if idx + 1 < songs.len() {
+                        let _ = s.write_all(&payload);
+                        let _ = s.write_all(&build_icy_block(songs[idx + 1].0));
+                    }
+                }
+                let _ = s.write_all(&vec![0x77u8; metaint]);
+                let _ = s.write_all(&[0u8]);
+            });
+            (port, handle)
+        }
+
+        let (p1, s1) = spawn_icy_station(
+            "Jazz FM",
+            "Jazz",
+            vec![("Miles Davis - So What", 0xAA), ("John Coltrane - Giant Steps", 0xBB)],
+        );
+        let (p2, s2) = spawn_icy_station(
+            "Synthwave Radio",
+            "Electronic",
+            vec![("Kavinsky - Nightcall", 0xCC), ("Timecop1983 - On the Run", 0xDD)],
+        );
+
+        let dir = temp_dir("parallel-radio");
+        let stations = vec![
+            RadioStationSpec {
+                url: format!("http://127.0.0.1:{p1}/stream.mp3"),
+                station_name: None,
+                genre: None,
+            },
+            RadioStationSpec {
+                url: format!("http://127.0.0.1:{p2}/stream.mp3"),
+                station_name: None,
+                genre: None,
+            },
+        ];
+        let cfg = RadioCaptureConfig::new(dir.clone());
+        let stop = AtomicBool::new(false);
+        let summary = capture_parallel_radio_streams(&stations, &cfg, &stop).unwrap();
+
+        s1.join().unwrap();
+        s2.join().unwrap();
+
+        assert_eq!(summary.stations.len(), 2);
+        assert_eq!(summary.workers_used, 2);
+        assert_eq!(summary.total_tracks, 4);
+        assert_eq!(summary.stations[0].station_name, "Jazz FM");
+        assert_eq!(summary.stations[0].tracks[0].artist, "Miles Davis");
+        assert_eq!(summary.stations[0].tracks[0].title, "So What");
+        assert_eq!(summary.stations[0].tracks[1].artist, "John Coltrane");
+        assert_eq!(summary.stations[0].tracks[1].title, "Giant Steps");
+        assert_eq!(summary.stations[1].station_name, "Synthwave Radio");
+        assert_eq!(summary.stations[1].tracks[0].artist, "Kavinsky");
+        assert_eq!(summary.stations[1].tracks[1].artist, "Timecop1983");
+        for st in &summary.stations {
+            assert!(st.track_sheet.as_ref().is_some_and(|p| p.is_file()));
+            for tr in &st.tracks {
+                assert!(tr.tagged);
+                let data = fs::read(&tr.path).unwrap();
+                assert!(data.starts_with(b"ID3"), "captured radio song must carry ID3v2 tags");
+                let text = String::from_utf8_lossy(&data);
+                assert!(text.contains(&tr.title));
+                assert!(text.contains(&tr.artist));
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

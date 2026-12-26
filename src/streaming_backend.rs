@@ -57,7 +57,7 @@ use crate::screen_capture::studio::stream::{
 };
 use crate::screen_capture::studio::whip::{WhipEncoderFeedback, WhipStreamSink};
 
-const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(15);
 
 mod camera;
 use camera::{live_vcam_slot, LiveVcamState};

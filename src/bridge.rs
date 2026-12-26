@@ -198,6 +198,9 @@ struct EncodeProfile {
 struct RunningCapture {
     handle: capture_engine::CaptureHandle,
     name: String,
+    /// Last valid active audio source count for this running session so an
+    /// unreadable scene file mid-capture never undercounts final deliverables.
+    audio_source_count: usize,
 }
 
 /// The live state of the capture studio: scenes, the running capture, the
@@ -452,7 +455,7 @@ impl StudioState {
             let doc: V = serde_json::from_str(raw)
                 .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
             let (studio_widget, pad_widget) =
-                crate::dazzle_capture_studio_widgets::validate_persisted_document(&doc)
+                crate::capture_studio_widgets::validate_persisted_document(&doc)
                     .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
             settings.studio.fps = studio_widget.frame_rate();
             settings.basic.fps = studio_widget.frame_rate();
@@ -1503,6 +1506,15 @@ impl Studio {
         if stamp != st.scene_stamp {
             st.scene_stamp = stamp;
             st.scenes = SceneSet::load_or_default();
+            if st.scenes.is_ok() {
+                let count = st.source_count();
+                if let Some(cap) = st.capture.as_mut() {
+                    cap.audio_source_count = count;
+                }
+                if let Some(stream) = st.stream.as_mut() {
+                    stream.audio_source_count = count;
+                }
+            }
         }
         let new_mode = limits.mode().key().to_owned();
         let new_configured_retention = configured_replay_retention_ms(&limits)?;
@@ -1691,6 +1703,13 @@ impl Studio {
                     scenes.save().ok()?;
                     Some(idx)
                 }).map(|idx| {
+                    let count = st.source_count();
+                    if let Some(cap) = st.capture.as_mut() {
+                        cap.audio_source_count = count;
+                    }
+                    if let Some(stream) = st.stream.as_mut() {
+                        stream.audio_source_count = count;
+                    }
                     self.log(
                         &mut st,
                         "scene_switched",
@@ -2161,9 +2180,11 @@ impl Studio {
                 replay_handle,
                 Some(st.control.clone()),
             )?;
+            let audio_source_count = st.source_count();
             st.capture = Some(RunningCapture {
                 handle,
                 name: name.clone(),
+                audio_source_count,
             });
             let event = self.log(
                 &mut st,
@@ -2283,7 +2304,12 @@ impl Studio {
                         st.limits.get_int("studio.audio_tracks").unwrap_or(0).max(0),
                     )
                     .unwrap_or(0);
-                    let active_audio_sources = (1 + st.source_count()).max(configured_tracks);
+                    let live_audio_sources = if st.scenes.is_ok() {
+                        st.source_count()
+                    } else {
+                        running.audio_source_count
+                    };
+                    let active_audio_sources = (1 + live_audio_sources).max(configured_tracks);
                     let post = finalize_recording_deliverables(
                         &summary.output,
                         summary.frames,
@@ -2302,6 +2328,9 @@ impl Studio {
                     }
                     if let Some(remux) = post.remuxed_mp4 {
                         receipt["remuxed_mp4"] = json!(remux);
+                    }
+                    if !post.split_tracks.is_empty() {
+                        receipt["split_tracks"] = json!(post.split_tracks);
                     }
                     Ok((receipt, event))
                 }
@@ -2392,9 +2421,11 @@ impl Studio {
                 None,
                 Some(st.control.clone()),
             )?;
+            let audio_source_count = st.source_count();
             st.stream = Some(RunningCapture {
                 handle,
                 name: name.clone(),
+                audio_source_count,
             });
             let auto_record = st
                 .limits
@@ -2505,6 +2536,13 @@ impl Studio {
             scenes.active = index;
             let name = scenes.scenes[index].name.clone();
             scenes.save()?;
+            let switched_sources = st.source_count();
+            if let Some(cap) = st.capture.as_mut() {
+                cap.audio_source_count = switched_sources;
+            }
+            if let Some(stream) = st.stream.as_mut() {
+                stream.audio_source_count = switched_sources;
+            }
             {
                 let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
                 ctrl.scene = Some(name.clone());
@@ -3878,10 +3916,10 @@ impl Studio {
         Ok(json!({"events": events, "count": st.events.len(), "next_seq": st.next_seq}))
     }
 
-    fn live_runtime_state(&self) -> crate::dazzle_capture_studio_widgets::LiveRuntimeState {
+    fn live_runtime_state(&self) -> crate::capture_studio_widgets::LiveRuntimeState {
         let st = self.lock();
         let window = st.replay.lock().unwrap_or_else(|p| p.into_inner()).inspect();
-        crate::dazzle_capture_studio_widgets::LiveRuntimeState {
+        crate::capture_studio_widgets::LiveRuntimeState {
             recording: st.capture.is_some(),
             streaming: st.stream.is_some(),
             retained_packets: window.packet_count as u64,
@@ -3932,7 +3970,7 @@ impl Studio {
                             if let Some(cs) = doc
                                 .get_mut("state")
                                 .and_then(|s| {
-                                    s.get_mut(crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
+                                    s.get_mut(crate::capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
                                 })
                                 .and_then(V::as_object_mut)
                             {
@@ -4132,7 +4170,7 @@ impl Studio {
 
     fn apply_widget_settings(
         &self,
-        studio: &crate::dazzle_capture_studio_widgets::CaptureStudioState,
+        studio: &crate::capture_studio_widgets::CaptureStudioState,
     ) -> R<()> {
         self.refresh_settings()?;
         self.set_mode(&studio.mode().label().to_ascii_lowercase())?;
@@ -4152,7 +4190,7 @@ impl Studio {
         let state = result
             .get("state")
             .and_then(|state| {
-                state.get(crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
+                state.get(crate::capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
             })
             .cloned()
             .unwrap_or(V::Null);
@@ -4675,7 +4713,7 @@ impl State {
     }
     pub(crate) fn studio_apply_widget_settings(
         &self,
-        studio: &crate::dazzle_capture_studio_widgets::CaptureStudioState,
+        studio: &crate::capture_studio_widgets::CaptureStudioState,
     ) -> R<()> {
         self.shared.studio.apply_widget_settings(studio)
     }
@@ -5365,6 +5403,7 @@ impl Desktop {
  tool("studio_status","Read the capture studio: the running capture, the scene set, the audio mixer, the encode profile, the replay ring and the event count. Use track_offset to page through mixer tracks.","track_offset?:n"),
  tool("capture_start","Start a studio capture. Optional name for the recording and scene to make live.","name? scene?"),
  tool("capture_stop","Stop the running capture and report what it produced.",""),
+ tool("radio_capture","Capture one or more internet radio streams in parallel with automatic ICY/acoustic song segmentation, playback tagging and library organization.","url? output_dir? max_bytes_per_station?:n max_tracks_per_station?:n write_tags?:b write_track_sheet?:b"),
  tool("capture_pause","Pause the running studio recording without stopping capture, preview, streaming, virtual camera or replay.",""),
  tool("capture_resume","Resume a paused studio recording into the same file with contiguous timestamps.",""),
  tool("scene_switch","Make a scene live by name or by 0-based index, optionally running a transition over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
@@ -6467,7 +6506,7 @@ impl App for Desktop {
                 let merged = crate::engine_cli::operation_input(k, &input, false)?;
                 let live = self.studio.live_runtime_state();
                 let playbooks = self.studio.playbook_stems();
-                let mut result = crate::dazzle_capture_studio_widgets::operation_with_live(
+                let mut result = crate::capture_studio_widgets::operation_with_live(
                     &merged,
                     live,
                     &playbooks,
@@ -6476,7 +6515,7 @@ impl App for Desktop {
                 let after = self.studio.live_runtime_state();
                 // Rebuild tallies against actual post-apply live studio state.
                 if let Ok((mut studio_state, mut pad_state)) =
-                    crate::dazzle_capture_studio_widgets::states_from_document(&result)
+                    crate::capture_studio_widgets::states_from_document(&result)
                 {
                     studio_state.sync_live_state(
                         after.recording,
@@ -6484,13 +6523,13 @@ impl App for Desktop {
                         after.retained_packets,
                         after.retained_bytes,
                     );
-                    crate::dazzle_capture_studio_widgets::sync_tallies(
+                    crate::capture_studio_widgets::sync_tallies(
                         &studio_state,
                         &mut pad_state,
                     );
                     result["state"] = json!({
-                        crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_WIDGET: studio_state.to_state(),
-                        crate::dazzle_capture_studio_widgets::STREAM_DECK_PAD_WIDGET: pad_state.to_state(),
+                        crate::capture_studio_widgets::CAPTURE_STUDIO_WIDGET: studio_state.to_state(),
+                        crate::capture_studio_widgets::STREAM_DECK_PAD_WIDGET: pad_state.to_state(),
                     });
                 }
                 result["live"] = json!({
@@ -7064,6 +7103,7 @@ impl App for Desktop {
                 }
                 Ok(result)
             },
+            "radio_capture" => crate::stream_ingest::radio_capture_operation(x),
             "scene_switch" | "studio_transition" => self.studio.scene_switch_with_transition(
                 field(x, "scene")?,
                 x["transition"].as_str().filter(|v| !v.is_empty()),
@@ -7556,6 +7596,7 @@ struct RecordingDeliverables {
     interchange_files: Vec<String>,
     proxy_output: Option<String>,
     remuxed_mp4: Option<String>,
+    split_tracks: Vec<String>,
 }
 
 fn finalize_recording_deliverables(
@@ -7831,6 +7872,32 @@ fn finalize_recording_deliverables(
                         if sink.finish().is_ok() {
                             out.remuxed_mp4 = Some(remux_path.display().to_string());
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Automatic song segmentation & playback track tagging (`capture.auto_split_tracks`).
+    if reg.get_bool("capture.auto_split_tracks").unwrap_or(false) {
+        let tracks_dir = parent.join(format!("{stem}_tracks"));
+        let _ = fs::create_dir_all(&tracks_dir);
+        let split_req = json!({
+            "action": "split",
+            "input": output.display().to_string(),
+            "output_dir": tracks_dir.display().to_string(),
+            "output_format": "flac",
+            "write_tags": true,
+            "track_sheet": true,
+            "tags": {
+                "album": stem,
+            }
+        });
+        if let Ok(resp) = crate::audio_track_splitter::operation(&split_req) {
+            if let Some(arr) = resp.get("tracks").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(p) = item.get("output").and_then(|v| v.as_str()) {
+                        out.split_tracks.push(p.to_owned());
                     }
                 }
             }
@@ -8642,5 +8709,108 @@ audio_mute track=1 mute=false
             journal_text.contains("\"source\":\"hotkey\""),
             "journal must record source=hotkey: {journal_text}"
         );
+    }
+
+    #[test]
+    fn unreadable_scene_file_mid_capture_preserves_all_discrete_audio_topology() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mid-capture-scene-corrupt");
+        for setting in [
+            "nle.interchange_format=fcpxml",
+            "nle.audio_track_layout=all_discrete",
+            "studio.audio_tracks=0",
+            "output.container=mkv",
+        ] {
+            crate::engine_cli::settings_command(&[
+                "--settings-set".to_owned(),
+                setting.to_owned(),
+            ])
+            .unwrap();
+        }
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+        studio.scene_new("Topology", Some(160), Some(90)).unwrap();
+        studio
+            .source_switch("color", Some("backdrop_color"), Some("Backdrop"), Some("Topology"))
+            .unwrap();
+        let base_mp4 = data.path.join("audio_feed_base.mp4");
+        let soundtrack = crate::audio_mastering::Soundtrack::new(
+            48_000,
+            2,
+            vec![0.125_f32; 4_800 * 2],
+        );
+        write_wave_movie(
+            &base_mp4,
+            &soundtrack,
+            Some((32, 32)),
+            128,
+            &crate::memory_budget::shared_policy(),
+        )
+        .unwrap();
+        let decoded_clip = crate::footage::read(&base_mp4).expect("base mp4 decodes");
+        assert!(!decoded_clip.frames.is_empty(), "base mp4 must have video frames");
+        for idx in 1..=4u32 {
+            let clip = data.path.join(format!("audio_feed_{idx}.mp4"));
+            fs::copy(&base_mp4, &clip).unwrap();
+            studio
+                .source_switch(
+                    "media",
+                    Some(&clip.to_string_lossy()),
+                    Some(&format!("AudioFeed{idx}")),
+                    Some("Topology"),
+                )
+                .unwrap();
+        }
+        assert_eq!(studio.lock().source_count(), 4);
+
+        studio
+            .capture_start(Some("mid-corrupt"), Some("Topology"))
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while studio
+            .lock()
+            .capture
+            .as_ref()
+            .is_some_and(|c| c.handle.frames() < 2)
+        {
+            if std::time::Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for active capture frames: {:?}",
+                    studio.capture_stop()
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        // Corrupt `capture-scenes` while capture is active and force a reload.
+        fs::write(data.path.join("capture-scenes"), "{ unreadable scene json").unwrap();
+        studio.refresh_settings().unwrap();
+        assert!(
+            studio.lock().scenes.is_err(),
+            "corrupted scene file must surface as scoped scene error"
+        );
+        assert_eq!(
+            studio.lock().source_count(),
+            0,
+            "broken scene result itself reports zero sources"
+        );
+
+        let receipt = studio.capture_stop().unwrap();
+        let interchange = receipt["interchange_files"]
+            .as_array()
+            .expect("fcpxml deliverable must be generated on stop");
+        let fcpxml_path = interchange
+            .iter()
+            .filter_map(V::as_str)
+            .find(|p| p.ends_with(".fcpxml"))
+            .expect("fcpxml path in interchange_files");
+        let xml = fs::read_to_string(fcpxml_path).unwrap();
+        // 1 master + 4 active scene audio sources = 5 discrete tracks (A1..A5).
+        for track in ["A1", "A2", "A3", "A4", "A5"] {
+            assert!(
+                xml.contains(&format!("name=\"{track}\"")) || xml.contains(track),
+                "mid-capture corrupted scene must preserve {track} in all_discrete deliverable: {xml}"
+            );
+        }
     }
 }

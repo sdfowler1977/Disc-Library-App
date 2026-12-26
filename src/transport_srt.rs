@@ -2168,11 +2168,18 @@ pub struct KeyMaterial {
 impl KeyMaterial {
     /// Derive the key of a link from the passphrase.
     pub fn establish(config: &EncryptionConfig) -> R<Self> {
-        let secret_key = derive_key(config, 0)?;
-        let wrap_key = derive_key(config, 1)?;
-        let wrap_iv = derive_key(config, 2)?;
-        let data_iv = derive_key(config, 3)?;
-        let mac_key = derive_key(config, 4)?;
+        let [secret_key, wrap_key, wrap_iv, data_iv, mac_key] = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0u8..5)
+                .map(|tag| scope.spawn(move || derive_key(config, tag)))
+                .collect();
+            let mut keys = [[0u8; 16]; 5];
+            for (slot, handle) in keys.iter_mut().zip(handles) {
+                *slot = handle
+                    .join()
+                    .map_err(|_| "key derivation worker failed".to_string())??;
+            }
+            Ok::<[[u8; 16]; 5], String>(keys)
+        })?;
         let wrapped_secret = ctr_apply(&wrap_key, &wrap_iv, &secret_key)?;
         Ok(Self {
             salt: config.salt,
@@ -2300,15 +2307,42 @@ pub fn pbkdf2_hmac_sha256(
     if length == 0 {
         return Err("the derived key has no length".into());
     }
+    let mut key_block = [0u8; 64];
+    if password.len() > 64 {
+        let digest = Sha256::digest(password);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..password.len()].copy_from_slice(password);
+    }
+    let mut inner_pad = [0x36u8; 64];
+    let mut outer_pad = [0x5cu8; 64];
+    for index in 0..64 {
+        inner_pad[index] ^= key_block[index];
+        outer_pad[index] ^= key_block[index];
+    }
+    let mut inner_base = Sha256::new();
+    inner_base.update(inner_pad);
+    let mut outer_base = Sha256::new();
+    outer_base.update(outer_pad);
+
     let mut out: Vec<u8> = Vec::with_capacity(length + 32);
     let mut block: u32 = 1;
     while out.len() < length {
-        let mut seeded = salt.to_vec();
-        seeded.extend_from_slice(&block.to_be_bytes());
-        let mut previous = hmac_sha256(password, &seeded);
+        let mut inner = inner_base.clone();
+        inner.update(salt);
+        inner.update(block.to_be_bytes());
+        let inner_digest = inner.finalize();
+        let mut outer = outer_base.clone();
+        outer.update(inner_digest);
+        let mut previous: [u8; 32] = outer.finalize().into();
         let mut folded = previous;
         for _ in 1..iterations {
-            previous = hmac_sha256(password, &previous);
+            let mut inner = inner_base.clone();
+            inner.update(previous);
+            let inner_digest = inner.finalize();
+            let mut outer = outer_base.clone();
+            outer.update(inner_digest);
+            previous = outer.finalize().into();
             for index in 0..32 {
                 folded[index] ^= previous[index];
             }
@@ -3326,27 +3360,63 @@ impl SocketLink {
         getrandom::fill(&mut local).map_err(|e| format!("random nonce: {e}"))?;
         let deadline = Instant::now().checked_add(timeout).ok_or("timeout is too large")?;
         self.send_message(&[b'N'].into_iter().chain(local).collect::<Vec<_>>())?;
-        let peer = loop {
+        let mut early_proof: Option<Vec<u8>> = None;
+        let mut peer_nonce: Option<[u8; 16]> = None;
+        while peer_nonce.is_none() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() { return Err("passphrase negotiation timed out".into()); }
-            if let Some(message) = self.receive(left.min(Duration::from_millis(20)))?
-                .into_iter().find(|m| m.payload.len() == 17 && m.payload[0] == b'N') {
-                let mut nonce = [0u8; 16]; nonce.copy_from_slice(&message.payload[1..]);
-                break nonce;
+            for message in self.receive(left.min(Duration::from_millis(20)))? {
+                if peer_nonce.is_none() && message.payload.len() == 17 && message.payload[0] == b'N' {
+                    let mut nonce = [0u8; 16];
+                    nonce.copy_from_slice(&message.payload[1..]);
+                    peer_nonce = Some(nonce);
+                } else if early_proof.is_none() && message.payload.first() == Some(&b'P') {
+                    early_proof = Some(message.payload);
+                }
             }
-        };
+        }
+        let peer = peer_nonce.unwrap();
         if local == peer { return Err("peer nonce repeats local nonce".into()); }
         let mut salt_input = Vec::from(if local < peer { local } else { peer });
         salt_input.extend_from_slice(if local < peer { &peer } else { &local });
         let digest = Sha256::digest(&salt_input);
         let mut salt = [0u8; 16]; salt.copy_from_slice(&digest[..16]);
         let config = EncryptionConfig::new(passphrase, salt, 100_000)?;
-        let proof_key = derive_key(&config, 5)?;
+        let (proof_key, key_material) = std::thread::scope(|scope| {
+            let proof_h = scope.spawn(|| derive_key(&config, 5));
+            let mat_h = scope.spawn(|| KeyMaterial::establish(&config));
+            let proof_key = proof_h
+                .join()
+                .map_err(|_| "proof key derivation worker failed".to_string())??;
+            let key_material = mat_h
+                .join()
+                .map_err(|_| "session key derivation worker failed".to_string())??;
+            Ok::<([u8; 16], KeyMaterial), String>((proof_key, key_material))
+        })?;
         let mut own_input = Vec::from(local); own_input.extend_from_slice(&peer);
         let own_proof = hmac_sha256(&proof_key, &own_input);
         self.send_message(&[b'P'].into_iter().chain(own_proof).collect::<Vec<_>>())?;
         let mut peer_input = Vec::from(peer); peer_input.extend_from_slice(&local);
         let expected = hmac_sha256(&proof_key, &peer_input);
+        let verify_proof = |payload: &[u8]| -> R<()> {
+            if payload.len() != 33 {
+                return Err("invalid passphrase proof".into());
+            }
+            let mut diff = 0u8;
+            for (a, b) in payload[1..].iter().zip(expected) {
+                diff |= a ^ b;
+            }
+            if diff != 0 {
+                return Err("passphrase proof failed".into());
+            }
+            Ok(())
+        };
+        if let Some(payload) = early_proof {
+            verify_proof(&payload)?;
+            self.drain_unacknowledged(timeout)?;
+            self.link.key = Some(key_material);
+            return Ok(());
+        }
         let proof_deadline = Instant::now()
             .checked_add(timeout)
             .ok_or("timeout is too large")?;
@@ -3355,11 +3425,9 @@ impl SocketLink {
             if left.is_zero() { return Err("passphrase proof timed out".into()); }
             for message in self.receive(left.min(Duration::from_millis(20)))? {
                 if message.payload.first() == Some(&b'P') {
-                    if message.payload.len() != 33 { return Err("invalid passphrase proof".into()); }
-                    let mut diff = 0u8;
-                    for (a,b) in message.payload[1..].iter().zip(expected) { diff |= a ^ b; }
-                    if diff != 0 { return Err("passphrase proof failed".into()); }
-                    self.link.key = Some(KeyMaterial::establish(&config)?);
+                    verify_proof(&message.payload)?;
+                    self.drain_unacknowledged(timeout)?;
+                    self.link.key = Some(key_material);
                     return Ok(());
                 }
             }
@@ -3561,7 +3629,13 @@ impl SocketLink {
                         Err(_) => self.discarded += 1,
                     }
                 }
-                Err(error) if wait_expired(&error) || error.kind() == ErrorKind::ConnectionRefused => {
+                Err(error)
+                    if wait_expired(&error)
+                        || matches!(
+                            error.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                        ) =>
+                {
                     if self.peer.is_some() {
                         action = self.handshake.on_timer(now_us());
                         if matches!(action, HandshakeAction::Wait) {
@@ -3629,7 +3703,13 @@ impl SocketLink {
                         Err(_) => self.discarded += 1,
                     }
                 }
-                Err(error) if wait_expired(&error) || error.kind() == ErrorKind::ConnectionRefused => {
+                Err(error)
+                    if wait_expired(&error)
+                        || matches!(
+                            error.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                        ) =>
+                {
                     action = self.handshake.on_timer(now_us());
                     if matches!(action, HandshakeAction::Wait) {
                         if let Some(bytes) = &pending {
@@ -3695,12 +3775,60 @@ impl SocketLink {
                         Err(_) => self.discarded += 1,
                     }
                 }
-                Err(error) if wait_expired(&error) => {}
+                Err(error)
+                    if wait_expired(&error)
+                        || matches!(
+                            error.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                        ) => {}
                 Err(error) => return Err(format!("read from the socket: {error}")),
             }
         }
         self.flush()?;
         Ok(messages)
+    }
+
+    /// Wait until every sent packet in the send window has been acknowledged
+    /// by the peer (or `timeout` expires), pumping retransmissions and ACKs.
+    pub fn drain_unacknowledged(&mut self, timeout: Duration) -> R<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.flush()?;
+            if self.link.sender.is_empty() {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            self.socket
+                .set_read_timeout(Some(remaining.min(self.read_slice())))
+                .map_err(|error| format!("set the read timeout of the socket: {error}"))?;
+            let mut buffer = [0u8; 65_536];
+            match self.socket.recv_from(&mut buffer) {
+                Ok((read, from)) => {
+                    self.datagrams_received += 1;
+                    self.bytes_received += read as u64;
+                    if self.peer.is_some_and(|peer| peer != from) {
+                        self.discarded += 1;
+                        continue;
+                    }
+                    if self.peer.is_none() {
+                        self.peer = Some(from);
+                    }
+                    let _ = self.link.on_datagram(&buffer[..read], now_us());
+                }
+                Err(error)
+                    if wait_expired(&error)
+                        || matches!(
+                            error.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                        ) => {}
+                Err(error) => return Err(format!("read from the socket: {error}")),
+            }
+        }
+        self.flush()?;
+        Ok(())
     }
 
     /// Send the datagrams the link wants to send now: the packets that go

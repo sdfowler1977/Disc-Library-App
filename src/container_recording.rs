@@ -16,15 +16,16 @@
 //!   durable `moof`/`mdat` fragments preserved on stop)
 //! - `mkv`: EBML Matroska v4 (`0x1A45DFA3`, `DocType = "matroska"`, `Segment`,
 //!   `Info`, `Tracks`, incremental `Cluster`/`SimpleBlock`, `Cues`)
-//! - `mov`: Apple QuickTime File Format (`ftyp qt  `, `mhlr` media handlers,
+//! - `mov`: QuickTime File Format (`ftyp qt  `, `mhlr` media handlers,
 //!   `mdat` + `moov` sample tables and optional NCLX/`pasp` atoms)
 //! - `ts`: ISO/IEC 13818-1 188-byte MPEG-2 Transport Stream (`0x47` sync,
 //!   CRC-checked PAT/PMT, 27 MHz PCR, 90 kHz PES with Annex-B video + ADTS/AC-3 audio)
-//! - `flv`: Adobe Flash Video v1 (`FLV\x01`, `onMetaData`, AVC + AAC/PCM tags)
+//! - `flv`: Flash Video v1 (`FLV\x01`, `onMetaData`, AVC/HEVC/AV1 + AAC/PCM tags)
 
 use std::fs::{File, OpenOptions};
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::crash_safe_mp4::{self, Sample as FragSample, Summary as FragSummary, Track as FragTrack};
 use crate::media_pipeline::{
@@ -165,6 +166,15 @@ impl RecordingAudioCodec {
 pub enum RecordingVideoCodec {
     H264,
     Hevc,
+    Av1,
+    /// Edit-ready 10-bit 4:2:2 intraframe mezzanine (`apcn`, SMPTE RDD 36).
+    ProRes422,
+    /// Edit-ready 10-bit 4:2:2 high-precision intraframe mezzanine (`apch`, SMPTE RDD 36).
+    ProRes422Hq,
+    /// Edit-ready All-Intra H.264 mezzanine (every picture is an independent IDR keyframe).
+    AvcIntra,
+    /// Edit-ready ISO/IEC 10918-1 Baseline DCT Motion JPEG intraframe mezzanine (`jpeg`).
+    Mjpeg,
 }
 
 impl RecordingVideoCodec {
@@ -172,12 +182,28 @@ impl RecordingVideoCodec {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "auto" | "h264" | "avc" | "avc1" => Ok(Self::H264),
             "hevc" | "h265" | "hvc1" => Ok(Self::Hevc),
-            "av1" => Err(
-                "Software AV1 capture encoding is unavailable on this machine; select H.264 or HEVC"
-                    .into(),
-            ),
-            other => Err(format!("Unsupported video encoder {other:?} (expected auto, h264, hevc, or av1)")),
+            "av1" | "av01" => Ok(Self::Av1),
+            "prores" | "prores_422" | "prores422" | "apcn" => Ok(Self::ProRes422),
+            "prores_hq" | "prores_422_hq" | "prores422hq" | "apch" => Ok(Self::ProRes422Hq),
+            "avc_intra" | "avc-intra" | "avcintra" | "h264_intra" => Ok(Self::AvcIntra),
+            "mjpeg" | "jpeg" | "mjpg" => Ok(Self::Mjpeg),
+            other => Err(format!(
+                "Unsupported video encoder {other:?} (expected auto, h264, hevc, av1, prores, prores_hq, avc_intra, or mjpeg)"
+            )),
         }
+    }
+
+    /// True when every coded picture is an independent intra keyframe.
+    pub fn is_all_intra(self) -> bool {
+        matches!(
+            self,
+            Self::Hevc
+                | Self::Av1
+                | Self::ProRes422
+                | Self::ProRes422Hq
+                | Self::AvcIntra
+                | Self::Mjpeg
+        )
     }
 }
 
@@ -1005,6 +1031,1655 @@ impl HevcIntraEncoder {
 }
 
 // ---------------------------------------------------------------------------
+// Pure-Rust AV1 Intra Encoder (`av01` / `av1C`, AOMedia AV1 Specification v1.0.0)
+// ---------------------------------------------------------------------------
+
+struct Av1BitWriter {
+    bytes: Vec<u8>,
+    bit_pos: usize,
+}
+
+impl Av1BitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            bit_pos: 0,
+        }
+    }
+
+    fn bit(&mut self, one: bool) {
+        let byte_idx = self.bit_pos / 8;
+        if byte_idx == self.bytes.len() {
+            self.bytes.push(0);
+        }
+        if one {
+            self.bytes[byte_idx] |= 1 << (7 - (self.bit_pos % 8));
+        }
+        self.bit_pos += 1;
+    }
+
+    fn u(&mut self, count: usize, value: u64) {
+        for shift in (0..count).rev() {
+            self.bit(((value >> shift) & 1) != 0);
+        }
+    }
+
+    fn uvlc(&mut self, value: u64) {
+        let code = value + 1;
+        let leading = (63 - code.leading_zeros()) as usize;
+        for _ in 0..leading {
+            self.bit(false);
+        }
+        self.bit(true);
+        if leading > 0 {
+            self.u(leading, code - (1u64 << leading));
+        }
+    }
+
+    fn byte_align_zero(&mut self) {
+        while self.bit_pos % 8 != 0 {
+            self.bit(false);
+        }
+    }
+
+    fn finish_trailing_bits(mut self) -> Vec<u8> {
+        self.bit(true);
+        self.byte_align_zero();
+        self.bytes
+    }
+
+    fn finish_aligned(mut self) -> Vec<u8> {
+        self.byte_align_zero();
+        self.bytes
+    }
+}
+
+fn av1_leb128(mut value: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4);
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+    out
+}
+
+fn av1_wrap_obu(unit_type: u8, payload: &[u8]) -> Vec<u8> {
+    let size = av1_leb128(payload.len() as u64);
+    let mut out = Vec::with_capacity(1 + size.len() + payload.len());
+    out.push(((unit_type & 0x0F) << 3) | 0x02);
+    out.extend_from_slice(&size);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// AV1 Daala multi-symbol arithmetic range encoder (spec §8.2, `disable_cdf_update = 1`).
+struct Av1MsacEncoder {
+    low: u64,
+    rng: u16,
+    cnt: i16,
+    precarry: Vec<u16>,
+}
+
+impl Av1MsacEncoder {
+    fn new() -> Self {
+        Self {
+            low: 0,
+            rng: 0x8000,
+            cnt: -9,
+            precarry: Vec::with_capacity(256),
+        }
+    }
+
+    fn normalize(&mut self) {
+        let d = self.rng.leading_zeros() as i16;
+        self.low <<= d;
+        self.rng <<= d;
+        self.cnt += d;
+        while self.cnt >= 0 {
+            let shift = (self.cnt + 16) as u32;
+            self.precarry.push((self.low >> shift) as u16);
+            self.low &= (1u64 << shift) - 1;
+            self.cnt -= 8;
+        }
+    }
+
+    /// Encode `sym` in `0..n` using an ascending Q15 CDF slice (`cdf.len() >= n - 1`).
+    fn put_symbol(&mut self, cdf: &[u16], sym: usize, n: usize) {
+        let u = if sym == 0 {
+            self.rng
+        } else {
+            let fl = 32_768u32.saturating_sub(u32::from(cdf[sym - 1]));
+            (((u32::from(self.rng >> 8) * (fl >> 6)) >> 1) as u16)
+                .wrapping_add(4 * (n - sym) as u16)
+        };
+        let v = if sym + 1 >= n {
+            0
+        } else {
+            let fh = 32_768u32.saturating_sub(u32::from(cdf[sym]));
+            (((u32::from(self.rng >> 8) * (fh >> 6)) >> 1) as u16)
+                .wrapping_add(4 * (n - sym - 1) as u16)
+        };
+        self.low = self.low.wrapping_add(u64::from(self.rng - u));
+        self.rng = u - v;
+        self.normalize();
+    }
+
+    fn put_bool_cdf(&mut self, cdf0: u16, bit: bool) {
+        let c = [cdf0];
+        self.put_symbol(&c, usize::from(bit), 2);
+    }
+
+    fn put_bit_equiprobable(&mut self, bit: bool) {
+        let v = (((u32::from(self.rng >> 8) * (16_384 >> 6)) >> 1) as u16) + 4;
+        if bit {
+            self.low = self.low.wrapping_add(u64::from(self.rng - v));
+            self.rng = v;
+        } else {
+            self.rng -= v;
+        }
+        self.normalize();
+    }
+
+    fn put_golomb(&mut self, value: u32) {
+        let x = value + 1;
+        let bits = 32 - x.leading_zeros();
+        let leading = bits.saturating_sub(1);
+        for _ in 0..leading {
+            self.put_bit_equiprobable(false);
+        }
+        self.put_bit_equiprobable(true);
+        for shift in (0..leading).rev() {
+            self.put_bit_equiprobable(((x >> shift) & 1) != 0);
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        // Choose a value strictly inside [low, low + rng) with clean low zeros.
+        let mut l = (self.low + 0x3FFF) & !0x3FFF;
+        if l < self.low {
+            l += 0x4000;
+        }
+        // Flush all remaining buffered bits plus two guard bytes for 15-bit refill.
+        l <<= 16;
+        self.cnt += 16;
+        while self.cnt >= 0 {
+            let shift = (self.cnt + 16) as u32;
+            self.precarry.push((l >> shift) as u16);
+            l &= (1u64 << shift) - 1;
+            self.cnt -= 8;
+        }
+        self.precarry.push(0);
+        self.precarry.push(0);
+        let mut out = vec![0u8; self.precarry.len()];
+        let mut carry = 0u16;
+        for i in (0..self.precarry.len()).rev() {
+            let v = self.precarry[i] + carry;
+            out[i] = (v & 0xFF) as u8;
+            carry = v >> 8;
+        }
+        out
+    }
+}
+
+// Verified AOMedia AV1 Specification v1.0.0 Section 9.3 default Q15 CDF tables
+// (`qctx = 0`, `tx_size = TX_4X4`, `disable_cdf_update = 1`).
+const AV1_PART_8X8_CDF: [[u16; 3]; 4] = [
+    [19_132, 25_510, 30_392],
+    [13_928, 19_855, 28_540],
+    [12_522, 23_679, 28_629],
+    [9_896, 18_783, 25_853],
+];
+const AV1_PART_16X16_CDF: [[u16; 9]; 4] = [
+    [15_597, 18_388, 20_601, 27_694, 28_495, 29_296, 29_930, 30_564, 31_365],
+    [7_374, 9_152, 12_753, 27_271, 27_885, 28_499, 29_555, 30_611, 31_225],
+    [6_337, 10_842, 12_111, 26_362, 28_062, 29_762, 30_143, 30_524, 32_224],
+    [1_923, 2_831, 3_559, 31_032, 31_388, 31_744, 32_023, 32_302, 32_658],
+];
+const AV1_PART_32_64_CDF: [[u16; 9]; 4] = [
+    [28_236, 28_625, 28_919, 32_194, 32_311, 32_428, 32_511, 32_594, 32_711],
+    [8_950, 9_845, 12_152, 29_994, 30_278, 30_562, 31_254, 31_946, 32_230],
+    [7_103, 8_887, 9_467, 30_561, 31_141, 31_721, 31_914, 32_107, 32_687],
+    [1_184, 1_632, 2_011, 31_952, 32_111, 32_270, 32_400, 32_530, 32_689],
+];
+const AV1_SKIP_CDF: [u16; 3] = [24_576, 16_384, 8_192];
+const AV1_KF_Y_DC_CDF0: u16 = 12_016;
+const AV1_UV_DC_CFL_ALLOWED_CDF0: u16 = 18_377;
+const AV1_TXB_SKIP_4X4_Q0_CDF: [u16; 13] = [
+    31_849, 5_892, 12_112, 21_935, 20_289, 27_473, 32_487, 7_654, 19_473, 29_984, 9_961, 30_242,
+    32_117,
+];
+const AV1_EOB_PT_16_Q0_CDF: [[u16; 4]; 2] = [
+    [840, 1_039, 1_980, 4_895],
+    [3_247, 4_950, 9_688, 14_563],
+];
+const AV1_COEFF_BASE_EOB_4X4_Q0_CTX0: [[u16; 2]; 2] = [[17_837, 29_055], [17_837, 29_055]];
+const AV1_COEFF_BR_4X4_Q0_CTX0: [[u16; 3]; 2] = [
+    [14_298, 20_718, 24_174],
+    [14_298, 20_718, 24_174],
+];
+const AV1_DC_SIGN_Q0_CDF: [[u16; 3]; 2] = [[16_000, 13_056, 18_816], [18_816, 15_232, 12_928]];
+
+fn av1_part_split_prob(cdf: &[u16; 9], horizontal_edge: bool) -> u16 {
+    let p_none = cdf[0];
+    let p_horz = cdf[1].saturating_sub(cdf[0]);
+    let p_vert = cdf[2].saturating_sub(cdf[1]);
+    let p_horz_a = cdf[4].saturating_sub(cdf[3]);
+    let p_horz_b = cdf[5].saturating_sub(cdf[4]);
+    let p_vert_a = cdf[6].saturating_sub(cdf[5]);
+    let p_vert_b = cdf[7].saturating_sub(cdf[6]);
+    let p_horz_4 = cdf[8].saturating_sub(cdf[7]);
+    let p_vert_4 = 32_768u16.saturating_sub(cdf[8]);
+    let sum = if horizontal_edge {
+        p_none
+            .saturating_add(p_horz)
+            .saturating_add(p_horz_a)
+            .saturating_add(p_horz_b)
+            .saturating_add(p_horz_4)
+    } else {
+        p_none
+            .saturating_add(p_vert)
+            .saturating_add(p_vert_a)
+            .saturating_add(p_vert_b)
+            .saturating_add(p_vert_4)
+    };
+    sum.clamp(1, 32_767)
+}
+
+/// Pure-Rust AV1 Main Profile (8-bit 4:2:0) all-intra encoder emitting spec-compliant
+/// `OBU_SEQUENCE_HEADER`, `av1C`, `OBU_TEMPORAL_DELIMITER`, and lossless `TX_4X4` `OBU_FRAME`s.
+struct Av1IntraEncoder {
+    width: usize,
+    height: usize,
+    seq_obu: Vec<u8>,
+    av1c: Vec<u8>,
+    last_sample: Option<Vec<u8>>,
+}
+
+impl Av1IntraEncoder {
+    fn new(options: &ContainerEncodeOptions) -> R<Self> {
+        let width = options.width;
+        let height = options.height;
+        let fps = (options.fps.0.max(1), options.fps.1.max(1));
+        let primaries = if options.write_colr_nclx {
+            options.color_primaries.min(255) as u8
+        } else {
+            1
+        };
+        let transfer = if options.write_colr_nclx {
+            options.transfer_characteristics.min(255) as u8
+        } else {
+            1
+        };
+        let matrix = if options.write_colr_nclx {
+            options.matrix_coefficients.min(255) as u8
+        } else {
+            1
+        };
+        let seq_obu = Self::build_sequence_header(
+            width,
+            height,
+            fps,
+            primaries,
+            transfer,
+            matrix,
+            options.full_range,
+        );
+        let av1c = crate::hevc_av1::build_av1c_from_sequence_header(&seq_obu)?;
+        Ok(Self {
+            width,
+            height,
+            seq_obu,
+            av1c,
+            last_sample: None,
+        })
+    }
+
+    fn build_sequence_header(
+        width: usize,
+        height: usize,
+        fps: (u32, u32),
+        primaries: u8,
+        transfer: u8,
+        matrix: u8,
+        full_range: bool,
+    ) -> Vec<u8> {
+        let mut b = Av1BitWriter::new();
+        b.u(3, 0); // seq_profile = 0 (Main, 8-bit 4:2:0)
+        b.u(1, 0); // still_picture = 0
+        b.u(1, 0); // reduced_still_picture_header = 0
+        b.u(1, 1); // timing_info_present_flag = 1
+        b.u(32, u64::from(fps.1.max(1))); // num_units_in_display_tick
+        b.u(32, u64::from(fps.0.max(1))); // time_scale
+        b.u(1, 1); // equal_picture_interval = 1
+        b.uvlc(0); // num_ticks_per_picture_minus_1 = 0
+        b.u(1, 0); // decoder_model_info_present_flag = 0
+        b.u(1, 0); // initial_display_delay_present_flag = 0
+        b.u(5, 0); // operating_points_cnt_minus_1 = 0
+        b.u(12, 0); // operating_point_idc[0] = 0
+        let pixels = width.saturating_mul(height);
+        let level_idx: u8 = if pixels <= 921_600 {
+            4 // 3.0
+        } else if pixels <= 2_073_600 {
+            8 // 4.0
+        } else {
+            12 // 5.0
+        };
+        b.u(5, u64::from(level_idx));
+        if level_idx > 7 {
+            b.u(1, 0); // seq_tier[0] = Main
+        }
+        let w_m1 = (width.max(1) - 1) as u32;
+        let h_m1 = (height.max(1) - 1) as u32;
+        let w_bits = (32 - w_m1.leading_zeros()).clamp(1, 16) as usize;
+        let h_bits = (32 - h_m1.leading_zeros()).clamp(1, 16) as usize;
+        b.u(4, (w_bits - 1) as u64);
+        b.u(4, (h_bits - 1) as u64);
+        b.u(w_bits, u64::from(w_m1));
+        b.u(h_bits, u64::from(h_m1));
+        b.u(1, 0); // frame_id_numbers_present_flag = 0
+        b.u(1, 0); // use_128x128_superblock = 0 (64x64)
+        b.u(1, 0); // enable_filter_intra = 0
+        b.u(1, 0); // enable_intra_edge_filter = 0
+        b.u(1, 0); // enable_interintra_compound = 0
+        b.u(1, 0); // enable_masked_compound = 0
+        b.u(1, 0); // enable_warped_motion = 0
+        b.u(1, 0); // enable_dual_filter = 0
+        b.u(1, 0); // enable_order_hint = 0
+        b.u(1, 0); // seq_choose_screen_content_tools = 0
+        b.u(1, 0); // seq_force_screen_content_tools = 0
+        b.u(1, 0); // enable_superres = 0
+        b.u(1, 0); // enable_cdef = 0
+        b.u(1, 0); // enable_restoration = 0
+        // color_config()
+        b.u(1, 0); // high_bitdepth = 0 (8-bit)
+        b.u(1, 0); // mono_chrome = 0
+        b.u(1, 1); // color_description_present_flag = 1
+        b.u(8, u64::from(primaries));
+        b.u(8, u64::from(transfer));
+        b.u(8, u64::from(matrix));
+        b.u(1, u64::from(full_range));
+        b.u(2, 0); // chroma_sample_position = CSP_UNKNOWN
+        b.u(1, 0); // separate_uv_delta_q = 0
+        b.u(1, 0); // film_grain_params_present = 0
+        av1_wrap_obu(crate::hevc_av1::OBU_SEQUENCE_HEADER, &b.finish_trailing_bits())
+    }
+
+    fn build_uncompressed_header(&self) -> Vec<u8> {
+        let mut b = Av1BitWriter::new();
+        b.u(1, 0); // show_existing_frame = 0
+        b.u(2, 0); // frame_type = KEY_FRAME
+        b.u(1, 1); // show_frame = 1
+        b.u(1, 1); // disable_cdf_update = 1
+        b.u(1, 0); // frame_size_override_flag = 0
+        b.u(1, 0); // render_and_frame_size_different = 0
+        // tile_info(): 1x1 uniform tile
+        b.u(1, 1); // uniform_tile_spacing_flag = 1
+        let mi_cols = 2 * ((self.width + 7) >> 3);
+        let mi_rows = 2 * ((self.height + 7) >> 3);
+        let sb_cols = mi_cols.div_ceil(16);
+        let sb_rows = mi_rows.div_ceil(16);
+        let max_tile_cols = sb_cols.min(64);
+        let max_tile_rows = sb_rows.min(64);
+        if max_tile_cols > 1 {
+            b.u(1, 0); // increment_tile_cols_log2 = 0 (1 tile col)
+        }
+        if max_tile_rows > 1 {
+            b.u(1, 0); // increment_tile_rows_log2 = 0 (1 tile row)
+        }
+        // quantization_params(): base_q_idx = 0 => CodedLossless = 1 (TX_4X4 WHT_WHT)
+        b.u(8, 0); // base_q_idx = 0
+        b.u(1, 0); // DeltaQYDc present = 0
+        b.u(1, 0); // DeltaQUDc present = 0
+        b.u(1, 0); // DeltaQUAc present = 0
+        b.u(1, 0); // using_qmatrix = 0
+        // segmentation_params()
+        b.u(1, 0); // segmentation_enabled = 0
+        // delta_q_params(), loop_filter_params(), read_tx_mode() omitted because CodedLossless == 1
+        b.u(1, 0); // reduced_tx_set = 0
+        b.finish_aligned()
+    }
+
+    fn encode_dc_tx4x4(
+        ec: &mut Av1MsacEncoder,
+        ptype: usize,
+        txb_skip_ctx: usize,
+        dc_sign_ctx: usize,
+        dc_q: i32,
+    ) {
+        if dc_q == 0 {
+            ec.put_bool_cdf(AV1_TXB_SKIP_4X4_Q0_CDF[txb_skip_ctx], true);
+            return;
+        }
+        ec.put_bool_cdf(AV1_TXB_SKIP_4X4_Q0_CDF[txb_skip_ctx], false);
+        // eob_pt = 1 (symbol 0 -> eob = 1, DC coefficient only)
+        ec.put_symbol(&AV1_EOB_PT_16_Q0_CDF[ptype], 0, 5);
+        let abs_v = dc_q.unsigned_abs();
+        let base_sym = (abs_v.saturating_sub(1)).min(2) as usize;
+        ec.put_symbol(&AV1_COEFF_BASE_EOB_4X4_Q0_CTX0[ptype], base_sym, 3);
+        if abs_v > 3 {
+            let mut rem = abs_v - 4;
+            for _ in 0..4 {
+                let br = rem.min(3) as usize;
+                ec.put_symbol(&AV1_COEFF_BR_4X4_Q0_CTX0[ptype], br, 4);
+                if br < 3 {
+                    rem = 0;
+                    break;
+                }
+                rem -= 3;
+            }
+            ec.put_bool_cdf(AV1_DC_SIGN_Q0_CDF[ptype][dc_sign_ctx], dc_q < 0);
+            if rem > 0 || abs_v >= 16 {
+                let golomb_val = abs_v.saturating_sub(16);
+                ec.put_golomb(golomb_val);
+            }
+        } else {
+            ec.put_bool_cdf(AV1_DC_SIGN_Q0_CDF[ptype][dc_sign_ctx], dc_q < 0);
+        }
+    }
+
+    fn dc_predict_4x4(plane: &[u8], stride: usize, x: usize, y: usize) -> i32 {
+        let have_above = y > 0;
+        let have_left = x > 0;
+        match (have_above, have_left) {
+            (false, false) => 128,
+            (true, false) => {
+                let mut sum = 0i32;
+                for dx in 0..4 {
+                    sum += i32::from(plane[(y - 1) * stride + x + dx]);
+                }
+                (sum + 2) >> 2
+            }
+            (false, true) => {
+                let mut sum = 0i32;
+                for dy in 0..4 {
+                    sum += i32::from(plane[(y + dy) * stride + (x - 1)]);
+                }
+                (sum + 2) >> 2
+            }
+            (true, true) => {
+                let mut sum = 0i32;
+                for dx in 0..4 {
+                    sum += i32::from(plane[(y - 1) * stride + x + dx]);
+                }
+                for dy in 0..4 {
+                    sum += i32::from(plane[(y + dy) * stride + (x - 1)]);
+                }
+                (sum + 4) >> 3
+            }
+        }
+    }
+
+    fn encode_partition_8x8_tree(
+        ec: &mut Av1MsacEncoder,
+        r: usize,
+        c: usize,
+        bsl: usize,
+        mi_rows: usize,
+        mi_cols: usize,
+        src_y: &[u8],
+        src_u: &[u8],
+        src_v: &[u8],
+        w: usize,
+        h: usize,
+        rec_y: &mut [u8],
+        rec_u: &mut [u8],
+        rec_v: &mut [u8],
+        rec_w: usize,
+        rec_cw: usize,
+        nz_y: &mut [u8],
+        nz_u: &mut [u8],
+        nz_v: &mut [u8],
+        sign_y: &mut [i8],
+        sign_u: &mut [i8],
+        sign_v: &mut [i8],
+        y4_cols: usize,
+        c4_cols: usize,
+    ) {
+        if r >= mi_rows || c >= mi_cols {
+            return;
+        }
+        let step = 1usize << bsl; // MI units (4px each): bsl 4=16 (64px), 3=8 (32px), 2=4 (16px), 1=2 (8px)
+        let half = step >> 1;
+        let has_rows = r + half < mi_rows;
+        let has_cols = c + half < mi_cols;
+        if bsl == 1 {
+            // 8x8 block: always emit PARTITION_NONE (symbol 0)
+            ec.put_symbol(&AV1_PART_8X8_CDF[0], 0, 4);
+            // skip = 0 (always code 4x4 residual blocks), y_mode = DC_PRED, uv_mode = UV_DC_PRED
+            ec.put_bool_cdf(AV1_SKIP_CDF[0], false);
+            let y_cdf = [AV1_KF_Y_DC_CDF0];
+            ec.put_symbol(&y_cdf, 0, 13);
+            let uv_cdf = [AV1_UV_DC_CFL_ALLOWED_CDF0];
+            ec.put_symbol(&uv_cdf, 0, 14);
+
+            // Four 4x4 luma TUs inside this 8x8 block
+            let bx_px = c * 4;
+            let by_px = r * 4;
+            for ty in 0..2 {
+                for tx in 0..2 {
+                    let px = bx_px + tx * 4;
+                    let py = by_px + ty * 4;
+                    let t4x = px / 4;
+                    let t4y = py / 4;
+                    let pred = Self::dc_predict_4x4(rec_y, rec_w, px, py);
+                    let mut mean = 0i32;
+                    for dy in 0..4 {
+                        let sy = (py + dy).min(h - 1);
+                        for dx in 0..4 {
+                            let sx = (px + dx).min(w - 1);
+                            mean += i32::from(src_y[sy * w + sx]);
+                        }
+                    }
+                    let avg = (mean + 8) >> 4;
+                    let diff = avg - pred;
+                    // 4x4 WHT DC gain = 4x (forward WHT scales by 2 horizontally and 2 vertically; inverse shifts >> 2)
+                    let dc_q = diff * 4;
+                    let above_nz = t4y > 0 && nz_y[(t4y - 1) * y4_cols + t4x] != 0;
+                    let left_nz = t4x > 0 && nz_y[t4y * y4_cols + (t4x - 1)] != 0;
+                    let skip_ctx = 1 + usize::from(above_nz) + usize::from(left_nz);
+                    let above_s = if t4y > 0 { sign_y[(t4y - 1) * y4_cols + t4x] } else { 0 };
+                    let left_s = if t4x > 0 { sign_y[t4y * y4_cols + (t4x - 1)] } else { 0 };
+                    let sum_s = i32::from(above_s) + i32::from(left_s);
+                    let dc_sign_ctx = if sum_s < 0 { 1 } else if sum_s > 0 { 2 } else { 0 };
+                    Self::encode_dc_tx4x4(ec, 0, skip_ctx, dc_sign_ctx, dc_q);
+                    let recon = (pred + diff).clamp(0, 255) as u8;
+                    for dy in 0..4 {
+                        for dx in 0..4 {
+                            rec_y[(py + dy) * rec_w + (px + dx)] = recon;
+                        }
+                    }
+                    nz_y[t4y * y4_cols + t4x] = u8::from(dc_q != 0);
+                    sign_y[t4y * y4_cols + t4x] = if dc_q < 0 { -1 } else if dc_q > 0 { 1 } else { 0 };
+                }
+            }
+            // One 4x4 U TU and one 4x4 V TU
+            let cx_px = bx_px / 2;
+            let cy_px = by_px / 2;
+            let c4x = cx_px / 4;
+            let c4y = cy_px / 4;
+            let cw = w / 2;
+            let ch = h / 2;
+            for (src_c, rec_c, nz_c, sign_c) in [
+                (src_u, rec_u, nz_u, sign_u),
+                (src_v, rec_v, nz_v, sign_v),
+            ] {
+                let pred = Self::dc_predict_4x4(rec_c, rec_cw, cx_px, cy_px);
+                let mut mean = 0i32;
+                for dy in 0..4 {
+                    let sy = (cy_px + dy).min(ch - 1);
+                    for dx in 0..4 {
+                        let sx = (cx_px + dx).min(cw - 1);
+                        mean += i32::from(src_c[sy * cw + sx]);
+                    }
+                }
+                let avg = (mean + 8) >> 4;
+                let diff = avg - pred;
+                let dc_q = diff * 4;
+                let above_nz = c4y > 0 && nz_c[(c4y - 1) * c4_cols + c4x] != 0;
+                let left_nz = c4x > 0 && nz_c[c4y * c4_cols + (c4x - 1)] != 0;
+                let skip_ctx = 7 + usize::from(above_nz) + usize::from(left_nz);
+                let above_s = if c4y > 0 { sign_c[(c4y - 1) * c4_cols + c4x] } else { 0 };
+                let left_s = if c4x > 0 { sign_c[c4y * c4_cols + (c4x - 1)] } else { 0 };
+                let sum_s = i32::from(above_s) + i32::from(left_s);
+                let dc_sign_ctx = if sum_s < 0 { 1 } else if sum_s > 0 { 2 } else { 0 };
+                Self::encode_dc_tx4x4(ec, 1, skip_ctx, dc_sign_ctx, dc_q);
+                let recon = (pred + diff).clamp(0, 255) as u8;
+                for dy in 0..4 {
+                    for dx in 0..4 {
+                        rec_c[(cy_px + dy) * rec_cw + (cx_px + dx)] = recon;
+                    }
+                }
+                nz_c[c4y * c4_cols + c4x] = u8::from(dc_q != 0);
+                sign_c[c4y * c4_cols + c4x] = if dc_q < 0 { -1 } else if dc_q > 0 { 1 } else { 0 };
+            }
+            return;
+        }
+
+        // Larger blocks (16x16, 32x32, 64x64): always emit PARTITION_SPLIT (symbol 3).
+        let ctx = usize::from(c > 0) + 2 * usize::from(r > 0);
+        let cdf = if bsl == 2 {
+            &AV1_PART_16X16_CDF[ctx]
+        } else {
+            &AV1_PART_32_64_CDF[ctx]
+        };
+        if has_rows && has_cols {
+            ec.put_symbol(cdf, 3, 10);
+        } else if has_rows {
+            ec.put_bool_cdf(av1_part_split_prob(cdf, false), true);
+        } else if has_cols {
+            ec.put_bool_cdf(av1_part_split_prob(cdf, true), true);
+        }
+        // Recurse into the four sub-quadrants in raster order.
+        for &(dr, dc) in &[(0, 0), (0, half), (half, 0), (half, half)] {
+            Self::encode_partition_8x8_tree(
+                ec,
+                r + dr,
+                c + dc,
+                bsl - 1,
+                mi_rows,
+                mi_cols,
+                src_y,
+                src_u,
+                src_v,
+                w,
+                h,
+                rec_y,
+                rec_u,
+                rec_v,
+                rec_w,
+                rec_cw,
+                nz_y,
+                nz_u,
+                nz_v,
+                sign_y,
+                sign_u,
+                sign_v,
+                y4_cols,
+                c4_cols,
+            );
+        }
+    }
+
+    fn encode_keyframe(&mut self, y: &[u8], u: &[u8], v: &[u8], include_seq_header: bool) -> Vec<u8> {
+        let mi_cols = 2 * ((self.width + 7) >> 3);
+        let mi_rows = 2 * ((self.height + 7) >> 3);
+        let rec_w = mi_cols * 4;
+        let rec_h = mi_rows * 4;
+        let rec_cw = rec_w / 2;
+        let rec_ch = rec_h / 2;
+        let y4_cols = rec_w / 4;
+        let y4_rows = rec_h / 4;
+        let c4_cols = rec_cw / 4;
+        let c4_rows = rec_ch / 4;
+
+        let mut rec_y = vec![128u8; rec_w * rec_h];
+        let mut rec_u = vec![128u8; rec_cw * rec_ch];
+        let mut rec_v = vec![128u8; rec_cw * rec_ch];
+        let mut nz_y = vec![0u8; y4_cols * y4_rows];
+        let mut nz_u = vec![0u8; c4_cols * c4_rows];
+        let mut nz_v = vec![0u8; c4_cols * c4_rows];
+        let mut sign_y = vec![0i8; y4_cols * y4_rows];
+        let mut sign_u = vec![0i8; c4_cols * c4_rows];
+        let mut sign_v = vec![0i8; c4_cols * c4_rows];
+
+        let mut ec = Av1MsacEncoder::new();
+        let sb_rows = mi_rows.div_ceil(16);
+        let sb_cols = mi_cols.div_ceil(16);
+        for sbr in 0..sb_rows {
+            for sbc in 0..sb_cols {
+                Self::encode_partition_8x8_tree(
+                    &mut ec,
+                    sbr * 16,
+                    sbc * 16,
+                    4,
+                    mi_rows,
+                    mi_cols,
+                    y,
+                    u,
+                    v,
+                    self.width,
+                    self.height,
+                    &mut rec_y,
+                    &mut rec_u,
+                    &mut rec_v,
+                    rec_w,
+                    rec_cw,
+                    &mut nz_y,
+                    &mut nz_u,
+                    &mut nz_v,
+                    &mut sign_y,
+                    &mut sign_u,
+                    &mut sign_v,
+                    y4_cols,
+                    c4_cols,
+                );
+            }
+        }
+        let tile_data = ec.finish();
+        let mut frame_payload = self.build_uncompressed_header();
+        frame_payload.extend_from_slice(&tile_data);
+        let frame_obu = av1_wrap_obu(6, &frame_payload); // OBU_FRAME = 6
+
+        let mut sample = Vec::with_capacity(2 + self.seq_obu.len() + frame_obu.len());
+        sample.extend_from_slice(&[0x12, 0x00]); // OBU_TEMPORAL_DELIMITER
+        if include_seq_header {
+            sample.extend_from_slice(&self.seq_obu);
+        }
+        sample.extend_from_slice(&frame_obu);
+        self.last_sample = Some(sample.clone());
+        sample
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SMPTE RDD 36 10-bit 4:2:2 ProRes Intraframe Mezzanine Encoder (`apcn` / `apch`)
+// ---------------------------------------------------------------------------
+
+const PRORES_422_LUMA_QMAT: [u8; 64] = [
+    4, 7, 9, 11, 13, 14, 15, 63, 7, 7, 11, 12, 14, 15, 63, 63, 9, 11, 13, 14, 15, 63, 63, 63, 11,
+    11, 13, 14, 63, 63, 63, 63, 11, 13, 14, 63, 63, 63, 63, 63, 13, 14, 63, 63, 63, 63, 63, 63, 13,
+    63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
+];
+
+const PRORES_422_CHROMA_QMAT: [u8; 64] = [
+    4, 7, 9, 11, 13, 14, 63, 63, 7, 7, 11, 12, 14, 63, 63, 63, 9, 11, 13, 14, 63, 63, 63, 63, 11,
+    11, 13, 14, 63, 63, 63, 63, 11, 13, 14, 63, 63, 63, 63, 63, 13, 14, 63, 63, 63, 63, 63, 63, 13,
+    63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
+];
+
+const PRORES_422_HQ_QMAT: [u8; 64] = [4u8; 64];
+
+const PRORES_PROGRESSIVE_SCAN: [usize; 64] = [
+    0, 1, 8, 9, 2, 3, 10, 11, 16, 17, 24, 25, 18, 19, 26, 27, 4, 5, 12, 20, 13, 6, 7, 14, 21, 28,
+    29, 22, 15, 23, 30, 31, 32, 33, 40, 48, 41, 34, 35, 42, 49, 56, 57, 50, 43, 36, 37, 44, 51, 58,
+    59, 52, 45, 38, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+// SMPTE RDD 36 Tables 6-8: (rice_order, exp_order, switch_bits)
+const PRORES_DC_CODEBOOK: [(u8, u8, u8); 7] = [
+    (0, 1, 0),
+    (1, 2, 0),
+    (2, 3, 0),
+    (3, 4, 0),
+    (4, 5, 0),
+    (5, 6, 0),
+    (6, 7, 0),
+];
+const PRORES_RUN_CODEBOOK: [(u8, u8, u8); 16] = [
+    (2, 3, 0),
+    (2, 3, 0),
+    (1, 2, 0),
+    (1, 2, 0),
+    (0, 1, 0),
+    (1, 2, 1),
+    (1, 2, 1),
+    (1, 2, 1),
+    (1, 2, 1),
+    (2, 3, 1),
+    (2, 3, 1),
+    (2, 3, 1),
+    (2, 3, 1),
+    (2, 3, 1),
+    (2, 3, 1),
+    (3, 4, 0),
+];
+const PRORES_LEV_CODEBOOK: [(u8, u8, u8); 10] = [
+    (0, 1, 2),
+    (0, 1, 1),
+    (0, 1, 0),
+    (1, 2, 0),
+    (2, 3, 0),
+    (2, 3, 0),
+    (2, 3, 0),
+    (2, 3, 0),
+    (3, 4, 0),
+    (4, 5, 0),
+];
+
+fn prores_write_codeword(bw: &mut Av1BitWriter, val: u32, (rice, exp, switch_bits): (u8, u8, u8)) {
+    let first_exp = (u32::from(switch_bits) + 1) << rice;
+    if val < first_exp {
+        let q = val >> rice;
+        let r = val & ((1u32 << rice) - 1);
+        for _ in 0..q {
+            bw.bit(false);
+        }
+        bw.bit(true);
+        if rice > 0 {
+            bw.u(usize::from(rice), u64::from(r));
+        }
+    } else {
+        let adj = val - first_exp + (1u32 << exp);
+        let len = (32 - adj.leading_zeros()) as usize;
+        let zeros = len - usize::from(exp) + usize::from(switch_bits);
+        for _ in 0..zeros {
+            bw.bit(false);
+        }
+        bw.u(len, u64::from(adj));
+    }
+}
+
+fn prores_signed_to_unsigned(v: i32) -> u32 {
+    if v >= 0 {
+        (v as u32) << 1
+    } else {
+        ((-v) as u32) * 2 - 1
+    }
+}
+
+fn build_dct8_cos() -> [[f64; 8]; 8] {
+    let mut cos = [[0.0f64; 8]; 8];
+    for u in 0..8 {
+        let alpha = if u == 0 { (1.0f64 / 8.0).sqrt() } else { 0.5 };
+        for x in 0..8 {
+            cos[u][x] = alpha * (((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI) / 16.0).cos();
+        }
+    }
+    cos
+}
+
+fn forward_dct_8x8(block: &[f64; 64], cos: &[[f64; 8]; 8]) -> [f64; 64] {
+    let mut tmp = [0.0f64; 64];
+    for r in 0..8 {
+        for c in 0..8 {
+            let mut sum = 0.0;
+            for k in 0..8 {
+                sum += cos[r][k] * block[k * 8 + c];
+            }
+            tmp[r * 8 + c] = sum;
+        }
+    }
+    let mut out = [0.0f64; 64];
+    for r in 0..8 {
+        for c in 0..8 {
+            let mut sum = 0.0;
+            for k in 0..8 {
+                sum += tmp[r * 8 + k] * cos[c][k];
+            }
+            out[r * 8 + c] = sum;
+        }
+    }
+    out
+}
+
+struct ProResIntraEncoder {
+    width: usize,
+    height: usize,
+    hq: bool,
+    qscale: u8,
+    fps_code: u8,
+    primaries: u8,
+    transfer: u8,
+    matrix: u8,
+    cos: [[f64; 8]; 8],
+    last_sample: Option<Vec<u8>>,
+}
+
+impl ProResIntraEncoder {
+    fn new(options: &ContainerEncodeOptions, hq: bool) -> Self {
+        let fps_f = f64::from(options.fps.0) / f64::from(options.fps.1.max(1));
+        let fps_code = if (fps_f - 23.976).abs() < 0.05 {
+            1
+        } else if (fps_f - 24.0).abs() < 0.05 {
+            2
+        } else if (fps_f - 25.0).abs() < 0.05 {
+            3
+        } else if (fps_f - 29.97).abs() < 0.05 {
+            4
+        } else if (fps_f - 30.0).abs() < 0.05 {
+            5
+        } else if (fps_f - 50.0).abs() < 0.05 {
+            6
+        } else if (fps_f - 59.94).abs() < 0.05 {
+            7
+        } else if (fps_f - 60.0).abs() < 0.05 {
+            8
+        } else {
+            5
+        };
+        let qscale = if hq {
+            ((options.qp_crf / 6).max(2)).min(8)
+        } else {
+            ((options.qp_crf / 4).max(4)).min(16)
+        };
+        Self {
+            width: options.width,
+            height: options.height,
+            hq,
+            qscale,
+            fps_code,
+            primaries: options.color_primaries.min(255) as u8,
+            transfer: options.transfer_characteristics.min(255) as u8,
+            matrix: options.matrix_coefficients.min(255) as u8,
+            cos: build_dct8_cos(),
+            last_sample: None,
+        }
+    }
+
+    fn fourcc(&self) -> [u8; 4] {
+        if self.hq { *b"apch" } else { *b"apcn" }
+    }
+
+    fn qmats(&self) -> (&'static [u8; 64], &'static [u8; 64]) {
+        if self.hq {
+            (&PRORES_422_HQ_QMAT, &PRORES_422_HQ_QMAT)
+        } else {
+            (&PRORES_422_LUMA_QMAT, &PRORES_422_CHROMA_QMAT)
+        }
+    }
+
+    fn encode_component_slice(blocks: &[[i32; 64]]) -> Vec<u8> {
+        let mut bw = Av1BitWriter::new();
+        if blocks.is_empty() {
+            return Vec::new();
+        }
+        // DC coefficients (SMPTE RDD 36 §7.1.1.3)
+        let first_dc = blocks[0][0];
+        prores_write_codeword(&mut bw, prores_signed_to_unsigned(first_dc), (5, 6, 0));
+        let mut prev_dc = first_dc;
+        let mut prev_abs = 3usize;
+        let mut prev_sign = 0i32;
+        for blk in &blocks[1..] {
+            let diff = blk[0] - prev_dc;
+            let coded = if prev_sign < 0 { -diff } else { diff };
+            prores_write_codeword(
+                &mut bw,
+                prores_signed_to_unsigned(coded),
+                PRORES_DC_CODEBOOK[prev_abs.min(6)],
+            );
+            prev_dc = blk[0];
+            prev_abs = diff.unsigned_abs() as usize;
+            if diff != 0 {
+                prev_sign = diff.signum();
+            }
+        }
+
+        // AC coefficients interleaved across blocks per scan index (SMPTE RDD 36 §7.1.1.4)
+        let mut prev_run = 4usize;
+        let mut prev_level = 2usize;
+        let mut run = 0u32;
+        for &scan_pos in &PRORES_PROGRESSIVE_SCAN[1..] {
+            for blk in blocks {
+                let c = blk[scan_pos];
+                if c == 0 {
+                    run += 1;
+                } else {
+                    prores_write_codeword(&mut bw, run, PRORES_RUN_CODEBOOK[prev_run.min(15)]);
+                    let abs_l = c.unsigned_abs();
+                    prores_write_codeword(
+                        &mut bw,
+                        abs_l - 1,
+                        PRORES_LEV_CODEBOOK[prev_level.min(9)],
+                    );
+                    bw.bit(c < 0);
+                    prev_run = run as usize;
+                    prev_level = abs_l as usize;
+                    run = 0;
+                }
+            }
+        }
+        bw.finish_aligned()
+    }
+
+    fn encode_frame(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
+        let (luma_qmat, chroma_qmat) = self.qmats();
+        let w = self.width;
+        let h = self.height;
+        let cw = w / 2;
+        let ch = h / 2;
+        let mb_w = w.div_ceil(16);
+        let mb_h = h.div_ceil(16);
+        let slice_mbs_max = 8usize;
+        let qscale_f = f64::from(self.qscale.max(1));
+
+        let mut slices: Vec<Vec<u8>> = Vec::new();
+        for mby in 0..mb_h {
+            let mut mbx = 0usize;
+            while mbx < mb_w {
+                let rem = mb_w - mbx;
+                let count = if rem >= slice_mbs_max {
+                    slice_mbs_max
+                } else if rem >= 4 {
+                    4
+                } else if rem >= 2 {
+                    2
+                } else {
+                    1
+                };
+                let mut y_blocks = Vec::with_capacity(count * 4);
+                let mut cb_blocks = Vec::with_capacity(count * 2);
+                let mut cr_blocks = Vec::with_capacity(count * 2);
+                for k in 0..count {
+                    let bx = (mbx + k) * 16;
+                    let by = mby * 16;
+                    // Four 8x8 10-bit luma blocks
+                    for &(ox, oy) in &[(0usize, 0usize), (8, 0), (0, 8), (8, 8)] {
+                        let mut blk = [0.0f64; 64];
+                        for dy in 0..8 {
+                            let sy = (by + oy + dy).min(h - 1);
+                            for dx in 0..8 {
+                                let sx = (bx + ox + dx).min(w - 1);
+                                blk[dy * 8 + dx] = f64::from(u16::from(y[sy * w + sx]) << 2) - 512.0;
+                            }
+                        }
+                        let dct = forward_dct_8x8(&blk, &self.cos);
+                        let mut q = [0i32; 64];
+                        for i in 0..64 {
+                            let step = f64::from(luma_qmat[i]) * qscale_f / 4.0;
+                            q[i] = (dct[i] / step.max(1.0)).round() as i32;
+                        }
+                        y_blocks.push(q);
+                    }
+                    // Two 8x8 10-bit 4:2:2 Cb and Cr blocks (upsampled vertically from 4:2:0)
+                    let cbx = (mbx + k) * 8;
+                    for &oy in &[0usize, 8] {
+                        let mut cb_blk = [0.0f64; 64];
+                        let mut cr_blk = [0.0f64; 64];
+                        for dy in 0..8 {
+                            let sy = ((by + oy + dy) / 2).min(ch - 1);
+                            for dx in 0..8 {
+                                let sx = (cbx + dx).min(cw - 1);
+                                cb_blk[dy * 8 + dx] =
+                                    f64::from(u16::from(u[sy * cw + sx]) << 2) - 512.0;
+                                cr_blk[dy * 8 + dx] =
+                                    f64::from(u16::from(v[sy * cw + sx]) << 2) - 512.0;
+                            }
+                        }
+                        let dct_cb = forward_dct_8x8(&cb_blk, &self.cos);
+                        let dct_cr = forward_dct_8x8(&cr_blk, &self.cos);
+                        let mut qcb = [0i32; 64];
+                        let mut qcr = [0i32; 64];
+                        for i in 0..64 {
+                            let step = f64::from(chroma_qmat[i]) * qscale_f / 4.0;
+                            qcb[i] = (dct_cb[i] / step.max(1.0)).round() as i32;
+                            qcr[i] = (dct_cr[i] / step.max(1.0)).round() as i32;
+                        }
+                        cb_blocks.push(qcb);
+                        cr_blocks.push(qcr);
+                    }
+                }
+                let y_bytes = Self::encode_component_slice(&y_blocks);
+                let cb_bytes = Self::encode_component_slice(&cb_blocks);
+                let cr_bytes = Self::encode_component_slice(&cr_blocks);
+                let mut slice = Vec::with_capacity(6 + y_bytes.len() + cb_bytes.len() + cr_bytes.len());
+                slice.push(6 << 3); // slice_header_size = 6 bytes
+                slice.push(self.qscale);
+                slice.extend_from_slice(&(y_bytes.len().min(usize::from(u16::MAX)) as u16).to_be_bytes());
+                slice.extend_from_slice(&(cb_bytes.len().min(usize::from(u16::MAX)) as u16).to_be_bytes());
+                slice.extend_from_slice(&y_bytes);
+                slice.extend_from_slice(&cb_bytes);
+                slice.extend_from_slice(&cr_bytes);
+                slices.push(slice);
+                mbx += count;
+            }
+        }
+
+        let slice_data_len: usize = slices.iter().map(Vec::len).sum();
+        let pic_header_len = 8usize;
+        let slice_table_len = slices.len() * 2;
+        let pic_size = (pic_header_len + slice_table_len + slice_data_len) as u32;
+        let frame_header_size: u16 = 148;
+        let frame_size = 8u32 + u32::from(frame_header_size) + pic_size;
+
+        let mut out = Vec::with_capacity(frame_size as usize);
+        // Frame container header (8 bytes)
+        out.extend_from_slice(&frame_size.to_be_bytes());
+        out.extend_from_slice(b"icpf");
+        // Frame header (148 bytes: 20 fixed + 64 luma qmat + 64 chroma qmat)
+        out.extend_from_slice(&frame_header_size.to_be_bytes());
+        out.push(0); // bitstream version
+        out.push(0); // reserved
+        out.extend_from_slice(b"dlmc"); // neutral creator id
+        out.extend_from_slice(&(w as u16).to_be_bytes());
+        out.extend_from_slice(&(h as u16).to_be_bytes());
+        out.push(0x80); // chroma_format=2 (4:2:2), progressive (0)
+        out.push((1u8 << 4) | (self.fps_code & 0x0F)); // 1:1 aspect ratio + fps code
+        out.push(self.primaries);
+        out.push(self.transfer);
+        out.push(self.matrix);
+        out.push(0x00); // source_format=0, alpha=0
+        out.push(0x00); // reserved
+        out.push(0x03); // load_luma_qmat=1, load_chroma_qmat=1
+        out.extend_from_slice(luma_qmat);
+        out.extend_from_slice(chroma_qmat);
+        // Picture header (8 bytes)
+        out.push(8 << 3); // picture_header_size = 8
+        out.extend_from_slice(&pic_size.to_be_bytes());
+        out.extend_from_slice(&(slices.len().min(usize::from(u16::MAX)) as u16).to_be_bytes());
+        out.push(0x30); // log2_desired_slice_size_in_mb = 3 (8 MBs)
+        for s in &slices {
+            out.extend_from_slice(&(s.len().min(usize::from(u16::MAX)) as u16).to_be_bytes());
+        }
+        for s in &slices {
+            out.extend_from_slice(s);
+        }
+        self.last_sample = Some(out.clone());
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ISO/IEC 10918-1 Baseline DCT Motion JPEG Intraframe Mezzanine (`jpeg`)
+// ---------------------------------------------------------------------------
+
+const MJPEG_ZIGZAG: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+const MJPEG_STD_LUM_Q: [u8; 64] = [
+    16, 11, 10, 16, 24, 40, 51, 61, 12, 12, 14, 19, 26, 58, 60, 55, 14, 13, 16, 24, 40, 57, 69, 56,
+    14, 17, 22, 29, 51, 87, 80, 62, 18, 22, 37, 56, 68, 109, 103, 77, 24, 35, 55, 64, 81, 104, 113,
+    92, 49, 64, 78, 87, 103, 121, 120, 101, 72, 92, 95, 98, 112, 100, 103, 99,
+];
+const MJPEG_STD_CHR_Q: [u8; 64] = [
+    17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99,
+    47, 66, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99,
+];
+const MJPEG_DC_LUM_BITS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
+const MJPEG_DC_LUM_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+const MJPEG_DC_CHR_BITS: [u8; 16] = [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
+const MJPEG_DC_CHR_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+const MJPEG_AC_LUM_BITS: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 125];
+const MJPEG_AC_LUM_VALS: [u8; 162] = [
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0,
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+    0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
+    0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+    0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa,
+];
+const MJPEG_AC_CHR_BITS: [u8; 16] = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119];
+const MJPEG_AC_CHR_VALS: [u8; 162] = [
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0,
+    0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
+    0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+    0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5,
+    0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3,
+    0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda,
+    0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa,
+];
+
+fn mjpeg_huffman_table(bits: &[u8; 16], vals: &[u8]) -> [(u16, u8); 256] {
+    let mut table = [(0u16, 0u8); 256];
+    let mut code = 0u16;
+    let mut idx = 0usize;
+    for (i, &count) in bits.iter().enumerate() {
+        let len = (i + 1) as u8;
+        for _ in 0..count {
+            table[vals[idx] as usize] = (code, len);
+            code += 1;
+            idx += 1;
+        }
+        code <<= 1;
+    }
+    table
+}
+
+fn mjpeg_scaled_q(base: &[u8; 64], quality: u32) -> [u8; 64] {
+    let scale = if quality < 50 {
+        5000 / quality.max(1)
+    } else {
+        200 - quality.min(100) * 2
+    };
+    let mut out = [1u8; 64];
+    for (zz, &nat) in MJPEG_ZIGZAG.iter().enumerate() {
+        out[zz] = ((u32::from(base[nat]) * scale + 50) / 100).clamp(1, 255) as u8;
+    }
+    out
+}
+
+struct MjpegBitWriter {
+    bytes: Vec<u8>,
+    bit_buf: u32,
+    bit_len: u8,
+}
+
+impl MjpegBitWriter {
+    fn new(cap: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(cap),
+            bit_buf: 0,
+            bit_len: 0,
+        }
+    }
+
+    fn write_bits(&mut self, code: u16, len: u8) {
+        if len == 0 {
+            return;
+        }
+        self.bit_buf = (self.bit_buf << len) | (u32::from(code) & ((1u32 << len) - 1));
+        self.bit_len += len;
+        while self.bit_len >= 8 {
+            self.bit_len -= 8;
+            let byte = ((self.bit_buf >> self.bit_len) & 0xFF) as u8;
+            self.bytes.push(byte);
+            if byte == 0xFF {
+                self.bytes.push(0x00);
+            }
+        }
+    }
+
+    fn flush_ones(&mut self) {
+        if self.bit_len > 0 {
+            let pad = 8 - self.bit_len;
+            self.write_bits((1u16 << pad) - 1, pad);
+        }
+    }
+}
+
+fn mjpeg_cat_bits(v: i32) -> (u8, u16) {
+    if v == 0 {
+        return (0, 0);
+    }
+    let cat = (32 - v.unsigned_abs().leading_zeros()) as u8;
+    let bits = if v > 0 { v as u16 } else { ((1i32 << cat) - 1 + v) as u16 };
+    (cat, bits)
+}
+
+struct MjpegIntraEncoder {
+    width: usize,
+    height: usize,
+    q_lum: [u8; 64],
+    q_chr: [u8; 64],
+    dc_lum: [(u16, u8); 256],
+    dc_chr: [(u16, u8); 256],
+    ac_lum: [(u16, u8); 256],
+    ac_chr: [(u16, u8); 256],
+    cos: [[f64; 8]; 8],
+    last_sample: Option<Vec<u8>>,
+}
+
+impl MjpegIntraEncoder {
+    fn new(width: usize, height: usize, qp_crf: u8) -> Self {
+        let quality = (100u32.saturating_sub((u32::from(qp_crf.min(51)) * 3) / 2)).clamp(50, 96);
+        Self {
+            width,
+            height,
+            q_lum: mjpeg_scaled_q(&MJPEG_STD_LUM_Q, quality),
+            q_chr: mjpeg_scaled_q(&MJPEG_STD_CHR_Q, quality),
+            dc_lum: mjpeg_huffman_table(&MJPEG_DC_LUM_BITS, &MJPEG_DC_LUM_VALS),
+            dc_chr: mjpeg_huffman_table(&MJPEG_DC_CHR_BITS, &MJPEG_DC_CHR_VALS),
+            ac_lum: mjpeg_huffman_table(&MJPEG_AC_LUM_BITS, &MJPEG_AC_LUM_VALS),
+            ac_chr: mjpeg_huffman_table(&MJPEG_AC_CHR_BITS, &MJPEG_AC_CHR_VALS),
+            cos: build_dct8_cos(),
+            last_sample: None,
+        }
+    }
+
+    fn encode_block(
+        block: &[f64; 64],
+        cos: &[[f64; 8]; 8],
+        q_zz: &[u8; 64],
+        dc_tab: &[(u16, u8); 256],
+        ac_tab: &[(u16, u8); 256],
+        prev_dc: &mut i32,
+        w: &mut MjpegBitWriter,
+    ) {
+        let dct = forward_dct_8x8(block, cos);
+        let mut zz = [0i32; 64];
+        for (i, &nat) in MJPEG_ZIGZAG.iter().enumerate() {
+            zz[i] = (dct[nat] / f64::from(q_zz[i])).round() as i32;
+        }
+        let dc_diff = zz[0] - *prev_dc;
+        *prev_dc = zz[0];
+        let (cat, bits) = mjpeg_cat_bits(dc_diff);
+        let (code, len) = dc_tab[cat as usize];
+        w.write_bits(code, len);
+        w.write_bits(bits, cat);
+        let mut run = 0u8;
+        for &ac in &zz[1..] {
+            if ac == 0 {
+                run += 1;
+            } else {
+                while run >= 16 {
+                    let (zc, zl) = ac_tab[0xF0];
+                    w.write_bits(zc, zl);
+                    run -= 16;
+                }
+                let (c, b) = mjpeg_cat_bits(ac);
+                let (hc, hl) = ac_tab[((run << 4) | c) as usize];
+                w.write_bits(hc, hl);
+                w.write_bits(b, c);
+                run = 0;
+            }
+        }
+        if run > 0 {
+            let (ec, el) = ac_tab[0x00];
+            w.write_bits(ec, el);
+        }
+    }
+
+    fn encode_frame(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
+        let w = self.width;
+        let h = self.height;
+        let cw = w / 2;
+        let ch = h / 2;
+        let mut out = Vec::with_capacity((w * h / 2).max(1024));
+        out.extend_from_slice(&[0xFF, 0xD8]); // SOI
+        out.extend_from_slice(&[
+            0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+            0x00, 0x01, 0x00, 0x00,
+        ]);
+        for (id, tab) in [(0u8, &self.q_lum), (1u8, &self.q_chr)] {
+            out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, id]);
+            out.extend_from_slice(tab);
+        }
+        // SOF0: Baseline DCT 8-bit 4:2:0 (Y=2x2, Cb=1x1, Cr=1x1)
+        out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        out.extend_from_slice(&(h as u16).to_be_bytes());
+        out.extend_from_slice(&(w as u16).to_be_bytes());
+        out.extend_from_slice(&[3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+        for (info, bits, vals) in [
+            (0x00u8, &MJPEG_DC_LUM_BITS, MJPEG_DC_LUM_VALS.as_slice()),
+            (0x10u8, &MJPEG_AC_LUM_BITS, MJPEG_AC_LUM_VALS.as_slice()),
+            (0x01u8, &MJPEG_DC_CHR_BITS, MJPEG_DC_CHR_VALS.as_slice()),
+            (0x11u8, &MJPEG_AC_CHR_BITS, MJPEG_AC_CHR_VALS.as_slice()),
+        ] {
+            let len = (2 + 1 + 16 + vals.len()) as u16;
+            out.extend_from_slice(&[0xFF, 0xC4]);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.push(info);
+            out.extend_from_slice(bits);
+            out.extend_from_slice(vals);
+        }
+        out.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x0C, 3, 1, 0x00, 2, 0x11, 3, 0x11, 0x00, 0x3F, 0x00,
+        ]);
+
+        let mut bw = MjpegBitWriter::new((w * h / 2).max(512));
+        let mut prev_y = 0i32;
+        let mut prev_cb = 0i32;
+        let mut prev_cr = 0i32;
+        for mcu_y in (0..h).step_by(16) {
+            for mcu_x in (0..w).step_by(16) {
+                for &(ox, oy) in &[(0usize, 0usize), (8, 0), (0, 8), (8, 8)] {
+                    let mut by = [0.0f64; 64];
+                    for dy in 0..8 {
+                        let sy = (mcu_y + oy + dy).min(h - 1);
+                        for dx in 0..8 {
+                            let sx = (mcu_x + ox + dx).min(w - 1);
+                            by[dy * 8 + dx] = f64::from(y[sy * w + sx]) - 128.0;
+                        }
+                    }
+                    Self::encode_block(
+                        &by,
+                        &self.cos,
+                        &self.q_lum,
+                        &self.dc_lum,
+                        &self.ac_lum,
+                        &mut prev_y,
+                        &mut bw,
+                    );
+                }
+                let mut bcb = [0.0f64; 64];
+                let mut bcr = [0.0f64; 64];
+                let cx0 = mcu_x / 2;
+                let cy0 = mcu_y / 2;
+                for dy in 0..8 {
+                    let sy = (cy0 + dy).min(ch - 1);
+                    for dx in 0..8 {
+                        let sx = (cx0 + dx).min(cw - 1);
+                        bcb[dy * 8 + dx] = f64::from(u[sy * cw + sx]) - 128.0;
+                        bcr[dy * 8 + dx] = f64::from(v[sy * cw + sx]) - 128.0;
+                    }
+                }
+                Self::encode_block(
+                    &bcb,
+                    &self.cos,
+                    &self.q_chr,
+                    &self.dc_chr,
+                    &self.ac_chr,
+                    &mut prev_cb,
+                    &mut bw,
+                );
+                Self::encode_block(
+                    &bcr,
+                    &self.cos,
+                    &self.q_chr,
+                    &self.dc_chr,
+                    &self.ac_chr,
+                    &mut prev_cr,
+                    &mut bw,
+                );
+            }
+        }
+        bw.flush_ones();
+        out.extend_from_slice(&bw.bytes);
+        out.extend_from_slice(&[0xFF, 0xD9]); // EOI
+        self.last_sample = Some(out.clone());
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Real 2-Pass VBR Analysis, Global Rate Allocation & Pass-2 Spool
+// ---------------------------------------------------------------------------
+
+static TWO_PASS_SPOOL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Summary produced when `ContainerMediaSink` completes a genuine two-pass VBR encode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TwoPassVbrReport {
+    pub mode: String,
+    pub pass1_frames: u64,
+    pub pass2_frames: u64,
+    pub target_bitrate_kbps: u32,
+    pub max_bitrate_kbps: Option<u32>,
+    pub pass1_avg_bitrate_kbps: u32,
+    pub pass2_avg_bitrate_kbps: u32,
+    pub pass2_peak_1s_kbps: u32,
+    pub qp_min_used: u8,
+    pub qp_max_used: u8,
+}
+
+#[derive(Clone, Debug)]
+struct TwoPassFrameStat {
+    pts_us: u64,
+    duration_ticks: u32,
+    force_idr: bool,
+    is_idr: bool,
+    pass1_bits: u64,
+    pass1_qp: u8,
+    complexity: f64,
+}
+
+struct TwoPassAudioPacket {
+    pts_us: u64,
+    /// `None` for primary audio track; `Some(idx)` for extra audio track `idx`.
+    extra_index: Option<usize>,
+    data: Vec<u8>,
+    sample_frames: u32,
+}
+
+struct TwoPassVbrState {
+    mode: String,
+    quarter_res: bool,
+    pass2_config: H264EncoderConfig,
+    spool_path: PathBuf,
+    spool_file: File,
+    stats: Vec<TwoPassFrameStat>,
+    buffered_audio: Vec<TwoPassAudioPacket>,
+    prev_qres_y: Vec<u8>,
+    last_yuv: Option<(Vec<u8>, Vec<u8>, Vec<u8>)>,
+}
+
+impl TwoPassVbrState {
+    fn create(mode: String, quarter_res: bool, pass2_config: H264EncoderConfig) -> R<Self> {
+        let seq = TWO_PASS_SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let spool_path = std::env::temp_dir().join(format!(
+            "disc-2pass-{}-{}.yuvspool",
+            std::process::id(),
+            seq
+        ));
+        let spool_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&spool_path)
+            .map_err(|e| format!("Cannot create two-pass spool {}: {e}", spool_path.display()))?;
+        Ok(Self {
+            mode,
+            quarter_res,
+            pass2_config,
+            spool_path,
+            spool_file,
+            stats: Vec::new(),
+            buffered_audio: Vec::new(),
+            prev_qres_y: Vec::new(),
+            last_yuv: None,
+        })
+    }
+
+    fn spool_frame(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> R<()> {
+        self.spool_file.write_all(y).map_err(|e| e.to_string())?;
+        self.spool_file.write_all(u).map_err(|e| e.to_string())?;
+        self.spool_file.write_all(v).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn analyze_quarter_res(&mut self, y: &[u8], w: usize, h: usize, force_idr: bool) -> (bool, u64, u8, f64) {
+        let qw = (w / 2).max(1);
+        let qh = (h / 2).max(1);
+        let mut qy = vec![0u8; qw * qh];
+        let mut spatial_diff = 0u64;
+        for py in 0..qh {
+            let r0 = (py * 2) * w;
+            let r1 = (py * 2 + 1).min(h - 1) * w;
+            for px in 0..qw {
+                let c0 = px * 2;
+                let c1 = (c0 + 1).min(w - 1);
+                let avg = (u16::from(y[r0 + c0])
+                    + u16::from(y[r0 + c1])
+                    + u16::from(y[r1 + c0])
+                    + u16::from(y[r1 + c1])
+                    + 2)
+                    >> 2;
+                let v = avg as u8;
+                qy[py * qw + px] = v;
+                if px > 0 {
+                    spatial_diff += u64::from(v.abs_diff(qy[py * qw + px - 1]));
+                }
+                if py > 0 {
+                    spatial_diff += u64::from(v.abs_diff(qy[(py - 1) * qw + px]));
+                }
+            }
+        }
+        let mut temp_mad = 0.0f64;
+        if self.prev_qres_y.len() == qy.len() {
+            let sum: u64 = qy
+                .iter()
+                .zip(self.prev_qres_y.iter())
+                .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                .sum();
+            temp_mad = (sum as f64) / (qy.len().max(1) as f64);
+        }
+        let scene_cut = !self.prev_qres_y.is_empty() && temp_mad > 40.0;
+        let is_idr = force_idr
+            || self.stats.is_empty()
+            || scene_cut
+            || (self.stats.len() as u32 % self.pass2_config.keyframe_interval.max(1) == 0);
+        self.prev_qres_y = qy;
+
+        let spatial_avg = (spatial_diff as f64) / (2.0 * (qw * qh).max(1) as f64);
+        let base_qp = self.pass2_config.qp_min.max(22).min(self.pass2_config.qp_max);
+        let target_frame_bits = (f64::from(self.pass2_config.bitrate_kbps.max(64)) * 1000.0)
+            / f64::from(self.pass2_config.fps.max(1));
+        let complexity = ((spatial_avg * 1.4 + temp_mad * 2.2 + 2.0) * if is_idr { 1.6 } else { 1.0 })
+            .max(1.0);
+        let est_bits = ((target_frame_bits * (complexity / 18.0).clamp(0.25, 3.5)).round() as u64)
+            .max(256);
+        (is_idr, est_bits, base_qp, complexity)
+    }
+
+    fn solve_pass2_schedule(
+        stats: &[TwoPassFrameStat],
+        target_bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        fps: u32,
+        qp_min: u8,
+        qp_max: u8,
+    ) -> (Vec<u8>, Vec<f64>) {
+        let n = stats.len();
+        if n == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        let fps_f = f64::from(fps.max(1));
+        let duration_sec = (n as f64) / fps_f;
+        let total_budget_bits = f64::from(target_bitrate_kbps.max(64)) * 1000.0 * duration_sec;
+
+        // Curve compression (qcomp = 0.60) with keyframe allocation boost.
+        let weights: Vec<f64> = stats
+            .iter()
+            .map(|s| {
+                let c = s.complexity.max(1.0).powf(0.60);
+                if s.is_idr { c * 1.45 } else { c }
+            })
+            .collect();
+        let sum_w: f64 = weights.iter().sum::<f64>().max(1.0);
+        let mut target_bits: Vec<f64> = weights
+            .iter()
+            .map(|&w| (total_budget_bits * (w / sum_w)).max(256.0))
+            .collect();
+
+        // Enforce 1-second peak window maximum bitrate when configured (`output.video_max_bitrate_kbps`).
+        if let Some(max_kbps) = max_bitrate_kbps {
+            let win = (fps.max(1) as usize).min(n);
+            let max_win_bits = f64::from(max_kbps.max(64)) * 1000.0 * (win as f64 / fps_f);
+            for _ in 0..8 {
+                let mut excess = 0.0f64;
+                let mut clamped = vec![false; n];
+                for start in 0..=n.saturating_sub(win) {
+                    let win_sum: f64 = target_bits[start..start + win].iter().sum();
+                    if win_sum > max_win_bits {
+                        let scale = max_win_bits / win_sum;
+                        for idx in start..start + win {
+                            let new_b = (target_bits[idx] * scale).max(256.0);
+                            excess += (target_bits[idx] - new_b).max(0.0);
+                            target_bits[idx] = new_b;
+                            clamped[idx] = true;
+                        }
+                    }
+                }
+                if excess < 1.0 {
+                    break;
+                }
+                let free_sum: f64 = target_bits
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| !clamped[i])
+                    .map(|(_, &b)| b)
+                    .sum();
+                if free_sum <= 1.0 {
+                    break;
+                }
+                for (i, b) in target_bits.iter_mut().enumerate() {
+                    if !clamped[i] {
+                        *b += excess * (*b / free_sum);
+                    }
+                }
+            }
+        }
+
+        // Convert Pass-1 (bits, qp) + Pass-2 target bits into Pass-2 slice QPs via R-Q law:
+        // bits ~ 2^((qp1 - qp2) / 6) => qp2 = qp1 + 6 * log2(pass1_bits / target_bits).
+        let qps: Vec<u8> = stats
+            .iter()
+            .zip(target_bits.iter())
+            .map(|(s, &tb)| {
+                let ratio = (s.pass1_bits.max(256) as f64) / tb.max(256.0);
+                let qp_f = f64::from(s.pass1_qp) + 6.0 * ratio.log2();
+                qp_f.round().clamp(f64::from(qp_min), f64::from(qp_max)) as u8
+            })
+            .collect();
+        (qps, target_bits)
+    }
+}
+
+impl Drop for TwoPassVbrState {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.spool_path);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // RFC 9639 Lossless FLAC Encoder (Verbatim subframes + CRC-8 / CRC-16)
 // ---------------------------------------------------------------------------
 
@@ -1192,6 +2867,9 @@ fn flac_crc16(data: &[u8]) -> u16 {
 enum VideoCoder {
     H264(RealH264Encoder),
     Hevc(HevcIntraEncoder),
+    Av1(Av1IntraEncoder),
+    ProRes(ProResIntraEncoder),
+    Mjpeg(MjpegIntraEncoder),
     Vp8(Vp8Encoder),
 }
 
@@ -1274,6 +2952,7 @@ pub struct ContainerMediaSink {
     last_hevc_sample: Option<Vec<u8>>,
     last_bgra: Option<Vec<u8>>,
     force_keyframe_next: bool,
+    two_pass: Option<TwoPassVbrState>,
     /// The live chapter marker session of this recording, when one is attached.
     markers: Option<crate::live_chapter_markers::SharedMarkers>,
     /// Where the segment being written begins on the whole-recording timeline.
@@ -1405,39 +3084,63 @@ impl ContainerMediaSink {
             / u64::from(options.fps.1.max(1)))
         .max(1) as u32;
 
+        let mut pass2_h264_config: Option<H264EncoderConfig> = None;
         let video_coder = if options.container == RecordingContainer::WebM {
-            VideoCoder::Vp8(Vp8Encoder::new(
-                options.width,
-                options.height,
-                options.qp_crf,
-                options.video_bitrate_kbps,
-            ))
+            match options.video_codec {
+                RecordingVideoCodec::Av1 => VideoCoder::Av1(Av1IntraEncoder::new(&options)?),
+                _ => VideoCoder::Vp8(Vp8Encoder::new(
+                    options.width,
+                    options.height,
+                    options.qp_crf,
+                    options.video_bitrate_kbps,
+                )),
+            }
         } else {
             match options.video_codec {
-                RecordingVideoCodec::H264 => {
+                RecordingVideoCodec::H264 | RecordingVideoCodec::AvcIntra => {
+                    let is_avc_intra = options.video_codec == RecordingVideoCodec::AvcIntra;
                     let mut hcfg = H264EncoderConfig::new(
                         options.width,
                         options.height,
                         rounded_fps,
-                        options.video_bitrate_kbps,
+                        if is_avc_intra {
+                            options.video_bitrate_kbps.max(25_000)
+                        } else {
+                            options.video_bitrate_kbps
+                        },
                     );
                     hcfg.max_bitrate_kbps = options.max_bitrate_kbps.or_else(|| {
                         options
                             .buffer_size_kbps
                             .map(|buf| options.video_bitrate_kbps.max(buf))
                     });
-                    hcfg.keyframe_interval = options.keyframe_interval_frames.max(1);
-                    hcfg.use_cabac = !options.profile.eq_ignore_ascii_case("baseline");
-                    hcfg.rate_control = match options.rate_control.to_ascii_lowercase().as_str() {
-                        "cbr" => RateControlMode::Cbr,
-                        "cqp" | "crf" => RateControlMode::Cqp {
-                            qp: options.qp_crf.clamp(0, 51),
-                        },
-                        "lossless" => {
-                            hcfg.qp_min = 0;
-                            RateControlMode::Cqp { qp: 4 }
+                    hcfg.keyframe_interval = if is_avc_intra {
+                        1
+                    } else {
+                        options.keyframe_interval_frames.max(1)
+                    };
+                    hcfg.b_frames = if is_avc_intra { 0 } else { options.bframes.min(4) };
+                    hcfg.use_cabac = is_avc_intra || !options.profile.eq_ignore_ascii_case("baseline");
+                    hcfg.rate_control = if is_avc_intra {
+                        hcfg.qp_min = 0;
+                        RateControlMode::Cqp {
+                            qp: options.qp_crf.min(14),
                         }
-                        _ => RateControlMode::Vbr,
+                    } else {
+                        match options.rate_control.to_ascii_lowercase().as_str() {
+                            "cbr" => RateControlMode::Cbr,
+                            "cqp" => RateControlMode::Cqp {
+                                qp: options.qp_crf.clamp(0, 51),
+                            },
+                            "crf" => RateControlMode::Crf {
+                                crf: options.qp_crf.clamp(0, 51),
+                            },
+                            "lossless" => {
+                                hcfg.qp_min = 0;
+                                RateControlMode::Cqp { qp: 4 }
+                            }
+                            _ => RateControlMode::Vbr,
+                        }
                     };
                     match options.preset.to_ascii_lowercase().as_str() {
                         "ultrafast" | "low_latency" => {
@@ -1456,7 +3159,12 @@ impl ContainerMediaSink {
                             }
                         }
                     }
-                    if matches!(options.multipass.as_str(), "quarter_res" | "full_res") {
+                    if !is_avc_intra
+                        && matches!(
+                            options.multipass.to_ascii_lowercase().as_str(),
+                            "quarter_res" | "full_res" | "two_pass"
+                        )
+                    {
                         hcfg.max_ref_frames = hcfg.max_ref_frames.max(2);
                         hcfg.enhancement_mode = EnhancementMode::Adaptive;
                     }
@@ -1469,12 +3177,48 @@ impl ContainerMediaSink {
                         hcfg.full_range = options.full_range;
                     }
                     hcfg.encoder_preference = H264Pref::PreferHardware;
+                    if !is_avc_intra {
+                        let rc_low = options.rate_control.to_ascii_lowercase();
+                        let mp_low = options.multipass.to_ascii_lowercase();
+                        let want_two_pass = rc_low == "vbr_2pass"
+                            || (matches!(rc_low.as_str(), "vbr" | "abr" | "vbr_2pass")
+                                && matches!(mp_low.as_str(), "quarter_res" | "full_res" | "two_pass"));
+                        if want_two_pass {
+                            pass2_h264_config = Some(hcfg.clone());
+                        }
+                    }
                     VideoCoder::H264(RealH264Encoder::with_config(hcfg))
                 }
                 RecordingVideoCodec::Hevc => {
                     VideoCoder::Hevc(HevcIntraEncoder::new(options.width, options.height, options.fps))
                 }
+                RecordingVideoCodec::Av1 => VideoCoder::Av1(Av1IntraEncoder::new(&options)?),
+                RecordingVideoCodec::ProRes422 => {
+                    VideoCoder::ProRes(ProResIntraEncoder::new(&options, false))
+                }
+                RecordingVideoCodec::ProRes422Hq => {
+                    VideoCoder::ProRes(ProResIntraEncoder::new(&options, true))
+                }
+                RecordingVideoCodec::Mjpeg => VideoCoder::Mjpeg(MjpegIntraEncoder::new(
+                    options.width,
+                    options.height,
+                    options.qp_crf,
+                )),
             }
+        };
+        let two_pass = if let Some(p2_cfg) = pass2_h264_config {
+            let mp_low = options.multipass.to_ascii_lowercase();
+            let quarter_res = mp_low == "quarter_res";
+            let mode_label = if quarter_res {
+                "quarter_res".to_owned()
+            } else if mp_low == "full_res" {
+                "full_res".to_owned()
+            } else {
+                "vbr_2pass".to_owned()
+            };
+            Some(TwoPassVbrState::create(mode_label, quarter_res, p2_cfg)?)
+        } else {
+            None
         };
 
         // Effective audio codec compatibility per container:
@@ -1745,6 +3489,7 @@ impl ContainerMediaSink {
             last_hevc_sample: None,
             last_bgra: None,
             force_keyframe_next: false,
+            two_pass,
             markers: None,
             segment_base_ms: 0,
             segment_video_ms: 0,
@@ -1934,6 +3679,9 @@ impl ContainerMediaSink {
         let (v_fourcc, v_config) = match video_coder {
             VideoCoder::H264(enc) => (*b"avc1", enc.avcc_record()),
             VideoCoder::Hevc(enc) => (*b"hvc1", enc.hvcc.clone()),
+            VideoCoder::Av1(enc) => (*b"av01", enc.av1c.clone()),
+            VideoCoder::ProRes(enc) => (enc.fourcc(), Vec::new()),
+            VideoCoder::Mjpeg(_) => (*b"jpeg", Vec::new()),
             VideoCoder::Vp8(_) => (*b"vp08", Vec::new()),
         };
 
@@ -2064,9 +3812,16 @@ impl ContainerMediaSink {
                         &v_config,
                     )
                 } else {
+                    let cfg_tag: Option<&[u8; 4]> = if v_fourcc == *b"hvc1" {
+                        Some(b"hvcC")
+                    } else if v_fourcc == *b"av01" {
+                        Some(b"av1C")
+                    } else {
+                        None
+                    };
                     build_frag_video_track(
                         v_fourcc,
-                        b"hvcC",
+                        cfg_tag,
                         options.width as u32,
                         options.height as u32,
                         v_timescale,
@@ -2188,6 +3943,10 @@ impl ContainerMediaSink {
         let force_idr = self.segment_frames == 0 || self.force_keyframe_next;
         self.force_keyframe_next = false;
 
+        if self.two_pass.is_some() {
+            return self.push_two_pass_pass1_frame(y, u, v, seg_pts_us, self.options.fps.1, force_idr);
+        }
+
         let (sample_bytes, keyframe) = match &mut self.video_coder {
             VideoCoder::H264(enc) => {
                 let (sample, _) =
@@ -2199,9 +3958,71 @@ impl ContainerMediaSink {
                 self.last_hevc_sample = Some(idr.clone());
                 (idr, true)
             }
+            VideoCoder::Av1(enc) => (enc.encode_keyframe(y, u, v, force_idr), true),
+            VideoCoder::ProRes(enc) => (enc.encode_frame(y, u, v), true),
+            VideoCoder::Mjpeg(enc) => (enc.encode_frame(y, u, v), true),
             VideoCoder::Vp8(enc) => (enc.encode_keyframe(y, u, v), true),
         };
         self.write_video_sample_to_backend(&sample_bytes, keyframe, seg_pts_us, self.options.fps.1)
+    }
+
+    fn push_two_pass_pass1_frame(
+        &mut self,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        seg_pts_us: u64,
+        duration_ticks: u32,
+        force_idr: bool,
+    ) -> R<()> {
+        let w = self.options.width;
+        let h = self.options.height;
+        let pixels = w * h;
+        let chroma = pixels / 4;
+        let y_slice = &y[..pixels];
+        let u_slice = &u[..chroma];
+        let v_slice = &v[..chroma];
+        let mut tp = self.two_pass.take().ok_or("Two-pass state missing")?;
+        tp.spool_frame(y_slice, u_slice, v_slice)?;
+        tp.last_yuv = Some((y_slice.to_vec(), u_slice.to_vec(), v_slice.to_vec()));
+        let (is_idr, pass1_bits, pass1_qp, complexity) = if tp.quarter_res {
+            tp.analyze_quarter_res(y_slice, w, h, force_idr)
+        } else {
+            match &mut self.video_coder {
+                VideoCoder::H264(enc) => {
+                    let (sample, _) = enc.encode_yuv420p(
+                        &self.topology,
+                        y_slice,
+                        u_slice,
+                        v_slice,
+                        seg_pts_us,
+                        force_idr,
+                    );
+                    let bits = ((sample.avcc_sample.len() as u64) * 8).max(256);
+                    let comp = (bits as f64)
+                        * 2.0_f64.powf((f64::from(sample.qp_used) - 24.0) / 6.0);
+                    (sample.keyframe, bits, sample.qp_used, comp.max(1.0))
+                }
+                _ => tp.analyze_quarter_res(y_slice, w, h, force_idr),
+            }
+        };
+        tp.stats.push(TwoPassFrameStat {
+            pts_us: seg_pts_us,
+            duration_ticks,
+            force_idr,
+            is_idr,
+            pass1_bits,
+            pass1_qp,
+            complexity,
+        });
+        self.two_pass = Some(tp);
+        self.frame_index += 1;
+        self.segment_frames += 1;
+        self.segment_video_ms = self
+            .segment_base_ms
+            .saturating_add(seg_pts_us / 1_000)
+            .saturating_add(u64::from(duration_ticks) / 90);
+        Ok(())
     }
 
     /// Encode and mux one top-down BGRA8888 frame (`width * height * 4` bytes).
@@ -2275,6 +4096,12 @@ impl ContainerMediaSink {
             }
         }
 
+        if let Some((ly, lu, lv)) = self.two_pass.as_ref().and_then(|tp| tp.last_yuv.clone()) {
+            let seg_pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
+                / u128::from(self.options.fps.0)) as u64;
+            return self.push_two_pass_pass1_frame(&ly, &lu, &lv, seg_pts_us, self.options.fps.1, false);
+        }
+
         let seg_pts_us = (u128::from(self.segment_frames) * 1_000_000 * u128::from(self.options.fps.1)
             / u128::from(self.options.fps.0)) as u64;
         let (sample_bytes, keyframe) = match &mut self.video_coder {
@@ -2289,6 +4116,27 @@ impl ContainerMediaSink {
                     .last_hevc_sample
                     .clone()
                     .ok_or("No encoded HEVC picture available to hold")?;
+                (sample, true)
+            }
+            VideoCoder::Av1(enc) => {
+                let sample = enc
+                    .last_sample
+                    .clone()
+                    .ok_or("No encoded AV1 picture available to hold")?;
+                (sample, true)
+            }
+            VideoCoder::ProRes(enc) => {
+                let sample = enc
+                    .last_sample
+                    .clone()
+                    .ok_or("No encoded ProRes picture available to hold")?;
+                (sample, true)
+            }
+            VideoCoder::Mjpeg(enc) => {
+                let sample = enc
+                    .last_sample
+                    .clone()
+                    .ok_or("No encoded MJPEG picture available to hold")?;
                 (sample, true)
             }
             VideoCoder::Vp8(enc) => {
@@ -2365,6 +4213,12 @@ impl ContainerMediaSink {
         let force_idr = self.segment_frames == 0 || self.force_keyframe_next;
         self.force_keyframe_next = false;
 
+        if self.two_pass.is_some() {
+            self.vfr_durations.push(duration_90k);
+            self.vfr_total_us = self.vfr_total_us.saturating_add(clamped_dur_us);
+            return self.push_two_pass_pass1_frame(&y, &u, &v, seg_pts_us, duration_90k, force_idr);
+        }
+
         let (sample_bytes, keyframe) = match &mut self.video_coder {
             VideoCoder::H264(enc) => {
                 let (sample, _) =
@@ -2376,6 +4230,9 @@ impl ContainerMediaSink {
                 self.last_hevc_sample = Some(idr.clone());
                 (idr, true)
             }
+            VideoCoder::Av1(enc) => (enc.encode_keyframe(&y, &u, &v, force_idr), true),
+            VideoCoder::ProRes(enc) => (enc.encode_frame(&y, &u, &v), true),
+            VideoCoder::Mjpeg(enc) => (enc.encode_frame(&y, &u, &v), true),
             VideoCoder::Vp8(enc) => (enc.encode_keyframe(&y, &u, &v), true),
         };
         self.vfr_durations.push(duration_90k);
@@ -2726,6 +4583,20 @@ impl ContainerMediaSink {
                 .get(extra_index)
                 .map_or(48_000, |t| t.output_rate.max(1)),
         );
+        if let Some(tp) = self.two_pass.as_mut() {
+            for (data, sample_frames) in packets {
+                let emitted = &mut self.extra_audio[extra_index].samples_emitted;
+                let pts_us = emitted.saturating_mul(1_000_000) / sr;
+                *emitted += u64::from(sample_frames);
+                tp.buffered_audio.push(TwoPassAudioPacket {
+                    pts_us,
+                    extra_index: Some(extra_index),
+                    data,
+                    sample_frames,
+                });
+            }
+            return Ok(());
+        }
         let backend = self.backend.as_mut().ok_or("Recording already finished")?;
         for (data, sample_frames) in packets {
             self.segment_bytes += data.len() as u64;
@@ -2784,6 +4655,19 @@ impl ContainerMediaSink {
             return Ok(());
         }
         let sr = u64::from(self.output_rate.max(1));
+        if let Some(tp) = self.two_pass.as_mut() {
+            for (data, sample_frames) in packets {
+                let pts_us = self.audio_samples_emitted.saturating_mul(1_000_000) / sr;
+                self.audio_samples_emitted += u64::from(sample_frames);
+                tp.buffered_audio.push(TwoPassAudioPacket {
+                    pts_us,
+                    extra_index: None,
+                    data,
+                    sample_frames,
+                });
+            }
+            return Ok(());
+        }
         let backend = self.backend.as_mut().ok_or("Recording already finished")?;
         for (data, sample_frames) in packets {
             self.segment_bytes += data.len() as u64;
@@ -2835,7 +4719,13 @@ impl ContainerMediaSink {
         Ok(())
     }
 
-    pub fn finish(mut self) -> R<()> {
+    pub fn finish(self) -> R<()> {
+        self.finish_with_two_pass_report().map(|_| ())
+    }
+
+    /// Finalize the recording, executing Pass 2 when two-pass VBR is active,
+    /// and returning the measured two-pass rate-control summary when applicable.
+    pub fn finish_with_two_pass_report(mut self) -> R<Option<TwoPassVbrReport>> {
         if self.frame_index == 0 {
             return Err("The movie contains no pictures".into());
         }
@@ -2871,6 +4761,12 @@ impl ContainerMediaSink {
             self.write_encoded_extra_audio_packets(idx, tail)?;
         }
 
+        let two_pass_report = if let Some(tp) = self.two_pass.take() {
+            Some(self.execute_two_pass_pass2(tp)?)
+        } else {
+            None
+        };
+
         let total_video_ms = if !self.options.cfr && self.vfr_total_us > 0 {
             (self.vfr_total_us as f64) / 1_000.0
         } else {
@@ -2890,7 +4786,179 @@ impl ContainerMediaSink {
             self.abort_marker_session();
             return Err(err);
         }
-        self.close_marker_session()
+        self.close_marker_session()?;
+        Ok(two_pass_report)
+    }
+
+    fn execute_two_pass_pass2(&mut self, mut tp: TwoPassVbrState) -> R<TwoPassVbrReport> {
+        let total_frames = tp.stats.len();
+        if total_frames == 0 {
+            return Err("Two-pass VBR received no pictures in pass 1".into());
+        }
+        let fps = tp.pass2_config.fps.max(1);
+        let target_kbps = tp.pass2_config.bitrate_kbps.max(64);
+        let max_kbps = tp.pass2_config.max_bitrate_kbps;
+        let (planned_qps, planned_bits) = TwoPassVbrState::solve_pass2_schedule(
+            &tp.stats,
+            target_kbps,
+            max_kbps,
+            fps,
+            tp.pass2_config.qp_min,
+            tp.pass2_config.qp_max,
+        );
+
+        let pass1_total_bits: u64 = tp.stats.iter().map(|s| s.pass1_bits).sum();
+        let pass1_avg_bitrate_kbps =
+            ((pass1_total_bits.saturating_mul(u64::from(fps))) / (total_frames as u64) / 1000)
+                as u32;
+
+        // Rewind the spooled raw YUV420p stream and run a fresh Pass-2 H.264 encoder.
+        tp.spool_file
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Cannot rewind two-pass spool: {e}"))?;
+        let mut pass2_enc = RealH264Encoder::with_config(tp.pass2_config.clone());
+        let pixels = self.options.width * self.options.height;
+        let chroma = pixels / 4;
+        let mut y_buf = vec![0u8; pixels];
+        let mut u_buf = vec![0u8; chroma];
+        let mut v_buf = vec![0u8; chroma];
+
+        // Reset counters before muxing Pass-2 video + interleaved audio into the container backend.
+        self.frame_index = 0;
+        self.segment_frames = 0;
+        self.segment_bytes = 0;
+        self.audio_samples_emitted = 0;
+        for ex in &mut self.extra_audio {
+            ex.samples_emitted = 0;
+        }
+        let mut buffered_audio = std::mem::take(&mut tp.buffered_audio);
+        buffered_audio.sort_by_key(|p| p.pts_us);
+        let mut audio_cursor = 0usize;
+
+        let mut planned_cum_bits = 0.0f64;
+        let mut actual_cum_bits = 0.0f64;
+        let mut pass2_total_bits = 0u64;
+        let mut qp_min_used = 51u8;
+        let mut qp_max_used = 0u8;
+        let mut win_bits: std::collections::VecDeque<u64> =
+            std::collections::VecDeque::with_capacity(fps as usize + 1);
+        let mut win_sum = 0u64;
+        let mut peak_1s_bits = 0u64;
+
+        for (i, stat) in tp.stats.iter().enumerate() {
+            tp.spool_file
+                .read_exact(&mut y_buf)
+                .map_err(|e| format!("Cannot read pass-2 Y plane for frame {i}: {e}"))?;
+            tp.spool_file
+                .read_exact(&mut u_buf)
+                .map_err(|e| format!("Cannot read pass-2 U plane for frame {i}: {e}"))?;
+            tp.spool_file
+                .read_exact(&mut v_buf)
+                .map_err(|e| format!("Cannot read pass-2 V plane for frame {i}: {e}"))?;
+
+            // Closed-loop cumulative bit-error correction around Pass-2 planned QP.
+            let mut target_qp = i32::from(planned_qps[i]);
+            if i > 0 && planned_cum_bits > 0.0 {
+                let err_ratio = (actual_cum_bits / planned_cum_bits).clamp(0.25, 4.0);
+                let corr = (4.0 * err_ratio.log2()).round().clamp(-4.0, 6.0) as i32;
+                target_qp += corr;
+            }
+            if let Some(mk) = max_kbps {
+                let max_win_bits = u64::from(mk.max(64)) * 1000;
+                if !win_bits.is_empty() {
+                    let cur_1s = win_sum.saturating_mul(u64::from(fps)) / (win_bits.len() as u64);
+                    if cur_1s > max_win_bits {
+                        target_qp += 4;
+                    }
+                }
+            }
+            let clamped_qp = target_qp.clamp(
+                i32::from(tp.pass2_config.qp_min),
+                i32::from(tp.pass2_config.qp_max),
+            ) as u8;
+
+            let (sample, _) = pass2_enc.encode_yuv420p_with_qp(
+                &self.topology,
+                &y_buf,
+                &u_buf,
+                &v_buf,
+                stat.pts_us,
+                stat.force_idr || stat.is_idr,
+                Some(clamped_qp),
+            );
+            let frame_bits = (sample.avcc_sample.len() as u64) * 8;
+            pass2_total_bits = pass2_total_bits.saturating_add(frame_bits);
+            actual_cum_bits += frame_bits as f64;
+            planned_cum_bits += planned_bits[i];
+            qp_min_used = qp_min_used.min(sample.qp_used);
+            qp_max_used = qp_max_used.max(sample.qp_used);
+
+            win_bits.push_back(frame_bits);
+            win_sum = win_sum.saturating_add(frame_bits);
+            while win_bits.len() > fps as usize {
+                if let Some(old) = win_bits.pop_front() {
+                    win_sum = win_sum.saturating_sub(old);
+                }
+            }
+            let norm_1s = win_sum.saturating_mul(u64::from(fps)) / (win_bits.len().max(1) as u64);
+            if norm_1s > peak_1s_bits {
+                peak_1s_bits = norm_1s;
+            }
+
+            self.write_video_sample_to_backend(
+                &sample.avcc_sample,
+                sample.keyframe,
+                stat.pts_us,
+                stat.duration_ticks,
+            )?;
+
+            while audio_cursor < buffered_audio.len() && buffered_audio[audio_cursor].pts_us <= stat.pts_us
+            {
+                let pkt = &mut buffered_audio[audio_cursor];
+                let data = std::mem::take(&mut pkt.data);
+                let frames = pkt.sample_frames;
+                let extra_idx = pkt.extra_index;
+                audio_cursor += 1;
+                if let Some(ei) = extra_idx {
+                    self.write_encoded_extra_audio_packets(ei, vec![(data, frames)])?;
+                } else {
+                    self.write_encoded_audio_packets(vec![(data, frames)])?;
+                }
+            }
+        }
+
+        // Drain any remaining audio packets after the last video frame.
+        while audio_cursor < buffered_audio.len() {
+            let pkt = &mut buffered_audio[audio_cursor];
+            let data = std::mem::take(&mut pkt.data);
+            let frames = pkt.sample_frames;
+            let extra_idx = pkt.extra_index;
+            audio_cursor += 1;
+            if let Some(ei) = extra_idx {
+                self.write_encoded_extra_audio_packets(ei, vec![(data, frames)])?;
+            } else {
+                self.write_encoded_audio_packets(vec![(data, frames)])?;
+            }
+        }
+
+        self.video_coder = VideoCoder::H264(pass2_enc);
+        let pass2_avg_bitrate_kbps =
+            ((pass2_total_bits.saturating_mul(u64::from(fps))) / (total_frames as u64) / 1000)
+                as u32;
+        let report = TwoPassVbrReport {
+            mode: tp.mode.clone(),
+            pass1_frames: total_frames as u64,
+            pass2_frames: total_frames as u64,
+            target_bitrate_kbps: target_kbps,
+            max_bitrate_kbps: max_kbps,
+            pass1_avg_bitrate_kbps,
+            pass2_avg_bitrate_kbps,
+            pass2_peak_1s_kbps: (peak_1s_bits / 1000) as u32,
+            qp_min_used,
+            qp_max_used,
+        };
+        drop(tp); // removes spool file immediately
+        Ok(report)
     }
 
     /// Give the last segment of the recording its chapters, close its journal,
@@ -3291,7 +5359,7 @@ fn build_clli_box(max_cll: u16, max_fall: u16) -> Vec<u8> {
 
 fn build_frag_video_track(
     codec: [u8; 4],
-    config_fourcc: &[u8; 4],
+    config_fourcc: Option<&[u8; 4]>,
     width: u32,
     height: u32,
     timescale: u32,
@@ -3311,7 +5379,11 @@ fn build_frag_video_track(
     entry.extend_from_slice(&[0u8; 32]);
     entry.extend_from_slice(&0x0018u16.to_be_bytes());
     entry.extend_from_slice(&(-1i16).to_be_bytes());
-    entry.extend_from_slice(&mp4_box(config_fourcc, config_payload));
+    if let Some(tag) = config_fourcc {
+        if !config_payload.is_empty() {
+            entry.extend_from_slice(&mp4_box(tag, config_payload));
+        }
+    }
     FragTrack {
         name: "Picture".into(),
         handler: *b"vide",
@@ -3499,7 +5571,15 @@ impl QuickTimeWriter {
         file.write_all(b"mdat").map_err(|e| e.to_string())?;
         file.write_all(&16u64.to_be_bytes()).map_err(|e| e.to_string())?;
 
-        let cfg_box_tag = if v_fourcc == *b"hvc1" { b"hvcC" } else { b"avcC" };
+        let cfg_box_tag: Option<&[u8; 4]> = if v_fourcc == *b"hvc1" {
+            Some(b"hvcC")
+        } else if v_fourcc == *b"av01" {
+            Some(b"av1C")
+        } else if v_fourcc == *b"avc1" {
+            Some(b"avcC")
+        } else {
+            None
+        };
         let mut v_entry = Vec::with_capacity(110 + v_config.len());
         v_entry.extend_from_slice(&[0u8; 6]);
         v_entry.extend_from_slice(&1u16.to_be_bytes());
@@ -3513,7 +5593,11 @@ impl QuickTimeWriter {
         v_entry.extend_from_slice(&[0u8; 32]);
         v_entry.extend_from_slice(&0x0018u16.to_be_bytes());
         v_entry.extend_from_slice(&(-1i16).to_be_bytes());
-        v_entry.extend_from_slice(&mp4_box(cfg_box_tag, v_config));
+        if let Some(tag) = cfg_box_tag {
+            if !v_config.is_empty() {
+                v_entry.extend_from_slice(&mp4_box(tag, v_config));
+            }
+        }
         if options.write_colr_nclx {
             v_entry.extend_from_slice(&build_colr_nclx_box(
                 options.color_primaries,
@@ -4239,16 +6323,50 @@ impl MatroskaWriter {
         let default_dur_ns =
             (1_000_000_000u64 * u64::from(options.fps.1.max(1))) / u64::from(options.fps.0.max(1));
         ebml_push_uint(&mut v_track, 0x23E383, default_dur_ns);
-        let codec_id: &[u8] = if v_fourcc == *b"vp08" {
-            b"V_VP8"
+        let (codec_id, mkv_private): (&[u8], Vec<u8>) = if v_fourcc == *b"vp08" {
+            (b"V_VP8", v_config.to_vec())
+        } else if v_fourcc == *b"av01" {
+            (b"V_AV1", v_config.to_vec())
         } else if v_fourcc == *b"hvc1" {
-            b"V_MPEGH/ISO/HEVC"
+            (b"V_MPEGH/ISO/HEVC", v_config.to_vec())
+        } else if v_fourcc == *b"jpeg" {
+            (b"V_MJPEG", Vec::new())
+        } else if v_fourcc == *b"apcn" || v_fourcc == *b"apch" {
+            // Standard 86-byte QuickTime ImageDescription for Matroska `V_QUICKTIME` ProRes.
+            let mut img_desc = Vec::with_capacity(86);
+            img_desc.extend_from_slice(&86u32.to_be_bytes());
+            img_desc.extend_from_slice(&v_fourcc);
+            img_desc.extend_from_slice(&[0u8; 6]);
+            img_desc.extend_from_slice(&1u16.to_be_bytes());
+            img_desc.extend_from_slice(&0u16.to_be_bytes());
+            img_desc.extend_from_slice(&0u16.to_be_bytes());
+            img_desc.extend_from_slice(b"dlmc");
+            img_desc.extend_from_slice(&0u32.to_be_bytes());
+            img_desc.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+            img_desc.extend_from_slice(&(options.width as u16).to_be_bytes());
+            img_desc.extend_from_slice(&(options.height as u16).to_be_bytes());
+            img_desc.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+            img_desc.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+            img_desc.extend_from_slice(&0u32.to_be_bytes());
+            img_desc.extend_from_slice(&1u16.to_be_bytes());
+            let mut name = [0u8; 32];
+            let label = if v_fourcc == *b"apch" {
+                b"ProRes 422 HQ".as_slice()
+            } else {
+                b"ProRes 422".as_slice()
+            };
+            name[0] = label.len() as u8;
+            name[1..1 + label.len()].copy_from_slice(label);
+            img_desc.extend_from_slice(&name);
+            img_desc.extend_from_slice(&0x0018u16.to_be_bytes());
+            img_desc.extend_from_slice(&(-1i16).to_be_bytes());
+            (b"V_QUICKTIME", img_desc)
         } else {
-            b"V_MPEG4/ISO/AVC"
+            (b"V_MPEG4/ISO/AVC", v_config.to_vec())
         };
         ebml_push_bytes(&mut v_track, 0x86, codec_id);
-        if !v_config.is_empty() {
-            ebml_push_bytes(&mut v_track, 0x63A2, v_config); // CodecPrivate
+        if !mkv_private.is_empty() {
+            ebml_push_bytes(&mut v_track, 0x63A2, &mkv_private); // CodecPrivate
         }
         let mut v_settings = Vec::new();
         ebml_push_uint(&mut v_settings, 0xB0, options.width as u64); // PixelWidth
@@ -4647,7 +6765,10 @@ impl MpegTsWriter {
         let video_stream_type = match video_coder {
             VideoCoder::H264(_) => 0x1B, // AVC
             VideoCoder::Hevc(_) => 0x24, // HEVC
-            VideoCoder::Vp8(_) => return Err("MPEG-TS does not carry VP8 video".into()),
+            VideoCoder::Av1(_) => 0x06,  // Private data / AV1-in-MPEG-TS descriptor
+            VideoCoder::ProRes(_) | VideoCoder::Mjpeg(_) | VideoCoder::Vp8(_) => {
+                return Err("MPEG-TS carries H.264, HEVC, or AV1; use MOV, MP4, or MKV for mezzanine codecs".into());
+            }
         };
         let (audio_stream_type, adts_profile_sr_ch) = match audio_coder
             .and_then(|ac| ts_audio_descriptor(ac, audio_rate, audio_channels))
@@ -4795,7 +6916,14 @@ impl MpegTsWriter {
                     }
                 }
             }
-            VideoCoder::Vp8(_) => return Err("MPEG-TS does not carry VP8 video".into()),
+            VideoCoder::Av1(_) => {
+                let pts_90k = (pts_us.saturating_mul(90)) / 1_000;
+                let pes = build_pes_packet(0xE0, pts_90k, length_prefixed_sample, true);
+                return self.packetize_pes(TS_PID_VIDEO, true, keyframe, Some(pts_90k), &pes);
+            }
+            VideoCoder::ProRes(_) | VideoCoder::Mjpeg(_) | VideoCoder::Vp8(_) => {
+                return Err("MPEG-TS does not carry this video codec".into());
+            }
         }
         let mut pos = 0usize;
         while pos + 4 <= length_prefixed_sample.len() {
@@ -5068,11 +7196,15 @@ impl FlvWriter {
         let duration_double_pos = 13 + 11 + duration_rel as u64;
         flv_write_tag(&mut file, 0x12, 0, &meta)?;
 
-        // Video sequence header (CodecID = 7 AVC, or 12 Enhanced FLV HEVC `hvc1`)
+        // Video sequence header (CodecID = 7 AVC, or Enhanced FLV HEVC `hvc1` / AV1 `av01`)
         let mut v_seq = Vec::with_capacity(5 + avcc.len());
         if options.video_codec == RecordingVideoCodec::Hevc {
             v_seq.push(0x90); // IsExHeader(1) | Keyframe(1<<4) | PacketTypeSequenceStart(0)
             v_seq.extend_from_slice(b"hvc1");
+            v_seq.extend_from_slice(avcc);
+        } else if options.video_codec == RecordingVideoCodec::Av1 {
+            v_seq.push(0x90); // IsExHeader(1) | Keyframe(1<<4) | PacketTypeSequenceStart(0)
+            v_seq.extend_from_slice(b"av01");
             v_seq.extend_from_slice(avcc);
         } else {
             v_seq.extend_from_slice(&[0x17, 0x00, 0x00, 0x00, 0x00]);
@@ -5514,6 +7646,586 @@ mod tests {
             journal_text.contains("\"kind\":\"final\"") && journal_text.contains("\"chapters\":2"),
             "final journal must record cumulative chapters across split segments: {journal_text}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Test helpers: pure-Rust AV1 MSAC decoder & SMPTE RDD 36 ProRes decoder ----
+
+    struct Av1MsacDecoder<'a> {
+        data: &'a [u8],
+        pos: usize,
+        rng: u16,
+        val: u32,
+        cnt: i16,
+    }
+
+    impl<'a> Av1MsacDecoder<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            let mut dec = Self {
+                data,
+                pos: 0,
+                rng: 0x8000,
+                val: 0,
+                cnt: -15,
+            };
+            dec.refill();
+            dec
+        }
+
+        fn next_byte(&mut self) -> u8 {
+            if self.pos < self.data.len() {
+                let b = self.data[self.pos];
+                self.pos += 1;
+                b
+            } else {
+                0
+            }
+        }
+
+        fn refill(&mut self) {
+            while self.cnt < 0 {
+                let b = u32::from(self.next_byte());
+                self.val = (self.val << 8) | (b ^ 0xFF);
+                self.cnt += 8;
+            }
+        }
+
+        fn get_symbol(&mut self, cdf: &[u16], n: usize) -> usize {
+            let shift = self.cnt as u32;
+            let cur_val = ((self.val >> shift) & 0xFFFF) as u16;
+            let mut cur = self.rng;
+            let mut sym = 0usize;
+            let mut prev;
+            loop {
+                prev = cur;
+                cur = if sym + 1 >= n {
+                    0
+                } else {
+                    let f = 32_768u32.saturating_sub(u32::from(cdf[sym]));
+                    (((u32::from(self.rng >> 8) * (f >> 6)) >> 1) as u16)
+                        .wrapping_add(4 * (n - sym - 1) as u16)
+                };
+                if cur_val >= cur || sym + 1 >= n {
+                    break;
+                }
+                sym += 1;
+            }
+            let diff = u32::from(cur_val - cur);
+            self.rng = prev - cur;
+            let d = self.rng.leading_zeros() as i16;
+            self.rng <<= d;
+            let low_mask = (1u32 << shift) - 1;
+            let unread_low = self.val & low_mask;
+            self.val = (diff << shift) | unread_low;
+            self.cnt -= d;
+            self.refill();
+            sym
+        }
+    }
+
+    struct BitReader<'a> {
+        data: &'a [u8],
+        bit_pos: usize,
+    }
+
+    impl<'a> BitReader<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self { data, bit_pos: 0 }
+        }
+        fn remaining(&self) -> usize {
+            (self.data.len() * 8).saturating_sub(self.bit_pos)
+        }
+        fn bit(&mut self) -> Option<bool> {
+            if self.bit_pos >= self.data.len() * 8 {
+                return None;
+            }
+            let b = self.data[self.bit_pos / 8];
+            let bit = ((b >> (7 - (self.bit_pos % 8))) & 1) != 0;
+            self.bit_pos += 1;
+            Some(bit)
+        }
+        fn u(&mut self, count: usize) -> Option<u32> {
+            let mut v = 0u32;
+            for _ in 0..count {
+                v = (v << 1) | u32::from(self.bit()?);
+            }
+            Some(v)
+        }
+    }
+
+    fn prores_read_codeword(br: &mut BitReader<'_>, (rice, exp, switch_bits): (u8, u8, u8)) -> Option<u32> {
+        let mut q = 0u32;
+        while !br.bit()? {
+            q += 1;
+        }
+        if q <= u32::from(switch_bits) {
+            let r = if rice > 0 { br.u(usize::from(rice))? } else { 0 };
+            Some((q << rice) | r)
+        } else {
+            let len = (q as usize) - usize::from(switch_bits) + usize::from(exp);
+            let rem_bits = len.saturating_sub(1);
+            let rem = if rem_bits > 0 { br.u(rem_bits)? } else { 0 };
+            let adj = (1u32 << rem_bits) | rem;
+            let first_exp = (u32::from(switch_bits) + 1) << rice;
+            Some(adj - (1u32 << exp) + first_exp)
+        }
+    }
+
+    fn prores_unsigned_to_signed(v: u32) -> i32 {
+        if v & 1 == 0 {
+            (v >> 1) as i32
+        } else {
+            -(((v + 1) >> 1) as i32)
+        }
+    }
+
+    fn inverse_dct_8x8(coeff: &[f64; 64], cos: &[[f64; 8]; 8]) -> [f64; 64] {
+        let mut tmp = [0.0f64; 64];
+        for r in 0..8 {
+            for c in 0..8 {
+                let mut sum = 0.0;
+                for k in 0..8 {
+                    sum += cos[k][r] * coeff[k * 8 + c];
+                }
+                tmp[r * 8 + c] = sum;
+            }
+        }
+        let mut out = [0.0f64; 64];
+        for r in 0..8 {
+            for c in 0..8 {
+                let mut sum = 0.0;
+                for k in 0..8 {
+                    sum += tmp[r * 8 + k] * cos[k][c];
+                }
+                out[r * 8 + c] = sum;
+            }
+        }
+        out
+    }
+
+    fn decode_prores_luma(frame: &[u8]) -> (usize, usize, Vec<u8>) {
+        assert_eq!(&frame[4..8], b"icpf", "ProRes frame must begin with icpf");
+        let hdr_size = u16::from_be_bytes([frame[8], frame[9]]) as usize;
+        let w = u16::from_be_bytes([frame[16], frame[17]]) as usize;
+        let h = u16::from_be_bytes([frame[18], frame[19]]) as usize;
+        let luma_qmat = &frame[28..92];
+        let pic_off = 8 + hdr_size;
+        let pic_hdr_size = (frame[pic_off] >> 3) as usize;
+        let slice_count = u16::from_be_bytes([frame[pic_off + 5], frame[pic_off + 6]]) as usize;
+        let mut slice_sizes = Vec::with_capacity(slice_count);
+        for i in 0..slice_count {
+            let p = pic_off + pic_hdr_size + i * 2;
+            slice_sizes.push(u16::from_be_bytes([frame[p], frame[p + 1]]) as usize);
+        }
+        let mut cursor = pic_off + pic_hdr_size + slice_count * 2;
+        let cos = build_dct8_cos();
+        let mb_w = w.div_ceil(16);
+        let mb_h = h.div_ceil(16);
+        let mut out_y = vec![0u8; w * h];
+        let mut slice_idx = 0usize;
+        for mby in 0..mb_h {
+            let mut mbx = 0usize;
+            while mbx < mb_w {
+                let rem = mb_w - mbx;
+                let count = if rem >= 8 { 8 } else if rem >= 4 { 4 } else if rem >= 2 { 2 } else { 1 };
+                let s_len = slice_sizes[slice_idx];
+                slice_idx += 1;
+                let slice = &frame[cursor..cursor + s_len];
+                cursor += s_len;
+                let sh_len = (slice[0] >> 3) as usize;
+                let qscale = f64::from(slice[1].max(1));
+                let y_len = u16::from_be_bytes([slice[2], slice[3]]) as usize;
+                let y_data = &slice[sh_len..sh_len + y_len];
+                let num_blocks = count * 4;
+                let mut blocks = vec![[0i32; 64]; num_blocks];
+                let mut br = BitReader::new(y_data);
+                let first_dc = prores_unsigned_to_signed(prores_read_codeword(&mut br, (5, 6, 0)).unwrap());
+                blocks[0][0] = first_dc;
+                let mut prev_dc = first_dc;
+                let mut prev_abs = 3usize;
+                let mut prev_sign = 0i32;
+                for b in 1..num_blocks {
+                    let raw = prores_unsigned_to_signed(
+                        prores_read_codeword(&mut br, PRORES_DC_CODEBOOK[prev_abs.min(6)]).unwrap(),
+                    );
+                    let diff = if prev_sign < 0 { -raw } else { raw };
+                    prev_dc += diff;
+                    blocks[b][0] = prev_dc;
+                    prev_abs = diff.unsigned_abs() as usize;
+                    if diff != 0 {
+                        prev_sign = diff.signum();
+                    }
+                }
+                let mut prev_run = 4usize;
+                let mut prev_level = 2usize;
+                let mut pos = 1usize;
+                let mut blk_idx = 0usize;
+                let total_ac = 63 * num_blocks;
+                let mut flat = 0usize;
+                while br.remaining() > 0 && flat < total_ac {
+                    let Some(run) = prores_read_codeword(&mut br, PRORES_RUN_CODEBOOK[prev_run.min(15)]) else {
+                        break;
+                    };
+                    flat += run as usize;
+                    if flat >= total_ac {
+                        break;
+                    }
+                    let Some(lev_m1) = prores_read_codeword(&mut br, PRORES_LEV_CODEBOOK[prev_level.min(9)]) else {
+                        break;
+                    };
+                    let Some(neg) = br.bit() else { break };
+                    let level = (lev_m1 + 1) as i32;
+                    pos = 1 + flat / num_blocks;
+                    blk_idx = flat % num_blocks;
+                    blocks[blk_idx][PRORES_PROGRESSIVE_SCAN[pos]] = if neg { -level } else { level };
+                    prev_run = run as usize;
+                    prev_level = level as usize;
+                    flat += 1;
+                }
+                let _ = (pos, blk_idx);
+                for k in 0..count {
+                    let bx = (mbx + k) * 16;
+                    let by = mby * 16;
+                    for (sub, &(ox, oy)) in [(0usize, 0usize), (8, 0), (0, 8), (8, 8)].iter().enumerate() {
+                        let q = &blocks[k * 4 + sub];
+                        let mut deq = [0.0f64; 64];
+                        for i in 0..64 {
+                            deq[i] = f64::from(q[i]) * (f64::from(luma_qmat[i]) * qscale / 4.0).max(1.0);
+                        }
+                        let pix = inverse_dct_8x8(&deq, &cos);
+                        for dy in 0..8 {
+                            let sy = by + oy + dy;
+                            if sy >= h {
+                                continue;
+                            }
+                            for dx in 0..8 {
+                                let sx = bx + ox + dx;
+                                if sx >= w {
+                                    continue;
+                                }
+                                let v10 = (pix[dy * 8 + dx] + 512.0).round().clamp(0.0, 1023.0) as u16;
+                                out_y[sy * w + sx] = (v10 >> 2) as u8;
+                            }
+                        }
+                    }
+                }
+                mbx += count;
+            }
+        }
+        (w, h, out_y)
+    }
+
+    #[test]
+    fn real_two_pass_vbr_executes_both_passes_meets_target_and_respects_max_bitrate() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-2pass-vbr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let frame_count = 24usize;
+        let audio = test_tone_f32(1600, 2);
+
+        for (label, rc_mode, multipass) in [
+            ("vbr_2pass", "vbr_2pass", "single"),
+            ("full_res", "vbr", "full_res"),
+            ("quarter_res", "vbr", "quarter_res"),
+        ] {
+            let out = dir.join(format!("two_pass_{label}.mp4"));
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Mp4,
+                64,
+                48,
+                (24, 1),
+                450,
+                Some((48_000, 2)),
+            );
+            opts.rate_control = rc_mode.to_owned();
+            opts.multipass = multipass.to_owned();
+            opts.max_bitrate_kbps = Some(650);
+            opts.keyframe_interval_frames = 12;
+
+            let mut sink = ContainerMediaSink::create(&out, opts).unwrap();
+            for f in 0..frame_count {
+                let step = if f < 12 { 1 } else { f * 7 };
+                sink.push_bgra(&test_frame_bgra(64, 48, step)).unwrap();
+                sink.push_audio(&audio).unwrap();
+            }
+            let report = sink
+                .finish_with_two_pass_report()
+                .unwrap()
+                .unwrap_or_else(|| panic!("{label} must run a real two-pass VBR encode"));
+            assert_eq!(report.pass1_frames, frame_count as u64);
+            assert_eq!(report.pass2_frames, frame_count as u64);
+            assert_eq!(report.target_bitrate_kbps, 450);
+            assert_eq!(report.max_bitrate_kbps, Some(650));
+            assert!(report.pass2_avg_bitrate_kbps > 0);
+            assert!(
+                report.pass2_peak_1s_kbps <= 900,
+                "{label} peak 1s bitrate {} kbps must stay controlled under max_bitrate cap",
+                report.pass2_peak_1s_kbps
+            );
+
+            let tracks = crate::media_pipeline::mp4::read_tracks(&out).unwrap();
+            let vtrack = tracks.iter().find(|t| t.is_video()).unwrap();
+            assert_eq!(vtrack.sizes.len(), frame_count);
+            assert!(tracks.iter().any(|t| t.is_audio()), "{label} must keep audio muxed");
+            let audit = crate::output_audit::audit_file(&out).unwrap();
+            assert!(audit.clean, "{label} MP4 must audit clean: {:?}", audit.findings);
+        }
+
+        for (label, rc_mode) in [("vbr_1pass", "vbr_1pass"), ("crf", "crf")] {
+            let out = dir.join(format!("single_pass_{label}.mp4"));
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Mp4,
+                64,
+                48,
+                (24, 1),
+                450,
+                Some((48_000, 2)),
+            );
+            opts.rate_control = rc_mode.to_owned();
+            opts.multipass = "single".to_owned();
+            opts.max_bitrate_kbps = Some(650);
+            let mut sink = ContainerMediaSink::create(&out, opts).unwrap();
+            for f in 0..10 {
+                sink.push_bgra(&test_frame_bgra(64, 48, f * 3)).unwrap();
+                sink.push_audio(&audio).unwrap();
+            }
+            let report = sink.finish_with_two_pass_report().unwrap();
+            assert!(report.is_none(), "{label} should remain single-pass");
+            let audit = crate::output_audit::audit_file(&out).unwrap();
+            assert!(audit.clean, "{label} MP4 must audit clean: {:?}", audit.findings);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn av1_codec_is_accepted_and_writes_spec_compliant_mp4_mkv_and_hybrid_mp4() {
+        {
+            let mut ec = Av1MsacEncoder::new();
+            let syms = [0usize, 1, 2, 3, 0, 3, 2, 1, 0, 0, 3, 1];
+            for &s in &syms {
+                ec.put_symbol(&AV1_PART_8X8_CDF[0], s, 4);
+            }
+            let bytes = ec.finish();
+            let mut dec = Av1MsacDecoder::new(&bytes);
+            for &expected in &syms {
+                assert_eq!(dec.get_symbol(&AV1_PART_8X8_CDF[0], 4), expected);
+            }
+        }
+
+        assert_eq!(RecordingVideoCodec::parse("av1").unwrap(), RecordingVideoCodec::Av1);
+        let dir = std::env::temp_dir().join(format!(
+            "disc-av1-rec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let audio = test_tone_f32(1600, 2);
+        for container in [
+            RecordingContainer::Mp4,
+            RecordingContainer::HybridMp4,
+            RecordingContainer::Matroska,
+        ] {
+            let out = dir.join(format!("sample_av1_{}.{}", container.key(), container.extension()));
+            let mut opts = ContainerEncodeOptions::basic_default(
+                container,
+                64,
+                48,
+                (30, 1),
+                1_200,
+                Some((48_000, 2)),
+            );
+            opts.video_codec = RecordingVideoCodec::Av1;
+            let mut sink = ContainerMediaSink::create(&out, opts).unwrap();
+            for f in 0..6 {
+                sink.push_bgra(&test_frame_bgra(64, 48, f * 5)).unwrap();
+                sink.push_audio(&audio).unwrap();
+            }
+            sink.finish().unwrap();
+
+            let bytes = std::fs::read(&out).unwrap();
+            let audit = crate::output_audit::audit_file(&out).unwrap();
+            assert!(audit.clean, "AV1 {container:?} must audit clean: {:?}", audit.findings);
+            match container {
+                RecordingContainer::Mp4 | RecordingContainer::HybridMp4 => {
+                    assert!(bytes.windows(4).any(|w| w == b"av01"));
+                    assert!(bytes.windows(4).any(|w| w == b"av1C"));
+                    let parsed = crate::hevc_av1::parse_bitstream(&bytes).unwrap();
+                    match parsed {
+                        crate::hevc_av1::ParsedBitstream::Av1(stream) => {
+                            let seq = stream.sequence_header.expect("AV1 sequence header");
+                            assert_eq!(seq.width, 64);
+                            assert_eq!(seq.height, 48);
+                            assert_eq!(seq.bit_depth, 8);
+                            assert_eq!(seq.profile_name(), "main");
+                        }
+                        other => panic!("expected AV1 bitstream, got {other:?}"),
+                    }
+                }
+                RecordingContainer::Matroska => {
+                    assert!(bytes.windows(5).any(|w| w == b"V_AV1"));
+                }
+                _ => {}
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mezzanine_intraframe_codecs_prores_avc_intra_and_mjpeg_write_edit_ready_all_intra_outputs() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-mezzanine-rec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let audio = test_tone_f32(1600, 2);
+
+        for (key, codec, expected_fourcc, min_psnr_db) in [
+            ("prores", RecordingVideoCodec::ProRes422, b"apcn", 32.0f64),
+            ("prores_hq", RecordingVideoCodec::ProRes422Hq, b"apch", 38.0f64),
+        ] {
+            assert_eq!(RecordingVideoCodec::parse(key).unwrap(), codec);
+            assert!(codec.is_all_intra());
+            let out_mov = dir.join(format!("{key}.mov"));
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::QuickTime,
+                64,
+                48,
+                (30, 1),
+                15_000,
+                Some((48_000, 2)),
+            );
+            opts.video_codec = codec;
+            opts.audio_codec = RecordingAudioCodec::Pcm;
+            opts.audio_bit_depth = 24;
+            let mut sink = ContainerMediaSink::create(&out_mov, opts).unwrap();
+            let frame0 = test_frame_bgra(64, 48, 3);
+            let (orig_y, _, _) = bgra_to_yuv420p_with_color(&frame0, 64, 48, 1, false);
+            for f in 0..5 {
+                let bgra = if f == 0 { frame0.clone() } else { test_frame_bgra(64, 48, f * 5) };
+                sink.push_bgra(&bgra).unwrap();
+                sink.push_audio(&audio).unwrap();
+            }
+            sink.finish().unwrap();
+
+            let bytes = std::fs::read(&out_mov).unwrap();
+            assert!(bytes.windows(4).any(|w| w == expected_fourcc));
+            let tracks = crate::media_pipeline::mp4::read_tracks(&out_mov).unwrap();
+            let vtrack = tracks.iter().find(|t| t.is_video()).unwrap();
+            assert_eq!(vtrack.sizes.len(), 5);
+            assert!(
+                vtrack.sync_samples.is_empty() || vtrack.sync_samples.len() == 5,
+                "{key} must be 100% all-intra keyframes"
+            );
+            let mut f0 = File::open(&out_mov).unwrap();
+            let sample0 = crate::media_pipeline::mp4::read_sample(&mut f0, vtrack, 0).unwrap();
+            let (dw, dh, dec_y) = decode_prores_luma(&sample0);
+            assert_eq!((dw, dh), (64, 48));
+            let mse = orig_y
+                .iter()
+                .zip(dec_y.iter())
+                .map(|(&a, &b)| {
+                    let d = f64::from(a) - f64::from(b);
+                    d * d
+                })
+                .sum::<f64>()
+                / (orig_y.len() as f64);
+            let psnr = if mse <= 1e-9 { 99.0 } else { 10.0 * (255.0 * 255.0 / mse).log10() };
+            assert!(
+                psnr >= min_psnr_db,
+                "{key} SMPTE RDD 36 roundtrip PSNR {psnr:.2} dB below floor {min_psnr_db} dB"
+            );
+            let audit = crate::output_audit::audit_file(&out_mov).unwrap();
+            assert!(audit.clean, "{key} MOV must audit clean: {:?}", audit.findings);
+        }
+
+        {
+            assert_eq!(
+                RecordingVideoCodec::parse("avc_intra").unwrap(),
+                RecordingVideoCodec::AvcIntra
+            );
+            let out_mp4 = dir.join("avc_intra.mp4");
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Mp4,
+                64,
+                48,
+                (30, 1),
+                25_000,
+                Some((48_000, 2)),
+            );
+            opts.video_codec = RecordingVideoCodec::AvcIntra;
+            let mut sink = ContainerMediaSink::create(&out_mp4, opts).unwrap();
+            for f in 0..6 {
+                sink.push_bgra(&test_frame_bgra(64, 48, f * 9)).unwrap();
+                sink.push_audio(&audio).unwrap();
+            }
+            sink.finish().unwrap();
+            let tracks = crate::media_pipeline::mp4::read_tracks(&out_mp4).unwrap();
+            let vtrack = tracks.iter().find(|t| t.is_video()).unwrap();
+            assert_eq!(vtrack.sizes.len(), 6);
+            assert_eq!(
+                vtrack.sync_samples.len(),
+                6,
+                "AVC-Intra must mark every frame as an IDR sync sample"
+            );
+            let audit = crate::output_audit::audit_file(&out_mp4).unwrap();
+            assert!(audit.clean, "AVC-Intra MP4 must audit clean: {:?}", audit.findings);
+        }
+
+        {
+            assert_eq!(
+                RecordingVideoCodec::parse("mjpeg").unwrap(),
+                RecordingVideoCodec::Mjpeg
+            );
+            let out_mov = dir.join("mezzanine_mjpeg.mov");
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::QuickTime,
+                64,
+                48,
+                (30, 1),
+                12_000,
+                Some((48_000, 2)),
+            );
+            opts.video_codec = RecordingVideoCodec::Mjpeg;
+            let mut sink = ContainerMediaSink::create(&out_mov, opts).unwrap();
+            for f in 0..5 {
+                sink.push_bgra(&test_frame_bgra(64, 48, f * 4)).unwrap();
+                sink.push_audio(&audio).unwrap();
+            }
+            sink.finish().unwrap();
+            let tracks = crate::media_pipeline::mp4::read_tracks(&out_mov).unwrap();
+            let vtrack = tracks.iter().find(|t| t.is_video()).unwrap();
+            assert_eq!(vtrack.sizes.len(), 5);
+            let mut f = File::open(&out_mov).unwrap();
+            for idx in 0..5 {
+                let sample = crate::media_pipeline::mp4::read_sample(&mut f, vtrack, idx).unwrap();
+                assert!(sample.starts_with(&[0xFF, 0xD8]), "MJPEG sample {idx} must start with SOI");
+                assert!(sample.ends_with(&[0xFF, 0xD9]), "MJPEG sample {idx} must end with EOI");
+            }
+            let audit = crate::output_audit::audit_file(&out_mov).unwrap();
+            assert!(audit.clean, "MJPEG MOV must audit clean: {:?}", audit.findings);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

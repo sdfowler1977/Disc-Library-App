@@ -709,6 +709,7 @@ pub fn cli(a: &[String]) -> R<String> {
      Ok(text)
  }
  "--hevc-av1-inspect"=>crate::engine_cli::hevc_av1_inspect(&a[2..]),
+ "--radio-capture"=>crate::stream_ingest::cli_radio_capture(&a),
  "--audio-master-check"=>crate::engine_cli::audio_master_check(&a[2..]),
  "--batch-queue-status"=>crate::engine_cli::batch_queue_status(&a[2..]),
  "--scene-qc-summary"=>crate::engine_cli::scene_qc_summary(&a[2..]),

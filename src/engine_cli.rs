@@ -5364,7 +5364,7 @@ fn operation_defaults_inner(
         }
     }
     if name == "capture_studio_widgets" {
-        crate::dazzle_capture_studio_widgets::validate_persisted_document(&Value::Object(
+        crate::capture_studio_widgets::validate_persisted_document(&Value::Object(
             values.clone(),
         ))?;
     }
@@ -6275,7 +6275,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
-        "capture_studio_widgets" => dazzle_capture_studio_widgets::operation(&x),
+        "capture_studio_widgets" => capture_studio_widgets::operation(&x),
         "layout_scaling" => {
             let (resolved, monitors) = live_layout_context(&x, input)?;
             if monitors.is_empty() {
@@ -7370,7 +7370,7 @@ fn persist_widget_state(
         .get("state")
         .ok_or_else(|| "the widget operation returned no state".to_owned())?;
     let wrapped = serde_json::json!({"state": state});
-    crate::dazzle_capture_studio_widgets::validate_persisted_document(&wrapped)?;
+    crate::capture_studio_widgets::validate_persisted_document(&wrapped)?;
     // If the widget operation explicitly executed a `mode_set` command,
     // propagate the new product mode to `capture.mode` in `studio.json` and
     // `adv.capture_mode` in `settings` so CLI, `--serve`, and GUI stay unified.
@@ -7418,8 +7418,8 @@ pub(crate) fn persist_capture_studio_result(result: &Value) -> R<()> {
 /// returning built-in defaults only when no override has been saved, and
 /// failing explicitly if saved state is corrupt.
 pub(crate) fn load_capture_studio_widgets() -> R<(
-    crate::dazzle_capture_studio_widgets::CaptureStudioState,
-    crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+    crate::capture_studio_widgets::CaptureStudioState,
+    crate::capture_studio_widgets::StreamDeckPadState,
 )> {
     use crate::settings_registry::Origin;
     let settings = runtime_settings()?;
@@ -7432,19 +7432,19 @@ pub(crate) fn load_capture_studio_widgets() -> R<(
     let document: Value = serde_json::from_str(raw)
         .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
     if origin == Origin::BuiltInDefault {
-        crate::dazzle_capture_studio_widgets::states_from_document(&document)
+        crate::capture_studio_widgets::states_from_document(&document)
     } else {
-        crate::dazzle_capture_studio_widgets::validate_persisted_document(&document)
+        crate::capture_studio_widgets::validate_persisted_document(&document)
             .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))
     }
 }
 
 /// Save Capture Studio and Macro Pad states from the GUI into `studio.json`.
 pub(crate) fn save_capture_studio_widgets(
-    studio: &crate::dazzle_capture_studio_widgets::CaptureStudioState,
-    pad: &crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+    studio: &crate::capture_studio_widgets::CaptureStudioState,
+    pad: &crate::capture_studio_widgets::StreamDeckPadState,
 ) -> R<()> {
-    use crate::dazzle_capture_studio_widgets::{CAPTURE_STUDIO_WIDGET, STREAM_DECK_PAD_WIDGET};
+    use crate::capture_studio_widgets::{CAPTURE_STUDIO_WIDGET, STREAM_DECK_PAD_WIDGET};
     let result = serde_json::json!({
         "state": {
             CAPTURE_STUDIO_WIDGET: studio.to_state(),
