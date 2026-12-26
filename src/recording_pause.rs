@@ -134,6 +134,14 @@ impl PauseController {
         }
     }
 
+    /// Exclude source discovery and the armed wait from the media timeline.
+    /// Preserve the pause state and any observers attached during setup.
+    pub fn begin_recording(&mut self, now: Instant) {
+        self.last_transition = now;
+        self.recorded_before_pause = Duration::ZERO;
+        self.paused_total = Duration::ZERO;
+    }
+
     /// Register a callback notified after [`perform_action`] transitions the
     /// controller between [`PauseState::Recording`] and [`PauseState::Paused`].
     pub fn add_observer(&mut self, observer: PauseObserver) {

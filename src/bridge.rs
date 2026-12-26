@@ -360,8 +360,8 @@ fn replay_mode_for(mode: &str) -> CaptureMode {
 impl StudioState {
     fn replay_policy(&self) -> crate::memory_budget::BudgetPolicy {
         match self.replay_resource_mode {
-            Some(mode) => crate::memory_budget::policy_for(mode),
-            None => crate::memory_budget::shared_policy(),
+            Some(mode) => crate::memory_budget::system_policy_for(mode),
+            None => crate::memory_budget::shared_system_policy(),
         }
     }
 
@@ -403,7 +403,7 @@ impl StudioState {
         let configured_replay_budget_bytes = configured_replay_budget_bytes(&limits)?;
         let mut mode = limits.mode().key().to_owned();
         let budget = crate::memory_budget::capture_ring_budget(
-            &crate::memory_budget::shared_policy(),
+            &crate::memory_budget::shared_system_policy(),
             configured_replay_budget_bytes.0,
         );
         let config = ReplayConfig::new(
@@ -1910,18 +1910,22 @@ impl Studio {
             Some(running) => {
                 let pause_status = running.handle.pause_status()?;
                 let pause = crate::recording_pause::status_json(&pause_status, None);
+                let frames = running.handle.frames();
+                let finished = running.handle.finished();
                 (
                     json!({
-                        "running": true,
+                        "running": !finished,
                         "name": running.name,
                         "mode": "Studio",
                         "elapsed_ms": running.handle.elapsed().as_millis() as u64,
-                        "frames": running.handle.frames(),
-                        "state": pause_status.state.as_str(),
+                        "frames": frames,
+                        "state": if finished { "finished" }
+                            else if frames == 0 { "waiting" }
+                            else { pause_status.state.as_str() },
                         "paused": pause_status.state == crate::recording_pause::PauseState::Paused,
                         "pause_count": pause_status.pause_count,
                         "paused_duration_ms": pause_status.paused_ms(),
-                        "recorded_duration_ms": pause_status.recorded_ms(),
+                        "recorded_duration_ms": if frames == 0 { 0 } else { pause_status.recorded_ms() },
                         "pause": pause.clone(),
                     }),
                     pause,
@@ -2055,6 +2059,31 @@ impl Studio {
             "metrics": metrics,
             "events": {"count": st.events.len(), "next_seq": st.next_seq},
         }))
+    }
+
+    fn guided_start(&self, args: &V) -> R<V> {
+        let request: crate::guided::Request = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+        let plan = request.resolve(crate::engine_cli::runtime_settings()?)?;
+        if !plan.live() {
+            return plan.archive();
+        }
+        let mut st = self.lock();
+        // Reap a failed launch atomically. Dropping the state lock here
+        // could otherwise let a concurrent retry stop a different session.
+        if let Some(previous) = st.capture.take_if(|c| c.handle.finished()) {
+            let detail = match previous.handle.stop() {
+                Ok(saved) => format!("Saved {}", saved.output.display()),
+                Err(error) => format!("Recording interrupted: {error}"),
+            };
+            self.log(&mut st, "capture_stopped", &detail);
+        }
+        if st.capture.is_some() {
+            return Err("A capture is already running".into());
+        }
+        let handle = plan.start()?;
+        st.capture = Some(RunningCapture { handle, name: "Recording".into() });
+        self.log(&mut st, "capture_started", "Guided recording requested");
+        Ok(json!({"running":true,"state":"starting","output_directory":plan.directory}))
     }
 
     fn capture_start(&self, name: Option<&str>, scene: Option<&str>) -> R<V> {
@@ -5315,6 +5344,7 @@ impl Desktop {
  tool("plan_dvd_restoration","Ask the local configured AI for a numeric DVD filter plan. measurements is a JSON object string with ordered p10,p50,p90 triples for YLOW,YAVG,YHIGH,UAVG,VAVG,SATAVG,YDIF. No video upload.","height:n wide:b cleanup:off|balanced|grain measurements"),
  tool("probe_worker","Negotiate capabilities with the paired worker now.",""),
  tool("studio_status","Read the capture studio: the running capture, the scene set, the audio mixer, the encode profile, the replay ring and the event count. Use track_offset to page through mixer tracks.","track_offset?:n"),
+ tool("guided_start","Save a DVD or tape, or arm a local screen recording. Use capture_stop to finish live inputs.","workflow:digitize|record source? directory?"),
  tool("capture_start","Start a studio capture. Optional name for the recording and scene to make live.","name? scene?"),
  tool("capture_stop","Stop the running capture and report what it produced.",""),
  tool("capture_pause","Pause the running studio recording without stopping capture, preview, streaming, virtual camera or replay.",""),
@@ -5480,6 +5510,8 @@ impl Desktop {
                     "height": {"type": "integer"},
                     "kernel": {"type": "string"},
                     "tile_width": {"type": "integer"},
+                    "receipt_offset": {"type": "integer"},
+                    "job_id": {"type": "integer"},
                     "tile_height": {"type": "integer"}
                 });
             } else if name == "output_projector" {
@@ -6498,6 +6530,7 @@ impl App for Desktop {
                             | "memory_budget"
                             | "layout_scaling"
                             | "output_projector"
+                            | "photo_slideshow"
                             | "captions"
                             | "restore_presets"
                             | "live_chapter_markers"
@@ -7074,6 +7107,7 @@ impl App for Desktop {
                 }
                 self.start(j, c, approved)
             }
+            "guided_start" => self.studio.guided_start(x),
             "studio_status" => self.studio.status(x["track_offset"].as_u64().unwrap_or(0)),
             "capture_start" => self.studio.capture_start(
                 x["name"].as_str().filter(|v| !v.is_empty()),
@@ -8246,6 +8280,81 @@ mod tests {
         fn output(&self, id: &str) -> R<PathBuf> {
             net::input(&self.root, id)
         }
+    }
+
+    #[test]
+    fn guided_rpc_failure_then_archive_on_the_same_connection() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("guided-rpc");
+        let desktop = Arc::new(Desktop::default());
+        let cfg = Config { mcp: true, ..Config::load() };
+        fs::write(data.path.join("settings"), cfg.data()).unwrap();
+        *desktop.cfg.lock().unwrap() = Some(cfg);
+        let key = net::random();
+        let server = net::listen(desktop.clone(), &key, 0, None, false).unwrap();
+        let peer = data.path.join("local.peer");
+        fs::write(&peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
+        let client = net::Client::load(&peer).unwrap();
+        let call = |name: &str, arguments: V| client.rpc(
+            "tools/call", json!({"name":name,"arguments":arguments})).unwrap();
+        let missing = call("guided_start",json!({"workflow":"digitize","source":data.path.join("missing.dv")}));
+        assert_eq!(missing["isError"],true,"{missing}");
+        let state = call("studio_status",json!({}));
+        assert_eq!(state["structuredContent"]["capture"]["running"],false,"{state}");
+        let toggle = call("settings_set",json!({"key":"capture.auto_upscale","value":"false"}));
+        assert_eq!(toggle["isError"],false,"{toggle}");
+        let source = crate::guided::tests::tape(&data.path);
+        let result = call("guided_start",json!({"workflow":"digitize","source":source,"directory":data.path}));
+        assert_eq!(result["isError"],false,"{result}");
+        let saved = &result["structuredContent"];
+        assert_eq!(saved["frames"],3);
+        assert_eq!(saved["sound_cleaned"],true);
+        assert_eq!(saved["time_base_corrected"],true);
+        let movie = crate::footage::read(Path::new(saved["output"].as_str().unwrap())).unwrap();
+        assert_eq!(movie.frames.len(),3);
+        assert!(!movie.audio.is_empty());
+
+        // A file can disappear or fail to decode after asynchronous start.
+        // A subsequent start must release that worker without a server restart.
+        let bad = data.path.join("damaged.mp4");
+        fs::write(&bad, b"damaged movie").unwrap();
+        let launched = call("guided_start", json!({
+            "workflow":"record", "source":bad, "directory":data.path
+        }));
+        assert_eq!(launched["isError"], false, "{launched}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let status = call("studio_status", json!({}));
+            let capture = &status["structuredContent"]["capture"];
+            if capture["state"] == "finished" {
+                assert_eq!(capture["running"], false);
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{capture}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let source = crate::guided::tests::playback(&data.path, true);
+        let live = call("guided_start", json!({
+            "workflow":"record", "source":source, "directory":data.path
+        }));
+        assert_eq!(live["structuredContent"]["state"], "starting", "{live}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let status = call("studio_status", json!({}));
+            let capture = &status["structuredContent"]["capture"];
+            if capture["frames"].as_u64().unwrap_or(0) >= 3 {
+                break;
+            }
+            assert!(capture["running"] == true && std::time::Instant::now() < deadline, "{capture}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let stopped = call("capture_stop", json!({}));
+        assert_eq!(stopped["isError"],false,"{stopped}");
+        let output = Path::new(stopped["structuredContent"]["output"].as_str().unwrap());
+        let probe = crate::mp4_mux::probe_mp4(output).unwrap();
+        assert!(probe.tracks.iter().any(|t| t.handler == *b"vide" && (t.width,t.height)==(160,96)));
+        let status = call("studio_status", json!({}));
+        assert_eq!(status["structuredContent"]["capture"]["running"],false);
     }
 
     #[test]
