@@ -454,6 +454,49 @@ pub fn live_routing_snapshot() -> LiveMonitorRouting {
         .clone()
 }
 
+/// Update a single track's live monitoring mode in the authoritative live
+/// routing table (and running [`MonitorEngine`], if active), bumping
+/// [`routing_revision`] only when the track's mode actually changes.
+///
+/// Using this single source of truth across Pro Mixer cue clicks, Operations
+/// UI, MCP, and CLI guarantees that later updates from any surface immediately
+/// take effect on live capture and recording without stale local overlays.
+pub fn set_live_track_mode(track: u64, mode: MonitorMode) {
+    let mut cell = lock_live();
+    if let Some(engine) = cell.as_mut().filter(|e| e.running()) {
+        let changed = match engine.config.tracks.iter_mut().find(|entry| entry.track == track) {
+            Some(entry) if entry.mode == mode => false,
+            Some(entry) => {
+                entry.mode = mode;
+                true
+            }
+            None => {
+                engine.config.tracks.push(TrackConfig {
+                    track,
+                    mode,
+                    gain_db: 0.0,
+                    muted: false,
+                    source: TrackSource::Silence,
+                });
+                engine.config.tracks.sort_by_key(|entry| entry.track);
+                true
+            }
+        };
+        if changed {
+            engine.sync_live_params();
+        }
+        return;
+    }
+    drop(cell);
+    let mut guard = routing_cell().write().unwrap_or_else(|e| e.into_inner());
+    if guard.track_modes.get(&track) == Some(&mode) {
+        return;
+    }
+    guard.track_modes.insert(track, mode);
+    let rev = ROUTING_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
+    guard.revision = rev;
+}
+
 /// Synchronise the live routing mirror from a parsed [`MonitorConfig`] (for
 /// example when loading persisted studio settings before a recording starts).
 pub fn sync_routing_from_config(config: &MonitorConfig) {
@@ -1217,9 +1260,37 @@ struct RingChunk {
     apply_master: bool,
 }
 
+/// Maximum duration per chunk for synchronous streaming writes
+/// (`write_and_wait`), keeping hardware writes bounded so multi-second `start`
+/// bursts (up to 60 000 ms) stream smoothly without hitting a fixed 5-second
+/// timeout or blocking `stop()`.
+const SYNC_WRITE_CHUNK_MS: u64 = 200;
+
+/// Base slack added on top of the expected real-time playback duration when
+/// waiting for the monitoring pump thread to process queued synchronous frames.
+const SYNC_WRITE_SLACK_MS: u64 = 5_000;
+
+/// Compute the proportional wait deadline for `frames_pending` frames playing
+/// at `sample_rate` Hz: at least `SYNC_WRITE_SLACK_MS` plus twice the expected
+/// real-time playback duration so valid long bursts never spuriously time out
+/// while genuine device stalls still surface promptly.
+pub(crate) fn sync_write_wait_budget(frames_pending: usize, sample_rate: u32) -> Duration {
+    let rate = u64::from(sample_rate.max(1));
+    let expected_ms = (frames_pending as u64)
+        .saturating_mul(1_000)
+        .saturating_add(rate - 1)
+        / rate;
+    Duration::from_millis(
+        expected_ms
+            .saturating_mul(2)
+            .saturating_add(SYNC_WRITE_SLACK_MS),
+    )
+}
+
 struct RingQueue {
     chunks: VecDeque<RingChunk>,
     queued_frames: usize,
+    active_frames: usize,
     max_frames: usize,
     stop: bool,
     keepalive_enabled: bool,
@@ -1270,6 +1341,7 @@ impl LivePumpHandle {
             ring: Mutex::new(RingQueue {
                 chunks: VecDeque::new(),
                 queued_frames: 0,
+                active_frames: 0,
                 max_frames,
                 stop: false,
                 keepalive_enabled: false,
@@ -1337,28 +1409,25 @@ impl LivePumpHandle {
         true
     }
 
-    /// Enqueue a chunk and wait briefly for the pump thread to submit it to
-    /// the device (used by direct `MonitorEngine::write_monitor` calls).
-    fn write_and_wait(&self, mut chunk: RingChunk) -> R<u64> {
+    fn enqueue_sync_chunk(&self, mut chunk: RingChunk) -> R<u64> {
         let frames = chunk.samples.len() / chunk.channels.max(1) as usize;
-        if frames == 0 {
-            return Ok(0);
-        }
-        let target_seq = {
-            let mut queue = self.ring.lock().unwrap_or_else(|e| e.into_inner());
-            if queue.stop {
-                return Err("The monitoring device is not open".into());
-            }
-            queue.queued_frames += frames;
-            queue.enqueued_seq += 1;
-            let seq = queue.enqueued_seq;
-            chunk.seq = seq;
-            queue.chunks.push_back(chunk);
-            self.wake.notify_one();
-            seq
-        };
-        let deadline = Instant::now() + Duration::from_secs(5);
         let mut queue = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.stop {
+            return Err("The monitoring device is not open".into());
+        }
+        queue.queued_frames += frames;
+        queue.enqueued_seq += 1;
+        let seq = queue.enqueued_seq;
+        chunk.seq = seq;
+        queue.chunks.push_back(chunk);
+        self.wake.notify_one();
+        Ok(seq)
+    }
+
+    fn wait_for_seq(&self, target_seq: u64, wait_rate: u32) -> R<()> {
+        let mut queue = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        let pending_frames = queue.queued_frames.saturating_add(queue.active_frames);
+        let deadline = Instant::now() + sync_write_wait_budget(pending_frames, wait_rate);
         while queue.processed_seq < target_seq && !queue.stop {
             let now = Instant::now();
             if now >= deadline {
@@ -1373,7 +1442,56 @@ impl LivePumpHandle {
         if let Some(err) = queue.last_error.clone() {
             return Err(err);
         }
-        Ok(frames as u64)
+        if queue.stop && queue.processed_seq < target_seq {
+            return Err("The monitoring device was stopped before the write completed".into());
+        }
+        Ok(())
+    }
+
+    /// Enqueue samples in bounded streaming chunks and wait for the pump thread
+    /// to submit every chunk to the output device (used by
+    /// `MonitorEngine::write_monitor` and `start_with_stream`). Keeps up to one
+    /// chunk pipelined ahead with a proportional per-chunk wait deadline so
+    /// 6 000..=60 000 ms bursts play continuously without spurious 5-second
+    /// timeouts or blocking `stop()`.
+    fn write_and_wait(&self, chunk: RingChunk) -> R<u64> {
+        let channels = chunk.channels.max(1) as usize;
+        let total_frames = chunk.samples.len() / channels;
+        if total_frames == 0 {
+            return Ok(0);
+        }
+        let sample_rate = chunk.sample_rate.max(1);
+        let wait_rate = sample_rate.min(self.sample_rate.max(1));
+        let max_chunk_frames =
+            ((u64::from(sample_rate) * SYNC_WRITE_CHUNK_MS) / 1_000).max(256) as usize;
+
+        if total_frames <= max_chunk_frames {
+            let target_seq = self.enqueue_sync_chunk(chunk)?;
+            self.wait_for_seq(target_seq, wait_rate)?;
+            return Ok(total_frames as u64);
+        }
+
+        let max_chunk_samples = max_chunk_frames.saturating_mul(channels);
+        let mut prev_seq: Option<u64> = None;
+        let mut last_seq = 0u64;
+        for slice in chunk.samples.chunks(max_chunk_samples) {
+            let seq = self.enqueue_sync_chunk(RingChunk {
+                seq: 0,
+                sample_rate: chunk.sample_rate,
+                channels: chunk.channels,
+                samples: slice.to_vec(),
+                apply_master: chunk.apply_master,
+            })?;
+            if let Some(wait_seq) = prev_seq {
+                self.wait_for_seq(wait_seq, wait_rate)?;
+            }
+            prev_seq = Some(seq);
+            last_seq = seq;
+        }
+        if last_seq > 0 {
+            self.wait_for_seq(last_seq, wait_rate)?;
+        }
+        Ok(total_frames as u64)
     }
 
     fn update_params(&self, config: &MonitorConfig) {
@@ -1443,6 +1561,7 @@ fn run_monitor_pump(
             let chunk = queue.chunks.pop_front().map(|chunk| {
                 let frames = chunk.samples.len() / chunk.channels.max(1) as usize;
                 queue.queued_frames = queue.queued_frames.saturating_sub(frames);
+                queue.active_frames = frames;
                 let seq = chunk.seq;
                 (chunk, seq)
             });
@@ -1480,6 +1599,7 @@ fn run_monitor_pump(
             *handle.stats.state.lock().unwrap_or_else(|e| e.into_inner()) = stream.state();
             {
                 let mut queue = handle.ring.lock().unwrap_or_else(|e| e.into_inner());
+                queue.active_frames = 0;
                 queue.processed_seq = queue.processed_seq.max(chunk_seq);
                 if let Err(ref err) = res {
                     queue.last_error = Some(err.clone());
@@ -1948,6 +2068,44 @@ fn check_volume_db(name: &str, value: f64) -> R<f64> {
         ));
     }
     Ok(value)
+}
+
+/// Configuration keys allowed inside saved `audio_monitor` defaults in
+/// `studio.json`. Request-scoped fields (`action`, `track`, `mode`, `output`,
+/// `bus`, `duration_ms`, `overwrite`) and unknown keys are refused.
+pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
+    "device",
+    "sample_rate",
+    "channels",
+    "buffer_ms",
+    "volume_db",
+    "muted",
+    "default_mode",
+    "tracks",
+];
+
+/// Validate a saved `audio_monitor` defaults object before persisting it to
+/// `studio.json` (shared across `--settings-set`, MCP `settings_set`, the
+/// Settings tab, and `studio.json` reload).
+pub fn validate_defaults(values: &serde_json::Map<String, Value>) -> R<()> {
+    for (key, value) in values {
+        if !SAVED_DEFAULT_FIELDS.contains(&key.as_str()) {
+            return Err(format!("Unknown audio_monitor field {key:?}"));
+        }
+        if value.is_null() {
+            return Err(format!("The audio monitor {key} cannot be null"));
+        }
+    }
+    parse_config(&Value::Object(values.clone()))?;
+    Ok(())
+}
+
+/// Validate a single dotted `audio.monitoring_*` field value against the same
+/// strict configuration rules enforced on whole-JSON `audio_monitor` defaults.
+pub fn validate_default_field(field: &str, value: Value) -> R<()> {
+    let mut single = serde_json::Map::new();
+    single.insert(field.to_owned(), value);
+    validate_defaults(&single)
 }
 
 /// Read the monitoring configuration the input carries, applying the documented

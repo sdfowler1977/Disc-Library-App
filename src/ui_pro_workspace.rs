@@ -996,6 +996,9 @@ impl App {
         };
         let current_monitor_rev = crate::audio_monitor::routing_revision();
         if self.pro_monitor_modes.is_none() || self.pro_monitor_modes_rev != current_monitor_rev {
+            if self.pro_monitor_modes.is_none() && !crate::audio_monitor::is_running() {
+                crate::engine_cli::sync_audio_monitor_routing_from_settings();
+            }
             let mut modes = std::collections::BTreeMap::new();
             if let Ok(receipt) = crate::engine_cli::gui_operation("audio_monitor", "{}") {
                 if let Some(entries) = receipt.get("tracks").and_then(serde_json::Value::as_array) {
@@ -1064,12 +1067,13 @@ impl App {
             self.btn(c, bx + 28, ry + 14, 24, 24, &format!("pro:gain_up:{track_id}"), "+", 0);
             self.btn(c, bx + 56, ry + 14, 26, 24, &format!("pro:mute:{track_id}"), "M", if muted { 4 } else { 0 });
             self.btn(c, bx + 86, ry + 14, 26, 24, &format!("pro:solo:{track_id}"), "S", if solo { 2 } else { 0 });
+            let default_monitor_mode = crate::audio_monitor::live_routing_snapshot().default_mode;
             let monitor_mode = self
                 .pro_monitor_modes
                 .as_ref()
                 .and_then(|modes| modes.get(&track_id))
                 .map(String::as_str)
-                .unwrap_or("off");
+                .unwrap_or_else(|| default_monitor_mode.as_str());
             let monitor_style = match monitor_mode {
                 "monitor_only" => 2,
                 "monitor_and_output" => 1,
@@ -1606,12 +1610,13 @@ impl App {
         }
         if let Some(track_str) = key.strip_prefix("pro:monitor:") {
             if let Ok(track) = track_str.parse::<u64>() {
+                let default_monitor_mode = crate::audio_monitor::live_routing_snapshot().default_mode;
                 let current = self
                     .pro_monitor_modes
                     .as_ref()
                     .and_then(|modes| modes.get(&track))
                     .map(String::as_str)
-                    .unwrap_or("off");
+                    .unwrap_or_else(|| default_monitor_mode.as_str());
                 let next = match current {
                     "monitor_only" => "monitor_and_output",
                     "monitor_and_output" => "off",

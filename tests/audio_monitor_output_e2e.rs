@@ -1525,5 +1525,323 @@ fn live_set_track_mode_returns_sorted_live_session_tracks() {
         audio_monitor::live_routing_snapshot().track_modes.get(&4),
         Some(&MonitorMode::MonitorOnly)
     );
+    audio_monitor::set_live_track_mode(4, MonitorMode::Off);
+    assert_eq!(
+        audio_monitor::live_routing_snapshot().track_modes.get(&4),
+        Some(&MonitorMode::Off)
+    );
     assert!(audio_monitor::ensure_live_started(disabled_cfg).is_err());
+}
+
+#[test]
+fn start_with_long_duration_burst_streams_in_chunks_without_5s_timeout() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let _live_guard = LIVE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+
+    struct ChunkTrackingPcm {
+        rate: u32,
+        channels: u32,
+        frames: u64,
+        per_chunk_delay: Duration,
+        chunk_frame_counts: Arc<Mutex<Vec<usize>>>,
+        stopped: bool,
+    }
+    impl audio_monitor::PcmOutput for ChunkTrackingPcm {
+        fn write_i16_interleaved(&mut self, samples: &[i16]) -> Result<u64, String> {
+            let ch = self.channels as usize;
+            if samples.len() % ch != 0 {
+                return Err("unaligned".into());
+            }
+            let f = samples.len() / ch;
+            if !self.per_chunk_delay.is_zero() {
+                std::thread::sleep(self.per_chunk_delay);
+            }
+            self.frames += f as u64;
+            self.chunk_frame_counts.lock().unwrap().push(f);
+            Ok(f as u64)
+        }
+        fn drain(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<(), String> {
+            self.stopped = true;
+            Ok(())
+        }
+        fn state(&self) -> &'static str {
+            if self.stopped { "stopped" } else { "running" }
+        }
+        fn frames_written(&self) -> u64 {
+            self.frames
+        }
+        fn underruns(&self) -> u64 {
+            0
+        }
+        fn sample_rate(&self) -> u32 {
+            self.rate
+        }
+        fn channels(&self) -> u32 {
+            self.channels
+        }
+        fn is_float(&self) -> bool {
+            false
+        }
+    }
+
+    // Verify proportional deadline helper scales past 5 s for long bursts.
+    assert!(
+        audio_monitor::sync_write_wait_budget(48_000 * 6, 48_000) >= Duration::from_secs(17),
+        "6s pending frames budget must exceed 5s"
+    );
+    assert!(
+        audio_monitor::sync_write_wait_budget(48_000 * 60, 48_000) >= Duration::from_secs(125),
+        "60s pending frames budget must scale proportionally"
+    );
+
+    // 1. Paced 6 000 ms burst whose real wall-clock write exceeds the old 5.0 s
+    //    fixed deadline (30 chunks * 185 ms ~= 5.55 s): must succeed cleanly.
+    let paced_chunks = Arc::new(Mutex::new(Vec::new()));
+    let paced_mock = Box::new(ChunkTrackingPcm {
+        rate: 48_000,
+        channels: 2,
+        frames: 0,
+        per_chunk_delay: Duration::from_millis(185),
+        chunk_frame_counts: Arc::clone(&paced_chunks),
+        stopped: false,
+    });
+    let config = MonitorConfig {
+        sample_rate: 48_000,
+        channels: 2,
+        buffer_ms: 40,
+        tracks: vec![TrackConfig {
+            track: 1,
+            mode: MonitorMode::MonitorOnly,
+            gain_db: 0.0,
+            muted: false,
+            source: TrackSource::Tone { frequency_hz: 440.0 },
+        }],
+        ..MonitorConfig::default()
+    };
+    let mut engine = audio_monitor::MonitorEngine::new(config.clone());
+    let t0 = Instant::now();
+    let start_6s = engine
+        .start_with_stream(paced_mock, 6_000)
+        .expect("6000 ms paced burst exceeding 5s wall-clock must NOT time out");
+    let elapsed = t0.elapsed();
+    let _ = engine.stop();
+    assert!(
+        elapsed >= Duration::from_secs(5),
+        "test must genuinely exceed the old 5s timeout window (elapsed={elapsed:?})"
+    );
+    assert_eq!(start_6s["frames_written"], 48_000 * 6);
+    {
+        let counts = paced_chunks.lock().unwrap();
+        assert!(
+            counts.len() >= 30,
+            "6000 ms burst must stream in bounded chunks, got {} writes",
+            counts.len()
+        );
+        assert!(
+            counts.iter().all(|&f| f <= 9_600),
+            "every streamed chunk must stay within 200 ms (9600 frames @ 48 kHz)"
+        );
+    }
+
+    // 2. Full maximum 60 000 ms burst streams cleanly in bounded chunks with
+    //    exact frame accounting (2 880 000 frames @ 48 kHz).
+    let full_chunks = Arc::new(Mutex::new(Vec::new()));
+    let full_mock = Box::new(ChunkTrackingPcm {
+        rate: 48_000,
+        channels: 2,
+        frames: 0,
+        per_chunk_delay: Duration::ZERO,
+        chunk_frame_counts: Arc::clone(&full_chunks),
+        stopped: false,
+    });
+    let mut engine_60s = audio_monitor::MonitorEngine::new(config);
+    let start_60s = engine_60s
+        .start_with_stream(full_mock, 60_000)
+        .expect("60000 ms maximum burst must succeed cleanly");
+    let _ = engine_60s.stop();
+    assert_eq!(start_60s["frames_written"], 48_000 * 60);
+    {
+        let counts = full_chunks.lock().unwrap();
+        assert!(
+            counts.len() >= 300,
+            "60000 ms burst must stream in >= 300 bounded chunks, got {}",
+            counts.len()
+        );
+        assert!(
+            counts.iter().all(|&f| f <= 9_600),
+            "every streamed chunk in 60s burst must stay <= 200 ms"
+        );
+    }
+}
+
+#[test]
+fn invalid_audio_monitor_defaults_are_rejected_on_write_across_cli_and_mcp() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    // White-box validation helpers cover both whole-JSON and dotted fields.
+    assert!(audio_monitor::validate_defaults(json!({"bogus": 1}).as_object().unwrap()).is_err());
+    assert!(audio_monitor::validate_default_field("device", json!("")).is_err());
+    audio_monitor::validate_default_field("device", json!("Default")).expect("valid device");
+
+    let scratch = Scratch::new("reject-poison-defaults");
+    let data = scratch.data();
+
+    // Seed a valid default first so we prove rejected writes never poison studio.json.
+    cli_ok(
+        &data,
+        &[
+            "--settings-set",
+            r#"audio_monitor={"volume_db":-4.0,"buffer_ms":60,"default_mode":"monitor_only"}"#,
+        ],
+        &[],
+    );
+    let studio_json_path = data.join("studio.json");
+    let before = fs::read_to_string(&studio_json_path).expect("studio.json exists");
+
+    let poison_values = [
+        r#"{"bogus":1}"#,
+        r#"{"action":"status"}"#,
+        r#"{"duration_ms":200}"#,
+        r#"{"track":1,"mode":"off"}"#,
+        r#"{"sample_rate":999999}"#,
+        r#"{"channels":9}"#,
+        r#"{"buffer_ms":5000}"#,
+        r#"{"volume_db":99.0}"#,
+        r#"{"volume_db":null}"#,
+        r#"{"tracks":"poison"}"#,
+        r#"{"tracks":[{"track":1,"bogus":true}]}"#,
+    ];
+
+    // 1. CLI `--settings-set` must reject every poison value on write without modifying studio.json.
+    for bad in poison_values {
+        let arg = format!("audio_monitor={bad}");
+        let err = cli_fails(&data, &["--settings-set", &arg], &[]);
+        assert!(!err.trim().is_empty(), "expected clear refusal for {bad}");
+        assert_eq!(
+            fs::read_to_string(&studio_json_path).expect("studio.json readable"),
+            before,
+            "rejected --settings-set {bad} must not mutate studio.json"
+        );
+    }
+    cli_fails(&data, &["--settings-set", "audio.monitoring_device="], &[]);
+    assert_eq!(
+        fs::read_to_string(&studio_json_path).expect("studio.json readable"),
+        before
+    );
+
+    // 2. MCP `--serve` `settings_set` must reject every poison value and accept valid ones.
+    let mut legacy_settings = [""; 11];
+    legacy_settings[9] = "true";
+    fs::write(data.join("settings"), legacy_settings.join("\n"))
+        .expect("write legacy settings");
+    let port = TcpListener::bind("127.0.0.1:0")
+        .expect("ephemeral port")
+        .local_addr()
+        .expect("local addr")
+        .port();
+    let mut server = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &data)
+        .args(["--serve", &port.to_string()])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start serve");
+    let mut banner = String::new();
+    BufReader::new(server.stdout.take().expect("serve stdout"))
+        .read_line(&mut banner)
+        .expect("read banner");
+    let key_path = data.join("harness-v2.key");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let key = loop {
+        match fs::read_to_string(&key_path) {
+            Ok(key) if !key.trim().is_empty() => break key.trim().to_owned(),
+            _ if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => panic!("the serve key never appeared"),
+        }
+    };
+    let post = |body: &str| -> Value {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect serve");
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes()).expect("write request");
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).expect("read response");
+        let (_, json_body) = raw.split_once("\r\n\r\n").expect("http headers");
+        serde_json::from_str(json_body).expect("json body")
+    };
+
+    for (idx, bad) in poison_values.iter().enumerate() {
+        let resp = post(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 100 + idx,
+                "method": "tools/call",
+                "params": {
+                    "name": "settings_set",
+                    "arguments": {"key": "audio_monitor", "value": bad}
+                }
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            resp["result"]["isError"],
+            json!(true),
+            "MCP settings_set must refuse poison audio_monitor={bad}: {resp}"
+        );
+        assert_eq!(
+            fs::read_to_string(&studio_json_path).expect("studio.json readable"),
+            before,
+            "MCP settings_set must not mutate studio.json on rejected {bad}"
+        );
+    }
+
+    // Valid MCP settings_set write succeeds and is immediately visible to audio_monitor status.
+    let valid_resp = post(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "tools/call",
+            "params": {
+                "name": "settings_set",
+                "arguments": {
+                    "key": "audio_monitor",
+                    "value": r#"{"volume_db":-8.5,"buffer_ms":80,"default_mode":"monitor_and_output"}"#
+                }
+            }
+        })
+        .to_string(),
+    );
+    assert_ne!(valid_resp["result"]["isError"], json!(true), "{valid_resp}");
+    let status_resp = post(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 201,
+            "method": "tools/call",
+            "params": {
+                "name": "audio_monitor",
+                "arguments": {"action": "status"}
+            }
+        })
+        .to_string(),
+    );
+    assert_ne!(status_resp["result"]["isError"], json!(true), "{status_resp}");
+    let status_text = status_resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("status text");
+    let status_json: Value = serde_json::from_str(status_text).expect("status json");
+    assert_eq!(status_json["volume_db"], json!(-8.5));
+    assert_eq!(status_json["buffer_ms"], json!(80));
+    assert_eq!(status_json["default_mode"], json!("monitor_and_output"));
+
+    server.kill().expect("stop serve");
+    let _ = server.wait();
 }

@@ -527,6 +527,16 @@ pub enum Rule {
     Mpeg1Layer3Bitrate,
     /// A number of zero or more.
     NonNegative,
+    /// A whole number inside a fixed range, where the range names a fact
+    /// about what carries the value.
+    BoundedInt {
+        /// The smallest value the setting accepts.
+        min: i64,
+        /// The largest value the setting accepts.
+        max: i64,
+    },
+    /// A display the host reports, named by its index.
+    MonitorIndex,
     /// A picture size: larger than zero and even, because the frame is
     /// carried on a 4:2:0 grid.
     PictureSize,
@@ -543,6 +553,8 @@ pub enum Rule {
     MonitorVolumeDb,
     /// An audio monitoring buffer latency between 1 and 4000 milliseconds.
     MonitorBufferMs,
+    /// A silence-detection threshold in decibels relative to full scale (-120..=0 dBFS).
+    SilenceThresholdDb,
     /// A compressed audio stream bitrate across supported lossy codecs (16..=2304 kbps).
     AudioBitrate,
     /// A peak-limiter attack window in milliseconds ((0.0, 1000.0]).
@@ -633,6 +645,26 @@ impl Rule {
                 }
                 _ => Ok(()),
             },
+            Rule::BoundedInt { min, max } => match value {
+                SettingValue::Int(v) if *v < *min => Err(format!(
+                    "the value must be at least {min}"
+                )),
+                SettingValue::Int(v) if *v > *max => Err(format!(
+                    "the value must not exceed {max}"
+                )),
+                _ => Ok(()),
+            },
+            Rule::MonitorIndex => match value {
+                SettingValue::Int(index) => {
+                    let displays = crate::projector_limits::live_display_count();
+                    if crate::projector_limits::monitor_index_binds(*index, displays) {
+                        Ok(())
+                    } else {
+                        Err(crate::projector_limits::monitor_index_refusal(*index, displays))
+                    }
+                }
+                _ => Err("the value must be a whole number".to_owned()),
+            },
             Rule::PictureSize => match value {
                 SettingValue::Int(v) if *v <= 0 => {
                     Err("the picture size must be larger than zero".to_owned())
@@ -689,6 +721,18 @@ impl Rule {
             Rule::MonitorBufferMs => match value {
                 SettingValue::Int(v) if !(1..=4000).contains(v) => {
                     Err("the monitor buffer latency must sit between 1 and 4000 milliseconds".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::SilenceThresholdDb => match value {
+                SettingValue::Float(v) if !v.is_finite() => {
+                    Err("the level must be a finite number".to_owned())
+                }
+                SettingValue::Float(v) if *v > 0.0 => {
+                    Err("the level must not be above full scale".to_owned())
+                }
+                SettingValue::Float(v) if *v < -120.0 => {
+                    Err("the level must not be below -120.0 dB".to_owned())
                 }
                 _ => Ok(()),
             },
@@ -1062,6 +1106,19 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::PositiveU32 | Rule::NonNegativeU32 => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(i64::from(u32::MAX)),
             quantity: "a 32-bit unsigned count",
+        },
+        Rule::BoundedInt { min, max } => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(*max),
+            quantity: match *min {
+                0 => "the value the host carries",
+                _ => "the range the renderer carries",
+            },
+        },
+        Rule::MonitorIndex => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(
+                crate::projector_limits::live_display_count().saturating_sub(1) as i64,
+            ),
+            quantity: "the displays the host reports",
         },
         Rule::LayoutScalePreference => UpperBound::PhysicalMaximum {
             value: SettingValue::Float(8.0),
@@ -2574,6 +2631,14 @@ impl SettingsRegistry {
             key: descriptor.key.to_owned(),
             reason,
         })?;
+        if let Some(field) = descriptor.key.strip_prefix("audio_track_splitter.") {
+            crate::audio_track_splitter::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -2880,6 +2945,16 @@ impl SettingsRegistry {
                     reason: format!("the built-in default breaks the rule: {reason}"),
                 });
             }
+            if let Some(field) = d.key.strip_prefix("audio_track_splitter.") {
+                if let Err(reason) =
+                    crate::audio_track_splitter::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -2922,6 +2997,17 @@ impl SettingsRegistry {
                                 key: key.clone(),
                                 reason: format!("the {label} layer breaks the rule: {reason}"),
                             });
+                        }
+                        if let Some(field) = d.key.strip_prefix("audio_track_splitter.") {
+                            if let Err(reason) = crate::audio_track_splitter::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
                         }
                     }
                 }
@@ -3635,9 +3721,19 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "output_projector",
+        "Fullscreen and windowed output projectors (targets, open, render_frame, configure, close, close_all, status; source, monitor, mode, style, x, y, width, height, output, source_path, badge, safe_guides)",
+        r#"{}"#,
+    ),
+    (
         "memory_budget",
         "Runtime memory budget (status, configure, policy, reserve, ceiling, load, unload, touch; mode, ceiling_bytes, reserve_bytes, name, system_bytes, accelerator_bytes)",
         r#"{}"#,
+    ),
+    (
+        "audio_track_splitter",
+        "Audio track splitter (analyze, split, tag, status; input, output_dir, output, output_format, silence_threshold_db, min_silence_seconds, detect_fades, padding_ms, name_template, write_tags, track_sheet, manual_splits, tags)",
+        r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
     ),
     (
         "crash_safe_recover",
@@ -3961,6 +4057,78 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // The audio track splitter: the listening room the cut detector works
+    // in, and the container, name and tag policy the split files carry.
+    entries.push(descriptor(
+        "audio_track_splitter.silence_threshold_db",
+        "Split silence threshold",
+        ValueType::Float,
+        Unit::Decibels,
+        SettingValue::Float(-54.0),
+        Rule::SilenceThresholdDb,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_track_splitter.min_silence_seconds",
+        "Split minimum silence duration",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(0.3),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_track_splitter.detect_fades",
+        "Split on fade floors",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_track_splitter.padding_ms",
+        "Split cut padding in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_track_splitter.output_format",
+        "Split output container",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(crate::audio_track_splitter::OUTPUT_FORMAT_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_track_splitter.name_template",
+        "Split file name template",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("{index:02} - {title}".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_track_splitter.write_tags",
+        "Split files carry playback tags",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
     // The restoration and upscale presets: the catalog entry the operations
     // pick when a request names none, the picture height they drive when a
     // request names none, and whether a registered peer may add refinement
@@ -4848,6 +5016,94 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         3,
     ));
+    // The output projectors: the mode and flags a projector opens with and
+    // the geometry a windowed projector is created at.
+    entries.push(descriptor(
+        "output_projector.default_mode",
+        "Default projector mode",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("fullscreen".into()),
+        Rule::Choice(&["fullscreen", "windowed"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "output_projector.always_on_top",
+        "Keep projectors above every other window",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "output_projector.save_projectors_on_exit",
+        "Save the open projector layouts when the program exits",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "output_projector.hide_cursor",
+        "Hide the cursor over the projector",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "output_projector.preserve_aspect_ratio",
+        "Frame the source without changing its aspect ratio",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "output_projector.default_monitor",
+        "Default monitor index a fullscreen projector binds to",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::MonitorIndex,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "output_projector.default_window_width",
+        "Default windowed projector width in pixels",
+        ValueType::Int,
+        Unit::Pixels,
+        SettingValue::Int(1280),
+        Rule::BoundedInt {
+            min: 1,
+            max: crate::projector_limits::MAX_PICTURE_EDGE,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "output_projector.default_window_height",
+        "Default windowed projector height in pixels",
+        ValueType::Int,
+        Unit::Pixels,
+        SettingValue::Int(720),
+        Rule::BoundedInt {
+            min: 1,
+            max: crate::projector_limits::MAX_PICTURE_EDGE,
+        },
+        BOTH_MODES,
+        1,
+    ));
 }
 
 /// Group any registered setting key into its Settings tab category.
@@ -4892,6 +5148,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("daemon.")
         || key.starts_with("memory_budget.")
         || key.starts_with("network_delivery.")
+        || key.starts_with("output_projector.")
     {
         "disc_tape_compute"
     } else {

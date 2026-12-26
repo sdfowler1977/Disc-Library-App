@@ -228,7 +228,6 @@ pub struct LiveCaptureControl {
     pub pending_transition: Option<(String, u64)>,
     pub tracks: std::collections::BTreeMap<u64, (bool, f64)>,
     pub solo_tracks: std::collections::BTreeSet<u64>,
-    pub monitor_modes: std::collections::BTreeMap<u64, crate::audio_monitor::MonitorMode>,
     pub track_levels: std::collections::BTreeMap<u64, (f32, f32)>,
     pub latest_program_frame: Option<Frame>,
     pub latest_program_audio: std::collections::VecDeque<LiveProgramAudioFrame>,
@@ -895,17 +894,16 @@ fn run(
                 os_window_process = fg_process;
             }
         }
-        let (scene, pending_tr, tracks, solo_tracks, control_monitor_modes) = if let Some(control) = &control {
+        let (scene, pending_tr, tracks, solo_tracks) = if let Some(control) = &control {
             let mut control = control.lock().map_err(|_| "Capture control lock failed".to_string())?;
             (
                 control.scene.take(),
                 control.pending_transition.take(),
                 control.tracks.clone(),
                 control.solo_tracks.clone(),
-                control.monitor_modes.clone(),
             )
         } else {
-            (None, None, Default::default(), Default::default(), Default::default())
+            (None, None, Default::default(), Default::default())
         };
         if let Some(name) = scene {
             let prev_active = session.scenes().active;
@@ -931,10 +929,6 @@ fn run(
             }
         }
         let live_routing = crate::audio_monitor::live_routing_snapshot();
-        let mut effective_monitor_modes = live_routing.track_modes.clone();
-        for (&tid, &mode) in &control_monitor_modes {
-            effective_monitor_modes.insert(tid, mode);
-        }
         let (loopback_chunk, mic_chunk) = audio.read_inputs();
         let mixed = mix_scene_audio(
             &mut session,
@@ -943,7 +937,7 @@ fn run(
             mic_chunk,
             &tracks,
             &solo_tracks,
-            &effective_monitor_modes,
+            &live_routing.track_modes,
             live_routing.default_mode,
             &audio_dsp,
             &mut audio_dsp_state,
@@ -4339,6 +4333,113 @@ mod tests {
         assert!(res_both.isolated_mic.is_some());
         assert_eq!(res_both.program.expect("program present").samples, mic.samples);
         assert_eq!(res_both.monitor.expect("monitor present").samples, mic.samples);
+    }
+
+    #[test]
+    fn live_routing_updates_from_operations_mcp_cli_override_prior_pro_mixer_cue() {
+        use crate::audio_monitor::MonitorMode;
+
+        let settings = EngineSettings::default();
+        let scenes = super::super::scene::SceneSet::default_set();
+        let mut session = StudioSession::new(&settings, scenes).unwrap();
+        let mut dsp = AudioMixDspConfig::from_registry(None);
+        dsp.limiter_enabled = false;
+        let mut state = AudioMixDspState::default();
+
+        let make_tone = |hz: f64, amp: f64| -> AudioChunk {
+            let mut out = Vec::with_capacity(960);
+            for i in 0..480usize {
+                let s = ((2.0 * std::f64::consts::PI * hz * i as f64 / 48_000.0).sin() * amp)
+                    .round() as i16;
+                out.push(s);
+                out.push(s);
+            }
+            AudioChunk {
+                sample_rate: 48_000,
+                channels: 2,
+                samples: out,
+            }
+        };
+        let desktop = make_tone(440.0, 10_000.0);
+        let mic = make_tone(1_000.0, 9_000.0);
+
+        // Step 1: Pro Mixer cue click sets track 2 (mic) to MonitorOnly via single source of truth.
+        crate::audio_monitor::set_live_track_mode(1, MonitorMode::Off);
+        crate::audio_monitor::set_live_track_mode(2, MonitorMode::MonitorOnly);
+        let snap1 = crate::audio_monitor::live_routing_snapshot();
+        assert_eq!(snap1.track_modes.get(&2), Some(&MonitorMode::MonitorOnly));
+        let res1 = mix_scene_audio(
+            &mut session,
+            0,
+            Some(desktop.clone()),
+            Some(mic.clone()),
+            &Default::default(),
+            &Default::default(),
+            &snap1.track_modes,
+            snap1.default_mode,
+            &dsp,
+            &mut state,
+        )
+        .unwrap();
+        assert!(res1.isolated_mic.is_none());
+        assert_eq!(res1.program.expect("desktop only").samples, desktop.samples);
+        assert_eq!(res1.monitor.expect("mic only").samples, mic.samples);
+
+        // Step 2: Subsequent Operations UI / MCP / CLI `set_track_mode` switches track 2 back to `off`.
+        // It must take immediate effect without any stale Pro Mixer overlay pinning MonitorOnly.
+        crate::audio_monitor::operation(&serde_json::json!({
+            "action": "set_track_mode",
+            "track": 2,
+            "mode": "off",
+        }))
+        .expect("set_track_mode off");
+        let snap2 = crate::audio_monitor::live_routing_snapshot();
+        assert_eq!(snap2.track_modes.get(&2), Some(&MonitorMode::Off));
+        let res2 = mix_scene_audio(
+            &mut session,
+            10,
+            Some(desktop.clone()),
+            Some(mic.clone()),
+            &Default::default(),
+            &Default::default(),
+            &snap2.track_modes,
+            snap2.default_mode,
+            &dsp,
+            &mut state,
+        )
+        .unwrap();
+        assert!(res2.isolated_mic.is_some(), "mic must return to isolated_mic once monitor_only is cleared");
+        assert!(res2.monitor.is_none(), "monitor bus must clear when track 2 is off");
+        assert!(res2.program.is_some());
+
+        // Step 3: Subsequent Operations / MCP update sets track 2 to MonitorAndOutput.
+        crate::audio_monitor::operation(&serde_json::json!({
+            "action": "set_track_mode",
+            "track": 2,
+            "mode": "monitor_and_output",
+        }))
+        .expect("set_track_mode monitor_and_output");
+        let snap3 = crate::audio_monitor::live_routing_snapshot();
+        assert_eq!(snap3.track_modes.get(&2), Some(&MonitorMode::MonitorAndOutput));
+        let res3 = mix_scene_audio(
+            &mut session,
+            20,
+            None,
+            Some(mic.clone()),
+            &Default::default(),
+            &Default::default(),
+            &snap3.track_modes,
+            snap3.default_mode,
+            &dsp,
+            &mut state,
+        )
+        .unwrap();
+        assert!(res3.isolated_mic.is_some());
+        assert_eq!(res3.program.expect("program carries mic").samples, mic.samples);
+        assert_eq!(res3.monitor.expect("monitor carries mic").samples, mic.samples);
+
+        // Reset shared routing state cleanly.
+        crate::audio_monitor::set_live_track_mode(2, MonitorMode::Off);
     }
 
     #[test]
