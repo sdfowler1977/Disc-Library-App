@@ -1776,6 +1776,10 @@ fn write_video_container(
     }
     options.container = container;
     options.fps = clip.fps;
+    if let Some(primary) = clip.audio.first() {
+        options.primary_audio_name.clone_from(&primary.name);
+        options.primary_audio_language = primary.language;
+    }
     for (index, track) in clip.audio.iter().enumerate().skip(1) {
         options.extra_audio_tracks.push(crate::container_recording::ExtraAudioTrackConfig {
             name: if track.name.is_empty() {
@@ -2821,10 +2825,17 @@ mod transition_tests {
                 }).collect();
                 Soundtrack::new(48_000, 1, samples)
             };
+            let mut english = track(!swap);
+            english.language = *b"eng";
+            english.name = "Program".into();
+            let mut french = track(swap);
+            french.language = *b"fra";
+            french.name = "French".into();
             let clip = crate::footage::Clip {
                 width: 64, height: 32, fps: (30_000, 1_001),
                 frames: vec![vec![level; 64 * 32 * 3]; 10],
-                audio: vec![track(!swap), track(swap)],
+                // Change the input order as well as which channel is audible.
+                audio: if swap { vec![english, french] } else { vec![french, english] },
             };
             crate::footage::write(&path, &clip, 800).unwrap();
             path
@@ -2840,6 +2851,10 @@ mod transition_tests {
         assert_eq!(result.frames.len(), 16);
         assert_eq!(result.fps.0 as u64 * 1001, result.fps.1 as u64 * 30_000);
         assert_eq!(result.audio.len(), 2);
+        assert_eq!(result.audio[0].name, "Program");
+        assert_eq!(result.audio[0].language, *b"eng");
+        assert_eq!(result.audio[1].name, "French");
+        assert_eq!(result.audio[1].language, *b"fra");
         for (i, track) in result.audio.iter().enumerate() {
             let peak = |range: std::ops::Range<usize>| {
                 track.samples[range.start * track.channels..range.end * track.channels]

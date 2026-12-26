@@ -1377,7 +1377,11 @@ impl TemporalDenoise {
             return;
         }
         let strength = strength.clamp(0.0, 1.0);
-        let weight = strength / (1.0 + strength);
+        // Above half strength the running reference represents up to two
+        // pictures of history. A one-picture cap keeps even the strongest
+        // VHS setting in the motion compensator's low-noise film range.
+        let history = strength + (2.0 * strength - 1.0).max(0.0);
+        let weight = history / (1.0 + history);
         let field = measure_motion_with_workers(
             src,
             &self.previous,

@@ -934,7 +934,21 @@ pub(crate) fn write_with_audio(
     {
         return Err("Video output must be MP4".into());
     }
-    for sound in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
+    // Keep each track's samples and metadata together through the same
+    // main/alternate selection used by audio import. Passthrough streams
+    // already have a declared order and their own sample tables.
+    let mut soundtracks = if compressed.is_some() {
+        Vec::new()
+    } else {
+        clip.audio.iter().collect()
+    };
+    disc_library::audio_codecs::order_english_first(
+        &mut soundtracks,
+        |track| track.language,
+        |track| track.channels,
+        |track| &track.name,
+    );
+    for sound in &soundtracks {
         if !matches!(sound.channels, 1 | 2 | 6)
             || sound.sample_rate == 0
             || sound.samples.len() % sound.channels != 0
@@ -954,7 +968,7 @@ pub(crate) fn write_with_audio(
     writer.set_picture_rate(clip.fps.0, clip.fps.1)?;
     writer.set_video_config(encoder.avcc_record());
     let mut audio_encoders = Vec::new();
-    for track in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
+    for track in soundtracks {
         let rate = if matches!(
             track.sample_rate,
             32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
@@ -971,7 +985,7 @@ pub(crate) fn write_with_audio(
             enc.channels,
             enc.audio_specific_config(),
         ));
-        audio_encoders.push((index, enc));
+        audio_encoders.push((index, enc, track));
     }
     if let Some(tracks) = compressed {
         if let Some(first) = tracks.first() {
@@ -989,7 +1003,7 @@ pub(crate) fn write_with_audio(
         let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts, index == 0);
         writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
     }
-    for ((track, enc), sound) in audio_encoders.iter().zip(&clip.audio) {
+    for (track, enc, sound) in &audio_encoders {
         let mut pcm: Vec<i16> = sound
             .samples
             .iter()
