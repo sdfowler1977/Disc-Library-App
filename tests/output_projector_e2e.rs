@@ -1174,6 +1174,11 @@ fn serve_states_the_projector_bounds_in_its_schema() {
 
 #[test]
 fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
+
     let data = scratch_dir("safe-write");
     let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
     open_windowed(&data, &targets, 64, 64);
@@ -1194,6 +1199,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     assert_eq!(receipt["format"], json!("bmp"));
     let written = fs::read(&bmp_path).expect("the BMP writes");
     assert!(!written.is_empty(), "the BMP is empty");
+    assert_eq!(Bmp::parse(&written).pixel(32, 32), [255, 255, 255]);
 
     // A second write to the same path is refused, and the file is the one
     // the first write left there.
@@ -1247,47 +1253,53 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     let link_path = data.join("link.bmp");
     let link_target = data.join("link-target.bmp");
     fs::write(&link_target, b"the bytes that must survive").expect("the target writes");
-    std::os::unix::fs::symlink(&link_target, &link_path).expect("the link creates");
-    let refusal = run_cli_failure(
-        &data,
-        "--output-projector",
-        json!({
-            "action": "render_frame",
-            "projector": "projector-0",
-            "source_path": source.to_string_lossy(),
-            "output": link_path.to_string_lossy(),
-            "overwrite": true,
-            "badge": ""
-        }),
-    );
-    assert!(
-        refusal.contains("link"),
-        "the refusal does not name the link: {refusal}"
-    );
+    match symlink(&link_target, &link_path) {
+        Ok(()) => {
+            for path in [&link_path, &data.join("dangling.bmp")] {
+                if path != &link_path {
+                    symlink(data.join("nowhere.bmp"), path).expect("the dangling link creates");
+                }
+                let refusal = run_cli_failure(
+                    &data,
+                    "--output-projector",
+                    json!({
+                        "action": "render_frame",
+                        "projector": "projector-0",
+                        "source_path": source.to_string_lossy(),
+                        "output": path.to_string_lossy(),
+                        "overwrite": true,
+                        "badge": ""
+                    }),
+                );
+                assert!(refusal.contains("link"), "expected a link refusal: {refusal}");
+                assert!(fs::symlink_metadata(path).unwrap().file_type().is_symlink());
+            }
+        }
+        // Windows can deny symlink creation without Developer Mode. A hard
+        // link still exercises atomic replacement without elevated privileges.
+        #[cfg(windows)]
+        Err(error) if error.raw_os_error() == Some(1314) => {
+            fs::hard_link(&link_target, &link_path).unwrap();
+            run_cli(
+                &data,
+                "--output-projector",
+                json!({
+                    "action": "render_frame",
+                    "projector": "projector-0",
+                    "source_path": source.to_string_lossy(),
+                    "output": link_path.to_string_lossy(),
+                    "overwrite": true,
+                    "badge": ""
+                }),
+            );
+            assert_eq!(fs::read(&link_path).unwrap(), written);
+        }
+        Err(error) => panic!("cannot create the file link: {error}"),
+    }
     assert_eq!(
         fs::read(&link_target).expect("the target reads"),
         b"the bytes that must survive",
-        "the refused write reached through the link"
-    );
-
-    // A link that names nothing is refused as well.
-    let dangling = data.join("dangling.bmp");
-    std::os::unix::fs::symlink(data.join("nowhere.bmp"), &dangling).expect("the link creates");
-    let refusal = run_cli_failure(
-        &data,
-        "--output-projector",
-        json!({
-            "action": "render_frame",
-            "projector": "projector-0",
-            "source_path": source.to_string_lossy(),
-            "output": dangling.to_string_lossy(),
-            "overwrite": true,
-            "badge": ""
-        }),
-    );
-    assert!(
-        refusal.contains("link"),
-        "the refusal does not name the link: {refusal}"
+        "the write reached through the link"
     );
 
     // A path that walks out of its folder is refused.
@@ -1408,16 +1420,21 @@ fn the_server_owns_a_native_projector_window() {
         }),
     );
     assert_eq!(drawn["format"], json!("bmp"));
-    let region = read_x11_window_rgb(&display, window, 128, 88, 64, 64);
-    let sum: u64 = region
-        .iter()
-        .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
-        .sum();
-    let mean = sum as f64 / ((region.len() * 3) as f64 * 255.0);
-    assert!(
-        mean > 0.9,
-        "the projector window does not show the frame: mean {mean}"
-    );
+    let bmp = Bmp::parse(&fs::read(data.join("frame.bmp")).unwrap());
+    assert_eq!(bmp.pixel(160, 120), [255, 255, 255]);
+    #[cfg(target_os = "linux")]
+    {
+        let region = read_x11_window_rgb(&display, window, 128, 88, 64, 64);
+        let sum: u64 = region
+            .iter()
+            .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
+            .sum();
+        let mean = sum as f64 / ((region.len() * 3) as f64 * 255.0);
+        assert!(
+            mean > 0.9,
+            "the projector window does not show the frame: mean {mean}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
