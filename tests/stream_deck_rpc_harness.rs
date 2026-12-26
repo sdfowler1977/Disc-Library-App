@@ -113,7 +113,7 @@ impl Harness {
                 .unwrap_or_default();
             panic!("the server did not serve on loopback: {address:?} {err}");
         }
-        let key = fs::read_to_string(data.join("harness-v2.key"))
+        let key = fs::read_to_string(data.join("server.key"))
             .expect("the bearer key exists once the server starts");
         let key = key.trim().to_string();
         assert_eq!(key.len(), 64, "the bearer key is 64 hex characters");
@@ -327,6 +327,38 @@ fn verify_clip_file(path: &Path, receipt: &V) {
 }
 
 #[test]
+fn soak_and_settings_share_the_server_after_a_failed_request() {
+    let server = Harness::start("soak-settings");
+    let rpc = |method: &str, params: V| {
+        let (status, response) = server.post(
+            true,
+            &json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}),
+        );
+        assert_eq!(status, 200);
+        response
+    };
+    let args = json!({"scenario":"verify", "iterations":1, "quick":true});
+    let report = server.ok("soak.run", args.clone());
+    assert_eq!(report["summary"]["iterations"], 1);
+    assert_eq!(report["summary"]["failed_iterations"], 0);
+
+    let invalid = json!({"scenario":"verify", "iterations":0});
+    assert!(server.fails("soak.run", invalid.clone()).contains("iteration"));
+    assert_eq!(rpc("soak.run", invalid)["error"]["code"], -32602);
+
+    let descriptors = server.ok("settings_describe", json!({}));
+    let budget = descriptors.as_array().unwrap().iter()
+        .find(|row| row["key"] == "memory_budget.mode")
+        .expect("the budget mode is described");
+    assert_eq!(rpc("settings.describe", json!({}))["result"], descriptors);
+    let setting = rpc("settings.get", json!({"key":"memory_budget.mode"}));
+    assert_eq!(setting["result"]["value"], budget["value"]);
+    let retry = rpc("soak.run", args);
+    assert_eq!(retry["result"]["summary"]["failed_iterations"], 0);
+    assert_eq!(retry["result"]["host"]["budget_mode"], report["host"]["budget_mode"]);
+}
+
+#[test]
 fn stream_deck_rpc_harness() {
     let server = Harness::start("stream-deck");
 
@@ -347,7 +379,7 @@ fn stream_deck_rpc_harness() {
     // Shared, product, studio, picture and monitor-capture tools plus
     // registered file operations.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 14 + 30 + 4 + 8 + operations.len(), "the catalog carries every tool");
+    assert_eq!(tools.len(), 13 + 15 + 30 + 4 + 8 + operations.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
@@ -387,6 +419,7 @@ fn stream_deck_rpc_harness() {
         "studio_set_mode",
         "settings_get",
         "settings_set",
+        "settings_describe",
         "capture_start",
         "capture_stop",
         "scene_switch",
