@@ -3304,6 +3304,7 @@ impl SocketOptions {
 /// for.
 pub struct SocketLink {
     socket: UdpSocket,
+    pending_reset: Option<std::io::Error>,
     peer: Option<SocketAddr>,
     socket_connected: bool,
     link: Link,
@@ -3429,6 +3430,7 @@ impl SocketLink {
         let link = Link::new(config, options.key, now_us())?;
         Ok(Self {
             socket,
+            pending_reset: None,
             peer,
             socket_connected,
             link,
@@ -3677,6 +3679,10 @@ impl SocketLink {
         timeout: Duration,
         phase: ReceivePhase,
     ) -> R<Vec<ReassembledMessage>> {
+        if let Some(error) = self.pending_reset.take() {
+            phase.read_error(error, false, &mut self.pending_reset)?;
+            return Ok(Vec::new());
+        }
         let deadline = Instant::now() + timeout;
         let mut messages = Vec::new();
         loop {
@@ -3710,8 +3716,10 @@ impl SocketLink {
                     }
                 }
                 Err(error) if wait_expired(&error) => {}
-                Err(error) if phase.peer_finished(&error) => return Ok(messages),
-                Err(error) => return Err(format!("read from the socket: {error}")),
+                Err(error) => {
+                    phase.read_error(error, !messages.is_empty(), &mut self.pending_reset)?;
+                    return Ok(messages);
+                }
             }
         }
         self.flush()?;
@@ -3788,21 +3796,43 @@ enum ReceivePhase {
 }
 
 impl ReceivePhase {
-    fn peer_finished(self, error: &std::io::Error) -> bool {
+    fn read_error(
+        self,
+        error: std::io::Error,
+        has_messages: bool,
+        pending_reset: &mut Option<std::io::Error>,
+    ) -> R<()> {
         // Winsock reports a late UDP packet to a closed port on the next
-        // recv_from. Only the optional final confirmation may be absent.
-        cfg!(windows)
-            && matches!(self, Self::FileAcknowledged)
-            && error.kind() == ErrorKind::ConnectionReset
+        // recv_from. Deliver any complete messages before surfacing that
+        // reset to a caller that still needs more data.
+        if cfg!(windows) && error.kind() == ErrorKind::ConnectionReset {
+            if matches!(self, Self::FileAcknowledged) {
+                return Ok(());
+            }
+            if has_messages {
+                *pending_reset = Some(error);
+                return Ok(());
+            }
+        }
+        Err(format!("read from the socket: {error}"))
     }
 }
 
 #[test]
-fn only_a_finished_file_can_tolerate_a_late_windows_udp_reset() {
-    let reset = std::io::Error::from(ErrorKind::ConnectionReset);
-    assert!(!ReceivePhase::Active.peer_finished(&reset));
-    assert_eq!(ReceivePhase::FileAcknowledged.peer_finished(&reset), cfg!(windows));
+fn late_udp_resets_preserve_complete_messages_and_fail_incomplete_reads() {
+    let reset = || std::io::Error::from(ErrorKind::ConnectionReset);
+    let mut pending = None;
+    let active = ReceivePhase::Active;
+    assert!(active.read_error(reset(), false, &mut pending).is_err());
+    assert_eq!(active.read_error(reset(), true, &mut pending).is_ok(), cfg!(windows));
+    assert_eq!(pending.is_some(), cfg!(windows));
+    if let Some(error) = pending.take() {
+        assert!(active.read_error(error, false, &mut pending).is_err());
+    }
+    let done = ReceivePhase::FileAcknowledged;
+    assert_eq!(done.read_error(reset(), false, &mut pending).is_ok(), cfg!(windows));
+    assert!(pending.is_none());
     let failed = std::io::Error::from(ErrorKind::PermissionDenied);
-    assert!(!ReceivePhase::FileAcknowledged.peer_finished(&failed));
+    assert!(done.read_error(failed, true, &mut pending).is_err());
 }
 
