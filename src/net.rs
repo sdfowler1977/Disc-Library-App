@@ -9,7 +9,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::Relaxed},
         Arc, Mutex, OnceLock,
     },
     thread,
@@ -30,13 +30,42 @@ const EVENTS: &str = "studio://events";
 const DNS: &str = "_disc-library._tcp.local.";
 pub const VERSION: &str = "2025-11-25";
 /// The agent protocol version the ACP endpoint speaks.
-const ACP_VERSION: &str = "1";
+pub const ACP_VERSION: &str = "1";
 /// Every ACP protocol version this server negotiates.
 const ACP_VERSIONS: &[&str] = &["1"];
 /// The default A2A protocol version this server speaks.
-const A2A_VERSION: &str = "0.3";
+pub const A2A_VERSION: &str = "0.3";
 /// Every A2A protocol version this server negotiates.
 const A2A_VERSIONS: &[&str] = &["0.3", "0.2"];
+/// Bit for the MCP route in the live endpoint mask.
+pub const ENDPOINT_MCP: u8 = 1 << 0;
+/// Bit for the ACP route in the live endpoint mask.
+pub const ENDPOINT_ACP: u8 = 1 << 1;
+/// Bit for the A2A route in the live endpoint mask.
+pub const ENDPOINT_A2A: u8 = 1 << 2;
+/// The live endpoint mask for the three endpoints, in MCP, ACP and A2A order.
+pub fn endpoint_mask(on: [bool; 3]) -> u8 {
+    let mut mask = 0u8;
+    if on[0] {
+        mask |= ENDPOINT_MCP;
+    }
+    if on[1] {
+        mask |= ENDPOINT_ACP;
+    }
+    if on[2] {
+        mask |= ENDPOINT_A2A;
+    }
+    mask
+}
+/// The three endpoint switches a live endpoint mask carries, in MCP, ACP and
+/// A2A order.
+pub fn endpoint_flags(mask: u8) -> [bool; 3] {
+    [
+        mask & ENDPOINT_MCP != 0,
+        mask & ENDPOINT_ACP != 0,
+        mask & ENDPOINT_A2A != 0,
+    ]
+}
 static IO: Mutex<()> = Mutex::new(());
 /// The product's own engine, registered by the first listener that starts.
 /// A local peer is answered in process by this engine; while no listener has
@@ -206,6 +235,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "library_catalog"
                 | "workload_scheduler"
                 | "accel_kernels"
+                | "output_projector"
                 | "layout_scaling"
                 | "restore_presets"
                 | "recording_pause"
@@ -1261,14 +1291,41 @@ fn negotiate_a2a_version(requested: &str) -> R<&'static str> {
 }
 
 /// Build the A2A Agent Card document describing this server's capabilities.
-fn a2a_agent_card(a: &dyn App, host: &str, version: &str) -> V {
+fn a2a_agent_card(a: &dyn App, host: Option<&str>, version: &str) -> V {
+    // The card names the operations this agent answers as skills, so a peer
+    // reads the catalogue from the card itself.
+    let mut skills: Vec<V> = catalog(a)
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "id": entry["name"],
+                "name": entry["name"],
+                "description": entry["description"],
+            })
+        })
+        .collect();
+    skills.push(json!({
+        "id": "media-operations",
+        "name": "Media operations",
+        "description": "Execute schema-validated local media, capture, restoration, and mastering operations.",
+        "tags": ["media", "capture", "restoration", "mastering"],
+    }));
+    skills.push(json!({
+        "id": "ai-assistance",
+        "name": "Optional AI assistance",
+        "description": "Answer plain-text and vision requests when an optional AI provider is configured.",
+        "tags": ["text", "vision"],
+    }));
     json!({
         "name": a.name(),
         "description": "Local-first disc, capture, restoration, and media mastering engine.",
-        "url": format!("http://{host}/a2a"),
+        "url": host
+            .map(|host| format!("http://{host}/a2a"))
+            .unwrap_or_else(|| "/a2a".to_owned()),
         "version": VERSION,
         "protocolVersion": version,
         "supportedVersions": A2A_VERSIONS,
+        "supportedProtocolVersions": A2A_VERSIONS,
         "capabilities": {
             "streaming": true,
             "pushNotifications": false,
@@ -1276,20 +1333,7 @@ fn a2a_agent_card(a: &dyn App, host: &str, version: &str) -> V {
         },
         "defaultInputModes": ["text/plain", "application/json", "image/png", "image/jpeg"],
         "defaultOutputModes": ["text/plain", "application/json"],
-        "skills": [
-            {
-                "id": "media-operations",
-                "name": "Media operations",
-                "description": "Execute schema-validated local media, capture, restoration, and mastering operations.",
-                "tags": ["media", "capture", "restoration", "mastering"],
-            },
-            {
-                "id": "ai-assistance",
-                "name": "Optional AI assistance",
-                "description": "Answer plain-text and vision requests when an optional AI provider is configured.",
-                "tags": ["text", "vision"],
-            },
-        ],
+        "skills": skills,
     })
 }
 
@@ -1694,6 +1738,8 @@ fn a2a_method(
     p: &V,
 ) -> Result<V, (i64, String)> {
     match method {
+        "agent/card" => Ok(a2a_agent_card(a, None, A2A_VERSION)),
+        "ping" => Ok(json!({})),
         "message/send" => a2a_message_send(a, state, p),
         "tasks/get" => a2a_tasks_get(state, p),
         "tasks/cancel" => a2a_tasks_cancel(state, p),
@@ -2083,6 +2129,13 @@ fn reply(s: &mut TcpStream, status: &str, h: &str, b: &[u8]) -> R<()> {
     s.write_all(b).s()
 }
 type Subs = Mutex<std::collections::HashSet<String>>;
+/// Whether an endpoint is served right now.
+///
+/// The app's own switch and the live listener mask must both have the endpoint
+/// on, so a route stops answering the moment either side switches it off.
+fn endpoint_served(a: &dyn App, endpoints: &AtomicU8, slot: usize) -> bool {
+    a.endpoints()[slot] && endpoint_flags(endpoints.load(Relaxed))[slot]
+}
 fn serve(
     mut s: TcpStream,
     a: &dyn App,
@@ -2090,6 +2143,7 @@ fn serve(
     live: &AtomicBool,
     subscriptions: &Subs,
     state: &ServerState,
+    endpoints: &AtomicU8,
 ) -> R<()> {
     s.set_nonblocking(false).s()?;
     s.set_read_timeout(Some(Duration::from_secs(30))).s()?;
@@ -2165,7 +2219,7 @@ fn serve(
         if method != "GET" {
             return reply(&mut s, "405 Method Not Allowed", "Allow: GET\r\n", b"");
         }
-        if !a.endpoints()[2] {
+        if !endpoint_served(a, endpoints, 2) {
             return reply(
                 &mut s,
                 "404 Not Found",
@@ -2185,12 +2239,12 @@ fn serve(
             }
         };
         let host_hdr = get("host");
-        let card = a2a_agent_card(a, host_hdr, negotiated);
+        let card = a2a_agent_card(a, Some(host_hdr), negotiated);
         let extra = format!("{json}A2A-Version: {negotiated}\r\n");
         return reply(&mut s, "200 OK", &extra, card.to_string().as_bytes());
     }
     if path == "/mcp" {
-        if !a.endpoints()[0] {
+        if !endpoint_served(a, endpoints, 0) {
             let id = serde_json::from_slice::<V>(&b)
                 .ok()
                 .and_then(|call| call.get("id").cloned())
@@ -2221,7 +2275,7 @@ fn serve(
             let mut prev_queue = V::Null;
             let mut prev_events = V::Null;
             let mut count = 0;
-            while live.load(Relaxed) && a.endpoints()[0] {
+            while live.load(Relaxed) && endpoint_served(a, endpoints, 0) {
                 let (sub_queue, sub_events) = {
                     let subs = subscriptions.lock().unwrap();
                     (subs.contains(&qkey), subs.contains(&ekey))
@@ -2324,7 +2378,7 @@ fn serve(
                 br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#,
             ),
         };
-        if !a.endpoints()[slot] {
+        if !endpoint_served(a, endpoints, slot) {
             let id = call.get("id").cloned().unwrap_or(V::Null);
             let body = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":format!("The {name} endpoint is switched off")}});
             return reply(&mut s, "200 OK", json, body.to_string().as_bytes());
@@ -2533,10 +2587,46 @@ pub struct Server {
     mdns: Option<mdns_sd::ServiceDaemon>,
     fullname: String,
     port: u16,
+    /// Live per-endpoint mask shared with the owner, so the served routes can
+    /// be switched on and off without rebinding the socket.
+    endpoints: Arc<AtomicU8>,
+    /// The mDNS announcement this listener keeps, so the advertised endpoint
+    /// paths can be refreshed when the endpoint set changes.
+    announcement: Option<Announcement>,
+}
+/// The mDNS announcement a running listener keeps.
+#[derive(Clone)]
+struct Announcement {
+    title: String,
+    addr: String,
+    role: String,
 }
 impl Server {
     pub fn port(&self) -> u16 {
         self.port
+    }
+    /// Refresh the mDNS announcement so the advertised endpoint paths match the
+    /// endpoints this listener now serves.
+    pub fn reannounce(&mut self) {
+        let Some(announce) = self.announcement.clone() else {
+            return;
+        };
+        let Some(daemon) = self.mdns.as_ref() else {
+            return;
+        };
+        let on = endpoint_flags(self.endpoints.load(Relaxed));
+        let Ok(info) = service_info(
+            &announce.title,
+            &announce.addr,
+            self.port,
+            &announce.role,
+            on,
+        ) else {
+            return;
+        };
+        let _ = daemon.unregister(&self.fullname);
+        self.fullname = info.get_fullname().to_owned();
+        let _ = daemon.register(info);
     }
 }
 impl Drop for Server {
@@ -2564,12 +2654,65 @@ pub fn overlay() -> Option<Ipv4Addr> {
     }
     None
 }
+/// The mDNS service record a listener advertises for the endpoints it serves.
+///
+/// The record carries the primary endpoint path and the full list of served
+/// paths, so a peer that discovers the service learns every route the
+/// listener answers.
+fn service_info(
+    title: &str,
+    addr: &str,
+    port: u16,
+    role: &str,
+    on: [bool; 3],
+) -> R<mdns_sd::ServiceInfo> {
+    let mut enabled_paths = Vec::new();
+    if on[0] {
+        enabled_paths.push("/mcp");
+    }
+    if on[1] {
+        enabled_paths.push("/acp");
+    }
+    if on[2] {
+        enabled_paths.push("/a2a");
+    }
+    let primary_path = enabled_paths.first().copied().unwrap_or("/");
+    let joined_paths = enabled_paths.join(",");
+    mdns_sd::ServiceInfo::new(
+        DNS,
+        title,
+        &format!("{title}.local."),
+        addr,
+        port,
+        &[
+            ("path", primary_path),
+            ("paths", joined_paths.as_str()),
+            ("role", role),
+            ("auth", "bearer"),
+            ("tailnet", addr),
+        ][..],
+    )
+    .s()
+}
 pub fn listen(
     a: Arc<dyn App>,
     key: &str,
     port: u16,
     ip: Option<Ipv4Addr>,
     announce: bool,
+) -> R<Server> {
+    let endpoints = Arc::new(AtomicU8::new(endpoint_mask(a.endpoints())));
+    listen_with_endpoints(a, key, port, ip, announce, endpoints)
+}
+/// Start the listener with a live endpoint mask the owner can change while the
+/// socket stays bound.
+pub fn listen_with_endpoints(
+    a: Arc<dyn App>,
+    key: &str,
+    port: u16,
+    ip: Option<Ipv4Addr>,
+    announce: bool,
+    endpoints: Arc<AtomicU8>,
 ) -> R<Server> {
     let live = Arc::new(AtomicBool::new(true));
     let _ = ENGINE.set(a.clone());
@@ -2579,6 +2722,8 @@ pub fn listen(
         mdns: None,
         fullname: String::new(),
         port,
+        endpoints: endpoints.clone(),
+        announcement: None,
     };
     let mut addresses = vec![Ipv4Addr::LOCALHOST];
     if let Some(i) = ip {
@@ -2605,6 +2750,7 @@ pub fn listen(
         let running = live.clone();
         let token = key.to_owned();
         let count = count.clone();
+        let endpoints = endpoints.clone();
         server.threads.push(thread::spawn(move || {
             while running.load(Relaxed) {
                 match sock.accept() {
@@ -2616,8 +2762,9 @@ pub fn listen(
                         let a = a.clone();
                         let k = token.clone();
                         let l = running.clone();
+                        let e = endpoints.clone();
                         thread::spawn(move || {
-                            if let Err(e) = serve(s, a.as_ref(), &k, &l, &subscribed, &st) {
+                            if let Err(e) = serve(s, a.as_ref(), &k, &l, &subscribed, &st, &e) {
                                 eprintln!("Serve connection closed: {e}")
                             }
                             c.fetch_sub(1, Relaxed);
@@ -2635,37 +2782,16 @@ pub fn listen(
             .to_string();
         let daemon = mdns_sd::ServiceDaemon::new().s()?;
         let title = format!("{}-{}", a.name(), addr.replace('.', "-"));
-        let on = a.endpoints();
-        let mut enabled_paths = Vec::new();
-        if on[0] {
-            enabled_paths.push("/mcp");
-        }
-        if on[1] {
-            enabled_paths.push("/acp");
-        }
-        if on[2] {
-            enabled_paths.push("/a2a");
-        }
-        let primary_path = enabled_paths.first().copied().unwrap_or("/");
-        let joined_paths = enabled_paths.join(",");
-        let info = mdns_sd::ServiceInfo::new(
-            DNS,
-            &title,
-            &format!("{title}.local."),
-            addr.as_str(),
-            bound_port,
-            &[
-                ("path", primary_path),
-                ("paths", joined_paths.as_str()),
-                ("role", a.name()),
-                ("auth", "bearer"),
-                ("tailnet", addr.as_str()),
-            ][..],
-        )
-        .s()?;
+        let on = endpoint_flags(endpoints.load(Relaxed));
+        let info = service_info(&title, &addr, bound_port, a.name(), on)?;
         server.fullname = info.get_fullname().to_owned();
         daemon.register(info).s()?;
         server.mdns = Some(daemon);
+        server.announcement = Some(Announcement {
+            title,
+            addr,
+            role: a.name().to_owned(),
+        });
     }
     Ok(server)
 }
@@ -3740,6 +3866,101 @@ mod checks {
         assert_eq!(hello["result"]["protocolVersion"], ACP_VERSION);
         drop(mcp_only);
         drop(agent_only);
+        drop(server);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_live_endpoint_mask_switches_routes_without_rebinding() {
+        let root = std::env::temp_dir().join(random());
+        fs::create_dir(&root).unwrap();
+        let key = random();
+        let mask = Arc::new(AtomicU8::new(ENDPOINT_ACP));
+        let server = listen_with_endpoints(
+            Arc::new(Test(root.clone())),
+            &key,
+            0,
+            None,
+            false,
+            mask.clone(),
+        )
+        .unwrap();
+        let bound_port = server.port();
+        assert_ne!(bound_port, 0);
+        let file = root.join("test.peer");
+        fs::write(&file, format!("127.0.0.1:{bound_port}\n{key}")).unwrap();
+        let peer = Client::load(&file).unwrap();
+
+        // Only ACP is served: the other routes refuse their own request and
+        // leave the served route alone.
+        let mcp_off: V = serde_json::from_slice(
+            &peer
+                .http(
+                    "POST",
+                    "/mcp",
+                    "Content-Type: application/json\r\n",
+                    br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mcp_off["error"]["code"], -32601);
+        assert!(mcp_off["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("The MCP endpoint is switched off"));
+        let a2a_off: V = serde_json::from_slice(
+            &peer
+                .http(
+                    "POST",
+                    "/a2a",
+                    "Content-Type: application/json\r\n",
+                    br#"{"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"id":"x"}}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(a2a_off["error"]["code"], -32601);
+        assert!(a2a_off["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("The A2A endpoint is switched off"));
+        // The A2A agent card belongs to the A2A route, so it stays hidden.
+        assert!(peer.http("GET", "/.well-known/agent-card.json", "", &[]).is_err());
+        // The served route answers normally.
+        let acp: V = serde_json::from_slice(
+            &peer
+                .http(
+                    "POST",
+                    "/acp",
+                    "Content-Type: application/json\r\n",
+                    json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1"}})
+                        .to_string()
+                        .as_bytes(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(acp["result"]["protocolVersion"], ACP_VERSION);
+
+        // Switching A2A on in place serves the route without a rebind: the
+        // listener keeps the same port.
+        mask.store(ENDPOINT_ACP | ENDPOINT_A2A, Relaxed);
+        let card: V = serde_json::from_slice(
+            &peer
+                .http("GET", "/.well-known/agent-card.json", "", &[])
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(card["name"], "test");
+        assert_eq!(card["protocolVersion"], A2A_VERSION);
+        assert_eq!(server.port(), bound_port);
+
+        // Switching MCP on in place serves the MCP route too.
+        mask.store(ENDPOINT_MCP | ENDPOINT_ACP | ENDPOINT_A2A, Relaxed);
+        assert_eq!(peer.rpc("ping", json!({})).unwrap(), json!({}));
+        assert_eq!(server.port(), bound_port);
+
         drop(server);
         fs::remove_dir_all(root).unwrap();
     }

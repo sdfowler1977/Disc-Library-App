@@ -107,6 +107,29 @@ pub fn geometry() -> &'static Geometry {
     })
 }
 
+/// The height the serve panel paints at, so a page can reserve its space.
+///
+/// Every number is read from the declaration; none of them is restated here,
+/// so the height follows the declaration exactly as [`ServeControls::draw`]
+/// paints it.
+pub fn panel_height() -> i32 {
+    let geometry = geometry();
+    let declaration = design_widgets::serve();
+    let mut height = geometry.heading_height;
+    for _ in declaration.slot_children("content") {
+        height += geometry.row_height + geometry.row_gap;
+    }
+    for node in declaration.slot_children("actions") {
+        // The stepper row paints the port buttons; only the scan button
+        // adds a row of its own.
+        if node.text("command").unwrap_or_default() == "scan" {
+            height += node.minimum_height.unwrap_or(0) as i32 + geometry.row_gap;
+        }
+    }
+    height += Endpoint::ALL.len() as i32 * geometry.status_line;
+    height
+}
+
 /// The port range the serve declaration gives the port control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PortRange {
@@ -250,6 +273,20 @@ impl Endpoint {
             Endpoint::Acp => "/acp",
             Endpoint::A2a => "/a2a",
         }
+    }
+    /// Full endpoint URL derived from a live listener address.
+    ///
+    /// The listener reports one address; every endpoint hangs off it under
+    /// its own path, so an address that already carries a path is rebased
+    /// before the endpoint path is appended.
+    pub fn url(&self, address: &str) -> String {
+        let trimmed = address.trim().trim_end_matches('/');
+        let base = trimmed
+            .strip_suffix("/mcp")
+            .or_else(|| trimmed.strip_suffix("/acp"))
+            .or_else(|| trimmed.strip_suffix("/a2a"))
+            .unwrap_or(trimmed);
+        format!("{base}{}", self.path())
     }
 }
 
@@ -1474,5 +1511,86 @@ mod tests {
             }
             Err(reason) => assert!(!reason.is_empty()),
         }
+    }
+
+    #[test]
+    fn panel_height_matches_drawn_layout() {
+        let h = panel_height();
+        let g = geometry();
+        let decl = design_widgets::serve();
+        let expected = g.heading_height
+            + decl.slot_children("content").len() as i32 * (g.row_height + g.row_gap)
+            + (decl
+                .slot_children("actions")
+                .iter()
+                .find(|n| n.text("command") == Some("scan"))
+                .and_then(|n| n.minimum_height)
+                .unwrap() as i32
+                + g.row_gap)
+            + Endpoint::ALL.len() as i32 * g.status_line;
+        assert_eq!(h, expected);
+
+        let mut canvas = Canvas::new(1200, 750);
+        let mut controls = ServeControls::load(&config());
+        let area = Rect::new(80, 60, 490, h);
+        let live = vec!["http://127.0.0.1:18767/mcp".to_owned()];
+        let regions = controls.draw(&mut canvas, area, &live);
+        assert!(!regions.is_empty());
+        let status_block = Endpoint::ALL.len() as i32 * g.status_line;
+        let max_control_bottom = regions.iter().map(|(_, r)| r.bottom()).max().unwrap();
+        // Every interactive control sits strictly inside the reserved area,
+        // leaving room for the status lines beneath the Scan button.
+        assert!(max_control_bottom <= area.y + h - status_block);
+    }
+
+    #[test]
+    fn status_reports_per_endpoint_paths_truthfully() {
+        let mut controls = ServeControls::load(&config());
+        controls.enabled = [true, true, true];
+        // Every endpoint hangs off the one listener address under its own path.
+        assert_eq!(
+            Endpoint::Mcp.url("http://127.0.0.1:18767/mcp"),
+            "http://127.0.0.1:18767/mcp"
+        );
+        assert_eq!(
+            Endpoint::Acp.url("http://127.0.0.1:18767/mcp"),
+            "http://127.0.0.1:18767/acp"
+        );
+        assert_eq!(
+            Endpoint::A2a.url("http://127.0.0.1:18767/mcp"),
+            "http://127.0.0.1:18767/a2a"
+        );
+        // Deriving from an ACP-primary address still formats every endpoint cleanly.
+        assert_eq!(
+            Endpoint::A2a.url("http://127.0.0.1:19001/acp"),
+            "http://127.0.0.1:19001/a2a"
+        );
+
+        // The live status names the endpoint URL the running listener reports.
+        let live = vec![
+            "http://127.0.0.1:18767/mcp".to_owned(),
+            "http://127.0.0.1:18767/acp".to_owned(),
+            "http://127.0.0.1:18767/a2a".to_owned(),
+        ];
+        assert_eq!(
+            controls.status(Endpoint::Mcp, &live),
+            "MCP  http://127.0.0.1:18767/mcp"
+        );
+        assert_eq!(
+            controls.status(Endpoint::Acp, &live),
+            "ACP  http://127.0.0.1:18767/acp"
+        );
+        assert_eq!(
+            controls.status(Endpoint::A2a, &live),
+            "A2A  http://127.0.0.1:18767/a2a"
+        );
+        controls.enabled[Endpoint::Mcp as usize] = false;
+        // The route is live but the switch says off, so the status names the
+        // pending change instead of claiming the endpoint is off.
+        assert_eq!(
+            controls.status(Endpoint::Mcp, &live),
+            "MCP  http://127.0.0.1:18767/mcp (pending off)"
+        );
+        assert_eq!(controls.status(Endpoint::Mcp, &[]), "MCP  Off");
     }
 }

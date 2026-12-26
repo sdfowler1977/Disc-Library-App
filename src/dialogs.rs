@@ -1682,7 +1682,10 @@ impl App {
         self.cfg = self.edit.clone();
         self.connect();
         self.page = Page::Main;
-        let any_endpoint = self.cfg.mcp || self.cfg.extra.serve_acp || self.cfg.extra.serve_a2a;
+        let any_endpoint = self.cfg.mcp
+            || self.cfg.extra.serve_acp
+            || self.cfg.extra.serve_a2a
+            || self.serve_controls.enabled.iter().any(|on| *on);
         if any_endpoint && !self.network.starts_with("http") {
             self.status = self.network.clone();
             return Ok(());
