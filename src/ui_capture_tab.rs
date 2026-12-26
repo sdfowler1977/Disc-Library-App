@@ -1470,17 +1470,20 @@ impl App {
 
         let b1 = c.dock_pane(x1, strip_y, gw, strip_h, "AUTOMATION", "", SOFT);
         let iw1 = gw - 24;
-        self.toggle(c, x1 + 12, b1 + 6, iw1, "capautorec", "Start recording automatically", self.edit.extra.capture_auto_record);
-        self.toggle(c, x1 + 12, b1 + 38, iw1, "auto", design::AUTO_START_ON_INSERT, self.edit.auto);
+        self.toggle(c, x1 + 12, b1 + 2, iw1, "capautorec", "Start recording automatically", self.edit.extra.capture_auto_record);
+        self.toggle(c, x1 + 12, b1 + 30, iw1, "auto", design::AUTO_START_ON_INSERT, self.edit.auto);
         self.toggle(
             c,
             x1 + 12,
-            b1 + 70,
+            b1 + 58,
             iw1,
             "eject",
             if self.edit.queen { "Eject after saving" } else { design::EJECT_AFTER_READING },
             self.edit.eject,
         );
+        let half1 = (iw1 - 6) / 2;
+        self.btn(c, x1 + 12, b1 + 88, half1, 26, "cap_src_mgr_open", "Sources & Overlays", 0);
+        self.btn(c, x1 + 12 + half1 + 6, b1 + 88, iw1 - half1 - 6, 26, "cap_radio_open", "Radio & Podcasts", 0);
 
         let pb_label = self
             .pb_list

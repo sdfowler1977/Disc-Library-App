@@ -4717,6 +4717,54 @@ impl State {
         st.scenes.save()?;
         Ok(now)
     }
+    pub(crate) fn studio_add_layer(&self, name: &str, kind_str: &str, source_id: &str) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        let kind = crate::screen_capture::studio::sources::SourceKind::parse(kind_str)
+            .ok_or_else(|| format!("Unknown studio source kind '{kind_str}'"))?;
+        let clean_name = if name.trim().is_empty() {
+            kind.name().to_owned()
+        } else {
+            name.trim().to_owned()
+        };
+        let clean_id = if source_id.trim().is_empty() {
+            kind.name().to_owned()
+        } else {
+            source_id.trim().to_owned()
+        };
+        let mut st = self.shared.studio.lock();
+        let scene = st.scenes.active_scene_mut().ok_or("No active scene")?;
+        let (cw, ch) = (scene.width, scene.height);
+        let layer = crate::screen_capture::studio::scene::Layer::full_canvas(
+            &clean_name,
+            crate::screen_capture::studio::scene::SourceSpec {
+                kind,
+                id: clean_id.clone(),
+            },
+            cw,
+            ch,
+        );
+        scene.layers.push(layer);
+        let total = scene.layers.len();
+        st.scenes.save()?;
+        Ok(json!({
+            "added": clean_name,
+            "kind": kind.name(),
+            "id": clean_id,
+            "layer_count": total,
+        }))
+    }
+    pub(crate) fn studio_remove_layer(&self, layer_index: usize) -> R<usize> {
+        self.shared.studio.refresh_settings()?;
+        let mut st = self.shared.studio.lock();
+        let scene = st.scenes.active_scene_mut().ok_or("No active scene")?;
+        if layer_index >= scene.layers.len() {
+            return Err("Layer index out of range".into());
+        }
+        scene.layers.remove(layer_index);
+        let remaining = scene.layers.len();
+        st.scenes.save()?;
+        Ok(remaining)
+    }
     pub(crate) fn studio_audio_snapshot(&self) -> (u64, Vec<(u64, bool, f64)>) {
         let _ = self.shared.studio.refresh_settings();
         let st = self.shared.studio.lock();
@@ -6613,6 +6661,178 @@ impl App for Desktop {
                 Ok(result)
             }
             "denoise_grain.process" => denoise_frame(x),
+            "studio_layer_add" => {
+                let kind_str = field(x, "kind")?;
+                let kind = crate::screen_capture::studio::sources::SourceKind::parse(kind_str)
+                    .ok_or_else(|| format!("Unknown studio source kind '{kind_str}'"))?;
+                let name = x["name"].as_str().unwrap_or(kind.name()).trim().to_owned();
+                let source_id = x["id"].as_str().unwrap_or(kind.name()).trim().to_owned();
+                let mut st = self.studio.lock();
+                let scene = st.scenes.active_scene_mut().ok_or("No active scene")?;
+                let (cw, ch) = (scene.width, scene.height);
+                scene.layers.push(crate::screen_capture::studio::scene::Layer::full_canvas(
+                    if name.is_empty() { kind.name() } else { &name },
+                    crate::screen_capture::studio::scene::SourceSpec {
+                        kind,
+                        id: if source_id.is_empty() { kind.name().to_owned() } else { source_id.clone() },
+                    },
+                    cw,
+                    ch,
+                ));
+                let count = scene.layers.len();
+                st.scenes.save()?;
+                Ok(json!({ "added": name, "kind": kind.name(), "id": source_id, "layer_count": count }))
+            }
+            "studio_layer_remove" => {
+                let idx = x["index"].as_u64().ok_or("Missing layer index")? as usize;
+                let mut st = self.studio.lock();
+                let scene = st.scenes.active_scene_mut().ok_or("No active scene")?;
+                if idx >= scene.layers.len() {
+                    return Err("Layer index out of range".into());
+                }
+                scene.layers.remove(idx);
+                let count = scene.layers.len();
+                st.scenes.save()?;
+                Ok(json!({ "removed": idx, "layer_count": count }))
+            }
+            "radio_catalog" => {
+                let lib_root = x["library_root"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(home);
+                let action = x["action"].as_str().unwrap_or("list");
+                let mut cat = disc_library::radio_podcast::StationCatalog::load_from_library(&lib_root);
+                match action {
+                    "add" => {
+                        let url = field(x, "stream_url")?;
+                        let name = x["name"].as_str().unwrap_or(url).trim().to_owned();
+                        let genre = x["genre"].as_str().unwrap_or("Radio").trim().to_owned();
+                        let entry = disc_library::radio_podcast::StationEntry {
+                            id: format!("rpc-{}", cat.stations.len() + 1),
+                            name,
+                            stream_url: url.to_owned(),
+                            genre,
+                            country: x["country"].as_str().unwrap_or("").to_owned(),
+                            codec: x["codec"].as_str().unwrap_or("MP3").to_owned(),
+                            bitrate_kbps: x["bitrate_kbps"].as_u64().unwrap_or(128) as u32,
+                            favorite: x["favorite"].as_bool().unwrap_or(false),
+                        };
+                        cat.add_or_update(entry.clone());
+                        cat.save_to_library(&lib_root)?;
+                        Ok(json!({ "added": entry, "total": cat.stations.len() }))
+                    }
+                    "favorite" => {
+                        let target = field(x, "id")?;
+                        let fav = cat.toggle_favorite(target).ok_or("Station not found")?;
+                        cat.save_to_library(&lib_root)?;
+                        Ok(json!({ "id": target, "favorite": fav }))
+                    }
+                    "import" => {
+                        let text = field(x, "playlist")?;
+                        let genre = x["genre"].as_str().unwrap_or("Radio");
+                        let n = cat.import_playlist_text(text, genre);
+                        cat.save_to_library(&lib_root)?;
+                        Ok(json!({ "imported": n, "total": cat.stations.len() }))
+                    }
+                    _ => {
+                        let filter = disc_library::radio_podcast::StationFilter {
+                            query: x["query"].as_str().map(str::to_owned),
+                            genre: x["genre"].as_str().map(str::to_owned),
+                            country: x["country"].as_str().map(str::to_owned),
+                            min_bitrate_kbps: x["min_bitrate_kbps"].as_u64().map(|v| v as u32),
+                            favorites_only: x["favorites_only"].as_bool().unwrap_or(false),
+                        };
+                        let stations = cat.search(&filter);
+                        Ok(json!({ "count": stations.len(), "genres": cat.genres(), "stations": stations }))
+                    }
+                }
+            }
+            "radio_wishlist" => {
+                let lib_root = x["library_root"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(home);
+                let action = x["action"].as_str().unwrap_or("list");
+                let mut wl = disc_library::radio_podcast::RadioWishlist::load_from_library(&lib_root);
+                match action {
+                    "add" => {
+                        let artist = x["artist"].as_str().unwrap_or("");
+                        let title = x["title"].as_str().unwrap_or("");
+                        let genre = x["genre"].as_str().unwrap_or("");
+                        let item = wl.add(artist, title, genre);
+                        wl.save_to_library(&lib_root)?;
+                        Ok(json!({ "added": item, "total": wl.items.len() }))
+                    }
+                    "remove" => {
+                        let id = field(x, "id")?;
+                        let removed = wl.remove(id);
+                        wl.save_to_library(&lib_root)?;
+                        Ok(json!({ "removed": removed, "total": wl.items.len() }))
+                    }
+                    _ => Ok(json!({ "count": wl.items.len(), "items": wl.items })),
+                }
+            }
+            "radio_schedule" => {
+                let lib_root = x["library_root"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(home);
+                let action = x["action"].as_str().unwrap_or("list");
+                let mut sched = disc_library::radio_podcast::RecordingSchedule::load_from_library(&lib_root);
+                match action {
+                    "add" => {
+                        let url = field(x, "station_url")?;
+                        let name = x["station_name"].as_str().unwrap_or(url);
+                        let start = x["start_epoch_secs"].as_u64().unwrap_or(0);
+                        let duration = x["duration_secs"].as_u64().unwrap_or(60);
+                        let rec = disc_library::radio_podcast::ScheduleRecurrence::parse(
+                            x["recurrence"].as_str().unwrap_or("once"),
+                        );
+                        let entry = sched.add(name, url, start, duration, rec, true);
+                        sched.save_to_library(&lib_root)?;
+                        Ok(json!({ "added": entry, "total": sched.entries.len() }))
+                    }
+                    "remove" => {
+                        let id = field(x, "id")?;
+                        let removed = sched.remove(id);
+                        sched.save_to_library(&lib_root)?;
+                        Ok(json!({ "removed": removed, "total": sched.entries.len() }))
+                    }
+                    _ => Ok(json!({ "count": sched.entries.len(), "entries": sched.entries })),
+                }
+            }
+            "podcast_subscriptions" => {
+                let lib_root = x["library_root"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(home);
+                let action = x["action"].as_str().unwrap_or("list");
+                let mut store =
+                    disc_library::radio_podcast::PodcastSubscriptionStore::load_from_library(&lib_root);
+                match action {
+                    "subscribe" => {
+                        let url = field(x, "feed_url")?;
+                        let sub = store.subscribe(
+                            url,
+                            x["title"].as_str(),
+                            x["max_episodes_per_sync"].as_u64().map(|v| v as usize),
+                        );
+                        store.save_to_library(&lib_root)?;
+                        Ok(json!({ "subscribed": sub, "total": store.subscriptions.len() }))
+                    }
+                    "unsubscribe" => {
+                        let url = field(x, "feed_url")?;
+                        let removed = store.unsubscribe(url);
+                        store.save_to_library(&lib_root)?;
+                        Ok(json!({ "removed": removed, "total": store.subscriptions.len() }))
+                    }
+                    _ => Ok(json!({ "count": store.subscriptions.len(), "subscriptions": store.subscriptions })),
+                }
+            }
             "disc_programs"=>{
                 let job=self.jobs.lock().unwrap().iter().find(|j|j.id==x["job_id"]).cloned().ok_or("Unknown job")?;
                 job.disc_programs()

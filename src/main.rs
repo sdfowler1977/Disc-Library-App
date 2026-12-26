@@ -195,8 +195,68 @@ fn main() {
         }
         return;
     }
+    if a.get(1).is_some_and(|s| s == "--radio-multi") {
+        match disc_library::radio_podcast::cli_radio_multi(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--radio-catalog") {
+        match disc_library::radio_podcast::cli_radio_catalog(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--radio-wishlist") {
+        match disc_library::radio_podcast::cli_radio_wishlist(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--radio-schedule") {
+        match disc_library::radio_podcast::cli_radio_schedule(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
     if a.get(1).is_some_and(|s| s == "--podcast-record") {
         match disc_library::radio_podcast::cli_podcast(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--podcast-subscribe") {
+        match disc_library::radio_podcast::cli_podcast_subscribe(&a) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1)
+            }
+        }
+        return;
+    }
+    if a.get(1).is_some_and(|s| s == "--podcast-sync") {
+        match disc_library::radio_podcast::cli_podcast_sync(&a) {
             Ok(s) => println!("{s}"),
             Err(e) => {
                 eprintln!("{e}");

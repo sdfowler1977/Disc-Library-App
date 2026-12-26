@@ -8,8 +8,8 @@
 //! display.
 
 use std::collections::HashMap;
-use std::fs;
-use std::io::{Read, Write};
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -27,11 +27,74 @@ use disc_os_ffi::capture_devices::{
 
 use super::super::frame::{Frame, R};
 use super::super::upscale;
+use super::browser_engine::BrowserDocument;
 use super::encoder::PacketKind;
 use super::recorder::DisplaySource;
 use super::stream::SrtStreamSource;
 use crate::media_pipeline::color::yuv420p_to_rgb24;
 use crate::media_pipeline::h264::BaselineH264Decoder;
+
+static NEXT_STUDIO_BUDGET_ID: AtomicU64 = AtomicU64::new(1);
+
+/// RAII R16 shared memory-budget reservation guard for Studio sources
+/// (`ImageFrameSource`, `BrowserFrameSource`, `GameCaptureSource`, and
+/// transient HTTP/image decode buffers). Automatically releases its ledger
+/// entry on drop or resize failure.
+struct StudioBudgetGuard {
+    name: String,
+    bytes: u64,
+}
+
+impl StudioBudgetGuard {
+    fn reserve(kind: &str, bytes: u64) -> R<Self> {
+        let id = NEXT_STUDIO_BUDGET_ID.fetch_add(1, Ordering::Relaxed);
+        let name = format!("studio_source:{kind}:{id}");
+        if bytes > 0 {
+            crate::memory_budget::load_shared(&name, bytes, 0).map_err(|fail| {
+                format!(
+                    "R16 memory budget refused {kind} allocation of {bytes} bytes (ceiling={} bytes, resident={} bytes)",
+                    fail.ceiling, fail.resident
+                )
+            })?;
+        }
+        Ok(Self { name, bytes })
+    }
+
+    fn resize(&mut self, new_bytes: u64) -> R<()> {
+        if new_bytes == self.bytes {
+            return Ok(());
+        }
+        if new_bytes == 0 {
+            if self.bytes > 0 {
+                let _ = crate::memory_budget::unload_shared(&self.name);
+                self.bytes = 0;
+            }
+            return Ok(());
+        }
+        let res = if self.bytes == 0 {
+            crate::memory_budget::load_shared(&self.name, new_bytes, 0)
+        } else {
+            crate::memory_budget::resize_shared(&self.name, new_bytes, 0)
+        };
+        res.map_err(|fail| {
+            format!(
+                "R16 memory budget refused resize of '{}' to {new_bytes} bytes (ceiling={} bytes, resident={} bytes)",
+                self.name, fail.ceiling, fail.resident
+            )
+        })?;
+        self.bytes = new_bytes;
+        Ok(())
+    }
+}
+
+impl Drop for StudioBudgetGuard {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            let _ = crate::memory_budget::unload_shared(&self.name);
+            self.bytes = 0;
+        }
+    }
+}
 
 /// The kinds of input an Studio scene layer can name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -397,14 +460,28 @@ impl FrameSource for NetworkStreamFrameSource {
     }
 }
 
-/// A static or file-watched image source (PNG, BMP, or PPM) preserving alpha
-/// transparency for Studio layer compositing.
+/// One decoded frame inside an [`ImageFrameSource`] (1 frame for static images,
+/// multiple timed frames for animated GIFs).
+#[derive(Clone)]
+struct DecodedImageFrame {
+    frame: Frame,
+    delay_ms: u64,
+}
+
+/// A static, animated (GIF), or file-watched image source (PNG, JPEG, GIF,
+/// BMP, TGA, or PPM) preserving alpha transparency for Studio layer
+/// compositing. Enforces the shared R16 `memory_budget` BEFORE reading full
+/// file payloads or allocating decoded BGRA framebuffers, and releases its
+/// reservation automatically on reload or drop.
 pub struct ImageFrameSource {
     path: PathBuf,
     reload_on_change: bool,
     last_stamp: Option<(u64, Option<SystemTime>)>,
-    cached: Option<Frame>,
+    frames: Vec<DecodedImageFrame>,
+    anim_index: usize,
+    anim_elapsed_ms: u64,
     pts_ms: u64,
+    budget: StudioBudgetGuard,
 }
 
 impl ImageFrameSource {
@@ -413,8 +490,11 @@ impl ImageFrameSource {
             path: path.to_path_buf(),
             reload_on_change: true,
             last_stamp: None,
-            cached: None,
+            frames: Vec::new(),
+            anim_index: 0,
+            anim_elapsed_ms: 0,
             pts_ms: 0,
+            budget: StudioBudgetGuard::reserve("image", 0)?,
         };
         src.load_now()?;
         Ok(src)
@@ -423,6 +503,10 @@ impl ImageFrameSource {
     pub fn with_reload_on_change(mut self, reload: bool) -> Self {
         self.reload_on_change = reload;
         self
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
     }
 
     fn current_stamp(&self) -> Option<(u64, Option<SystemTime>)> {
@@ -437,30 +521,1109 @@ impl ImageFrameSource {
                 self.path.display()
             ));
         }
+        // Peek file size + image header dimensions BEFORE reading the file or
+        // allocating any BGRA pixel buffer so R16 ceilings are enforced up front.
+        let (file_bytes, est_w, est_h) = peek_image_dimensions(&self.path)?;
+        let fb_bytes = u64::from(est_w)
+            .checked_mul(u64::from(est_h))
+            .and_then(|px| px.checked_mul(4))
+            .ok_or("image dimensions overflow BGRA buffer size")?;
+        let peak_bytes = file_bytes.saturating_add(fb_bytes);
+        // Reserve full peak (raw file + decoded BGRA) before reading from disk.
+        let _read_guard = StudioBudgetGuard::reserve("image_decode", peak_bytes)?;
+
         let raw = fs::read(&self.path)
             .map_err(|e| format!("image source '{}': {e}", self.path.display()))?;
-        let (width, height, bgra) = decode_studio_image_to_bgra(&raw)?;
-        let frame = Frame::from_bgra(width, height, self.pts_ms, bgra)?;
+        let decoded_frames = decode_studio_image_frames(&raw)?;
+        let total_resident: u64 = decoded_frames
+            .iter()
+            .map(|(w, h, _)| u64::from(*w) * u64::from(*h) * 4)
+            .sum();
+        drop(_read_guard);
+        self.budget.resize(total_resident)?;
+
+        let mut built = Vec::with_capacity(decoded_frames.len());
+        for (w, h, (bgra, delay_ms)) in decoded_frames {
+            built.push(DecodedImageFrame {
+                frame: Frame::from_bgra(w, h, self.pts_ms, bgra)?,
+                delay_ms,
+            });
+        }
         self.last_stamp = self.current_stamp();
-        self.cached = Some(frame);
+        self.frames = built;
+        self.anim_index = 0;
+        self.anim_elapsed_ms = 0;
         Ok(())
     }
 }
 
-/// Pure-Rust image decoder for Studio `ImageFrameSource` supporting PPM (P6/P3),
-/// BMP (24/32-bit BI_RGB), and PNG (8-bit grayscale/RGB/palette/gray-alpha/RGBA
-/// with RFC 1951 DEFLATE inflate and all 5 PNG scanline filters).
-fn decode_studio_image_to_bgra(bytes: &[u8]) -> R<(u32, u32, Vec<u8>)> {
+/// Image slideshow source cycling through a list of image files or a directory
+/// with configurable per-slide dwell time while keeping ONLY the currently
+/// displayed image resident in the shared R16 memory budget.
+pub struct ImageSlideshowSource {
+    paths: Vec<PathBuf>,
+    dwell_ms: u64,
+    loop_playback: bool,
+    current_idx: usize,
+    slide_elapsed_ms: u64,
+    active: Option<ImageFrameSource>,
+    pts_ms: u64,
+}
+
+impl ImageSlideshowSource {
+    pub fn from_paths(paths: Vec<PathBuf>, dwell_ms: u64, loop_playback: bool) -> R<Self> {
+        if paths.is_empty() {
+            return Err("image slideshow requires at least one image path".into());
+        }
+        let first = ImageFrameSource::open(&paths[0])?;
+        Ok(Self {
+            paths,
+            dwell_ms: dwell_ms.max(100),
+            loop_playback,
+            current_idx: 0,
+            slide_elapsed_ms: 0,
+            active: Some(first),
+            pts_ms: 0,
+        })
+    }
+
+    pub fn from_directory(dir: &Path, dwell_ms: u64, loop_playback: bool) -> R<Self> {
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(dir)
+            .map_err(|e| format!("slideshow folder '{}': {e}", dir.display()))?
+        {
+            let Ok(entry) = entry else { continue };
+            let p = entry.path();
+            if p.is_file() {
+                if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                    if matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "tga" | "ppm"
+                    ) {
+                        paths.push(p);
+                    }
+                }
+            }
+        }
+        paths.sort();
+        Self::from_paths(paths, dwell_ms, loop_playback)
+    }
+
+    pub fn current_slide_index(&self) -> usize {
+        self.current_idx
+    }
+}
+
+impl FrameSource for ImageSlideshowSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        if self.slide_elapsed_ms >= self.dwell_ms && self.paths.len() > 1 {
+            self.slide_elapsed_ms = 0;
+            let next = if self.current_idx + 1 < self.paths.len() {
+                Some(self.current_idx + 1)
+            } else if self.loop_playback {
+                Some(0)
+            } else {
+                None
+            };
+            if let Some(ni) = next {
+                // Unload previous slide from R16 budget before loading next.
+                self.active = None;
+                self.active = Some(ImageFrameSource::open(&self.paths[ni])?);
+                self.current_idx = ni;
+            }
+        }
+        self.slide_elapsed_ms = self.slide_elapsed_ms.saturating_add(33);
+        let Some(active) = self.active.as_mut() else {
+            return Ok(None);
+        };
+        let mut frame = match active.read_frame()? {
+            Some(f) => f,
+            None => return Ok(None),
+        };
+        frame.pts_ms = self.pts_ms;
+        self.pts_ms = self.pts_ms.saturating_add(33);
+        Ok(Some(frame))
+    }
+}
+
+/// Peek image file byte size and `(width, height)` from minimal header bytes on
+/// disk WITHOUT loading the whole image into RAM (enforces R16 budget first).
+fn peek_image_dimensions(path: &Path) -> R<(u64, u32, u32)> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("image metadata '{}': {e}", path.display()))?;
+    let file_len = meta.len();
+    if file_len < 7 {
+        return Err(format!("image source '{}' is too small", path.display()));
+    }
+    let mut f = File::open(path)
+        .map_err(|e| format!("open image '{}': {e}", path.display()))?;
+    let mut hdr = vec![0u8; (file_len as usize).min(4096)];
+    let n = f.read(&mut hdr).map_err(|e| e.to_string())?;
+    hdr.truncate(n);
+
+    if let Some((w, h)) = peek_dimensions_from_bytes(&hdr) {
+        return Ok((file_len, w, h));
+    }
+    // JPEG SOF marker may sit beyond the first 4 KiB (after EXIF/ICC APP markers):
+    // walk marker lengths on disk without buffering the file.
+    if hdr.len() >= 2 && hdr[0] == 0xFF && hdr[1] == 0xD8 {
+        f.seek(SeekFrom::Start(2)).map_err(|e| e.to_string())?;
+        let mut scanned = 2u64;
+        let mut m = [0u8; 2];
+        while scanned + 4 <= file_len {
+            if f.read_exact(&mut m).is_err() {
+                break;
+            }
+            scanned += 2;
+            while m[0] != 0xFF {
+                m[0] = m[1];
+                let mut b = [0u8; 1];
+                if f.read_exact(&mut b).is_err() {
+                    return Err("JPEG missing SOF dimension header".into());
+                }
+                m[1] = b[0];
+                scanned += 1;
+            }
+            let marker = m[1];
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if marker == 0x00 || (0xD0..=0xD8).contains(&marker) {
+                continue;
+            }
+            let mut lb = [0u8; 2];
+            if f.read_exact(&mut lb).is_err() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes(lb) as u64;
+            if seg_len < 2 {
+                break;
+            }
+            if matches!(marker, 0xC0 | 0xC1 | 0xC2) && seg_len >= 7 {
+                let mut sof = [0u8; 5];
+                f.read_exact(&mut sof).map_err(|e| e.to_string())?;
+                let h = u32::from(u16::from_be_bytes([sof[1], sof[2]]));
+                let w = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
+                if w > 0 && h > 0 {
+                    return Ok((file_len, w, h));
+                }
+            }
+            let skip = (seg_len - 2) as i64;
+            if f.seek(SeekFrom::Current(skip)).is_err() {
+                break;
+            }
+            scanned = scanned.saturating_add(seg_len);
+        }
+        return Err("JPEG missing SOF dimension header".into());
+    }
+    Err("image source supports PNG, JPEG, GIF, BMP, TGA, and PPM files".into())
+}
+
+fn peek_dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG IHDR
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // GIF87a / GIF89a Logical Screen Descriptor
+    if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // BMP DIB header
+    if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
+        let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]);
+        let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+        return (w > 0 && h > 0).then_some((w as u32, h));
+    }
+    // PPM P6 / P3
+    if bytes.len() >= 7 && (&bytes[0..2] == b"P6" || &bytes[0..2] == b"P3") {
+        let mut i = 2usize;
+        let next_tok = |pos: &mut usize| -> Option<u32> {
+            while *pos < bytes.len() {
+                if bytes[*pos] == b'#' {
+                    while *pos < bytes.len() && bytes[*pos] != b'\n' {
+                        *pos += 1;
+                    }
+                } else if bytes[*pos].is_ascii_whitespace() {
+                    *pos += 1;
+                } else {
+                    break;
+                }
+            }
+            let s = *pos;
+            while *pos < bytes.len() && !bytes[*pos].is_ascii_whitespace() && bytes[*pos] != b'#' {
+                *pos += 1;
+            }
+            std::str::from_utf8(&bytes[s..*pos]).ok()?.parse().ok()
+        };
+        let w = next_tok(&mut i)?;
+        let h = next_tok(&mut i)?;
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    // JPEG SOF0/SOF1/SOF2 within buffer
+    if bytes.len() >= 11 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut p = 2usize;
+        while p + 4 <= bytes.len() {
+            if bytes[p] != 0xFF {
+                p += 1;
+                continue;
+            }
+            while p < bytes.len() && bytes[p] == 0xFF {
+                p += 1;
+            }
+            if p >= bytes.len() {
+                break;
+            }
+            let marker = bytes[p];
+            p += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if (0xD0..=0xD8).contains(&marker) {
+                continue;
+            }
+            if p + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[p], bytes[p + 1]]) as usize;
+            if seg_len < 2 || p + seg_len > bytes.len() {
+                break;
+            }
+            if matches!(marker, 0xC0 | 0xC1 | 0xC2) && seg_len >= 7 {
+                let h = u32::from(u16::from_be_bytes([bytes[p + 3], bytes[p + 4]]));
+                let w = u32::from(u16::from_be_bytes([bytes[p + 5], bytes[p + 6]]));
+                if w > 0 && h > 0 {
+                    return Some((w, h));
+                }
+            }
+            p += seg_len;
+        }
+    }
+    // TGA header (types 2, 3, 10, 11; 24/32/8-bit)
+    if bytes.len() >= 18
+        && bytes[1] == 0
+        && matches!(bytes[2], 2 | 3 | 10 | 11)
+        && matches!(bytes[16], 8 | 24 | 32)
+    {
+        let w = u32::from(u16::from_le_bytes([bytes[12], bytes[13]]));
+        let h = u32::from(u16::from_le_bytes([bytes[14], bytes[15]]));
+        if w > 0 && h > 0 && w <= 16_384 && h <= 16_384 {
+            return Some((w, h));
+        }
+    }
+    None
+}
+
+/// R16-budgeted single-frame image decoder used by `<img src>` in
+/// `browser_engine.rs` and single-frame callers.
+pub(super) fn decode_studio_image_to_bgra_budgeted(bytes: &[u8]) -> R<(u32, u32, Vec<u8>)> {
+    let (w, h) = peek_dimensions_from_bytes(bytes)
+        .ok_or("image source supports PNG, JPEG, GIF, BMP, TGA, and PPM files")?;
+    let need = u64::from(w)
+        .checked_mul(u64::from(h))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or("image dimensions overflow")?;
+    let _guard = StudioBudgetGuard::reserve("image_inline", need)?;
+    let frames = decode_studio_image_frames(bytes)?;
+    let (fw, fh, (bgra, _)) = frames
+        .into_iter()
+        .next()
+        .ok_or("image decoded zero frames")?;
+    Ok((fw, fh, bgra))
+}
+
+/// Pure-Rust multi-format image decoder for Studio `ImageFrameSource`
+/// supporting PNG, baseline JPEG, animated GIF87a/GIF89a, BMP, TGA, and PPM.
+fn decode_studio_image_frames(bytes: &[u8]) -> R<Vec<(u32, u32, (Vec<u8>, u64))>> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return decode_png_to_bgra(bytes);
+        let (w, h, bgra) = decode_png_to_bgra(bytes)?;
+        return Ok(vec![(w, h, (bgra, 33))]);
+    }
+    if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return decode_gif_to_bgra_frames(bytes);
+    }
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let (w, h, bgra) = decode_baseline_jpeg_to_bgra(bytes)?;
+        return Ok(vec![(w, h, (bgra, 33))]);
     }
     if bytes.len() >= 54 && &bytes[0..2] == b"BM" {
-        return decode_bmp_to_bgra(bytes);
+        let (w, h, bgra) = decode_bmp_to_bgra(bytes)?;
+        return Ok(vec![(w, h, (bgra, 33))]);
     }
     if bytes.len() >= 7 && (&bytes[0..2] == b"P6" || &bytes[0..2] == b"P3") {
-        return decode_ppm_to_bgra(bytes);
+        let (w, h, bgra) = decode_ppm_to_bgra(bytes)?;
+        return Ok(vec![(w, h, (bgra, 33))]);
     }
-    Err("image source supports PNG, BMP, and PPM files".into())
+    if bytes.len() >= 18
+        && bytes[1] == 0
+        && matches!(bytes[2], 2 | 3 | 10 | 11)
+        && matches!(bytes[16], 8 | 24 | 32)
+    {
+        let (w, h, bgra) = decode_tga_to_bgra(bytes)?;
+        return Ok(vec![(w, h, (bgra, 33))]);
+    }
+    Err("image source supports PNG, JPEG, GIF, BMP, TGA, and PPM files".into())
+}
+
+/// Pure-Rust TGA (uncompressed type 2/3 & RLE type 10/11; 8/24/32-bit) decoder.
+fn decode_tga_to_bgra(bytes: &[u8]) -> R<(u32, u32, Vec<u8>)> {
+    let id_len = usize::from(bytes[0]);
+    let img_type = bytes[2];
+    let w = usize::from(u16::from_le_bytes([bytes[12], bytes[13]]));
+    let h = usize::from(u16::from_le_bytes([bytes[14], bytes[15]]));
+    let bpp = usize::from(bytes[16]);
+    let desc = bytes[17];
+    if w == 0 || h == 0 {
+        return Err("TGA has zero dimensions".into());
+    }
+    let bytes_per_px = bpp / 8;
+    let top_down = (desc & 0x20) != 0;
+    let mut pos = 18 + id_len;
+    if pos > bytes.len() {
+        return Err("TGA header truncated".into());
+    }
+    let total_px = w.checked_mul(h).ok_or("TGA dimensions overflow")?;
+    let mut raw_px = Vec::with_capacity(total_px * 4);
+    let read_px = |p: &mut usize| -> R<[u8; 4]> {
+        if *p + bytes_per_px > bytes.len() {
+            return Err("TGA pixel payload truncated".into());
+        }
+        let px = match bytes_per_px {
+            1 => {
+                let g = bytes[*p];
+                [g, g, g, 255]
+            }
+            3 => [bytes[*p], bytes[*p + 1], bytes[*p + 2], 255],
+            4 => [bytes[*p], bytes[*p + 1], bytes[*p + 2], bytes[*p + 3]],
+            _ => return Err("TGA unsupported bit depth".into()),
+        };
+        *p += bytes_per_px;
+        Ok(px)
+    };
+    if img_type == 10 || img_type == 11 {
+        while raw_px.len() / 4 < total_px {
+            let hdr = *bytes.get(pos).ok_or("TGA RLE packet truncated")?;
+            pos += 1;
+            let count = usize::from(hdr & 0x7F) + 1;
+            if (hdr & 0x80) != 0 {
+                let px = read_px(&mut pos)?;
+                for _ in 0..count {
+                    if raw_px.len() / 4 >= total_px {
+                        break;
+                    }
+                    raw_px.extend_from_slice(&px);
+                }
+            } else {
+                for _ in 0..count {
+                    if raw_px.len() / 4 >= total_px {
+                        break;
+                    }
+                    let px = read_px(&mut pos)?;
+                    raw_px.extend_from_slice(&px);
+                }
+            }
+        }
+    } else {
+        for _ in 0..total_px {
+            raw_px.extend_from_slice(&read_px(&mut pos)?);
+        }
+    }
+    if top_down {
+        Ok((w as u32, h as u32, raw_px))
+    } else {
+        let mut flipped = vec![0u8; total_px * 4];
+        for y in 0..h {
+            let src_y = h - 1 - y;
+            flipped[y * w * 4..(y + 1) * w * 4]
+                .copy_from_slice(&raw_px[src_y * w * 4..(src_y + 1) * w * 4]);
+        }
+        Ok((w as u32, h as u32, flipped))
+    }
+}
+
+/// Pure-Rust GIF87a / GIF89a decoder supporting global/local color tables,
+/// LZW variable-code expansion, transparency index, graphic-control per-frame
+/// delays, disposal methods, and full multi-frame animations.
+fn decode_gif_to_bgra_frames(bytes: &[u8]) -> R<Vec<(u32, u32, (Vec<u8>, u64))>> {
+    if bytes.len() < 13 {
+        return Err("GIF header truncated".into());
+    }
+    let sw = usize::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let sh = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    if sw == 0 || sh == 0 {
+        return Err("GIF has zero dimensions".into());
+    }
+    let packed = bytes[10];
+    let has_gct = (packed & 0x80) != 0;
+    let gct_len = if has_gct { 1usize << ((packed & 0x07) + 1) } else { 0 };
+    let mut pos = 13usize;
+    let mut gct: Vec<[u8; 3]> = Vec::with_capacity(gct_len);
+    if has_gct {
+        if pos + gct_len * 3 > bytes.len() {
+            return Err("GIF global color table truncated".into());
+        }
+        for i in 0..gct_len {
+            gct.push([bytes[pos + i * 3], bytes[pos + i * 3 + 1], bytes[pos + i * 3 + 2]]);
+        }
+        pos += gct_len * 3;
+    }
+
+    let mut canvas = vec![0u8; sw * sh * 4];
+    let mut out_frames = Vec::new();
+    let mut delay_ms = 100u64;
+    let mut trans_idx: Option<u8> = None;
+    let mut disposal = 0u8;
+
+    let read_subblocks = |pos: &mut usize| -> Vec<u8> {
+        let mut data = Vec::new();
+        while *pos < bytes.len() {
+            let len = usize::from(bytes[*pos]);
+            *pos += 1;
+            if len == 0 {
+                break;
+            }
+            let end = (*pos + len).min(bytes.len());
+            data.extend_from_slice(&bytes[*pos..end]);
+            *pos = end;
+        }
+        data
+    };
+
+    while pos < bytes.len() {
+        let intro = bytes[pos];
+        pos += 1;
+        match intro {
+            0x3B => break, // GIF Trailer
+            0x21 => {
+                if pos >= bytes.len() {
+                    break;
+                }
+                let label = bytes[pos];
+                pos += 1;
+                let sub = read_subblocks(&mut pos);
+                if label == 0xF9 && sub.len() >= 4 {
+                    disposal = (sub[0] >> 2) & 0x07;
+                    let has_trans = (sub[0] & 0x01) != 0;
+                    let cs = u64::from(u16::from_le_bytes([sub[1], sub[2]]));
+                    delay_ms = if cs == 0 { 100 } else { (cs * 10).max(20) };
+                    trans_idx = has_trans.then_some(sub[3]);
+                }
+            }
+            0x2C => {
+                if pos + 9 > bytes.len() {
+                    return Err("GIF image descriptor truncated".into());
+                }
+                let left = usize::from(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]));
+                let top = usize::from(u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]));
+                let iw = usize::from(u16::from_le_bytes([bytes[pos + 4], bytes[pos + 5]]));
+                let ih = usize::from(u16::from_le_bytes([bytes[pos + 6], bytes[pos + 7]]));
+                let lpacked = bytes[pos + 8];
+                pos += 9;
+                let has_lct = (lpacked & 0x80) != 0;
+                let interlaced = (lpacked & 0x40) != 0;
+                let lct = if has_lct {
+                    let count = 1usize << ((lpacked & 0x07) + 1);
+                    if pos + count * 3 > bytes.len() {
+                        return Err("GIF local color table truncated".into());
+                    }
+                    let mut pal = Vec::with_capacity(count);
+                    for i in 0..count {
+                        pal.push([bytes[pos + i * 3], bytes[pos + i * 3 + 1], bytes[pos + i * 3 + 2]]);
+                    }
+                    pos += count * 3;
+                    pal
+                } else {
+                    gct.clone()
+                };
+                if pos >= bytes.len() {
+                    return Err("GIF missing LZW min code size".into());
+                }
+                let min_code_size = bytes[pos];
+                pos += 1;
+                let lzw_stream = read_subblocks(&mut pos);
+                let indices = gif_lzw_decode(min_code_size, &lzw_stream, iw * ih)?;
+                let prev_canvas = (disposal == 3).then(|| canvas.clone());
+
+                let mut src_row = 0usize;
+                let map_row = |r: usize| -> usize {
+                    if !interlaced {
+                        return r;
+                    }
+                    let mut acc = 0usize;
+                    for (start, step) in [(0usize, 8usize), (4, 8), (2, 4), (1, 2)] {
+                        let count = if ih > start { (ih - 1 - start) / step + 1 } else { 0 };
+                        if r < acc + count {
+                            return start + (r - acc) * step;
+                        }
+                        acc += count;
+                    }
+                    r.min(ih.saturating_sub(1))
+                };
+                for y in 0..ih {
+                    let dy = top + map_row(src_row);
+                    src_row += 1;
+                    if dy >= sh {
+                        continue;
+                    }
+                    for x in 0..iw {
+                        let dx = left + x;
+                        if dx >= sw {
+                            continue;
+                        }
+                        let ci = indices[y * iw + x];
+                        if trans_idx == Some(ci) {
+                            continue;
+                        }
+                        let rgb = lct.get(usize::from(ci)).copied().unwrap_or([0, 0, 0]);
+                        let dst = (dy * sw + dx) * 4;
+                        canvas[dst] = rgb[2];
+                        canvas[dst + 1] = rgb[1];
+                        canvas[dst + 2] = rgb[0];
+                        canvas[dst + 3] = 255;
+                    }
+                }
+                out_frames.push((sw as u32, sh as u32, (canvas.clone(), delay_ms)));
+                match disposal {
+                    2 => {
+                        for y in top..(top + ih).min(sh) {
+                            for x in left..(left + iw).min(sw) {
+                                let dst = (y * sw + x) * 4;
+                                canvas[dst..dst + 4].fill(0);
+                            }
+                        }
+                    }
+                    3 => {
+                        if let Some(prev) = prev_canvas {
+                            canvas = prev;
+                        }
+                    }
+                    _ => {}
+                }
+                delay_ms = 100;
+                trans_idx = None;
+                disposal = 0;
+            }
+            _ => break,
+        }
+    }
+    if out_frames.is_empty() {
+        return Err("GIF contained no image frames".into());
+    }
+    Ok(out_frames)
+}
+
+fn gif_lzw_decode(min_code_size: u8, data: &[u8], expected: usize) -> R<Vec<u8>> {
+    if min_code_size < 2 || min_code_size > 11 {
+        return Err("GIF invalid LZW minimum code size".into());
+    }
+    let clear = 1u16 << min_code_size;
+    let eoi = clear + 1;
+    let mut code_size = u32::from(min_code_size) + 1;
+    let mut dict: Vec<Vec<u8>> = (0..clear).map(|i| vec![i as u8]).collect();
+    dict.push(Vec::new()); // clear
+    dict.push(Vec::new()); // eoi
+
+    let mut bit_pos = 0usize;
+    let read_code = |bit_pos: &mut usize, cs: u32| -> Option<u16> {
+        if *bit_pos + cs as usize > data.len() * 8 {
+            return None;
+        }
+        let mut val = 0u32;
+        for b in 0..cs as usize {
+            let byte = data[(*bit_pos + b) >> 3];
+            val |= u32::from((byte >> ((*bit_pos + b) & 7)) & 1) << b;
+        }
+        *bit_pos += cs as usize;
+        Some(val as u16)
+    };
+
+    let mut out = Vec::with_capacity(expected);
+    let mut prev: Option<Vec<u8>> = None;
+    while out.len() < expected {
+        let Some(code) = read_code(&mut bit_pos, code_size) else {
+            break;
+        };
+        if code == clear {
+            dict.truncate(usize::from(eoi) + 1);
+            code_size = u32::from(min_code_size) + 1;
+            prev = None;
+            continue;
+        }
+        if code == eoi {
+            break;
+        }
+        let entry = if usize::from(code) < dict.len() {
+            dict[usize::from(code)].clone()
+        } else if usize::from(code) == dict.len() {
+            let Some(mut p) = prev.clone() else {
+                return Err("GIF LZW invalid initial code".into());
+            };
+            p.push(p[0]);
+            p
+        } else {
+            return Err("GIF LZW code out of range".into());
+        };
+        out.extend_from_slice(&entry);
+        if let Some(mut p) = prev {
+            if dict.len() < 4096 {
+                p.push(entry[0]);
+                dict.push(p);
+                if dict.len() == (1usize << code_size) && code_size < 12 {
+                    code_size += 1;
+                }
+            }
+        }
+        prev = Some(entry);
+    }
+    out.resize(expected, 0);
+    Ok(out)
+}
+
+/// Pure-Rust baseline DCT JPEG (SOF0, DQT, DHT, DRI, SOS) decoder supporting
+/// grayscale and 4:4:4 / 4:2:2 / 4:2:0 / 4:4:0 YCbCr to BGRA.
+fn decode_baseline_jpeg_to_bgra(bytes: &[u8]) -> R<(u32, u32, Vec<u8>)> {
+    const ZIGZAG: [usize; 64] = [
+         0,  1,  8, 16,  9,  2,  3, 10, 17, 24, 32, 25, 18, 11,  4,  5,
+        12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13,  6,  7, 14, 21, 28,
+        35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    ];
+    #[derive(Clone, Default)]
+    struct JpegHuff {
+        counts: [u8; 16],
+        syms: Vec<u8>,
+        max_code: [i32; 16],
+        val_offset: [i32; 16],
+    }
+    impl JpegHuff {
+        fn build(counts: [u8; 16], syms: Vec<u8>) -> Self {
+            let mut h = Self {
+                counts,
+                syms,
+                max_code: [-1; 16],
+                val_offset: [0; 16],
+            };
+            let mut code = 0i32;
+            let mut k = 0i32;
+            for i in 0..16 {
+                let c = i32::from(counts[i]);
+                if c > 0 {
+                    h.val_offset[i] = k - code;
+                    code += c;
+                    h.max_code[i] = code - 1;
+                    k += c;
+                }
+                code <<= 1;
+            }
+            h
+        }
+    }
+    #[derive(Clone, Copy, Default)]
+    struct Comp {
+        id: u8,
+        hs: usize,
+        vs: usize,
+        qt: usize,
+        dc_t: usize,
+        ac_t: usize,
+        dc_pred: i32,
+    }
+
+    let mut qtables = [[1u16; 64]; 4];
+    let mut dc_huff: [Option<JpegHuff>; 4] = Default::default();
+    let mut ac_huff: [Option<JpegHuff>; 4] = Default::default();
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut comps: Vec<Comp> = Vec::new();
+    let mut restart_interval = 0usize;
+    let mut pos = 2usize;
+    let mut sos_start = None;
+
+    while pos + 2 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            pos += 1;
+            continue;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xD9 {
+            break;
+        }
+        if (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            return Err("JPEG segment truncated".into());
+        }
+        let seg = &bytes[pos + 2..pos + seg_len];
+        pos += seg_len;
+        match marker {
+            0xDB => {
+                let mut qpos = 0usize;
+                while qpos < seg.len() {
+                    let info = seg[qpos];
+                    qpos += 1;
+                    let prec = info >> 4;
+                    let id = usize::from(info & 0x0F);
+                    if id >= 4 {
+                        return Err("JPEG invalid DQT id".into());
+                    }
+                    if prec == 0 {
+                        if qpos + 64 > seg.len() {
+                            return Err("JPEG DQT truncated".into());
+                        }
+                        for i in 0..64 {
+                            qtables[id][ZIGZAG[i]] = u16::from(seg[qpos + i]);
+                        }
+                        qpos += 64;
+                    } else {
+                        if qpos + 128 > seg.len() {
+                            return Err("JPEG 16-bit DQT truncated".into());
+                        }
+                        for i in 0..64 {
+                            qtables[id][ZIGZAG[i]] =
+                                u16::from_be_bytes([seg[qpos + i * 2], seg[qpos + i * 2 + 1]]);
+                        }
+                        qpos += 128;
+                    }
+                }
+            }
+            0xC4 => {
+                let mut hpos = 0usize;
+                while hpos < seg.len() {
+                    let info = seg[hpos];
+                    hpos += 1;
+                    let class = info >> 4;
+                    let id = usize::from(info & 0x0F);
+                    if id >= 4 || hpos + 16 > seg.len() {
+                        return Err("JPEG DHT invalid".into());
+                    }
+                    let mut counts = [0u8; 16];
+                    counts.copy_from_slice(&seg[hpos..hpos + 16]);
+                    hpos += 16;
+                    let total: usize = counts.iter().map(|&c| usize::from(c)).sum();
+                    if hpos + total > seg.len() {
+                        return Err("JPEG DHT symbols truncated".into());
+                    }
+                    let syms = seg[hpos..hpos + total].to_vec();
+                    hpos += total;
+                    let table = JpegHuff::build(counts, syms);
+                    if class == 0 {
+                        dc_huff[id] = Some(table);
+                    } else {
+                        ac_huff[id] = Some(table);
+                    }
+                }
+            }
+            0xDD if seg.len() >= 2 => {
+                restart_interval = usize::from(u16::from_be_bytes([seg[0], seg[1]]));
+            }
+            0xC0 | 0xC1 if seg.len() >= 6 => {
+                let prec = seg[0];
+                if prec != 8 {
+                    return Err("JPEG only 8-bit baseline precision is supported".into());
+                }
+                height = usize::from(u16::from_be_bytes([seg[1], seg[2]]));
+                width = usize::from(u16::from_be_bytes([seg[3], seg[4]]));
+                let nc = usize::from(seg[5]);
+                if nc != 1 && nc != 3 {
+                    return Err("JPEG supports 1-component grayscale or 3-component YCbCr".into());
+                }
+                if seg.len() < 6 + nc * 3 {
+                    return Err("JPEG SOF0 component table truncated".into());
+                }
+                comps.clear();
+                for c in 0..nc {
+                    let off = 6 + c * 3;
+                    comps.push(Comp {
+                        id: seg[off],
+                        hs: usize::from(seg[off + 1] >> 4).max(1),
+                        vs: usize::from(seg[off + 1] & 0x0F).max(1),
+                        qt: usize::from(seg[off + 2]).min(3),
+                        ..Comp::default()
+                    });
+                }
+            }
+            0xC2 => return Err("Progressive JPEG (SOF2) is not supported; use baseline JPEG".into()),
+            0xDA if seg.len() >= 1 => {
+                let ns = usize::from(seg[0]);
+                if seg.len() < 1 + ns * 2 {
+                    return Err("JPEG SOS truncated".into());
+                }
+                for c in 0..ns {
+                    let cid = seg[1 + c * 2];
+                    let td_ta = seg[2 + c * 2];
+                    if let Some(comp) = comps.iter_mut().find(|x| x.id == cid) {
+                        comp.dc_t = usize::from(td_ta >> 4).min(3);
+                        comp.ac_t = usize::from(td_ta & 0x0F).min(3);
+                    }
+                }
+                sos_start = Some(pos);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    let scan_off = sos_start.ok_or("JPEG missing SOS scan data")?;
+    if width == 0 || height == 0 || comps.is_empty() {
+        return Err("JPEG missing SOF0 dimensions".into());
+    }
+
+    struct JpegBits<'a> {
+        data: &'a [u8],
+        pos: usize,
+        buf: u32,
+        bits: u32,
+    }
+    impl<'a> JpegBits<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self { data, pos: 0, buf: 0, bits: 0 }
+        }
+        fn fill(&mut self) {
+            while self.bits <= 24 && self.pos < self.data.len() {
+                let b = self.data[self.pos];
+                self.pos += 1;
+                if b == 0xFF {
+                    if let Some(&next) = self.data.get(self.pos) {
+                        if next == 0x00 {
+                            self.pos += 1;
+                        } else {
+                            // Hit marker (RST or EOI): pad zeros and stop before marker
+                            self.pos -= 1;
+                            self.buf <<= 8;
+                            self.bits += 8;
+                            continue;
+                        }
+                    }
+                }
+                self.buf = (self.buf << 8) | u32::from(b);
+                self.bits += 8;
+            }
+        }
+        fn read_bit(&mut self) -> u32 {
+            if self.bits == 0 {
+                self.fill();
+                if self.bits == 0 {
+                    return 0;
+                }
+            }
+            self.bits -= 1;
+            (self.buf >> self.bits) & 1
+        }
+        fn read_bits(&mut self, n: u32) -> i32 {
+            if n == 0 {
+                return 0;
+            }
+            if self.bits < n {
+                self.fill();
+            }
+            let avail = self.bits.min(n);
+            let mut v = 0u32;
+            if avail > 0 {
+                self.bits -= avail;
+                v = (self.buf >> self.bits) & ((1u32 << avail) - 1);
+            }
+            if avail < n {
+                v <<= n - avail;
+            }
+            v as i32
+        }
+        fn decode_huff(&mut self, h: &JpegHuff) -> R<u8> {
+            let mut code = 0i32;
+            for len in 0..16 {
+                code = (code << 1) | self.read_bit() as i32;
+                if code <= h.max_code[len] {
+                    let idx = (code + h.val_offset[len]) as usize;
+                    return h.syms.get(idx).copied().ok_or_else(|| "JPEG Huffman lookup out of bounds".into());
+                }
+            }
+            Err("JPEG invalid Huffman code".into())
+        }
+        fn align_restart(&mut self) {
+            self.buf = 0;
+            self.bits = 0;
+            if self.pos + 1 < self.data.len()
+                && self.data[self.pos] == 0xFF
+                && (0xD0..=0xD7).contains(&self.data[self.pos + 1])
+            {
+                self.pos += 2;
+            }
+        }
+    }
+
+    let extend_sign = |val: i32, bits: u32| -> i32 {
+        if bits == 0 {
+            0
+        } else if val < (1 << (bits - 1)) {
+            val - ((1 << bits) - 1)
+        } else {
+            val
+        }
+    };
+
+    // Exact 8x8 separable IDCT (IEEE 1180 cosine matrix).
+    let mut cos_tbl = [[0.0f32; 8]; 8];
+    for u in 0..8 {
+        let alpha = if u == 0 { 0.707_106_77_f32 } else { 1.0f32 };
+        for x in 0..8 {
+            cos_tbl[u][x] = alpha
+                * 0.5
+                * (((2 * x + 1) * u) as f32 * std::f32::consts::PI / 16.0).cos();
+        }
+    }
+    let idct_8x8 = |block: &[i32; 64]| -> [u8; 64] {
+        let mut tmp = [0.0f32; 64];
+        for y in 0..8 {
+            for x in 0..8 {
+                let mut s = 0.0f32;
+                for u in 0..8 {
+                    s += block[y * 8 + u] as f32 * cos_tbl[u][x];
+                }
+                tmp[y * 8 + x] = s;
+            }
+        }
+        let mut out = [0u8; 64];
+        for y in 0..8 {
+            for x in 0..8 {
+                let mut s = 0.0f32;
+                for v in 0..8 {
+                    s += tmp[v * 8 + x] * cos_tbl[v][y];
+                }
+                out[y * 8 + x] = (s + 128.5).clamp(0.0, 255.0) as u8;
+            }
+        }
+        out
+    };
+
+    let h_max = comps.iter().map(|c| c.hs).max().unwrap_or(1);
+    let v_max = comps.iter().map(|c| c.vs).max().unwrap_or(1);
+    let mcu_w = h_max * 8;
+    let mcu_h = v_max * 8;
+    let mcu_cols = width.div_ceil(mcu_w);
+    let mcu_rows = height.div_ceil(mcu_h);
+
+    let mut planes: Vec<(usize, usize, Vec<u8>)> = comps
+        .iter()
+        .map(|c| {
+            let pw = mcu_cols * c.hs * 8;
+            let ph = mcu_rows * c.vs * 8;
+            (pw, ph, vec![128u8; pw * ph])
+        })
+        .collect();
+
+    let mut br = JpegBits::new(&bytes[scan_off..]);
+    let mut mcu_done = 0usize;
+    for my in 0..mcu_rows {
+        for mx in 0..mcu_cols {
+            if restart_interval > 0 && mcu_done > 0 && mcu_done % restart_interval == 0 {
+                br.align_restart();
+                for comp in &mut comps {
+                    comp.dc_pred = 0;
+                }
+            }
+            for (ci, comp) in comps.iter_mut().enumerate() {
+                let dch = dc_huff[comp.dc_t]
+                    .as_ref()
+                    .ok_or("JPEG missing DC Huffman table")?;
+                let ach = ac_huff[comp.ac_t]
+                    .as_ref()
+                    .ok_or("JPEG missing AC Huffman table")?;
+                let qt = &qtables[comp.qt];
+                let (pw, _, ref mut pbuf) = planes[ci];
+                for vy in 0..comp.vs {
+                    for hx in 0..comp.hs {
+                        let mut block = [0i32; 64];
+                        let dc_cat = u32::from(br.decode_huff(dch)? & 0x0F);
+                        let dc_diff = extend_sign(br.read_bits(dc_cat), dc_cat);
+                        comp.dc_pred += dc_diff;
+                        block[0] = comp.dc_pred * i32::from(qt[0]);
+
+                        let mut k = 1usize;
+                        while k < 64 {
+                            let rs = br.decode_huff(ach)?;
+                            if rs == 0 {
+                                break;
+                            }
+                            let run = usize::from(rs >> 4);
+                            let cat = u32::from(rs & 0x0F);
+                            k += run;
+                            if k >= 64 {
+                                break;
+                            }
+                            let val = extend_sign(br.read_bits(cat), cat);
+                            let idx = ZIGZAG[k];
+                            block[idx] = val * i32::from(qt[idx]);
+                            k += 1;
+                        }
+                        let pixels = idct_8x8(&block);
+                        let bx = (mx * comp.hs + hx) * 8;
+                        let by = (my * comp.vs + vy) * 8;
+                        for py in 0..8 {
+                            let dst = (by + py) * pw + bx;
+                            pbuf[dst..dst + 8].copy_from_slice(&pixels[py * 8..py * 8 + 8]);
+                        }
+                    }
+                }
+            }
+            mcu_done += 1;
+        }
+    }
+
+    let mut bgra = vec![0u8; width * height * 4];
+    if comps.len() == 1 {
+        let (pw, _, ref ybuf) = planes[0];
+        for y in 0..height {
+            for x in 0..width {
+                let g = ybuf[y * pw + x];
+                let di = (y * width + x) * 4;
+                bgra[di..di + 4].copy_from_slice(&[g, g, g, 255]);
+            }
+        }
+    } else {
+        let (yw, _, ref yp) = planes[0];
+        let (cw, _, ref cbp) = planes[1];
+        let (rw, _, ref crp) = planes[2];
+        let c1_hs = comps[1].hs;
+        let c1_vs = comps[1].vs;
+        let c2_hs = comps[2].hs;
+        let c2_vs = comps[2].vs;
+        for y in 0..height {
+            let cy1 = (y * c1_vs) / v_max;
+            let cy2 = (y * c2_vs) / v_max;
+            for x in 0..width {
+                let cx1 = (x * c1_hs) / h_max;
+                let cx2 = (x * c2_hs) / h_max;
+                let yy = f32::from(yp[y * yw + x]);
+                let cb = f32::from(cbp[cy1 * cw + cx1]) - 128.0;
+                let cr = f32::from(crp[cy2 * rw + cx2]) - 128.0;
+                let r = (yy + 1.402 * cr).round().clamp(0.0, 255.0) as u8;
+                let g = (yy - 0.344_136 * cb - 0.714_136 * cr)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let b = (yy + 1.772 * cb).round().clamp(0.0, 255.0) as u8;
+                let di = (y * width + x) * 4;
+                bgra[di] = b;
+                bgra[di + 1] = g;
+                bgra[di + 2] = r;
+                bgra[di + 3] = 255;
+            }
+        }
+    }
+    Ok((width as u32, height as u32, bgra))
 }
 
 fn decode_ppm_to_bgra(bytes: &[u8]) -> R<(u32, u32, Vec<u8>)> {
@@ -874,14 +2037,23 @@ fn decode_png_to_bgra(bytes: &[u8]) -> R<(u32, u32, Vec<u8>)> {
 
 impl FrameSource for ImageFrameSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
-        if self.cached.is_none()
+        if self.frames.is_empty()
             || (self.reload_on_change && self.current_stamp() != self.last_stamp)
         {
             self.load_now()?;
         }
-        let Some(mut frame) = self.cached.clone() else {
+        if self.frames.is_empty() {
             return Ok(None);
-        };
+        }
+        if self.frames.len() > 1 {
+            let cur_delay = self.frames[self.anim_index].delay_ms.max(20);
+            if self.anim_elapsed_ms >= cur_delay {
+                self.anim_elapsed_ms = 0;
+                self.anim_index = (self.anim_index + 1) % self.frames.len();
+            }
+            self.anim_elapsed_ms = self.anim_elapsed_ms.saturating_add(33);
+        }
+        let mut frame = self.frames[self.anim_index].frame.clone();
         frame.pts_ms = self.pts_ms;
         self.pts_ms = self.pts_ms.saturating_add(33);
         Ok(Some(frame))
@@ -889,7 +2061,7 @@ impl FrameSource for ImageFrameSource {
 }
 
 /// 5x7 crisp monochrome bitmap glyph rows (top to bottom, 5 LSB bits, bit 4 = left).
-fn glyph_5x7(ch: char) -> [u8; 7] {
+pub(super) fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch {
         ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
@@ -1193,7 +2365,7 @@ impl FrameSource for TextFrameSource {
     }
 }
 
-/// Target for a pure-Rust HTML/CSS overlay source (`SourceKind::Browser`).
+/// Target for a pure-Rust HTML/CSS/SVG/Canvas/JS browser source (`SourceKind::Browser`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BrowserTarget {
     Url(String),
@@ -1201,221 +2373,9 @@ pub enum BrowserTarget {
     InlineHtml(String),
 }
 
-fn parse_css_color_bgra(raw: &str) -> Option<[u8; 4]> {
-    let s = raw.trim().to_ascii_lowercase();
-    if s == "transparent" || s == "none" {
-        return Some([0, 0, 0, 0]);
-    }
-    if let Some(hex) = s.strip_prefix('#') {
-        if hex.len() == 3 {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
-            return Some([b, g, r, 255]);
-        }
-        if hex.len() == 6 {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            return Some([b, g, r, 255]);
-        }
-        if hex.len() == 8 {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-            return Some([b, g, r, a]);
-        }
-    }
-    if let Some(inner) = s
-        .strip_prefix("rgba(")
-        .or_else(|| s.strip_prefix("rgb("))
-        .and_then(|v| v.strip_suffix(')'))
-    {
-        let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-        if parts.len() >= 3 {
-            let r = parts[0].parse::<u8>().ok()?;
-            let g = parts[1].parse::<u8>().ok()?;
-            let b = parts[2].parse::<u8>().ok()?;
-            let a = if parts.len() >= 4 {
-                if let Ok(af) = parts[3].parse::<f32>() {
-                    if af <= 1.0 {
-                        (af.clamp(0.0, 1.0) * 255.0).round() as u8
-                    } else {
-                        af.clamp(0.0, 255.0).round() as u8
-                    }
-                } else {
-                    255
-                }
-            } else {
-                255
-            };
-            return Some([b, g, r, a]);
-        }
-    }
-    Some(match s.as_str() {
-        "white" => [255, 255, 255, 255],
-        "black" => [0, 0, 0, 255],
-        "red" => [32, 32, 235, 255],
-        "green" => [48, 200, 48, 255],
-        "blue" => [235, 96, 32, 255],
-        "yellow" | "gold" => [32, 215, 250, 255],
-        "cyan" => [240, 220, 32, 255],
-        "gray" | "grey" => [128, 128, 128, 255],
-        _ => return None,
-    })
-}
-
-fn decode_html_entities(raw: &str) -> String {
-    raw.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&nbsp;", " ")
-}
-
-fn extract_css_property(css: &str, prop: &str) -> Option<String> {
-    let lower = css.to_ascii_lowercase();
-    let needle = format!("{prop}:");
-    let mut best: Option<String> = None;
-    let mut pos = 0usize;
-    while let Some(rel) = lower[pos..].find(&needle) {
-        let start = pos + rel + needle.len();
-        let tail = &css[start..];
-        let end = tail.find([';', '}']).unwrap_or(tail.len());
-        let val = tail[..end].trim();
-        if !val.is_empty() {
-            best = Some(val.to_owned());
-        }
-        pos = start + end;
-    }
-    best
-}
-
-fn strip_html_tag_blocks(html: &str, tag: &str) -> String {
-    let mut out = html.to_owned();
-    let open_pat = format!("<{tag}");
-    let close_pat = format!("</{tag}>");
-    loop {
-        let lower = out.to_ascii_lowercase();
-        let Some(s) = lower.find(&open_pat) else {
-            break;
-        };
-        let end = lower[s..]
-            .find(&close_pat)
-            .map(|e| s + e + close_pat.len())
-            .unwrap_or(out.len());
-        out.replace_range(s..end, " ");
-    }
-    out
-}
-
-fn collect_style_blocks(html: &str) -> String {
-    let mut css = String::new();
-    let lower = html.to_ascii_lowercase();
-    let mut pos = 0usize;
-    while let Some(rel) = lower[pos..].find("<style") {
-        let start = pos + rel;
-        let Some(gt) = lower[start..].find('>') else {
-            break;
-        };
-        let body_start = start + gt + 1;
-        let body_end = lower[body_start..]
-            .find("</style>")
-            .map(|e| body_start + e)
-            .unwrap_or(html.len());
-        css.push_str(&html[body_start..body_end]);
-        css.push('\n');
-        pos = body_end;
-    }
-    // Also fold inline style="..." declarations.
-    let mut spos = 0usize;
-    while let Some(rel) = lower[spos..].find("style=\"") {
-        let val_start = spos + rel + 7;
-        if let Some(q) = html[val_start..].find('"') {
-            css.push_str(&html[val_start..val_start + q]);
-            css.push(';');
-            spos = val_start + q + 1;
-        } else {
-            break;
-        }
-    }
-    css
-}
-
-/// Extract styled text lines from HTML markup without external engines.
-fn parse_html_overlay_lines(html: &str) -> Vec<(String, u32)> {
-    let cleaned = strip_html_tag_blocks(&strip_html_tag_blocks(html, "script"), "style");
-    let cleaned = strip_html_tag_blocks(&cleaned, "head");
-    let mut lines: Vec<(String, u32)> = Vec::new();
-    let mut cur = String::new();
-    let mut cur_scale = 2u32;
-    let bytes = cleaned.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if let Some(gt) = cleaned[i..].find('>') {
-                let tag_raw = cleaned[i + 1..i + gt].trim();
-                let tag_lower = tag_raw.to_ascii_lowercase();
-                let tag_name = tag_lower
-                    .trim_start_matches('/')
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("");
-                let is_close = tag_lower.starts_with('/');
-                let is_block = matches!(
-                    tag_name,
-                    "h1" | "h2"
-                        | "h3"
-                        | "h4"
-                        | "h5"
-                        | "h6"
-                        | "p"
-                        | "div"
-                        | "br"
-                        | "li"
-                        | "header"
-                        | "footer"
-                        | "section"
-                        | "tr"
-                );
-                if is_block && !cur.trim().is_empty() {
-                    lines.push((decode_html_entities(cur.trim()), cur_scale));
-                    cur.clear();
-                }
-                if !is_close {
-                    match tag_name {
-                        "h1" => cur_scale = 4,
-                        "h2" | "h3" => cur_scale = 3,
-                        "p" | "div" | "li" | "span" => cur_scale = 2,
-                        _ => {}
-                    }
-                } else if matches!(tag_name, "h1" | "h2" | "h3") {
-                    cur_scale = 2;
-                }
-                i += gt + 1;
-                continue;
-            }
-        }
-        let ch = cleaned[i..].chars().next().unwrap_or(' ');
-        if ch == '\r' || ch == '\n' || ch == '\t' {
-            if !cur.ends_with(' ') {
-                cur.push(' ');
-            }
-        } else {
-            cur.push(ch);
-        }
-        i += ch.len_utf8();
-    }
-    if !cur.trim().is_empty() {
-        lines.push((decode_html_entities(cur.trim()), cur_scale));
-    }
-    lines
-}
-
 fn fetch_browser_url(url: &str, timeout: Duration) -> R<String> {
+    const MAX_BROWSER_HTTP_BYTES: usize = 2 * 1024 * 1024;
+    let _fetch_budget = StudioBudgetGuard::reserve("browser_http", MAX_BROWSER_HTTP_BYTES as u64)?;
     let trimmed = url.trim();
     if let Some(rest) = trimmed.strip_prefix("https://") {
         let (authority, path_and_query) = match rest.find('/') {
@@ -1435,7 +2395,7 @@ fn fetch_browser_url(url: &str, timeout: Duration) -> R<String> {
             body: &[],
             connect_timeout: timeout,
             timeout,
-            max_reply: 4 * 1024 * 1024,
+            max_reply: MAX_BROWSER_HTTP_BYTES,
         };
         let resp = disc_os_ffi::tls_http::send(&req)?;
         if resp.code < 200 || resp.code >= 300 {
@@ -1472,12 +2432,13 @@ fn fetch_browser_url(url: &str, timeout: Duration) -> R<String> {
     let mut raw = Vec::new();
     let mut buf = [0u8; 4096];
     let mut total = 0usize;
-    while total < 1024 * 1024 {
+    while total < MAX_BROWSER_HTTP_BYTES {
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                raw.extend_from_slice(&buf[..n]);
-                total += n;
+                let take = n.min(MAX_BROWSER_HTTP_BYTES - total);
+                raw.extend_from_slice(&buf[..take]);
+                total += take;
             }
             Err(_) => break,
         }
@@ -1490,10 +2451,11 @@ fn fetch_browser_url(url: &str, timeout: Duration) -> R<String> {
     Ok(String::from_utf8_lossy(body).into_owned())
 }
 
-/// Pure-Rust HTML/CSS overlay & live web widget source (`SourceKind::Browser`).
-/// Renders HTML/CSS documents from HTTP/HTTPS URLs, local `.html` files, or
-/// inline HTML strings directly into Studio BGRA frames with alpha compositing
-/// and zero external browser or WebView dependencies.
+/// Pure-Rust HTML5 / CSS / SVG / Canvas / JS overlay & live web widget source
+/// (`SourceKind::Browser`). Renders full DOM trees, CSS cascade/flexbox/gradients/
+/// rounded borders/shadows, inline `<svg>`, `<canvas>`, `<img>`, and live
+/// scripted `requestAnimationFrame`/`setInterval` animations directly into an
+/// R16-budgeted BGRA framebuffer with zero external browser or WebView runtime.
 pub struct BrowserFrameSource {
     pub target: BrowserTarget,
     pub width: u32,
@@ -1502,21 +2464,31 @@ pub struct BrowserFrameSource {
     pub refresh_interval: Duration,
     last_fetch: Option<Instant>,
     last_file_stamp: Option<(u64, Option<SystemTime>)>,
-    cached: Option<Frame>,
+    document: Option<BrowserDocument>,
+    framebuffer: Vec<u8>,
+    budget: StudioBudgetGuard,
     pts_ms: u64,
 }
 
 impl BrowserFrameSource {
     pub fn new(target: BrowserTarget, width: u32, height: u32) -> Self {
+        let w = width.max(2);
+        let h = height.max(2);
+        let budget = StudioBudgetGuard::reserve("browser", 0).unwrap_or(StudioBudgetGuard {
+            name: String::new(),
+            bytes: 0,
+        });
         Self {
             target,
-            width: width.max(2),
-            height: height.max(2),
+            width: w,
+            height: h,
             custom_css: None,
             refresh_interval: Duration::from_secs(2),
             last_fetch: None,
             last_file_stamp: None,
-            cached: None,
+            document: None,
+            framebuffer: Vec::new(),
+            budget,
             pts_ms: 0,
         }
     }
@@ -1543,33 +2515,40 @@ impl BrowserFrameSource {
 
     pub fn with_custom_css(mut self, css: &str) -> Self {
         self.custom_css = Some(css.to_owned());
-        self.cached = None;
+        self.document = None;
         self
     }
 
-    fn load_html(&mut self) -> R<Option<String>> {
+    pub fn has_live_animation(&self) -> bool {
+        self.document
+            .as_ref()
+            .is_some_and(BrowserDocument::has_live_timers)
+    }
+
+    fn load_html_if_needed(&mut self) -> R<Option<(String, Option<PathBuf>)>> {
         match &self.target {
             BrowserTarget::InlineHtml(html) => {
-                if self.cached.is_some() {
+                if self.document.is_some() {
                     Ok(None)
                 } else {
-                    Ok(Some(html.clone()))
+                    Ok(Some((html.clone(), None)))
                 }
             }
             BrowserTarget::File(path) => {
-                let stamp = fs::metadata(path)
-                    .ok()
-                    .map(|m| (m.len(), m.modified().ok()));
-                if self.cached.is_some() && stamp == self.last_file_stamp {
+                let meta = fs::metadata(path)
+                    .map_err(|e| format!("browser source file '{}': {e}", path.display()))?;
+                let stamp = Some((meta.len(), meta.modified().ok()));
+                if self.document.is_some() && stamp == self.last_file_stamp {
                     return Ok(None);
                 }
+                let _file_budget = StudioBudgetGuard::reserve("browser_html", meta.len())?;
                 let html = fs::read_to_string(path)
                     .map_err(|e| format!("browser source file '{}': {e}", path.display()))?;
                 self.last_file_stamp = stamp;
-                Ok(Some(html))
+                Ok(Some((html, path.parent().map(Path::to_path_buf))))
             }
             BrowserTarget::Url(url) => {
-                if self.cached.is_some()
+                if self.document.is_some()
                     && self
                         .last_fetch
                         .is_some_and(|t| t.elapsed() < self.refresh_interval)
@@ -1578,79 +2557,42 @@ impl BrowserFrameSource {
                 }
                 let html = fetch_browser_url(url, Duration::from_secs(3))?;
                 self.last_fetch = Some(Instant::now());
-                Ok(Some(html))
+                Ok(Some((html, None)))
             }
         }
-    }
-
-    fn render_html(&self, html: &str) -> R<Frame> {
-        let mut css = collect_style_blocks(html);
-        if let Some(custom) = &self.custom_css {
-            css.push('\n');
-            css.push_str(custom);
-        }
-        let bg = extract_css_property(&css, "background-color")
-            .or_else(|| extract_css_property(&css, "background"))
-            .and_then(|v| parse_css_color_bgra(&v))
-            .unwrap_or([0, 0, 0, 0]);
-        let fg = extract_css_property(&css, "color")
-            .and_then(|v| parse_css_color_bgra(&v))
-            .unwrap_or([255, 255, 255, 255]);
-        let border = extract_css_property(&css, "border-color")
-            .and_then(|v| parse_css_color_bgra(&v));
-        let pad = extract_css_property(&css, "padding")
-            .and_then(|v| v.trim_end_matches("px").trim().parse::<i32>().ok())
-            .unwrap_or(12)
-            .clamp(2, 64);
-
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let mut bgra = vec![0u8; w * h * 4];
-        for px in bgra.chunks_exact_mut(4) {
-            px.copy_from_slice(&bg);
-        }
-        if let Some(bc) = border {
-            for x in 0..w {
-                blend_pixel_bgra(&mut bgra, w, h, x as i32, 0, bc);
-                blend_pixel_bgra(&mut bgra, w, h, x as i32, h as i32 - 1, bc);
-            }
-            for y in 0..h {
-                blend_pixel_bgra(&mut bgra, w, h, 0, y as i32, bc);
-                blend_pixel_bgra(&mut bgra, w, h, w as i32 - 1, y as i32, bc);
-            }
-        }
-        let lines = parse_html_overlay_lines(html);
-        let mut y = pad;
-        for (line, scale) in lines {
-            draw_text_line_bgra(
-                &mut bgra,
-                w,
-                h,
-                pad,
-                y,
-                &line,
-                scale,
-                fg,
-                Some([0, 0, 0, 180]),
-            );
-            y += (7 * scale + 6) as i32;
-            if y >= h as i32 {
-                break;
-            }
-        }
-        Frame::from_bgra(self.width, self.height, self.pts_ms, bgra)
     }
 }
 
 impl FrameSource for BrowserFrameSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
-        if let Some(html) = self.load_html()? {
-            self.cached = Some(self.render_html(&html)?);
+        let fb_bytes = u64::from(self.width)
+            .checked_mul(u64::from(self.height))
+            .and_then(|px| px.checked_mul(4))
+            .ok_or("browser viewport dimensions overflow")?;
+        self.budget.resize(fb_bytes)?;
+        if self.framebuffer.len() != fb_bytes as usize {
+            self.framebuffer.resize(fb_bytes as usize, 0);
         }
-        let Some(mut frame) = self.cached.clone() else {
+
+        if let Some((html, base_dir)) = self.load_html_if_needed()? {
+            let doc = BrowserDocument::parse(
+                &html,
+                self.custom_css.as_deref(),
+                base_dir.as_deref(),
+            )?;
+            self.document = Some(doc);
+        }
+
+        let Some(doc) = self.document.as_mut() else {
             return Ok(None);
         };
-        frame.pts_ms = self.pts_ms;
+        if doc.has_live_timers() {
+            let _ = doc.tick(self.pts_ms);
+        }
+        if doc.is_dirty() {
+            doc.render_into(self.width, self.height, &mut self.framebuffer)?;
+        }
+        let frame = Frame::from_bgra(self.width, self.height, self.pts_ms, self.framebuffer.clone())?;
         self.pts_ms = self.pts_ms.saturating_add(33);
         Ok(Some(frame))
     }
@@ -1663,7 +2605,7 @@ pub enum GameCaptureMode {
     AnyFullscreen,
     /// Capture one specific window by id or title substring.
     SpecificWindow(String),
-    /// Capture the window belonging to a matching executable / title identifier.
+    /// Capture the window belonging to a matching executable / process name.
     ExecutableName(String),
 }
 
@@ -1691,51 +2633,126 @@ impl GameCaptureMode {
     }
 }
 
-/// Resolve a game capture region against enumerated windows and monitors
-/// without any process injection or hook DLLs.
-pub fn resolve_game_capture_rect_from_state(
+/// Tunable direct game-capture options (hook-free, anti-cheat compatible).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameCaptureOptions {
+    pub capture_cursor: bool,
+    pub allow_transparency: bool,
+    pub border_required: bool,
+    pub force_scaling: Option<(u32, u32)>,
+    pub limit_framerate: Option<u32>,
+    pub anti_cheat_hookless: bool,
+}
+
+impl Default for GameCaptureOptions {
+    fn default() -> Self {
+        Self {
+            capture_cursor: true,
+            allow_transparency: false,
+            border_required: false,
+            force_scaling: None,
+            limit_framerate: None,
+            anti_cheat_hookless: true,
+        }
+    }
+}
+
+/// Resolved direct GPU capture target for [`GameCaptureSource`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolvedGameTarget {
+    /// Direct window GPU surface capture (`WGC` window session by `HWND`).
+    Window(WindowInfo),
+    /// Direct fullscreen display GPU capture (`DXGI` output duplication / `WGC` display).
+    Display { index: usize, rect: CaptureRect },
+}
+
+impl ResolvedGameTarget {
+    pub fn rect(&self) -> CaptureRect {
+        match self {
+            ResolvedGameTarget::Window(w) => w.bounds.even(),
+            ResolvedGameTarget::Display { rect, .. } => rect.even(),
+        }
+    }
+}
+
+/// Resolve a direct game capture target against enumerated windows, monitors,
+/// live foreground `(title, process)` info, and a PID->executable-name resolver.
+pub fn resolve_game_capture_target_with_pids<F>(
     mode: &GameCaptureMode,
     windows: &[WindowInfo],
     monitors: &[MonitorInfo],
     active_window: Option<(&str, &str)>,
-) -> R<CaptureRect> {
-    let find_by_needle = |needle: &str| -> Option<CaptureRect> {
+    mut pid_exe: F,
+) -> R<ResolvedGameTarget>
+where
+    F: FnMut(u32) -> Option<String>,
+{
+    let strip_exe = |s: &str| -> String {
+        let lower = s.trim().to_ascii_lowercase();
+        lower.strip_suffix(".exe").unwrap_or(&lower).to_owned()
+    };
+
+    let find_window_by_title_or_id = |needle: &str| -> Option<WindowInfo> {
         let trimmed = needle.trim();
-        let trimmed_stem = trimmed
-            .strip_suffix(".exe")
-            .or_else(|| trimmed.strip_suffix(".EXE"))
-            .unwrap_or(trimmed);
+        let stem_lower = strip_exe(trimmed);
+        let lower = trimmed.to_ascii_lowercase();
         let parsed_id = trimmed
             .strip_prefix("0x")
             .or_else(|| trimmed.strip_prefix("0X"))
             .and_then(|h| u64::from_str_radix(h, 16).ok())
             .or_else(|| trimmed.parse::<u64>().ok());
-        let lower = trimmed.to_ascii_lowercase();
-        let stem_lower = trimmed_stem.to_ascii_lowercase();
         windows
             .iter()
-            .find(|w| parsed_id.is_some_and(|id| w.id == id))
-            .or_else(|| windows.iter().find(|w| w.title.eq_ignore_ascii_case(trimmed)))
+            .find(|w| w.bounds.even().width >= 2 && w.bounds.even().height >= 2 && parsed_id.is_some_and(|id| w.id == id))
+            .or_else(|| {
+                windows.iter().find(|w| {
+                    w.bounds.even().width >= 2
+                        && w.bounds.even().height >= 2
+                        && w.title.eq_ignore_ascii_case(trimmed)
+                })
+            })
             .or_else(|| {
                 windows.iter().find(|w| {
                     let tl = w.title.to_ascii_lowercase();
-                    (!lower.is_empty() && tl.contains(&lower))
-                        || (!stem_lower.is_empty() && tl.contains(&stem_lower))
+                    w.bounds.even().width >= 2
+                        && w.bounds.even().height >= 2
+                        && ((!lower.is_empty() && tl.contains(&lower))
+                            || (!stem_lower.is_empty() && tl.contains(&stem_lower)))
                 })
             })
-            .map(|w| w.bounds.even())
-            .filter(|r| r.width >= 2 && r.height >= 2)
+            .cloned()
     };
 
     match mode {
-        GameCaptureMode::SpecificWindow(target) => find_by_needle(target).ok_or_else(|| {
-            format!("game capture target window '{target}' is unavailable")
-        }),
-        GameCaptureMode::ExecutableName(exe) => find_by_needle(exe).ok_or_else(|| {
-            format!("game capture executable '{exe}' has no visible window")
-        }),
+        GameCaptureMode::SpecificWindow(target) => find_window_by_title_or_id(target)
+            .map(ResolvedGameTarget::Window)
+            .ok_or_else(|| format!("game capture target window '{target}' is unavailable")),
+        GameCaptureMode::ExecutableName(exe) => {
+            let want_full = exe.trim().to_ascii_lowercase();
+            let want_stem = strip_exe(exe);
+            // Primary: match actual OS executable name resolved from each window's PID.
+            for w in windows {
+                let r = w.bounds.even();
+                if r.width < 2 || r.height < 2 {
+                    continue;
+                }
+                if let Some(proc_name) = pid_exe(w.pid) {
+                    let p_full = proc_name.trim().to_ascii_lowercase();
+                    let p_stem = strip_exe(&proc_name);
+                    if (!want_full.is_empty() && p_full == want_full)
+                        || (!want_stem.is_empty() && p_stem == want_stem)
+                    {
+                        return Ok(ResolvedGameTarget::Window(w.clone()));
+                    }
+                }
+            }
+            // Secondary fallback: match window title when PID query is unavailable or synthetic.
+            find_window_by_title_or_id(exe)
+                .map(ResolvedGameTarget::Window)
+                .ok_or_else(|| format!("game capture executable '{exe}' has no visible window"))
+        }
         GameCaptureMode::AnyFullscreen => {
-            // Prefer any enumerated window covering >= 95% of a monitor (borderless or exclusive fullscreen).
+            // Prefer any enumerated window covering >= 95% of a monitor (borderless or fullscreen game).
             for w in windows {
                 let wr = w.bounds.even();
                 if wr.width < 2 || wr.height < 2 {
@@ -1743,15 +2760,17 @@ pub fn resolve_game_capture_rect_from_state(
                 }
                 let w_area = u64::from(wr.width) * u64::from(wr.height);
                 for m in monitors {
-                    let m_area = u64::from(m.bounds.width.max(1)) * u64::from(m.bounds.height.max(1));
-                    let same_origin = (wr.x - m.bounds.x).abs() <= 16 && (wr.y - m.bounds.y).abs() <= 16;
+                    let m_area =
+                        u64::from(m.bounds.width.max(1)) * u64::from(m.bounds.height.max(1));
+                    let same_origin =
+                        (wr.x - m.bounds.x).abs() <= 16 && (wr.y - m.bounds.y).abs() <= 16;
                     if same_origin && w_area * 100 >= m_area * 95 {
-                        return Ok(wr);
+                        return Ok(ResolvedGameTarget::Window(w.clone()));
                     }
                 }
             }
-            // Fall back to the active foreground window if available.
-            if let Some((_aproc, atitle)) = active_window {
+            // Next prefer the active foreground window (`active_window_info()` returns `(title, process)`).
+            if let Some((atitle, aproc)) = active_window {
                 if !atitle.is_empty() {
                     if let Some(w) = windows
                         .iter()
@@ -1759,12 +2778,26 @@ pub fn resolve_game_capture_rect_from_state(
                     {
                         let r = w.bounds.even();
                         if r.width >= 2 && r.height >= 2 {
-                            return Ok(r);
+                            return Ok(ResolvedGameTarget::Window(w.clone()));
+                        }
+                    }
+                }
+                if !aproc.is_empty() {
+                    let ap_stem = strip_exe(aproc);
+                    for w in windows {
+                        let r = w.bounds.even();
+                        if r.width < 2 || r.height < 2 {
+                            continue;
+                        }
+                        if let Some(p) = pid_exe(w.pid) {
+                            if strip_exe(&p) == ap_stem {
+                                return Ok(ResolvedGameTarget::Window(w.clone()));
+                            }
                         }
                     }
                 }
             }
-            // Fall back to the primary monitor capture rect.
+            // Fall back to direct fullscreen display capture on the primary monitor.
             let mon = monitors
                 .iter()
                 .find(|m| m.primary)
@@ -1774,37 +2807,129 @@ pub fn resolve_game_capture_rect_from_state(
             if r.width < 2 || r.height < 2 {
                 return Err("game capture display region is too small".into());
             }
-            Ok(r)
+            Ok(ResolvedGameTarget::Display {
+                index: mon.index,
+                rect: r,
+            })
         }
     }
 }
 
-/// Hook-free game capture source (`SourceKind::GameCapture`) built on native
-/// display/window capture without DLL injection, plus an optional mock seam.
+/// Resolve a game capture region against enumerated windows and monitors
+/// without any process injection or hook DLLs.
+pub fn resolve_game_capture_rect_from_state(
+    mode: &GameCaptureMode,
+    windows: &[WindowInfo],
+    monitors: &[MonitorInfo],
+    active_window: Option<(&str, &str)>,
+) -> R<CaptureRect> {
+    resolve_game_capture_target_with_pids(
+        mode,
+        windows,
+        monitors,
+        active_window,
+        devices::process_name_for_pid,
+    )
+    .map(|t| t.rect())
+}
+
+fn scale_bgra_nearest(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let swu = sw.max(1) as usize;
+    let shu = sh.max(1) as usize;
+    let dwu = dw.max(2) as usize;
+    let dhu = dh.max(2) as usize;
+    let mut out = vec![0u8; dwu * dhu * 4];
+    for y in 0..dhu {
+        let sy = (y * shu) / dhu;
+        for x in 0..dwu {
+            let sx = (x * swu) / dwu;
+            let si = (sy * swu + sx) * 4;
+            let di = (y * dwu + x) * 4;
+            out[di..di + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    }
+    out
+}
+
+/// Direct GPU hook-free game capture source (`SourceKind::GameCapture`):
+/// - On Windows, binds directly to the target game window's GPU surface via
+///   Windows Graphics Capture (`WGC`, preserving transparency and unobstructed
+///   capture without DLL injection) or directly to the fullscreen monitor's
+///   `IDXGIOutputDuplication` surface, with R16 shared memory budgeting.
+/// - Exposes a clean mock seam for deterministic headless testing.
 pub struct GameCaptureSource {
     pub mode: GameCaptureMode,
+    pub options: GameCaptureOptions,
     clock: Arc<AtomicU64>,
-    current_rect: Option<CaptureRect>,
-    inner: Option<Box<dyn FrameSource>>,
+    current_target: Option<ResolvedGameTarget>,
+    #[cfg(windows)]
+    direct_gpu: Option<disc_os_ffi::capture_win::DirectGameCaptureSession>,
+    fallback_region: Option<Box<dyn FrameSource>>,
+    mock_backend: Option<Box<dyn FrameSource>>,
+    bgra_buf: Vec<u8>,
+    last_frame: Option<Frame>,
+    last_emit: Option<Instant>,
+    budget: StudioBudgetGuard,
 }
 
 impl GameCaptureSource {
     pub fn from_spec_id(id: &str, clock: Arc<AtomicU64>) -> Self {
-        Self {
-            mode: GameCaptureMode::parse_spec_id(id),
+        Self::with_options(
+            GameCaptureMode::parse_spec_id(id),
+            GameCaptureOptions::default(),
             clock,
-            current_rect: None,
-            inner: None,
+        )
+    }
+
+    pub fn with_options(
+        mode: GameCaptureMode,
+        options: GameCaptureOptions,
+        clock: Arc<AtomicU64>,
+    ) -> Self {
+        let budget = StudioBudgetGuard::reserve("game_capture", 0).unwrap_or(StudioBudgetGuard {
+            name: String::new(),
+            bytes: 0,
+        });
+        Self {
+            mode,
+            options,
+            clock,
+            current_target: None,
+            #[cfg(windows)]
+            direct_gpu: None,
+            fallback_region: None,
+            mock_backend: None,
+            bgra_buf: Vec::new(),
+            last_frame: None,
+            last_emit: None,
+            budget,
         }
     }
 
     pub fn with_mock_backend(mode: GameCaptureMode, backend: Box<dyn FrameSource>) -> Self {
-        Self {
+        let mut src = Self::with_options(
             mode,
-            clock: Arc::new(AtomicU64::new(0)),
-            current_rect: None,
-            inner: Some(backend),
+            GameCaptureOptions::default(),
+            Arc::new(AtomicU64::new(0)),
+        );
+        src.mock_backend = Some(backend);
+        src
+    }
+
+    /// Report the active capture backend path (`"wgc_window"`, `"wgc_display"`,
+    /// `"dxgi_duplication"`, `"mock"`, `"region_fallback"`, or `"idle"`).
+    pub fn capture_method(&self) -> &'static str {
+        if self.mock_backend.is_some() {
+            return "mock";
         }
+        #[cfg(windows)]
+        if let Some(ref gpu) = self.direct_gpu {
+            return gpu.capture_method();
+        }
+        if self.fallback_region.is_some() {
+            return "region_fallback";
+        }
+        "idle"
     }
 
     fn ensure_live_backend(&mut self) -> R<()> {
@@ -1813,25 +2938,151 @@ impl GameCaptureSource {
         let active = devices::active_window_info();
         let active_ref = active
             .as_ref()
-            .map(|(proc_name, title)| (proc_name.as_str(), title.as_str()));
-        let rect = resolve_game_capture_rect_from_state(&self.mode, &windows, &monitors, active_ref)?;
-        if self.current_rect != Some(rect) || self.inner.is_none() {
-            self.current_rect = Some(rect);
-            self.inner = Some(Box::new(DisplaySource::new(rect, self.clock.clone())));
+            .map(|(title, proc_name)| (title.as_str(), proc_name.as_str()));
+        let target = resolve_game_capture_target_with_pids(
+            &self.mode,
+            &windows,
+            &monitors,
+            active_ref,
+            devices::process_name_for_pid,
+        )?;
+        let same_target = match (&self.current_target, &target) {
+            (Some(ResolvedGameTarget::Window(a)), ResolvedGameTarget::Window(b)) => a.id == b.id,
+            (
+                Some(ResolvedGameTarget::Display { index: a, .. }),
+                ResolvedGameTarget::Display { index: b, .. },
+            ) => a == b,
+            _ => false,
+        };
+        if same_target {
+            #[cfg(windows)]
+            if self.direct_gpu.is_some() {
+                return Ok(());
+            }
+            if self.fallback_region.is_some() {
+                return Ok(());
+            }
         }
+
+        self.current_target = Some(target.clone());
+        self.fallback_region = None;
+
+        #[cfg(windows)]
+        {
+            self.direct_gpu = None;
+            let opened = match &target {
+                ResolvedGameTarget::Window(w) => {
+                    disc_os_ffi::capture_win::DirectGameCaptureSession::open_window(
+                        w.id as isize,
+                        self.options.capture_cursor,
+                        self.options.border_required,
+                    )
+                }
+                ResolvedGameTarget::Display { index, .. } => {
+                    disc_os_ffi::capture_win::DirectGameCaptureSession::open_display(
+                        *index,
+                        self.options.capture_cursor,
+                        self.options.border_required,
+                    )
+                }
+            };
+            if let Ok(session) = opened {
+                self.direct_gpu = Some(session);
+                return Ok(());
+            }
+        }
+
+        // Non-Windows or headless fallback when direct GPU session cannot open.
+        let rect = target.rect();
+        self.fallback_region = Some(Box::new(DisplaySource::new(rect, self.clock.clone())));
         Ok(())
+    }
+
+    fn post_process_frame(&mut self, w: u32, h: u32, mut bgra: Vec<u8>, pts_ms: u64) -> R<Frame> {
+        if !self.options.allow_transparency {
+            for px in bgra.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+        let (out_w, out_h, out_bgra) = if let Some((sw, sh)) = self.options.force_scaling {
+            let ew = sw.max(2) & !1;
+            let eh = sh.max(2) & !1;
+            if ew != w || eh != h {
+                let scaled = scale_bgra_nearest(&bgra, w, h, ew, eh);
+                (ew, eh, scaled)
+            } else {
+                (w, h, bgra)
+            }
+        } else {
+            (w, h, bgra)
+        };
+        let frame = Frame::from_bgra(out_w, out_h, pts_ms, out_bgra)?;
+        self.last_frame = Some(frame.clone());
+        self.last_emit = Some(Instant::now());
+        Ok(frame)
     }
 }
 
 impl FrameSource for GameCaptureSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
-        if self.inner.is_none() || self.current_rect.is_some() {
-            self.ensure_live_backend()?;
+        if let Some(limit_fps) = self.options.limit_framerate {
+            if limit_fps > 0 {
+                let min_gap = Duration::from_millis((1000 / u64::from(limit_fps)).max(1));
+                if let Some(last_t) = self.last_emit {
+                    if last_t.elapsed() < min_gap {
+                        return Ok(self.last_frame.clone());
+                    }
+                }
+            }
         }
-        let Some(inner) = self.inner.as_mut() else {
+
+        if let Some(mock) = self.mock_backend.as_mut() {
+            let Some(frame) = mock.read_frame()? else {
+                return Ok(None);
+            };
+            let need = u64::from(frame.width) * u64::from(frame.height) * 4;
+            self.budget.resize(need)?;
+            return self
+                .post_process_frame(frame.width, frame.height, frame.bgra, frame.pts_ms)
+                .map(Some);
+        }
+
+        self.ensure_live_backend()?;
+
+        #[cfg(windows)]
+        if let Some(ref mut gpu) = self.direct_gpu {
+            let (ew, eh) = gpu.dimensions();
+            if ew >= 2 && eh >= 2 {
+                self.budget.resize(u64::from(ew) * u64::from(eh) * 4)?;
+            }
+            match gpu.acquire_bgra(16, &mut self.bgra_buf) {
+                Ok(Some((w, h))) => {
+                    let bytes = u64::from(w) * u64::from(h) * 4;
+                    self.budget.resize(bytes)?;
+                    let pts_ms = self.clock.load(Ordering::Relaxed);
+                    let pixels = self.bgra_buf[..bytes as usize].to_vec();
+                    return self.post_process_frame(w, h, pixels, pts_ms).map(Some);
+                }
+                Ok(None) => return Ok(self.last_frame.clone()),
+                Err(_) => {
+                    // Surface lost or window closed: reset handle so next tick re-acquires.
+                    self.direct_gpu = None;
+                    self.current_target = None;
+                    return Ok(self.last_frame.clone());
+                }
+            }
+        }
+
+        let Some(fallback) = self.fallback_region.as_mut() else {
             return Ok(None);
         };
-        inner.read_frame()
+        let Some(frame) = fallback.read_frame()? else {
+            return Ok(None);
+        };
+        let need = u64::from(frame.width) * u64::from(frame.height) * 4;
+        self.budget.resize(need)?;
+        self.post_process_frame(frame.width, frame.height, frame.bgra, frame.pts_ms)
+            .map(Some)
     }
 }
 
@@ -2000,7 +3251,7 @@ mod tests {
 
         // 3. BrowserFrameSource: inline HTML+CSS & live local HTTP overlay.
         let mut browser_inline = BrowserFrameSource::from_spec_id(
-            r#"<div style="background-color:#102030;color:#ffffff"><h1>SCORE 42</h1><p>ROUND 2</p></div>"#,
+            r#"<body style="background-color:#102030;color:#ffffff"><h1>SCORE 42</h1><p>ROUND 2</p></body>"#,
             320,
             120,
         )
@@ -2013,6 +3264,18 @@ mod tests {
             .bgra
             .chunks_exact(4)
             .any(|p| p == [255, 255, 255, 255]));
+
+        // Live JS + CSS flexbox + SVG animation via BrowserFrameSource
+        let mut browser_anim = BrowserFrameSource::from_spec_id(
+            r##"<div style="display:flex;padding:8px;background:linear-gradient(90deg,#112233,#335577)"><svg width="24" height="24"><circle cx="12" cy="12" r="10" fill="#ff0000"/></svg><div id="t" style="color:#ffffff">0</div></div><script>let n=0; setInterval(() => { n += 1; document.getElementById("t").textContent = "TICK " + n; }, 30);</script>"##,
+            240,
+            64,
+        )
+        .unwrap();
+        let f_anim0 = browser_anim.read_frame().unwrap().unwrap();
+        assert!(browser_anim.has_live_animation());
+        let f_anim1 = browser_anim.read_frame().unwrap().unwrap();
+        assert_ne!(f_anim0.bgra, f_anim1.bgra, "JS setInterval must animate BrowserFrameSource");
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2103,8 +3366,95 @@ mod tests {
                 vec![Frame::solid([20, 140, 220, 255], 16, 16, 0)],
             )),
         );
+        assert_eq!(game_src.capture_method(), "mock");
         let gframe = game_src.read_frame().unwrap().unwrap();
         assert_eq!(gframe.pixel(4, 4), [20, 140, 220, 255]);
+
+        // Verify real PID-based executable matching (even when title does NOT contain the exe name!)
+        let resolved_pid = resolve_game_capture_target_with_pids(
+            &GameCaptureMode::parse_spec_id("exe:ArenaClient.exe"),
+            &windows,
+            &monitors,
+            None,
+            |pid| (pid == 202).then(|| "ArenaClient.exe".to_owned()),
+        )
+        .expect("PID executable match must succeed");
+        assert!(matches!(resolved_pid, ResolvedGameTarget::Window(w) if w.id == 2002));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn image_source_supports_tga_animated_gif_slideshow_and_r16_memory_budget() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-studio-img-formats-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. 2x2 32-bit top-down TGA with alpha transparency.
+        let tga_path = dir.join("overlay.tga");
+        let mut tga = vec![0u8; 18];
+        tga[2] = 2; // uncompressed true-color
+        tga[12..14].copy_from_slice(&2u16.to_le_bytes());
+        tga[14..16].copy_from_slice(&2u16.to_le_bytes());
+        tga[16] = 32;
+        tga[17] = 0x28; // top-down + 8 alpha bits
+        for _ in 0..4 {
+            tga.extend_from_slice(&[200, 100, 50, 180]); // BGRA
+        }
+        fs::write(&tga_path, &tga).unwrap();
+        let mut tga_src = ImageFrameSource::open(&tga_path).expect("open TGA");
+        let tga_f = tga_src.read_frame().unwrap().unwrap();
+        assert_eq!((tga_f.width, tga_f.height), (2, 2));
+        assert_eq!(tga_f.pixel(0, 0), [200, 100, 50, 180]);
+
+        // 2. Animated 2-frame 2x2 GIF89a (frame 0 = red, frame 1 = blue).
+        let gif_path = dir.join("anim.gif");
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&2u16.to_le_bytes());
+        gif.extend_from_slice(&2u16.to_le_bytes());
+        gif.push(0x80); // GCT present, 2 colors (size=2^(0+1))
+        gif.push(0); // bg
+        gif.push(0); // aspect
+        gif.extend_from_slice(&[255, 0, 0]); // color 0: red
+        gif.extend_from_slice(&[0, 0, 255]); // color 1: blue
+        // Frame 0: GCE (delay 20ms) + Image Descriptor + LZW min=2: clear(4), 0,0,0,0(4b), eoi(5,4b)
+        gif.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00]);
+        gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0x00, 0x02, 0x03, 0x04, 0x00, 0x05, 0x00]);
+        // Frame 1: GCE (delay 20ms) + Image Descriptor + LZW min=2: clear(4), 1,1,1,1(4b), eoi(5,4b)
+        gif.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 0x02, 0x00, 0x00, 0x00]);
+        gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0x00, 0x02, 0x03, 0x4C, 0x12, 0x05, 0x00]);
+        gif.push(0x3B);
+        fs::write(&gif_path, &gif).unwrap();
+        let mut gif_src = ImageFrameSource::open(&gif_path).expect("open animated GIF");
+        assert_eq!(gif_src.frame_count(), 2);
+        let gf0 = gif_src.read_frame().unwrap().unwrap();
+        assert_eq!(gf0.pixel(0, 0), [0, 0, 255, 255]); // red in BGRA
+        let gf1 = gif_src.read_frame().unwrap().unwrap();
+        assert_eq!(gf1.pixel(0, 0), [255, 0, 0, 255]); // blue in BGRA
+
+        // 3. ImageSlideshowSource advances across slides.
+        let mut show = ImageSlideshowSource::from_paths(vec![tga_path.clone(), gif_path.clone()], 100, true)
+            .expect("create slideshow");
+        assert_eq!(show.current_slide_index(), 0);
+        for _ in 0..5 {
+            let _ = show.read_frame().unwrap().unwrap();
+        }
+        assert_eq!(show.current_slide_index(), 1);
+
+        // 4. R16 shared memory budget refuses oversized header BEFORE full decode.
+        let huge_ppm = dir.join("huge_header.ppm");
+        fs::write(&huge_ppm, b"P6\n1000000 1000000\n255\n").unwrap();
+        let err = ImageFrameSource::open(&huge_ppm)
+            .err()
+            .expect("oversized image header must be rejected by R16 budget");
+        assert!(
+            err.contains("R16 memory budget") || err.contains("overflow"),
+            "unexpected oversized error: {err}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

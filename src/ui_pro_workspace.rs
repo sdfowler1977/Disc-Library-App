@@ -152,7 +152,17 @@ impl App {
             if studio_mode { "Dual View" } else { "Single View" },
             if studio_mode { 2 } else { 0 },
         );
-        let badge_x = left + 660;
+        self.btn(
+            c,
+            left + 658,
+            bar_y + 3,
+            72,
+            24,
+            "cap_radio_open",
+            "Radio",
+            0,
+        );
+        let badge_x = left + 738;
         let right_btns_x = w - left - 252;
         if right_btns_x > badge_x + 90 {
             let summary = format!(
@@ -932,12 +942,13 @@ impl App {
             self.btn(c, ix + iw - 48, ry, 48, 24, &format!("pro:layer_vis:{slot}"), eye, if *visible { 2 } else { 0 });
         }
 
-        // Footer controls: Rescan, Refresh, Pagination
+        // Footer controls: Refresh, Add Source popup, Rescan, Pagination
         let fy = y + h - 30;
-        self.btn(c, ix, fy, 74, 24, "capture_refresh", "Refresh", 0);
-        self.btn(c, ix + 80, fy, 68, 24, "cs_rescan", "Rescan", 0);
-        self.btn(c, ix + iw - 56, fy, 26, 24, if self.cap_src_page > 0 { "cap_src_prev" } else { "" }, "<", 0);
-        self.btn(c, ix + iw - 26, fy, 26, 24, if self.cap_src_page + 1 < src_pages { "cap_src_next" } else { "" }, ">", 0);
+        self.btn(c, ix, fy, 58, 24, "capture_refresh", "Refresh", 0);
+        self.btn(c, ix + 62, fy, 68, 24, "cap_src_mgr_open", "+ Source", 2);
+        self.btn(c, ix + 134, fy, 56, 24, "cs_rescan", "Rescan", 0);
+        self.btn(c, ix + iw - 52, fy, 24, 24, if self.cap_src_page > 0 { "cap_src_prev" } else { "" }, "<", 0);
+        self.btn(c, ix + iw - 24, fy, 24, 24, if self.cap_src_page + 1 < src_pages { "cap_src_next" } else { "" }, ">", 0);
     }
 
     #[allow(clippy::too_many_arguments)]

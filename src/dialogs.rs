@@ -596,6 +596,16 @@ impl App {
         self.stream = None;
         self.focus = usize::MAX;
         self.cap_editing.clear();
+        if self.src_mgr_open {
+            self.src_mgr_open = false;
+            self.src_mgr_editing.clear();
+            return;
+        }
+        if self.radio_open {
+            self.radio_open = false;
+            self.radio_editing.clear();
+            return;
+        }
         if self.pb_open {
             self.pb_open = false;
             self.pb_editing.clear();
@@ -1256,6 +1266,54 @@ impl App {
         }
     }
     fn input(&mut self, s: &str) {
+        if self.src_mgr_open {
+            let field = match self.src_mgr_editing.as_str() {
+                "name" => Some(&mut self.src_mgr_name),
+                "target" => Some(&mut self.src_mgr_target),
+                _ => None,
+            };
+            if let Some(field) = field {
+                if self.all {
+                    field.clear();
+                    self.all = false;
+                }
+                for ch in s.chars() {
+                    if ch == '\u{8}' {
+                        field.pop();
+                    } else if !ch.is_control() {
+                        field.push(ch);
+                    }
+                }
+            }
+            return;
+        }
+        if self.radio_open {
+            let field = match self.radio_editing.as_str() {
+                "query" => Some(&mut self.radio_query),
+                "genre" => Some(&mut self.radio_genre_filter),
+                "custom_url" => Some(&mut self.radio_custom_url),
+                "wish_artist" => Some(&mut self.radio_wish_artist),
+                "wish_title" => Some(&mut self.radio_wish_title),
+                "sched_url" => Some(&mut self.radio_sched_url),
+                "sched_dur" => Some(&mut self.radio_sched_dur),
+                "pod_url" => Some(&mut self.radio_pod_url),
+                _ => None,
+            };
+            if let Some(field) = field {
+                if self.all {
+                    field.clear();
+                    self.all = false;
+                }
+                for ch in s.chars() {
+                    if ch == '\u{8}' {
+                        field.pop();
+                    } else if !ch.is_control() {
+                        field.push(ch);
+                    }
+                }
+            }
+            return;
+        }
         if self.pb_open {
             let field = match self.pb_editing.as_str() {
                 "name" => Some(&mut self.pb_name),
@@ -1742,6 +1800,12 @@ impl App {
         if let Some(action) = key.strip_prefix("hk:") {
             return self.hotkey_action(action);
         }
+        if let Some(action) = key.strip_prefix("srcmgr:") {
+            return self.source_manager_action(action);
+        }
+        if let Some(action) = key.strip_prefix("radio:") {
+            return self.radio_podcast_action(action);
+        }
         let ii = self.index().unwrap_or(0);
         match key {
             "dvd_menu"|"job_menu"=>self.open_dvd_menu(key=="job_menu")?,
@@ -2029,7 +2093,24 @@ impl App {
                 self.refresh_hotkeys_state();
                 self.hk_open = true;
                 self.pb_open = false;
+                self.src_mgr_open = false;
+                self.radio_open = false;
                 self.hk_editing.clear();
+            }
+            "cap_src_mgr_open" => {
+                self.src_mgr_open = true;
+                self.pb_open = false;
+                self.hk_open = false;
+                self.radio_open = false;
+                self.src_mgr_editing.clear();
+            }
+            "cap_radio_open" => {
+                self.refresh_radio_studio_state();
+                self.radio_open = true;
+                self.pb_open = false;
+                self.hk_open = false;
+                self.src_mgr_open = false;
+                self.radio_editing.clear();
             }
             "cap_macro_prev" => {
                 if !self.hk_profile.macros.is_empty() {

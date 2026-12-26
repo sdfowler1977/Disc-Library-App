@@ -220,6 +220,36 @@ struct App {
     pro_collections_cache: Vec<String>,
     pro_collections_dir: Option<PathBuf>,
     pro_collections_synced: Option<Instant>,
+    /// Studio Source Manager layered popup state.
+    src_mgr_open: bool,
+    src_mgr_kind: usize,
+    src_mgr_name: String,
+    src_mgr_target: String,
+    src_mgr_editing: String,
+    src_mgr_scroll: usize,
+    src_mgr_note: String,
+    /// Radio & Podcast Studio layered popup state.
+    radio_open: bool,
+    radio_tab: usize,
+    radio_scroll: usize,
+    radio_editing: String,
+    radio_query: String,
+    radio_genre_filter: String,
+    radio_fav_only: bool,
+    radio_custom_url: String,
+    radio_selected_urls: Vec<(String, String)>,
+    radio_wish_artist: String,
+    radio_wish_title: String,
+    radio_sched_url: String,
+    radio_sched_dur: String,
+    radio_sched_rec: usize,
+    radio_pod_url: String,
+    radio_note: String,
+    radio_catalog: disc_library::radio_podcast::StationCatalog,
+    radio_wishlist: disc_library::radio_podcast::RadioWishlist,
+    radio_schedule: disc_library::radio_podcast::RecordingSchedule,
+    radio_podcasts: disc_library::radio_podcast::PodcastSubscriptionStore,
+    radio_session: Option<disc_library::radio_podcast::MultiStationSession>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -405,6 +435,34 @@ impl App {
             pro_collections_cache: Vec::new(),
             pro_collections_dir: None,
             pro_collections_synced: None,
+            src_mgr_open: false,
+            src_mgr_kind: 0,
+            src_mgr_name: String::new(),
+            src_mgr_target: String::new(),
+            src_mgr_editing: String::new(),
+            src_mgr_scroll: 0,
+            src_mgr_note: String::new(),
+            radio_open: false,
+            radio_tab: 0,
+            radio_scroll: 0,
+            radio_editing: String::new(),
+            radio_query: String::new(),
+            radio_genre_filter: String::new(),
+            radio_fav_only: false,
+            radio_custom_url: String::new(),
+            radio_selected_urls: Vec::new(),
+            radio_wish_artist: String::new(),
+            radio_wish_title: String::new(),
+            radio_sched_url: String::new(),
+            radio_sched_dur: "1800".into(),
+            radio_sched_rec: 0,
+            radio_pod_url: String::new(),
+            radio_note: String::new(),
+            radio_catalog: disc_library::radio_podcast::StationCatalog::built_in_defaults(),
+            radio_wishlist: disc_library::radio_podcast::RadioWishlist::default(),
+            radio_schedule: disc_library::radio_podcast::RecordingSchedule::default(),
+            radio_podcasts: disc_library::radio_podcast::PodcastSubscriptionStore::default(),
+            radio_session: None,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -444,6 +502,8 @@ impl App {
             || (self.page == Page::Details && self.index().is_some_and(|i| !self.jobs[i].active() && self.jobs[i].phase != "Saved"))
             || (self.pb_open && !self.pb_editing.is_empty())
             || (self.hk_open && !self.hk_editing.is_empty())
+            || (self.src_mgr_open && !self.src_mgr_editing.is_empty())
+            || (self.radio_open && !self.radio_editing.is_empty())
     }
     #[cfg(test)]
     fn dispatch_platform_hotkey(&mut self, event: &crate::hotkey_macros::KeyEvent) -> bool {
@@ -1885,6 +1945,10 @@ impl App {
             self.draw_playbook_panel(c, w, h)
         } else if self.hk_open {
             self.draw_hotkey_panel(c, w, h)
+        } else if self.src_mgr_open {
+            self.draw_source_manager_panel(c, w, h)
+        } else if self.radio_open {
+            self.draw_radio_podcast_panel(c, w, h)
         }
         if self.adv_open {
             self.draw_advanced(c, w, h)
@@ -1898,6 +1962,7 @@ include!("ui_operation_tab.rs");
 include!("ui_restore_tab.rs");
 include!("ui_capture_tab.rs");
 include!("ui_pro_workspace.rs");
+include!("ui_sources_radio.rs");
 include!("events.rs");
 
 #[cfg(test)]

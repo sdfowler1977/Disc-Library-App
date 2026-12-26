@@ -2062,8 +2062,29 @@ fn nle_ingest_mezzanine_codecs_rate_control_and_audio_resync_e2e() {
             other => panic!("expected 10-bit ProRes output, got {other:?}"),
         }
     }
+    // ProRes 4444 true full-resolution 10-bit 4:4:4 chroma + 16-bit RLE alpha.
+    {
+        let mut bgra = vec![0u8; w * h * 4];
+        for py in 0..h {
+            for px in 0..w {
+                let o = (py * w + px) * 4;
+                bgra[o] = if (px & 1) == 0 { 40 } else { 215 };
+                bgra[o + 1] = 64;
+                bgra[o + 2] = if (px & 1) == 0 { 215 } else { 40 };
+                bgra[o + 3] = ((px * 3 + py * 2) & 0xFF) as u8;
+            }
+        }
+        let mut prores4444 =
+            ProResEncoder::new(w, h, ProResProfile::ProRes4444).expect("ProRes 4444");
+        let pkt = prores4444
+            .encode_bgra_4444(&bgra, 1, false)
+            .expect("encode ProRes 4444 BGRA");
+        let dec = mezzanine::decode_prores_frame_4444(&pkt).expect("decode ProRes 4444");
+        assert!(dec.is_444 && dec.chroma_width == w && dec.alpha_bits == 16);
+        assert!(dec.alpha.is_some());
+    }
 
-    // 2. DNxHR SQ (8-bit) & HQX (SMPTE ST 2019, 10-bit intraframe mezzanine).
+    // 2. DNxHR SQ (8-bit), HQX (10-bit 4:2:2), and 444 (10-bit 4:4:4) (SMPTE ST 2019-1 / VC-3).
     let mut dnx_sq_enc = DnxhrEncoder::new(w, h, DnxhrProfile::Sq).expect("DNxHR SQ encoder");
     let dnx_sq = dnx_sq_enc
         .encode_yuv420p_8bit(&y8, &u8p, &v8p)
@@ -2080,12 +2101,15 @@ fn nle_ingest_mezzanine_codecs_rate_control_and_audio_resync_e2e() {
     assert_eq!((dec_hqx.width, dec_hqx.height), (w as u32, h as u32));
     assert!(matches!(dec_hqx.planes, Planes::Ten { .. }));
 
-    // 3. FFV1 lossless intraframe (8-bit and 10-bit bit-exact!).
+    // 3. FFV1 Version 3 lossless intraframe (IETF RFC 9043, 8-bit and 10-bit bit-exact!).
     let mut ffv1_8_enc = Ffv1Encoder::new(w, h, 8).expect("FFV1 8-bit encoder");
+    let ffv1_8_cfg = ffv1_8_enc.configuration_record().to_vec();
+    assert_eq!(mezzanine::ffv1_crc32(&ffv1_8_cfg), 0);
     let ffv1_8 = ffv1_8_enc
         .encode_yuv420p_8bit(&y8, &u8p, &v8p)
         .expect("encode FFV1 8-bit");
-    let dec_ffv1_8 = mezzanine::decode_ffv1_frame(&ffv1_8).expect("decode FFV1 8-bit");
+    let dec_ffv1_8 =
+        mezzanine::decode_ffv1_frame(&ffv1_8_cfg, w, h, &ffv1_8).expect("decode FFV1 8-bit");
     match dec_ffv1_8.planes {
         Planes::Eight { y, u, v } => {
             assert_eq!(y, y8);
@@ -2096,10 +2120,13 @@ fn nle_ingest_mezzanine_codecs_rate_control_and_audio_resync_e2e() {
     }
 
     let mut ffv1_10_enc = Ffv1Encoder::new(w, h, 10).expect("FFV1 10-bit encoder");
+    let ffv1_10_cfg = ffv1_10_enc.configuration_record().to_vec();
+    assert_eq!(mezzanine::ffv1_crc32(&ffv1_10_cfg), 0);
     let ffv1_10 = ffv1_10_enc
         .encode_yuv420p_u16(&y10, &u10, &v10)
         .expect("encode FFV1 10-bit");
-    let dec_ffv1_10 = mezzanine::decode_ffv1_frame(&ffv1_10).expect("decode FFV1 10-bit");
+    let dec_ffv1_10 =
+        mezzanine::decode_ffv1_frame(&ffv1_10_cfg, w, h, &ffv1_10).expect("decode FFV1 10-bit");
     match dec_ffv1_10.planes {
         Planes::Ten { y, u, v } => {
             assert_eq!(y, y10);

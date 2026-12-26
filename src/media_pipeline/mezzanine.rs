@@ -1,31 +1,40 @@
 //! Pure-Rust Edit-Ready Mezzanine & Intraframe Video Codecs (R1 / R3 / R4 / R7).
 //!
-//! Provides self-owned, zero-dependency, multicore CPU-parallelized mezzanine
-//! codecs for non-linear editor ingest-ready output:
+//! Provides self-owned, zero-dependency, multicore CPU-parallelized standard
+//! mezzanine codecs for NLE ingest-ready output:
 //! - **ProRes 422 / 4444** (SMPTE RDD 36): `Proxy` (`apco`), `LT` (`apcs`),
-//!   `422` (`apcn`), `422 HQ` (`apch`), and `4444` (`ap4h`, 10-bit 4:4:4) with
-//!   spec frame headers (`icpf`), explicit quantization matrices, independent
-//!   macroblock-row slices, 10-bit 8x8 DCT, and matching pure-Rust decoder.
-//! - **DNxHR** (SMPTE ST 2019 / VC-3): `LB` (CID 1274), `SQ` (CID 1273),
+//!   `422` (`apcn`), `422 HQ` (`apch`), and `4444` (`ap4h`, true 10-bit 4:4:4
+//!   with optional 8-bit or 16-bit RLE alpha). Emits spec `icpf` frame atoms,
+//!   148-byte Table 4 frame headers, profile quantization matrices, SMPTE RDD 36
+//!   progressive scan order, sign-predicting DC codebooks (`FIRST_DC_CB = 0xB8`,
+//!   `dc_codebook[7]`), slice-interleaved AC run/level codebooks (`run_to_cb`,
+//!   `level_to_cb`), and 10-bit DCT scaling.
+//! - **DNxHR** (SMPTE ST 2019-1 / VC-3): `LB` (CID 1274), `SQ` (CID 1273),
 //!   `HQ` (CID 1272), `HQX` (CID 1271, 10-bit 4:2:2), and `444` (CID 1270,
-//!   10-bit 4:4:4) with 640-byte VC-3 frame headers, QuickTime `AVdh` +
-//!   `ACLR`/`APRG`/`ARES` metadata boxes, independent slices, `0x600DC0DE` EOF
-//!   markers, and matching pure-Rust decoder.
-//! - **FFV1 Lossless Intraframe** (RFC 9043): mathematically bit-exact 8-bit
-//!   and 10-bit 4:2:0 lossless intraframe slices with MED prediction, adaptive
-//!   Rice coding, IEEE CRC-32 per-slice integrity checks, and matching decoder.
+//!   true 10-bit 4:4:4, 12 blocks/MB). Emits spec VC-3 HR frame headers with
+//!   cumulative macroblock-row index tables at `0x170`, per-MB `11-bit qscale +
+//!   1-bit acf`, exact SMPTE ST 2019-1 DC/AC/Run VLC tables and weight matrices,
+//!   QuickTime `AVdh` (`ACLR`/`APRG`/`ARES`) atoms, and `0x600DC0DE` EOF markers.
+//! - **FFV1 Version 3 Lossless Intraframe** (IETF RFC 9043): mathematically
+//!   bit-exact 8-bit and 10-bit 4:2:0 lossless intraframe coding with exact
+//!   RFC 9043 Range Coder (`range = 0xFF00`, `default_state_transition[256]`),
+//!   container `ConfigurationRecord` (Matroska `V_FFV1` `CodecPrivate` / MOV
+//!   `glbl`), MED prediction, 5-table quantized gradient contexts, independent
+//!   parallel slices with 24-bit `slice_size`, `error_status`, and RFC 9043
+//!   Section 4.9.3 `0x104C11DB7` (init 0) CRC-32 parity.
 
 use std::f64::consts::PI;
 
 use disc_os_ffi::video_decode::{PlanarFrame, Planes};
 
 use crate::media_pipeline::compute::{parallel_map, ComputeTopology};
+use crate::media_pipeline::dnxhr_tables as dnx;
 use crate::media_pipeline::types::MemoryPolicy;
 
 type R<T> = Result<T, String>;
 
 // ---------------------------------------------------------------------------
-// Shared 8x8 DCT, Zigzag Scan, and Bitstream Utilities
+// Shared 8x8 DCT, Scan Tables, and Bitstream Utilities
 // ---------------------------------------------------------------------------
 
 const ZIGZAG_8X8: [usize; 64] = [
@@ -33,6 +42,22 @@ const ZIGZAG_8X8: [usize; 64] = [
     20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58,
     59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
 ];
+
+/// SMPTE RDD 36 progressive 8x8 block scan order (Table 10).
+pub const PRORES_PROGRESSIVE_SCAN: [usize; 64] = [
+    0, 1, 8, 9, 2, 3, 10, 11, 16, 17, 24, 25, 18, 19, 26, 27, 4, 5, 12, 20, 13, 6, 7, 14, 21, 28,
+    29, 22, 15, 23, 30, 31, 32, 33, 40, 48, 41, 34, 35, 42, 49, 56, 57, 50, 43, 36, 37, 44, 51,
+    58, 59, 52, 45, 38, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
+/// SMPTE RDD 36 DC / AC adaptive Rice+ExpGolomb codebook descriptors.
+const PRORES_FIRST_DC_CB: u8 = 0xB8;
+const PRORES_DC_CODEBOOK: [u8; 7] = [0x04, 0x28, 0x28, 0x4D, 0x4D, 0x70, 0x70];
+const PRORES_RUN_TO_CB: [u8; 16] = [
+    0x06, 0x06, 0x05, 0x05, 0x04, 0x29, 0x29, 0x29, 0x29, 0x28, 0x28, 0x28, 0x28, 0x28, 0x28,
+    0x4C,
+];
+const PRORES_LEVEL_TO_CB: [u8; 10] = [0x04, 0x0A, 0x05, 0x06, 0x04, 0x28, 0x28, 0x28, 0x28, 0x4C];
 
 fn active_topology() -> ComputeTopology {
     let policy = match crate::memory_budget::shared_policy().mode {
@@ -58,6 +83,7 @@ fn dct_cos_table() -> [[f64; 8]; 8] {
     t
 }
 
+/// Orthonormal 8x8 forward 2D DCT (`DC = 8 * mean(block)`).
 fn fdct8x8(block: &[f64; 64], cos: &[[f64; 8]; 8]) -> [f64; 64] {
     let mut tmp = [0.0f64; 64];
     for y in 0..8 {
@@ -83,6 +109,7 @@ fn fdct8x8(block: &[f64; 64], cos: &[[f64; 8]; 8]) -> [f64; 64] {
     out
 }
 
+/// Orthonormal 8x8 inverse 2D DCT (`block = mean` for `DC = 8 * mean`).
 fn idct8x8(coeffs: &[f64; 64], cos: &[[f64; 8]; 8]) -> [f64; 64] {
     let mut tmp = [0.0f64; 64];
     for y in 0..8 {
@@ -140,36 +167,31 @@ impl BitWriter {
         }
     }
 
-    /// SMPTE RDD 36 / Rice + Exp-Golomb unsigned codeword (`codebook = (k_rice, k_exp, switch)`).
-    fn write_codeword(&mut self, val: u32, k_rice: usize, k_exp: usize, switch: u32) {
-        let limit = (switch + 1) << k_rice;
-        if val < limit {
-            let q = val >> k_rice;
+    /// SMPTE RDD 36 Section 7.1.1.3 packed codebook codeword (`codebook = (k_rice << 5) | (k_exp << 2) | switch`).
+    fn write_prores_codeword(&mut self, codebook: u8, val: u32) {
+        let switch_bits = u32::from(codebook & 3) + 1;
+        let rice_order = usize::from(codebook >> 5);
+        let exp_order = usize::from((codebook >> 2) & 7);
+        let switch_val = switch_bits << rice_order;
+
+        if val < switch_val {
+            let q = (val >> rice_order) as usize;
             for _ in 0..q {
                 self.write_bit(false);
             }
             self.write_bit(true);
-            if k_rice > 0 {
-                self.write_bits(val & ((1u32 << k_rice) - 1), k_rice);
+            if rice_order > 0 {
+                self.write_bits(val & ((1u32 << rice_order) - 1), rice_order);
             }
         } else {
-            let shifted = val - limit + (1u32 << k_exp);
-            let bits = (32 - shifted.leading_zeros()) as usize;
-            let zeros = switch as usize + 1 + bits.saturating_sub(k_exp + 1);
+            let shifted = val - switch_val + (1u32 << exp_order);
+            let exponent = (31 - shifted.leading_zeros()) as usize;
+            let zeros = exponent - exp_order + switch_bits as usize;
             for _ in 0..zeros {
                 self.write_bit(false);
             }
-            self.write_bits(shifted, bits);
+            self.write_bits(shifted, exponent + 1);
         }
-    }
-
-    fn write_signed_rice(&mut self, val: i32, k: usize) {
-        let mapped = if val >= 0 {
-            (val as u32) << 1
-        } else {
-            (((-val) as u32) << 1) - 1
-        };
-        self.write_codeword(mapped, k, k + 1, 3);
     }
 
     fn finish(self) -> Vec<u8> {
@@ -189,13 +211,33 @@ impl<'a> BitReader<'a> {
 
     #[inline]
     fn bits_left(&self) -> usize {
-        self.bytes.len().saturating_mul(8).saturating_sub(self.bit_pos)
+        self.bytes
+            .len()
+            .saturating_mul(8)
+            .saturating_sub(self.bit_pos)
+    }
+
+    #[inline]
+    fn peek_bits(&self, count: usize) -> u32 {
+        let mut v = 0u32;
+        for i in 0..count {
+            let pos = self.bit_pos + i;
+            let idx = pos >> 3;
+            let bit = if idx < self.bytes.len() {
+                u32::from((self.bytes[idx] >> (7 - (pos & 7))) & 1)
+            } else {
+                0
+            };
+            v = (v << 1) | bit;
+        }
+        v
     }
 
     #[inline]
     fn read_bit(&mut self) -> u32 {
         let idx = self.bit_pos >> 3;
         if idx >= self.bytes.len() {
+            self.bit_pos += 1;
             return 0;
         }
         let b = self.bytes[idx];
@@ -213,34 +255,41 @@ impl<'a> BitReader<'a> {
         v
     }
 
-    fn read_codeword(&mut self, k_rice: usize, k_exp: usize, switch: u32) -> u32 {
-        let mut zeros = 0u32;
-        while zeros < 32 && self.read_bit() == 0 {
-            zeros += 1;
-        }
-        if zeros <= switch {
-            let rem = if k_rice > 0 { self.read_bits(k_rice) } else { 0 };
-            (zeros << k_rice) | rem
-        } else {
-            let extra_bits = (zeros - switch - 1) as usize + k_exp;
-            let rem = self.read_bits(extra_bits.min(24));
-            let shifted = (1u32 << extra_bits.min(24)) | rem;
-            let limit = (switch + 1) << k_rice;
-            shifted.saturating_sub(1u32 << k_exp).saturating_add(limit)
-        }
-    }
+    /// SMPTE RDD 36 Section 7.1.1.3 packed codebook decoder.
+    fn read_prores_codeword(&mut self, codebook: u8) -> R<u32> {
+        let switch_bits = u32::from(codebook & 3);
+        let rice_order = usize::from(codebook >> 5);
+        let exp_order = usize::from((codebook >> 2) & 7);
 
-    fn read_signed_rice(&mut self, k: usize) -> i32 {
-        let mapped = self.read_codeword(k, k + 1, 3);
-        if (mapped & 1) == 0 {
-            (mapped >> 1) as i32
+        let mut q = 0u32;
+        while q < 31 && self.read_bit() == 0 {
+            q += 1;
+        }
+        if q > switch_bits {
+            let rem_bits = (q - switch_bits - 1) as usize + exp_order;
+            if rem_bits > 28 {
+                return Err("ProRes codeword overflow".into());
+            }
+            let rem = if rem_bits > 0 {
+                self.read_bits(rem_bits)
+            } else {
+                0
+            };
+            let shifted = (1u32 << rem_bits) | rem;
+            let base = (switch_bits + 1) << rice_order;
+            Ok(shifted
+                .saturating_sub(1u32 << exp_order)
+                .saturating_add(base))
+        } else if rice_order > 0 {
+            let rem = self.read_bits(rice_order);
+            Ok((q << rice_order) | rem)
         } else {
-            -(((mapped + 1) >> 1) as i32)
+            Ok(q)
         }
     }
 }
 
-/// Upsample 4:2:0 chroma plane to 4:2:2 (doubling vertical chroma resolution cleanly).
+/// Upsample 4:2:0 chroma plane to 4:2:2 (doubling vertical chroma resolution).
 fn yuv420_chroma_to_422_u16(c: &[u16], cw: usize, ch420: usize, h422: usize) -> Vec<u16> {
     let mut out = vec![512u16; cw * h422];
     for y in 0..h422 {
@@ -250,7 +299,20 @@ fn yuv420_chroma_to_422_u16(c: &[u16], cw: usize, ch420: usize, h422: usize) -> 
     out
 }
 
-/// Downsample 4:2:2 chroma plane back to 4:2:0 by vertical 2-row averaging.
+/// Upsample 4:2:0 chroma plane to 4:4:4 (full width and height).
+fn yuv420_chroma_to_444_u16(c: &[u16], cw: usize, ch420: usize, w: usize, h: usize) -> Vec<u16> {
+    let mut out = vec![512u16; w * h];
+    for y in 0..h {
+        let sy = (y / 2).min(ch420.saturating_sub(1));
+        for x in 0..w {
+            let sx = (x / 2).min(cw.saturating_sub(1));
+            out[y * w + x] = c[sy * cw + sx];
+        }
+    }
+    out
+}
+
+/// Downsample 4:2:2 chroma plane to 4:2:0 by vertical 2-row averaging.
 fn yuv422_chroma_to_420_u16(c: &[u16], cw: usize, h422: usize) -> Vec<u16> {
     let ch420 = h422 / 2;
     let mut out = vec![512u16; cw * ch420];
@@ -262,6 +324,86 @@ fn yuv422_chroma_to_420_u16(c: &[u16], cw: usize, h422: usize) -> Vec<u16> {
         }
     }
     out
+}
+
+/// Downsample 4:4:4 chroma plane to 4:2:0 by 2x2 averaging.
+fn yuv444_chroma_to_420_u16(c: &[u16], w: usize, h: usize) -> Vec<u16> {
+    let cw = w / 2;
+    let ch = h / 2;
+    let mut out = vec![512u16; cw * ch];
+    for y in 0..ch {
+        let r0 = (y * 2).min(h - 1) * w;
+        let r1 = (y * 2 + 1).min(h - 1) * w;
+        for x in 0..cw {
+            let x0 = (x * 2).min(w - 1);
+            let x1 = (x * 2 + 1).min(w - 1);
+            let sum = u32::from(c[r0 + x0])
+                + u32::from(c[r0 + x1])
+                + u32::from(c[r1 + x0])
+                + u32::from(c[r1 + x1]);
+            out[y * cw + x] = ((sum + 2) >> 2) as u16;
+        }
+    }
+    out
+}
+
+/// Convert top-down BGRA8888 directly to full-resolution 10-bit 4:4:4 YCbCr +
+/// 10-bit alpha (`0..=1023`) with zero chroma subsampling.
+pub fn bgra8_to_yuva444p10(
+    bgra: &[u8],
+    width: usize,
+    height: usize,
+    matrix_coefficients: u16,
+    full_range: bool,
+) -> R<(Vec<u16>, Vec<u16>, Vec<u16>, Vec<u16>)> {
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("BGRA dimensions overflow")?;
+    if bgra.len() < pixels.saturating_mul(4) {
+        return Err("BGRA buffer too small for configured dimensions".into());
+    }
+    let (kr, kb) = match matrix_coefficients {
+        9 => (0.2627f64, 0.0593f64),     // BT.2020 NCL
+        5 | 6 => (0.299f64, 0.114f64),   // BT.601
+        _ => (0.2126f64, 0.0722f64),     // BT.709
+    };
+    let kg = 1.0 - kr - kb;
+
+    let mut y_out = Vec::with_capacity(pixels);
+    let mut u_out = Vec::with_capacity(pixels);
+    let mut v_out = Vec::with_capacity(pixels);
+    let mut a_out = Vec::with_capacity(pixels);
+
+    for px in bgra[..pixels * 4].chunks_exact(4) {
+        let b = f64::from(px[0]) / 255.0;
+        let g = f64::from(px[1]) / 255.0;
+        let r = f64::from(px[2]) / 255.0;
+        let a8 = u16::from(px[3]);
+
+        let y_f = kr * r + kg * g + kb * b;
+        let cb_f = 0.5 * (b - y_f) / (1.0 - kb);
+        let cr_f = 0.5 * (r - y_f) / (1.0 - kr);
+
+        let (y10, u10, v10) = if full_range {
+            (
+                (y_f * 1023.0).round().clamp(4.0, 1019.0) as u16,
+                (cb_f * 1023.0 + 512.0).round().clamp(4.0, 1019.0) as u16,
+                (cr_f * 1023.0 + 512.0).round().clamp(4.0, 1019.0) as u16,
+            )
+        } else {
+            (
+                (64.0 + y_f * 876.0).round().clamp(4.0, 1019.0) as u16,
+                (512.0 + cb_f * 896.0).round().clamp(4.0, 1019.0) as u16,
+                (512.0 + cr_f * 896.0).round().clamp(4.0, 1019.0) as u16,
+            )
+        };
+        let a10 = (a8 << 2) | (a8 >> 6);
+        y_out.push(y10);
+        u_out.push(u10);
+        v_out.push(v10);
+        a_out.push(a10);
+    }
+    Ok((y_out, u_out, v_out, a_out))
 }
 
 // ===========================================================================
@@ -279,7 +421,7 @@ pub enum ProResProfile {
     Standard422,
     /// ProRes 422 HQ (`apch`, 10-bit 4:2:2).
     Hq422,
-    /// ProRes 4444 (`ap4h`, 10-bit 4:4:4).
+    /// ProRes 4444 (`ap4h`, 10-bit 4:4:4 + optional 8/16-bit RLE alpha).
     ProRes4444,
 }
 
@@ -321,29 +463,58 @@ impl ProResProfile {
         }
     }
 
-    /// Standard SMPTE RDD 36 quantization matrices per profile.
+    /// Standard SMPTE RDD 36 quantization matrices per profile (raster order).
     pub const fn quant_matrices(self) -> ([u8; 64], [u8; 64]) {
-        const HQ_LUMA: [u8; 64] = [
-            4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
-            4, 4, 5, 4, 4, 4, 4, 4, 4, 5, 5, 4, 4, 4, 4, 4, 5, 5, 6, 4, 4, 4, 4, 5, 5, 6, 7, 4, 4,
-            4, 4, 5, 6, 7, 7,
-        ];
-        const STD_LUMA: [u8; 64] = [
-            4, 7, 9, 11, 13, 14, 15, 63, 7, 7, 11, 12, 14, 15, 63, 63, 9, 11, 13, 14, 15, 63, 63,
-            63, 11, 11, 13, 14, 63, 63, 63, 63, 11, 13, 14, 63, 63, 63, 63, 63, 13, 14, 63, 63, 63,
-            63, 63, 63, 13, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
-        ];
         const PROXY_LUMA: [u8; 64] = [
             4, 7, 9, 11, 13, 14, 15, 63, 7, 7, 11, 12, 14, 15, 63, 63, 9, 11, 13, 14, 15, 63, 63,
             63, 11, 11, 13, 14, 63, 63, 63, 63, 11, 13, 14, 63, 63, 63, 63, 63, 13, 14, 63, 63, 63,
             63, 63, 63, 13, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
         ];
+        const PROXY_CHROMA: [u8; 64] = [
+            4, 7, 9, 11, 13, 14, 63, 63, 7, 7, 11, 12, 14, 63, 63, 63, 9, 11, 13, 14, 63, 63, 63,
+            63, 11, 11, 13, 14, 63, 63, 63, 63, 11, 13, 14, 63, 63, 63, 63, 63, 13, 14, 63, 63, 63,
+            63, 63, 63, 13, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
+        ];
+        const LT_MAT: [u8; 64] = [
+            4, 5, 6, 7, 9, 11, 13, 15, 5, 5, 7, 8, 11, 13, 15, 17, 6, 7, 9, 11, 13, 15, 15, 17, 7,
+            7, 9, 11, 13, 15, 17, 19, 7, 9, 11, 13, 14, 16, 19, 23, 9, 11, 13, 14, 16, 19, 23, 29,
+            9, 11, 13, 15, 17, 21, 28, 35, 11, 13, 16, 17, 21, 28, 35, 41,
+        ];
+        const STD_MAT: [u8; 64] = [
+            4, 4, 5, 5, 6, 7, 7, 9, 4, 4, 5, 6, 7, 7, 9, 9, 5, 5, 6, 7, 7, 9, 9, 10, 5, 5, 6, 7, 7,
+            9, 9, 10, 5, 6, 7, 7, 8, 9, 10, 12, 6, 7, 7, 8, 9, 10, 12, 15, 6, 7, 7, 9, 10, 11, 14,
+            17, 7, 7, 9, 10, 11, 14, 17, 21,
+        ];
+        const HQ_MAT: [u8; 64] = [
+            4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+            4, 4, 5, 4, 4, 4, 4, 4, 4, 5, 5, 4, 4, 4, 4, 4, 5, 5, 6, 4, 4, 4, 4, 5, 5, 6, 7, 4, 4,
+            4, 4, 5, 6, 7, 7,
+        ];
         match self {
-            Self::Hq422 | Self::ProRes4444 => (HQ_LUMA, HQ_LUMA),
-            Self::Proxy => (PROXY_LUMA, PROXY_LUMA),
-            Self::Lt | Self::Standard422 => (STD_LUMA, STD_LUMA),
+            Self::Proxy => (PROXY_LUMA, PROXY_CHROMA),
+            Self::Lt => (LT_MAT, LT_MAT),
+            Self::Standard422 => (STD_MAT, STD_MAT),
+            Self::Hq422 | Self::ProRes4444 => (HQ_MAT, HQ_MAT),
         }
     }
+}
+
+/// Full-precision decoded SMPTE RDD 36 ProRes picture preserving exact 4:2:2
+/// or 4:4:4 chroma geometry and optional 10-bit alpha channel.
+#[derive(Clone, Debug)]
+pub struct ProResDecodedFrame {
+    pub width: usize,
+    pub height: usize,
+    pub is_444: bool,
+    pub chroma_width: usize,
+    pub alpha_bits: u8,
+    pub color_primaries: u8,
+    pub transfer_characteristics: u8,
+    pub matrix_coefficients: u8,
+    pub y: Vec<u16>,
+    pub u: Vec<u16>,
+    pub v: Vec<u16>,
+    pub alpha: Option<Vec<u16>>,
 }
 
 /// Pure-Rust ProRes intraframe encoder (SMPTE RDD 36).
@@ -355,6 +526,8 @@ pub struct ProResEncoder {
     pub color_primaries: u8,
     pub transfer_characteristics: u8,
     pub matrix_coefficients: u8,
+    /// Alpha bit depth for `ProRes4444` when an alpha plane is supplied (`8` or `16`).
+    pub alpha_bits: u8,
     cos: [[f64; 8]; 8],
     last_frame: Option<Vec<u8>>,
 }
@@ -372,6 +545,7 @@ impl ProResEncoder {
             color_primaries: 1,
             transfer_characteristics: 1,
             matrix_coefficients: 1,
+            alpha_bits: 16,
             cos: dct_cos_table(),
             last_frame: None,
         })
@@ -391,7 +565,9 @@ impl ProResEncoder {
     }
 
     /// Encode a 10-bit 4:2:0 frame (`0..=1023`) into an SMPTE RDD 36 ProRes
-    /// frame atom (`icpf`) using multicore slice encoding.
+    /// frame atom (`icpf`) using multicore slice encoding. For `ProRes4444`,
+    /// chroma is upsampled to genuine 4:4:4 so the coded slice block layout
+    /// always matches `chroma_format = 3`.
     pub fn encode_yuv420p_10bit(&mut self, y10: &[u16], u10: &[u16], v10: &[u16]) -> R<Vec<u8>> {
         let w = self.width;
         let h = self.height;
@@ -400,15 +576,81 @@ impl ProResEncoder {
         if y10.len() < w * h || u10.len() < cw * ch || v10.len() < cw * ch {
             return Err("ProRes input planes are smaller than configured dimensions".into());
         }
-        let u422 = yuv420_chroma_to_422_u16(u10, cw, ch, h);
-        let v422 = yuv420_chroma_to_422_u16(v10, cw, ch, h);
+        if self.profile == ProResProfile::ProRes4444 {
+            let u444 = yuv420_chroma_to_444_u16(u10, cw, ch, w, h);
+            let v444 = yuv420_chroma_to_444_u16(v10, cw, ch, w, h);
+            self.encode_yuv444p_10bit(y10, &u444, &v444, None)
+        } else {
+            let u422 = yuv420_chroma_to_422_u16(u10, cw, ch, h);
+            let v422 = yuv420_chroma_to_422_u16(v10, cw, ch, h);
+            self.encode_planes_10bit(y10, &u422, &v422, cw, false, None)
+        }
+    }
 
+    /// Encode full-resolution 10-bit 4:4:4 YCbCr planes (and optional 10-bit
+    /// alpha channel) into an SMPTE RDD 36 ProRes 4444 frame atom (`icpf`).
+    pub fn encode_yuv444p_10bit(
+        &mut self,
+        y10: &[u16],
+        u10: &[u16],
+        v10: &[u16],
+        alpha10: Option<&[u16]>,
+    ) -> R<Vec<u8>> {
+        let w = self.width;
+        let h = self.height;
+        if y10.len() < w * h || u10.len() < w * h || v10.len() < w * h {
+            return Err("ProRes 4444 input planes are smaller than configured dimensions".into());
+        }
+        if let Some(a) = alpha10 {
+            if a.len() < w * h {
+                return Err("ProRes 4444 alpha plane is smaller than configured dimensions".into());
+            }
+        }
+        self.encode_planes_10bit(y10, u10, v10, w, true, alpha10)
+    }
+
+    /// Encode top-down BGRA8888 directly into ProRes 4444 (10-bit 4:4:4 + RLE
+    /// alpha) with zero 4:2:0 subsampling.
+    pub fn encode_bgra_4444(
+        &mut self,
+        bgra: &[u8],
+        matrix_coefficients: u16,
+        full_range: bool,
+    ) -> R<Vec<u8>> {
+        let (y10, u10, v10, a10) =
+            bgra8_to_yuva444p10(bgra, self.width, self.height, matrix_coefficients, full_range)?;
+        let has_transparency = a10.iter().any(|&a| a < 1020);
+        let alpha_opt = if has_transparency || self.alpha_bits > 0 {
+            Some(a10.as_slice())
+        } else {
+            None
+        };
+        self.encode_yuv444p_10bit(&y10, &u10, &v10, alpha_opt)
+    }
+
+    fn encode_planes_10bit(
+        &mut self,
+        y10: &[u16],
+        u_plane: &[u16],
+        v_plane: &[u16],
+        chroma_w: usize,
+        is_444: bool,
+        alpha10: Option<&[u16]>,
+    ) -> R<Vec<u8>> {
+        let w = self.width;
+        let h = self.height;
         let mb_w = w.div_ceil(16);
         let mb_h = h.div_ceil(16);
         let (qmat_y, qmat_c) = self.profile.quant_matrices();
-        let qscale = self.qscale.clamp(1, 224);
+        let qscale_byte = self.qscale.clamp(1, 224);
+        let qscale_eff = prores_qscale_effective(qscale_byte);
+        let alpha_bits: u8 = if alpha10.is_some() {
+            if self.alpha_bits == 8 { 8 } else { 16 }
+        } else {
+            0
+        };
 
-        // Slice layout: up to 8 macroblocks per slice (`log2_slice_mb_width = 3`).
+        // Slice layout: up to 8 macroblocks per slice (`log2_desired_slice_size_in_mb = 3`).
         let mut slice_specs: Vec<(usize, usize, usize)> = Vec::new();
         for mb_y in 0..mb_h {
             let mut mb_x = 0usize;
@@ -430,7 +672,23 @@ impl ProResEncoder {
             &slice_specs,
             |&(mb_x, mb_y, smbw)| {
                 encode_prores_slice(
-                    y10, &u422, &v422, w, h, mb_x, mb_y, smbw, qscale, &qmat_y, &qmat_c, &cos,
+                    y10,
+                    u_plane,
+                    v_plane,
+                    alpha10,
+                    w,
+                    h,
+                    chroma_w,
+                    is_444,
+                    alpha_bits,
+                    mb_x,
+                    mb_y,
+                    smbw,
+                    qscale_byte,
+                    qscale_eff,
+                    &qmat_y,
+                    &qmat_c,
+                    &cos,
                 )
             },
         );
@@ -445,31 +703,33 @@ impl ProResEncoder {
         // Frame container atom (8 bytes)
         out.extend_from_slice(&(frame_size as u32).to_be_bytes());
         out.extend_from_slice(b"icpf");
-        // Frame header (148 bytes per SMPTE RDD 36 Table 4)
-        out.extend_from_slice(&(frame_hdr_size as u16).to_be_bytes());
-        let bs_ver: u16 = if self.profile == ProResProfile::ProRes4444 { 1 } else { 0 };
-        out.extend_from_slice(&bs_ver.to_be_bytes());
-        out.extend_from_slice(b"dlmb"); // neutral product creator 4CC
-        out.extend_from_slice(&(w as u16).to_be_bytes());
-        out.extend_from_slice(&(h as u16).to_be_bytes());
-        let chroma_bits = (self.profile.chroma_format_code() & 3) << 6;
-        out.push(chroma_bits); // chroma_format | reserved | interlace=0 (progressive) | reserved
-        out.push(0); // reserved
-        out.push(0x10); // aspect_ratio_info=1 (1:1) | frame_rate_code=0
-        out.push(self.color_primaries);
-        out.push(self.transfer_characteristics);
-        out.push(self.matrix_coefficients);
-        out.push(0x40); // source_format=4 | alpha_channel_type=0
-        out.push(0x03); // load_luma_quant_matrix=1 | load_chroma_quant_matrix=1
-        out.extend_from_slice(&qmat_y);
-        out.extend_from_slice(&qmat_c);
+
+        // Frame header (148 bytes per SMPTE RDD 36 Table 4 — exact byte offsets!)
+        out.extend_from_slice(&(frame_hdr_size as u16).to_be_bytes()); // buf[0..2]
+        let bs_ver: u16 = if is_444 || alpha_bits > 0 { 1 } else { 0 };
+        out.extend_from_slice(&bs_ver.to_be_bytes()); // buf[2..4]
+        out.extend_from_slice(b"dlmb"); // buf[4..8]: neutral 4CC creator_id
+        out.extend_from_slice(&(w as u16).to_be_bytes()); // buf[8..10]
+        out.extend_from_slice(&(h as u16).to_be_bytes()); // buf[10..12]
+        let chroma_code: u8 = if is_444 { 3 } else { 2 };
+        out.push(chroma_code << 6); // buf[12]: chroma_format (bits 7..6) | interlace=0 (progressive)
+        out.push(0); // buf[13]: reserved
+        out.push(self.color_primaries); // buf[14]: colour_primaries
+        out.push(self.transfer_characteristics); // buf[15]: transfer_characteristic
+        out.push(self.matrix_coefficients); // buf[16]: matrix_coefficients
+        let alpha_info: u8 = alpha_bits >> 3; // 0=none, 1=8-bit, 2=16-bit
+        out.push(alpha_info & 0x0F); // buf[17]: source_format (0) | alpha_channel_type
+        out.push(0); // buf[18]: reserved
+        out.push(0x03); // buf[19]: load_luma_quant_matrix (bit 1) | load_chroma_quant_matrix (bit 0)
+        out.extend_from_slice(&qmat_y); // buf[20..84]
+        out.extend_from_slice(&qmat_c); // buf[84..148]
         debug_assert_eq!(out.len(), 8 + frame_hdr_size);
 
         // Picture header (8 bytes per SMPTE RDD 36 Table 5)
-        out.push((pic_hdr_size as u8) << 3);
+        out.push((pic_hdr_size as u8) << 3); // 0x40
         out.extend_from_slice(&(pic_size as u32).to_be_bytes());
         out.extend_from_slice(&(slices.len().min(u16::MAX as usize) as u16).to_be_bytes());
-        out.push(3 << 4); // log2_desired_slice_size_in_mb = 3 (8 MBs)
+        out.push(3 << 4); // log2_desired_slice_size_in_mb = 3 (8 MBs), height = 1 MB
 
         // Slice size table (u16 BE per slice)
         for s in &slices {
@@ -484,73 +744,314 @@ impl ProResEncoder {
     }
 }
 
+#[inline]
+fn prores_qscale_effective(qscale_byte: u8) -> i32 {
+    let q = i32::from(qscale_byte.clamp(1, 224));
+    if q > 128 {
+        (q - 96) << 2
+    } else {
+        q
+    }
+}
+
+#[inline]
+fn prores_make_code(x: i32) -> u32 {
+    if x >= 0 {
+        (x as u32) << 1
+    } else {
+        (((-x) as u32) << 1) - 1
+    }
+}
+
+#[inline]
+fn prores_to_signed(code: u32) -> i32 {
+    let half = (code >> 1) as i32;
+    if (code & 1) != 0 {
+        -half - 1
+    } else {
+        half
+    }
+}
+
+fn encode_prores_dc_coeffs(bw: &mut BitWriter, blocks: &[[i32; 64]]) {
+    if blocks.is_empty() {
+        return;
+    }
+    let mut prev_dc = blocks[0][0];
+    bw.write_prores_codeword(PRORES_FIRST_DC_CB, prores_make_code(prev_dc));
+    let mut cb_idx = 5usize;
+    let mut sign = 0i32; // 0 or -1
+    for blk in &blocks[1..] {
+        let dc = blk[0];
+        let delta = dc - prev_dc;
+        let new_sign = if delta < 0 { -1 } else { 0 };
+        let adj = (delta ^ sign) - sign;
+        let code = prores_make_code(adj);
+        bw.write_prores_codeword(PRORES_DC_CODEBOOK[cb_idx], code);
+        cb_idx = (code as usize).min(6);
+        sign = new_sign;
+        prev_dc = dc;
+    }
+}
+
+fn decode_prores_dc_coeffs(br: &mut BitReader<'_>, blocks: &mut [[i32; 64]]) -> R<()> {
+    if blocks.is_empty() {
+        return Ok(());
+    }
+    let first_code = br.read_prores_codeword(PRORES_FIRST_DC_CB)?;
+    let mut prev_dc = prores_to_signed(first_code);
+    blocks[0][0] = prev_dc;
+
+    let mut code = 5u32;
+    let mut sign = 0i32;
+    for blk in &mut blocks[1..] {
+        code = br.read_prores_codeword(PRORES_DC_CODEBOOK[(code as usize).min(6)])?;
+        if code != 0 {
+            sign ^= -((code & 1) as i32);
+        } else {
+            sign = 0;
+        }
+        let mag = ((code + 1) >> 1) as i32;
+        prev_dc += (mag ^ sign) - sign;
+        blk[0] = prev_dc;
+    }
+    Ok(())
+}
+
+/// SMPTE RDD 36 slice-interleaved AC encoder (outer scan index `1..64`, inner block index).
+fn encode_prores_ac_coeffs(bw: &mut BitWriter, blocks: &[[i32; 64]]) {
+    let mut prev_run = 4usize;
+    let mut prev_level = 2usize;
+    let mut run = 0u32;
+    for &scan_pos in &PRORES_PROGRESSIVE_SCAN[1..] {
+        for blk in blocks {
+            let level = blk[scan_pos];
+            if level != 0 {
+                let abs_level = level.unsigned_abs();
+                bw.write_prores_codeword(PRORES_RUN_TO_CB[prev_run], run);
+                bw.write_prores_codeword(PRORES_LEVEL_TO_CB[prev_level], abs_level - 1);
+                bw.write_bit(level < 0);
+                prev_run = (run as usize).min(15);
+                prev_level = (abs_level as usize).min(9);
+                run = 0;
+            } else {
+                run += 1;
+            }
+        }
+    }
+}
+
+/// SMPTE RDD 36 slice-interleaved AC decoder.
+fn decode_prores_ac_coeffs(br: &mut BitReader<'_>, blocks: &mut [[i32; 64]]) -> R<()> {
+    let num_blocks = blocks.len();
+    if num_blocks == 0 || !num_blocks.is_power_of_two() {
+        return Err("ProRes slice block count must be a power of two".into());
+    }
+    let log2_blocks = num_blocks.trailing_zeros() as usize;
+    let block_mask = num_blocks - 1;
+    let max_coeffs = 64 << log2_blocks;
+
+    let mut run = 4u32;
+    let mut level = 2u32;
+    let mut pos = block_mask;
+
+    loop {
+        let left = br.bits_left();
+        if left == 0 || (left < 32 && br.peek_bits(left) == 0) {
+            break;
+        }
+        run = br.read_prores_codeword(PRORES_RUN_TO_CB[(run as usize).min(15)])?;
+        pos = pos
+            .checked_add(run as usize + 1)
+            .ok_or("ProRes AC position overflow")?;
+        if pos >= max_coeffs {
+            return Err("ProRes AC coefficient position exceeds slice bounds".into());
+        }
+        level = br.read_prores_codeword(PRORES_LEVEL_TO_CB[(level as usize).min(9)])? + 1;
+        let sign = br.read_bit() != 0;
+        let scan_idx = pos >> log2_blocks;
+        let blk_idx = pos & block_mask;
+        blocks[blk_idx][PRORES_PROGRESSIVE_SCAN[scan_idx]] = if sign {
+            -(level as i32)
+        } else {
+            level as i32
+        };
+    }
+    Ok(())
+}
+
+/// SMPTE RDD 36 Section 7.1.3 RLE alpha plane encoder (8-bit or 16-bit).
+fn encode_prores_alpha(alpha_vals: &[u16], abits: u8) -> Vec<u8> {
+    let ab = usize::from(abits);
+    let mask = (1i32 << ab) - 1;
+    let dbits = if ab == 8 { 4usize } else { 7usize };
+    let dsize = 1i32 << (dbits - 1);
+    let mut bw = BitWriter::new();
+
+    let put_diff = |bw: &mut BitWriter, cur: i32, prev: i32| {
+        let mut diff = (cur - prev) & mask;
+        if diff >= (1i32 << ab) - dsize {
+            diff -= 1i32 << ab;
+        }
+        if diff < -dsize || diff > dsize || diff == 0 {
+            bw.write_bit(true);
+            bw.write_bits((diff & mask) as u32, ab);
+        } else {
+            bw.write_bit(false);
+            bw.write_bits((diff.abs() - 1) as u32, dbits - 1);
+            bw.write_bit(diff < 0);
+        }
+    };
+    let put_run = |bw: &mut BitWriter, run: u32| {
+        if run > 0 {
+            bw.write_bit(false);
+            if run < 16 {
+                bw.write_bits(run, 4);
+            } else {
+                bw.write_bits(run, 15);
+            }
+        } else {
+            bw.write_bit(true);
+        }
+    };
+
+    if alpha_vals.is_empty() {
+        return bw.finish();
+    }
+    let mut prev = mask;
+    let mut cur = i32::from(alpha_vals[0]) & mask;
+    put_diff(&mut bw, cur, prev);
+    prev = cur;
+    let mut run = 0u32;
+    for &sample in &alpha_vals[1..] {
+        cur = i32::from(sample) & mask;
+        if cur != prev {
+            put_run(&mut bw, run);
+            put_diff(&mut bw, cur, prev);
+            prev = cur;
+            run = 0;
+        } else {
+            run += 1;
+        }
+    }
+    if run > 0 {
+        put_run(&mut bw, run);
+    }
+    bw.finish()
+}
+
+/// SMPTE RDD 36 Section 7.1.3 RLE alpha plane decoder (returns 10-bit `0..=1023`).
+fn decode_prores_alpha(data: &[u8], num_samples: usize, abits: u8) -> Vec<u16> {
+    let ab = usize::from(abits);
+    let mask = (1i32 << ab) - 1;
+    let dbits = if ab == 8 { 4usize } else { 7usize };
+    let to_10bit = |v: i32| -> u16 {
+        let u = (v & mask) as u16;
+        if ab == 16 {
+            u >> 6
+        } else {
+            (u << 2) | (u >> 6)
+        }
+    };
+
+    let mut br = BitReader::new(data);
+    let mut out = vec![1023u16; num_samples];
+    let mut idx = 0usize;
+    let mut alpha_val = mask;
+    while idx < num_samples {
+        loop {
+            let val = if br.read_bit() != 0 {
+                br.read_bits(ab) as i32
+            } else {
+                let raw = br.read_bits(dbits) as i32;
+                let sign = raw & 1;
+                let mag = (raw + 2) >> 1;
+                if sign != 0 { -mag } else { mag }
+            };
+            alpha_val = (alpha_val + val) & mask;
+            out[idx] = to_10bit(alpha_val);
+            idx += 1;
+            if idx >= num_samples || br.bits_left() == 0 || br.read_bit() == 0 {
+                break;
+            }
+        }
+        if idx >= num_samples {
+            break;
+        }
+        let mut run = br.read_bits(4) as usize;
+        if run == 0 {
+            run = br.read_bits(11) as usize;
+        }
+        let count = run.min(num_samples - idx);
+        let mapped = to_10bit(alpha_val);
+        for _ in 0..count {
+            out[idx] = mapped;
+            idx += 1;
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_prores_slice(
     y10: &[u16],
-    u422: &[u16],
-    v422: &[u16],
+    u_plane: &[u16],
+    v_plane: &[u16],
+    alpha10: Option<&[u16]>,
     w: usize,
     h: usize,
+    chroma_w: usize,
+    is_444: bool,
+    alpha_bits: u8,
     mb_x: usize,
     mb_y: usize,
     smbw: usize,
-    qscale: u8,
+    qscale_byte: u8,
+    qscale_eff: i32,
     qmat_y: &[u8; 64],
     qmat_c: &[u8; 64],
     cos: &[[f64; 8]; 8],
 ) -> Vec<u8> {
-    let cw = w / 2;
     let encode_plane = |plane: &[u16],
                         stride: usize,
-                        height: usize,
                         blocks: &[(usize, usize)],
                         qmat: &[u8; 64]|
      -> Vec<u8> {
-        let mut bw = BitWriter::new();
-        let mut prev_dc = 0i32;
-        let mut all_q = Vec::with_capacity(blocks.len());
+        let mut q_blocks = Vec::with_capacity(blocks.len());
         for &(bx, by) in blocks {
             let mut blk = [0.0f64; 64];
             for r in 0..8 {
-                let sy = (by + r).min(height - 1);
+                let sy = (by + r).min(h - 1);
                 for c in 0..8 {
                     let sx = (bx + c).min(stride - 1);
-                    // Center 10-bit samples around 512 (SMPTE RDD 36 midpoint).
-                    blk[r * 8 + c] = f64::from(plane[sy * stride + sx]) - 512.0;
+                    blk[r * 8 + c] = f64::from(plane[sy * stride + sx]);
                 }
             }
+            // SMPTE RDD 36 10-bit DCT is 4x the orthonormal 2D DCT (`DC_mid = 0x4000 = 16384`).
             let dct = fdct8x8(&blk, cos);
             let mut q = [0i32; 64];
-            for i in 0..64 {
-                let step = (f64::from(qmat[i]) * f64::from(qscale) * 0.25).max(1.0);
-                q[i] = (dct[i] / step).round() as i32;
+            let dc_scaled = (dct[0] * 4.0).round() as i32;
+            let dc_step = (i32::from(qmat[0]) * qscale_eff).max(1);
+            q[0] = (dc_scaled - 0x4000) / dc_step;
+            for i in 1..64 {
+                let coeff_scaled = (dct[i] * 4.0).round() as i32;
+                let step = (i32::from(qmat[i]) * qscale_eff).max(1);
+                q[i] = coeff_scaled / step;
             }
-            let diff = q[0] - prev_dc;
-            bw.write_signed_rice(diff, 2);
-            prev_dc = q[0];
-            all_q.push(q);
+            q_blocks.push(q);
         }
-        // AC coefficients coded with run-length + signed level across all blocks in the slice.
-        for q in &all_q {
-            let mut run = 0u32;
-            for &pos in &ZIGZAG_8X8[1..] {
-                let c = q[pos];
-                if c == 0 {
-                    run += 1;
-                } else {
-                    bw.write_codeword(run + 1, 1, 2, 3);
-                    bw.write_signed_rice(c, 1);
-                    run = 0;
-                }
-            }
-            // End-of-block sentinel (`run_token == 0`)
-            bw.write_codeword(0, 1, 2, 3);
-        }
+        let mut bw = BitWriter::new();
+        encode_prores_dc_coeffs(&mut bw, &q_blocks);
+        encode_prores_ac_coeffs(&mut bw, &q_blocks);
         bw.finish()
     };
 
+    // SMPTE RDD 36 block traversal order:
+    // - Luma (4 blocks/MB): row-major (0,0), (8,0), (0,8), (8,8)
+    // - Chroma 4:2:2 (2 blocks/MB): (0,0), (0,8)
+    // - Chroma 4:4:4 (4 blocks/MB): column-major (0,0), (0,8), (8,0), (8,8)
     let mut y_blocks = Vec::with_capacity(smbw * 4);
-    let mut c_blocks = Vec::with_capacity(smbw * 2);
+    let mut c_blocks = Vec::with_capacity(smbw * if is_444 { 4 } else { 2 });
     for m in 0..smbw {
         let x0 = (mb_x + m) * 16;
         let y0 = mb_y * 16;
@@ -558,80 +1059,148 @@ fn encode_prores_slice(
         y_blocks.push((x0 + 8, y0));
         y_blocks.push((x0, y0 + 8));
         y_blocks.push((x0 + 8, y0 + 8));
-        let cx0 = (mb_x + m) * 8;
-        c_blocks.push((cx0, y0));
-        c_blocks.push((cx0, y0 + 8));
+        if is_444 {
+            c_blocks.push((x0, y0));
+            c_blocks.push((x0, y0 + 8));
+            c_blocks.push((x0 + 8, y0));
+            c_blocks.push((x0 + 8, y0 + 8));
+        } else {
+            let cx0 = (mb_x + m) * 8;
+            c_blocks.push((cx0, y0));
+            c_blocks.push((cx0, y0 + 8));
+        }
     }
 
-    let y_bytes = encode_plane(y10, w, h, &y_blocks, qmat_y);
-    let u_bytes = encode_plane(u422, cw, h, &c_blocks, qmat_c);
-    let v_bytes = encode_plane(v422, cw, h, &c_blocks, qmat_c);
+    let y_bytes = encode_plane(y10, w, &y_blocks, qmat_y);
+    let u_bytes = encode_plane(u_plane, chroma_w, &c_blocks, qmat_c);
+    let v_bytes = encode_plane(v_plane, chroma_w, &c_blocks, qmat_c);
 
-    let mut slice = Vec::with_capacity(6 + y_bytes.len() + u_bytes.len() + v_bytes.len());
-    slice.push(6 << 3); // slice_hdr_size = 6
-    slice.push(qscale);
-    slice.extend_from_slice(&(y_bytes.len() as u16).to_be_bytes());
-    slice.extend_from_slice(&(u_bytes.len() as u16).to_be_bytes());
-    slice.extend_from_slice(&y_bytes);
-    slice.extend_from_slice(&u_bytes);
-    slice.extend_from_slice(&v_bytes);
-    slice
+    if let Some(a10) = alpha10 {
+        let slice_w = smbw * 16;
+        let mut alpha_buf = vec![0u16; slice_w * 16];
+        let x_start = mb_x * 16;
+        let y_start = mb_y * 16;
+        for row in 0..16 {
+            let sy = (y_start + row).min(h - 1);
+            for col in 0..slice_w {
+                let sx = (x_start + col).min(w - 1);
+                let s10 = a10[sy * w + sx].min(1023);
+                alpha_buf[row * slice_w + col] = if alpha_bits == 8 {
+                    s10 >> 2
+                } else {
+                    (s10 << 6) | (s10 >> 4)
+                };
+            }
+        }
+        let a_bytes = encode_prores_alpha(&alpha_buf, alpha_bits);
+        let mut slice =
+            Vec::with_capacity(8 + y_bytes.len() + u_bytes.len() + v_bytes.len() + a_bytes.len());
+        slice.push(8 << 3); // slice_hdr_size = 8 (4 planes)
+        slice.push(qscale_byte);
+        slice.extend_from_slice(&(y_bytes.len() as u16).to_be_bytes());
+        slice.extend_from_slice(&(u_bytes.len() as u16).to_be_bytes());
+        slice.extend_from_slice(&(v_bytes.len() as u16).to_be_bytes());
+        slice.extend_from_slice(&y_bytes);
+        slice.extend_from_slice(&u_bytes);
+        slice.extend_from_slice(&v_bytes);
+        slice.extend_from_slice(&a_bytes);
+        slice
+    } else {
+        let mut slice = Vec::with_capacity(6 + y_bytes.len() + u_bytes.len() + v_bytes.len());
+        slice.push(6 << 3); // slice_hdr_size = 6 (3 planes)
+        slice.push(qscale_byte);
+        slice.extend_from_slice(&(y_bytes.len() as u16).to_be_bytes());
+        slice.extend_from_slice(&(u_bytes.len() as u16).to_be_bytes());
+        slice.extend_from_slice(&y_bytes);
+        slice.extend_from_slice(&u_bytes);
+        slice.extend_from_slice(&v_bytes);
+        slice
+    }
 }
 
-/// Pure-Rust ProRes (SMPTE RDD 36) frame decoder returning full-precision
-/// 10-bit `PlanarFrame` (`Planes::Ten`).
-pub fn decode_prores_frame(data: &[u8]) -> R<PlanarFrame> {
-    if data.len() < 164 || &data[4..8] != b"icpf" {
+/// Pure-Rust SMPTE RDD 36 ProRes decoder preserving full 4:2:2 or 4:4:4
+/// 10-bit chroma planes and optional 10-bit alpha channel.
+pub fn decode_prores_frame_4444(data: &[u8]) -> R<ProResDecodedFrame> {
+    if data.len() < 36 || &data[4..8] != b"icpf" {
         return Err("Invalid ProRes frame: missing 'icpf' atom header".into());
     }
-    let frame_hdr_size = u16::from_be_bytes([data[8], data[9]]) as usize;
+    let buf = &data[8..];
+    let frame_hdr_size = u16::from_be_bytes([buf[0], buf[1]]) as usize;
     if frame_hdr_size < 20 || 8 + frame_hdr_size + 8 > data.len() {
         return Err("ProRes frame header truncated".into());
     }
-    let w = u16::from_be_bytes([data[16], data[17]]) as usize;
-    let h = u16::from_be_bytes([data[18], data[19]]) as usize;
+    let version = u16::from_be_bytes([buf[2], buf[3]]);
+    if version > 1 {
+        return Err(format!("Unsupported ProRes bitstream version {version}"));
+    }
+    let w = u16::from_be_bytes([buf[8], buf[9]]) as usize;
+    let h = u16::from_be_bytes([buf[10], buf[11]]) as usize;
     if w < 16 || h < 16 || w % 2 != 0 || h % 2 != 0 {
         return Err(format!("Invalid ProRes frame geometry {w}x{h}"));
     }
-    let flags = data[27];
-    let mut qmat_y = ProResProfile::Hq422.quant_matrices().0;
-    let mut qmat_c = qmat_y;
-    let mut qpos = 28usize;
-    if (flags & 0x02) != 0 && qpos + 64 <= 8 + frame_hdr_size {
-        qmat_y.copy_from_slice(&data[qpos..qpos + 64]);
+    let is_444 = (buf[12] & 0xC0) == 0xC0;
+    let color_primaries = buf[14];
+    let transfer_characteristics = buf[15];
+    let matrix_coefficients = buf[16];
+    let alpha_info = buf[17] & 0x0F;
+    if alpha_info > 2 {
+        return Err(format!("Invalid ProRes alpha_channel_type {alpha_info}"));
+    }
+    let alpha_bits = alpha_info * 8;
+    let flags = buf[19];
+
+    let mut qmat_y = [4u8; 64];
+    let mut qmat_c = [4u8; 64];
+    let mut qpos = 20usize;
+    if (flags & 0x02) != 0 {
+        if qpos + 64 > frame_hdr_size {
+            return Err("ProRes luma quant matrix truncated".into());
+        }
+        qmat_y.copy_from_slice(&buf[qpos..qpos + 64]);
         qpos += 64;
     }
-    if (flags & 0x01) != 0 && qpos + 64 <= 8 + frame_hdr_size {
-        qmat_c.copy_from_slice(&data[qpos..qpos + 64]);
+    if (flags & 0x01) != 0 {
+        if qpos + 64 > frame_hdr_size {
+            return Err("ProRes chroma quant matrix truncated".into());
+        }
+        qmat_c.copy_from_slice(&buf[qpos..qpos + 64]);
+    } else {
+        qmat_c = qmat_y;
     }
 
     let pic_off = 8 + frame_hdr_size;
     let pic_hdr_size = (data[pic_off] >> 3) as usize;
-    let num_slices = u16::from_be_bytes([data[pic_off + 5], data[pic_off + 6]]) as usize;
+    if pic_hdr_size < 8 || pic_off + pic_hdr_size > data.len() {
+        return Err("ProRes picture header truncated".into());
+    }
+    let log2_slice_mb_w = (data[pic_off + 7] >> 4) as usize;
+    if log2_slice_mb_w > 3 {
+        return Err("Unsupported ProRes slice MB width".into());
+    }
+    let max_slice_mb_w = 1usize << log2_slice_mb_w;
+    let mb_w = w.div_ceil(16);
+    let mb_h = h.div_ceil(16);
+    let slices_per_row =
+        (mb_w >> log2_slice_mb_w) + ((mb_w & (max_slice_mb_w - 1)).count_ones() as usize);
+    let num_slices = mb_h * slices_per_row;
     let table_off = pic_off + pic_hdr_size;
     if table_off + num_slices * 2 > data.len() {
         return Err("ProRes slice size table truncated".into());
     }
-    let mut slice_sizes = Vec::with_capacity(num_slices);
-    for i in 0..num_slices {
-        let p = table_off + i * 2;
-        slice_sizes.push(u16::from_be_bytes([data[p], data[p + 1]]) as usize);
-    }
 
-    let mb_w = w.div_ceil(16);
-    let mb_h = h.div_ceil(16);
     let mut slice_specs = Vec::with_capacity(num_slices);
     let mut cursor = table_off + num_slices * 2;
     let mut idx = 0usize;
     for mb_y in 0..mb_h {
         let mut mb_x = 0usize;
         while mb_x < mb_w && idx < num_slices {
-            let mut smbw = 8usize;
+            let mut smbw = max_slice_mb_w;
             while smbw > 1 && mb_x + smbw > mb_w {
                 smbw >>= 1;
             }
-            let sz = slice_sizes[idx];
-            if cursor + sz > data.len() {
+            let p = table_off + idx * 2;
+            let sz = u16::from_be_bytes([data[p], data[p + 1]]) as usize;
+            if sz < 6 || cursor + sz > data.len() {
                 return Err("ProRes slice payload truncated".into());
             }
             slice_specs.push((mb_x, mb_y, smbw, &data[cursor..cursor + sz]));
@@ -642,78 +1211,80 @@ pub fn decode_prores_frame(data: &[u8]) -> R<PlanarFrame> {
     }
 
     let cos = dct_cos_table();
+    let chroma_w = if is_444 { w } else { w / 2 };
     let mut y10 = vec![512u16; w * h];
-    let cw = w / 2;
-    let mut u422 = vec![512u16; cw * h];
-    let mut v422 = vec![512u16; cw * h];
+    let mut u10 = vec![512u16; chroma_w * h];
+    let mut v10 = vec![512u16; chroma_w * h];
+    let mut a10 = if alpha_bits > 0 {
+        Some(vec![1023u16; w * h])
+    } else {
+        None
+    };
 
     let decode_plane = |bytes: &[u8],
                         plane: &mut [u16],
                         stride: usize,
-                        height: usize,
-                        blocks: &[(usize, usize)],
-                        qscale: u8,
-                        qmat: &[u8; 64]| {
-        let mut br = BitReader::new(bytes);
-        let mut prev_dc = 0i32;
-        let mut dcs = Vec::with_capacity(blocks.len());
-        for _ in 0..blocks.len() {
-            let diff = br.read_signed_rice(2);
-            prev_dc += diff;
-            dcs.push(prev_dc);
+                        blocks_xy: &[(usize, usize)],
+                        qscale_eff: i32,
+                        qmat: &[u8; 64]|
+     -> R<()> {
+        let mut q_blocks = vec![[0i32; 64]; blocks_xy.len()];
+        if !bytes.is_empty() {
+            let mut br = BitReader::new(bytes);
+            decode_prores_dc_coeffs(&mut br, &mut q_blocks)?;
+            decode_prores_ac_coeffs(&mut br, &mut q_blocks)?;
         }
-        for (bi, &(bx, by)) in blocks.iter().enumerate() {
+        for (bi, &(bx, by)) in blocks_xy.iter().enumerate() {
             let mut coeffs = [0.0f64; 64];
-            let dc_step = (f64::from(qmat[0]) * f64::from(qscale) * 0.25).max(1.0);
-            coeffs[0] = f64::from(dcs[bi]) * dc_step;
-            let mut scan = 1usize;
-            while br.bits_left() > 0 {
-                let run_tok = br.read_codeword(1, 2, 3);
-                if run_tok == 0 {
-                    break;
-                }
-                scan += (run_tok - 1) as usize;
-                let lvl = br.read_signed_rice(1);
-                if scan < 64 {
-                    let pos = ZIGZAG_8X8[scan];
-                    let step = (f64::from(qmat[pos]) * f64::from(qscale) * 0.25).max(1.0);
-                    coeffs[pos] = f64::from(lvl) * step;
-                }
-                scan += 1;
+            let dc_scaled = q_blocks[bi][0] * i32::from(qmat[0]) * qscale_eff + 0x4000;
+            coeffs[0] = f64::from(dc_scaled) * 0.25;
+            for i in 1..64 {
+                let c = q_blocks[bi][i] * i32::from(qmat[i]) * qscale_eff;
+                coeffs[i] = f64::from(c) * 0.25;
             }
             let spatial = idct8x8(&coeffs, &cos);
             for r in 0..8 {
-                if by + r >= height {
+                if by + r >= h {
                     break;
                 }
                 for c in 0..8 {
                     if bx + c >= stride {
                         break;
                     }
-                    let s = (spatial[r * 8 + c] + 512.0).round().clamp(0.0, 1023.0) as u16;
+                    let s = spatial[r * 8 + c].round().clamp(4.0, 1019.0) as u16;
                     plane[(by + r) * stride + (bx + c)] = s;
                 }
             }
         }
+        Ok(())
     };
 
     for (mb_x, mb_y, smbw, slice) in slice_specs {
-        if slice.len() < 6 {
-            continue;
-        }
         let shdr = (slice[0] >> 3) as usize;
-        let qscale = slice[1].max(1);
+        if shdr < 6 || shdr > slice.len() {
+            return Err("Invalid ProRes slice header size".into());
+        }
+        let qscale_eff = prores_qscale_effective(slice[1]);
         let y_len = u16::from_be_bytes([slice[2], slice[3]]) as usize;
         let u_len = u16::from_be_bytes([slice[4], slice[5]]) as usize;
-        if shdr + y_len + u_len > slice.len() {
+        let v_len = if shdr >= 8 {
+            u16::from_be_bytes([slice[6], slice[7]]) as usize
+        } else {
+            slice
+                .len()
+                .checked_sub(shdr + y_len + u_len)
+                .ok_or("ProRes slice component sizes exceed slice bounds")?
+        };
+        if shdr + y_len + u_len + v_len > slice.len() {
             return Err("ProRes slice component sizes exceed slice bounds".into());
         }
         let y_slice = &slice[shdr..shdr + y_len];
         let u_slice = &slice[shdr + y_len..shdr + y_len + u_len];
-        let v_slice = &slice[shdr + y_len + u_len..];
+        let v_slice = &slice[shdr + y_len + u_len..shdr + y_len + u_len + v_len];
+        let a_slice = &slice[shdr + y_len + u_len + v_len..];
 
         let mut y_blocks = Vec::with_capacity(smbw * 4);
-        let mut c_blocks = Vec::with_capacity(smbw * 2);
+        let mut c_blocks = Vec::with_capacity(smbw * if is_444 { 4 } else { 2 });
         for m in 0..smbw {
             let x0 = (mb_x + m) * 16;
             let y0 = mb_y * 16;
@@ -721,23 +1292,78 @@ pub fn decode_prores_frame(data: &[u8]) -> R<PlanarFrame> {
             y_blocks.push((x0 + 8, y0));
             y_blocks.push((x0, y0 + 8));
             y_blocks.push((x0 + 8, y0 + 8));
-            let cx0 = (mb_x + m) * 8;
-            c_blocks.push((cx0, y0));
-            c_blocks.push((cx0, y0 + 8));
+            if is_444 {
+                c_blocks.push((x0, y0));
+                c_blocks.push((x0, y0 + 8));
+                c_blocks.push((x0 + 8, y0));
+                c_blocks.push((x0 + 8, y0 + 8));
+            } else {
+                let cx0 = (mb_x + m) * 8;
+                c_blocks.push((cx0, y0));
+                c_blocks.push((cx0, y0 + 8));
+            }
         }
 
-        decode_plane(y_slice, &mut y10, w, h, &y_blocks, qscale, &qmat_y);
-        decode_plane(u_slice, &mut u422, cw, h, &c_blocks, qscale, &qmat_c);
-        decode_plane(v_slice, &mut v422, cw, h, &c_blocks, qscale, &qmat_c);
+        decode_plane(y_slice, &mut y10, w, &y_blocks, qscale_eff, &qmat_y)?;
+        decode_plane(u_slice, &mut u10, chroma_w, &c_blocks, qscale_eff, &qmat_c)?;
+        decode_plane(v_slice, &mut v10, chroma_w, &c_blocks, qscale_eff, &qmat_c)?;
+
+        if let (Some(ref mut alpha_plane), true) = (&mut a10, !a_slice.is_empty()) {
+            let slice_w = smbw * 16;
+            let decoded_a = decode_prores_alpha(a_slice, slice_w * 16, alpha_bits);
+            let x_start = mb_x * 16;
+            let y_start = mb_y * 16;
+            for row in 0..16 {
+                if y_start + row >= h {
+                    break;
+                }
+                for col in 0..slice_w {
+                    if x_start + col >= w {
+                        break;
+                    }
+                    alpha_plane[(y_start + row) * w + (x_start + col)] =
+                        decoded_a[row * slice_w + col];
+                }
+            }
+        }
     }
 
-    let u10 = yuv422_chroma_to_420_u16(&u422, cw, h);
-    let v10 = yuv422_chroma_to_420_u16(&v422, cw, h);
+    Ok(ProResDecodedFrame {
+        width: w,
+        height: h,
+        is_444,
+        chroma_width: chroma_w,
+        alpha_bits,
+        color_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        y: y10,
+        u: u10,
+        v: v10,
+        alpha: a10,
+    })
+}
+
+/// Pure-Rust ProRes (SMPTE RDD 36) frame decoder returning a 10-bit 4:2:0
+/// `PlanarFrame` (`Planes::Ten`).
+pub fn decode_prores_frame(data: &[u8]) -> R<PlanarFrame> {
+    let full = decode_prores_frame_4444(data)?;
+    let (u10, v10) = if full.is_444 {
+        (
+            yuv444_chroma_to_420_u16(&full.u, full.width, full.height),
+            yuv444_chroma_to_420_u16(&full.v, full.width, full.height),
+        )
+    } else {
+        (
+            yuv422_chroma_to_420_u16(&full.u, full.chroma_width, full.height),
+            yuv422_chroma_to_420_u16(&full.v, full.chroma_width, full.height),
+        )
+    };
     Ok(PlanarFrame {
-        width: w as u32,
-        height: h as u32,
+        width: full.width as u32,
+        height: full.height as u32,
         planes: Planes::Ten {
-            y: y10,
+            y: full.y,
             u: u10,
             v: v10,
         },
@@ -745,10 +1371,10 @@ pub fn decode_prores_frame(data: &[u8]) -> R<PlanarFrame> {
 }
 
 // ===========================================================================
-// 2. DNxHR (SMPTE ST 2019 / VC-3)
+// 2. DNxHR (SMPTE ST 2019-1 / VC-3)
 // ===========================================================================
 
-/// DNxHR mezzanine profile (SMPTE ST 2019 / VC-3).
+/// DNxHR mezzanine profile (SMPTE ST 2019-1 / VC-3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DnxhrProfile {
     /// DNxHR LB (Low Bandwidth, CID 1274, 8-bit 4:2:2).
@@ -764,7 +1390,7 @@ pub enum DnxhrProfile {
 }
 
 impl DnxhrProfile {
-    /// Canonical SMPTE ST 2019 / VC-3 DNxHR Compression ID (`CID`).
+    /// Canonical SMPTE ST 2019-1 / VC-3 DNxHR Compression ID (`CID`).
     pub const fn cid(self) -> u32 {
         match self {
             Self::Rgb444 => 1270,
@@ -775,11 +1401,26 @@ impl DnxhrProfile {
         }
     }
 
+    pub const fn from_cid(cid: u32) -> Option<Self> {
+        match cid {
+            1270 => Some(Self::Rgb444),
+            1271 => Some(Self::Hqx),
+            1272 => Some(Self::Hq),
+            1273 => Some(Self::Sq),
+            1274 => Some(Self::Lb),
+            _ => None,
+        }
+    }
+
     pub const fn bit_depth(self) -> u8 {
         match self {
             Self::Hqx | Self::Rgb444 => 10,
             Self::Lb | Self::Sq | Self::Hq => 8,
         }
+    }
+
+    pub const fn is_444(self) -> bool {
+        matches!(self, Self::Rgb444)
     }
 
     pub const fn default_qscale(self) -> u8 {
@@ -803,6 +1444,179 @@ impl DnxhrProfile {
     }
 }
 
+struct DnxCidTables {
+    index_bits: usize,
+    eob_index: usize,
+    luma_weight: &'static [u8; 64],
+    chroma_weight: &'static [u8; 64],
+    dc_codes: &'static [u8],
+    dc_bits: &'static [u8],
+    ac_codes: &'static [u16; 257],
+    ac_bits: &'static [u8; 257],
+    ac_info: &'static [u8; 514],
+    run_codes: &'static [u16; 62],
+    run_bits: &'static [u8; 62],
+    run_vals: &'static [u8; 62],
+}
+
+fn dnx_cid_tables(profile: DnxhrProfile) -> DnxCidTables {
+    match profile {
+        DnxhrProfile::Rgb444 => DnxCidTables {
+            index_bits: 6,
+            eob_index: 4,
+            luma_weight: &dnx::WEIGHT_1235_LUMA,
+            chroma_weight: &dnx::WEIGHT_1235_LUMA,
+            dc_codes: &dnx::DC_CODES_10,
+            dc_bits: &dnx::DC_BITS_10,
+            ac_codes: &dnx::AC_CODES_1235,
+            ac_bits: &dnx::AC_BITS_1235,
+            ac_info: &dnx::AC_INFO_1235,
+            run_codes: &dnx::RUN_CODES_1235,
+            run_bits: &dnx::RUN_BITS_1235,
+            run_vals: &dnx::RUN_VALS_1235,
+        },
+        DnxhrProfile::Hqx => DnxCidTables {
+            index_bits: 6,
+            eob_index: 4,
+            luma_weight: &dnx::WEIGHT_1235_LUMA,
+            chroma_weight: &dnx::WEIGHT_1235_CHROMA,
+            dc_codes: &dnx::DC_CODES_10,
+            dc_bits: &dnx::DC_BITS_10,
+            ac_codes: &dnx::AC_CODES_1235,
+            ac_bits: &dnx::AC_BITS_1235,
+            ac_info: &dnx::AC_INFO_1235,
+            run_codes: &dnx::RUN_CODES_1235,
+            run_bits: &dnx::RUN_BITS_1235,
+            run_vals: &dnx::RUN_VALS_1235,
+        },
+        DnxhrProfile::Hq => DnxCidTables {
+            index_bits: 4,
+            eob_index: 4,
+            luma_weight: &dnx::WEIGHT_1238_LUMA,
+            chroma_weight: &dnx::WEIGHT_1238_CHROMA,
+            dc_codes: &dnx::DC_CODES_8,
+            dc_bits: &dnx::DC_BITS_8,
+            ac_codes: &dnx::AC_CODES_1238,
+            ac_bits: &dnx::AC_BITS_1238,
+            ac_info: &dnx::AC_INFO_1238,
+            run_codes: &dnx::RUN_CODES_1235,
+            run_bits: &dnx::RUN_BITS_1235,
+            run_vals: &dnx::RUN_VALS_1238,
+        },
+        DnxhrProfile::Sq | DnxhrProfile::Lb => DnxCidTables {
+            index_bits: 4,
+            eob_index: 3,
+            luma_weight: &dnx::WEIGHT_1237_LUMA,
+            chroma_weight: &dnx::WEIGHT_1237_CHROMA,
+            dc_codes: &dnx::DC_CODES_8,
+            dc_bits: &dnx::DC_BITS_8,
+            ac_codes: &dnx::AC_CODES_1237,
+            ac_bits: &dnx::AC_BITS_1237,
+            ac_info: &dnx::AC_INFO_1237,
+            run_codes: &dnx::RUN_CODES_1237,
+            run_bits: &dnx::RUN_BITS_1237,
+            run_vals: &dnx::RUN_VALS_1237,
+        },
+    }
+}
+
+/// Fast prefix-code lookup tables built from the canonical SMPTE ST 2019-1 VLC arrays.
+struct DnxVlcLookup {
+    /// `[has_offset][has_run][alevel (1..=64)] -> (code, bits)`
+    ac_enc: [[[(u16, u8); 65]; 2]; 2],
+    /// `run (1..=62) -> (code, bits)`
+    run_enc: [(u16, u8); 63],
+    /// EOB `(code, bits)`
+    eob: (u16, u8),
+}
+
+impl DnxVlcLookup {
+    fn build(tab: &DnxCidTables) -> Self {
+        let mut ac_enc = [[[(0u16, 0u8); 65]; 2]; 2];
+        for j in 0..257 {
+            let alevel = usize::from(tab.ac_info[2 * j] >> 1);
+            let flags = tab.ac_info[2 * j + 1];
+            if alevel > 0 && alevel <= 64 {
+                let ho = usize::from((flags & 1) != 0);
+                let hr = usize::from((flags & 2) != 0);
+                ac_enc[ho][hr][alevel] = (tab.ac_codes[j], tab.ac_bits[j]);
+            }
+        }
+        let mut run_enc = [(0u16, 0u8); 63];
+        for i in 0..62 {
+            let r = usize::from(tab.run_vals[i]);
+            if r < 63 {
+                run_enc[r] = (tab.run_codes[i], tab.run_bits[i]);
+            }
+        }
+        let eob = (tab.ac_codes[tab.eob_index], tab.ac_bits[tab.eob_index]);
+        Self {
+            ac_enc,
+            run_enc,
+            eob,
+        }
+    }
+}
+
+/// Exact prefix-code binary trie for deterministic SMPTE ST 2019-1 VLC decoding.
+struct VlcTrie {
+    /// `(left_child, right_child, value)` where negative child means unused, `value >= 0` is leaf.
+    nodes: Vec<(i32, i32, i32)>,
+}
+
+impl VlcTrie {
+    fn build(codes: &[u16], bits: &[u8], values: &[i32]) -> Self {
+        let mut nodes = vec![(-1, -1, -1)];
+        for ((&code, &nbits), &val) in codes.iter().zip(bits.iter()).zip(values.iter()) {
+            let mut cur = 0usize;
+            for shift in (0..usize::from(nbits)).rev() {
+                let bit = (code >> shift) & 1;
+                let next = if bit == 0 {
+                    nodes[cur].0
+                } else {
+                    nodes[cur].1
+                };
+                if next >= 0 {
+                    cur = next as usize;
+                } else {
+                    let id = nodes.len() as i32;
+                    nodes.push((-1, -1, -1));
+                    if bit == 0 {
+                        nodes[cur].0 = id;
+                    } else {
+                        nodes[cur].1 = id;
+                    }
+                    cur = id as usize;
+                }
+            }
+            nodes[cur].2 = val;
+        }
+        Self { nodes }
+    }
+
+    #[inline]
+    fn decode(&self, br: &mut BitReader<'_>) -> R<i32> {
+        let mut cur = 0usize;
+        for _ in 0..20 {
+            let bit = br.read_bit();
+            let next = if bit == 0 {
+                self.nodes[cur].0
+            } else {
+                self.nodes[cur].1
+            };
+            if next < 0 {
+                return Err("Invalid SMPTE ST 2019-1 VLC prefix".into());
+            }
+            cur = next as usize;
+            let val = self.nodes[cur].2;
+            if val >= 0 {
+                return Ok(val);
+            }
+        }
+        Err("SMPTE ST 2019-1 VLC code exceeded maximum length".into())
+    }
+}
+
 /// Build the canonical QuickTime `AVdh` extension boxes (`ACLR`, `APRG`, `ARES`)
 /// required by NLE ingest tools and QuickTime for DNxHR MOV tracks.
 pub fn build_dnxhr_qt_boxes(width: u32, height: u32, profile: DnxhrProfile) -> Vec<u8> {
@@ -814,7 +1628,6 @@ pub fn build_dnxhr_qt_boxes(width: u32, height: u32, profile: DnxhrProfile) -> V
         b.extend_from_slice(body);
         b
     };
-    // ACLR: VC-3 color range box (16-byte payload: "ACLR", 1, range=2 (video), 0)
     let mut aclr = Vec::with_capacity(16);
     aclr.extend_from_slice(b"ACLR");
     aclr.extend_from_slice(&1u32.to_be_bytes());
@@ -822,7 +1635,6 @@ pub fn build_dnxhr_qt_boxes(width: u32, height: u32, profile: DnxhrProfile) -> V
     aclr.extend_from_slice(&0u32.to_be_bytes());
     out.extend_from_slice(&wrap(b"ACLR", &aclr));
 
-    // APRG: VC-3 progressive frame box (16-byte payload: "APRG", 1, 2 (progressive), 0)
     let mut aprg = Vec::with_capacity(16);
     aprg.extend_from_slice(b"APRG");
     aprg.extend_from_slice(&1u32.to_be_bytes());
@@ -830,21 +1642,35 @@ pub fn build_dnxhr_qt_boxes(width: u32, height: u32, profile: DnxhrProfile) -> V
     aprg.extend_from_slice(&0u32.to_be_bytes());
     out.extend_from_slice(&wrap(b"APRG", &aprg));
 
-    // ARES: VC-3 resolution & CID box
     let mut ares = Vec::with_capacity(32);
     ares.extend_from_slice(b"ARES");
     ares.extend_from_slice(&1u32.to_be_bytes());
     ares.extend_from_slice(&profile.cid().to_be_bytes());
     ares.extend_from_slice(&width.to_be_bytes());
     ares.extend_from_slice(&height.to_be_bytes());
-    ares.extend_from_slice(&1u32.to_be_bytes()); // progressive frame count
+    ares.extend_from_slice(&1u32.to_be_bytes());
     ares.extend_from_slice(&0u32.to_be_bytes());
     ares.extend_from_slice(&4u32.to_be_bytes());
     out.extend_from_slice(&wrap(b"ARES", &ares));
     out
 }
 
-/// Pure-Rust DNxHR (SMPTE ST 2019 / VC-3) intraframe encoder.
+/// Full-precision decoded SMPTE ST 2019-1 / VC-3 DNxHR picture preserving
+/// exact 8-bit/10-bit depth and 4:2:2 or 4:4:4 chroma geometry.
+#[derive(Clone, Debug)]
+pub struct DnxhrDecodedFrame {
+    pub width: usize,
+    pub height: usize,
+    pub cid: u32,
+    pub bit_depth: u8,
+    pub is_444: bool,
+    pub chroma_width: usize,
+    pub y: Vec<u16>,
+    pub u: Vec<u16>,
+    pub v: Vec<u16>,
+}
+
+/// Pure-Rust DNxHR (SMPTE ST 2019-1 / VC-3) intraframe encoder.
 pub struct DnxhrEncoder {
     pub width: usize,
     pub height: usize,
@@ -886,7 +1712,7 @@ impl DnxhrEncoder {
     }
 
     /// Encode 8-bit (`LB`/`SQ`/`HQ`) or 10-bit (`HQX`/`444`) 4:2:0 planes into
-    /// a SMPTE ST 2019 VC-3 DNxHR frame with parallel macroblock-row coding.
+    /// a SMPTE ST 2019-1 VC-3 DNxHR frame with parallel macroblock-row coding.
     pub fn encode_yuv420p_u16(&mut self, y: &[u16], u: &[u16], v: &[u16]) -> R<Vec<u8>> {
         let w = self.width;
         let h = self.height;
@@ -895,96 +1721,209 @@ impl DnxhrEncoder {
         if y.len() < w * h || u.len() < cw * ch || v.len() < cw * ch {
             return Err("DNxHR input planes are smaller than configured dimensions".into());
         }
+        if self.profile.is_444() {
+            let u444 = yuv420_chroma_to_444_u16(u, cw, ch, w, h);
+            let v444 = yuv420_chroma_to_444_u16(v, cw, ch, w, h);
+            self.encode_yuv444p_10bit(y, &u444, &v444)
+        } else {
+            let u422 = yuv420_chroma_to_422_u16(u, cw, ch, h);
+            let v422 = yuv420_chroma_to_422_u16(v, cw, ch, h);
+            self.encode_planes(y, &u422, &v422, cw)
+        }
+    }
+
+    /// Encode full-resolution 10-bit 4:4:4 YCbCr planes into a SMPTE ST 2019-1
+    /// DNxHR 444 (CID 1270) frame (12 blocks/MB).
+    pub fn encode_yuv444p_10bit(&mut self, y: &[u16], u: &[u16], v: &[u16]) -> R<Vec<u8>> {
+        let w = self.width;
+        let h = self.height;
+        if y.len() < w * h || u.len() < w * h || v.len() < w * h {
+            return Err("DNxHR 444 input planes are smaller than configured dimensions".into());
+        }
+        self.encode_planes(y, u, v, w)
+    }
+
+    /// Encode top-down BGRA8888 directly into DNxHR 444 (CID 1270, 10-bit 4:4:4)
+    /// with zero 4:2:0 subsampling.
+    pub fn encode_bgra_444(
+        &mut self,
+        bgra: &[u8],
+        matrix_coefficients: u16,
+        full_range: bool,
+    ) -> R<Vec<u8>> {
+        let (y10, u10, v10, _) =
+            bgra8_to_yuva444p10(bgra, self.width, self.height, matrix_coefficients, full_range)?;
+        self.encode_yuv444p_10bit(&y10, &u10, &v10)
+    }
+
+    fn encode_planes(&mut self, y: &[u16], u: &[u16], v: &[u16], chroma_w: usize) -> R<Vec<u8>> {
+        let w = self.width;
+        let h = self.height;
         let bd = self.profile.bit_depth();
-        let mid = f64::from(1u16 << (bd - 1));
-        let u422 = yuv420_chroma_to_422_u16(u, cw, ch, h);
-        let v422 = yuv420_chroma_to_422_u16(v, cw, ch, h);
+        let is_444 = self.profile.is_444();
         let mb_w = w.div_ceil(16);
         let mb_h = h.div_ceil(16);
-        let qscale = self.qscale.max(1);
+        let qscale = i32::from(self.qscale.max(1));
+        let tab = dnx_cid_tables(self.profile);
+        let vlc = DnxVlcLookup::build(&tab);
+        let max_qcoeff = if tab.index_bits == 6 { 4096i32 } else { 1024i32 };
+        let max_dc_bits = tab.dc_codes.len() - 1;
+        let max_dc = (1i32 << (bd + 3)) - 1;
         let cos = self.cos;
         let rows: Vec<usize> = (0..mb_h).collect();
         let topo = active_topology();
 
         let (row_payloads, _receipt) = parallel_map(&topo, "dnxhr_encode_rows", &rows, |&mb_y| {
             let mut bw = BitWriter::new();
-            let mut prev_dc = [0i32; 3];
-            let step = f64::from(qscale) * if bd >= 10 { 1.0 } else { 0.5 };
+            let mut last_dc = [1i32 << (bd + 2); 3];
             for mb_x in 0..mb_w {
+                // SMPTE ST 2019-1 macroblock header: 11-bit qscale + 1-bit acf (0 = YCbCr).
+                bw.write_bits(qscale as u32, 11);
+                bw.write_bit(false);
+
                 let x0 = mb_x * 16;
                 let y0 = mb_y * 16;
-                let cx0 = mb_x * 8;
-                let blocks: [(usize, &[u16], usize, usize, usize); 8] = [
-                    (0, y, w, x0, y0),
-                    (0, y, w, x0 + 8, y0),
-                    (0, y, w, x0, y0 + 8),
-                    (0, y, w, x0 + 8, y0 + 8),
-                    (1, &u422, cw, cx0, y0),
-                    (1, &u422, cw, cx0, y0 + 8),
-                    (2, &v422, cw, cx0, y0),
-                    (2, &v422, cw, cx0, y0 + 8),
-                ];
-                for (comp, plane, stride, bx, by) in blocks {
+                // SMPTE ST 2019-1 block order:
+                // - 4:2:2 (8 blocks): Y(0,0), Y(8,0), U(0,0), V(0,0), Y(0,8), Y(8,8), U(0,8), V(0,8)
+                // - 4:4:4 (12 blocks): Y(0,0), Y(8,0), U(0,0), U(8,0), V(0,0), V(8,0),
+                //                      Y(0,8), Y(8,8), U(0,8), U(8,8), V(0,8), V(8,8)
+                let block_list: Vec<(usize, &[u16], usize, usize, usize)> = if is_444 {
+                    vec![
+                        (0, y, w, x0, y0),
+                        (0, y, w, x0 + 8, y0),
+                        (1, u, chroma_w, x0, y0),
+                        (1, u, chroma_w, x0 + 8, y0),
+                        (2, v, chroma_w, x0, y0),
+                        (2, v, chroma_w, x0 + 8, y0),
+                        (0, y, w, x0, y0 + 8),
+                        (0, y, w, x0 + 8, y0 + 8),
+                        (1, u, chroma_w, x0, y0 + 8),
+                        (1, u, chroma_w, x0 + 8, y0 + 8),
+                        (2, v, chroma_w, x0, y0 + 8),
+                        (2, v, chroma_w, x0 + 8, y0 + 8),
+                    ]
+                } else {
+                    let cx0 = mb_x * 8;
+                    vec![
+                        (0, y, w, x0, y0),
+                        (0, y, w, x0 + 8, y0),
+                        (1, u, chroma_w, cx0, y0),
+                        (2, v, chroma_w, cx0, y0),
+                        (0, y, w, x0, y0 + 8),
+                        (0, y, w, x0 + 8, y0 + 8),
+                        (1, u, chroma_w, cx0, y0 + 8),
+                        (2, v, chroma_w, cx0, y0 + 8),
+                    ]
+                };
+
+                for (comp, plane, stride, bx, by) in block_list {
                     let mut blk = [0.0f64; 64];
                     for r in 0..8 {
                         let sy = (by + r).min(h - 1);
                         for c in 0..8 {
                             let sx = (bx + c).min(stride - 1);
-                            blk[r * 8 + c] = f64::from(plane[sy * stride + sx]) - mid;
+                            blk[r * 8 + c] = f64::from(plane[sy * stride + sx]);
                         }
                     }
                     let dct = fdct8x8(&blk, &cos);
-                    let dc_q = (dct[0] / step).round() as i32;
-                    bw.write_signed_rice(dc_q - prev_dc[comp], 2);
-                    prev_dc[comp] = dc_q;
-                    let mut run = 0u32;
-                    for &pos in &ZIGZAG_8X8[1..] {
-                        let ac_q = (dct[pos] / (step * 1.5)).round() as i32;
-                        if ac_q == 0 {
-                            run += 1;
-                        } else {
-                            bw.write_codeword(run + 1, 1, 2, 3);
-                            bw.write_signed_rice(ac_q, 1);
-                            run = 0;
+                    let dc = (dct[0].round() as i32).clamp(0, max_dc);
+                    let mut diff = dc - last_dc[comp];
+                    // Clamp DC delta to representable VLC range and track reconstructed DC.
+                    let max_mag = (1i32 << max_dc_bits) - 1;
+                    diff = diff.clamp(-max_mag, max_mag);
+                    last_dc[comp] += diff;
+                    dnx_write_dc(&mut bw, &tab, diff);
+
+                    let wmat = if comp == 0 {
+                        tab.luma_weight
+                    } else {
+                        tab.chroma_weight
+                    };
+                    let mut last_nz = 0usize;
+                    for zi in 1..64 {
+                        let pos = ZIGZAG_8X8[zi];
+                        let scale = qscale * i32::from(wmat[zi]);
+                        let ac = dct[pos];
+                        let abs_ac = ac.abs();
+                        // Inverse of `((2*q + 1) * scale + (scale >> 1) + bias) >> 6`.
+                        let q_mag = ((abs_ac * 32.0) / f64::from(scale.max(1))).floor() as i32;
+                        let q_mag = q_mag.clamp(0, max_qcoeff);
+                        if q_mag == 0 {
+                            continue;
                         }
+                        let run = zi - last_nz - 1;
+                        let has_run = usize::from(run > 0);
+                        let (offset, alevel) = if q_mag > 64 {
+                            let off = (q_mag - 1) >> 6;
+                            (off, (q_mag - (off << 6)) as usize)
+                        } else {
+                            (0, q_mag as usize)
+                        };
+                        let has_off = usize::from(offset > 0);
+                        let (ac_code, ac_bits) = vlc.ac_enc[has_off][has_run][alevel];
+                        bw.write_bits(u32::from(ac_code), usize::from(ac_bits));
+                        bw.write_bit(ac < 0.0);
+                        if offset > 0 {
+                            bw.write_bits(offset as u32, tab.index_bits);
+                        }
+                        if run > 0 {
+                            let (r_code, r_bits) = vlc.run_enc[run];
+                            bw.write_bits(u32::from(r_code), usize::from(r_bits));
+                        }
+                        last_nz = zi;
                     }
-                    bw.write_codeword(0, 1, 2, 3);
+                    // EOB code
+                    bw.write_bits(u32::from(vlc.eob.0), usize::from(vlc.eob.1));
                 }
             }
-            bw.finish()
+            let mut row = bw.finish();
+            while (row.len() & 3) != 0 {
+                row.push(0);
+            }
+            row
         });
 
-        // Build 640-byte SMPTE ST 2019 VC-3 Frame Header (plus extended row-size table if mb_h > 140).
-        let header_size = (640usize).max((64 + mb_h * 4 + 63) & !63);
-        let mut header = vec![0u8; header_size];
-        // SMPTE ST 2019 Header Prefix (5 bytes) + Coding Unit Flag (progressive = 0x02)
-        header[0..5].copy_from_slice(&[0x00, 0x00, 0x02, 0x80, 0x01]);
-        header[5] = 0x02; // progressive
-        header[6..8].copy_from_slice(&(header_size as u16).to_be_bytes());
-        // Image geometry (ALPF = height at 24..26, SPL = width at 26..28, NAL = height at 28..30)
-        header[24..26].copy_from_slice(&(h as u16).to_be_bytes());
-        header[26..28].copy_from_slice(&(w as u16).to_be_bytes());
-        header[28..30].copy_from_slice(&(h as u16).to_be_bytes());
-        // Sample bit depth & colorimetry (SBD: 0x38 = 8-bit, 0x58 = 10-bit)
-        header[33] = if bd >= 10 { 0x58 } else { 0x38 };
-        header[34] = qscale;
-        // Compression ID (CID: 1270..1274 at offset 40..44)
-        header[40..44].copy_from_slice(&self.profile.cid().to_be_bytes());
-        // Macroblock row count at offset 44..48
-        header[44..48].copy_from_slice(&(mb_h as u32).to_be_bytes());
-        // Row payload sizes table starting at offset 64
+        // Build SMPTE ST 2019-1 / VC-3 DNxHR Header (0x280 bytes for mb_h <= 68, else 0x170 + mb_h * 4).
+        let data_offset = if mb_h > 68 {
+            0x170 + mb_h * 4
+        } else {
+            0x280
+        };
+        let mut header = vec![0u8; data_offset];
+        // Canonical DNxHR HR header prefix: 00 00 <data_offset:u16 BE> 03
+        header[2..4].copy_from_slice(&(data_offset as u16).to_be_bytes());
+        header[4] = 0x03;
+        header[5] = 0x01; // progressive (bit 1 = 0)
+        header[6] = 0x80; // CRC flag off
+        header[7] = 0xA0; // reserved
+        header[0x18..0x1A].copy_from_slice(&(h as u16).to_be_bytes()); // ALPF
+        header[0x1A..0x1C].copy_from_slice(&(w as u16).to_be_bytes()); // SPL
+        header[0x1D..0x1F].copy_from_slice(&(h as u16).to_be_bytes()); // NAL
+        header[0x21] = if bd >= 10 { 0x58 } else { 0x38 }; // SBD
+        header[0x22] = 0x88;
+        header[0x28..0x2C].copy_from_slice(&self.profile.cid().to_be_bytes()); // CID
+        header[0x2C] = 0x80 | (u8::from(is_444) << 6); // progressive | is_444 | CLV=BT.709 | YCbCr
+        header[0x5F] = 0x01; // UDL
+        header[0x167] = 0x02;
+        header[0x16A..0x16C].copy_from_slice(&((mb_h * 4 + 4) as u16).to_be_bytes()); // MSIPS
+        header[0x16C..0x16E].copy_from_slice(&(mb_h as u16).to_be_bytes()); // Ns = mb_height
+        header[0x16F] = 0x10;
+
+        // Cumulative macroblock scan index table (`msip`) at 0x170.
+        let mut cumulative = 0u32;
         for (i, payload) in row_payloads.iter().enumerate() {
-            let off = 64 + i * 4;
-            header[off..off + 4].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+            let off = 0x170 + i * 4;
+            header[off..off + 4].copy_from_slice(&cumulative.to_be_bytes());
+            cumulative = cumulative.saturating_add(payload.len() as u32);
         }
 
-        let payload_len: usize = row_payloads.iter().map(Vec::len).sum();
-        let mut out = Vec::with_capacity(header.len() + payload_len + 4);
+        let total_len = data_offset + cumulative as usize + 4;
+        let mut out = Vec::with_capacity(total_len);
         out.extend_from_slice(&header);
         for p in &row_payloads {
             out.extend_from_slice(p);
         }
-        // Canonical SMPTE ST 2019 VC-3 End-of-Frame signature
+        // Canonical SMPTE ST 2019-1 VC-3 End-of-Frame signature
         out.extend_from_slice(&[0x60, 0x0D, 0xC0, 0xDE]);
 
         self.last_frame = Some(out.clone());
@@ -992,90 +1931,201 @@ impl DnxhrEncoder {
     }
 }
 
-/// Pure-Rust DNxHR (SMPTE ST 2019 / VC-3) frame decoder returning full-precision
-/// 8-bit (`Planes::Eight`) or 10-bit (`Planes::Ten`) `PlanarFrame`.
-pub fn decode_dnxhr_frame(data: &[u8]) -> R<PlanarFrame> {
-    if data.len() < 644 || &data[0..5] != &[0x00, 0x00, 0x02, 0x80, 0x01] {
-        return Err("Invalid DNxHR frame: missing SMPTE ST 2019 VC-3 header prefix".into());
+fn dnx_write_dc(bw: &mut BitWriter, tab: &DnxCidTables, diff: i32) {
+    if diff == 0 {
+        bw.write_bits(u32::from(tab.dc_codes[0]), usize::from(tab.dc_bits[0]));
+        return;
     }
+    let abs_d = diff.unsigned_abs();
+    let nbits = (32 - abs_d.leading_zeros()) as usize;
+    bw.write_bits(
+        u32::from(tab.dc_codes[nbits]),
+        usize::from(tab.dc_bits[nbits]),
+    );
+    let bits_val = if diff < 0 {
+        (diff - 1) as u32 & ((1u32 << nbits) - 1)
+    } else {
+        (diff as u32) & ((1u32 << nbits) - 1)
+    };
+    bw.write_bits(bits_val, nbits);
+}
+
+fn dnx_valid_header_prefix(buf: &[u8]) -> Option<usize> {
+    if buf.len() < 5 || buf[0] != 0 || buf[1] != 0 {
+        return None;
+    }
+    let off = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+    match buf[4] {
+        0x01 | 0x02 if off == 0x280 => Some(0x280),
+        0x03 if (0x0280..=0x2170).contains(&off) && (off & 3) == 0 => Some(off),
+        _ => None,
+    }
+}
+
+/// Pure-Rust SMPTE ST 2019-1 / VC-3 DNxHR decoder preserving full 8/10-bit
+/// precision and 4:2:2 or 4:4:4 chroma geometry.
+pub fn decode_dnxhr_frame_444(data: &[u8]) -> R<DnxhrDecodedFrame> {
+    if data.len() < 0x284 {
+        return Err("DNxHR frame shorter than 644-byte VC-3 minimum".into());
+    }
+    let prefix_off = dnx_valid_header_prefix(data)
+        .ok_or("Invalid DNxHR frame: unrecognized SMPTE ST 2019-1 VC-3 header prefix")?;
     if &data[data.len() - 4..] != &[0x60, 0x0D, 0xC0, 0xDE] {
         return Err("Invalid DNxHR frame: missing VC-3 EOF marker".into());
     }
-    let header_size = u16::from_be_bytes([data[6], data[7]]) as usize;
-    if header_size < 640 || header_size + 4 > data.len() {
-        return Err("DNxHR frame header truncated".into());
-    }
-    let h = u16::from_be_bytes([data[24], data[25]]) as usize;
-    let w = u16::from_be_bytes([data[26], data[27]]) as usize;
+    let h = u16::from_be_bytes([data[0x18], data[0x19]]) as usize;
+    let w = u16::from_be_bytes([data[0x1A], data[0x1B]]) as usize;
     if w < 16 || h < 16 || w % 2 != 0 || h % 2 != 0 {
         return Err(format!("Invalid DNxHR geometry {w}x{h}"));
     }
-    let bd: u8 = if data[33] == 0x58 { 10 } else { 8 };
-    let qscale = data[34].max(1);
-    let mb_h = u32::from_be_bytes([data[44], data[45], data[46], data[47]]) as usize;
+    let bd = match data[0x21] >> 5 {
+        1 => 8u8,
+        2 => 10u8,
+        other => return Err(format!("Unsupported DNxHR bit depth code {other}")),
+    };
+    let cid = u32::from_be_bytes([data[0x28], data[0x29], data[0x2A], data[0x2B]]);
+    let profile = DnxhrProfile::from_cid(cid)
+        .ok_or_else(|| format!("Unsupported DNxHR CID {cid}"))?;
+    let is_444 = ((data[0x2C] >> 6) & 1) != 0;
     let mb_w = w.div_ceil(16);
-    if mb_h != h.div_ceil(16) || 64 + mb_h * 4 > header_size {
-        return Err("DNxHR macroblock row index table is inconsistent".into());
+    let mb_h = u16::from_be_bytes([data[0x16C], data[0x16D]]) as usize;
+    if mb_h == 0 || mb_h > h.div_ceil(16) {
+        return Err("Invalid DNxHR macroblock row count".into());
+    }
+    let data_offset = if mb_h > 68 && data[4] == 0x03 {
+        0x170 + mb_h * 4
+    } else {
+        prefix_off.max(0x280)
+    };
+    if data_offset + 4 > data.len() || 0x170 + mb_h * 4 > data_offset {
+        return Err("DNxHR header / row offset table truncated".into());
     }
 
-    let mid = f64::from(1u16 << (bd - 1));
-    let max_v = f64::from((1u16 << bd) - 1);
-    let step = f64::from(qscale) * if bd >= 10 { 1.0 } else { 0.5 };
-    let cos = dct_cos_table();
-    let cw = w / 2;
-    let mut y = vec![1u16 << (bd - 1); w * h];
-    let mut u422 = vec![1u16 << (bd - 1); cw * h];
-    let mut v422 = vec![1u16 << (bd - 1); cw * h];
-
-    let mut cursor = header_size;
-    for mb_y in 0..mb_h {
-        let sz_off = 64 + mb_y * 4;
-        let row_len =
-            u32::from_be_bytes([data[sz_off], data[sz_off + 1], data[sz_off + 2], data[sz_off + 3]])
-                as usize;
-        if cursor + row_len > data.len() - 4 {
-            return Err("DNxHR slice payload truncated".into());
+    let mut row_offsets = Vec::with_capacity(mb_h);
+    let payload_total = data.len() - 4 - data_offset;
+    for i in 0..mb_h {
+        let off = u32::from_be_bytes([
+            data[0x170 + i * 4],
+            data[0x170 + i * 4 + 1],
+            data[0x170 + i * 4 + 2],
+            data[0x170 + i * 4 + 3],
+        ]) as usize;
+        if off > payload_total {
+            return Err("DNxHR macroblock scan index exceeds payload size".into());
         }
-        let mut br = BitReader::new(&data[cursor..cursor + row_len]);
-        cursor += row_len;
-        let mut prev_dc = [0i32; 3];
+        row_offsets.push(off);
+    }
+
+    let tab = dnx_cid_tables(profile);
+    let dc_codes_u16: Vec<u16> = tab.dc_codes.iter().map(|&c| u16::from(c)).collect();
+    let dc_vals: Vec<i32> = (0..tab.dc_codes.len() as i32).collect();
+    let dc_trie = VlcTrie::build(&dc_codes_u16, tab.dc_bits, &dc_vals);
+    let ac_vals: Vec<i32> = (0..257i32).collect();
+    let ac_trie = VlcTrie::build(tab.ac_codes, tab.ac_bits, &ac_vals);
+    let run_vals: Vec<i32> = tab.run_vals.iter().map(|&r| i32::from(r)).collect();
+    let run_trie = VlcTrie::build(tab.run_codes, tab.run_bits, &run_vals);
+
+    let cos = dct_cos_table();
+    let max_v = f64::from((1u16 << bd) - 1);
+    let chroma_w = if is_444 { w } else { w / 2 };
+    let mut y = vec![1u16 << (bd - 1); w * h];
+    let mut u = vec![1u16 << (bd - 1); chroma_w * h];
+    let mut v = vec![1u16 << (bd - 1); chroma_w * h];
+    let payload = &data[data_offset..data.len() - 4];
+
+    for (mb_y, &row_off) in row_offsets.iter().enumerate() {
+        let mut br = BitReader::new(&payload[row_off..]);
+        let mut last_dc = [1i32 << (bd + 2); 3];
         for mb_x in 0..mb_w {
+            let qscale = br.read_bits(11) as i32;
+            let _acf = br.read_bit();
             let x0 = mb_x * 16;
             let y0 = mb_y * 16;
-            let cx0 = mb_x * 8;
-            let targets: [(usize, usize, usize); 8] = [
-                (0, x0, y0),
-                (0, x0 + 8, y0),
-                (0, x0, y0 + 8),
-                (0, x0 + 8, y0 + 8),
-                (1, cx0, y0),
-                (1, cx0, y0 + 8),
-                (2, cx0, y0),
-                (2, cx0, y0 + 8),
-            ];
+
+            let targets: Vec<(usize, usize, usize)> = if is_444 {
+                vec![
+                    (0, x0, y0),
+                    (0, x0 + 8, y0),
+                    (1, x0, y0),
+                    (1, x0 + 8, y0),
+                    (2, x0, y0),
+                    (2, x0 + 8, y0),
+                    (0, x0, y0 + 8),
+                    (0, x0 + 8, y0 + 8),
+                    (1, x0, y0 + 8),
+                    (1, x0 + 8, y0 + 8),
+                    (2, x0, y0 + 8),
+                    (2, x0 + 8, y0 + 8),
+                ]
+            } else {
+                let cx0 = mb_x * 8;
+                vec![
+                    (0, x0, y0),
+                    (0, x0 + 8, y0),
+                    (1, cx0, y0),
+                    (2, cx0, y0),
+                    (0, x0, y0 + 8),
+                    (0, x0 + 8, y0 + 8),
+                    (1, cx0, y0 + 8),
+                    (2, cx0, y0 + 8),
+                ]
+            };
+
             for (comp, bx, by) in targets {
                 let mut coeffs = [0.0f64; 64];
-                let dc_diff = br.read_signed_rice(2);
-                prev_dc[comp] += dc_diff;
-                coeffs[0] = f64::from(prev_dc[comp]) * step;
-                let mut scan = 1usize;
-                while br.bits_left() > 0 {
-                    let run_tok = br.read_codeword(1, 2, 3);
-                    if run_tok == 0 {
+                let dc_len = dc_trie.decode(&mut br)? as usize;
+                if dc_len > 0 {
+                    let raw = br.read_bits(dc_len) as i32;
+                    let half = 1i32 << (dc_len - 1);
+                    let diff = if raw < half {
+                        raw - ((1i32 << dc_len) - 1)
+                    } else {
+                        raw
+                    };
+                    last_dc[comp] += diff;
+                }
+                coeffs[0] = f64::from(last_dc[comp]);
+
+                let wmat = if comp == 0 {
+                    tab.luma_weight
+                } else {
+                    tab.chroma_weight
+                };
+                let mut zi = 0usize;
+                loop {
+                    let index1 = ac_trie.decode(&mut br)? as usize;
+                    if index1 == tab.eob_index {
                         break;
                     }
-                    scan += (run_tok - 1) as usize;
-                    let lvl = br.read_signed_rice(1);
-                    if scan < 64 {
-                        coeffs[ZIGZAG_8X8[scan]] = f64::from(lvl) * step * 1.5;
+                    let mut level = i32::from(tab.ac_info[2 * index1]);
+                    let flags = tab.ac_info[2 * index1 + 1];
+                    let sign = br.read_bit() != 0;
+                    if (flags & 1) != 0 {
+                        let hi = br.read_bits(tab.index_bits) as i32;
+                        level += hi << 7;
                     }
-                    scan += 1;
+                    if (flags & 2) != 0 {
+                        let run = run_trie.decode(&mut br)? as usize;
+                        zi += run;
+                    }
+                    zi += 1;
+                    if zi > 63 {
+                        return Err("DNxHR AC coefficient index out of range".into());
+                    }
+                    let scale = qscale * i32::from(wmat[zi]);
+                    let mut deq = level * scale + (scale >> 1);
+                    if wmat[zi] != 32 {
+                        deq += 32;
+                    }
+                    deq >>= 6;
+                    coeffs[ZIGZAG_8X8[zi]] = f64::from(if sign { -deq } else { deq });
                 }
+
                 let spatial = idct8x8(&coeffs, &cos);
                 let (plane, stride) = match comp {
                     0 => (&mut y[..], w),
-                    1 => (&mut u422[..], cw),
-                    _ => (&mut v422[..], cw),
+                    1 => (&mut u[..], chroma_w),
+                    _ => (&mut v[..], chroma_w),
                 };
                 for r in 0..8 {
                     if by + r >= h {
@@ -1085,53 +2135,321 @@ pub fn decode_dnxhr_frame(data: &[u8]) -> R<PlanarFrame> {
                         if bx + c >= stride {
                             break;
                         }
-                        let s = (spatial[r * 8 + c] + mid).round().clamp(0.0, max_v) as u16;
-                        plane[(by + r) * stride + (bx + c)] = s;
+                        plane[(by + r) * stride + (bx + c)] =
+                            spatial[r * 8 + c].round().clamp(0.0, max_v) as u16;
                     }
                 }
             }
         }
     }
 
-    let u420 = yuv422_chroma_to_420_u16(&u422, cw, h);
-    let v420 = yuv422_chroma_to_420_u16(&v422, cw, h);
-    let planes = if bd >= 10 {
+    Ok(DnxhrDecodedFrame {
+        width: w,
+        height: h,
+        cid,
+        bit_depth: bd,
+        is_444,
+        chroma_width: chroma_w,
+        y,
+        u,
+        v,
+    })
+}
+
+/// Pure-Rust DNxHR (SMPTE ST 2019-1 / VC-3) frame decoder returning 8-bit
+/// (`Planes::Eight`) or 10-bit (`Planes::Ten`) 4:2:0 `PlanarFrame`.
+pub fn decode_dnxhr_frame(data: &[u8]) -> R<PlanarFrame> {
+    let full = decode_dnxhr_frame_444(data)?;
+    let (u420, v420) = if full.is_444 {
+        (
+            yuv444_chroma_to_420_u16(&full.u, full.width, full.height),
+            yuv444_chroma_to_420_u16(&full.v, full.width, full.height),
+        )
+    } else {
+        (
+            yuv422_chroma_to_420_u16(&full.u, full.chroma_width, full.height),
+            yuv422_chroma_to_420_u16(&full.v, full.chroma_width, full.height),
+        )
+    };
+    let planes = if full.bit_depth >= 10 {
         Planes::Ten {
-            y,
+            y: full.y,
             u: u420,
             v: v420,
         }
     } else {
         Planes::Eight {
-            y: y.into_iter().map(|s| s.min(255) as u8).collect(),
+            y: full.y.into_iter().map(|s| s.min(255) as u8).collect(),
             u: u420.into_iter().map(|s| s.min(255) as u8).collect(),
             v: v420.into_iter().map(|s| s.min(255) as u8).collect(),
         }
     };
     Ok(PlanarFrame {
-        width: w as u32,
-        height: h as u32,
+        width: full.width as u32,
+        height: full.height as u32,
         planes,
     })
 }
 
 // ===========================================================================
-// 3. FFV1 LOSSLESS INTRAFRAME (RFC 9043)
+// 3. FFV1 VERSION 3 LOSSLESS INTRAFRAME (IETF RFC 9043)
 // ===========================================================================
 
-fn ieee_crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+/// RFC 9043 Section 3.8.1.5 `default_state_transition[256]`.
+const FFV1_DEFAULT_STATE_TRANSITION: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
+    37, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 56, 57,
+    58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 75, 76, 77, 78, 79,
+    80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 94, 95, 96, 97, 98, 99, 100, 101,
+    102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 114, 115, 116, 117, 118, 119,
+    120, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 133, 134, 135, 136, 137,
+    138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 149, 150, 151, 152, 152, 153, 154, 155,
+    156, 157, 158, 159, 160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 171, 172, 173,
+    174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 190, 191,
+    192, 194, 194, 195, 196, 197, 198, 199, 200, 201, 202, 202, 204, 205, 206, 207, 208, 209, 209,
+    210, 211, 212, 213, 215, 215, 216, 217, 218, 219, 220, 220, 222, 223, 224, 225, 226, 227, 227,
+    229, 229, 230, 231, 232, 234, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246,
+    247, 248, 248, 0, 0, 0, 0, 0, 0, 0,
+];
+
+const FFV1_CONTEXT_SIZE: usize = 32;
+
+/// RFC 9043 Section 4.9.3 CRC-32 (`0x104C11DB7`, init 0, no pre/post inversion).
+/// Appending `ffv1_crc32(payload).to_be_bytes()` guarantees `ffv1_crc32(payload || parity) == 0`.
+pub fn ffv1_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0u32;
     for &b in data {
-        crc ^= u32::from(b);
+        crc ^= u32::from(b) << 24;
         for _ in 0..8 {
-            crc = if (crc & 1) != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
+            if (crc & 0x8000_0000) != 0 {
+                crc = (crc << 1) ^ 0x04C1_1DB7;
             } else {
-                crc >> 1
-            };
+                crc <<= 1;
+            }
         }
     }
-    !crc
+    crc
+}
+
+fn ffv1_build_states(one_state_src: &[u8; 256]) -> ([u8; 256], [u8; 256]) {
+    let mut one_state = *one_state_src;
+    let mut zero_state = [0u8; 256];
+    for i in 1..256 {
+        let rev = one_state[256 - i];
+        zero_state[i] = 256u16.saturating_sub(u16::from(rev)) as u8;
+    }
+    one_state[0] = 0;
+    zero_state[0] = 0;
+    (zero_state, one_state)
+}
+
+/// Exact IETF RFC 9043 Section 3.8.1 Range Encoder.
+struct Ffv1RangeEncoder {
+    out: Vec<u8>,
+    low: i32,
+    range: i32,
+    outstanding_count: usize,
+    outstanding_byte: i32,
+    zero_state: [u8; 256],
+    one_state: [u8; 256],
+}
+
+impl Ffv1RangeEncoder {
+    fn new(one_state_src: &[u8; 256]) -> Self {
+        let (zero_state, one_state) = ffv1_build_states(one_state_src);
+        Self {
+            out: Vec::with_capacity(256),
+            low: 0,
+            range: 0xFF00,
+            outstanding_count: 0,
+            outstanding_byte: -1,
+            zero_state,
+            one_state,
+        }
+    }
+
+    #[inline]
+    fn renorm(&mut self) {
+        if self.low <= 0xFF00 {
+            if self.outstanding_byte >= 0 {
+                self.out.push(self.outstanding_byte as u8);
+            }
+            for _ in 0..self.outstanding_count {
+                self.out.push(0xFF);
+            }
+            self.outstanding_count = 0;
+            self.outstanding_byte = self.low >> 8;
+        } else if self.low >= 0x10000 {
+            if self.outstanding_byte >= 0 {
+                self.out.push((self.outstanding_byte + 1) as u8);
+            }
+            for _ in 0..self.outstanding_count {
+                self.out.push(0x00);
+            }
+            self.outstanding_count = 0;
+            self.outstanding_byte = (self.low >> 8) & 0xFF;
+        } else {
+            self.outstanding_count += 1;
+        }
+        self.low = (self.low & 0xFF) << 8;
+        self.range <<= 8;
+    }
+
+    #[inline]
+    fn put_rac(&mut self, state: &mut u8, bit: bool) {
+        let s = usize::from(*state);
+        let range1 = (self.range * (s as i32)) >> 8;
+        if !bit {
+            self.range -= range1;
+            *state = self.zero_state[s];
+        } else {
+            self.low += self.range - range1;
+            self.range = range1;
+            *state = self.one_state[s];
+        }
+        if self.range < 0x100 {
+            self.renorm();
+        }
+    }
+
+    fn put_symbol(&mut self, state: &mut [u8; FFV1_CONTEXT_SIZE], v: i32, is_signed: bool) {
+        if v == 0 {
+            self.put_rac(&mut state[0], true);
+            return;
+        }
+        self.put_rac(&mut state[0], false);
+        let a = if is_signed {
+            v.unsigned_abs()
+        } else {
+            v as u32
+        };
+        let e = (31 - a.leading_zeros()) as usize;
+        for i in 0..e {
+            self.put_rac(&mut state[1 + i.min(9)], true);
+        }
+        self.put_rac(&mut state[1 + e.min(9)], false);
+        for i in (0..e).rev() {
+            self.put_rac(&mut state[22 + i.min(9)], ((a >> i) & 1) != 0);
+        }
+        if is_signed {
+            self.put_rac(&mut state[11 + e.min(10)], v < 0);
+        }
+    }
+
+    /// Terminate range coder (`sentinel = false` for Closed mode in
+    /// ConfigurationRecord, `sentinel = true` for Sentinel mode in Slices).
+    fn terminate(mut self, sentinel: bool) -> Vec<u8> {
+        if sentinel {
+            let mut s = 129u8;
+            self.put_rac(&mut s, false);
+        }
+        self.range = 0xFF;
+        self.low += 0xFF;
+        self.renorm();
+        self.range = 0xFF;
+        self.renorm();
+        self.out
+    }
+}
+
+/// Exact IETF RFC 9043 Section 3.8.1 Range Decoder.
+#[derive(Clone)]
+struct Ffv1RangeDecoder<'a> {
+    data: &'a [u8],
+    pos: usize,
+    low: i32,
+    range: i32,
+    overread: usize,
+    zero_state: [u8; 256],
+    one_state: [u8; 256],
+}
+
+impl<'a> Ffv1RangeDecoder<'a> {
+    fn new(data: &'a [u8], one_state_src: &[u8; 256]) -> Self {
+        let (zero_state, one_state) = ffv1_build_states(one_state_src);
+        let b0 = data.first().copied().unwrap_or(0);
+        let b1 = data.get(1).copied().unwrap_or(0);
+        let mut low = (i32::from(b0) << 8) | i32::from(b1);
+        let mut pos = data.len().min(2);
+        if low >= 0xFF00 {
+            low = 0xFF00;
+            pos = data.len();
+        }
+        Self {
+            data,
+            pos,
+            low,
+            range: 0xFF00,
+            overread: 0,
+            zero_state,
+            one_state,
+        }
+    }
+
+    fn set_custom_states(&mut self, one_state_src: &[u8; 256]) {
+        let (z, o) = ffv1_build_states(one_state_src);
+        self.zero_state = z;
+        self.one_state = o;
+    }
+
+    #[inline]
+    fn refill(&mut self) {
+        self.range <<= 8;
+        self.low <<= 8;
+        if self.pos < self.data.len() {
+            self.low += i32::from(self.data[self.pos]);
+            self.pos += 1;
+        } else {
+            self.overread += 1;
+        }
+    }
+
+    #[inline]
+    fn get_rac(&mut self, state: &mut u8) -> bool {
+        let s = usize::from(*state);
+        let range1 = (self.range * (s as i32)) >> 8;
+        self.range -= range1;
+        if self.low < self.range {
+            *state = self.zero_state[s];
+            if self.range < 0x100 {
+                self.refill();
+            }
+            false
+        } else {
+            self.low -= self.range;
+            *state = self.one_state[s];
+            self.range = range1;
+            if self.range < 0x100 {
+                self.refill();
+            }
+            true
+        }
+    }
+
+    fn get_symbol(&mut self, state: &mut [u8; FFV1_CONTEXT_SIZE], is_signed: bool) -> R<i32> {
+        if self.get_rac(&mut state[0]) {
+            return Ok(0);
+        }
+        let mut e = 0usize;
+        while self.get_rac(&mut state[1 + e.min(9)]) {
+            e += 1;
+            if e > 31 {
+                return Err("FFV1 range symbol exponent overflow".into());
+            }
+        }
+        let mut a = 1u32;
+        for i in (0..e).rev() {
+            a = (a << 1) | u32::from(self.get_rac(&mut state[22 + i.min(9)]));
+        }
+        if !is_signed {
+            return Ok(a as i32);
+        }
+        if self.get_rac(&mut state[11 + e.min(10)]) {
+            Ok(-(a as i32))
+        } else {
+            Ok(a as i32)
+        }
+    }
 }
 
 #[inline]
@@ -1147,13 +2465,237 @@ fn med_predict(left: i32, top: i32, top_left: i32) -> i32 {
     }
 }
 
-/// Pure-Rust FFV1 mathematically lossless intraframe encoder (8-bit and 10-bit
-/// 4:2:0, parallel slices with MED prediction and per-slice CRC-32 integrity).
+#[inline]
+fn ffv1_fold(diff: i32, bits: u8) -> i32 {
+    let half = 1i32 << (bits - 1);
+    let mask = (1i32 << bits) - 1;
+    ((diff.wrapping_add(half)) & mask) - half
+}
+
+/// Build standard 3-gradient FFV1 quantization table set (5 tables of 256 entries)
+/// matching RFC 9043 Section 4.1 (`quant11` for 8-bit, `quant9_10bit` for 10-bit).
+fn ffv1_build_default_qtable(bit_depth: u8) -> ([[i16; 256]; 5], usize) {
+    let runs: &[usize] = if bit_depth <= 8 {
+        &[1, 1, 3, 7, 23, 93] // quant11: 6 levels -> 2*6-1 = 11 -> 11^3 = 1331 -> 666 contexts
+    } else {
+        &[5, 8, 14, 29, 72] // quant9_10bit: 5 levels -> 2*5-1 = 9 -> 9^3 = 729 -> 365 contexts
+    };
+    let mut base = [0i16; 256];
+    let mut k = 0usize;
+    for (v, &len) in runs.iter().enumerate() {
+        for _ in 0..len {
+            base[k] = v as i16;
+            k += 1;
+        }
+    }
+    for i in 1..128 {
+        base[256 - i] = -base[i];
+    }
+    base[128] = -base[127];
+
+    let mult = (2 * runs.len() - 1) as i16;
+    let mut tables = [[0i16; 256]; 5];
+    let mut scale = 1i16;
+    for j in 0..3 {
+        for i in 0..256 {
+            tables[j][i] = base[i] * scale;
+        }
+        scale *= mult;
+    }
+    let context_count = ((scale as usize) + 1) / 2;
+    (tables, context_count)
+}
+
+fn ffv1_write_quant_table_set(rc: &mut Ffv1RangeEncoder, tables: &[[i16; 256]; 5]) {
+    for table in tables {
+        let mut state = [128u8; FFV1_CONTEXT_SIZE];
+        let mut last = 0usize;
+        for i in 1..128 {
+            if table[i] != table[i - 1] {
+                rc.put_symbol(&mut state, (i - last - 1) as i32, false);
+                last = i;
+            }
+        }
+        rc.put_symbol(&mut state, (128 - last - 1) as i32, false);
+    }
+}
+
+fn ffv1_read_quant_table_set(rc: &mut Ffv1RangeDecoder<'_>) -> R<([[i16; 256]; 5], usize)> {
+    let mut tables = [[0i16; 256]; 5];
+    let mut scale = 1i32;
+    for table in &mut tables {
+        let mut state = [128u8; FFV1_CONTEXT_SIZE];
+        let mut v = 0i32;
+        let mut k = 0usize;
+        while k < 128 {
+            let len = rc.get_symbol(&mut state, false)? as usize + 1;
+            if k + len > 128 {
+                return Err("FFV1 quantization table exceeds 128 entries".into());
+            }
+            for _ in 0..len {
+                table[k] = (scale * v) as i16;
+                k += 1;
+            }
+            v += 1;
+        }
+        for i in 1..128 {
+            table[256 - i] = -table[i];
+        }
+        table[128] = -table[127];
+        scale = scale
+            .checked_mul(2 * v - 1)
+            .ok_or("FFV1 context_count overflow")?;
+        if (scale + 1) / 2 > 32_768 {
+            return Err("FFV1 context_count exceeds RFC 9043 limit of 32768".into());
+        }
+    }
+    Ok((tables, ((scale as usize) + 1) / 2))
+}
+
+#[inline]
+fn ffv1_get_context(
+    qt: &[[i16; 256]; 5],
+    left2: i32,
+    left: i32,
+    tl: i32,
+    t: i32,
+    tr: i32,
+    top2: i32,
+) -> i32 {
+    i32::from(qt[0][((left - tl) & 255) as usize])
+        + i32::from(qt[1][((tl - t) & 255) as usize])
+        + i32::from(qt[2][((t - tr) & 255) as usize])
+        + i32::from(qt[3][((left2 - left) & 255) as usize])
+        + i32::from(qt[4][((top2 - t) & 255) as usize])
+}
+
+/// Parsed RFC 9043 Version 3 `ConfigurationRecord` parameters.
+#[derive(Clone, Debug)]
+pub struct Ffv1Config {
+    pub version: u32,
+    pub micro_version: u32,
+    pub coder_type: u32,
+    pub state_transition: [u8; 256],
+    pub colorspace_type: u32,
+    pub bit_depth: u8,
+    pub chroma_planes: bool,
+    pub log2_h_chroma: u32,
+    pub log2_v_chroma: u32,
+    pub extra_plane: bool,
+    pub num_h_slices: usize,
+    pub num_v_slices: usize,
+    pub quant_tables: Vec<([[i16; 256]; 5], usize)>,
+    pub ec: u32,
+    pub intra: u32,
+}
+
+/// Parse and CRC-verify an IETF RFC 9043 Version 3 `ConfigurationRecord`.
+pub fn parse_ffv1_configuration_record(config_record: &[u8]) -> R<Ffv1Config> {
+    if config_record.len() < 6 {
+        return Err("FFV1 ConfigurationRecord too short".into());
+    }
+    if ffv1_crc32(config_record) != 0 {
+        return Err("FFV1 ConfigurationRecord failed RFC 9043 CRC-32 verification".into());
+    }
+    let body = &config_record[..config_record.len() - 4];
+    let mut rc = Ffv1RangeDecoder::new(body, &FFV1_DEFAULT_STATE_TRANSITION);
+    let mut state = [128u8; FFV1_CONTEXT_SIZE];
+
+    let version = rc.get_symbol(&mut state, false)? as u32;
+    if version != 3 {
+        return Err(format!("Unsupported FFV1 bitstream revision {version} (expected 3)"));
+    }
+    let micro_version = rc.get_symbol(&mut state, false)? as u32;
+    let coder_type = rc.get_symbol(&mut state, false)? as u32;
+    if coder_type != 1 && coder_type != 2 {
+        return Err(format!(
+            "Unsupported FFV1 coder_type {coder_type} (expected Range Coder 1 or 2)"
+        ));
+    }
+    let mut state_transition = FFV1_DEFAULT_STATE_TRANSITION;
+    if coder_type > 1 {
+        for slot in state_transition.iter_mut().skip(1) {
+            let delta = rc.get_symbol(&mut state, true)?;
+            *slot = (i32::from(*slot) + delta).clamp(0, 255) as u8;
+        }
+    }
+    let colorspace_type = rc.get_symbol(&mut state, false)? as u32;
+    if colorspace_type != 0 {
+        return Err(format!("Unsupported FFV1 colorspace_type {colorspace_type}"));
+    }
+    let raw_bits = rc.get_symbol(&mut state, false)? as u8;
+    let bit_depth = if raw_bits == 0 { 8 } else { raw_bits };
+    let chroma_planes = rc.get_rac(&mut state[0]);
+    let log2_h_chroma = rc.get_symbol(&mut state, false)? as u32;
+    let log2_v_chroma = rc.get_symbol(&mut state, false)? as u32;
+    let extra_plane = rc.get_rac(&mut state[0]);
+    let num_h_slices = rc.get_symbol(&mut state, false)? as usize + 1;
+    let num_v_slices = rc.get_symbol(&mut state, false)? as usize + 1;
+    let quant_table_set_count = rc.get_symbol(&mut state, false)? as usize;
+    if quant_table_set_count == 0 || quant_table_set_count > 8 {
+        return Err("Invalid FFV1 quant_table_set_count".into());
+    }
+    let mut quant_tables = Vec::with_capacity(quant_table_set_count);
+    for _ in 0..quant_table_set_count {
+        quant_tables.push(ffv1_read_quant_table_set(&mut rc)?);
+    }
+    for &(_, ctx_count) in &quant_tables {
+        let states_coded = rc.get_rac(&mut state[0]);
+        if states_coded {
+            let mut st2 = [[128u8; FFV1_CONTEXT_SIZE]; FFV1_CONTEXT_SIZE];
+            for _ in 0..ctx_count {
+                for slot in &mut st2 {
+                    let _ = rc.get_symbol(slot, true)?;
+                }
+            }
+        }
+    }
+    let ec = rc.get_symbol(&mut state, false)? as u32;
+    let intra = rc.get_symbol(&mut state, false)? as u32;
+
+    Ok(Ffv1Config {
+        version,
+        micro_version,
+        coder_type,
+        state_transition,
+        colorspace_type,
+        bit_depth,
+        chroma_planes,
+        log2_h_chroma,
+        log2_v_chroma,
+        extra_plane,
+        num_h_slices,
+        num_v_slices,
+        quant_tables,
+        ec,
+        intra,
+    })
+}
+
+fn ffv1_pick_slice_grid(width: usize, height: usize) -> (usize, usize) {
+    let pick = |dim: usize| -> usize {
+        for cand in [4usize, 2usize, 1usize] {
+            if dim >= cand * 16 && dim % (cand * 2) == 0 {
+                return cand;
+            }
+        }
+        1
+    };
+    (pick(width), pick(height))
+}
+
+/// Pure-Rust IETF RFC 9043 FFV1 Version 3 mathematically lossless intraframe
+/// encoder (8-bit and 10-bit 4:2:0, parallel slices with Range Coder and
+/// RFC 9043 Section 4.9.3 `0x104C11DB7` CRC-32 parity).
 pub struct Ffv1Encoder {
     pub width: usize,
     pub height: usize,
     pub bit_depth: u8,
-    pub slice_rows: usize,
+    pub num_h_slices: usize,
+    pub num_v_slices: usize,
+    qtable: [[i16; 256]; 5],
+    context_count: usize,
+    config_record: Vec<u8>,
     last_frame: Option<Vec<u8>>,
 }
 
@@ -1163,14 +2705,27 @@ impl Ffv1Encoder {
             return Err("FFV1 encoder requires even dimensions of at least 16x16".into());
         }
         let bd = if bit_depth >= 10 { 10 } else { 8 };
-        let slice_rows = if height >= 64 { 4 } else { 2 };
+        let (num_h_slices, num_v_slices) = ffv1_pick_slice_grid(width, height);
+        let (qtable, context_count) = ffv1_build_default_qtable(bd);
+        let config_record =
+            build_ffv1_configuration_record(bd, num_h_slices, num_v_slices, &qtable);
         Ok(Self {
             width,
             height,
             bit_depth: bd,
-            slice_rows,
+            num_h_slices,
+            num_v_slices,
+            qtable,
+            context_count,
+            config_record,
             last_frame: None,
         })
+    }
+
+    /// RFC 9043 Section 4.3 `ConfigurationRecord` (for Matroska `V_FFV1`
+    /// `CodecPrivate` or QuickTime/MP4 `glbl` box).
+    pub fn configuration_record(&self) -> &[u8] {
+        &self.config_record
     }
 
     pub fn last_frame(&self) -> Option<&[u8]> {
@@ -1184,6 +2739,7 @@ impl Ffv1Encoder {
         self.encode_yuv420p_u16(&yv, &uv, &vv)
     }
 
+    /// Encode 8-bit or 10-bit 4:2:0 planes into a standard RFC 9043 FFV1 v3 Frame.
     pub fn encode_yuv420p_u16(&mut self, y: &[u16], u: &[u16], v: &[u16]) -> R<Vec<u8>> {
         let w = self.width;
         let h = self.height;
@@ -1192,53 +2748,108 @@ impl Ffv1Encoder {
         if y.len() < w * h || u.len() < cw * ch || v.len() < cw * ch {
             return Err("FFV1 input planes are smaller than configured dimensions".into());
         }
-        let n_slices = self.slice_rows.min(ch).max(1);
-        let mut ranges = Vec::with_capacity(n_slices);
-        for s in 0..n_slices {
-            let cy0 = (s * ch) / n_slices;
-            let cy1 = ((s + 1) * ch) / n_slices;
-            ranges.push((cy0 * 2, cy1 * 2, cy0, cy1));
+
+        let nh = self.num_h_slices;
+        let nv = self.num_v_slices;
+        let mut coords = Vec::with_capacity(nh * nv);
+        for sy in 0..nv {
+            for sx in 0..nh {
+                coords.push((sx, sy, sx == 0 && sy == 0));
+            }
         }
 
         let bd = self.bit_depth;
+        let qtable = self.qtable;
+        let ctx_count = self.context_count;
         let topo = active_topology();
-        let (slices, _receipt) =
-            parallel_map(&topo, "ffv1_encode_slices", &ranges, |&(y0, y1, cy0, cy1)| {
-            let mut bw = BitWriter::new();
-            let encode_band = |bw: &mut BitWriter, plane: &[u16], pw: usize, r0: usize, r1: usize| {
-                for r in r0..r1 {
-                    for c in 0..pw {
-                        let left = if c > 0 { i32::from(plane[r * pw + c - 1]) } else { 0 };
-                        let top = if r > r0 { i32::from(plane[(r - 1) * pw + c]) } else { 0 };
-                        let tl = if r > r0 && c > 0 {
-                            i32::from(plane[(r - 1) * pw + c - 1])
-                        } else {
-                            0
-                        };
-                        let pred = med_predict(left, top, tl);
-                        let diff = i32::from(plane[r * pw + c]) - pred;
-                        bw.write_signed_rice(diff, if bd >= 10 { 3 } else { 2 });
-                    }
-                }
-            };
-            encode_band(&mut bw, y, w, y0, y1);
-            encode_band(&mut bw, u, cw, cy0, cy1);
-            encode_band(&mut bw, v, cw, cy0, cy1);
-            let mut payload = bw.finish();
-            let crc = ieee_crc32(&payload);
-            payload.extend_from_slice(&crc.to_be_bytes());
-            payload
-        });
 
-        let mut out = Vec::new();
-        out.extend_from_slice(b"FFV1");
-        out.push(3); // FFV1 version 3
-        out.push(bd);
-        out.extend_from_slice(&(w as u16).to_be_bytes());
-        out.extend_from_slice(&(h as u16).to_be_bytes());
-        out.extend_from_slice(&(slices.len() as u16).to_be_bytes());
+        let (slices, _receipt) =
+            parallel_map(&topo, "ffv1_encode_slices", &coords, |&(sx, sy, is_first)| {
+                let mut rc = Ffv1RangeEncoder::new(&FFV1_DEFAULT_STATE_TRANSITION);
+                if is_first {
+                    let mut keystate = 128u8;
+                    rc.put_rac(&mut keystate, true); // keyframe = 1 (RFC 9043 Section 4.4)
+                }
+
+                // RFC 9043 Section 4.6 SliceHeader (fresh state[32] = 128)
+                let mut hdr_state = [128u8; FFV1_CONTEXT_SIZE];
+                rc.put_symbol(&mut hdr_state, sx as i32, false);
+                rc.put_symbol(&mut hdr_state, sy as i32, false);
+                rc.put_symbol(&mut hdr_state, 0, false); // slice_width - 1 = 0
+                rc.put_symbol(&mut hdr_state, 0, false); // slice_height - 1 = 0
+                rc.put_symbol(&mut hdr_state, 0, false); // quant_table_set_index[0] (luma)
+                rc.put_symbol(&mut hdr_state, 0, false); // quant_table_set_index[1] (chroma)
+                rc.put_symbol(&mut hdr_state, 3, false); // picture_structure = 3 (progressive)
+                rc.put_symbol(&mut hdr_state, 0, false); // sar_num = 0
+                rc.put_symbol(&mut hdr_state, 0, false); // sar_den = 0
+
+                let x0 = (sx * w) / nh;
+                let x1 = ((sx + 1) * w) / nh;
+                let y0 = (sy * h) / nv;
+                let y1 = ((sy + 1) * h) / nv;
+                let sw = x1 - x0;
+                let sh = y1 - y0;
+
+                let mut luma_states = vec![[128u8; FFV1_CONTEXT_SIZE]; ctx_count];
+                let mut chroma_states = vec![[128u8; FFV1_CONTEXT_SIZE]; ctx_count];
+
+                ffv1_encode_plane_slice(
+                    &mut rc,
+                    &mut luma_states,
+                    &qtable,
+                    y,
+                    w,
+                    x0,
+                    y0,
+                    sw,
+                    sh,
+                    bd,
+                );
+                let cx0 = x0 >> 1;
+                let cy0 = y0 >> 1;
+                let csw = sw.div_ceil(2);
+                let csh = sh.div_ceil(2);
+                ffv1_encode_plane_slice(
+                    &mut rc,
+                    &mut chroma_states,
+                    &qtable,
+                    u,
+                    cw,
+                    cx0,
+                    cy0,
+                    csw,
+                    csh,
+                    bd,
+                );
+                ffv1_encode_plane_slice(
+                    &mut rc,
+                    &mut chroma_states,
+                    &qtable,
+                    v,
+                    cw,
+                    cx0,
+                    cy0,
+                    csw,
+                    csh,
+                    bd,
+                );
+
+                // Sentinel termination (RFC 9043 Section 3.8.1.1.1)
+                let mut slice = rc.terminate(true);
+                let slice_size = slice.len() as u32;
+                // SliceFooter: 24-bit slice_size + 8-bit error_status(0) + 32-bit CRC parity
+                slice.push(((slice_size >> 16) & 0xFF) as u8);
+                slice.push(((slice_size >> 8) & 0xFF) as u8);
+                slice.push((slice_size & 0xFF) as u8);
+                slice.push(0); // error_status = 0 (no error)
+                let crc = ffv1_crc32(&slice);
+                slice.extend_from_slice(&crc.to_be_bytes());
+                slice
+            });
+
+        let total: usize = slices.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
         for s in &slices {
-            out.extend_from_slice(&(s.len() as u32).to_be_bytes());
             out.extend_from_slice(s);
         }
         self.last_frame = Some(out.clone());
@@ -1246,75 +2857,296 @@ impl Ffv1Encoder {
     }
 }
 
-/// Pure-Rust FFV1 lossless intraframe decoder with per-slice CRC-32 verification.
-pub fn decode_ffv1_frame(data: &[u8]) -> R<PlanarFrame> {
-    if data.len() < 12 || &data[0..4] != b"FFV1" {
-        return Err("Invalid FFV1 frame header".into());
+fn build_ffv1_configuration_record(
+    bit_depth: u8,
+    num_h_slices: usize,
+    num_v_slices: usize,
+    qtable: &[[i16; 256]; 5],
+) -> Vec<u8> {
+    let mut rc = Ffv1RangeEncoder::new(&FFV1_DEFAULT_STATE_TRANSITION);
+    let mut state = [128u8; FFV1_CONTEXT_SIZE];
+    rc.put_symbol(&mut state, 3, false); // version = 3
+    rc.put_symbol(&mut state, 4, false); // micro_version = 4 (first stable v3)
+    rc.put_symbol(&mut state, 1, false); // coder_type = 1 (Range Coder, default table)
+    rc.put_symbol(&mut state, 0, false); // colorspace_type = 0 (YCbCr)
+    rc.put_symbol(&mut state, i32::from(bit_depth), false); // bits_per_raw_sample
+    rc.put_rac(&mut state[0], true); // chroma_planes = 1
+    rc.put_symbol(&mut state, 1, false); // log2_h_chroma_subsample = 1 (4:2:0)
+    rc.put_symbol(&mut state, 1, false); // log2_v_chroma_subsample = 1 (4:2:0)
+    rc.put_rac(&mut state[0], false); // extra_plane = 0
+    rc.put_symbol(&mut state, (num_h_slices - 1) as i32, false);
+    rc.put_symbol(&mut state, (num_v_slices - 1) as i32, false);
+    rc.put_symbol(&mut state, 1, false); // quant_table_set_count = 1
+    ffv1_write_quant_table_set(&mut rc, qtable);
+    rc.put_rac(&mut state[0], false); // states_coded = 0 (initial states = 128)
+    rc.put_symbol(&mut state, 1, false); // ec = 1 (32-bit CRC in Slice & ConfigRecord)
+    rc.put_symbol(&mut state, 1, false); // intra = 1 (all frames keyframes)
+
+    let mut out = rc.terminate(false); // Closed mode per RFC 9043 Section 3.8.1.1.1
+    let crc = ffv1_crc32(&out);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ffv1_encode_plane_slice(
+    rc: &mut Ffv1RangeEncoder,
+    states: &mut [[u8; FFV1_CONTEXT_SIZE]],
+    qt: &[[i16; 256]; 5],
+    plane: &[u16],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    sw: usize,
+    sh: usize,
+    bits: u8,
+) {
+    // 3-row padded ring buffer implementing exact RFC 9043 Section 3.1 border rules:
+    // index `c + 2` holds column `c`, so `c = -2` -> idx 0, `c = -1` -> idx 1, `c = sw` -> idx sw + 2.
+    let row_len = sw + 3;
+    let mut row_top2 = vec![0i32; row_len];
+    let mut row_top1 = vec![0i32; row_len];
+    let mut row_cur = vec![0i32; row_len];
+
+    for r in 0..sh {
+        // RFC 9043 Section 3.1:
+        // left[-1] = top_row[0], top_row[sw] = top_row[sw - 1], left[-2] = 0
+        row_cur[0] = 0;
+        row_cur[1] = row_top1[2];
+        row_top1[sw + 2] = row_top1[sw + 1];
+
+        for c in 0..sw {
+            let sample = i32::from(plane[(y0 + r) * stride + (x0 + c)]);
+            row_cur[c + 2] = sample;
+            let left2 = row_cur[c];
+            let left = row_cur[c + 1];
+            let tl = row_top1[c + 1];
+            let t = row_top1[c + 2];
+            let tr = row_top1[c + 3];
+            let top2 = row_top2[c + 2];
+
+            let mut ctx = ffv1_get_context(qt, left2, left, tl, t, tr, top2);
+            let mut diff = sample - med_predict(left, t, tl);
+            if ctx < 0 {
+                ctx = -ctx;
+                diff = -diff;
+            }
+            diff = ffv1_fold(diff, bits);
+            rc.put_symbol(&mut states[ctx as usize], diff, true);
+        }
+
+        std::mem::swap(&mut row_top2, &mut row_top1);
+        std::mem::swap(&mut row_top1, &mut row_cur);
     }
-    let bd = data[5];
-    let w = u16::from_be_bytes([data[6], data[7]]) as usize;
-    let h = u16::from_be_bytes([data[8], data[9]]) as usize;
-    let n_slices = u16::from_be_bytes([data[10], data[11]]) as usize;
-    if w < 16 || h < 16 || n_slices == 0 {
-        return Err("Invalid FFV1 geometry or slice count".into());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ffv1_decode_plane_slice(
+    rc: &mut Ffv1RangeDecoder<'_>,
+    states: &mut [[u8; FFV1_CONTEXT_SIZE]],
+    qt: &[[i16; 256]; 5],
+    plane: &mut [u16],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    sw: usize,
+    sh: usize,
+    bits: u8,
+) -> R<()> {
+    let row_len = sw + 3;
+    let mut row_top2 = vec![0i32; row_len];
+    let mut row_top1 = vec![0i32; row_len];
+    let mut row_cur = vec![0i32; row_len];
+    let mask = (1i32 << bits) - 1;
+
+    for r in 0..sh {
+        row_cur[0] = 0;
+        row_cur[1] = row_top1[2];
+        row_top1[sw + 2] = row_top1[sw + 1];
+
+        for c in 0..sw {
+            let left2 = row_cur[c];
+            let left = row_cur[c + 1];
+            let tl = row_top1[c + 1];
+            let t = row_top1[c + 2];
+            let tr = row_top1[c + 3];
+            let top2 = row_top2[c + 2];
+
+            let mut ctx = ffv1_get_context(qt, left2, left, tl, t, tr, top2);
+            let neg = ctx < 0;
+            if neg {
+                ctx = -ctx;
+            }
+            let ctx_idx = ctx as usize;
+            if ctx_idx >= states.len() {
+                return Err("FFV1 context index out of bounds".into());
+            }
+            let mut diff = rc.get_symbol(&mut states[ctx_idx], true)?;
+            if neg {
+                diff = -diff;
+            }
+            let sample = (med_predict(left, t, tl).wrapping_add(diff)) & mask;
+            row_cur[c + 2] = sample;
+            plane[(y0 + r) * stride + (x0 + c)] = sample as u16;
+        }
+
+        std::mem::swap(&mut row_top2, &mut row_top1);
+        std::mem::swap(&mut row_top1, &mut row_cur);
     }
-    let cw = w / 2;
-    let ch = h / 2;
-    let mut y = vec![0u16; w * h];
+    Ok(())
+}
+
+/// Pure-Rust IETF RFC 9043 FFV1 Version 3 decoder with `ConfigurationRecord`
+/// and per-slice CRC-32 verification.
+pub fn decode_ffv1_frame(
+    config_record: &[u8],
+    width: usize,
+    height: usize,
+    frame: &[u8],
+) -> R<PlanarFrame> {
+    let cfg = parse_ffv1_configuration_record(config_record)?;
+    if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
+        return Err(format!("Invalid FFV1 geometry {width}x{height}"));
+    }
+    let trailer = 3 + if cfg.ec != 0 { 5 } else { 0 };
+    if frame.len() < trailer + 2 {
+        return Err("FFV1 frame truncated".into());
+    }
+
+    // Parse slice boundaries backwards from SliceFooter (RFC 9043 Appendix A).
+    let mut slice_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut end = frame.len();
+    while end > 0 {
+        if end < trailer {
+            return Err("FFV1 slice footer chain truncated".into());
+        }
+        let sz_off = end - trailer;
+        let payload_len = (usize::from(frame[sz_off]) << 16)
+            | (usize::from(frame[sz_off + 1]) << 8)
+            | usize::from(frame[sz_off + 2]);
+        let slice_total = payload_len + trailer;
+        if slice_total > end {
+            return Err("FFV1 slice_size exceeds frame bounds".into());
+        }
+        let start = end - slice_total;
+        slice_ranges.push((start, end));
+        end = start;
+    }
+    slice_ranges.reverse();
+    if slice_ranges.is_empty() {
+        return Err("FFV1 frame contains no slices".into());
+    }
+
+    // Verify per-slice CRC-32 parity before decoding.
+    if cfg.ec != 0 {
+        for (i, &(start, end)) in slice_ranges.iter().enumerate() {
+            if ffv1_crc32(&frame[start..end]) != 0 {
+                return Err(format!("FFV1 slice {i} failed RFC 9043 CRC-32 integrity check"));
+            }
+        }
+    }
+
+    let cw = width >> cfg.log2_h_chroma;
+    let ch = height >> cfg.log2_v_chroma;
+    let mut y = vec![0u16; width * height];
     let mut u = vec![0u16; cw * ch];
     let mut v = vec![0u16; cw * ch];
-    let max_v = ((1u32 << bd) - 1) as i32;
 
-    let mut pos = 12usize;
-    for s in 0..n_slices {
-        if pos + 4 > data.len() {
-            return Err("FFV1 slice size truncated".into());
-        }
-        let sz = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        pos += 4;
-        if sz < 4 || pos + sz > data.len() {
-            return Err("FFV1 slice data truncated".into());
-        }
-        let slice = &data[pos..pos + sz];
-        pos += sz;
-        let payload = &slice[..sz - 4];
-        let expected_crc = u32::from_be_bytes([
-            slice[sz - 4],
-            slice[sz - 3],
-            slice[sz - 2],
-            slice[sz - 1],
-        ]);
-        if ieee_crc32(payload) != expected_crc {
-            return Err(format!("FFV1 slice {s} failed CRC-32 integrity check"));
-        }
-
-        let cy0 = (s * ch) / n_slices;
-        let cy1 = ((s + 1) * ch) / n_slices;
-        let y0 = cy0 * 2;
-        let y1 = cy1 * 2;
-        let mut br = BitReader::new(payload);
-        let decode_band = |br: &mut BitReader<'_>, plane: &mut [u16], pw: usize, r0: usize, r1: usize| {
-            for r in r0..r1 {
-                for c in 0..pw {
-                    let left = if c > 0 { i32::from(plane[r * pw + c - 1]) } else { 0 };
-                    let top = if r > r0 { i32::from(plane[(r - 1) * pw + c]) } else { 0 };
-                    let tl = if r > r0 && c > 0 {
-                        i32::from(plane[(r - 1) * pw + c - 1])
-                    } else {
-                        0
-                    };
-                    let pred = med_predict(left, top, tl);
-                    let diff = br.read_signed_rice(if bd >= 10 { 3 } else { 2 });
-                    plane[r * pw + c] = (pred + diff).clamp(0, max_v) as u16;
-                }
+    for (idx, &(start, end)) in slice_ranges.iter().enumerate() {
+        let slice_bytes = &frame[start..end - trailer];
+        let mut rc = Ffv1RangeDecoder::new(slice_bytes, &FFV1_DEFAULT_STATE_TRANSITION);
+        if idx == 0 {
+            let mut keystate = 128u8;
+            let keyframe = rc.get_rac(&mut keystate);
+            if !keyframe {
+                return Err("FFV1 decoder requires intra keyframe".into());
             }
-        };
-        decode_band(&mut br, &mut y, w, y0, y1);
-        decode_band(&mut br, &mut u, cw, cy0, cy1);
-        decode_band(&mut br, &mut v, cw, cy0, cy1);
+        }
+        if cfg.coder_type == 2 {
+            rc.set_custom_states(&cfg.state_transition);
+        }
+
+        let mut hdr_state = [128u8; FFV1_CONTEXT_SIZE];
+        let sx = rc.get_symbol(&mut hdr_state, false)? as usize;
+        let sy = rc.get_symbol(&mut hdr_state, false)? as usize;
+        let sw_cells = rc.get_symbol(&mut hdr_state, false)? as usize + 1;
+        let sh_cells = rc.get_symbol(&mut hdr_state, false)? as usize + 1;
+        if sx + sw_cells > cfg.num_h_slices || sy + sh_cells > cfg.num_v_slices {
+            return Err("FFV1 slice coordinates exceed raster grid".into());
+        }
+        let plane_q_count = 1 + 1 + usize::from(cfg.extra_plane);
+        let mut q_idx = vec![0usize; plane_q_count];
+        for slot in &mut q_idx {
+            let qi = rc.get_symbol(&mut hdr_state, false)? as usize;
+            if qi >= cfg.quant_tables.len() {
+                return Err("FFV1 quant_table_set_index out of range".into());
+            }
+            *slot = qi;
+        }
+        let _pic_struct = rc.get_symbol(&mut hdr_state, false)?;
+        let _sar_num = rc.get_symbol(&mut hdr_state, false)?;
+        let _sar_den = rc.get_symbol(&mut hdr_state, false)?;
+
+        let x0 = (sx * width) / cfg.num_h_slices;
+        let x1 = ((sx + sw_cells) * width) / cfg.num_h_slices;
+        let y0 = (sy * height) / cfg.num_v_slices;
+        let y1 = ((sy + sh_cells) * height) / cfg.num_v_slices;
+        let sw = x1 - x0;
+        let sh = y1 - y0;
+
+        let (ref qt_y, ctx_y) = cfg.quant_tables[q_idx[0]];
+        let mut luma_states = vec![[128u8; FFV1_CONTEXT_SIZE]; ctx_y];
+        ffv1_decode_plane_slice(
+            &mut rc,
+            &mut luma_states,
+            qt_y,
+            &mut y,
+            width,
+            x0,
+            y0,
+            sw,
+            sh,
+            cfg.bit_depth,
+        )?;
+
+        if cfg.chroma_planes {
+            let (ref qt_c, ctx_c) = cfg.quant_tables[q_idx[1]];
+            let mut chroma_states = vec![[128u8; FFV1_CONTEXT_SIZE]; ctx_c];
+            let cx0 = x0 >> cfg.log2_h_chroma;
+            let cy0 = y0 >> cfg.log2_v_chroma;
+            let csw = sw.div_ceil(1usize << cfg.log2_h_chroma);
+            let csh = sh.div_ceil(1usize << cfg.log2_v_chroma);
+            ffv1_decode_plane_slice(
+                &mut rc,
+                &mut chroma_states,
+                qt_c,
+                &mut u,
+                cw,
+                cx0,
+                cy0,
+                csw,
+                csh,
+                cfg.bit_depth,
+            )?;
+            ffv1_decode_plane_slice(
+                &mut rc,
+                &mut chroma_states,
+                qt_c,
+                &mut v,
+                cw,
+                cx0,
+                cy0,
+                csw,
+                csh,
+                cfg.bit_depth,
+            )?;
+        }
+        // Consume sentinel bit (RFC 9043 Section 3.8.1.1.1)
+        let mut sentinel_state = 129u8;
+        let _ = rc.get_rac(&mut sentinel_state);
     }
 
-    let planes = if bd >= 10 {
+    let planes = if cfg.bit_depth >= 10 {
         Planes::Ten { y, u, v }
     } else {
         Planes::Eight {
@@ -1324,8 +3156,8 @@ pub fn decode_ffv1_frame(data: &[u8]) -> R<PlanarFrame> {
         }
     };
     Ok(PlanarFrame {
-        width: w as u32,
-        height: h as u32,
+        width: width as u32,
+        height: height as u32,
         planes,
     })
 }
@@ -1352,7 +3184,7 @@ mod tests {
     }
 
     #[test]
-    fn prores_422_hq_smpte_rdd36_round_trips_10bit_with_high_fidelity() {
+    fn prores_422_hq_smpte_rdd36_wire_layout_and_round_trip() {
         let (w, h) = (128usize, 64usize);
         let cw = w / 2;
         let ch = h / 2;
@@ -1368,8 +3200,31 @@ mod tests {
 
         let mut enc = ProResEncoder::new(w, h, ProResProfile::Hq422).expect("prores enc");
         let frame = enc.encode_yuv420p_10bit(&y10, &u10, &v10).expect("encode prores");
+
+        // Independent SMPTE RDD 36 Table 4 header verification (non-circular):
         assert_eq!(&frame[4..8], b"icpf", "must carry SMPTE RDD 36 icpf frame atom");
-        assert_eq!(u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize, frame.len());
+        assert_eq!(
+            u32::from_be_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize,
+            frame.len()
+        );
+        let hdr = &frame[8..];
+        assert_eq!(u16::from_be_bytes([hdr[0], hdr[1]]), 148, "Table 4 header size");
+        assert_eq!(u16::from_be_bytes([hdr[2], hdr[3]]), 0, "4:2:2 bitstream_version == 0");
+        assert_eq!(u16::from_be_bytes([hdr[8], hdr[9]]) as usize, w);
+        assert_eq!(u16::from_be_bytes([hdr[10], hdr[11]]) as usize, h);
+        assert_eq!(hdr[12], 0x80, "chroma_format=2 (4:2:2) progressive");
+        assert_eq!(hdr[14], 1, "BT.709 color_primaries at exact offset 14");
+        assert_eq!(hdr[15], 1, "BT.709 transfer at exact offset 15");
+        assert_eq!(hdr[16], 1, "BT.709 matrix at exact offset 16");
+        assert_eq!(hdr[17] & 0x0F, 0, "no alpha at exact offset 17");
+        assert_eq!(hdr[19], 0x03, "both quant matrices loaded at exact offset 19");
+        // Verify picture header at 8 + 148 = 156
+        assert_eq!(frame[156], 0x40, "picture header size = 8 bytes (0x40)");
+        // Verify first slice header has 6-byte header (0x30) and valid qscale
+        let num_slices = u16::from_be_bytes([frame[161], frame[162]]) as usize;
+        assert_eq!(num_slices, 4); // 128/16 = 8 MBs -> 1 slice/row * 4 rows
+        let first_slice_off = 156 + 8 + num_slices * 2;
+        assert_eq!(frame[first_slice_off] >> 3, 6, "3-plane slice header = 6 bytes");
 
         let dec = decode_prores_frame(&frame).expect("decode prores");
         assert_eq!((dec.width, dec.height), (w as u32, h as u32));
@@ -1388,7 +3243,58 @@ mod tests {
     }
 
     #[test]
-    fn dnxhr_hq_8bit_and_hqx_10bit_vc3_frames_round_trip_cleanly() {
+    fn prores_4444_carries_true_full_resolution_chroma_and_alpha() {
+        let (w, h) = (64usize, 32usize);
+        // Construct BGRA frame with 1-pixel alternating vivid chroma columns (would collapse under 4:2:0!)
+        // and varying alpha ramp across the frame.
+        let mut bgra = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) * 4;
+                let (r, g, b) = if (x & 1) == 0 {
+                    (220u8, 40u8, 40u8)
+                } else {
+                    (40u8, 40u8, 220u8)
+                };
+                let a = ((x * 4 + y * 2) & 0xFF) as u8;
+                bgra[idx] = b;
+                bgra[idx + 1] = g;
+                bgra[idx + 2] = r;
+                bgra[idx + 3] = a;
+            }
+        }
+        let (exp_y, exp_u, exp_v, exp_a) =
+            bgra8_to_yuva444p10(&bgra, w, h, 1, false).expect("bgra->yuva444p10");
+
+        let mut enc = ProResEncoder::new(w, h, ProResProfile::ProRes4444).expect("prores 4444");
+        let frame = enc.encode_bgra_4444(&bgra, 1, false).expect("encode 4444");
+
+        // Independent SMPTE RDD 36 ProRes 4444 header checks:
+        let hdr = &frame[8..];
+        assert_eq!(u16::from_be_bytes([hdr[2], hdr[3]]), 1, "4444 bitstream_version == 1");
+        assert_eq!(hdr[12], 0xC0, "chroma_format == 3 (4:4:4) progressive");
+        assert_eq!(hdr[17] & 0x0F, 2, "16-bit alpha_channel_type == 2");
+        let num_slices = u16::from_be_bytes([frame[161], frame[162]]) as usize;
+        let first_slice_off = 156 + 8 + num_slices * 2;
+        assert_eq!(frame[first_slice_off] >> 3, 8, "4-plane alpha slice header == 8 bytes");
+
+        let dec = decode_prores_frame_4444(&frame).expect("decode 4444");
+        assert!(dec.is_444);
+        assert_eq!(dec.chroma_width, w);
+        assert_eq!(dec.alpha_bits, 16);
+        let py = psnr_u16(&dec.y, &exp_y, 1023.0);
+        let pu = psnr_u16(&dec.u, &exp_u, 1023.0);
+        let pv = psnr_u16(&dec.v, &exp_v, 1023.0);
+        assert!(
+            py >= 42.0 && pu >= 38.0 && pv >= 38.0,
+            "ProRes 4444 full-res 4:4:4 PSNR too low: Y={py:.2} U={pu:.2} V={pv:.2}"
+        );
+        let dec_a = dec.alpha.expect("decoded alpha plane");
+        assert_eq!(dec_a, exp_a, "ProRes 4444 16-bit RLE alpha must be lossless");
+    }
+
+    #[test]
+    fn dnxhr_smpte_st2019_header_vlc_and_444_round_trip() {
         let (w, h) = (128usize, 64usize);
         let cw = w / 2;
         let ch = h / 2;
@@ -1400,8 +3306,29 @@ mod tests {
 
         let mut enc_hqx = DnxhrEncoder::new(w, h, DnxhrProfile::Hqx).expect("dnxhr hqx");
         let frame_hqx = enc_hqx.encode_yuv420p_u16(&y10, &u10, &v10).expect("encode hqx");
-        assert_eq!(&frame_hqx[0..5], &[0x00, 0x00, 0x02, 0x80, 0x01]);
-        assert_eq!(u32::from_be_bytes([frame_hqx[40], frame_hqx[41], frame_hqx[42], frame_hqx[43]]), 1271);
+        // Independent SMPTE ST 2019-1 VC-3 wire header verification:
+        assert_eq!(&frame_hqx[0..5], &[0x00, 0x00, 0x02, 0x80, 0x03]);
+        assert_eq!(frame_hqx[5] & 2, 0, "progressive flag (bit 1 must be 0)");
+        assert_eq!(u16::from_be_bytes([frame_hqx[0x18], frame_hqx[0x19]]) as usize, h);
+        assert_eq!(u16::from_be_bytes([frame_hqx[0x1A], frame_hqx[0x1B]]) as usize, w);
+        assert_eq!(frame_hqx[0x21] >> 5, 2, "10-bit SBD indicator");
+        assert_eq!(
+            u32::from_be_bytes([frame_hqx[0x28], frame_hqx[0x29], frame_hqx[0x2A], frame_hqx[0x2B]]),
+            1271
+        );
+        assert_eq!(u16::from_be_bytes([frame_hqx[0x16C], frame_hqx[0x16D]]) as usize, h / 16);
+        assert_eq!(
+            u32::from_be_bytes([frame_hqx[0x170], frame_hqx[0x171], frame_hqx[0x172], frame_hqx[0x173]]),
+            0,
+            "row 0 cumulative offset == 0"
+        );
+        let row1_off = u32::from_be_bytes([
+            frame_hqx[0x174],
+            frame_hqx[0x175],
+            frame_hqx[0x176],
+            frame_hqx[0x177],
+        ]);
+        assert!(row1_off > 0 && (row1_off & 3) == 0, "row 1 offset 4-byte aligned");
         assert_eq!(&frame_hqx[frame_hqx.len() - 4..], &[0x60, 0x0D, 0xC0, 0xDE]);
 
         let dec_hqx = decode_dnxhr_frame(&frame_hqx).expect("decode hqx");
@@ -1413,6 +3340,7 @@ mod tests {
             _ => panic!("DNxHR HQX must decode as 10-bit"),
         }
 
+        // Verify 8-bit HQ + true 10-bit 4:4:4 (CID 1270)
         let y8: Vec<u8> = (0..(w * h)).map(|i| (32 + ((i % w) + (i / w)) % 180) as u8).collect();
         let u8p = vec![128u8; cw * ch];
         let v8p = vec![128u8; cw * ch];
@@ -1420,10 +3348,21 @@ mod tests {
         let frame_hq = enc_hq.encode_yuv420p_8bit(&y8, &u8p, &v8p).expect("encode hq");
         let dec_hq = decode_dnxhr_frame(&frame_hq).expect("decode hq");
         assert!(matches!(dec_hq.planes, Planes::Eight { .. }));
+
+        let mut enc_444 = DnxhrEncoder::new(64, 32, DnxhrProfile::Rgb444).expect("dnxhr 444");
+        let u444: Vec<u16> = (0..(64 * 32)).map(|i| if (i & 1) == 0 { 220 } else { 800 }).collect();
+        let v444: Vec<u16> = (0..(64 * 32)).map(|i| if (i & 1) == 0 { 780 } else { 240 }).collect();
+        let y444 = vec![512u16; 64 * 32];
+        let f444 = enc_444.encode_yuv444p_10bit(&y444, &u444, &v444).expect("encode 444");
+        assert_eq!(f444[0x2C] & 0x40, 0x40, "is_444 flag set in VC-3 header");
+        let d444 = decode_dnxhr_frame_444(&f444).expect("decode 444");
+        assert!(d444.is_444 && d444.chroma_width == 64);
+        assert!(psnr_u16(&d444.u, &u444, 1023.0) >= 38.0);
+        assert!(psnr_u16(&d444.v, &v444, 1023.0) >= 38.0);
     }
 
     #[test]
-    fn ffv1_lossless_8bit_and_10bit_are_bit_exact_and_detect_corruption() {
+    fn ffv1_rfc9043_v3_config_record_crc_and_bit_exact_round_trip() {
         let (w, h) = (64usize, 64usize);
         let cw = w / 2;
         let ch = h / 2;
@@ -1432,8 +3371,35 @@ mod tests {
         let v10: Vec<u16> = (0..(cw * ch)).map(|i| (600 + (i % 32)) as u16).collect();
 
         let mut enc = Ffv1Encoder::new(w, h, 10).expect("ffv1 10-bit");
-        let mut encoded = enc.encode_yuv420p_u16(&y10, &u10, &v10).expect("encode ffv1");
-        let dec = decode_ffv1_frame(&encoded).expect("decode ffv1");
+        let cfg = enc.configuration_record().to_vec();
+
+        // Independent RFC 9043 Section 4.3.2 & 4.9.3 wire checks:
+        assert_eq!(ffv1_crc32(&cfg), 0, "RFC 9043 ConfigurationRecord CRC-32 remainder must be 0");
+        let parsed = parse_ffv1_configuration_record(&cfg).expect("parse v3 config record");
+        assert_eq!(parsed.version, 3);
+        assert_eq!(parsed.micro_version, 4);
+        assert_eq!(parsed.coder_type, 1);
+        assert_eq!(parsed.bit_depth, 10);
+        assert_eq!(parsed.ec, 1);
+        assert_eq!(parsed.intra, 1);
+
+        let mut encoded = enc.encode_yuv420p_u16(&y10, &u10, &v10).expect("encode ffv1 v3");
+        // Verify NOT using legacy private "FFV1" magic prefix
+        assert_ne!(&encoded[..4], b"FFV1", "RFC 9043 v3 frame starts with range-coded keyframe bit");
+        // Verify last slice footer CRC-32 remainder == 0 directly from raw bytes
+        let last_sz_off = encoded.len() - 8;
+        let last_payload = (usize::from(encoded[last_sz_off]) << 16)
+            | (usize::from(encoded[last_sz_off + 1]) << 8)
+            | usize::from(encoded[last_sz_off + 2]);
+        let last_start = encoded.len() - 8 - last_payload;
+        assert_eq!(encoded[encoded.len() - 5], 0, "error_status == 0");
+        assert_eq!(
+            ffv1_crc32(&encoded[last_start..]),
+            0,
+            "RFC 9043 SliceFooter CRC-32 remainder must be 0"
+        );
+
+        let dec = decode_ffv1_frame(&cfg, w, h, &encoded).expect("decode ffv1 v3");
         match dec.planes {
             Planes::Ten { y, u, v } => {
                 assert_eq!(y, y10);
@@ -1442,8 +3408,8 @@ mod tests {
             }
             _ => panic!("expected 10-bit FFV1 output"),
         }
-        // Flip a payload byte -> CRC-32 must catch it!
-        encoded[20] ^= 0xFF;
-        assert!(decode_ffv1_frame(&encoded).is_err());
+        // Flip a payload byte -> RFC 9043 CRC-32 must reject it
+        encoded[10] ^= 0xFF;
+        assert!(decode_ffv1_frame(&cfg, w, h, &encoded).is_err());
     }
 }

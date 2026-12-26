@@ -1886,6 +1886,182 @@ pub struct TwoPassVbrReport {
     pub planned_qps: Vec<u8>,
 }
 
+/// Per-frame complexity and bit-cost measurement captured during Pass 1 of
+/// two-pass VBR encoding.
+#[derive(Debug, Clone, Copy)]
+pub struct Pass1FrameStats {
+    pub bits: f64,
+    pub qp_used: u8,
+    pub weight: f64,
+    pub keyframe: bool,
+}
+
+/// Streaming two-pass VBR H.264 session shared by both offline batch export
+/// (`RealH264Encoder::encode_two_pass_vbr`) and production container recording
+/// (`ContainerMediaSink`).
+pub struct TwoPassVbrSession {
+    pass2_config: H264EncoderConfig,
+    p1_enc: RealH264Encoder,
+    stats: Vec<Pass1FrameStats>,
+}
+
+impl TwoPassVbrSession {
+    pub fn new(mut config: H264EncoderConfig) -> Self {
+        let fps = config.fps.max(1);
+        let target_kbps = config.bitrate_kbps.max(1);
+        let max_kbps = config.max_bitrate_kbps.map(|m| m.max(target_kbps));
+        config.vbr_two_pass = true;
+        config.rate_control = RateControlMode::Vbr;
+        config.max_bitrate_kbps = max_kbps;
+
+        let mut p1_cfg = config.clone();
+        let p1_qp = RateController::with_mode(
+            target_kbps,
+            max_kbps,
+            fps,
+            RateControlMode::Vbr,
+            config.qp_min,
+            config.qp_max,
+        )
+        .current_qp;
+        p1_cfg.rate_control = RateControlMode::Cqp { qp: p1_qp };
+        let p1_enc = RealH264Encoder::with_config(p1_cfg);
+        Self {
+            pass2_config: config,
+            p1_enc,
+            stats: Vec::new(),
+        }
+    }
+
+    pub fn avcc_record(&self) -> Vec<u8> {
+        self.p1_enc.avcc_record()
+    }
+
+    pub fn sps_nal(&self) -> &[u8] {
+        self.p1_enc.sps_nal()
+    }
+
+    pub fn pps_nal(&self) -> &[u8] {
+        self.p1_enc.pps_nal()
+    }
+
+    pub fn frame_count(&self) -> usize {
+        self.stats.len()
+    }
+
+    /// Reset Pass 1 state cleanly for a new output segment while retaining the
+    /// resolved two-pass target and maximum bitrate configuration.
+    pub fn reset(&mut self) {
+        let rebuilt = Self::new(self.pass2_config.clone());
+        *self = rebuilt;
+    }
+
+    /// Execute Pass 1 analysis encode on one YUV420p frame and record its
+    /// actual coded bit cost, spatial/temporal complexity weight, and IDR flag.
+    pub fn analyze_frame(
+        &mut self,
+        topo: &ComputeTopology,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+        force_keyframe: bool,
+    ) -> Pass1FrameStats {
+        let sp = self.p1_enc.compute_spatial_complexity(y).max(2.0);
+        let tm = self.p1_enc.compute_temporal_mad(y);
+        let is_first = self.stats.is_empty();
+        let (cf, _) = self
+            .p1_enc
+            .encode_yuv420p(topo, y, u, v, pts_us, force_keyframe || is_first);
+        let bits = (cf.avcc_sample.len() as u64 * 8).max(64) as f64;
+        let weight = bits.powf(0.65) * (1.0 + (sp + tm) / 64.0).powf(0.25);
+        let stat = Pass1FrameStats {
+            bits,
+            qp_used: cf.qp_used,
+            weight: weight.max(1.0),
+            keyframe: cf.keyframe,
+        };
+        self.stats.push(stat);
+        stat
+    }
+
+    /// Solve global complexity-weighted bit allocation with iterative 1-second
+    /// VBV `max_bitrate_kbps` clamping and return `(p2_encoder, planned_qps, keyframes, pass1_avg_kbps)`.
+    pub fn begin_pass2(&self) -> (RealH264Encoder, Vec<u8>, Vec<bool>, u32) {
+        let fps = self.pass2_config.fps.max(1);
+        let target_kbps = self.pass2_config.bitrate_kbps.max(1);
+        let max_kbps = self.pass2_config.max_bitrate_kbps.map(|m| m.max(target_kbps));
+        let p2_enc = RealH264Encoder::with_config(self.pass2_config.clone());
+        if self.stats.is_empty() {
+            return (p2_enc, Vec::new(), Vec::new(), 0);
+        }
+
+        let pass1_avg_kbps = self.p1_enc.rate_ctrl.average_bitrate_kbps();
+        let n = self.stats.len();
+        let total_target_bits =
+            (f64::from(target_kbps) * 1000.0 * (n as f64)) / f64::from(fps);
+        let weight_sum: f64 = self.stats.iter().map(|s| s.weight).sum::<f64>().max(1.0);
+        let mut alloc_bits: Vec<f64> = self
+            .stats
+            .iter()
+            .map(|s| (total_target_bits * (s.weight / weight_sum)).max(256.0))
+            .collect();
+
+        if let Some(cap_kbps) = max_kbps {
+            let win_len = (fps as usize).max(1).min(n);
+            let max_win_bits =
+                f64::from(cap_kbps) * 1000.0 * (win_len as f64) / f64::from(fps);
+            for _ in 0..8 {
+                let mut adjusted = false;
+                for start in 0..=n.saturating_sub(win_len) {
+                    let end = start + win_len;
+                    let sum: f64 = alloc_bits[start..end].iter().sum();
+                    if sum > max_win_bits {
+                        let scale = max_win_bits / sum;
+                        for b in &mut alloc_bits[start..end] {
+                            *b = (*b * scale).max(256.0);
+                        }
+                        adjusted = true;
+                    }
+                }
+                if !adjusted {
+                    break;
+                }
+            }
+        }
+
+        let qmin = self.pass2_config.qp_min.min(51);
+        let qmax = self.pass2_config.qp_max.clamp(qmin, 51);
+        let mut planned_qps = Vec::with_capacity(n);
+        let mut keyframes = Vec::with_capacity(n);
+        for (i, st) in self.stats.iter().enumerate() {
+            let ratio = (st.bits / alloc_bits[i].max(1.0)).clamp(0.0625, 16.0);
+            let delta = 6.0 * ratio.log2();
+            let raw_qp = (f64::from(st.qp_used) + delta).round();
+            planned_qps.push(raw_qp.clamp(f64::from(qmin), f64::from(qmax)) as u8);
+            keyframes.push(st.keyframe);
+        }
+        (p2_enc, planned_qps, keyframes, pass1_avg_kbps)
+    }
+
+    pub fn build_report(
+        &self,
+        p2_enc: &RealH264Encoder,
+        planned_qps: Vec<u8>,
+        pass1_avg_kbps: u32,
+    ) -> TwoPassVbrReport {
+        TwoPassVbrReport {
+            target_bitrate_kbps: self.pass2_config.bitrate_kbps.max(1),
+            max_bitrate_kbps: self.pass2_config.max_bitrate_kbps,
+            pass1_avg_kbps,
+            pass2_avg_kbps: p2_enc.rate_ctrl.average_bitrate_kbps(),
+            peak_1s_kbps: p2_enc.rate_ctrl.peak_1s_bitrate_kbps(),
+            frame_count: planned_qps.len(),
+            planned_qps,
+        }
+    }
+}
+
 pub struct RealH264Encoder {
     pub width: usize,
     pub height: usize,
@@ -2175,135 +2351,30 @@ impl RealH264Encoder {
     /// - **Pass 2**: encodes every frame using its planned QP with closed-loop
     ///   VBV overflow guard and returns `(avcc_record, pass2_frames, report)`.
     pub fn encode_two_pass_vbr(
-        mut config: H264EncoderConfig,
+        config: H264EncoderConfig,
         topo: &ComputeTopology,
         frames: &[(&[u8], &[u8], &[u8], u64)],
     ) -> (Vec<u8>, Vec<CompressedFrame>, TwoPassVbrReport) {
-        let fps = config.fps.max(1);
-        let target_kbps = config.bitrate_kbps.max(1);
-        let max_kbps = config.max_bitrate_kbps.map(|m| m.max(target_kbps));
-        config.vbr_two_pass = true;
-        config.rate_control = RateControlMode::Vbr;
-        config.max_bitrate_kbps = max_kbps;
-
-        if frames.is_empty() {
-            let enc = Self::with_config(config);
-            return (
-                enc.avcc_record(),
-                Vec::new(),
-                TwoPassVbrReport {
-                    target_bitrate_kbps: target_kbps,
-                    max_bitrate_kbps: max_kbps,
-                    pass1_avg_kbps: 0,
-                    pass2_avg_kbps: 0,
-                    peak_1s_kbps: 0,
-                    frame_count: 0,
-                    planned_qps: Vec::new(),
-                },
-            );
-        }
-
-        // --- Pass 1: analysis encode measuring true coded bit cost & complexity ---
-        let mut p1_cfg = config.clone();
-        let p1_qp = RateController::with_mode(
-            target_kbps,
-            max_kbps,
-            fps,
-            RateControlMode::Vbr,
-            config.qp_min,
-            config.qp_max,
-        )
-        .current_qp;
-        p1_cfg.rate_control = RateControlMode::Cqp { qp: p1_qp };
-        let mut p1_enc = Self::with_config(p1_cfg);
-        let mut p1_bits = Vec::with_capacity(frames.len());
-        let mut p1_qps = Vec::with_capacity(frames.len());
-        let mut p1_weights = Vec::with_capacity(frames.len());
-        let mut p1_keyframes = Vec::with_capacity(frames.len());
+        let mut session = TwoPassVbrSession::new(config);
         for (idx, &(y, u, v, pts_us)) in frames.iter().enumerate() {
-            let sp = p1_enc.compute_spatial_complexity(y).max(2.0);
-            let tm = p1_enc.compute_temporal_mad(y);
-            let (cf, _) = p1_enc.encode_yuv420p(topo, y, u, v, pts_us, idx == 0);
-            let bits = (cf.avcc_sample.len() as u64 * 8).max(64);
-            let weight = (bits as f64).powf(0.65) * (1.0 + (sp + tm) / 64.0).powf(0.25);
-            p1_bits.push(bits as f64);
-            p1_qps.push(cf.qp_used);
-            p1_weights.push(weight.max(1.0));
-            p1_keyframes.push(cf.keyframe);
+            session.analyze_frame(topo, y, u, v, pts_us, idx == 0);
         }
-        let pass1_avg_kbps = p1_enc.rate_ctrl.average_bitrate_kbps();
-
-        // --- Global complexity-weighted allocation + iterative 1s VBV clamp ---
-        let total_target_bits =
-            (f64::from(target_kbps) * 1000.0 * (frames.len() as f64)) / f64::from(fps);
-        let weight_sum: f64 = p1_weights.iter().sum::<f64>().max(1.0);
-        let mut alloc_bits: Vec<f64> = p1_weights
-            .iter()
-            .map(|&w| (total_target_bits * (w / weight_sum)).max(256.0))
-            .collect();
-
-        if let Some(cap_kbps) = max_kbps {
-            let win_len = (fps as usize).max(1).min(frames.len());
-            let max_win_bits =
-                f64::from(cap_kbps) * 1000.0 * (win_len as f64) / f64::from(fps);
-            for _ in 0..8 {
-                let mut adjusted = false;
-                for start in 0..=frames.len().saturating_sub(win_len) {
-                    let end = start + win_len;
-                    let sum: f64 = alloc_bits[start..end].iter().sum();
-                    if sum > max_win_bits {
-                        let scale = max_win_bits / sum;
-                        for b in &mut alloc_bits[start..end] {
-                            *b = (*b * scale).max(256.0);
-                        }
-                        adjusted = true;
-                    }
-                }
-                if !adjusted {
-                    break;
-                }
-            }
-        }
-
-        // Convert allocated per-frame bits to planned QPs via the R-D model
-        // (+6 QP halves bitrate in H.264 -> delta_qp = 6 * log2(p1_bits / alloc_bits)).
-        let qmin = config.qp_min.min(51);
-        let qmax = config.qp_max.clamp(qmin, 51);
-        let mut planned_qps = Vec::with_capacity(frames.len());
-        for i in 0..frames.len() {
-            let ratio = (p1_bits[i] / alloc_bits[i].max(1.0)).clamp(0.0625, 16.0);
-            let delta = 6.0 * ratio.log2();
-            let raw_qp = (f64::from(p1_qps[i]) + delta).round();
-            planned_qps.push(raw_qp.clamp(f64::from(qmin), f64::from(qmax)) as u8);
-        }
-
-        // --- Pass 2: final encode honoring planned QPs & closed-loop VBV cap ---
-        let mut p2_enc = Self::with_config(config);
+        let (mut p2_enc, planned_qps, keyframes, pass1_avg_kbps) = session.begin_pass2();
         let avcc = p2_enc.avcc_record();
         let mut out_frames = Vec::with_capacity(frames.len());
         for (idx, &(y, u, v, pts_us)) in frames.iter().enumerate() {
-            let force_idr = p1_keyframes[idx];
             let (cf, _) = p2_enc.encode_yuv420p_with_planned_qp(
                 topo,
                 y,
                 u,
                 v,
                 pts_us,
-                force_idr,
+                keyframes[idx],
                 Some(planned_qps[idx]),
             );
             out_frames.push(cf);
         }
-
-        let report = TwoPassVbrReport {
-            target_bitrate_kbps: target_kbps,
-            max_bitrate_kbps: max_kbps,
-            pass1_avg_kbps,
-            pass2_avg_kbps: p2_enc.rate_ctrl.average_bitrate_kbps(),
-            peak_1s_kbps: p2_enc.rate_ctrl.peak_1s_bitrate_kbps(),
-            frame_count: out_frames.len(),
-            planned_qps,
-        };
+        let report = session.build_report(&p2_enc, planned_qps, pass1_avg_kbps);
         (avcc, out_frames, report)
     }
 

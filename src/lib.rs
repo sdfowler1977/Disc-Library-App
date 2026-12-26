@@ -56,6 +56,8 @@ pub mod media_pipeline {
     pub mod audio_sync;
     #[path = "av1_cpu.rs"]
     pub mod av1_cpu;
+    #[path = "av1_tables.rs"]
+    pub(crate) mod av1_tables;
     #[path = "cleanup.rs"]
     pub mod cleanup;
     #[path = "color.rs"]
@@ -66,6 +68,8 @@ pub mod media_pipeline {
     pub mod containers;
     #[path = "deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "dnxhr_tables.rs"]
+    pub(crate) mod dnxhr_tables;
     #[path = "h264.rs"]
     pub mod h264;
     #[path = "h264_cabac.rs"]
