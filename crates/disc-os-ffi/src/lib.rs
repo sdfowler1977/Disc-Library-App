@@ -2,6 +2,8 @@
 //! are isolated in this crate with explicit SAFETY invariants.
 
 pub mod accel;
+#[cfg(all(windows, target_arch = "x86_64", target_env = "gnu"))]
+pub mod audio_precision;
 pub mod capture_devices;
 pub mod compute;
 pub mod drives;

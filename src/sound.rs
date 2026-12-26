@@ -963,6 +963,8 @@ fn audio_loudness_operation(x: &Value) -> Result<Value, String> {
         "audio_loudness",
         &selected_tracks,
         |input| -> Result<(Soundtrack, Value, Option<f64>, Option<f64>, f64, f64, f64), String> {
+            #[cfg(all(windows, target_arch = "x86_64", target_env = "gnu"))]
+            let _precision = disc_os_ffi::audio_precision::track_precision();
             let samples: Vec<f64> = input.samples.iter().copied().map(f64::from).collect();
             let before =
                 crate::planner::measure_soundtrack(&samples, input.channels, input.sample_rate)
@@ -1198,6 +1200,8 @@ fn audio_mastering_operation(x: &Value) -> Result<Value, String> {
         "audio_mastering",
         &selected_tracks,
         |input| -> Result<(Soundtrack, crate::audio_mastering::MasteringReport), String> {
+            #[cfg(all(windows, target_arch = "x86_64", target_env = "gnu"))]
+            let _precision = disc_os_ffi::audio_precision::track_precision();
             let (mut mastered, report) =
                 crate::audio_mastering::master(input, &request).map_err(|e| e.to_string())?;
             if limit
