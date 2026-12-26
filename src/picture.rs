@@ -972,28 +972,43 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
         "vertical_offset_n",
         "vertical_offset_d",
     ];
-    if crop_keys.iter().any(|key| x.get(key).is_some()) {
+    // The declaration names the aperture in whole pixels (crop_x, crop_y,
+    // crop_width, crop_height); the numerator and denominator fields carry
+    // the same aperture as a ratio. The whole-pixel form is a numerator over
+    // a denominator of one, and the ratio form wins when both are present.
+    let whole_pixels = ["crop_width", "crop_height", "crop_x", "crop_y"]
+        .iter()
+        .any(|key| x.get(key).is_some());
+    if crop_keys.iter().any(|key| x.get(key).is_some()) || whole_pixels {
+        let width_n = if x.get("crop_width_n").is_some() {
+            integer(x, "crop_width_n", 1)?
+        } else {
+            integer(x, "crop_width", 1)?
+        };
+        let height_n = if x.get("crop_height_n").is_some() {
+            integer(x, "crop_height_n", 1)?
+        } else {
+            integer(x, "crop_height", 1)?
+        };
+        let offset = |plain: &str, ratio: &str| -> R<i64> {
+            for key in [ratio, plain] {
+                if let Some(value) = x.get(key) {
+                    return value.as_i64().ok_or_else(|| format!("Invalid {key}"));
+                }
+            }
+            Ok(0)
+        };
         let aperture = crate::interchange_atoms::CleanAperture {
-            width: (
-                integer(x, "crop_width_n", 1)?,
-                integer(x, "crop_width_d", 1)?,
-            ),
-            height: (
-                integer(x, "crop_height_n", 1)?,
-                integer(x, "crop_height_d", 1)?,
-            ),
+            width: (width_n, integer(x, "crop_width_d", 1)?),
+            height: (height_n, integer(x, "crop_height_d", 1)?),
             horizontal_offset: (
-                x.get("horizontal_offset_n")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
+                offset("crop_x", "horizontal_offset_n")?
                     .try_into()
                     .map_err(|_| "Invalid horizontal_offset_n")?,
                 integer(x, "horizontal_offset_d", 1)?,
             ),
             vertical_offset: (
-                x.get("vertical_offset_n")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
+                offset("crop_y", "vertical_offset_n")?
                     .try_into()
                     .map_err(|_| "Invalid vertical_offset_n")?,
                 integer(x, "vertical_offset_d", 1)?,
@@ -1027,7 +1042,22 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
             })?;
         changed = replace_atom(&changed, &atom, b"fiel")?;
     }
-    if let Some(value) = x.get("timecode") {
+    // The declaration names the timecode in flat fields (timecode_rate,
+    // timecode_hours, ...); the object form carries the same description.
+    // The flat form is assembled into the object when the object is absent.
+    let timecode_request = match x.get("timecode") {
+        Some(value) => Some(value.clone()),
+        None if x.get("timecode_rate").is_some() => Some(json!({
+            "rate": x.get("timecode_rate"),
+            "hours": x.get("timecode_hours"),
+            "minutes": x.get("timecode_minutes"),
+            "seconds": x.get("timecode_seconds"),
+            "frames": x.get("timecode_frames"),
+            "drop_frame": x.get("timecode_drop_frame"),
+        })),
+        None => None,
+    };
+    if let Some(value) = timecode_request {
         use crate::interchange_atoms::{FrameRate, Timecode, TimecodeDescription};
         let rate = match value
             .get("rate")
@@ -1045,7 +1075,8 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
             _ => return Err("Unknown timecode rate".into()),
         };
         let component = |key: &str| -> R<u8> {
-            u8::try_from(integer(value, key, 0)?).map_err(|_| format!("Invalid timecode {key}"))
+            u8::try_from(integer(&value, key, 0)?)
+                .map_err(|_| format!("Invalid timecode {key}"))
         };
         let description = TimecodeDescription {
             timecode: Timecode {

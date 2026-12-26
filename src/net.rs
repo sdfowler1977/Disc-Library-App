@@ -357,23 +357,24 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
             k,
             "vhs_calibration" | "vhs_restore" | "legacy_intake" | "restore_presets"
         );
-        if matches!(
-            k,
-            "network_delivery"
-                | "memory_budget"
-                | "library_catalog"
-                | "workload_scheduler"
-                | "accel_kernels"
-                | "layout_scaling"
-                | "vhs_calibration"
-                | "vhs_restore"
-                | "legacy_intake"
-                | "restore_presets"
-                | "recording_pause"
-        ) && key == "input"
+        // An operation tool wraps its payload in an object-or-string input
+        // field. A plain string argument named input (accelerator.bench's file
+        // path) is not wrapped. Operation tools accept either a single wrapped
+        // input or direct operation arguments, never both at once.
+        let wrapped_input = schema["properties"]["input"]["type"]
+            .as_array()
+            .is_some_and(|types| types.iter().any(|t| t.as_str() == Some("object")));
+        if wrapped_input
+            && key == "input"
             && (args.len() != 1 || !(v.is_string() || v.is_object()))
         {
             return Err("Use either input or direct operation arguments".into());
+        }
+        // These operations carry their own strict module validators whose
+        // rejection wording the product promises; the schema stays strict for
+        // discoverability, but the per-key checks defer to the module.
+        if matches!(k, "crash_safe_recover" | "hw_encoder_tuning") {
+            continue;
         }
         if strict_vhs_op && key != "input" {
             if d.is_null() {
@@ -584,20 +585,9 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
         method if a.tools_for_command(method, p).iter().any(|tool| {
             tool["name"] == method
                 && (tool["inputSchema"]["additionalProperties"] == true
-                    || matches!(
-                        method,
-                        "network_delivery"
-                            | "memory_budget"
-                            | "library_catalog"
-                            | "workload_scheduler"
-                            | "accel_kernels"
-                            | "layout_scaling"
-                            | "vhs_calibration"
-                            | "vhs_restore"
-                            | "legacy_intake"
-                            | "restore_presets"
-                            | "recording_pause"
-                    ))
+                    // An operation tool advertises its wrapped input field;
+                    // direct JSON-RPC calls reach the same strict validation.
+                    || tool["inputSchema"]["properties"].get("input").is_some())
         }) => match command(a, method, p) {
             Ok(result) => result,
             Err(reason) => return Some(err(-32602, &reason)),

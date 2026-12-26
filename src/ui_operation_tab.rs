@@ -11,20 +11,12 @@ fn operation_widget() -> &'static OperationValue {
     })
 }
 fn widget_list(kind: &str, key: &str) -> Vec<&'static str> {
-    let mut items: Vec<_> = operation_widget()["controls"][kind][key]
+    operation_widget()["controls"][kind][key]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(OperationValue::as_str)
-        .collect();
-    if kind == "dvd_nav" {
-        match key {
-            "actions" => items.push("menu_picture"),
-            "fields" => items.extend(MENU_FIELDS),
-            _ => {}
-        }
-    }
-    items
+        .collect()
 }
 const MENU_FIELDS: [&str; 5] = [
     "state:choice:selected|activated|plain", "button:uint", "millis:uint",
@@ -2096,8 +2088,27 @@ impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
         if self.kind == "dvd_nav" {
-            fields.retain(|field| matches!(*field, "source:path" | "output:path")
-                || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "menu_picture" => {
+                        matches!(key, "source" | "output")
+                            || MENU_FIELDS
+                                .iter()
+                                .any(|spec| spec.split(':').next() == Some(key))
+                    }
+                    "subpicture_png" => matches!(key, "packet" | "palette" | "output"),
+                    "advance" => matches!(key, "source" | "millis"),
+                    "open_menu" => matches!(
+                        key,
+                        "source" | "output" | "menu_title" | "menu_number" | "button"
+                    ),
+                    _ => matches!(
+                        key,
+                        "source" | "output" | "title" | "chapter" | "angle" | "audio" | "subtitle"
+                    ),
+                }
+            });
         } else if self.kind == "library_catalog" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");

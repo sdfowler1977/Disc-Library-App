@@ -5047,7 +5047,10 @@ impl Desktop {
                     }
                 });
             } else {
-                entry["inputSchema"]["additionalProperties"] = json!(true);
+                // Every operation tool is strict: the catalog enriches the
+                // schema with the declared .dzv3 fields, so a strict schema
+                // keeps full discoverability while rejecting unknown keys.
+                entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
             }
             tools.push(entry);

@@ -1145,6 +1145,380 @@ fn delivery_options(input: &Value) -> R<crate::network_delivery::DeliveryOptions
     Ok(options)
 }
 
+/// The request fields the operations without their own strict validation
+/// accept. Each list is the operations .dzv3 declaration plus the engine-only
+/// keys the operation modules read, so a declared field is never refused and
+/// a key no module consumes is. The consistency test in this file's test
+/// module pins the declaration against these lists.
+const OPERATION_REQUEST_FIELDS: &[(&str, &[&str])] = &[
+    (
+        "audio_restoration",
+        &[
+            "source",
+            "output",
+            "de_click",
+            "de_hum",
+            "denoise",
+            "de_esser",
+            "leveler",
+            "noise_learning",
+            "noise_share",
+            "noise_leading_samples",
+            "denoise_method",
+            "impulse_detector",
+            "level_measure",
+            "hum_hz",
+            "target_level",
+            "bitrate_kbps",
+        ],
+    ),
+    (
+        "capture_playbooks",
+        &["source", "source_path", "text", "output", "bitrate_kbps"],
+    ),
+    ("disc_identify", &["path", "volume_label"]),
+    ("drive_health", &["path", "attempts", "report"]),
+    (
+        "drive_watch",
+        &[
+            "poll_interval_ms",
+            "polls",
+            "confirmations",
+            "duration_ms",
+            "auto_eject",
+            "paused",
+            "cancel_job",
+        ],
+    ),
+    (
+        "dvd_nav",
+        &[
+            "action",
+            "source",
+            "packet",
+            "palette",
+            "output",
+            "title",
+            "chapter",
+            "angle",
+            "audio",
+            "subtitle",
+            "millis",
+            "menu_title",
+            "menu_number",
+            "button",
+            "state",
+        ],
+    ),
+    (
+        "hotkey_macros",
+        &[
+            "source",
+            "source_path",
+            "output",
+            "connection_file",
+            "stroke",
+            "profile",
+            "bindings",
+            "macros",
+            "pressed",
+            "bitrate_kbps",
+            "shortcut",
+            "scene",
+            "endpoint",
+            "name",
+            "duration_seconds",
+            "focused",
+        ],
+    ),
+    (
+        "interchange_atoms",
+        &[
+            "source",
+            "output",
+            "horizontal",
+            "vertical",
+            "crop_x",
+            "crop_y",
+            "crop_width",
+            "crop_height",
+            "crop_width_n",
+            "crop_width_d",
+            "crop_height_n",
+            "crop_height_d",
+            "horizontal_offset_n",
+            "horizontal_offset_d",
+            "vertical_offset_n",
+            "vertical_offset_d",
+            "colour",
+            "fields",
+            "field_detail",
+            "timecode",
+            "timecode_rate",
+            "timecode_hours",
+            "timecode_minutes",
+            "timecode_seconds",
+            "timecode_frames",
+            "timecode_drop_frame",
+            "chapters",
+            "chapter_duration_ms",
+            "track_name",
+            "bitrate_kbps",
+        ],
+    ),
+    (
+        "keyframe_motion",
+        &[
+            "source",
+            "output",
+            "keyframes",
+            "degrees",
+            "end_degrees",
+            "easing",
+            "bitrate_kbps",
+        ],
+    ),
+    (
+        "media_organizer",
+        &[
+            "source",
+            "source_path",
+            "source_folder",
+            "output",
+            "title",
+            "catalog_path",
+            "extensions",
+            "probe_content",
+            "tag_source",
+            "bitrate_kbps",
+        ],
+    ),
+    (
+        "mixer_widgets",
+        &[
+            "source",
+            "output",
+            "gain_db",
+            "pan",
+            "mute",
+            "solo",
+            "eq_bands",
+            "tracks",
+            "media",
+            "bitrate_kbps",
+        ],
+    ),
+    (
+        "motion_graphics",
+        &[
+            "source",
+            "output",
+            "title",
+            "font_size",
+            "title_x",
+            "title_y",
+            "title_color",
+            "start_frame",
+            "end_frame",
+            "template",
+            "layers",
+            "bitrate_kbps",
+        ],
+    ),
+    (
+        "multicam_sync",
+        &[
+            "source",
+            "second",
+            "output",
+            "sync_method",
+            "audio_mode",
+            "angles",
+            "cuts",
+            "max_lag",
+            "window",
+            "min_overlap",
+            "timecode_seconds",
+            "offset_seconds",
+            "bitrate_kbps",
+        ],
+    ),
+    (
+        "proxy_smartrender",
+        &[
+            "source",
+            "source_path",
+            "output",
+            "mode",
+            "proxy_path",
+            "spans",
+            "width",
+            "height",
+            "switches",
+            "initial_proxy",
+            "frame",
+            "source_rate",
+            "proxy_rate",
+            "source_den",
+            "proxy_den",
+            "bitrate_kbps",
+        ],
+    ),
+    (
+        "render_queue",
+        &[
+            "action",
+            "id",
+            "workers",
+            "bitrate_kbps",
+            "height",
+            "max_attempts",
+            "base_ms",
+            "factor",
+            "max_delay_ms",
+            "directory",
+            "settle_ms",
+            "poll_ms",
+            "retries",
+            "priority",
+            "preset",
+            "presets",
+            "ignore_suffixes",
+            "source",
+            "output",
+            "steps",
+            "persistent",
+            "ids",
+        ],
+    ),
+    (
+        "scene_transitions",
+        &[
+            "source",
+            "second",
+            "output",
+            "style",
+            "shape",
+            "duration_seconds",
+            "bitrate_kbps",
+        ],
+    ),
+    (
+        "studio_audio_mixer",
+        &[
+            "source",
+            "output",
+            "gain_db",
+            "pan",
+            "mute",
+            "solo",
+            "eq_bands",
+            "tracks",
+            "media",
+            "bitrate_kbps",
+        ],
+    ),
+    (
+        "time_remap",
+        &[
+            "source",
+            "output",
+            "speed",
+            "speed_points",
+            "refinements",
+            "search_radius",
+            "window_radius",
+            "interpolation",
+            "bitrate_kbps",
+        ],
+    ),
+    (
+        "timeline_edl",
+        &[
+            "source",
+            "source_path",
+            "output",
+            "text",
+            "fps",
+            "denominator",
+            "sources",
+            "bitrate_kbps",
+        ],
+    ),
+    (
+        "transport_srt",
+        &[
+            "action",
+            "role",
+            "bind",
+            "peer",
+            "passphrase",
+            "timeout_ms",
+            "latency_ms",
+            "mtu",
+            "window_packets",
+            "source",
+            "output",
+            "packets",
+            "count",
+        ],
+    ),
+    (
+        "video_filters",
+        &[
+            "source",
+            "output",
+            "effect",
+            "effects",
+            "amount",
+            "radius",
+            "threshold",
+            "key_color",
+            "similarity",
+            "smoothness",
+            "spill",
+            "low",
+            "high",
+            "tolerance",
+            "softness",
+            "gamma",
+            "contrast",
+            "brightness",
+            "saturation",
+            "hue",
+            "opacity",
+            "crop_x",
+            "crop_y",
+            "crop_width",
+            "crop_height",
+            "pad_left",
+            "pad_top",
+            "pad_right",
+            "pad_bottom",
+            "fill_color",
+            "mask_source",
+            "mask_mode",
+            "offset_x",
+            "offset_y",
+            "wrap",
+            "floor",
+            "ceiling",
+            "inverted",
+            "blend",
+            "bitrate_kbps",
+        ],
+    ),
+];
+
+/// The declared request fields of an operation that carries no other strict
+/// validation, or `None` when the operation validates its own fields.
+fn operation_request_fields(name: &str) -> Option<&'static [&'static str]> {
+    OPERATION_REQUEST_FIELDS
+        .iter()
+        .find(|(operation, _)| *operation == name)
+        .map(|(_, fields)| *fields)
+}
+
 /// Validate that every key in an explicit `network_delivery` or
 /// `memory_budget` request belongs to the chosen action.
 fn validate_strict_operation_fields(
@@ -1274,7 +1648,9 @@ fn validate_strict_operation_fields(
                     .to_ascii_lowercase(),
             };
             let allowed: &[&str] = match action.as_str() {
-                "scan" => &["action", "root", "directory"],
+                // The scan module reads the digest flag and the interface
+                // refresh sends it, so the engine list carries it too.
+                "scan" => &["action", "root", "directory", "digest"],
                 "report" | "recover" | "status" => &["action", "directory"],
                 "save" => &["action", "source", "destination", "file_name", "directory"],
                 other => return Err(format!("The catalog operation has no {other} action.")),
@@ -3250,6 +3626,54 @@ mod tests {
         result.expect_err("the command fails")
     }
 
+    /// Every field the operations widget declaration publishes is accepted by
+    /// the request table, so a GUI or MCP client can never declare a field the
+    /// engine then rejects. Declared `*_file` fields travel under their wire
+    /// name, and an operation that declares actions or roles must accept the
+    /// `action` or `role` key.
+    #[test]
+    fn the_operations_widget_declaration_and_the_request_table_agree() {
+        let document: Value = serde_json::from_str(include_str!(
+            "../design/widgets/widget.disc-library.operations.dzv3"
+        ))
+        .expect("the operations widget declaration parses");
+        let controls = document["controls"].as_object().expect("the controls object");
+        for (operation, fields) in OPERATION_REQUEST_FIELDS {
+            let control = controls
+                .get(*operation)
+                .unwrap_or_else(|| panic!("{operation} carries a .dzv3 control"));
+            let specs = control["fields"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{operation} declares fields"));
+            assert!(!specs.is_empty(), "{operation} declares fields");
+            for spec in specs.iter().filter_map(Value::as_str) {
+                let key = spec.split(':').next().unwrap_or(spec);
+                let wire = match key {
+                    "text_file" => "text",
+                    "template_file" => "template",
+                    "bindings_file" => "bindings",
+                    other => other,
+                };
+                assert!(
+                    fields.contains(&wire),
+                    "{operation} declares {key} but the request table rejects it"
+                );
+            }
+            if control.get("actions").is_some_and(Value::is_array) {
+                assert!(
+                    fields.contains(&"action"),
+                    "{operation} declares actions but the request table has no action key"
+                );
+            }
+            if control.get("roles").is_some_and(Value::is_array) {
+                assert!(
+                    fields.contains(&"role"),
+                    "{operation} declares roles but the request table has no role key"
+                );
+            }
+        }
+    }
+
     /// The SHA-256 of bytes as lowercase hex, computed here independently of
     /// the delivery engine.
     fn sha256_hex(bytes: &[u8]) -> String {
@@ -4865,6 +5289,10 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         crate::dazzle_scaling_widgets::validate_explicit_layout_request(&Value::Object(
             explicit.clone(),
         ))?;
+    } else if let Some(allowed) = operation_request_fields(name) {
+        // The remaining operations refuse a key no module consumes, on every
+        // surface: the interface, the command line and the served MCP.
+        reject_unknown_fields(&Value::Object(explicit.clone()), name, allowed)?;
     }
     let delivery_action = if name == "network_delivery" {
         explicit
