@@ -98,8 +98,7 @@ impl Config {
                 }
             },
             auto: next() == "true",
-            // 0.4.41 default: Eject after reading / saving is Off until saved On
-            // (settings inventory row 5; 017b249 src/queue.rs line 78).
+            // Baseline default: Eject after reading / saving is Off until saved On.
             eject: next() == "true",
             hw: next() != "false",
             detail: next() == "true",
@@ -2039,11 +2038,11 @@ mod eject_path_tests {
     }
 
     #[test]
-    fn missing_settings_keep_0_4_41_eject_default_off() {
+    fn missing_settings_keep_eject_default_off() {
         let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("eject-default");
         assert!(!dir.path.join("settings").exists());
-        assert!(!Config::load().eject, "0.4.41 default for a missing settings file is eject Off");
+        assert!(!Config::load().eject, "default for a missing settings file is eject Off");
         settings_with_eject(&dir.path, "false");
         assert!(!Config::load().eject, "an explicit saved choice is kept");
         settings_with_eject(&dir.path, "true");
@@ -2125,14 +2124,14 @@ mod eject_path_tests {
 mod settings_default_tests {
     use super::*;
 
-    /// Every persisted setting of the inventory (the 67-row 0.4.41 base plus the
+    /// Every persisted setting of the inventory (the 67-row baseline plus the
     /// upscaling and capture rows), with the default the GUI shows when the
     /// settings file or the line is missing.
-    fn assert_0_4_41_defaults(c: &Config, case: &str) {
+    fn assert_baseline_defaults(c: &Config, case: &str) {
         let mut checked = Vec::new();
         macro_rules! row {
             ($n:expr, $ok:expr) => {{
-                assert!($ok, "{case}: inventory row {} differs from the 0.4.41 default", $n);
+                assert!($ok, "{case}: inventory row {} differs from the baseline default", $n);
                 checked.push($n);
             }};
         }
@@ -2203,7 +2202,7 @@ mod settings_default_tests {
         let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("defaults-missing-file");
         assert!(!dir.path.join("settings").exists());
-        assert_0_4_41_defaults(&Config::load(), "missing settings file");
+        assert_baseline_defaults(&Config::load(), "missing settings file");
     }
 
     #[test]
@@ -2216,10 +2215,10 @@ mod settings_default_tests {
         assert_eq!(c.dest, "movies");
         let mut c2 = c.clone();
         c2.dest.clear();
-        assert_0_4_41_defaults(&c2, "missing settings lines");
+        assert_baseline_defaults(&c2, "missing settings lines");
         // Blank lines are missing values too.
         fs::write(dir.path.join("settings"), "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n").unwrap();
-        assert_0_4_41_defaults(&Config::load(), "blank settings lines");
+        assert_baseline_defaults(&Config::load(), "blank settings lines");
     }
 
     #[test]
