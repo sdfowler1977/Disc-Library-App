@@ -142,7 +142,7 @@ impl Server {
             .unwrap();
         let addr = format!("127.0.0.1:{port}");
         assert_eq!(line.trim(), format!("http://{addr}/mcp"));
-        let key = fs::read_to_string(work.file("harness-v2.key")).unwrap();
+        let key = fs::read_to_string(work.file("server.key")).unwrap();
         Self { child, addr, key }
     }
 
@@ -1039,7 +1039,7 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
         .read_line(&mut ready_line)
         .unwrap();
     assert_eq!(ready_line.trim(), format!("http://127.0.0.1:{port}/mcp"));
-    srv.key = fs::read_to_string(data_dir.join("harness-v2.key")).unwrap();
+    srv.key = fs::read_to_string(data_dir.join("server.key")).unwrap();
     srv.call("studio_set_mode", json!({"mode": "professional"}));
     srv.call("scene_new", json!({"name": "PreviewAmber", "width": 640, "height": 360}));
     srv.call(

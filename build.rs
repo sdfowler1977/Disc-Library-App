@@ -9,7 +9,7 @@ fn main() {
     // Compile Dazzle slot names and labels into the native renderer. The rest
     // of each design file is editable layout and accessibility metadata.
     let mut code = String::new();
-    for page in ["import", "review", "connections", "preview", "settings", "operations", "studio"] {
+    for page in ["import", "review", "connections", "preview", "settings", "operations", "studio", "restore"] {
         let def =
             fs::read_to_string(dir.join(format!("pages/page.disc-library.{page}.dzv3"))).unwrap();
         let line = def

@@ -1,0 +1,25 @@
+{
+  "content_digest": "sha256:578af05d6414b3f3cbc08e4bff97204bd4a6205e3019ca79935c133e5652a173",
+  "declaration_kind": "main_page",
+  "description": "The tape restoration work: the legacy intake survey, the restoration presets, tape calibration and the VHS restoration pass.",
+  "format": "dazzle.source.v3",
+  "host_contract": {
+    "caller_owned": true,
+    "document_generation": "host_owned",
+    "fallback": "cpu_semantic_baseline",
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
+    "slot_catalog": {
+      "ownership": "caller_owned",
+      "slots": ["title_action", "primary_work", "live_config", "evidence_status", "overlay_stack", "context_support", "breakaway_registry"],
+      "stable_identity_required": true
+    },
+    "surface_identity": "page.disc-library.restore"
+  },
+  "id": "page.disc-library.restore",
+  "stable_id": "7ea39f69-2f7c-47f4-81fa-186b4d0b4d5f",
+  "surface_class": "main_page",
+  "title": "Tape Restoration",
+  "web_policy": {"authorizes_web": false, "html_webview": false}
+}

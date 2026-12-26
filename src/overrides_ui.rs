@@ -74,18 +74,339 @@ impl App {
         );
     }
 
+    /// Reflects the configuration buffer into the serve controls. The
+    /// configuration is the source of truth for the MCP endpoint, private
+    /// network sharing, the port and the announcement; the agent endpoint
+    /// switches, a selected local-network binding and the scan results are
+    /// session state the configuration does not carry, so they survive the
+    /// reflection.
+    fn sync_serve_controls(&mut self) {
+        let ex = self.edit.extra.clone();
+        self.serve_controls.enabled[crate::serve_controls::Endpoint::Mcp as usize] =
+            self.edit.mcp;
+        self.serve_controls.enabled[crate::serve_controls::Endpoint::Acp as usize] =
+            self.edit.extra.serve_acp;
+        self.serve_controls.enabled[crate::serve_controls::Endpoint::A2a as usize] =
+            self.edit.extra.serve_a2a;
+        // The binding the user chose is kept across frames; only the endpoint
+        // that follows from the configuration is refreshed.
+        self.serve_controls.binding = if self.edit.share {
+            match self.serve_controls.binding {
+                crate::serve_controls::Binding::Overlay(ip) => {
+                    crate::serve_controls::Binding::Overlay(ip)
+                }
+                _ => crate::serve_controls::Binding::detect(),
+            }
+        } else {
+            match self.serve_controls.binding {
+                crate::serve_controls::Binding::Lan(ip) => {
+                    crate::serve_controls::Binding::Lan(ip)
+                }
+                _ => crate::serve_controls::Binding::Loopback,
+            }
+        };
+        self.serve_controls.port = crate::overrides::resolve_serve_port(&ex)
+            .value
+            .unwrap_or(crate::serve_controls::SERVE_PORT);
+        self.serve_controls.discovery.advertise = self.edit.advertise;
+    }
+
+    /// Binds the serve panel's pointer events: every control the module
+    /// reports gets a hit region at least as large as the pointer target the
+    /// declaration gives it, plus a non-overlapping tooltip stating what it
+    /// holds.
+    fn bind_serve_controls(
+        &mut self,
+        c: &mut Canvas,
+        serve_area: crate::preview_viewport::Rect,
+        controls: &[(crate::serve_controls::Control, crate::preview_viewport::Rect)],
+        tips: &mut Vec<(i32, i32, i32, i32, Vec<String>)>,
+        control_tips: &mut Vec<(i32, i32, i32, i32, Vec<String>)>,
+    ) {
+        let geometry = crate::serve_controls::geometry();
+        let target = geometry.pointer_target;
+        let options = self.serve_controls.binding_options();
+        let plan = self.serve_controls.listen_plan();
+        let range = crate::serve_controls::port_range();
+        let bound = match plan.address {
+            Some(ip) => ip.to_string(),
+            None => "127.0.0.1".to_owned(),
+        };
+        let port_tip = vec![
+            format!(
+                "Binds {bound}:{} between {} and {}.",
+                plan.port, range.minimum, range.maximum
+            ),
+            format!(
+                "Announce over mDNS: {}.",
+                if plan.announce { "on" } else { "off" }
+            ),
+        ];
+        let mut port_down_rect: Option<crate::preview_viewport::Rect> = None;
+        for (control, rect) in controls {
+            let key = match control {
+                crate::serve_controls::Control::Endpoint(endpoint) => {
+                    format!("adv:serve:endpoint:{}", *endpoint as usize)
+                }
+                crate::serve_controls::Control::Binding(index) => {
+                    format!("adv:serve:binding:{index}")
+                }
+                crate::serve_controls::Control::Discovery => "adv:serve:discovery".to_owned(),
+                crate::serve_controls::Control::PortDown => "adv:serve:port_down".to_owned(),
+                crate::serve_controls::Control::PortUp => "adv:serve:port_up".to_owned(),
+                crate::serve_controls::Control::Scan => "adv:serve:scan".to_owned(),
+            };
+            // A discovery-only address names the machine for discovery and is
+            // never bound, so it carries no pointer target.
+            if let crate::serve_controls::Control::Binding(index) = control {
+                if options
+                    .get(*index)
+                    .map(|option| !option.bindable())
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+            }
+            // The declaration gives every control a smallest pointer target;
+            // honouring it keeps a small switch an easy click target.
+            let w = rect.w.max(target);
+            let h = rect.h.max(target);
+            let hx = rect.x - (w - rect.w) / 2;
+            let hy = rect.y - (h - rect.h) / 2;
+            self.hit(c, hx, hy, w, h, &key);
+            match control {
+                crate::serve_controls::Control::Binding(index) => {
+                    if let Some(option) = options.get(*index) {
+                        control_tips.push((
+                            hx,
+                            hy,
+                            w,
+                            h,
+                            vec![format!("Serves from {}.", option.address())],
+                        ));
+                    }
+                }
+                crate::serve_controls::Control::PortDown => {
+                    port_down_rect = Some(*rect);
+                    control_tips.push((hx, hy, w, h, port_tip.clone()));
+                }
+                crate::serve_controls::Control::PortUp => {
+                    control_tips.push((hx, hy, w, h, port_tip.clone()));
+                }
+                _ => {}
+            }
+        }
+        // Anchor the Port row tooltip cleanly to the Port label and value
+        // field, stopping before the stepper buttons and staying strictly
+        // inside the Port row so it never bleeds into Discovery or past the
+        // right edge of the Serve panel.
+        if let Some(down) = port_down_rect {
+            let port_row_y = down.y - (geometry.row_height - geometry.stepper_height) / 2;
+            let port_tip_w = (down.x - serve_area.x - 4).max(0);
+            if port_tip_w >= target && geometry.row_height >= target {
+                tips.push((
+                    serve_area.x,
+                    port_row_y,
+                    port_tip_w,
+                    geometry.row_height,
+                    port_tip,
+                ));
+            }
+        }
+    }
+
+    /// Applies one serve control change. The changed controls are checked
+    /// before they are applied, so a refused value never reaches the
+    /// listener; an accepted one is written back into the configuration,
+    /// persisted, and handed to the running listener.
+    fn serve_change(
+        &mut self,
+        change: impl FnOnce(&mut crate::serve_controls::ServeControls) -> Result<(), String>,
+    ) {
+        let mut next = self.serve_controls.clone();
+        match change(&mut next).and_then(|()| next.validate()) {
+            Ok(()) => {
+                self.serve_controls = next;
+                self.serve_commit();
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
+    /// Writes the serve controls back into the configuration being edited,
+    /// persists it, and lets the running listener follow the switches.
+    fn serve_commit(&mut self) {
+        self.serve_controls.store(&mut self.edit);
+        self.serve_persist_and_apply();
+    }
+
+    /// Persists the current configuration buffer and applies the serve
+    /// controls to the live listener without tearing it down prematurely.
+    fn serve_persist_and_apply(&mut self) {
+        if let Err(error) = save(&home().join("settings"), &self.edit.data()) {
+            self.status = error;
+            return;
+        }
+        // The daemon settings describe the endpoints the listener serves, so
+        // they follow the switches this commit accepted.
+        let _ = self.studio_settings.set_user(
+            "daemon.mcp",
+            crate::settings_registry::SettingValue::Bool(self.edit.mcp),
+        );
+        let _ = self.studio_settings.set_user(
+            "daemon.acp",
+            crate::settings_registry::SettingValue::Bool(self.edit.extra.serve_acp),
+        );
+        let _ = self.studio_settings.set_user(
+            "daemon.a2a",
+            crate::settings_registry::SettingValue::Bool(self.edit.extra.serve_a2a),
+        );
+        let _ = self.studio_settings.set_user(
+            "daemon.share",
+            crate::settings_registry::SettingValue::Bool(self.edit.share),
+        );
+        let _ = self.studio_settings.set_user(
+            "daemon.advertise",
+            crate::settings_registry::SettingValue::Bool(self.edit.advertise),
+        );
+        let effective_port = crate::overrides::resolve_serve_port(&self.edit.extra)
+            .value
+            .unwrap_or(crate::serve_controls::SERVE_PORT);
+        let _ = self.studio_settings.set_user(
+            "daemon.serve_port",
+            crate::settings_registry::SettingValue::Int(i64::from(effective_port)),
+        );
+        if let Err(error) = crate::engine_cli::save_runtime_settings(&self.studio_settings) {
+            self.status = error;
+        }
+        self.cfg = self.edit.clone();
+        // Update the configuration held by the bridge without stopping the
+        // listener first; apply updates endpoint masks in place or rebinds
+        // only when host, port, or discovery actually changed.
+        self.mcp.set_config(&self.edit, self.tx.clone());
+        self.network = self.serve_controls.apply(&mut self.mcp);
+        self.status = format!("Serve endpoints updated. {}", self.network);
+    }
+
+    /// Handles one serve panel action.
+    fn serve_control_action(&mut self, action: &str) -> R<()> {
+        match action {
+            "endpoint:0" | "endpoint:1" | "endpoint:2" => {
+                let index = action
+                    .rsplit_once(':')
+                    .and_then(|(_, number)| number.parse().ok())
+                    .unwrap_or(0);
+                let endpoint = crate::serve_controls::Endpoint::ALL[index];
+                self.serve_change(move |controls| {
+                    controls.toggle(endpoint);
+                    if !controls.enabled.iter().any(|on| *on) {
+                        controls.set_binding(crate::serve_controls::Binding::Loopback);
+                        let _ = controls.set_discovery(false);
+                    }
+                    Ok(())
+                });
+                Ok(())
+            }
+            "discovery" => {
+                self.serve_change(|controls| {
+                    let next = !controls.discovery.advertise;
+                    if next && controls.binding.listen_address().is_none() {
+                        if let Some(ip) = crate::serve_controls::Binding::overlay() {
+                            controls.set_binding(crate::serve_controls::Binding::Overlay(ip));
+                        }
+                    }
+                    controls.set_discovery(next)?;
+                    if next && !controls.enabled.iter().any(|on| *on) {
+                        controls.enabled[crate::serve_controls::Endpoint::Mcp as usize] = true;
+                    }
+                    Ok(())
+                });
+                Ok(())
+            }
+            "port_down" => {
+                self.serve_change(|controls| controls.step_port(-1));
+                Ok(())
+            }
+            "port_up" => {
+                self.serve_change(|controls| controls.step_port(1));
+                Ok(())
+            }
+            "scan" => {
+                let tx = self.notice_tx.clone();
+                let mut controls = self.serve_controls.clone();
+                self.peer_status = "Scanning local network for serving peers…".into();
+                thread::spawn(move || {
+                    let result = match controls.scan() {
+                        Ok(peers) if peers.is_empty() => {
+                            ("No serving peers found on this network.".to_owned(), None)
+                        }
+                        Ok(peers) => (
+                            peers
+                                .iter()
+                                .map(crate::serve_controls::Peer::url)
+                                .collect::<Vec<_>>()
+                                .join("   "),
+                            None,
+                        ),
+                        Err(err) => (err, None),
+                    };
+                    let _ = tx.send(result);
+                });
+                Ok(())
+            }
+            other => {
+                if let Some(index) = other.strip_prefix("binding:") {
+                    if let Ok(index) = index.parse::<usize>() {
+                        let binding = self.serve_controls.binding_options().into_iter().nth(index);
+                        return match binding {
+                            Some(binding) => {
+                                if !binding.bindable() {
+                                    return Err(
+                                        "Local network address is discovery-only; bind This machine or Private network."
+                                            .into(),
+                                    );
+                                }
+                                self.serve_change(move |controls| {
+                                    controls.set_binding(binding);
+                                    if binding.listen_address().is_none() {
+                                        let _ = controls.set_discovery(false);
+                                    }
+                                    Ok(())
+                                });
+                                Ok(())
+                            }
+                            None => Err(format!("The binding choice {index} does not exist.")),
+                        };
+                    }
+                }
+                Err(format!("Unknown serve control action {action}."))
+            }
+        }
+    }
+
+    fn connections_advanced_height() -> i32 {
+        // Two-column Connections modal: left column = 8 provider/node rows (412px),
+        // right column = Serve panel (panel_height() + 12px frame) + 10px gap +
+        // 40px headless port/serve row. Header = 66px, bottom margin = 20px.
+        66 + (crate::serve_controls::panel_height() + 62).max(412) + 20
+    }
+
     fn draw_advanced(&mut self, c: &mut Canvas, w: i32, h: i32) {
         // The Professional panel covers the page and any dialog under it. Drop their hit regions so
         // a click on a Professional control cannot land on a hidden control registered earlier.
         self.hits.clear();
         c.panel(0, 0, w, h, 0, 0x09111c, 0x09111c);
-        let width = 760;
+        let width = if self.page == Page::Connections {
+            (w - 32).min(1080)
+        } else {
+            760
+        };
         let ht = match self.page {
             #[cfg(target_os = "linux")]
             Page::Main | Page::Settings => 790,
             #[cfg(not(target_os = "linux"))]
             Page::Main | Page::Settings => 738,
-            Page::Connections => 636,
+            Page::Connections => Self::connections_advanced_height(),
             Page::Details => 260,
             Page::Library => 430,
             _ => 320,
@@ -111,6 +432,7 @@ impl App {
         let hdir = home();
         let mut y = t + 66;
         let mut tips: Vec<(i32, i32, i32, i32, Vec<String>)> = Vec::new();
+        let mut control_tips: Vec<(i32, i32, i32, i32, Vec<String>)> = Vec::new();
 
         match self.page {
             // The Settings tab hosts the same hidden-settings panel as the main page.
@@ -271,10 +593,19 @@ impl App {
                 self.btn(c, x + s - 130, y, 130, 34, "apply", "Save & Apply", 1);
             }
             Page::Connections => {
+                // Two-column workstation layout so Providers/Node and Serve/Discovery
+                // fit cleanly inside 1280x720, 1200x750, and scaled 920x610 without
+                // clipping or scrolling.
+                let col_gap = 20;
+                let col_w = (s - col_gap) / 2;
+                let rx = x + col_w + col_gap;
+                let top_y = y;
+
+                // Left column: Providers & Node settings.
                 // Row 54: Planner runner & home
                 let r54a = crate::overrides::resolve_planner_runner(&ex);
                 self.draw_adv_row(
-                    c, x, y, s,
+                    c, x, y, col_w,
                     crate::overrides::LBL_PLANNER_RUNNER,
                     &r54a.value,
                     r54a.source.badge(),
@@ -285,7 +616,7 @@ impl App {
                 y += 52;
                 let r54b = crate::overrides::resolve_planner_home(&ex);
                 self.draw_adv_row(
-                    c, x, y, s,
+                    c, x, y, col_w,
                     crate::overrides::LBL_PLANNER_HOME,
                     &r54b.value,
                     r54b.source.badge(),
@@ -297,7 +628,7 @@ impl App {
                 // Row 55: Planner peer file
                 let r55 = crate::overrides::resolve_planner_peer(&hdir, &ex);
                 self.draw_adv_row(
-                    c, x, y, s,
+                    c, x, y, col_w,
                     crate::overrides::LBL_PLANNER_PEER,
                     if r55.value.is_empty() { "Absent (local)" } else { &r55.value },
                     r55.source.badge(),
@@ -309,7 +640,7 @@ impl App {
                 // Row 53: FFprobe path (node)
                 let r53 = crate::overrides::resolve_engine("DISC_FFPROBE", &ex);
                 self.draw_adv_row(
-                    c, x, y, s,
+                    c, x, y, col_w,
                     crate::overrides::LBL_MEDIA_PROBE,
                     &r53.value,
                     r53.source.badge(),
@@ -321,7 +652,7 @@ impl App {
                 // Row 63: Node home / weights / bind IP / advertise
                 let r63h = crate::overrides::resolve_node_home(&ex);
                 self.draw_adv_row(
-                    c, x, y, s,
+                    c, x, y, col_w,
                     crate::overrides::LBL_NODE_HOME,
                     &r63h.value,
                     r63h.source.badge(),
@@ -332,7 +663,7 @@ impl App {
                 y += 52;
                 let r63w = crate::overrides::resolve_node_weights(&ex);
                 self.draw_adv_row(
-                    c, x, y, s,
+                    c, x, y, col_w,
                     crate::overrides::LBL_NODE_WEIGHTS,
                     &r63w.value,
                     r63w.source.badge(),
@@ -343,7 +674,7 @@ impl App {
                 y += 52;
                 let r63i = crate::overrides::resolve_node_ip(&ex);
                 self.draw_adv_row(
-                    c, x, y, s,
+                    c, x, y, col_w,
                     crate::overrides::LBL_NODE_IP,
                     if r63i.value.is_empty() { "Loopback" } else { &r63i.value },
                     r63i.source.badge(),
@@ -354,7 +685,7 @@ impl App {
                 y += 52;
                 let r63a = crate::overrides::resolve_node_advertise(&ex);
                 self.draw_adv_toggle_row(
-                    c, x, y, s,
+                    c, x, y, col_w,
                     crate::overrides::LBL_NODE_ADVERTISE,
                     r63a.value,
                     r63a.source.badge(),
@@ -363,22 +694,41 @@ impl App {
                 &mut tips,
                 );
                 y += 48;
-                // Row 64: Headless MCP server port
+                c.txt(
+                    x,
+                    y + 4,
+                    col_w,
+                    "Serve changes apply immediately. Click Apply on Connections for node overrides.",
+                    11,
+                    false,
+                    SOFT,
+                );
+
+                // Right column: Serve endpoints, reachability, discovery and port.
+                // The module that owns the controls paints them from the serve
+                // declaration; the page binds the pointer events and commits the
+                // result to the configuration and the listener.
+                self.sync_serve_controls();
+                let serve_h = crate::serve_controls::panel_height();
+                let serve_area = crate::preview_viewport::Rect::new(
+                    rx + 8,
+                    top_y + 6,
+                    col_w - 16,
+                    serve_h,
+                );
+                c.panel(rx, top_y, col_w, serve_h + 12, 8, FIELD, LINE);
+                let live_addresses = self.mcp.addresses();
+                let controls = self.serve_controls.draw(c, serve_area, &live_addresses);
+                self.bind_serve_controls(c, serve_area, &controls, &mut tips, &mut control_tips);
+                let ry2 = top_y + serve_h + 12 + 10;
+                // Row 64b: Port provenance, auto port and the headless server.
                 let r64 = crate::overrides::resolve_serve_port(&ex);
                 let port_txt = r64.value.map(|p| p.to_string()).unwrap_or_else(|| "Auto (18767)".into());
-                c.panel(x, y, s, 46, 8, FIELD, if r64.is_overridden() { AMBER } else { LINE });
-                tips.push((x, y, s - 258, 46, crate::overrides::tooltip_lines("DISC_SERVE_PORT, --serve [port]", &r64.source)));
-                c.txt(x + 12, y + 6, s - 280, crate::overrides::LBL_SERVE_PORT, 13, true, WHITE);
-                if let Some(b) = r64.source.badge() {
-                    c.txt(x + 12, y + 25, 130, &port_txt, 12, false, SOFT);
-                    c.txt(x + 150, y + 25, 220, &b, 12, true, AMBER);
-                } else {
-                    c.txt(x + 12, y + 25, 260, &port_txt, 12, false, CYAN);
-                }
-                self.btn(c, x + s - 250, y + 7, 42, 32, "adv:serve_port_dec", "-", 0);
-                self.btn(c, x + s - 202, y + 7, 42, 32, "adv:serve_port_inc", "+", 0);
-                self.btn(c, x + s - 154, y + 7, 62, 32, "adv:serve_port_auto", "Auto", 0);
-                self.btn(c, x + s - 86, y + 7, 78, 32, "adv:serve_start", if self.serve.is_some() { "Stop" } else { "Serve" }, if self.serve.is_some() { 2 } else { 1 });
+                c.panel(rx, ry2, col_w, 40, 8, FIELD, if r64.is_overridden() { AMBER } else { LINE });
+                tips.push((rx, ry2, col_w - 162, 40, crate::overrides::tooltip_lines("DISC_SERVE_PORT, --serve [port]", &r64.source)));
+                c.txt(rx + 12, ry2 + 11, col_w - 178, &format!("{}  {}", crate::overrides::LBL_SERVE_PORT, port_txt), 12, false, if r64.is_overridden() { AMBER } else { CYAN });
+                self.btn(c, rx + col_w - 154, ry2 + 5, 62, 30, "adv:serve_port_auto", "Auto", 0);
+                self.btn(c, rx + col_w - 86, ry2 + 5, 78, 30, "adv:serve_start", if self.serve.is_some() { "Stop" } else { "Serve" }, if self.serve.is_some() { 2 } else { 1 });
             }
             Page::Details => {
                 // Row 60: Scene search service peer
@@ -449,16 +799,24 @@ impl App {
             }
             _ => {}
         }
-        self.draw_adv_tooltip(c, w, h, &tips);
+        self.draw_adv_tooltip(c, w, h, &tips, &control_tips);
     }
 
-    fn draw_adv_tooltip(&mut self, c: &mut Canvas, w: i32, h: i32, tips: &[(i32, i32, i32, i32, Vec<String>)]) {
+    fn draw_adv_tooltip(
+        &mut self,
+        c: &mut Canvas,
+        w: i32,
+        h: i32,
+        tips: &[(i32, i32, i32, i32, Vec<String>)],
+        control_tips: &[(i32, i32, i32, i32, Vec<String>)],
+    ) {
         for (tx, ty, tw, th, _) in tips {
             self.hit(c, *tx, *ty, *tw, *th, "adv:tip");
         }
         let (hx, hy) = self.hover;
         let Some((_, ry, _, rh, lines)) = tips
             .iter()
+            .chain(control_tips.iter())
             .find(|(tx, ty, tw, th, _)| hx >= *tx && hx < tx + tw && hy >= *ty && hy < ty + th)
         else {
             return;
@@ -609,6 +967,9 @@ impl App {
             self.status = "Picture accelerator selected. Press Apply to save.".into();
             return Some(Ok(()));
         }
+        if let Some(action) = key.strip_prefix("adv:serve:") {
+            return Some(self.serve_control_action(action));
+        }
         match key {
             "adv:tip" => Some(Ok(())),
             "adv:open" => {
@@ -747,18 +1108,22 @@ impl App {
                 self.edit.extra.node_advertise = !self.edit.extra.node_advertise;
                 Some(Ok(()))
             }
-            "adv:serve_port_dec" => {
-                let p = self.edit.extra.serve_port.unwrap_or(18767).saturating_sub(1).max(1024);
-                self.edit.extra.serve_port = Some(p);
-                Some(Ok(()))
-            }
-            "adv:serve_port_inc" => {
-                let p = self.edit.extra.serve_port.unwrap_or(18767).saturating_add(1);
-                self.edit.extra.serve_port = Some(p);
-                Some(Ok(()))
-            }
             "adv:serve_port_auto" => {
-                self.edit.extra.serve_port = None;
+                let mut preview_extra = self.edit.extra.clone();
+                preview_extra.serve_port = None;
+                let effective = crate::overrides::resolve_serve_port(&preview_extra)
+                    .value
+                    .unwrap_or(crate::serve_controls::SERVE_PORT);
+                let mut next = self.serve_controls.clone();
+                match next.set_port(effective).and_then(|()| next.validate()) {
+                    Ok(()) => {
+                        self.serve_controls = next;
+                        self.serve_controls.store(&mut self.edit);
+                        self.edit.extra.serve_port = None;
+                        self.serve_persist_and_apply();
+                    }
+                    Err(error) => self.status = error,
+                }
                 Some(Ok(()))
             }
             "adv:serve_start" => {

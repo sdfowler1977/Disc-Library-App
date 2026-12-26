@@ -9,6 +9,7 @@ pub mod encode_settings;
 pub mod dvd_css_io;
 pub mod fs;
 pub mod pipewire_audio;
+pub mod optical_burn;
 pub mod signal;
 pub mod stop_signal;
 pub mod tls_http;
