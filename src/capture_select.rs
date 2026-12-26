@@ -16,7 +16,7 @@
 //! through the shared `studio.json` settings registry under the command-line,
 //! environment, configuration and GUI precedence the product holds.
 
-use crate::capture_monitor_picker as picker;
+use crate::monitor_picker as picker;
 use crate::disc::R;
 use crate::screen_capture::basic::display_bounds_are_physical;
 use crate::screen_capture::config::MonitorFocus;
@@ -1198,6 +1198,21 @@ pub fn write_capture_output(path: &Path, frame: &GrabbedFrame, screen: &str) -> 
     Ok(format.name())
 }
 
+pub(crate) fn jpeg_basis() -> [[f64; 8]; 8] {
+    let mut cos = [[0.0f64; 8]; 8];
+    for u in 0..8 {
+        let alpha = if u == 0 {
+            (1.0f64 / 8.0).sqrt()
+        } else {
+            0.5
+        };
+        for x in 0..8 {
+            cos[u][x] = alpha * (((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI) / 16.0).cos();
+        }
+    }
+    cos
+}
+
 /// Encode top-down BGRA as a genuine 24-bit uncompressed Windows BMP.
 fn encode_bmp(frame: &GrabbedFrame) -> Vec<u8> {
     let w = frame.width as usize;
@@ -1288,7 +1303,7 @@ fn write_single_frame_mp4(path: &Path, frame: &GrabbedFrame) -> R<()> {
 // Genuine baseline YCbCr 4:4:4 JPEG encoder (ISO/IEC 10918-1 Annex K)
 // ---------------------------------------------------------------------------
 
-const JPEG_ZIGZAG: [usize; 64] = [
+pub(crate) const JPEG_ZIGZAG: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
     20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58,
     59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
@@ -1488,7 +1503,7 @@ fn encode_jpeg_block(
 }
 
 /// Encode top-down BGRA as a genuine baseline YCbCr 4:4:4 JFIF JPEG.
-fn encode_jpeg(frame: &GrabbedFrame) -> Vec<u8> {
+pub(crate) fn encode_jpeg(frame: &GrabbedFrame) -> Vec<u8> {
     let w = frame.width as usize;
     let h = frame.height as usize;
     let q_lum = scaled_quant_zigzag(&JPEG_STD_LUM_QUANT, 90);
@@ -1498,18 +1513,7 @@ fn encode_jpeg(frame: &GrabbedFrame) -> Vec<u8> {
     let ac_lum = build_huffman_codes(&JPEG_AC_LUM_BITS, &JPEG_AC_LUM_VALS);
     let ac_chr = build_huffman_codes(&JPEG_AC_CHR_BITS, &JPEG_AC_CHR_VALS);
 
-    let mut cos = [[0.0f64; 8]; 8];
-    for u in 0..8 {
-        let alpha = if u == 0 {
-            (1.0f64 / 8.0).sqrt()
-        } else {
-            0.5
-        };
-        for x in 0..8 {
-            cos[u][x] = alpha * (((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI) / 16.0).cos();
-        }
-    }
-
+    let cos = jpeg_basis();
     let mut out = Vec::with_capacity((w * h).max(1024));
     // SOI
     out.extend_from_slice(&[0xFF, 0xD8]);

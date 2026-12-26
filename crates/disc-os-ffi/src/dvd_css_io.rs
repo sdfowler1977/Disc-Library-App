@@ -46,7 +46,6 @@ mod imp {
             flags: u32,
             tmpl: Handle,
         ) -> Handle;
-        fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
         fn DeviceIoControl(
             h: Handle,
             code: u32,
@@ -67,6 +66,7 @@ mod imp {
         ) -> i32;
         fn GetFileSizeEx(h: Handle, size: *mut i64) -> i32;
     }
+    use crate::win_kernel::CloseHandle;
 
     fn wide(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()

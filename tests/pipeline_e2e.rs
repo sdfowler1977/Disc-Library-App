@@ -90,6 +90,8 @@ mod media_pipeline {
     pub mod containers;
     #[path = "../../src/media_pipeline/deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "../../src/media_pipeline/ffv1.rs"]
+    pub mod ffv1;
     #[path = "../../src/media_pipeline/h264.rs"]
     pub mod h264;
     #[path = "../../src/media_pipeline/h264_cabac.rs"]
@@ -98,6 +100,8 @@ mod media_pipeline {
     mod h264_deblock;
     #[path = "../../src/media_pipeline/legacy.rs"]
     pub mod legacy;
+    #[path = "../../src/media_pipeline/prores.rs"]
+    pub mod prores;
     #[path = "../../src/media_pipeline/metadata.rs"]
     pub mod metadata;
     #[path = "../../src/media_pipeline/mkv.rs"]
@@ -171,19 +175,9 @@ use mp4::{AudioTrackSpec, Mp4Writer};
 use mpeg2::Mpeg2Reader;
 use ps::{EsKind, PsDemuxer};
 
-/// The active media-pipeline memory policy matching the shared R16 resource mode.
-pub fn active_memory_policy() -> MemoryPolicy {
-    match crate::memory_budget::shared_policy().mode {
-        crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
-        crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
-        crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
-    }
-}
-
-/// Discover the host compute topology under the active R16 resource mode.
-pub fn active_topology(accelerators_enabled: bool) -> ComputeTopology {
-    ComputeTopology::discover(active_memory_policy(), accelerators_enabled)
-}
+#[path = "../../src/media_pipeline/topology.rs"]
+mod topology;
+pub use topology::{active_memory_policy, active_topology};
 
 type R<T> = Result<T, String>;
 
@@ -3437,7 +3431,7 @@ mod active_topology_tests {
         assert_eq!(std_topo.memory.policy, MemoryPolicy::Standard);
         assert_eq!(
             std_topo.memory.resident_ceiling_bytes,
-            std_topo.memory.total_system_bytes / 2
+            crate::memory_budget::shared_system_policy().system_ceiling()
         );
 
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Performance));
@@ -3445,7 +3439,7 @@ mod active_topology_tests {
         assert_eq!(perf_topo.memory.policy, MemoryPolicy::Performance);
         assert_eq!(
             perf_topo.memory.resident_ceiling_bytes,
-            perf_topo.memory.total_system_bytes.saturating_mul(9) / 10
+            crate::memory_budget::shared_system_policy().system_ceiling()
         );
 
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Yolo));
@@ -3584,13 +3578,19 @@ mod planner {
 /// The one crate reference the capture tree consumes.
 mod queue {
     pub fn home() -> std::path::PathBuf {
-        std::env::temp_dir().join("disc-library-sota-e2e-capture-data")
+        std::env::var_os("DISC_LIBRARY_DATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("disc-library-sota-e2e-capture-data"))
     }
 }
 
+#[cfg(windows)]
+#[path = "../src/queue_device.rs"]
+mod queue_device;
+
 pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 #[cfg(windows)]
-pub use disc_library::{capture_monitor_picker, streaming_outputs, transport_srt};
+pub use disc_library::{monitor_picker, streaming_outputs, transport_srt};
 
 #[cfg(windows)]
 #[path = "../src/stream.rs"]
@@ -3642,6 +3642,20 @@ mod engine_cli {
                 .map_err(|e| e.to_string())
         } else {
             Ok(disc_library::settings_registry::SettingsRegistry::new())
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn settings_command(args: &[String]) -> Result<String, String> {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .args(args)
+            .env("DISC_LIBRARY_DATA", crate::queue::home())
+            .output()
+            .map_err(|error| error.to_string())?;
+        if output.status.success() {
+            String::from_utf8(output.stdout).map_err(|error| error.to_string())
+        } else {
+            Err(String::from_utf8_lossy(&output.stderr).into_owned())
         }
     }
 
@@ -3904,7 +3918,13 @@ fn os_accelerator(kind: Kind, preference: ComputePreference, compute: bool, devi
         vendor_id: 0,
         device_id: 0,
         device_bytes,
+        available_bytes: 0,
         shared_bytes: 0,
+        dispatch_identity: None,
+        headroom_bytes: None,
+        backing: disc_os_ffi::accel::MemoryBacking::Device,
+        vector_bytes: 0,
+        workgroup: (0, 0, 0),
         unified: false,
         compute,
         preference,
@@ -4943,13 +4963,15 @@ fn npu_scheduler_routes_deterministically_and_relocates() {
     assert_eq!(relocation.cause, RelocationCause::ExecutionFailed);
 
     // A budget that cannot hold one sample leaves no eligible engine, and
-    // every engine says why it was passed over.
+    // every engine says why it was passed over. The unmeasured pool
+    // aggregate stands aside for the device's own measured memory, so the
+    // device is made too small to hold a sample as well.
     let tiny = BudgetPolicy::new(
         ResourceMode::Standard,
         MemoryCapacity::new(64, 32, 0, 0, false),
     );
     let tight = ComputeRouter::new(
-        vec![DeviceProfile::accelerator(NpuEngine::HexagonNpu, FORMAT_INT8, 8u64 << 30, false)],
+        vec![DeviceProfile::accelerator(NpuEngine::HexagonNpu, FORMAT_INT8, 64, false)],
         tiny,
     );
     match tight.route(&quantized) {
@@ -5031,7 +5053,7 @@ fn npu_scheduler_maps_the_operating_systems_adapters() {
     // the graphics-compute path, and one that is not exposed for compute
     // work makes no engine.
     assert_eq!(engine_for(&npu), Some(NpuEngine::HexagonNpu));
-    assert_eq!(engine_for(&gpu), Some(NpuEngine::Vulkan));
+    assert_eq!(engine_for(&gpu), Some(NpuEngine::Graphics));
     assert_eq!(engine_for(&idle), None);
 
     // The router over the operating system report routes the quantized job
@@ -5040,7 +5062,7 @@ fn npu_scheduler_maps_the_operating_systems_adapters() {
     let half = router
         .route(&compute_request(int8_spec(8, 6, 0.5), fp16_spec(8, 6)))
         .expect("routes");
-    assert_eq!(half.engine, NpuEngine::Vulkan);
+    assert_eq!(half.engine, NpuEngine::Graphics);
     let quantized = router
         .route(&compute_request(int8_spec(8, 6, 0.5), int8_spec(8, 6, 0.25)))
         .expect("routes");

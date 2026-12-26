@@ -1038,7 +1038,13 @@ impl Mp4Writer {
         let vmhd = full_box(b"vmhd", 0, 1, &[0u8; 8]);
         let dinf = write_dinf();
 
-        let cfg_box = box_wrap(&self.video_config_fourcc, &self.avcc_record);
+        // Intra-frame 4:2:2 samples carry their own frame headers, with no
+        // decoder configuration atom in the visual sample entry.
+        let cfg_box = if matches!(&self.video_fourcc, b"apch" | b"apcn" | b"apcs" | b"apco") {
+            Vec::new()
+        } else {
+            box_wrap(&self.video_config_fourcc, &self.avcc_record)
+        };
         let mut vis_body = Vec::with_capacity(78 + cfg_box.len());
         vis_body.extend_from_slice(&[0u8; 6]);
         vis_body.extend_from_slice(&1u16.to_be_bytes());
@@ -1516,7 +1522,7 @@ impl Drop for Mp4Writer {
     }
 }
 
-fn open_unique_scratch_file(target: &Path, part: &str) -> R<(PathBuf, File)> {
+pub fn open_unique_scratch_file(target: &Path, part: &str) -> R<(PathBuf, File)> {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};

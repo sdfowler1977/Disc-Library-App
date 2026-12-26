@@ -91,8 +91,13 @@ pub const NETWORK_DELIVERY_COMMANDS: [(&str, &str); 2] = [
 pub fn drive_health_declaration() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        crate::design_widgets::parse(DRIVE_HEALTH_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
-            .unwrap_or_else(|error| panic!("the drive health declaration is unreadable: {error}"))
+        crate::design_widgets::parse_runtime(
+            DRIVE_HEALTH_SOURCE,
+            &WIDGET,
+            WIDGET_CATALOG,
+            "widget",
+        )
+        .unwrap_or_else(|error| panic!("the drive health declaration is unreadable: {error}"))
     })
 }
 
@@ -103,7 +108,7 @@ pub fn drive_health_declaration() -> &'static Declaration {
 pub fn network_delivery_declaration() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        crate::design_widgets::parse(
+        crate::design_widgets::parse_runtime(
             NETWORK_DELIVERY_SOURCE,
             &WIDGET,
             WIDGET_CATALOG,

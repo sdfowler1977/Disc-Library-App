@@ -1372,10 +1372,20 @@ fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Ve
                 found.push(disc_os_ffi::accel::Accelerator {
                     compute: dev.kind == disc_os_ffi::accel::Kind::Gpu,
                     device: dev,
+                    dispatch_identity: None,
                     vendor_id: 0,
                     device_id: 0,
                     device_bytes: 0,
+                    available_bytes: 0,
+                    headroom_bytes: None,
+                    backing: if unified {
+                        disc_os_ffi::accel::MemoryBacking::System
+                    } else {
+                        disc_os_ffi::accel::MemoryBacking::Unknown
+                    },
                     shared_bytes: 0,
+                    vector_bytes: 0,
+                    workgroup: (0, 0, 0),
                     unified,
                     preference: disc_os_ffi::accel::ComputePreference::Unspecified,
                     ml: None,
@@ -1394,6 +1404,9 @@ fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Ve
                     if found.iter().any(|existing| existing.device.name == d.name) {
                         continue;
                     }
+                    let device_bytes = d.dedicated_bytes.unwrap_or(0);
+                    let is_unified = unified || device_bytes == 0;
+                    let dispatch_identity = (!d.id.is_empty()).then(|| d.id.clone());
                     found.push(disc_os_ffi::accel::Accelerator {
                         compute: kind == disc_os_ffi::accel::Kind::Gpu,
                         device: disc_os_ffi::accel::Device {
@@ -1401,11 +1414,21 @@ fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Ve
                             name: d.name,
                             path: d.id,
                         },
+                        dispatch_identity,
                         vendor_id: 0,
                         device_id: 0,
-                        device_bytes: d.dedicated_bytes.unwrap_or(0),
+                        device_bytes,
+                        available_bytes: 0,
+                        headroom_bytes: None,
+                        backing: if is_unified {
+                            disc_os_ffi::accel::MemoryBacking::System
+                        } else {
+                            disc_os_ffi::accel::MemoryBacking::Device
+                        },
                         shared_bytes: d.shared_bytes.unwrap_or(0),
-                        unified: unified || d.dedicated_bytes.unwrap_or(0) == 0,
+                        vector_bytes: 0,
+                        workgroup: (0, 0, 0),
+                        unified: is_unified,
                         preference: disc_os_ffi::accel::ComputePreference::HighPerformance,
                         ml: None,
                     });
@@ -1921,6 +1944,8 @@ fn resample_rgba16(
                 let full_probe = disc_os_ffi::compute::probe();
                 for d in full_probe.devices {
                     if d.backend == "npu" {
+                        let device_bytes = d.dedicated_bytes.unwrap_or(0);
+                        let is_unified = cfg!(target_arch = "aarch64") || device_bytes == 0;
                         let accel = disc_os_ffi::accel::Accelerator {
                             compute: true,
                             device: disc_os_ffi::accel::Device {
@@ -1928,12 +1953,21 @@ fn resample_rgba16(
                                 name: d.name.clone(),
                                 path: d.id.clone(),
                             },
+                            dispatch_identity: (!d.id.is_empty()).then(|| d.id.clone()),
                             vendor_id: 0,
                             device_id: 0,
-                            device_bytes: d.dedicated_bytes.unwrap_or(0),
+                            device_bytes,
+                            available_bytes: 0,
+                            headroom_bytes: None,
+                            backing: if is_unified {
+                                disc_os_ffi::accel::MemoryBacking::System
+                            } else {
+                                disc_os_ffi::accel::MemoryBacking::Device
+                            },
                             shared_bytes: d.shared_bytes.unwrap_or(0),
-                            unified: cfg!(target_arch = "aarch64")
-                                || d.dedicated_bytes.unwrap_or(0) == 0,
+                            vector_bytes: 0,
+                            workgroup: (0, 0, 0),
+                            unified: is_unified,
                             preference: disc_os_ffi::accel::ComputePreference::HighPerformance,
                             ml: None,
                         };

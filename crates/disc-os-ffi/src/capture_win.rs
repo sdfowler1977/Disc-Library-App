@@ -265,10 +265,10 @@ extern "system" {
     fn CreateEventW(attrs: P, manual_reset: i32, initial_state: i32, name: *const u16) -> P;
     fn SetEvent(event: P) -> i32;
     fn WaitForSingleObject(handle: P, millis: u32) -> u32;
-    fn CloseHandle(handle: P) -> i32;
     fn LoadLibraryExW(name: *const u16, file: P, flags: u32) -> P;
     fn GetProcAddress(module: P, name: *const u8) -> P;
 }
+use crate::win_kernel::CloseHandle;
 #[link(name = "user32")]
 extern "system" {
     fn GetSystemMetrics(i: i32) -> i32;
@@ -2201,6 +2201,8 @@ impl Mp4SinkWriter {
         let modes = match settings.rate_control {
             EncodeRateControl::ConstantBitrate => RC_CONSTANT,
             EncodeRateControl::VariableBitrate
+            | EncodeRateControl::VariableBitrate2Pass
+            | EncodeRateControl::ConstantRateFactor
             | EncodeRateControl::ConstantQuantizer
             | EncodeRateControl::Lossless => RC_VARIABLE,
         };

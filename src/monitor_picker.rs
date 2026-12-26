@@ -926,7 +926,21 @@ fn shipped_declaration(
     read(DECLARATION)
 }
 
-/// Validate one declaration document against the product contract.
+/// Load the embedded capture monitor picker declaration for live runtime UI
+/// construction without gating on a non-safety `content_digest` hash or
+/// working-directory files.
+pub fn load_runtime_declaration() -> Result<Declaration, BindingError> {
+    validate_source_runtime(DECLARATION)
+}
+
+/// Validate one declaration document structurally for live runtime surface
+/// construction without gating on a non-safety `content_digest` hash.
+pub fn validate_source_runtime(source: &str) -> Result<Declaration, BindingError> {
+    read_source(source, false)
+}
+
+/// Validate one declaration document against the product contract, including
+/// its authoring `content_digest` bookkeeping hash.
 pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
     read_source(source, true)
 }
