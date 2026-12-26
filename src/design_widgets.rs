@@ -316,13 +316,36 @@ pub fn serve() -> &'static Declaration {
     })
 }
 
-/// Read the layout the renderer consumes without requiring authoring metadata.
+/// Read the layout the renderer consumes without requiring authoring metadata
+/// or a non-safety `content_digest` bookkeeping hash.
 pub fn read_declaration(
     source: &str,
     catalog: &[CatalogSlot],
     catalog_name: &str,
     surface_class: &str,
 ) -> Result<Declaration, String> {
+    let (declaration, _object) =
+        parse_structural(source, catalog, catalog_name, surface_class)?;
+    Ok(declaration)
+}
+
+/// Read one declaration for runtime surface construction without blocking
+/// production execution on a non-safety `content_digest` bookkeeping hash.
+pub fn parse_runtime(
+    source: &str,
+    catalog: &[CatalogSlot],
+    catalog_name: &str,
+    surface_class: &str,
+) -> Result<Declaration, String> {
+    read_declaration(source, catalog, catalog_name, surface_class)
+}
+
+fn parse_structural(
+    source: &str,
+    catalog: &[CatalogSlot],
+    catalog_name: &str,
+    surface_class: &str,
+) -> Result<(Declaration, Value), String> {
     let value: Value = serde_json::from_str(source)
         .map_err(|error| format!("the declaration is not JSON: {error}"))?;
     if !value.is_object() {
@@ -372,18 +395,19 @@ pub fn read_declaration(
         labels,
     };
     check_bounds(&declaration)?;
-    Ok(declaration)
+    Ok((declaration, value))
 }
 
-/// Validate the complete authoring document independently of rendering.
+/// Validate the complete authoring document independently of rendering,
+/// including labels, acceptance scenarios, and its `content_digest` hash.
 pub fn parse(
     source: &str,
     catalog: &[CatalogSlot],
     catalog_name: &str,
     surface_class: &str,
 ) -> Result<Declaration, String> {
-    let mut declaration = read_declaration(source, catalog, catalog_name, surface_class)?;
-    let object: Value = serde_json::from_str(source).map_err(|e| e.to_string())?;
+    let (mut declaration, object) =
+        parse_structural(source, catalog, catalog_name, surface_class)?;
     let id = &declaration.id;
     let labels = &mut declaration.labels;
     for scenario in object

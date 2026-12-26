@@ -10,6 +10,69 @@
 
 use std::f64::consts::PI;
 
+/// Verify that `working_bytes + resident_bytes` fits within the active R16
+/// resident system-memory ceiling before allocating decoded mezzanine buffers.
+///
+/// Standard and Performance modes reject oversized frames locally before
+/// allocating; YOLO mode lifts software caps while every buffer allocation
+/// still uses fallible `try_reserve_exact` for truthful OOM recovery.
+fn check_decode_budget(
+    working_bytes: usize,
+    resident_bytes: usize,
+    codec: &str,
+) -> Result<(), String> {
+    let needed = working_bytes
+        .checked_add(resident_bytes)
+        .ok_or_else(|| format!("{codec} decode working memory calculation overflow"))?;
+    let budget = crate::memory_budget::shared_status();
+    if !budget.mode.is_yolo() && needed as u64 > budget.headroom_system {
+        return Err(format!(
+            "{codec} decode needs {needed} bytes of working memory, exceeding the available memory budget ({} mode, headroom {} bytes)",
+            budget.mode.label(),
+            budget.headroom_system
+        ));
+    }
+    Ok(())
+}
+
+fn try_alloc_vec<T: Clone>(len: usize, value: T, label: &str) -> Result<Vec<T>, String> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|e| format!("Cannot allocate {label} ({len} elements): {e}"))?;
+    buf.resize(len, value);
+    Ok(buf)
+}
+
+fn yuv10_working_memory_bytes(
+    pixels: usize,
+    chroma_pixels: usize,
+    has_alpha: bool,
+) -> Result<usize, String> {
+    let y_bytes = pixels
+        .checked_mul(std::mem::size_of::<f64>())
+        .ok_or("Mezzanine luma plane size overflow")?;
+    let uv_bytes = chroma_pixels
+        .checked_mul(2)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<f64>()))
+        .ok_or("Mezzanine chroma plane size overflow")?;
+    let alpha_bytes = if has_alpha {
+        pixels
+            .checked_mul(std::mem::size_of::<u16>())
+            .ok_or("Mezzanine alpha plane size overflow")?
+    } else {
+        0
+    };
+    let rgba16_bytes = pixels
+        .checked_mul(4)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<u16>()))
+        .ok_or("Mezzanine RGBA16 buffer size overflow")?;
+    y_bytes
+        .checked_add(uv_bytes)
+        .and_then(|n| n.checked_add(alpha_bytes))
+        .and_then(|n| n.checked_add(rgba16_bytes))
+        .ok_or_else(|| "Mezzanine decoded working memory overflow".to_owned())
+}
+
 /// Decoded mezzanine frame in full 16-bit RGBA precision with preserved color metadata.
 #[derive(Clone, Debug)]
 pub struct DecodedMezzanineFrame {
@@ -539,7 +602,7 @@ fn decode_prores_plane_blocks(
     num_blocks: usize,
     scan: &[usize; 64],
 ) -> Result<Vec<[i32; 64]>, String> {
-    let mut blocks = vec![[0i32; 64]; num_blocks];
+    let mut blocks = try_alloc_vec(num_blocks, [0i32; 64], "mezzanine DCT block buffer")?;
     if num_blocks == 0 || data.is_empty() {
         return Ok(blocks);
     }
@@ -949,8 +1012,19 @@ fn encode_prores_planes_10bit(
     Ok(out)
 }
 
-/// Decode one SMPTE RDD 36 Apple ProRes 422 / 4444 frame into full 16-bit RGBA.
+/// Decode one SMPTE RDD 36 Apple ProRes 422 / 4444 frame into full 16-bit RGBA,
+/// enforcing the active R16 resident memory budget before allocating planes.
 pub fn decode_prores_frame(bytes: &[u8]) -> Result<DecodedMezzanineFrame, String> {
+    decode_prores_frame_within_budget(bytes, 0)
+}
+
+/// Decode one SMPTE RDD 36 Apple ProRes 422 / 4444 frame into full 16-bit RGBA
+/// while accounting for `resident_bytes` already held by the caller against the
+/// active R16 Standard/Performance/YOLO memory budget.
+pub fn decode_prores_frame_within_budget(
+    bytes: &[u8],
+    resident_bytes: usize,
+) -> Result<DecodedMezzanineFrame, String> {
     if bytes.len() < 28 || &bytes[4..8] != b"icpf" {
         return Err("Invalid ProRes frame: missing 'icpf' atom header".into());
     }
@@ -1004,7 +1078,12 @@ pub fn decode_prores_frame(bytes: &[u8]) -> Result<DecodedMezzanineFrame, String
     let log2_slice_w = (bytes[pic_start + 7] >> 4) & 0x0F;
     let max_slice_mbs = 1usize << log2_slice_w.min(4);
     let table_start = pic_start + pic_hdr_size;
-    let table_end = table_start + total_slices * 2;
+    let table_bytes = total_slices
+        .checked_mul(2)
+        .ok_or("ProRes slice size table overflow")?;
+    let table_end = table_start
+        .checked_add(table_bytes)
+        .ok_or("ProRes slice size table offset overflow")?;
     if table_end > frame_size {
         return Err("Truncated ProRes slice size table".into());
     }
@@ -1012,11 +1091,15 @@ pub fn decode_prores_frame(bytes: &[u8]) -> Result<DecodedMezzanineFrame, String
     let mb_w = width.div_ceil(16);
     let mb_h = height.div_ceil(16);
     let chroma_w = if is_444 { width } else { width.div_ceil(2) };
-    let mut y10 = vec![512.0f64; width * height];
-    let mut u10 = vec![512.0f64; chroma_w * height];
-    let mut v10 = vec![512.0f64; chroma_w * height];
     let has_alpha = alpha_type == 1 || alpha_type == 2;
-    let mut alpha16 = vec![65_535u16; width * height];
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("ProRes frame dimensions overflow")?;
+    let chroma_pixels = chroma_w
+        .checked_mul(height)
+        .ok_or("ProRes chroma dimensions overflow")?;
+    let working_bytes = yuv10_working_memory_bytes(pixels, chroma_pixels, has_alpha)?;
+    check_decode_budget(working_bytes, resident_bytes, "ProRes")?;
 
     let mut slice_widths = Vec::new();
     let mut x_mb = 0usize;
@@ -1029,6 +1112,45 @@ pub fn decode_prores_frame(bytes: &[u8]) -> Result<DecodedMezzanineFrame, String
         slice_widths.push((x_mb, sw));
         x_mb += sw;
     }
+
+    let min_rows = if interlaced {
+        height.div_ceil(2).div_ceil(16)
+    } else {
+        mb_h
+    };
+    let expected_min_slices = min_rows
+        .checked_mul(slice_widths.len())
+        .ok_or("ProRes slice grid overflow")?;
+    if total_slices == 0 || total_slices < expected_min_slices {
+        return Err(format!(
+            "ProRes frame declares {total_slices} slices, fewer than the {expected_min_slices} required for {width}x{height}"
+        ));
+    }
+    let mut slice_payload_sum = 0usize;
+    for i in 0..total_slices {
+        let s_len = u16::from_be_bytes([
+            bytes[table_start + i * 2],
+            bytes[table_start + i * 2 + 1],
+        ]) as usize;
+        slice_payload_sum = slice_payload_sum
+            .checked_add(s_len)
+            .ok_or("ProRes slice payload size overflow")?;
+    }
+    if table_end
+        .checked_add(slice_payload_sum)
+        .is_none_or(|end| end > frame_size)
+    {
+        return Err("Truncated ProRes slice payload".into());
+    }
+
+    let mut y10 = try_alloc_vec(pixels, 512.0f64, "ProRes luma plane")?;
+    let mut u10 = try_alloc_vec(chroma_pixels, 512.0f64, "ProRes Cb plane")?;
+    let mut v10 = try_alloc_vec(chroma_pixels, 512.0f64, "ProRes Cr plane")?;
+    let mut alpha16 = if has_alpha {
+        Some(try_alloc_vec(pixels, 65_535u16, "ProRes alpha plane")?)
+    } else {
+        None
+    };
 
     let scan = if interlaced {
         &PRORES_INTERLACED_SCAN
@@ -1058,11 +1180,14 @@ pub fn decode_prores_frame(bytes: &[u8]) -> Result<DecodedMezzanineFrame, String
                 bytes[table_start + slice_idx * 2 + 1],
             ]) as usize;
             slice_idx += 1;
-            if data_pos + s_len > frame_size {
+            let slice_end = data_pos
+                .checked_add(s_len)
+                .ok_or("ProRes slice offset overflow")?;
+            if slice_end > frame_size {
                 return Err("Truncated ProRes slice payload".into());
             }
-            let slice = &bytes[data_pos..data_pos + s_len];
-            data_pos += s_len;
+            let slice = &bytes[data_pos..slice_end];
+            data_pos = slice_end;
             if slice.len() < 6 {
                 return Err("Truncated ProRes slice header".into());
             }
@@ -1076,17 +1201,31 @@ pub fn decode_prores_frame(bytes: &[u8]) -> Result<DecodedMezzanineFrame, String
             let u_len = u16::from_be_bytes([slice[4], slice[5]]) as usize;
             let (v_len, a_off) = if sh_size >= 8 {
                 let vl = u16::from_be_bytes([slice[6], slice[7]]) as usize;
-                (vl, sh_size + y_len + u_len + vl)
+                let off = sh_size
+                    .checked_add(y_len)
+                    .and_then(|v| v.checked_add(u_len))
+                    .and_then(|v| v.checked_add(vl))
+                    .ok_or("ProRes slice component size overflow")?;
+                (vl, off)
             } else {
-                let rem = slice.len().saturating_sub(sh_size + y_len + u_len);
+                let yu = sh_size
+                    .checked_add(y_len)
+                    .and_then(|v| v.checked_add(u_len))
+                    .ok_or("ProRes slice component size overflow")?;
+                let rem = slice.len().saturating_sub(yu);
                 (rem, slice.len())
             };
-            if sh_size + y_len + u_len + v_len > slice.len() {
+            let components_end = sh_size
+                .checked_add(y_len)
+                .and_then(|v| v.checked_add(u_len))
+                .and_then(|v| v.checked_add(v_len))
+                .ok_or("ProRes slice component size overflow")?;
+            if components_end > slice.len() {
                 return Err("ProRes slice component sizes exceed slice bounds".into());
             }
             let y_data = &slice[sh_size..sh_size + y_len];
             let u_data = &slice[sh_size + y_len..sh_size + y_len + u_len];
-            let v_data = &slice[sh_size + y_len + u_len..sh_size + y_len + u_len + v_len];
+            let v_data = &slice[sh_size + y_len + u_len..components_end];
 
             let y_blks = decode_prores_plane_blocks(y_data, sw * 4, scan)?;
             let c_per_mb = if is_444 { 4 } else { 2 };
@@ -1156,19 +1295,21 @@ pub fn decode_prores_frame(bytes: &[u8]) -> Result<DecodedMezzanineFrame, String
                 }
             }
 
-            if has_alpha && a_off < slice.len() {
-                let a_data = &slice[a_off..];
-                let expected_16 = sw * 16 * 16 * 2;
-                if alpha_type == 2 && a_data.len() == expected_16 {
-                    let mut idx = 0usize;
-                    for r in 0..16 {
-                        let ry = py0 + r;
-                        for c in 0..(sw * 16) {
-                            let rx = mx0 * 16 + c;
-                            let val = u16::from_be_bytes([a_data[idx], a_data[idx + 1]]);
-                            idx += 2;
-                            if ry < height && rx < width {
-                                alpha16[ry * width + rx] = val;
+            if let Some(ref mut a_plane) = alpha16 {
+                if a_off < slice.len() {
+                    let a_data = &slice[a_off..];
+                    let expected_16 = sw * 16 * 16 * 2;
+                    if alpha_type == 2 && a_data.len() == expected_16 {
+                        let mut idx = 0usize;
+                        for r in 0..16 {
+                            let ry = py0 + r;
+                            for c in 0..(sw * 16) {
+                                let rx = mx0 * 16 + c;
+                                let val = u16::from_be_bytes([a_data[idx], a_data[idx + 1]]);
+                                idx += 2;
+                                if ry < height && rx < width {
+                                    a_plane[ry * width + rx] = val;
+                                }
                             }
                         }
                     }
@@ -1181,12 +1322,12 @@ pub fn decode_prores_frame(bytes: &[u8]) -> Result<DecodedMezzanineFrame, String
         &y10,
         &u10,
         &v10,
-        if has_alpha { Some(&alpha16) } else { None },
+        alpha16.as_deref(),
         width,
         height,
         is_444,
         matrix,
-    );
+    )?;
     let codec = if is_444 {
         "prores_4444"
     } else if version == 0 {
@@ -1391,8 +1532,19 @@ pub fn encode_dnx_yuv420p(
     Ok(out)
 }
 
-/// Decode one SMPTE VC-3 (DNxHD / DNxHR, `AVdn`) frame into full 16-bit RGBA.
+/// Decode one SMPTE VC-3 (DNxHD / DNxHR, `AVdn`) frame into full 16-bit RGBA,
+/// enforcing the active R16 resident memory budget before allocating planes.
 pub fn decode_dnx_frame(bytes: &[u8]) -> Result<DecodedMezzanineFrame, String> {
+    decode_dnx_frame_within_budget(bytes, 0)
+}
+
+/// Decode one SMPTE VC-3 (DNxHD / DNxHR, `AVdn`) frame into full 16-bit RGBA
+/// while accounting for `resident_bytes` already held by the caller against the
+/// active R16 Standard/Performance/YOLO memory budget.
+pub fn decode_dnx_frame_within_budget(
+    bytes: &[u8],
+    resident_bytes: usize,
+) -> Result<DecodedMezzanineFrame, String> {
     if bytes.len() < 644 || bytes[0..5] != VC3_HEADER_PREFIX {
         return Err("Invalid VC-3 / DNxHD / DNxHR frame header".into());
     }
@@ -1419,23 +1571,52 @@ pub fn decode_dnx_frame(bytes: &[u8]) -> Result<DecodedMezzanineFrame, String> {
     let mb_w = width.div_ceil(16);
     let mb_h = height.div_ceil(16);
     let table_start = 640usize;
-    let data_start = table_start + mb_h * 4;
+    let table_bytes = mb_h.checked_mul(4).ok_or("VC-3 row offset table overflow")?;
+    let data_start = table_start
+        .checked_add(table_bytes)
+        .ok_or("VC-3 row offset table overflow")?;
     if data_start > bytes.len() {
         return Err("Truncated VC-3 row offset table".into());
     }
+
+    let chroma_w = if is_444 { width } else { width.div_ceil(2) };
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("VC-3 frame dimensions overflow")?;
+    let chroma_pixels = chroma_w
+        .checked_mul(height)
+        .ok_or("VC-3 chroma dimensions overflow")?;
+    let working_bytes = yuv10_working_memory_bytes(pixels, chroma_pixels, false)?;
+    check_decode_budget(working_bytes, resident_bytes, "VC-3 / DNxHR")?;
+
     let mut offsets = Vec::with_capacity(mb_h);
     for r in 0..mb_h {
         let p = table_start + r * 4;
         offsets.push(u32::from_be_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]) as usize);
     }
+    let data_end = bytes.len().saturating_sub(4);
+    for my in 0..mb_h {
+        let row_start = data_start
+            .checked_add(offsets[my])
+            .ok_or("VC-3 macroblock row offset overflow")?;
+        let row_end = if my + 1 < mb_h {
+            data_start
+                .checked_add(offsets[my + 1])
+                .ok_or("VC-3 macroblock row offset overflow")?
+        } else {
+            data_end
+        };
+        if row_start.checked_add(13).is_none_or(|min_end| min_end > row_end) || row_end > bytes.len() {
+            return Err("Truncated VC-3 macroblock row".into());
+        }
+    }
 
-    let chroma_w = if is_444 { width } else { width.div_ceil(2) };
     let mid = if bit_depth == 10 { 512.0 } else { 128.0 };
     let maxv = if bit_depth == 10 { 1023.0 } else { 255.0 };
     let to10 = if bit_depth == 10 { 1.0 } else { 4.0 };
-    let mut y10 = vec![512.0f64; width * height];
-    let mut u10 = vec![512.0f64; chroma_w * height];
-    let mut v10 = vec![512.0f64; chroma_w * height];
+    let mut y10 = try_alloc_vec(pixels, 512.0f64, "VC-3 luma plane")?;
+    let mut u10 = try_alloc_vec(chroma_pixels, 512.0f64, "VC-3 Cb plane")?;
+    let mut v10 = try_alloc_vec(chroma_pixels, 512.0f64, "VC-3 Cr plane")?;
 
     let dequant = |qblk: &[i32; 64], q_f: f64| -> [f64; 64] {
         let mut dct = [0.0f64; 64];
@@ -1446,7 +1627,6 @@ pub fn decode_dnx_frame(bytes: &[u8]) -> Result<DecodedMezzanineFrame, String> {
         idct_8x8(&dct)
     };
 
-    let data_end = bytes.len().saturating_sub(4);
     for my in 0..mb_h {
         let row_start = data_start + offsets[my];
         let row_end = if my + 1 < mb_h {
@@ -1454,23 +1634,29 @@ pub fn decode_dnx_frame(bytes: &[u8]) -> Result<DecodedMezzanineFrame, String> {
         } else {
             data_end
         };
-        if row_start + 13 > row_end || row_end > bytes.len() {
-            return Err("Truncated VC-3 macroblock row".into());
-        }
         let row = &bytes[row_start..row_end];
         let q_f = f64::from(row[0].max(1));
         let yl = u32::from_be_bytes([row[1], row[2], row[3], row[4]]) as usize;
         let ul = u32::from_be_bytes([row[5], row[6], row[7], row[8]]) as usize;
         let vl = u32::from_be_bytes([row[9], row[10], row[11], row[12]]) as usize;
-        if 13 + yl + ul + vl > row.len() {
+        let y_end = 13usize
+            .checked_add(yl)
+            .ok_or("VC-3 row plane length overflow")?;
+        let u_end = y_end
+            .checked_add(ul)
+            .ok_or("VC-3 row plane length overflow")?;
+        let v_end = u_end
+            .checked_add(vl)
+            .ok_or("VC-3 row plane length overflow")?;
+        if v_end > row.len() {
             return Err("VC-3 row plane lengths exceed bounds".into());
         }
-        let y_blks = decode_prores_plane_blocks(&row[13..13 + yl], mb_w * 4, &ZIGZAG_8X8)?;
+        let y_blks = decode_prores_plane_blocks(&row[13..y_end], mb_w * 4, &ZIGZAG_8X8)?;
         let c_per_mb = if is_444 { 4 } else { 2 };
         let u_blks =
-            decode_prores_plane_blocks(&row[13 + yl..13 + yl + ul], mb_w * c_per_mb, &ZIGZAG_8X8)?;
+            decode_prores_plane_blocks(&row[y_end..u_end], mb_w * c_per_mb, &ZIGZAG_8X8)?;
         let v_blks = decode_prores_plane_blocks(
-            &row[13 + yl + ul..13 + yl + ul + vl],
+            &row[u_end..v_end],
             mb_w * c_per_mb,
             &ZIGZAG_8X8,
         )?;
@@ -1539,7 +1725,7 @@ pub fn decode_dnx_frame(bytes: &[u8]) -> Result<DecodedMezzanineFrame, String> {
         }
     }
 
-    let rgba16 = yuv10_planes_to_rgba16(&y10, &u10, &v10, None, width, height, is_444, matrix);
+    let rgba16 = yuv10_planes_to_rgba16(&y10, &u10, &v10, None, width, height, is_444, matrix)?;
     Ok(DecodedMezzanineFrame {
         width: width as u32,
         height: height as u32,
@@ -1568,7 +1754,7 @@ fn yuv10_planes_to_rgba16(
     height: usize,
     is_444: bool,
     matrix: u8,
-) -> Vec<u16> {
+) -> Result<Vec<u16>, String> {
     let chroma_w = if is_444 { width } else { width.div_ceil(2) };
     let (kr, kb) = match matrix {
         9 => (0.2627, 0.0593),
@@ -1581,7 +1767,11 @@ fn yuv10_planes_to_rgba16(
     let g_u = -2.0 * kb * (1.0 - kb) / kg;
     let g_v = -2.0 * kr * (1.0 - kr) / kg;
 
-    let mut out = vec![0u16; width * height * 4];
+    let samples = width
+        .checked_mul(height)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or("Mezzanine RGBA16 dimensions overflow")?;
+    let mut out = try_alloc_vec(samples, 0u16, "mezzanine RGBA16 output")?;
     for row in 0..height {
         for col in 0..width {
             let y_val = (y10[row * width + col] - 64.0) / 876.0;
@@ -1599,29 +1789,59 @@ fn yuv10_planes_to_rgba16(
             out[d + 3] = alpha16.map_or(65_535, |a| a[i]);
         }
     }
-    out
+    Ok(out)
 }
 
-/// Decode QuickTime `v210` (10-bit uncompressed 4:2:2, 128-byte line aligned) into 16-bit RGBA.
+/// Decode QuickTime `v210` (10-bit uncompressed 4:2:2, 128-byte line aligned) into 16-bit RGBA,
+/// enforcing the active R16 resident memory budget before allocating working planes.
 pub fn decode_v210(
     data: &[u8],
     width: usize,
     height: usize,
     matrix: u8,
 ) -> Result<DecodedMezzanineFrame, String> {
+    decode_v210_within_budget(data, width, height, matrix, 0)
+}
+
+/// Decode QuickTime `v210` while accounting for `resident_bytes` against the active R16 budget.
+pub fn decode_v210_within_budget(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    matrix: u8,
+    resident_bytes: usize,
+) -> Result<DecodedMezzanineFrame, String> {
     if width == 0 || height == 0 {
         return Err("v210 requires non-zero dimensions".into());
     }
     // Each group of 6 pixels occupies 4 u32 words (16 bytes); lines padded to 128 bytes.
-    let raw_line = width.div_ceil(6) * 16;
-    let stride = raw_line.div_ceil(128) * 128;
-    if data.len() < stride * height {
+    let raw_line = width
+        .div_ceil(6)
+        .checked_mul(16)
+        .ok_or("v210 line stride overflow")?;
+    let stride = raw_line
+        .div_ceil(128)
+        .checked_mul(128)
+        .ok_or("v210 line stride overflow")?;
+    let required_bytes = stride
+        .checked_mul(height)
+        .ok_or("v210 frame size overflow")?;
+    if data.len() < required_bytes {
         return Err("Truncated v210 frame payload".into());
     }
     let chroma_w = width.div_ceil(2);
-    let mut y10 = vec![512.0f64; width * height];
-    let mut u10 = vec![512.0f64; chroma_w * height];
-    let mut v10 = vec![512.0f64; chroma_w * height];
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("v210 frame dimensions overflow")?;
+    let chroma_pixels = chroma_w
+        .checked_mul(height)
+        .ok_or("v210 chroma dimensions overflow")?;
+    let working_bytes = yuv10_working_memory_bytes(pixels, chroma_pixels, false)?;
+    check_decode_budget(working_bytes, resident_bytes, "v210")?;
+
+    let mut y10 = try_alloc_vec(pixels, 512.0f64, "v210 luma plane")?;
+    let mut u10 = try_alloc_vec(chroma_pixels, 512.0f64, "v210 Cb plane")?;
+    let mut v10 = try_alloc_vec(chroma_pixels, 512.0f64, "v210 Cr plane")?;
 
     for row in 0..height {
         let line = &data[row * stride..row * stride + stride];
@@ -1666,7 +1886,7 @@ pub fn decode_v210(
         }
     }
 
-    let rgba16 = yuv10_planes_to_rgba16(&y10, &u10, &v10, None, width, height, false, matrix);
+    let rgba16 = yuv10_planes_to_rgba16(&y10, &u10, &v10, None, width, height, false, matrix)?;
     Ok(DecodedMezzanineFrame {
         width: width as u32,
         height: height as u32,
@@ -1682,7 +1902,8 @@ pub fn decode_v210(
     })
 }
 
-/// Decode uncompressed 8-bit 4:2:2 (`2vuy`/`UYVY` or `yuvs`/`YUY2`) into 16-bit RGBA.
+/// Decode uncompressed 8-bit 4:2:2 (`2vuy`/`UYVY` or `yuvs`/`YUY2`) into 16-bit RGBA,
+/// enforcing the active R16 resident memory budget before allocating working planes.
 pub fn decode_packed_422_8bit(
     data: &[u8],
     width: usize,
@@ -1690,14 +1911,43 @@ pub fn decode_packed_422_8bit(
     uyvy_order: bool,
     matrix: u8,
 ) -> Result<DecodedMezzanineFrame, String> {
-    let stride = width.div_ceil(2) * 4;
-    if width == 0 || height == 0 || data.len() < stride * height {
+    decode_packed_422_8bit_within_budget(data, width, height, uyvy_order, matrix, 0)
+}
+
+/// Decode uncompressed 8-bit 4:2:2 while accounting for `resident_bytes` against the active R16 budget.
+pub fn decode_packed_422_8bit_within_budget(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    uyvy_order: bool,
+    matrix: u8,
+    resident_bytes: usize,
+) -> Result<DecodedMezzanineFrame, String> {
+    if width == 0 || height == 0 {
         return Err("Truncated 8-bit 4:2:2 frame payload".into());
     }
     let chroma_w = width.div_ceil(2);
-    let mut y10 = vec![512.0f64; width * height];
-    let mut u10 = vec![512.0f64; chroma_w * height];
-    let mut v10 = vec![512.0f64; chroma_w * height];
+    let stride = chroma_w
+        .checked_mul(4)
+        .ok_or("8-bit 4:2:2 line stride overflow")?;
+    let required_bytes = stride
+        .checked_mul(height)
+        .ok_or("8-bit 4:2:2 frame size overflow")?;
+    if data.len() < required_bytes {
+        return Err("Truncated 8-bit 4:2:2 frame payload".into());
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("8-bit 4:2:2 frame dimensions overflow")?;
+    let chroma_pixels = chroma_w
+        .checked_mul(height)
+        .ok_or("8-bit 4:2:2 chroma dimensions overflow")?;
+    let working_bytes = yuv10_working_memory_bytes(pixels, chroma_pixels, false)?;
+    check_decode_budget(working_bytes, resident_bytes, "4:2:2 uncompressed")?;
+
+    let mut y10 = try_alloc_vec(pixels, 512.0f64, "4:2:2 luma plane")?;
+    let mut u10 = try_alloc_vec(chroma_pixels, 512.0f64, "4:2:2 Cb plane")?;
+    let mut v10 = try_alloc_vec(chroma_pixels, 512.0f64, "4:2:2 Cr plane")?;
     for row in 0..height {
         let line = &data[row * stride..row * stride + stride];
         for pair in 0..chroma_w {
@@ -1716,7 +1966,7 @@ pub fn decode_packed_422_8bit(
             v10[row * chroma_w + pair] = f64::from(v) * 4.0;
         }
     }
-    let rgba16 = yuv10_planes_to_rgba16(&y10, &u10, &v10, None, width, height, false, matrix);
+    let rgba16 = yuv10_planes_to_rgba16(&y10, &u10, &v10, None, width, height, false, matrix)?;
     Ok(DecodedMezzanineFrame {
         width: width as u32,
         height: height as u32,
@@ -1732,26 +1982,62 @@ pub fn decode_packed_422_8bit(
     })
 }
 
-/// Decode QuickTime `r210` (10-bit big-endian packed RGB) or `b64a` (16-bit ARGB) or `raw ` RGB/RGBA.
+/// Decode QuickTime `r210` (10-bit big-endian packed RGB) or `b64a` (16-bit ARGB) or `raw ` RGB/RGBA,
+/// enforcing the active R16 resident memory budget before allocating output samples.
 pub fn decode_uncompressed_rgb(
     data: &[u8],
     width: usize,
     height: usize,
     fourcc: &str,
 ) -> Result<DecodedMezzanineFrame, String> {
+    decode_uncompressed_rgb_within_budget(data, width, height, fourcc, 0)
+}
+
+/// Decode QuickTime `r210`, `b64a`, or `raw ` RGB/RGBA while accounting for `resident_bytes`
+/// against the active R16 Standard/Performance/YOLO memory budget.
+pub fn decode_uncompressed_rgb_within_budget(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    fourcc: &str,
+    resident_bytes: usize,
+) -> Result<DecodedMezzanineFrame, String> {
+    if width == 0 || height == 0 {
+        return Err("Uncompressed RGB frame requires non-zero dimensions".into());
+    }
     let pixels = width
         .checked_mul(height)
         .ok_or("Uncompressed frame dimensions overflow")?;
-    let mut rgba16 = vec![0u16; pixels * 4];
+    let samples = pixels
+        .checked_mul(4)
+        .ok_or("Uncompressed frame buffer overflow")?;
+    let working_bytes = samples
+        .checked_mul(std::mem::size_of::<u16>())
+        .ok_or("Uncompressed frame buffer overflow")?;
     match fourcc {
         "r210" => {
-            let stride = (width * 4).div_ceil(256) * 256;
-            let use_stride = if data.len() >= stride * height { stride } else { width * 4 };
-            if data.len() < use_stride * height {
+            let line_bytes = width.checked_mul(4).ok_or("r210 line stride overflow")?;
+            let padded_stride = line_bytes
+                .div_ceil(256)
+                .checked_mul(256)
+                .ok_or("r210 line stride overflow")?;
+            let padded_total = padded_stride
+                .checked_mul(height)
+                .ok_or("r210 frame size overflow")?;
+            let packed_total = line_bytes
+                .checked_mul(height)
+                .ok_or("r210 frame size overflow")?;
+            let use_stride = if data.len() >= padded_total {
+                padded_stride
+            } else if data.len() >= packed_total {
+                line_bytes
+            } else {
                 return Err("Truncated r210 frame payload".into());
-            }
+            };
+            check_decode_budget(working_bytes, resident_bytes, "r210")?;
+            let mut rgba16 = try_alloc_vec(samples, 0u16, "r210 RGBA16 output")?;
             for row in 0..height {
-                let line = &data[row * use_stride..row * use_stride + width * 4];
+                let line = &data[row * use_stride..row * use_stride + line_bytes];
                 for x in 0..width {
                     let w = u32::from_be_bytes([
                         line[x * 4],
@@ -1784,9 +2070,12 @@ pub fn decode_uncompressed_rgb(
             })
         }
         "b64a" => {
-            if data.len() < pixels * 8 {
+            let required = pixels.checked_mul(8).ok_or("b64a frame size overflow")?;
+            if data.len() < required {
                 return Err("Truncated b64a 16-bit ARGB frame".into());
             }
+            check_decode_budget(working_bytes, resident_bytes, "b64a")?;
+            let mut rgba16 = try_alloc_vec(samples, 0u16, "b64a RGBA16 output")?;
             for i in 0..pixels {
                 let p = i * 8;
                 let a = u16::from_be_bytes([data[p], data[p + 1]]);
@@ -1813,7 +2102,15 @@ pub fn decode_uncompressed_rgb(
             })
         }
         _ => {
-            if data.len() >= pixels * 4 {
+            let rgba8_required = pixels
+                .checked_mul(4)
+                .ok_or("Uncompressed RGBA8 frame size overflow")?;
+            let rgb8_required = pixels
+                .checked_mul(3)
+                .ok_or("Uncompressed RGB8 frame size overflow")?;
+            if data.len() >= rgba8_required {
+                check_decode_budget(working_bytes, resident_bytes, "raw RGBA8")?;
+                let mut rgba16 = try_alloc_vec(samples, 0u16, "raw RGBA16 output")?;
                 for i in 0..pixels {
                     rgba16[i * 4] = u16::from(data[i * 4]) * 257;
                     rgba16[i * 4 + 1] = u16::from(data[i * 4 + 1]) * 257;
@@ -1833,7 +2130,9 @@ pub fn decode_uncompressed_rgb(
                     full_range: true,
                     interlaced: false,
                 })
-            } else if data.len() >= pixels * 3 {
+            } else if data.len() >= rgb8_required {
+                check_decode_budget(working_bytes, resident_bytes, "raw RGB8")?;
+                let mut rgba16 = try_alloc_vec(samples, 0u16, "raw RGBA16 output")?;
                 for i in 0..pixels {
                     rgba16[i * 4] = u16::from(data[i * 3]) * 257;
                     rgba16[i * 4 + 1] = u16::from(data[i * 3 + 1]) * 257;
@@ -1944,5 +2243,74 @@ mod tests {
         assert!((i32::from(r) - 32_618).abs() <= 200, "r={r}");
         assert!((i32::from(r) - i32::from(g)).abs() <= 2);
         assert!((i32::from(r) - i32::from(b)).abs() <= 2);
+    }
+
+    #[test]
+    fn malformed_prores_header_with_huge_dimensions_is_rejected_before_allocation() {
+        // Craft a 44-byte ProRes 4444 + 16-bit alpha header requesting 65535x65535 (~146 GB).
+        let mut crafted = vec![0u8; 44];
+        crafted[0..4].copy_from_slice(&(44u32).to_be_bytes());
+        crafted[4..8].copy_from_slice(b"icpf");
+        crafted[8..10].copy_from_slice(&(20u16).to_be_bytes()); // hdr_size = 20
+        crafted[10..12].copy_from_slice(&(1u16).to_be_bytes()); // version = 1 (4444)
+        crafted[12..16].copy_from_slice(b"disc");
+        crafted[16..18].copy_from_slice(&u16::MAX.to_be_bytes()); // width = 65535
+        crafted[18..20].copy_from_slice(&u16::MAX.to_be_bytes()); // height = 65535
+        crafted[20] = 3 << 6; // 4:4:4 progressive
+        crafted[25] = 2; // 16-bit alpha
+        // Picture header at offset 28 (8 bytes) + 1 slice entry (2 bytes) + 6-byte slice
+        crafted[28] = 8 << 3;
+        crafted[33..35].copy_from_slice(&(1u16).to_be_bytes()); // total_slices = 1
+        crafted[35] = 3 << 4; // log2_slice_w = 3
+        crafted[36..38].copy_from_slice(&(6u16).to_be_bytes()); // slice 0 len = 6
+        crafted[38] = 6 << 3;
+
+        let err = decode_prores_frame(&crafted)
+            .expect_err("malformed 65535x65535 ProRes header must be rejected before allocation");
+        assert!(
+            err.contains("memory budget") || err.contains("slices") || err.contains("Cannot allocate"),
+            "unexpected error for oversized ProRes header: {err}"
+        );
+
+        // Local refusal must not affect valid ProRes decoding.
+        let valid = encode_prores_rgba16(
+            &vec![32_768u16; 16 * 16 * 4],
+            16,
+            16,
+            false,
+            ProResProfile::Hq,
+            1,
+            1,
+            1,
+        )
+        .unwrap();
+        let ok = decode_prores_frame(&valid).expect("valid ProRes still decodes");
+        assert_eq!((ok.width, ok.height), (16, 16));
+    }
+
+    #[test]
+    fn malformed_dnx_and_uncompressed_headers_are_rejected_before_allocation() {
+        // Craft a VC-3 header with 65535x65535 (~103 GB working planes) and a full offset table.
+        let mb_h = (u16::MAX as usize).div_ceil(16);
+        let mut dnx = vec![0u8; 640 + mb_h * 4 + 16];
+        dnx[0..5].copy_from_slice(&VC3_HEADER_PREFIX);
+        dnx[5] = 0x03; // 4:4:4
+        dnx[24..26].copy_from_slice(&u16::MAX.to_be_bytes()); // height
+        dnx[26..28].copy_from_slice(&u16::MAX.to_be_bytes()); // width
+        dnx[33] = 0x58; // 10-bit
+        dnx[40..44].copy_from_slice(&(1270u32).to_be_bytes());
+        dnx[48..52].copy_from_slice(&0x5643_3344u32.to_be_bytes());
+
+        let err = decode_dnx_frame(&dnx)
+            .expect_err("malformed 65535x65535 VC-3 header must be rejected before allocation");
+        assert!(
+            err.contains("memory budget") || err.contains("Truncated") || err.contains("Cannot allocate"),
+            "unexpected error for oversized VC-3 header: {err}"
+        );
+
+        // Truncated uncompressed RGB with 65535x65535 must fail before allocating RGBA16.
+        let raw_err = decode_uncompressed_rgb(&[0u8; 16], 65_535, 65_535, "raw ")
+            .expect_err("truncated 65535x65535 uncompressed RGB must fail before allocation");
+        assert!(raw_err.contains("Truncated"), "got: {raw_err}");
     }
 }

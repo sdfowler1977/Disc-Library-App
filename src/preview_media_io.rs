@@ -707,12 +707,14 @@ pub fn read_source_frame(
     // Standalone ProRes (`icpf`) or VC-3/DNxHR elementary frame.
     if head_len >= 8 && &magic[4..8] == b"icpf" {
         let bytes = read_file_within_budget(path, resident_bytes)?;
-        let dec = crate::mezzanine_codecs::decode_prores_frame(&bytes)?;
+        let res = resident_bytes.saturating_add(bytes.len());
+        let dec = crate::mezzanine_codecs::decode_prores_frame_within_budget(&bytes, res)?;
         return mezzanine_to_frame(dec, "prores", 0, 1, (24, 1), 0, 0);
     }
     if head_len >= 5 && magic[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
         let bytes = read_file_within_budget(path, resident_bytes)?;
-        let dec = crate::mezzanine_codecs::decode_dnx_frame(&bytes)?;
+        let res = resident_bytes.saturating_add(bytes.len());
+        let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget(&bytes, res)?;
         return mezzanine_to_frame(dec, "dnx", 0, 1, (24, 1), 0, 0);
     }
 
@@ -1177,7 +1179,8 @@ fn read_mp4_frame(
         }
         "apco" | "apcs" | "apcn" | "apch" | "ap4h" | "ap4x" => {
             let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
-            let dec = crate::mezzanine_codecs::decode_prores_frame(&sample)?;
+            let res = resident_bytes.saturating_add(sample.len());
+            let dec = crate::mezzanine_codecs::decode_prores_frame_within_budget(&sample, res)?;
             return mezzanine_to_frame(
                 dec,
                 "mov",
@@ -1190,7 +1193,8 @@ fn read_mp4_frame(
         }
         "AVdn" => {
             let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
-            let dec = crate::mezzanine_codecs::decode_dnx_frame(&sample)?;
+            let res = resident_bytes.saturating_add(sample.len());
+            let dec = crate::mezzanine_codecs::decode_dnx_frame_within_budget(&sample, res)?;
             return mezzanine_to_frame(
                 dec,
                 "mov",
@@ -1218,11 +1222,13 @@ fn read_mp4_frame(
         }
         "v210" => {
             let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
-            let dec = crate::mezzanine_codecs::decode_v210(
+            let res = resident_bytes.saturating_add(sample.len());
+            let dec = crate::mezzanine_codecs::decode_v210_within_budget(
                 &sample,
                 video.width as usize,
                 video.height as usize,
                 1,
+                res,
             )?;
             return mezzanine_to_frame(
                 dec,
@@ -1236,12 +1242,14 @@ fn read_mp4_frame(
         }
         "2vuy" | "yuvs" => {
             let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
-            let dec = crate::mezzanine_codecs::decode_packed_422_8bit(
+            let res = resident_bytes.saturating_add(sample.len());
+            let dec = crate::mezzanine_codecs::decode_packed_422_8bit_within_budget(
                 &sample,
                 video.width as usize,
                 video.height as usize,
                 video.codec == "2vuy",
                 1,
+                res,
             )?;
             return mezzanine_to_frame(
                 dec,
@@ -1255,11 +1263,13 @@ fn read_mp4_frame(
         }
         "r210" | "b64a" | "raw " => {
             let sample = mp4::read_sample(&mut file, video, target_decode_idx)?;
-            let dec = crate::mezzanine_codecs::decode_uncompressed_rgb(
+            let res = resident_bytes.saturating_add(sample.len());
+            let dec = crate::mezzanine_codecs::decode_uncompressed_rgb_within_budget(
                 &sample,
                 video.width as usize,
                 video.height as usize,
                 &video.codec,
+                res,
             )?;
             return mezzanine_to_frame(
                 dec,
@@ -1409,11 +1419,16 @@ fn read_mkv_frame(
     par: (u32, u32),
     interlaced: bool,
 ) -> Result<FrameData, String> {
-    let track = mkv::extract_mkv_video_any(path)?
+    let track = mkv::extract_mkv_video_any_within_budget(path, resident_bytes)?
         .ok_or_else(|| format!("{}: Matroska file contains no decodable video track", path.display()))?;
     if track.packets.is_empty() {
         return Err(format!("{}: Matroska video track has no packets", path.display()));
     }
+    let track_bytes = track
+        .codec_private
+        .len()
+        .saturating_add(track.packets.iter().map(|p| p.data.len()).sum::<usize>());
+    let res_with_track = resident_bytes.saturating_add(track_bytes);
     let fps = if track.fps.0 > 0 && track.fps.1 > 0 {
         track.fps
     } else {
@@ -1450,7 +1465,7 @@ fn read_mkv_frame(
                 pic.width,
                 pic.height,
                 &color,
-                resident_bytes,
+                res_with_track,
             )?;
             (pic.width as u32, pic.height as u32, rgba16, "h264".to_owned())
         }
@@ -1463,13 +1478,13 @@ fn read_mkv_frame(
             let rgb = pictures
                 .get(target_idx)
                 .ok_or("MKV HEVC decoder produced no frame")?;
-            let rgba16 = rgb24_to_rgba16(rgb, resident_bytes)?;
+            let rgba16 = rgb24_to_rgba16(rgb, res_with_track)?;
             (w as u32, h as u32, rgba16, "hevc".to_owned())
         }
         "V_VP8" => {
             let (w, h, y, u, v) =
                 crate::preview_av_codecs::decode_vp8_keyframe(&track.packets[target_idx].data)?;
-            let rgba16 = yuv420p_to_rgba16(&y, &u, &v, w, h, &color, resident_bytes)?;
+            let rgba16 = yuv420p_to_rgba16(&y, &u, &v, w, h, &color, res_with_track)?;
             (w as u32, h as u32, rgba16, "vp8".to_owned())
         }
         "V_VP9" => {
@@ -1481,7 +1496,7 @@ fn read_mkv_frame(
                 .iter()
                 .map(|p| p.data.clone())
                 .collect();
-            match crate::preview_av_codecs::decode_vp9_sequence_pure_rust(&gop, resident_bytes) {
+            match crate::preview_av_codecs::decode_vp9_sequence_pure_rust(&gop, res_with_track) {
                 Ok((w, h, bd, c_out, rgba16)) => {
                     let media = MediaMetadata {
                         kind: "video".to_owned(),
@@ -1508,7 +1523,7 @@ fn read_mkv_frame(
                         Some(color),
                         "mkv",
                         "vp9",
-                        resident_bytes,
+                        res_with_track,
                     );
                 }
             }
@@ -1525,7 +1540,7 @@ fn read_mkv_frame(
             match crate::preview_av_codecs::decode_av1_sequence_pure_rust(
                 &gop,
                 &track.codec_private,
-                resident_bytes,
+                res_with_track,
             ) {
                 Ok((w, h, bd, c_out, rgba16)) => {
                     let media = MediaMetadata {
@@ -1553,13 +1568,16 @@ fn read_mkv_frame(
                         Some(color),
                         "mkv",
                         "av1",
-                        resident_bytes,
+                        res_with_track,
                     );
                 }
             }
         }
         "V_PRORES" => {
-            let dec = crate::mezzanine_codecs::decode_prores_frame(&track.packets[target_idx].data)?;
+            let dec = crate::mezzanine_codecs::decode_prores_frame_within_budget(
+                &track.packets[target_idx].data,
+                res_with_track,
+            )?;
             return mezzanine_to_frame(
                 dec,
                 "mkv",
@@ -1573,7 +1591,7 @@ fn read_mkv_frame(
         "V_MJPEG" => {
             let mut f = crate::preview_stills::decode_jpeg_bytes(
                 &track.packets[target_idx].data,
-                resident_bytes,
+                res_with_track,
             )?;
             f.media.kind = "video".to_owned();
             f.media.container = "mkv".to_owned();
@@ -1597,13 +1615,14 @@ fn read_mkv_frame(
                 par,
                 interlaced,
                 selector,
-                resident_bytes,
+                res_with_track,
             );
         }
         "V_MS/VFW/FOURCC" => {
             let pkt = &track.packets[target_idx].data;
             if pkt.len() >= 5 && pkt[0..5] == [0x00, 0x00, 0x02, 0x80, 0x01] {
-                let dec = crate::mezzanine_codecs::decode_dnx_frame(pkt)?;
+                let dec =
+                    crate::mezzanine_codecs::decode_dnx_frame_within_budget(pkt, res_with_track)?;
                 return mezzanine_to_frame(
                     dec,
                     "mkv",
@@ -1615,7 +1634,10 @@ fn read_mkv_frame(
                 );
             }
             if pkt.len() >= 8 && &pkt[4..8] == b"icpf" {
-                let dec = crate::mezzanine_codecs::decode_prores_frame(pkt)?;
+                let dec = crate::mezzanine_codecs::decode_prores_frame_within_budget(
+                    pkt,
+                    res_with_track,
+                )?;
                 return mezzanine_to_frame(
                     dec,
                     "mkv",
@@ -1632,15 +1654,16 @@ fn read_mkv_frame(
                 Some(color),
                 "mkv",
                 "vfw",
-                resident_bytes,
+                res_with_track,
             );
         }
         "V_UNCOMPRESSED" => {
-            let dec = crate::mezzanine_codecs::decode_uncompressed_rgb(
+            let dec = crate::mezzanine_codecs::decode_uncompressed_rgb_within_budget(
                 &track.packets[target_idx].data,
                 track.width as usize,
                 track.height as usize,
                 "raw ",
+                res_with_track,
             )?;
             return mezzanine_to_frame(
                 dec,
@@ -1659,7 +1682,7 @@ fn read_mkv_frame(
                 Some(color),
                 "mkv",
                 other,
-                resident_bytes,
+                res_with_track,
             );
         }
     };

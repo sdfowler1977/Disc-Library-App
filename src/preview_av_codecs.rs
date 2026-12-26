@@ -1358,12 +1358,13 @@ pub fn read_avi_frame(
             },
         )?
     } else if &upper == b"UYVY" || &upper == b"2VUY" || &upper == b"YUY2" || &upper == b"YUYV" {
-        let dec = mezzanine_codecs::decode_packed_422_8bit(
+        let dec = mezzanine_codecs::decode_packed_422_8bit_within_budget(
             pkt,
             width,
             height,
             matches!(&upper, b"UYVY" | b"2VUY"),
             6,
+            res_with_pkt,
         )?;
         FrameData::from_rgba16(
             dec.width,
@@ -1378,7 +1379,7 @@ pub fn read_avi_frame(
             },
         )?
     } else if &upper == b"V210" {
-        let dec = mezzanine_codecs::decode_v210(pkt, width, height, 1)?;
+        let dec = mezzanine_codecs::decode_v210_within_budget(pkt, width, height, 1, res_with_pkt)?;
         FrameData::from_rgba16(
             dec.width,
             dec.height,
@@ -1397,7 +1398,7 @@ pub fn read_avi_frame(
         || &upper == b"APCO"
         || &upper == b"AP4H"
     {
-        let dec = mezzanine_codecs::decode_prores_frame(pkt)?;
+        let dec = mezzanine_codecs::decode_prores_frame_within_budget(pkt, res_with_pkt)?;
         FrameData::from_rgba16(
             dec.width,
             dec.height,
@@ -1411,7 +1412,7 @@ pub fn read_avi_frame(
             },
         )?
     } else if &upper == b"AVDN" {
-        let dec = mezzanine_codecs::decode_dnx_frame(pkt)?;
+        let dec = mezzanine_codecs::decode_dnx_frame_within_budget(pkt, res_with_pkt)?;
         FrameData::from_rgba16(
             dec.width,
             dec.height,

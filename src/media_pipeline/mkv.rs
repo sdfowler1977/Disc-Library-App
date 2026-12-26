@@ -2517,25 +2517,73 @@ fn parse_block_frames(blk: &[u8]) -> Option<(u64, i16, u8, Vec<&[u8]>)> {
     Some((tn, rel, flags, frames))
 }
 
+fn checked_mkv_budget(needed: usize, resident_bytes: usize, label: &str) -> Result<usize, String> {
+    let total = needed
+        .checked_add(resident_bytes)
+        .ok_or_else(|| format!("{label}: size overflow"))?;
+    let budget = crate::memory_budget::shared_status();
+    if !budget.mode.is_yolo() && total as u64 > budget.headroom_system {
+        return Err(format!(
+            "{label} needs {total} bytes, exceeding the available memory budget ({} mode, headroom {} bytes)",
+            budget.mode.label(),
+            budget.headroom_system
+        ));
+    }
+    Ok(total)
+}
+
+fn read_mkv_file_within_budget(path: &Path, resident_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut file = File::open(path).map_err(|e| format!("Cannot read Matroska source: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Cannot stat Matroska source: {e}"))?;
+    let len = usize::try_from(meta.len())
+        .map_err(|_| "Matroska source is too large for memory".to_owned())?;
+    checked_mkv_budget(len, resident_bytes, "Matroska preview")?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len)
+        .map_err(|e| format!("Cannot allocate Matroska buffer: {e}"))?;
+    data.resize(len, 0);
+    file.read_exact(&mut data)
+        .map_err(|e| format!("Cannot read Matroska source: {e}"))?;
+    Ok(data)
+}
+
 /// Extract compressed H.264/HEVC video packets directly from a Matroska file
 /// without decoding or re-encoding pictures. Returns `Ok(None)` for audio-only
 /// Matroska files.
 pub fn extract_mkv_video(path: &Path) -> Result<Option<MkvVideoTrack>, String> {
-    extract_mkv_video_filtered(path, false)
+    extract_mkv_video_filtered(path, false, 0)
 }
 
 /// Extract compressed video packets for ANY Matroska/WebM video codec
 /// (`V_MPEG4/ISO/AVC`, `V_MPEGH/ISO/HEVC`, `V_VP8`, `V_VP9`, `V_AV1`,
-/// `V_PRORES`, `V_MJPEG`, `V_MPEG2`, `V_MS/VFW/FOURCC`, `V_UNCOMPRESSED`).
+/// `V_PRORES`, `V_MJPEG`, `V_MPEG2`, `V_MS/VFW/FOURCC`, `V_UNCOMPRESSED`)
+/// bounded by the active R16 resident memory budget.
 pub fn extract_mkv_video_any(path: &Path) -> Result<Option<MkvVideoTrack>, String> {
-    extract_mkv_video_filtered(path, true)
+    extract_mkv_video_any_within_budget(path, 0)
 }
 
-fn extract_mkv_video_filtered(path: &Path, accept_any_video: bool) -> Result<Option<MkvVideoTrack>, String> {
-    let data = fs::read(path).map_err(|e| format!("Cannot read Matroska source: {e}"))?;
+/// Extract compressed video packets for ANY Matroska/WebM video codec while
+/// accounting for `resident_bytes` already held by the caller against the
+/// active R16 Standard/Performance/YOLO memory budget.
+pub fn extract_mkv_video_any_within_budget(
+    path: &Path,
+    resident_bytes: usize,
+) -> Result<Option<MkvVideoTrack>, String> {
+    extract_mkv_video_filtered(path, true, resident_bytes)
+}
+
+fn extract_mkv_video_filtered(
+    path: &Path,
+    accept_any_video: bool,
+    resident_bytes: usize,
+) -> Result<Option<MkvVideoTrack>, String> {
+    let data = read_mkv_file_within_budget(path, resident_bytes)?;
     if data.len() < 4 || data[..4] != [0x1A, 0x45, 0xDF, 0xA3] {
         return Err("File is not a Matroska container".into());
     }
+    let resident_with_container = resident_bytes.saturating_add(data.len());
 
     let mut ts_scale_ns = 1_000_000u64;
     let mut vid_track_num: Option<u64> = None;
@@ -2626,9 +2674,18 @@ fn extract_mkv_video_filtered(path: &Path, accept_any_video: bool) -> Result<Opt
         40
     };
     let mut packets = Vec::new();
+    let mut extracted_bytes = codec_private.len();
+    let mut budget_err: Option<String> = None;
+    checked_mkv_budget(extracted_bytes, resident_with_container, "Matroska preview")?;
     for cluster in clusters {
+        if budget_err.is_some() {
+            break;
+        }
         let mut base_ticks = 0u64;
         walk_ebml(cluster, |cid, body| {
+            if budget_err.is_some() {
+                return;
+            }
             if cid == 0xE7 {
                 base_ticks = read_be_uint(body);
             } else if cid == 0xA3 || cid == 0xA0 {
@@ -2666,6 +2723,23 @@ fn extract_mkv_video_filtered(path: &Path, accept_any_video: bool) -> Result<Opt
                                 !has_ref
                             };
                             for (idx, raw_frame) in frames.into_iter().enumerate() {
+                                let next_extracted =
+                                    match extracted_bytes.checked_add(raw_frame.len()) {
+                                        Some(v) => v,
+                                        None => {
+                                            budget_err =
+                                                Some("Matroska preview: packet size overflow".into());
+                                            return;
+                                        }
+                                    };
+                                if let Err(err) = checked_mkv_budget(
+                                    next_extracted,
+                                    resident_with_container,
+                                    "Matroska preview",
+                                ) {
+                                    budget_err = Some(err);
+                                    return;
+                                }
                                 let cleaned = if is_avc {
                                     let norm = normalize_nal_length_size(raw_frame, nal_len_size);
                                     super::h264::strip_non_playback_sei(&norm)
@@ -2673,8 +2747,24 @@ fn extract_mkv_video_filtered(path: &Path, accept_any_video: bool) -> Result<Opt
                                     let norm = normalize_nal_length_size(raw_frame, nal_len_size);
                                     strip_hevc_non_playback_sei(&norm)
                                 } else {
-                                    raw_frame.to_vec()
+                                    let mut owned = Vec::new();
+                                    if let Err(e) = owned.try_reserve_exact(raw_frame.len()) {
+                                        budget_err =
+                                            Some(format!("Cannot allocate Matroska packet: {e}"));
+                                        return;
+                                    }
+                                    owned.extend_from_slice(raw_frame);
+                                    owned
                                 };
+                                extracted_bytes = extracted_bytes.saturating_add(cleaned.len());
+                                if let Err(err) = checked_mkv_budget(
+                                    extracted_bytes,
+                                    resident_with_container,
+                                    "Matroska preview",
+                                ) {
+                                    budget_err = Some(err);
+                                    return;
+                                }
                                 packets.push(MkvPacket {
                                     timestamp_ms: base_ts_ms
                                         .saturating_add(per_frame_dur_ms * idx as u64),
@@ -2688,6 +2778,9 @@ fn extract_mkv_video_filtered(path: &Path, accept_any_video: bool) -> Result<Opt
                 }
             }
         });
+    }
+    if let Some(err) = budget_err {
+        return Err(err);
     }
 
     if packets.is_empty() {
