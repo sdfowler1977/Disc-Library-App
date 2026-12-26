@@ -107,6 +107,10 @@ struct App {
     cap_ai_text: String,
     /// Validated declaration bound from `monitor_picker::validate_shipped_declaration()`.
     cap_picker_decl: crate::monitor_picker::Declaration,
+    /// Scoped validation error when an on-disk capture monitor picker `.dzv3`
+    /// declaration is invalid; kept local to the monitor picker widget so
+    /// desktop startup and unrelated tabs remain available (R5/R8).
+    cap_picker_decl_error: Option<String>,
     /// Live monitor picker widget state (`focus`, `crop`, `assist`).
     cap_picker: crate::monitor_picker::PickerState,
     /// Whether DPI-aware physical-pixel framing is enabled in the Capture tab.
@@ -138,6 +142,10 @@ struct App {
     /// its live tally state, the playbook trigger and the instant-clip
     /// trigger.
     stream_deck: crate::capture_studio_widgets::StreamDeckPadState,
+    /// Scoped validation or state-load error for the Capture Studio / Macro
+    /// Pad widgets; kept local to the Capture Studio widget so startup and
+    /// unrelated tabs remain available (R5/R8).
+    capture_studio_error: Option<String>,
     /// The live edit buffers for the Capture Studio's two text controls and
     /// the Macro Pad's clip-window control.
     cs_frame_rate_buf: String,
@@ -245,7 +253,23 @@ impl App {
             studio_settings.descriptors().len(),
             studio_settings.override_count()
         );
-        let (capture_studio, mut stream_deck) = crate::engine_cli::load_capture_studio_widgets()?;
+        let mut capture_studio_error =
+            crate::capture_studio_widgets::validate_shipped_declarations()
+                .err()
+                .map(|e| format!("the shipped capture studio widget declarations failed validation: {e}"));
+        let (capture_studio, mut stream_deck) = match crate::engine_cli::load_capture_studio_widgets()
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                if capture_studio_error.is_none() {
+                    capture_studio_error = Some(err);
+                }
+                (
+                    crate::capture_studio_widgets::CaptureStudioState::default(),
+                    crate::capture_studio_widgets::StreamDeckPadState::default(),
+                )
+            }
+        };
         let mcp = bridge::State::default();
         let serve_controls = crate::serve_controls::ServeControls::load(&cfg);
         stream_deck.sync_playbooks(&mcp.studio_playbooks());
@@ -255,8 +279,21 @@ impl App {
         let cap_displays = crate::capture_select::list_displays();
         let cap_picks = vec![false; cap_displays.len()];
         let cap_windows = crate::capture_select::list_windows();
-        let cap_picker_decl = crate::monitor_picker::validate_shipped_declaration()
-            .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
+        let (cap_picker_decl, cap_picker_decl_error) =
+            match crate::monitor_picker::validate_shipped_declaration() {
+                Ok(decl) => (decl, None),
+                Err(err) => {
+                    let fallback = crate::monitor_picker::validate().map_err(|e| {
+                        format!("the embedded capture monitor picker declaration failed validation: {e}")
+                    })?;
+                    (
+                        fallback,
+                        Some(format!(
+                            "the shipped capture monitor picker declaration failed validation: {err}"
+                        )),
+                    )
+                }
+            };
         let mut jobs = history();
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
         let audio_mastering =
@@ -323,6 +360,7 @@ impl App {
             cap_region_text: String::new(),
             cap_ai_text: String::new(),
             cap_picker_decl,
+            cap_picker_decl_error,
             cap_picker: crate::monitor_picker::PickerState::default(),
             cap_dpi_framing: true,
             cap_region_mode: crate::capture_select::RegionMode::Manual,
@@ -336,6 +374,7 @@ impl App {
             restore: RestorePanel::default(),
             capture_studio,
             stream_deck,
+            capture_studio_error,
             cs_frame_rate_buf,
             cs_bitrate_buf,
             pad_clip_window_buf,
@@ -2532,9 +2571,11 @@ mod ui_tests {
             "restore:vhs:field:jitter_limit",
             "restore:vhs:field:workers",
             "restore:vhs:field:tune",
+            "restore:vhs:option:tbc:on",
         ] {
             assert!(pic_keys.contains(&k), "Missing picture sub-tab control {k}");
         }
+        a.action("restore:vhs:option:tbc:on").unwrap();
         a.restore.vhs_motion_text = 10.0f64.to_string();
         a.restore.vhs_luma_text = 0.4f64.to_string();
         a.restore.vhs_chroma_text = 0.5f64.to_string();
@@ -2553,6 +2594,7 @@ mod ui_tests {
             "restore:vhs:field:hum",
             "restore:vhs:option:hum_harmonics:3",
             "restore:vhs:field:hiss",
+            "restore:vhs:field:wow_flutter",
             "restore:vhs:field:click_threshold",
             "restore:vhs:option:clicks:on",
             "restore:vhs:option:dc:on",
@@ -2563,6 +2605,7 @@ mod ui_tests {
         a.action("restore:vhs:option:hum_harmonics:3").unwrap();
         a.restore.vhs_hiss_text = 0.35f64.to_string();
         a.restore.vhs_click_threshold_text = 4.5f64.to_string();
+        a.restore.vhs_wow_flutter_text = 0.4f64.to_string();
         a.restore.vhs_head_switch_text = "4".into();
 
         let tuned_out = data.path.join("gui_tuned.mp4");
@@ -2571,7 +2614,9 @@ mod ui_tests {
         assert!(
             a.restore.vhs_result.contains("advisor contributed")
                 && a.restore.vhs.settings().picture.jitter_limit == 12
-                && a.restore.vhs.settings().sound.hum_harmonics == 3,
+                && a.restore.vhs.settings().sound.hum_harmonics == 3
+                && a.restore.vhs.settings().picture.tbc
+                && (a.restore.vhs.settings().sound.wow_flutter - 0.4).abs() < 1e-9,
             "Deep picture/sound/tune settings must take effect: {}",
             a.restore.vhs_result
         );

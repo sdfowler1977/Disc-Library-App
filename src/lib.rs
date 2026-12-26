@@ -33,6 +33,7 @@ pub mod media_organizer;
 pub mod motion_graphics;
 pub mod audio_codecs;
 pub mod audio_restoration;
+pub mod tape_audio;
 pub mod audio_track_splitter;
 pub mod broadcast_capture;
 pub mod ui_font;

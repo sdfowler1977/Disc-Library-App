@@ -9,13 +9,16 @@
 
 use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, Receiver},
     Arc,
 };
 use std::thread;
 
-use disc_os_ffi::capture_devices::{list_cameras, probe_sdi_devices, DeviceKind, SdiDevice};
+use disc_os_ffi::capture_devices::{
+    self as devices, list_cameras, probe_sdi_devices, CaptureRect, DeviceKind, MonitorInfo,
+    SdiDevice, WindowInfo,
+};
 
 use super::super::frame::{Frame, R};
 use super::super::upscale;
@@ -113,8 +116,10 @@ pub struct SourceInfo {
 /// re-exported here and both import paths name the same type.
 pub use super::scene::SourceSpec;
 
-/// Enumerate the hardware inputs this platform offers: every camera, every
-/// SDI interface, plus the screen source. Pure metadata - reading pixels goes
+/// Enumerate the hardware inputs this platform offers: the screen source,
+/// real visible desktop windows, distinct game capture targets (including any
+/// borderless/fullscreen game windows), every camera/microphone, every SDI
+/// interface, and active WHEP sessions. Pure metadata - reading pixels goes
 /// through a registered [`FrameSource`].
 pub fn list_sources() -> Vec<SourceInfo> {
     let mut out = vec![
@@ -127,6 +132,11 @@ pub fn list_sources() -> Vec<SourceInfo> {
             id: "game:fullscreen".into(),
             kind: SourceKind::Game,
             name: "Game Capture (Fullscreen)".into(),
+        },
+        SourceInfo {
+            id: "game:active".into(),
+            kind: SourceKind::Game,
+            name: "Game Capture (Active Window)".into(),
         },
         SourceInfo {
             id: "image".into(),
@@ -144,6 +154,25 @@ pub fn list_sources() -> Vec<SourceInfo> {
             name: "Web Overlay".into(),
         },
     ];
+    let monitors = devices::enumerate_monitors();
+    let windows = devices::enumerate_windows();
+    for win in &windows {
+        if !win.visible {
+            continue;
+        }
+        out.push(SourceInfo {
+            id: format!("window:{}", win.id),
+            kind: SourceKind::Window,
+            name: format!("{} ({}x{})", win.title, win.bounds.width, win.bounds.height),
+        });
+        if is_fullscreen_window(win, &monitors) {
+            out.push(SourceInfo {
+                id: format!("game:window:{}", win.id),
+                kind: SourceKind::Game,
+                name: format!("Game: {}", win.title),
+            });
+        }
+    }
     for camera in list_cameras() {
         let (kind, prefix) = match camera.kind {
             DeviceKind::Camera => (SourceKind::Camera, "camera"),
@@ -1116,6 +1145,484 @@ impl FrameSource for NetworkStreamFrameSource {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Distinct Platform Window & Game Capture Targets
+// ---------------------------------------------------------------------------
+
+/// Parsed selector for a Studio `SourceKind::Window` target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowTargetSelector {
+    /// Capture the active foreground window (or first visible window when the
+    /// platform does not report foreground title).
+    Active,
+    /// Capture a specific window by its platform handle / X11 XID.
+    ById(u64),
+    /// Capture a visible window matching this title (case-insensitive exact or substring).
+    ByTitle(String),
+}
+
+/// Parsed selector for a Studio `SourceKind::Game` target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GameTargetSelector {
+    /// Prefer a fullscreen / borderless game window covering a monitor; fall
+    /// back to the active foreground window, or a fullscreen display only when
+    /// no window list is exposed by the host.
+    Fullscreen,
+    /// Capture the currently active foreground game window.
+    Active,
+    /// Capture a specific game window by platform handle / X11 XID.
+    ByWindowId(u64),
+    /// Capture a game window matching a title or process name.
+    ByTitle(String),
+}
+
+/// Concrete capture target resolved for a `SourceKind::Game` layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GameCaptureTarget {
+    /// Distinct platform window captured directly by window handle/XID.
+    Window(WindowInfo),
+    /// Direct fullscreen monitor when no window server client list is present
+    /// for `"game:fullscreen"`.
+    FullscreenMonitor(MonitorInfo),
+}
+
+fn parse_window_numeric_id(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).ok().filter(|&id| id != 0)
+    } else {
+        trimmed.parse::<u64>().ok().filter(|&id| id != 0)
+    }
+}
+
+/// Parse a `SourceKind::Window` source ID (`window`, `window:active`,
+/// `window:<id>`, `window:0x<hex>`, or `window:<title>`).
+pub fn parse_window_selector(source_id: &str) -> WindowTargetSelector {
+    let trimmed = source_id.trim();
+    let stripped = trimmed
+        .strip_prefix("window:")
+        .or_else(|| trimmed.strip_prefix("win:"))
+        .unwrap_or(trimmed)
+        .trim();
+    if stripped.is_empty()
+        || stripped.eq_ignore_ascii_case("window")
+        || stripped.eq_ignore_ascii_case("active")
+    {
+        return WindowTargetSelector::Active;
+    }
+    if let Some(id) = parse_window_numeric_id(stripped) {
+        return WindowTargetSelector::ById(id);
+    }
+    WindowTargetSelector::ByTitle(stripped.to_owned())
+}
+
+/// Parse a `SourceKind::Game` source ID (`game`, `game:fullscreen`,
+/// `game:active`, `game:window:<id>`, `game:<id>`, or `game:<title>`).
+pub fn parse_game_selector(source_id: &str) -> GameTargetSelector {
+    let trimmed = source_id.trim();
+    let stripped = trimmed.strip_prefix("game:").unwrap_or(trimmed).trim();
+    if stripped.is_empty()
+        || stripped.eq_ignore_ascii_case("game")
+        || stripped.eq_ignore_ascii_case("fullscreen")
+    {
+        return GameTargetSelector::Fullscreen;
+    }
+    if stripped.eq_ignore_ascii_case("active") {
+        return GameTargetSelector::Active;
+    }
+    if let Some(win_spec) = stripped
+        .strip_prefix("window:")
+        .or_else(|| stripped.strip_prefix("win:"))
+    {
+        let win_spec = win_spec.trim();
+        if let Some(id) = parse_window_numeric_id(win_spec) {
+            return GameTargetSelector::ByWindowId(id);
+        }
+        if !win_spec.is_empty() {
+            return GameTargetSelector::ByTitle(win_spec.to_owned());
+        }
+    }
+    if let Some(id) = parse_window_numeric_id(stripped) {
+        return GameTargetSelector::ByWindowId(id);
+    }
+    GameTargetSelector::ByTitle(stripped.to_owned())
+}
+
+/// True when `win` covers at least 95% of its owning monitor (typical for
+/// borderless-windowed or exclusive-sized fullscreen game surfaces).
+pub fn is_fullscreen_window(win: &WindowInfo, monitors: &[MonitorInfo]) -> bool {
+    if !win.visible || win.bounds.width < 320 || win.bounds.height < 200 {
+        return false;
+    }
+    let owner = win
+        .monitor_index
+        .and_then(|idx| monitors.get(idx))
+        .or_else(|| {
+            monitors
+                .iter()
+                .find(|m| m.bounds.intersection(&win.bounds).is_some())
+        });
+    let Some(mon) = owner else {
+        return false;
+    };
+    let mon_area = mon.bounds.area();
+    if mon_area == 0 {
+        return false;
+    }
+    let overlap = win
+        .bounds
+        .intersection(&mon.bounds)
+        .map(|r| r.area())
+        .unwrap_or(0);
+    overlap.saturating_mul(100) >= mon_area.saturating_mul(95)
+}
+
+fn match_window_by_title<'a>(windows: &'a [WindowInfo], needle: &str) -> Option<&'a WindowInfo> {
+    let needle_lc = needle.trim().to_ascii_lowercase();
+    if needle_lc.is_empty() {
+        return None;
+    }
+    windows
+        .iter()
+        .find(|w| w.visible && w.title.trim().to_ascii_lowercase() == needle_lc)
+        .or_else(|| {
+            windows
+                .iter()
+                .find(|w| w.visible && w.title.to_ascii_lowercase().contains(&needle_lc))
+        })
+}
+
+fn match_active_window<'a>(
+    windows: &'a [WindowInfo],
+    active: Option<&(String, String)>,
+) -> Option<&'a WindowInfo> {
+    let (title, process) = active?;
+    if !title.trim().is_empty() {
+        if let Some(found) = match_window_by_title(windows, title) {
+            return Some(found);
+        }
+    }
+    if !process.trim().is_empty() {
+        if let Some(found) = match_window_by_title(windows, process) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Resolve a distinct visible desktop window for `SourceKind::Window`.
+/// Refuses truthfully if the requested window does not exist rather than
+/// silently aliasing the full display rectangle.
+pub fn resolve_window_target(
+    source_id: &str,
+    windows: &[WindowInfo],
+    active: Option<&(String, String)>,
+) -> R<WindowInfo> {
+    match parse_window_selector(source_id) {
+        WindowTargetSelector::ById(id) => windows
+            .iter()
+            .find(|w| w.visible && w.id == id)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "Window capture target '{source_id}' (id {id}) was not found among visible windows"
+                )
+            }),
+        WindowTargetSelector::ByTitle(title) => match_window_by_title(windows, &title)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "Window capture target '{source_id}' matching title {title:?} was not found among visible windows"
+                )
+            }),
+        WindowTargetSelector::Active => match_active_window(windows, active)
+            .or_else(|| windows.iter().find(|w| w.visible))
+            .cloned()
+            .ok_or_else(|| {
+                format!("No visible desktop window is available for window capture target '{source_id}'")
+            }),
+    }
+}
+
+/// Resolve a distinct game capture target for `SourceKind::Game`.
+///
+/// Explicit window/title/active selectors ALWAYS bind to the matching window
+/// (failing truthfully if missing). `"game:fullscreen"` prefers an actual
+/// fullscreen/borderless game window, then an active window, and only targets a
+/// fullscreen monitor when the platform exposes no visible windows at all.
+pub fn resolve_game_target(
+    source_id: &str,
+    windows: &[WindowInfo],
+    monitors: &[MonitorInfo],
+    active: Option<&(String, String)>,
+) -> R<GameCaptureTarget> {
+    match parse_game_selector(source_id) {
+        GameTargetSelector::ByWindowId(id) => windows
+            .iter()
+            .find(|w| w.visible && w.id == id)
+            .cloned()
+            .map(GameCaptureTarget::Window)
+            .ok_or_else(|| {
+                format!(
+                    "Game capture target '{source_id}' (window id {id}) was not found among visible windows"
+                )
+            }),
+        GameTargetSelector::ByTitle(title) => {
+            if let Some(win) = match_window_by_title(windows, &title) {
+                return Ok(GameCaptureTarget::Window(win.clone()));
+            }
+            if let Some((active_title, active_proc)) = active {
+                let needle_lc = title.to_ascii_lowercase();
+                if active_proc.to_ascii_lowercase().contains(&needle_lc)
+                    || active_title.to_ascii_lowercase().contains(&needle_lc)
+                {
+                    if let Some(win) = match_active_window(windows, active) {
+                        return Ok(GameCaptureTarget::Window(win.clone()));
+                    }
+                }
+            }
+            Err(format!(
+                "Game capture target '{source_id}' matching {title:?} was not found among visible windows"
+            ))
+        }
+        GameTargetSelector::Active => match_active_window(windows, active)
+            .cloned()
+            .map(GameCaptureTarget::Window)
+            .ok_or_else(|| {
+                format!(
+                    "Game capture target '{source_id}' could not resolve an active foreground window"
+                )
+            }),
+        GameTargetSelector::Fullscreen => {
+            let fullscreen_wins: Vec<&WindowInfo> = windows
+                .iter()
+                .filter(|w| is_fullscreen_window(w, monitors))
+                .collect();
+            if let Some(active_win) = match_active_window(windows, active) {
+                if fullscreen_wins.iter().any(|w| w.id == active_win.id) {
+                    return Ok(GameCaptureTarget::Window(active_win.clone()));
+                }
+            }
+            if let Some(first_fs) = fullscreen_wins.first() {
+                return Ok(GameCaptureTarget::Window((*first_fs).clone()));
+            }
+            if let Some(active_win) = match_active_window(windows, active) {
+                return Ok(GameCaptureTarget::Window(active_win.clone()));
+            }
+            if let Some(mon) = monitors
+                .iter()
+                .find(|m| m.primary)
+                .or_else(|| monitors.first())
+            {
+                return Ok(GameCaptureTarget::FullscreenMonitor(mon.clone()));
+            }
+            Err(format!(
+                "No fullscreen game window or monitor is available for target '{source_id}'"
+            ))
+        }
+    }
+}
+
+/// Platform-backed Studio frame source bound to one distinct visible window
+/// (`SourceKind::Window`), capturing that window's drawable/bounds directly
+/// instead of aliasing the full display rectangle.
+pub struct WindowFrameSource {
+    source_id: String,
+    window: WindowInfo,
+    pts_ms: Arc<AtomicU64>,
+    #[cfg(target_os = "linux")]
+    x11: Option<devices::X11CaptureSession>,
+}
+
+impl WindowFrameSource {
+    pub fn open(source_id: &str, pts_ms: Arc<AtomicU64>) -> R<Self> {
+        let windows = devices::enumerate_windows();
+        let active = devices::active_window_info();
+        let window = resolve_window_target(source_id, &windows, active.as_ref())?;
+        Ok(Self {
+            source_id: source_id.to_owned(),
+            window,
+            pts_ms,
+            #[cfg(target_os = "linux")]
+            x11: devices::X11CaptureSession::open().ok(),
+        })
+    }
+
+    pub fn target_window(&self) -> &WindowInfo {
+        &self.window
+    }
+
+    fn try_rebind(&mut self) -> bool {
+        let windows = devices::enumerate_windows();
+        let active = devices::active_window_info();
+        if let Ok(win) = resolve_window_target(&self.source_id, &windows, active.as_ref()) {
+            self.window = win;
+            return true;
+        }
+        false
+    }
+}
+
+impl FrameSource for WindowFrameSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        let grab = {
+            #[cfg(target_os = "linux")]
+            {
+                if self.x11.is_none() {
+                    self.x11 = devices::X11CaptureSession::open().ok();
+                }
+                if let Some(ref mut sess) = self.x11 {
+                    sess.capture_window_bgra(self.window.id)
+                } else {
+                    devices::capture_window_bgra(self.window.id)
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                devices::capture_window_bgra(self.window.id)
+            }
+        };
+        let (w, h, mut bgra) = match grab {
+            Ok(frame) => frame,
+            Err(_) => {
+                // Window may have been recreated or closed; attempt to re-resolve
+                // the same target (never silently falling back to the full display).
+                if !self.try_rebind() {
+                    return Ok(None);
+                }
+                match devices::capture_window_bgra(self.window.id) {
+                    Ok(frame) => frame,
+                    Err(_) => return Ok(None),
+                }
+            }
+        };
+        if w < 2 || h < 2 {
+            return Ok(None);
+        }
+        for px in bgra.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let pts = self.pts_ms.load(Ordering::Relaxed);
+        Ok(Some(Frame::from_bgra(w as u32, h as u32, pts, bgra)?))
+    }
+}
+
+/// Platform-backed Studio frame source bound to a distinct game capture target
+/// (`SourceKind::Game`), capturing the resolved fullscreen/active/titled game
+/// window directly instead of aliasing the display rectangle.
+pub struct GameFrameSource {
+    source_id: String,
+    target: GameCaptureTarget,
+    pts_ms: Arc<AtomicU64>,
+    #[cfg(target_os = "linux")]
+    x11: Option<devices::X11CaptureSession>,
+}
+
+impl GameFrameSource {
+    pub fn open(source_id: &str, pts_ms: Arc<AtomicU64>) -> R<Self> {
+        let windows = devices::enumerate_windows();
+        let monitors = devices::enumerate_monitors();
+        let active = devices::active_window_info();
+        let target = resolve_game_target(source_id, &windows, &monitors, active.as_ref())?;
+        Ok(Self {
+            source_id: source_id.to_owned(),
+            target,
+            pts_ms,
+            #[cfg(target_os = "linux")]
+            x11: devices::X11CaptureSession::open().ok(),
+        })
+    }
+
+    pub fn target(&self) -> &GameCaptureTarget {
+        &self.target
+    }
+
+    fn try_rebind(&mut self) -> bool {
+        let windows = devices::enumerate_windows();
+        let monitors = devices::enumerate_monitors();
+        let active = devices::active_window_info();
+        if let Ok(target) = resolve_game_target(&self.source_id, &windows, &monitors, active.as_ref())
+        {
+            self.target = target;
+            return true;
+        }
+        false
+    }
+}
+
+impl FrameSource for GameFrameSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        let grab = match &self.target {
+            GameCaptureTarget::Window(win) => {
+                #[cfg(target_os = "linux")]
+                {
+                    if self.x11.is_none() {
+                        self.x11 = devices::X11CaptureSession::open().ok();
+                    }
+                    if let Some(ref mut sess) = self.x11 {
+                        sess.capture_window_bgra(win.id)
+                    } else {
+                        devices::capture_window_bgra(win.id)
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    devices::capture_window_bgra(win.id)
+                }
+            }
+            GameCaptureTarget::FullscreenMonitor(mon) => {
+                let rect: CaptureRect = mon.bounds.even();
+                #[cfg(target_os = "linux")]
+                {
+                    if self.x11.is_none() {
+                        self.x11 = devices::X11CaptureSession::open().ok();
+                    }
+                    if let Some(ref mut sess) = self.x11 {
+                        sess.capture_region_bgra(rect)
+                    } else {
+                        devices::capture_region_bgra(rect)
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    devices::capture_region_bgra(rect)
+                }
+            }
+        };
+        let (w, h, mut bgra) = match grab {
+            Ok(frame) => frame,
+            Err(_) => {
+                if !self.try_rebind() {
+                    return Ok(None);
+                }
+                match &self.target {
+                    GameCaptureTarget::Window(win) => match devices::capture_window_bgra(win.id) {
+                        Ok(frame) => frame,
+                        Err(_) => return Ok(None),
+                    },
+                    GameCaptureTarget::FullscreenMonitor(mon) => {
+                        match devices::capture_region_bgra(mon.bounds.even()) {
+                            Ok(frame) => frame,
+                            Err(_) => return Ok(None),
+                        }
+                    }
+                }
+            }
+        };
+        if w < 2 || h < 2 {
+            return Ok(None);
+        }
+        for px in bgra.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let pts = self.pts_ms.load(Ordering::Relaxed);
+        Ok(Some(Frame::from_bgra(w as u32, h as u32, pts, bgra)?))
+    }
+}
+
 /// The registry the engine resolves layer sources through.
 #[derive(Default)]
 pub struct SourceRegistry {
@@ -1191,6 +1698,20 @@ impl SourceRegistry {
     ) -> R<()> {
         self.register(id, Box::new(BrowserFrameSource::open(spec, width, height, stop)?));
         Ok(())
+    }
+
+    pub fn register_window(&mut self, id: &str, pts_ms: Arc<AtomicU64>) -> R<WindowInfo> {
+        let source = WindowFrameSource::open(id, pts_ms)?;
+        let info = source.target_window().clone();
+        self.register(id, Box::new(source));
+        Ok(info)
+    }
+
+    pub fn register_game(&mut self, id: &str, pts_ms: Arc<AtomicU64>) -> R<GameCaptureTarget> {
+        let source = GameFrameSource::open(id, pts_ms)?;
+        let target = source.target().clone();
+        self.register(id, Box::new(source));
+        Ok(target)
     }
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut (dyn FrameSource + '_)> {
@@ -1429,5 +1950,79 @@ mod tests {
             assert!(!source.id.is_empty());
             assert!(!source.name.is_empty());
         }
+    }
+
+    #[test]
+    fn window_and_game_sources_select_distinct_targets_instead_of_aliasing_display() {
+        let monitors = vec![MonitorInfo {
+            id: "monitor:0".into(),
+            index: 0,
+            name: "Primary".into(),
+            bounds: CaptureRect::new(0, 0, 1920, 1080),
+            primary: true,
+            scale_percent: 100,
+            dpi_x1000: 96_000,
+        }];
+        let windows = vec![
+            WindowInfo {
+                id: 0x101,
+                title: "Notes Editor".into(),
+                pid: 1001,
+                bounds: CaptureRect::new(100, 120, 640, 480),
+                visible: true,
+                monitor_index: Some(0),
+            },
+            WindowInfo {
+                id: 0x202,
+                title: "Arena Racer".into(),
+                pid: 2002,
+                bounds: CaptureRect::new(0, 0, 1920, 1080),
+                visible: true,
+                monitor_index: Some(0),
+            },
+        ];
+
+        // Distinct window selection by decimal id, hex id, title, and active focus.
+        let by_id = resolve_window_target("window:257", &windows, None).unwrap();
+        assert_eq!(by_id.id, 0x101);
+        assert_eq!(by_id.bounds, CaptureRect::new(100, 120, 640, 480));
+
+        let by_hex = resolve_window_target("window:0x101", &windows, None).unwrap();
+        assert_eq!(by_hex.id, 0x101);
+
+        let by_title = resolve_window_target("window:Notes", &windows, None).unwrap();
+        assert_eq!(by_title.id, 0x101);
+
+        let active = ("Notes Editor".to_owned(), "notes".to_owned());
+        let by_active = resolve_window_target("window:active", &windows, Some(&active)).unwrap();
+        assert_eq!(by_active.id, 0x101);
+
+        // Missing window target refuses truthfully instead of aliasing the display.
+        assert!(resolve_window_target("window:0x9999", &windows, None).is_err());
+        assert!(resolve_window_target("window:NonExistentApp", &windows, None).is_err());
+
+        // Game capture fullscreen prefers the distinct borderless/fullscreen game window.
+        let game_fs =
+            resolve_game_target("game:fullscreen", &windows, &monitors, Some(&active)).unwrap();
+        assert_eq!(game_fs, GameCaptureTarget::Window(windows[1].clone()));
+
+        // Game capture by title or explicit window id binds directly to that window.
+        let game_title = resolve_game_target("game:Arena Racer", &windows, &monitors, None).unwrap();
+        assert_eq!(game_title, GameCaptureTarget::Window(windows[1].clone()));
+        let game_wid = resolve_game_target("game:window:0x101", &windows, &monitors, None).unwrap();
+        assert_eq!(game_wid, GameCaptureTarget::Window(windows[0].clone()));
+
+        // Game capture active binds to active foreground window; missing explicit target fails.
+        let game_act =
+            resolve_game_target("game:active", &windows, &monitors, Some(&active)).unwrap();
+        assert_eq!(game_act, GameCaptureTarget::Window(windows[0].clone()));
+        assert!(resolve_game_target("game:MissingGame", &windows, &monitors, None).is_err());
+        assert!(resolve_game_target("game:active", &windows, &monitors, None).is_err());
+
+        // When no windows are reported at all, game:fullscreen falls back to the fullscreen monitor
+        // while explicit window/game targets still refuse truthfully.
+        let mon_only = resolve_game_target("game:fullscreen", &[], &monitors, None).unwrap();
+        assert_eq!(mon_only, GameCaptureTarget::FullscreenMonitor(monitors[0].clone()));
+        assert!(resolve_window_target("window:active", &[], None).is_err());
     }
 }

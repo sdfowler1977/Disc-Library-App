@@ -78,6 +78,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                 "capture-professional" | "capture-advanced" | "studio" | "pro-studio" | "studio-edit" | "studio-macros"
             )
         {
+            // Declaration or persisted-state errors for capture widgets remain
+            // scoped to capture screens rather than blocking desktop startup or
+            // unrelated workflows.
+            if let Some(err) = a
+                .capture_studio_error
+                .as_deref()
+                .or(a.cap_picker_decl_error.as_deref())
+            {
+                return Err(err.to_owned());
+            }
             a.page = Page::Capture;
             a.cap_sources = crate::capture::list_sources();
             if screen != "capture" {

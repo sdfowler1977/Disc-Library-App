@@ -1432,16 +1432,19 @@ fn the_server_owns_a_native_projector_window() {
         }),
     );
     assert_eq!(drawn["format"], json!("bmp"));
-    let region = read_x11_window_rgb(&display, window, 128, 88, 64, 64);
-    let sum: u64 = region
-        .iter()
-        .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
-        .sum();
-    let mean = sum as f64 / ((region.len() * 3) as f64 * 255.0);
-    assert!(
-        mean > 0.9,
-        "the projector window does not show the frame: mean {mean}"
-    );
+    #[cfg(target_os = "linux")]
+    {
+        let region = read_x11_window_rgb(&display, window, 128, 88, 64, 64);
+        let sum: u64 = region
+            .iter()
+            .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
+            .sum();
+        let mean = sum as f64 / ((region.len() * 3) as f64 * 255.0);
+        assert!(
+            mean > 0.9,
+            "the projector window does not show the frame: mean {mean}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

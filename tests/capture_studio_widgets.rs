@@ -1601,6 +1601,21 @@ fn cli_state_persists_across_fresh_processes_and_corrupt_state_fails() {
             "CLI unexpectedly succeeded on corrupt saved state: {corrupt_override}"
         );
 
+        let ok_main = std::process::Command::new(bin)
+            .env("DISC_LIBRARY_DATA", &dir)
+            .args([
+                "--snapshot",
+                dir.join("main-ok.png").to_str().unwrap(),
+                "main",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            ok_main.status.success(),
+            "Unrelated desktop main screen must stay available on corrupt widget state: {}",
+            String::from_utf8_lossy(&ok_main.stderr)
+        );
+
         let bad_gui = std::process::Command::new(bin)
             .env("DISC_LIBRARY_DATA", &dir)
             .args([
@@ -1612,7 +1627,7 @@ fn cli_state_persists_across_fresh_processes_and_corrupt_state_fails() {
             .unwrap();
         assert!(
             !bad_gui.status.success(),
-            "GUI startup unexpectedly succeeded on corrupt saved state: {corrupt_override}"
+            "Capture screen unexpectedly succeeded on corrupt saved state: {corrupt_override}"
         );
     }
 
@@ -1901,7 +1916,9 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
         String::from_utf8_lossy(&snap_ok.stderr)
     );
 
-    // 2. Corrupt on-disk .dzv3 MUST fail non-zero on CLI, --serve, and GUI startup.
+    // 2. Corrupt on-disk .dzv3 MUST fail cleanly on the affected capture widget
+    //    operations (CLI, --serve RPC, capture screen) while keeping unrelated
+    //    --serve routes and desktop main startup available and never hanging.
     std::fs::write(
         widgets_dir.join("widget.disc-library.capture-studio.dzv3"),
         "{corrupt-widget-json",
@@ -1917,15 +1934,39 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
         !bad_cli.status.success(),
         "CLI unexpectedly exited 0 on corrupt on-disk .dzv3"
     );
-    let bad_serve = std::process::Command::new(&reloc_bin)
+    let (bad_serve, bad_port, bad_key) =
+        start_serve_process(&reloc_bin, &data, Some(&outside_cwd), &[]);
+    let tools_still_up = rpc_call(bad_port, &bad_key, "tools/list", json!({}));
+    assert!(
+        tools_still_up["tools"].as_array().is_some_and(|a| !a.is_empty()),
+        "--serve must keep unrelated routes online when one widget declaration is corrupt"
+    );
+    let bad_widget_rpc = rpc_call(
+        bad_port,
+        &bad_key,
+        "tools/call",
+        json!({"name": "capture_studio_widgets", "arguments": {}}),
+    );
+    assert_eq!(
+        bad_widget_rpc["isError"],
+        json!(true),
+        "--serve capture_studio_widgets must return a bounded truthful error on corrupt .dzv3: {bad_widget_rpc}"
+    );
+    drop(bad_serve);
+    let ok_main_gui = std::process::Command::new(&reloc_bin)
         .current_dir(&outside_cwd)
         .env("DISC_LIBRARY_DATA", &data)
-        .args(["--serve", "0"])
+        .args([
+            "--snapshot",
+            root.join("main-still-ok.png").to_str().unwrap(),
+            "main",
+        ])
         .output()
         .unwrap();
     assert!(
-        !bad_serve.status.success(),
-        "--serve unexpectedly exited 0 on corrupt on-disk .dzv3"
+        ok_main_gui.status.success(),
+        "Unrelated desktop main screen must not fail on corrupt capture-studio .dzv3: {}",
+        String::from_utf8_lossy(&ok_main_gui.stderr)
     );
     let bad_gui = std::process::Command::new(&reloc_bin)
         .current_dir(&outside_cwd)
@@ -1939,7 +1980,7 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
         .unwrap();
     assert!(
         !bad_gui.status.success(),
-        "GUI unexpectedly exited 0 on corrupt on-disk .dzv3"
+        "Capture GUI screen unexpectedly exited 0 on corrupt on-disk .dzv3"
     );
 
     let _ = std::fs::remove_dir_all(&root);
@@ -2078,7 +2119,9 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
     let bin = std::path::Path::new(env!("CARGO_BIN_EXE_disc-library"));
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
-    // Helper: assert CLI, --serve, and GUI (--snapshot) all fail non-zero from `cwd`.
+    // Helper: assert CLI, scoped --serve RPC, and scoped Capture GUI all fail
+    // truthfully from `cwd` while unrelated --serve routes and main GUI startup
+    // stay available without hanging.
     let assert_all_entrypoints_fail = |binary: &std::path::Path, cwd: &std::path::Path, label: &str| {
         let cli = std::process::Command::new(binary)
             .current_dir(cwd)
@@ -2090,15 +2133,38 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
             !cli.status.success(),
             "CLI unexpectedly fell through and exited 0 for {label}"
         );
-        let serve = std::process::Command::new(binary)
+        let (serve, port, key) = start_serve_process(binary, &data, Some(cwd), &[]);
+        let tools = rpc_call(port, &key, "tools/list", json!({}));
+        assert!(
+            tools["tools"].as_array().is_some_and(|a| !a.is_empty()),
+            "--serve must keep unrelated routes online for {label}"
+        );
+        let widget_call = rpc_call(
+            port,
+            &key,
+            "tools/call",
+            json!({"name": "capture_studio_widgets", "arguments": {}}),
+        );
+        assert_eq!(
+            widget_call["isError"],
+            json!(true),
+            "--serve capture_studio_widgets unexpectedly fell through for {label}: {widget_call}"
+        );
+        drop(serve);
+        let main_gui = std::process::Command::new(binary)
             .current_dir(cwd)
             .env("DISC_LIBRARY_DATA", &data)
-            .args(["--serve", "0"])
+            .args([
+                "--snapshot",
+                root.join(format!("snap-main-{label}.png")).to_str().unwrap(),
+                "main",
+            ])
             .output()
             .unwrap();
         assert!(
-            !serve.status.success(),
-            "--serve unexpectedly fell through and exited 0 for {label}"
+            main_gui.status.success(),
+            "Unrelated main GUI startup failed for {label}: {}",
+            String::from_utf8_lossy(&main_gui.stderr)
         );
         let gui = std::process::Command::new(binary)
             .current_dir(cwd)
@@ -2112,7 +2178,7 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
             .unwrap();
         assert!(
             !gui.status.success(),
-            "GUI unexpectedly fell through and exited 0 for {label}"
+            "Capture GUI screen unexpectedly fell through and exited 0 for {label}"
         );
     };
 

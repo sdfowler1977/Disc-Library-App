@@ -101,7 +101,7 @@ mod restoration;
 mod tape_media;
 mod vhs_calibration;
 mod vhs_restore;
-#[allow(dead_code)] mod vhs_tbc;
+mod vhs_tbc;
 mod grain_dither;
 mod footage;
 mod legacy_footage;
@@ -124,7 +124,7 @@ mod serve_controls;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, transport_srt};
 use disc_library::{scaling_widgets, memory_budget};
 use disc_library::{streaming_outputs, monitor_picker, studio_mixer_widgets, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, disc_mastering, render_queue, scene_collections, captions_engine};
+use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, disc_mastering, render_queue, scene_collections, captions_engine, tape_audio};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/container_input.rs"]
@@ -150,7 +150,18 @@ fn main() {
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     };
     if a.get(1).is_some_and(|s| s == "--serve") {
-        let cli_port = a.get(2).and_then(|s| s.parse::<u16>().ok());
+        let cli_port = match a.get(2) {
+            Some(raw) => match raw.parse::<u16>() {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    eprintln!(
+                        "Invalid --serve port {raw:?}: expected a port number between 0 and 65535"
+                    );
+                    std::process::exit(1);
+                }
+            },
+            None => None,
+        };
         if let Some(p) = cli_port {
             overrides::set_cli_override("serve_port", "--serve", &p.to_string());
         }

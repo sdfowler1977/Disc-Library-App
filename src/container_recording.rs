@@ -23,8 +23,9 @@
 //! - `flv`: Flash Video (`FLV\x01`, `onMetaData`, AVC/HEVC/AV1 + AAC/PCM tags)
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::crash_safe_mp4::{self, Sample as FragSample, Summary as FragSummary, Track as FragTrack};
 use crate::media_pipeline::{
@@ -167,6 +168,8 @@ pub enum RecordingVideoCodec {
     H264,
     Hevc,
     Av1,
+    /// WebM/Matroska VP8 video (`V_VP8`).
+    Vp8,
     /// Edit-ready All-Intra H.264/AVC (`keyframe_interval = 1`, High profile).
     H264Intra,
     /// Edit-ready All-Intra HEVC (`hvc1`).
@@ -185,12 +188,13 @@ impl RecordingVideoCodec {
             "hevc" | "h265" | "hvc1" => Ok(Self::Hevc),
             "hevc_intra" | "h265_intra" => Ok(Self::HevcIntra),
             "av1" | "av01" => Ok(Self::Av1),
+            "vp8" | "v_vp8" | "vp08" => Ok(Self::Vp8),
             "prores" | "prores_422" | "prores_hq" | "prores_422_hq" | "rdd36" | "apcn" | "apch" => {
                 Ok(Self::ProRes)
             }
             "dnxhr" | "dnxhr_sq" | "dnxhr_hq" | "dnxhr_lb" | "vc3" | "avdh" => Ok(Self::Dnxhr),
             other => Err(format!(
-                "Unsupported video encoder {other:?} (expected auto, h264, hevc, av1, h264_intra, hevc_intra, prores, or dnxhr)"
+                "Unsupported video encoder {other:?} (expected auto, h264, hevc, av1, vp8, h264_intra, hevc_intra, prores, or dnxhr)"
             )),
         }
     }
@@ -200,6 +204,7 @@ impl RecordingVideoCodec {
             Self::H264 => "h264",
             Self::Hevc => "hevc",
             Self::Av1 => "av1",
+            Self::Vp8 => "vp8",
             Self::H264Intra => "h264_intra",
             Self::HevcIntra => "hevc_intra",
             Self::ProRes => "prores",
@@ -472,7 +477,11 @@ impl ContainerEncodeOptions {
         let rounded_fps = ((u64::from(fps.0) + u64::from(fps.1) / 2) / u64::from(fps.1.max(1))).max(1) as u32;
         Self {
             container,
-            video_codec: RecordingVideoCodec::H264,
+            video_codec: if container == RecordingContainer::WebM {
+                RecordingVideoCodec::Vp8
+            } else {
+                RecordingVideoCodec::H264
+            },
             width,
             height,
             fps: (fps.0.max(1), fps.1.max(1)),
@@ -612,8 +621,23 @@ impl ContainerEncodeOptions {
             };
         }
         if let Ok(vc) = reg.get_text("output.video_encoder") {
-            if is_explicit("output.video_encoder") || !is_explicit("nle.delivery_preset") {
-                self.video_codec = RecordingVideoCodec::parse(&vc)?;
+            let trimmed = vc.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                if is_explicit("output.video_encoder") || !is_explicit("nle.delivery_preset") {
+                    self.video_codec = if self.container == RecordingContainer::WebM {
+                        RecordingVideoCodec::Vp8
+                    } else {
+                        RecordingVideoCodec::H264
+                    };
+                }
+            } else if is_explicit("output.video_encoder") {
+                self.video_codec = RecordingVideoCodec::parse(trimmed)?;
+            } else if !is_explicit("nle.delivery_preset") {
+                self.video_codec = if self.container == RecordingContainer::WebM {
+                    RecordingVideoCodec::Vp8
+                } else {
+                    RecordingVideoCodec::parse(trimmed)?
+                };
             }
         }
         if let Ok(rc) = reg.get_text("output.rate_control") {
@@ -2089,25 +2113,431 @@ enum VideoCoder {
     Vp8(Vp8Encoder),
 }
 
-struct TwoPassSpool {
+const SPOOL_TAG_VIDEO: u8 = 1;
+const SPOOL_TAG_AUDIO: u8 = 2;
+const SPOOL_TAG_EXTRA_AUDIO: u8 = 3;
+const SPOOL_VIDEO_HEADER_BYTES: usize = 8 + 4 + 8 + 1 + 8 + 8;
+const SPOOL_IO_BUF_BYTES: usize = 64 * 1024;
+const SPOOL_AUDIO_CHUNK_SAMPLES: usize = 4096;
+
+static TWO_PASS_SPOOL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII removal guard for an exclusively created two-pass scratch spool file.
+/// Verifies path non-symlink status (and Unix `(dev, ino)` identity) before
+/// unlinking so it can never delete a pre-existing user file or symlink target.
+struct TwoPassSpoolCleanup {
     path: PathBuf,
-    file: File,
+    #[cfg(unix)]
+    dev_ino: Option<(u64, u64)>,
+    owned: bool,
+}
+
+impl Drop for TwoPassSpoolCleanup {
+    fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&self.path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some((dev, ino)) = self.dev_ino {
+            use std::os::unix::fs::MetadataExt;
+            if (meta.dev(), meta.ino()) != (dev, ino) {
+                return;
+            }
+        }
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+struct TwoPassSpool {
+    /// Declared before `cleanup` so the file handle closes prior to unlinking
+    /// on drop (preventing Windows sharing violations during error unwinds).
+    writer: BufWriter<File>,
+    cleanup: TwoPassSpoolCleanup,
     quarter_res: bool,
+    frame_count: usize,
+    vfr_total_us: u64,
+    has_vfr: bool,
+    stats_ram_budget_bytes: usize,
     stats: Vec<TwoPassFrameStat>,
+    stats_spilled: bool,
     prev_y: Option<Vec<u8>>,
     prev_u: Option<Vec<u8>>,
     prev_v: Option<Vec<u8>>,
-    frame_pts_us: Vec<u64>,
-    frame_durations: Vec<u32>,
-    vfr_durations_us: Vec<u64>,
-    audio_chunks: Vec<Vec<f32>>,
-    extra_audio_chunks: Vec<(usize, Vec<f32>)>,
 }
 
-impl Drop for TwoPassSpool {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+impl TwoPassSpool {
+    fn create_exclusive(
+        output_path: &Path,
+        quarter_res: bool,
+        stats_ram_budget_bytes: usize,
+    ) -> R<Self> {
+        reject_symlink_ancestors(output_path)?;
+        let parent = output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = output_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("recording");
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let seq = TWO_PASS_SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut nonce = [0u8; 8];
+            let _ = getrandom::fill(&mut nonce);
+            let nonce_val = u64::from_le_bytes(nonce);
+            let candidate = parent.join(format!(
+                ".{stem}.pass1.{pid}.{seq}.{nonce_val:016x}.spool.tmp"
+            ));
+            match open_exclusive_new_file_raw(&candidate) {
+                Ok(file) => {
+                    #[cfg(unix)]
+                    let dev_ino = file.metadata().ok().map(|m| {
+                        use std::os::unix::fs::MetadataExt;
+                        (m.dev(), m.ino())
+                    });
+                    return Ok(Self {
+                        writer: BufWriter::with_capacity(SPOOL_IO_BUF_BYTES, file),
+                        cleanup: TwoPassSpoolCleanup {
+                            path: candidate,
+                            #[cfg(unix)]
+                            dev_ino,
+                            owned: true,
+                        },
+                        quarter_res,
+                        frame_count: 0,
+                        vfr_total_us: 0,
+                        has_vfr: false,
+                        stats_ram_budget_bytes,
+                        stats: Vec::new(),
+                        stats_spilled: false,
+                        prev_y: None,
+                        prev_u: None,
+                        prev_v: None,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "Cannot exclusively create 2-pass analysis spool {}: {e}",
+                        candidate.display()
+                    ));
+                }
+            }
+        }
+        Err(format!(
+            "Cannot allocate unique 2-pass analysis spool alongside {}",
+            output_path.display()
+        ))
     }
+
+    fn write_video_record(
+        &mut self,
+        pts_us: u64,
+        duration_ticks: u32,
+        vfr_dur_us: u64,
+        stat: TwoPassFrameStat,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+    ) -> R<()> {
+        let mut hdr = [0u8; 1 + SPOOL_VIDEO_HEADER_BYTES];
+        hdr[0] = SPOOL_TAG_VIDEO;
+        hdr[1..9].copy_from_slice(&pts_us.to_le_bytes());
+        hdr[9..13].copy_from_slice(&duration_ticks.to_le_bytes());
+        hdr[13..21].copy_from_slice(&vfr_dur_us.to_le_bytes());
+        hdr[21] = u8::from(stat.is_idr);
+        hdr[22..30].copy_from_slice(&stat.spatial_complexity.to_le_bytes());
+        hdr[30..38].copy_from_slice(&stat.temporal_mad.to_le_bytes());
+        self.writer.write_all(&hdr).map_err(|e| e.to_string())?;
+        self.writer.write_all(y).map_err(|e| e.to_string())?;
+        self.writer.write_all(u).map_err(|e| e.to_string())?;
+        self.writer.write_all(v).map_err(|e| e.to_string())?;
+        self.frame_count += 1;
+        if vfr_dur_us > 0 {
+            self.has_vfr = true;
+            self.vfr_total_us = self.vfr_total_us.saturating_add(vfr_dur_us);
+        }
+        if !self.stats_spilled {
+            let next_bytes = self
+                .stats
+                .len()
+                .saturating_add(1)
+                .saturating_mul(std::mem::size_of::<TwoPassFrameStat>());
+            if next_bytes <= self.stats_ram_budget_bytes {
+                self.stats.push(stat);
+            } else {
+                // Exceeded the active R16 Standard/Performance RAM share: drop
+                // in-RAM stat history immediately and stream headers from disk
+                // in bounded windows during Pass 2.
+                self.stats = Vec::new();
+                self.stats_spilled = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_audio_record(&mut self, samples: &[f32], channels: usize) -> R<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let ch = channels.max(1);
+        let chunk_samples = ((SPOOL_AUDIO_CHUNK_SAMPLES / ch).max(1)) * ch;
+        for chunk in samples.chunks(chunk_samples) {
+            self.writer
+                .write_all(&[SPOOL_TAG_AUDIO])
+                .map_err(|e| e.to_string())?;
+            self.writer
+                .write_all(&(chunk.len() as u32).to_le_bytes())
+                .map_err(|e| e.to_string())?;
+            for &sample in chunk {
+                self.writer
+                    .write_all(&sample.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_extra_audio_record(
+        &mut self,
+        extra_index: usize,
+        samples: &[f32],
+        channels: usize,
+    ) -> R<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let ch = channels.max(1);
+        let chunk_samples = ((SPOOL_AUDIO_CHUNK_SAMPLES / ch).max(1)) * ch;
+        let idx_bytes = u32::try_from(extra_index)
+            .map_err(|_| "Extra audio track index exceeds u32 range")?
+            .to_le_bytes();
+        for chunk in samples.chunks(chunk_samples) {
+            self.writer
+                .write_all(&[SPOOL_TAG_EXTRA_AUDIO])
+                .map_err(|e| e.to_string())?;
+            self.writer.write_all(&idx_bytes).map_err(|e| e.to_string())?;
+            self.writer
+                .write_all(&(chunk.len() as u32).to_le_bytes())
+                .map_err(|e| e.to_string())?;
+            for &sample in chunk {
+                self.writer
+                    .write_all(&sample.to_le_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn spool_path(&self) -> &Path {
+        &self.cleanup.path
+    }
+}
+
+fn two_pass_stats_ram_budget(
+    mode: crate::memory_budget::ResourceMode,
+    ceiling_bytes: u64,
+    option_mb: u64,
+) -> usize {
+    use crate::memory_budget::{ResourceMode, UNBOUNDED_CEILING};
+    if mode == ResourceMode::Yolo {
+        return usize::MAX;
+    }
+    let opt_bytes = if option_mb > 0 {
+        option_mb.saturating_mul(1024 * 1024)
+    } else {
+        u64::MAX
+    };
+    let active_ceiling = if ceiling_bytes == 0 || ceiling_bytes == UNBOUNDED_CEILING {
+        if opt_bytes != u64::MAX {
+            opt_bytes
+        } else {
+            256 * 1024 * 1024
+        }
+    } else {
+        ceiling_bytes.min(opt_bytes)
+    };
+    let hard_cap: u64 = match mode {
+        ResourceMode::Standard => 32 * 1024 * 1024,
+        ResourceMode::Performance => 128 * 1024 * 1024,
+        ResourceMode::Yolo => u64::MAX,
+    };
+    usize::try_from((active_ceiling / 16).min(hard_cap)).unwrap_or(usize::MAX)
+}
+
+fn two_pass_frame_weight(stat: &TwoPassFrameStat) -> f64 {
+    let idr_boost = if stat.is_idr { 2.4 } else { 1.0 };
+    ((stat.spatial_complexity * 0.75 + stat.temporal_mad * 1.45 + 4.0) * idr_boost).powf(0.60)
+}
+
+fn two_pass_weight_hist_bin(weight: f64) -> usize {
+    let scaled = ((weight.max(1.0).ln() / 6.0) * 127.0).round();
+    scaled.clamp(0.0, 127.0) as usize
+}
+
+fn solve_global_two_pass_base_qp(
+    hist_non_idr: &[(u64, f64); 128],
+    hist_idr: &[(u64, f64); 128],
+    total_frames: usize,
+    mean_weight: f64,
+    target_bitrate_kbps: u32,
+    fps: u32,
+    qp_min: u8,
+    qp_max: u8,
+) -> f64 {
+    let f = fps.max(1);
+    let qmin = f64::from(qp_min.min(51));
+    let qmax = f64::from(qp_max.clamp(qp_min.min(51), 51));
+    let target_frame_bits = (f64::from(target_bitrate_kbps.max(1)) * 1000.0) / f64::from(f);
+    let total_budget = target_frame_bits * (total_frames.max(1) as f64);
+    let est_bits = |base: f64, qp: f64| -> f64 { base * 2.0f64.powf((24.0 - qp) / 6.0) };
+
+    let mut lo = qmin;
+    let mut hi = qmax;
+    for _ in 0..24 {
+        let mid = 0.5 * (lo + hi);
+        let mut sum = 0.0f64;
+        for (is_idr, bins) in [(false, hist_non_idr), (true, hist_idr)] {
+            let adj = if is_idr { -2.0 } else { 0.0 };
+            for &(count, w_sum) in bins {
+                if count == 0 {
+                    continue;
+                }
+                let avg_w = w_sum / (count as f64);
+                let b = target_frame_bits * (avg_w / mean_weight.max(1.0));
+                let rel_cplx = ((b / target_frame_bits.max(1.0)).ln() * 2.0).clamp(-4.0, 4.0);
+                let qp = (mid + adj + rel_cplx).clamp(qmin, qmax);
+                sum += (count as f64) * est_bits(b, qp);
+            }
+        }
+        if sum > total_budget {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_two_pass_window_qps(
+    window: &[TwoPassFrameStat],
+    global_mean_weight: f64,
+    solved_base: f64,
+    target_bitrate_kbps: u32,
+    max_bitrate_kbps: Option<u32>,
+    fps: u32,
+    qp_min: u8,
+    qp_max: u8,
+) -> Vec<u8> {
+    if window.is_empty() {
+        return Vec::new();
+    }
+    let f = fps.max(1);
+    let qmin = qp_min.min(51);
+    let qmax = qp_max.clamp(qmin, 51);
+    let target_frame_bits = (f64::from(target_bitrate_kbps.max(1)) * 1000.0) / f64::from(f);
+    let est_bits = |base: f64, qp: f64| -> f64 { base * 2.0f64.powf((24.0 - qp) / 6.0) };
+    let base_bits: Vec<f64> = window
+        .iter()
+        .map(|s| target_frame_bits * (two_pass_frame_weight(s) / global_mean_weight.max(1.0)))
+        .collect();
+    let mut qps: Vec<u8> = window
+        .iter()
+        .zip(&base_bits)
+        .map(|(s, &b)| {
+            let adj = if s.is_idr { -2.0 } else { 0.0 };
+            let rel_cplx = ((b / target_frame_bits.max(1.0)).ln() * 2.0).clamp(-4.0, 4.0);
+            (solved_base + adj + rel_cplx)
+                .round()
+                .clamp(f64::from(qmin), f64::from(qmax)) as u8
+        })
+        .collect();
+    if let Some(max_kbps) = max_bitrate_kbps.filter(|&v| v > 0) {
+        let max_window_bits = f64::from(max_kbps) * 1000.0;
+        let win = (f as usize).min(window.len()).max(1);
+        for start in 0..=window.len().saturating_sub(win) {
+            let end = start + win;
+            for _ in 0..16 {
+                let win_bits: f64 = (start..end)
+                    .map(|i| est_bits(base_bits[i], f64::from(qps[i])))
+                    .sum();
+                let scaled = win_bits * (f64::from(f) / (win as f64));
+                if scaled <= max_window_bits {
+                    break;
+                }
+                let mut raised = false;
+                for qp in &mut qps[start..end] {
+                    if *qp < qmax {
+                        *qp = (*qp + 1).min(qmax);
+                        raised = true;
+                    }
+                }
+                if !raised {
+                    break;
+                }
+            }
+        }
+    }
+    qps
+}
+
+fn read_spool_tag(reader: &mut BufReader<File>) -> R<Option<u8>> {
+    let mut tag = [0u8; 1];
+    match reader.read_exact(&mut tag) {
+        Ok(()) => Ok(Some(tag[0])),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn read_spool_video_header(
+    reader: &mut BufReader<File>,
+    frame_index: usize,
+) -> R<(u64, u32, u64, TwoPassFrameStat)> {
+    let mut hdr = [0u8; SPOOL_VIDEO_HEADER_BYTES];
+    reader.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+    let pts_us = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+    let duration_ticks = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+    let vfr_dur_us = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
+    let is_idr = hdr[20] != 0;
+    let spatial_complexity = f64::from_le_bytes(hdr[21..29].try_into().unwrap());
+    let temporal_mad = f64::from_le_bytes(hdr[29..37].try_into().unwrap());
+    Ok((
+        pts_us,
+        duration_ticks,
+        vfr_dur_us,
+        TwoPassFrameStat {
+            frame_index,
+            is_idr,
+            spatial_complexity,
+            temporal_mad,
+        },
+    ))
+}
+
+fn read_spool_f32_samples(
+    reader: &mut BufReader<File>,
+    count: usize,
+    out: &mut Vec<f32>,
+) -> R<()> {
+    out.clear();
+    out.reserve(count);
+    let mut buf = [0u8; 4];
+    for _ in 0..count {
+        reader.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        out.push(f32::from_le_bytes(buf));
+    }
+    Ok(())
 }
 
 enum AudioCoder {
@@ -2272,7 +2702,7 @@ fn validate_safe_new_output_path(path: &Path) -> R<()> {
     }
 }
 
-fn open_exclusive_new_file(path: &Path) -> R<File> {
+fn open_exclusive_new_file_raw(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create_new(true);
     #[cfg(any(
@@ -2296,7 +2726,11 @@ fn open_exclusive_new_file(path: &Path) -> R<File> {
         #[cfg(target_os = "macos")]
         opts.custom_flags(0x0100);
     }
-    opts.open(path).map_err(|e| match e.kind() {
+    opts.open(path)
+}
+
+fn open_exclusive_new_file(path: &Path) -> R<File> {
+    open_exclusive_new_file_raw(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::AlreadyExists => format!(
             "The output {} already exists; refusing to overwrite",
             path.display()
@@ -2320,6 +2754,28 @@ impl ContainerMediaSink {
             }
         }
         reject_symlink_ancestors(path)?;
+
+        // Validate container/video-codec compatibility truthfully BEFORE opening
+        // any output file or scratch spool. Never silently substitute VP8 when
+        // the caller requested H.264, HEVC, ProRes, or DNxHR.
+        match (options.container, options.video_codec) {
+            (RecordingContainer::WebM, RecordingVideoCodec::Vp8 | RecordingVideoCodec::Av1) => {}
+            (RecordingContainer::WebM, other) => {
+                return Err(format!(
+                    "WebM container does not support video codec '{}'; WebM supports 'vp8' or 'av1' (choose MP4, Matroska, or QuickTime for '{}')",
+                    other.key(),
+                    other.key()
+                ));
+            }
+            (RecordingContainer::Matroska, RecordingVideoCodec::Vp8) => {}
+            (container, RecordingVideoCodec::Vp8) => {
+                return Err(format!(
+                    "{} container does not support video codec 'vp8'; choose WebM or Matroska for VP8",
+                    container.label()
+                ));
+            }
+            _ => {}
+        }
 
         let rounded_fps = ((u64::from(options.fps.0) + u64::from(options.fps.1) / 2)
             / u64::from(options.fps.1.max(1)))
@@ -2345,23 +2801,22 @@ impl ContainerMediaSink {
                     options.split_mode
                 ));
             }
-            if options.container != RecordingContainer::WebM {
-                match options.video_codec {
-                    RecordingVideoCodec::H264
-                    | RecordingVideoCodec::H264Intra
-                    | RecordingVideoCodec::Av1 => {}
-                    RecordingVideoCodec::Hevc | RecordingVideoCodec::HevcIntra => {
-                        return Err(format!(
-                            "Two-pass VBR is not supported by the uncompressed PCM software {} intra coder; select h264, h264_intra, av1, or webm/vp8 for two-pass VBR, or use one-pass rate control for HEVC",
-                            options.video_codec.key()
-                        ));
-                    }
-                    RecordingVideoCodec::ProRes | RecordingVideoCodec::Dnxhr => {
-                        return Err(format!(
-                            "Two-pass VBR is not supported for intraframe mezzanine codec '{}'; use one-pass mezzanine output or select h264, h264_intra, av1, or webm/vp8 for two-pass VBR",
-                            options.video_codec.key()
-                        ));
-                    }
+            match options.video_codec {
+                RecordingVideoCodec::H264
+                | RecordingVideoCodec::H264Intra
+                | RecordingVideoCodec::Av1
+                | RecordingVideoCodec::Vp8 => {}
+                RecordingVideoCodec::Hevc | RecordingVideoCodec::HevcIntra => {
+                    return Err(format!(
+                        "Two-pass VBR is not supported by the uncompressed PCM software {} intra coder; select h264, h264_intra, av1, or vp8 for two-pass VBR, or use one-pass rate control for HEVC",
+                        options.video_codec.key()
+                    ));
+                }
+                RecordingVideoCodec::ProRes | RecordingVideoCodec::Dnxhr => {
+                    return Err(format!(
+                        "Two-pass VBR is not supported for intraframe mezzanine codec '{}'; use one-pass mezzanine output or select h264, h264_intra, av1, or vp8 for two-pass VBR",
+                        options.video_codec.key()
+                    ));
                 }
             }
         }
@@ -2456,68 +2911,50 @@ impl ContainerMediaSink {
             "quality" | "max_quality"
         ) || options.video_bitrate_kbps >= 100_000;
 
-        let video_coder = if options.container == RecordingContainer::WebM {
-            if options.video_codec == RecordingVideoCodec::Av1 {
-                VideoCoder::Av1(Av1IntraEncoder::new(
-                    options.width,
-                    options.height,
-                    options.fps,
-                    options.color_primaries.min(255) as u8,
-                    options.transfer_characteristics.min(255) as u8,
-                    options.matrix_coefficients.min(255) as u8,
-                    options.full_range,
-                    options.video_bitrate_kbps,
-                    options.max_bitrate_kbps,
-                    av1_rate_mode,
-                )?)
-            } else {
-                VideoCoder::Vp8(Vp8Encoder::new(
-                    options.width,
-                    options.height,
-                    options.qp_crf,
-                    options.video_bitrate_kbps,
-                ))
+        let video_coder = match options.video_codec {
+            RecordingVideoCodec::H264 => {
+                let mode = two_pass_requested.then_some(RateControlMode::Vbr2Pass);
+                VideoCoder::H264(RealH264Encoder::with_config(build_h264_cfg(mode, false)))
             }
-        } else {
-            match options.video_codec {
-                RecordingVideoCodec::H264 => {
-                    let mode = two_pass_requested.then_some(RateControlMode::Vbr2Pass);
-                    VideoCoder::H264(RealH264Encoder::with_config(build_h264_cfg(mode, false)))
-                }
-                RecordingVideoCodec::H264Intra => {
-                    let mode = two_pass_requested.then_some(RateControlMode::Vbr2Pass);
-                    VideoCoder::H264(RealH264Encoder::with_config(build_h264_cfg(mode, true)))
-                }
-                RecordingVideoCodec::Hevc | RecordingVideoCodec::HevcIntra => {
-                    VideoCoder::Hevc(HevcIntraEncoder::new(options.width, options.height, options.fps))
-                }
-                RecordingVideoCodec::Av1 => VideoCoder::Av1(Av1IntraEncoder::new(
-                    options.width,
-                    options.height,
-                    options.fps,
-                    options.color_primaries.min(255) as u8,
-                    options.transfer_characteristics.min(255) as u8,
-                    options.matrix_coefficients.min(255) as u8,
-                    options.full_range,
-                    options.video_bitrate_kbps,
-                    options.max_bitrate_kbps,
-                    av1_rate_mode,
-                )?),
-                RecordingVideoCodec::ProRes => VideoCoder::ProRes(Rdd36IntraEncoder::new(
-                    options.width,
-                    options.height,
-                    options.fps,
-                    options.color_primaries.min(255) as u8,
-                    options.transfer_characteristics.min(255) as u8,
-                    options.matrix_coefficients.min(255) as u8,
-                    high_quality_mezz,
-                )),
-                RecordingVideoCodec::Dnxhr => VideoCoder::Dnxhr(Vc3IntraEncoder::new(
-                    options.width,
-                    options.height,
-                    high_quality_mezz,
-                )),
+            RecordingVideoCodec::H264Intra => {
+                let mode = two_pass_requested.then_some(RateControlMode::Vbr2Pass);
+                VideoCoder::H264(RealH264Encoder::with_config(build_h264_cfg(mode, true)))
             }
+            RecordingVideoCodec::Hevc | RecordingVideoCodec::HevcIntra => {
+                VideoCoder::Hevc(HevcIntraEncoder::new(options.width, options.height, options.fps))
+            }
+            RecordingVideoCodec::Av1 => VideoCoder::Av1(Av1IntraEncoder::new(
+                options.width,
+                options.height,
+                options.fps,
+                options.color_primaries.min(255) as u8,
+                options.transfer_characteristics.min(255) as u8,
+                options.matrix_coefficients.min(255) as u8,
+                options.full_range,
+                options.video_bitrate_kbps,
+                options.max_bitrate_kbps,
+                av1_rate_mode,
+            )?),
+            RecordingVideoCodec::Vp8 => VideoCoder::Vp8(Vp8Encoder::new(
+                options.width,
+                options.height,
+                options.qp_crf,
+                options.video_bitrate_kbps,
+            )),
+            RecordingVideoCodec::ProRes => VideoCoder::ProRes(Rdd36IntraEncoder::new(
+                options.width,
+                options.height,
+                options.fps,
+                options.color_primaries.min(255) as u8,
+                options.transfer_characteristics.min(255) as u8,
+                options.matrix_coefficients.min(255) as u8,
+                high_quality_mezz,
+            )),
+            RecordingVideoCodec::Dnxhr => VideoCoder::Dnxhr(Vc3IntraEncoder::new(
+                options.width,
+                options.height,
+                high_quality_mezz,
+            )),
         };
 
         // Effective audio codec compatibility per container:
@@ -2727,32 +3164,18 @@ impl ContainerMediaSink {
             }
         }
 
+        let shared_mem = crate::memory_budget::shared_policy();
         let two_pass_spool = if two_pass_requested {
-            let spool_path = path.with_extension(format!(
-                "{}.pass1.yuv.tmp",
-                options.container.extension()
-            ));
-            let spool_file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&spool_path)
-                .map_err(|e| format!("Cannot create 2-pass analysis spool {}: {e}", spool_path.display()))?;
-            Some(TwoPassSpool {
-                path: spool_path,
-                file: spool_file,
-                quarter_res: multipass_lower == "quarter_res",
-                stats: Vec::new(),
-                prev_y: None,
-                prev_u: None,
-                prev_v: None,
-                frame_pts_us: Vec::new(),
-                frame_durations: Vec::new(),
-                vfr_durations_us: Vec::new(),
-                audio_chunks: Vec::new(),
-                extra_audio_chunks: Vec::new(),
-            })
+            let stats_budget = two_pass_stats_ram_budget(
+                shared_mem.mode,
+                shared_mem.system_ceiling(),
+                options.memory_budget_mb,
+            );
+            Some(TwoPassSpool::create_exclusive(
+                path,
+                multipass_lower == "quarter_res",
+                stats_budget,
+            )?)
         } else {
             None
         };
@@ -2768,7 +3191,6 @@ impl ContainerMediaSink {
             audio_channels,
         )?;
 
-        let shared_mem = crate::memory_budget::shared_policy();
         let mem_policy = match shared_mem.mode {
             crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
             crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
@@ -3253,9 +3675,10 @@ impl ContainerMediaSink {
         }
 
         // Two-pass VBR Pass 1: analyze spatial/temporal complexity and spool raw YUV frames
-        // to our temporary file; Pass 2 solves global bit allocation and encodes in finish().
+        // + frame metadata to our exclusive temporary file; Pass 2 solves bit allocation
+        // under the active R16 budget and encodes in finish().
         if let Some(spool) = self.two_pass_spool.as_mut() {
-            let idx = spool.stats.len();
+            let idx = spool.frame_count;
             let pts_us = (u128::from(idx as u64) * 1_000_000 * u128::from(self.options.fps.1)
                 / u128::from(self.options.fps.0)) as u64;
             let stat = analyze_two_pass_frame(
@@ -3267,15 +3690,18 @@ impl ContainerMediaSink {
                 self.options.keyframe_interval_frames.max(1),
                 spool.quarter_res,
             );
-            spool.file.write_all(&y[..pixels]).map_err(|e| e.to_string())?;
-            spool.file.write_all(&u[..chroma]).map_err(|e| e.to_string())?;
-            spool.file.write_all(&v[..chroma]).map_err(|e| e.to_string())?;
+            spool.write_video_record(
+                pts_us,
+                self.options.fps.1,
+                0,
+                stat,
+                &y[..pixels],
+                &u[..chroma],
+                &v[..chroma],
+            )?;
             spool.prev_y = Some(y[..pixels].to_vec());
             spool.prev_u = Some(u[..chroma].to_vec());
             spool.prev_v = Some(v[..chroma].to_vec());
-            spool.stats.push(stat);
-            spool.frame_pts_us.push(pts_us);
-            spool.frame_durations.push(self.options.fps.1);
             self.frame_index += 1;
             return Ok(());
         }
@@ -3510,7 +3936,7 @@ impl ContainerMediaSink {
             .clamp(1, u128::from(u32::MAX)) as u32;
 
         if let Some(spool) = self.two_pass_spool.as_mut() {
-            let idx = spool.stats.len();
+            let idx = spool.frame_count;
             let chroma = pixels / 4;
             let stat = analyze_two_pass_frame(
                 &y[..pixels],
@@ -3521,16 +3947,18 @@ impl ContainerMediaSink {
                 self.options.keyframe_interval_frames.max(1),
                 spool.quarter_res,
             );
-            spool.file.write_all(&y[..pixels]).map_err(|e| e.to_string())?;
-            spool.file.write_all(&u[..chroma]).map_err(|e| e.to_string())?;
-            spool.file.write_all(&v[..chroma]).map_err(|e| e.to_string())?;
+            spool.write_video_record(
+                seg_pts_us,
+                duration_90k,
+                clamped_dur_us,
+                stat,
+                &y[..pixels],
+                &u[..chroma],
+                &v[..chroma],
+            )?;
             spool.prev_y = Some(y[..pixels].to_vec());
             spool.prev_u = Some(u[..chroma].to_vec());
             spool.prev_v = Some(v[..chroma].to_vec());
-            spool.stats.push(stat);
-            spool.frame_pts_us.push(seg_pts_us);
-            spool.frame_durations.push(duration_90k);
-            spool.vfr_durations_us.push(clamped_dur_us);
             self.frame_index += 1;
             return Ok(());
         }
@@ -3716,8 +4144,7 @@ impl ContainerMediaSink {
             return Err("Audio samples are not channel-aligned".into());
         }
         if let Some(spool) = self.two_pass_spool.as_mut() {
-            spool.audio_chunks.push(samples.to_vec());
-            return Ok(());
+            return spool.write_audio_record(samples, self.input_channels);
         }
 
         // Apply negative `audio.sync_offset_ms` by dropping leading input frames.
@@ -3849,8 +4276,7 @@ impl ContainerMediaSink {
             return Err("Secondary audio samples are not channel-aligned".into());
         }
         if let Some(spool) = self.two_pass_spool.as_mut() {
-            spool.extra_audio_chunks.push((extra_index, samples.to_vec()));
-            return Ok(());
+            return spool.write_extra_audio_record(extra_index, samples, track.input_channels);
         }
         let mapped: Vec<f32> = if track.input_channels == track.audio_channels {
             samples.to_vec()
@@ -4045,11 +4471,14 @@ impl ContainerMediaSink {
             return Err("The movie contains no pictures".into());
         }
 
-        // Execute genuine Pass 2 when 2-pass VBR spooled Pass-1 complexity stats.
+        // Execute genuine Pass 2 when 2-pass VBR spooled Pass-1 frames, metadata, and audio.
         if let Some(mut spool) = self.two_pass_spool.take() {
-            let effective_fps = if !self.options.cfr && !spool.vfr_durations_us.is_empty() {
-                let total_us: u64 = spool.vfr_durations_us.iter().copied().sum::<u64>().max(1_000);
-                (((spool.stats.len() as u128) * 1_000_000 + u128::from(total_us) / 2)
+            spool.prev_y = None;
+            spool.prev_u = None;
+            spool.prev_v = None;
+            let effective_fps = if !self.options.cfr && spool.has_vfr && spool.vfr_total_us > 0 {
+                let total_us = spool.vfr_total_us.max(1_000);
+                (((spool.frame_count as u128) * 1_000_000 + u128::from(total_us) / 2)
                     / u128::from(total_us))
                 .clamp(1, 240) as u32
             } else {
@@ -4063,81 +4492,327 @@ impl ContainerMediaSink {
                 VideoCoder::Vp8(_) => (6, 48),
                 _ => (10, 46),
             };
-            let planned_qps = plan_two_pass_qps(
-                &spool.stats,
-                self.options.video_bitrate_kbps,
-                self.options.max_bitrate_kbps,
-                effective_fps,
-                qp_min,
-                qp_max,
-            );
-            match &mut self.video_coder {
-                VideoCoder::H264(enc) => enc.load_two_pass_plan(planned_qps),
-                VideoCoder::Av1(enc) => enc.load_two_pass_plan(planned_qps),
-                VideoCoder::Vp8(enc) => enc.load_two_pass_plan(planned_qps),
-                _ => {
-                    return Err(format!(
-                        "Two-pass VBR is not supported by codec '{}'",
-                        self.options.video_codec.key()
-                    ));
-                }
-            }
-            spool.file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            let TwoPassSpool {
+                mut writer,
+                cleanup,
+                frame_count,
+                stats_ram_budget_bytes,
+                stats,
+                stats_spilled,
+                ..
+            } = spool;
+            writer.flush().map_err(|e| e.to_string())?;
+            let mut file = writer.into_inner().map_err(|e| e.into_error().to_string())?;
+            file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            let mut reader = BufReader::with_capacity(SPOOL_IO_BUF_BYTES, file);
             let pixels = self.options.width * self.options.height;
             let chroma = pixels / 4;
+            let yuv_bytes = (pixels + 2 * chroma) as i64;
             let mut y_buf = vec![0u8; pixels];
             let mut u_buf = vec![0u8; chroma];
             let mut v_buf = vec![0u8; chroma];
+            let mut audio_buf: Vec<f32> = Vec::with_capacity(SPOOL_AUDIO_CHUNK_SAMPLES);
             self.frame_index = 0;
-            for (idx, stat) in spool.stats.iter().enumerate() {
-                spool.file.read_exact(&mut y_buf).map_err(|e| e.to_string())?;
-                spool.file.read_exact(&mut u_buf).map_err(|e| e.to_string())?;
-                spool.file.read_exact(&mut v_buf).map_err(|e| e.to_string())?;
-                let seg_pts_us = spool.frame_pts_us[idx];
-                let duration_ticks = spool
-                    .frame_durations
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(self.options.fps.1);
-                if !self.options.cfr {
-                    if let Some(&dur_us) = spool.vfr_durations_us.get(idx) {
-                        self.vfr_durations.push(duration_ticks);
-                        self.vfr_total_us = self.vfr_total_us.saturating_add(dur_us);
+
+            let load_plan = |coder: &mut VideoCoder, qps: Vec<u8>, codec_key: &str| -> R<()> {
+                match coder {
+                    VideoCoder::H264(enc) => {
+                        enc.load_two_pass_plan(qps);
+                        Ok(())
+                    }
+                    VideoCoder::Av1(enc) => {
+                        enc.load_two_pass_plan(qps);
+                        Ok(())
+                    }
+                    VideoCoder::Vp8(enc) => {
+                        enc.load_two_pass_plan(qps);
+                        Ok(())
+                    }
+                    _ => Err(format!("Two-pass VBR is not supported by codec '{codec_key}'")),
+                }
+            };
+
+            if !stats_spilled {
+                let planned_qps = plan_two_pass_qps(
+                    &stats,
+                    self.options.video_bitrate_kbps,
+                    self.options.max_bitrate_kbps,
+                    effective_fps,
+                    qp_min,
+                    qp_max,
+                );
+                drop(stats);
+                load_plan(&mut self.video_coder, planned_qps, self.options.video_codec.key())?;
+                let mut frame_idx = 0usize;
+                while let Some(tag) = read_spool_tag(&mut reader)? {
+                    match tag {
+                        SPOOL_TAG_VIDEO => {
+                            let (seg_pts_us, duration_ticks, vfr_dur_us, stat) =
+                                read_spool_video_header(&mut reader, frame_idx)?;
+                            frame_idx += 1;
+                            reader.read_exact(&mut y_buf).map_err(|e| e.to_string())?;
+                            reader.read_exact(&mut u_buf).map_err(|e| e.to_string())?;
+                            reader.read_exact(&mut v_buf).map_err(|e| e.to_string())?;
+                            if !self.options.cfr && vfr_dur_us > 0 {
+                                self.vfr_durations.push(duration_ticks);
+                                self.vfr_total_us = self.vfr_total_us.saturating_add(vfr_dur_us);
+                            }
+                            let force_idr = stat.is_idr;
+                            let (sample_bytes, keyframe) = match &mut self.video_coder {
+                                VideoCoder::H264(enc) => {
+                                    let (sample, _) = enc.encode_yuv420p(
+                                        &self.topology,
+                                        &y_buf,
+                                        &u_buf,
+                                        &v_buf,
+                                        seg_pts_us,
+                                        force_idr,
+                                    );
+                                    (sample.avcc_sample, sample.keyframe)
+                                }
+                                VideoCoder::Av1(enc) => {
+                                    (enc.encode_frame(&y_buf, &u_buf, &v_buf, force_idr), true)
+                                }
+                                VideoCoder::Vp8(enc) => {
+                                    (enc.encode_keyframe(&y_buf, &u_buf, &v_buf), true)
+                                }
+                                _ => unreachable!(
+                                    "unsupported 2-pass codecs are rejected in ContainerMediaSink::create"
+                                ),
+                            };
+                            self.write_video_sample_to_backend(
+                                &sample_bytes,
+                                keyframe,
+                                seg_pts_us,
+                                duration_ticks,
+                            )?;
+                        }
+                        SPOOL_TAG_AUDIO => {
+                            let mut count_bytes = [0u8; 4];
+                            reader.read_exact(&mut count_bytes).map_err(|e| e.to_string())?;
+                            let count = u32::from_le_bytes(count_bytes) as usize;
+                            read_spool_f32_samples(&mut reader, count, &mut audio_buf)?;
+                            self.push_audio(&audio_buf)?;
+                        }
+                        SPOOL_TAG_EXTRA_AUDIO => {
+                            let mut hdr = [0u8; 8];
+                            reader.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+                            let extra_idx = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+                            let count = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+                            read_spool_f32_samples(&mut reader, count, &mut audio_buf)?;
+                            self.push_extra_audio(extra_idx, &audio_buf)?;
+                        }
+                        other => {
+                            return Err(format!("Corrupt 2-pass spool record tag {other}"));
+                        }
                     }
                 }
-                let force_idr = stat.is_idr;
-                let (sample_bytes, keyframe) = match &mut self.video_coder {
-                    VideoCoder::H264(enc) => {
-                        let (sample, _) = enc.encode_yuv420p(
-                            &self.topology,
-                            &y_buf,
-                            &u_buf,
-                            &v_buf,
-                            seg_pts_us,
-                            force_idr,
-                        );
-                        (sample.avcc_sample, sample.keyframe)
+            } else {
+                // Bounded-RAM streaming Pass 2: stats were spilled out of RAM to honor
+                // the active R16 Standard/Performance budget.
+                // Step 1: O(1)-RAM header scan builds a compact 2x128 weight histogram
+                // (4 KiB total) to solve the exact global base QP across the whole recording.
+                let mut hist_non_idr = [(0u64, 0.0f64); 128];
+                let mut hist_idr = [(0u64, 0.0f64); 128];
+                let mut weight_sum = 0.0f64;
+                let mut scanned_frames = 0usize;
+                while let Some(tag) = read_spool_tag(&mut reader)? {
+                    match tag {
+                        SPOOL_TAG_VIDEO => {
+                            let (_, _, _, stat) =
+                                read_spool_video_header(&mut reader, scanned_frames)?;
+                            scanned_frames += 1;
+                            let w = two_pass_frame_weight(&stat);
+                            weight_sum += w;
+                            let bin = two_pass_weight_hist_bin(w);
+                            let slot = if stat.is_idr {
+                                &mut hist_idr[bin]
+                            } else {
+                                &mut hist_non_idr[bin]
+                            };
+                            slot.0 += 1;
+                            slot.1 += w;
+                            reader
+                                .seek(SeekFrom::Current(yuv_bytes))
+                                .map_err(|e| e.to_string())?;
+                        }
+                        SPOOL_TAG_AUDIO => {
+                            let mut count_bytes = [0u8; 4];
+                            reader.read_exact(&mut count_bytes).map_err(|e| e.to_string())?;
+                            let skip = i64::from(u32::from_le_bytes(count_bytes)) * 4;
+                            reader
+                                .seek(SeekFrom::Current(skip))
+                                .map_err(|e| e.to_string())?;
+                        }
+                        SPOOL_TAG_EXTRA_AUDIO => {
+                            let mut hdr = [0u8; 8];
+                            reader.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+                            let count = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                            let skip = i64::from(count) * 4;
+                            reader
+                                .seek(SeekFrom::Current(skip))
+                                .map_err(|e| e.to_string())?;
+                        }
+                        other => {
+                            return Err(format!("Corrupt 2-pass spool record tag {other}"));
+                        }
                     }
-                    VideoCoder::Av1(enc) => (enc.encode_frame(&y_buf, &u_buf, &v_buf, force_idr), true),
-                    VideoCoder::Vp8(enc) => (enc.encode_keyframe(&y_buf, &u_buf, &v_buf), true),
-                    _ => unreachable!("unsupported 2-pass codecs are rejected in ContainerMediaSink::create"),
-                };
-                self.write_video_sample_to_backend(
-                    &sample_bytes,
-                    keyframe,
-                    seg_pts_us,
-                    duration_ticks,
-                )?;
+                }
+                let total_frames = scanned_frames.max(frame_count).max(1);
+                let global_mean_weight = (weight_sum / (total_frames as f64)).max(1.0);
+                let solved_base = solve_global_two_pass_base_qp(
+                    &hist_non_idr,
+                    &hist_idr,
+                    total_frames,
+                    global_mean_weight,
+                    self.options.video_bitrate_kbps,
+                    effective_fps,
+                    qp_min,
+                    qp_max,
+                );
+
+                // Step 2: Stream bounded windows fitting inside the active R16 share.
+                let bytes_per_frame_plan = std::mem::size_of::<TwoPassFrameStat>() + 16;
+                let window_frames = (stats_ram_budget_bytes / bytes_per_frame_plan.max(1))
+                    .clamp(1, 4096);
+                let mut window_stats: Vec<TwoPassFrameStat> = Vec::with_capacity(window_frames);
+                reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+                let mut frame_idx = 0usize;
+                loop {
+                    let window_start = reader.stream_position().map_err(|e| e.to_string())?;
+                    window_stats.clear();
+                    let mut scan_idx = frame_idx;
+                    let mut saw_any_record = false;
+                    while window_stats.len() < window_frames {
+                        let Some(tag) = read_spool_tag(&mut reader)? else {
+                            break;
+                        };
+                        saw_any_record = true;
+                        match tag {
+                            SPOOL_TAG_VIDEO => {
+                                let (_, _, _, stat) =
+                                    read_spool_video_header(&mut reader, scan_idx)?;
+                                scan_idx += 1;
+                                window_stats.push(stat);
+                                reader
+                                    .seek(SeekFrom::Current(yuv_bytes))
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            SPOOL_TAG_AUDIO => {
+                                let mut count_bytes = [0u8; 4];
+                                reader.read_exact(&mut count_bytes).map_err(|e| e.to_string())?;
+                                let skip = i64::from(u32::from_le_bytes(count_bytes)) * 4;
+                                reader
+                                    .seek(SeekFrom::Current(skip))
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            SPOOL_TAG_EXTRA_AUDIO => {
+                                let mut hdr = [0u8; 8];
+                                reader.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+                                let count = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
+                                let skip = i64::from(count) * 4;
+                                reader
+                                    .seek(SeekFrom::Current(skip))
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            other => {
+                                return Err(format!("Corrupt 2-pass spool record tag {other}"));
+                            }
+                        }
+                    }
+                    if !saw_any_record {
+                        break;
+                    }
+                    let window_end = reader.stream_position().map_err(|e| e.to_string())?;
+                    if !window_stats.is_empty() {
+                        let window_qps = plan_two_pass_window_qps(
+                            &window_stats,
+                            global_mean_weight,
+                            solved_base,
+                            self.options.video_bitrate_kbps,
+                            self.options.max_bitrate_kbps,
+                            effective_fps,
+                            qp_min,
+                            qp_max,
+                        );
+                        load_plan(&mut self.video_coder, window_qps, self.options.video_codec.key())?;
+                    }
+                    reader
+                        .seek(SeekFrom::Start(window_start))
+                        .map_err(|e| e.to_string())?;
+                    while reader.stream_position().map_err(|e| e.to_string())? < window_end {
+                        let Some(tag) = read_spool_tag(&mut reader)? else {
+                            break;
+                        };
+                        match tag {
+                            SPOOL_TAG_VIDEO => {
+                                let (seg_pts_us, duration_ticks, vfr_dur_us, stat) =
+                                    read_spool_video_header(&mut reader, frame_idx)?;
+                                frame_idx += 1;
+                                reader.read_exact(&mut y_buf).map_err(|e| e.to_string())?;
+                                reader.read_exact(&mut u_buf).map_err(|e| e.to_string())?;
+                                reader.read_exact(&mut v_buf).map_err(|e| e.to_string())?;
+                                if !self.options.cfr && vfr_dur_us > 0 {
+                                    self.vfr_durations.push(duration_ticks);
+                                    self.vfr_total_us =
+                                        self.vfr_total_us.saturating_add(vfr_dur_us);
+                                }
+                                let force_idr = stat.is_idr;
+                                let (sample_bytes, keyframe) = match &mut self.video_coder {
+                                    VideoCoder::H264(enc) => {
+                                        let (sample, _) = enc.encode_yuv420p(
+                                            &self.topology,
+                                            &y_buf,
+                                            &u_buf,
+                                            &v_buf,
+                                            seg_pts_us,
+                                            force_idr,
+                                        );
+                                        (sample.avcc_sample, sample.keyframe)
+                                    }
+                                    VideoCoder::Av1(enc) => {
+                                        (enc.encode_frame(&y_buf, &u_buf, &v_buf, force_idr), true)
+                                    }
+                                    VideoCoder::Vp8(enc) => {
+                                        (enc.encode_keyframe(&y_buf, &u_buf, &v_buf), true)
+                                    }
+                                    _ => unreachable!(
+                                        "unsupported 2-pass codecs are rejected in ContainerMediaSink::create"
+                                    ),
+                                };
+                                self.write_video_sample_to_backend(
+                                    &sample_bytes,
+                                    keyframe,
+                                    seg_pts_us,
+                                    duration_ticks,
+                                )?;
+                            }
+                            SPOOL_TAG_AUDIO => {
+                                let mut count_bytes = [0u8; 4];
+                                reader.read_exact(&mut count_bytes).map_err(|e| e.to_string())?;
+                                let count = u32::from_le_bytes(count_bytes) as usize;
+                                read_spool_f32_samples(&mut reader, count, &mut audio_buf)?;
+                                self.push_audio(&audio_buf)?;
+                            }
+                            SPOOL_TAG_EXTRA_AUDIO => {
+                                let mut hdr = [0u8; 8];
+                                reader.read_exact(&mut hdr).map_err(|e| e.to_string())?;
+                                let extra_idx =
+                                    u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
+                                let count =
+                                    u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+                                read_spool_f32_samples(&mut reader, count, &mut audio_buf)?;
+                                self.push_extra_audio(extra_idx, &audio_buf)?;
+                            }
+                            other => {
+                                return Err(format!("Corrupt 2-pass spool record tag {other}"));
+                            }
+                        }
+                    }
+                }
             }
-            let spooled_audio = std::mem::take(&mut spool.audio_chunks);
-            let spooled_extra = std::mem::take(&mut spool.extra_audio_chunks);
-            drop(spool); // removes temp spool file immediately
-            for chunk in spooled_audio {
-                self.push_audio(&chunk)?;
-            }
-            for (extra_idx, chunk) in spooled_extra {
-                self.push_extra_audio(extra_idx, &chunk)?;
-            }
+            drop(reader); // close handle before unlinking
+            drop(cleanup); // remove only our exclusive temp spool file
             self.passes_executed = 2;
         }
 
@@ -4200,10 +4875,18 @@ impl ContainerMediaSink {
         };
         let audio_tracks_written = usize::from(self.audio_coder.is_some())
             + self.extra_audio.iter().filter(|t| t.samples_emitted > 0).count();
+        let actual_video_codec = match &self.video_coder {
+            VideoCoder::H264(_) => self.options.video_codec.key().to_owned(),
+            VideoCoder::Hevc(_) => self.options.video_codec.key().to_owned(),
+            VideoCoder::Av1(_) => "av1".to_owned(),
+            VideoCoder::ProRes(_) => "prores".to_owned(),
+            VideoCoder::Dnxhr(_) => "dnxhr".to_owned(),
+            VideoCoder::Vp8(_) => "vp8".to_owned(),
+        };
         let report = RecordingFinishReport {
             passes_executed: self.passes_executed,
             rate_control: self.options.rate_control.clone(),
-            video_codec: self.options.video_codec.key().to_owned(),
+            video_codec: actual_video_codec,
             target_bitrate_kbps: self.options.video_bitrate_kbps,
             max_bitrate_kbps: self.options.max_bitrate_kbps,
             measured_avg_bitrate_kbps,
@@ -7154,7 +7837,7 @@ mod tests {
             ("h264_intra_2p.mp4", RecordingContainer::Mp4, RecordingVideoCodec::H264Intra, "two_pass"),
             ("av1_2p.mp4", RecordingContainer::Mp4, RecordingVideoCodec::Av1, "full_res"),
             ("av1_2p.webm", RecordingContainer::WebM, RecordingVideoCodec::Av1, "quarter_res"),
-            ("vp8_2p.webm", RecordingContainer::WebM, RecordingVideoCodec::H264, "two_pass"),
+            ("vp8_2p.webm", RecordingContainer::WebM, RecordingVideoCodec::Vp8, "two_pass"),
         ] {
             let p = dir.join(name);
             let mut opts = ContainerEncodeOptions::basic_default(
@@ -7239,6 +7922,241 @@ mod tests {
                 "{label} refusal must explain two-pass incompatibility, got: {err}"
             );
             assert!(!p.exists(), "refused {label} must not leave an output file behind");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webm_refuses_incompatible_codecs_truthfully_and_honors_vp8_and_av1() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-webm-truthful-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // WebM MUST refuse H.264, H.264 Intra, HEVC, HEVC Intra, ProRes, and DNxHR
+        // in both 1-pass and 2-pass modes rather than silently encoding VP8.
+        for codec in [
+            RecordingVideoCodec::H264,
+            RecordingVideoCodec::H264Intra,
+            RecordingVideoCodec::Hevc,
+            RecordingVideoCodec::HevcIntra,
+            RecordingVideoCodec::ProRes,
+            RecordingVideoCodec::Dnxhr,
+        ] {
+            for (tag, rate_control, multipass) in [
+                ("1pass", "vbr", "single"),
+                ("2pass", "vbr_2pass", "two_pass"),
+            ] {
+                let p = dir.join(format!("refused_{}_{tag}.webm", codec.key()));
+                let mut opts = ContainerEncodeOptions::basic_default(
+                    RecordingContainer::WebM,
+                    64,
+                    48,
+                    (30, 1),
+                    800,
+                    Some((48_000, 2)),
+                );
+                opts.video_codec = codec;
+                opts.rate_control = rate_control.to_owned();
+                opts.multipass = multipass.to_owned();
+                let err = match ContainerMediaSink::create(&p, opts) {
+                    Ok(_) => panic!(
+                        "WebM must refuse {} ({tag}) instead of silently encoding VP8",
+                        codec.key()
+                    ),
+                    Err(e) => e,
+                };
+                assert!(
+                    err.contains("WebM") && err.contains(codec.key()),
+                    "WebM refusal must identify container and requested codec '{}', got: {err}",
+                    codec.key()
+                );
+                assert!(!p.exists(), "refused WebM must not create output {}", p.display());
+            }
+        }
+
+        // Non-EBML containers must refuse VP8 truthfully.
+        let mp4_vp8 = dir.join("refused_vp8.mp4");
+        let mut mp4_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            64,
+            48,
+            (30, 1),
+            800,
+            None,
+        );
+        mp4_opts.video_codec = RecordingVideoCodec::Vp8;
+        let mp4_err = match ContainerMediaSink::create(&mp4_vp8, mp4_opts) {
+            Ok(_) => panic!("MP4 must refuse VP8 video codec"),
+            Err(e) => e,
+        };
+        assert!(mp4_err.contains("vp8"), "expected vp8 refusal, got: {mp4_err}");
+        assert!(!mp4_vp8.exists());
+
+        // Explicit VP8 in WebM succeeds and truthfully reports "vp8" with V_VP8 bitstream.
+        let ok_vp8 = dir.join("explicit_vp8.webm");
+        let mut vp8_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::WebM,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((48_000, 2)),
+        );
+        vp8_opts.video_codec = RecordingVideoCodec::Vp8;
+        let mut sink = ContainerMediaSink::create(&ok_vp8, vp8_opts).unwrap();
+        let audio = test_tone_f32(1600, 2);
+        for f in 0..4 {
+            sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+            sink.push_audio(&audio).unwrap();
+        }
+        let rep = sink.finish_with_report().unwrap();
+        assert_eq!(rep.video_codec, "vp8");
+        let bytes = std::fs::read(&ok_vp8).unwrap();
+        assert!(bytes.windows(5).any(|w| w == b"V_VP8"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_pass_spool_is_exclusive_preserves_preexisting_files_and_bounds_ram_under_r16() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-2pass-spool-safe-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Pre-existing regular file at the old predictable sidecar path must NEVER
+        //    be truncated or deleted by TwoPassSpool creation, finish, or Drop.
+        let out_regular = dir.join("clip_a.mp4");
+        let predictable_sidecar = out_regular.with_extension("mp4.pass1.yuv.tmp");
+        std::fs::write(&predictable_sidecar, b"preexisting-user-sidecar").unwrap();
+
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            64,
+            48,
+            (30, 1),
+            700,
+            Some((48_000, 2)),
+        );
+        opts.rate_control = "vbr_2pass".to_owned();
+        opts.multipass = "full_res".to_owned();
+        opts.extra_audio_tracks.push(ExtraAudioTrackConfig {
+            name: "Commentary".into(),
+            language: *b"eng",
+            sample_rate: 48_000,
+            channels: 2,
+        });
+        let mut sink = ContainerMediaSink::create(&out_regular, opts).unwrap();
+        let actual_spool_path = sink
+            .two_pass_spool
+            .as_ref()
+            .expect("2-pass spool active")
+            .spool_path()
+            .to_path_buf();
+        assert_ne!(
+            actual_spool_path, predictable_sidecar,
+            "2-pass spool must use an unpredictable exclusive path, never predictable .pass1.yuv.tmp"
+        );
+        assert!(actual_spool_path.is_file());
+
+        // Force tight Standard R16 stats RAM budget so stats spill to disk while
+        // audio + extra audio + frame metadata are already spooled to disk (zero RAM Vecs).
+        sink.two_pass_spool.as_mut().unwrap().stats_ram_budget_bytes =
+            std::mem::size_of::<TwoPassFrameStat>() * 4;
+        let audio = test_tone_f32(1600, 2);
+        for f in 0..14 {
+            sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+            sink.push_audio(&audio).unwrap();
+            sink.push_extra_audio(0, &audio).unwrap();
+        }
+        {
+            let spool = sink.two_pass_spool.as_ref().unwrap();
+            assert!(
+                spool.stats_spilled,
+                "Standard tight budget must spill stats out of RAM instead of growing unbounded"
+            );
+            assert!(
+                spool.stats.is_empty(),
+                "spilled TwoPassSpool must drop in-RAM stats Vec immediately"
+            );
+        }
+        let report = sink.finish_with_report().unwrap();
+        assert_eq!(report.passes_executed, 2);
+        assert_eq!(report.frames_encoded, 14);
+        assert_eq!(report.audio_tracks_written, 2);
+        assert!(out_regular.is_file());
+        assert!(
+            !actual_spool_path.exists(),
+            "exclusive 2-pass spool must be cleaned up on finish"
+        );
+        assert_eq!(
+            std::fs::read(&predictable_sidecar).unwrap(),
+            b"preexisting-user-sidecar",
+            "pre-existing file at old predictable sidecar name must survive untouched"
+        );
+
+        // 2. Verify Standard vs YOLO budget helper semantics (R16).
+        let std_budget =
+            two_pass_stats_ram_budget(crate::memory_budget::ResourceMode::Standard, 16 << 30, 0);
+        assert!(std_budget <= 32 * 1024 * 1024, "Standard cap must stay bounded");
+        let yolo_budget =
+            two_pass_stats_ram_budget(crate::memory_budget::ResourceMode::Yolo, 16 << 30, 0);
+        assert_eq!(yolo_budget, usize::MAX, "YOLO mode must lift software caps");
+
+        // 3. Pre-existing symlink at the old predictable sidecar path must NEVER be
+        //    followed, truncated, or deleted even on abrupt Drop of the sink.
+        #[cfg(unix)]
+        {
+            let out_link = dir.join("clip_b.mp4");
+            let target = dir.join("precious_target.bin");
+            std::fs::write(&target, b"must-never-be-truncated-or-deleted").unwrap();
+            let link_sidecar = out_link.with_extension("mp4.pass1.yuv.tmp");
+            std::os::unix::fs::symlink(&target, &link_sidecar).unwrap();
+
+            let mut link_opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Mp4,
+                64,
+                48,
+                (30, 1),
+                700,
+                None,
+            );
+            link_opts.rate_control = "vbr_2pass".to_owned();
+            let drop_spool_path = {
+                let mut sink2 = ContainerMediaSink::create(&out_link, link_opts).unwrap();
+                let sp = sink2.two_pass_spool.as_ref().unwrap().spool_path().to_path_buf();
+                sink2.push_bgra(&test_frame_bgra(64, 48, 0)).unwrap();
+                sp
+                // Drop sink2 without finish()
+            };
+            assert!(
+                !drop_spool_path.exists(),
+                "exclusive 2-pass spool must clean up on abrupt Drop"
+            );
+            assert!(
+                std::fs::symlink_metadata(&link_sidecar)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "pre-existing symlink must never be deleted"
+            );
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                b"must-never-be-truncated-or-deleted",
+                "pre-existing symlink target must never be truncated or modified"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);

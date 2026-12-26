@@ -35,7 +35,7 @@ use disc_os_ffi::encode_settings::{
     EncodeVideoCodec, VideoEncodeSettings,
 };
 use super::scene::{Layer, SourceSpec};
-use super::sources::{FrameSource, SourceKind, ColorSource};
+use super::sources::{ColorSource, FrameSource, GameFrameSource, SourceKind, WindowFrameSource};
 use super::stream::{
     Endpoint, RtmpAudioMode, RtmpStreamMetadata, RtmpStreamSink, RtmpVideoCodec, SrtStreamSink,
     StreamTracks,
@@ -402,7 +402,7 @@ impl FrameSource for DisplaySource {
 /// resolved display/window crop size rather than letterboxing onto 1920x1080.
 pub fn scene_tracks_display_bounds(scene: &super::scene::Scene) -> bool {
     for layer in scene.layers.iter().filter(|l| l.visible) {
-        let is_display_kind = matches!(layer.source.kind, SourceKind::Screen | SourceKind::Window);
+        let is_display_kind = matches!(layer.source.kind, SourceKind::Screen);
         let is_full_canvas = layer.transform.x == 0
             && layer.transform.y == 0
             && layer.transform.width == scene.width
@@ -1913,12 +1913,12 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
     if target_layers.is_empty()
         || target_layers
             .iter()
-            .any(|(k, _)| matches!(*k, SourceKind::Screen | SourceKind::Window | SourceKind::Game))
+            .any(|(k, _)| matches!(*k, SourceKind::Screen))
     {
         if let Ok(rect) = DisplaySource::configured_display(settings).or_else(|_| DisplaySource::primary_display()) {
             attach_display(&mut session, rect, clock.clone());
             for (kind, id) in &target_layers {
-                if matches!(*kind, SourceKind::Screen | SourceKind::Window | SourceKind::Game) && id != DISPLAY_SOURCE_ID {
+                if matches!(*kind, SourceKind::Screen) && id != DISPLAY_SOURCE_ID {
                     session
                         .registry_mut()
                         .register(id, Box::new(DisplaySource::new(rect, clock.clone())));
@@ -1928,6 +1928,16 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
     }
     for (kind, id) in target_layers {
         match kind {
+            SourceKind::Window => {
+                if let Ok(src) = WindowFrameSource::open(&id, clock.clone()) {
+                    session.registry_mut().register(&id, Box::new(src));
+                }
+            }
+            SourceKind::Game => {
+                if let Ok(src) = GameFrameSource::open(&id, clock.clone()) {
+                    session.registry_mut().register(&id, Box::new(src));
+                }
+            }
             SourceKind::Color => {
                 session.registry_mut().register(
                     &id,
@@ -1985,7 +1995,7 @@ fn register_scene_sources(
     if !active_has_layers
         || all_visible
             .iter()
-            .any(|(_, kind, _, _, _)| matches!(*kind, SourceKind::Screen | SourceKind::Window | SourceKind::Game))
+            .any(|(_, kind, _, _, _)| matches!(*kind, SourceKind::Screen))
     {
         let rect = match pre_resolved {
             Some(rect) => rect,
@@ -1993,7 +2003,7 @@ fn register_scene_sources(
         };
         attach_display(session, rect, clock.clone());
         for (_, kind, id, _, _) in &all_visible {
-            if matches!(*kind, SourceKind::Screen | SourceKind::Window | SourceKind::Game) && id != DISPLAY_SOURCE_ID {
+            if matches!(*kind, SourceKind::Screen) && id != DISPLAY_SOURCE_ID {
                 session
                     .registry_mut()
                     .register(id, Box::new(DisplaySource::new(rect, clock.clone())));
@@ -2002,6 +2012,20 @@ fn register_scene_sources(
     }
     for (is_active, kind, id, width, height) in all_visible {
         match kind {
+            SourceKind::Window => {
+                if !session.registry_mut().contains(&id) {
+                    session
+                        .registry_mut()
+                        .register(&id, Box::new(WindowFrameSource::open(&id, clock.clone())?));
+                }
+            }
+            SourceKind::Game => {
+                if !session.registry_mut().contains(&id) {
+                    session
+                        .registry_mut()
+                        .register(&id, Box::new(GameFrameSource::open(&id, clock.clone())?));
+                }
+            }
             SourceKind::Color => {
                 session.registry_mut().register(
                     &id,

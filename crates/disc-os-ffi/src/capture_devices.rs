@@ -580,6 +580,7 @@ mod platform {
         fn GetWindowRect(w: H, r: *mut Rect) -> i32;
         fn GetWindowThreadProcessId(w: H, pid: *mut u32) -> u32;
         fn GetForegroundWindow() -> H;
+        fn PrintWindow(hwnd: H, hdc_blt: H, flags: u32) -> i32;
         fn GetDC(w: H) -> H;
         fn ReleaseDC(w: H, dc: H) -> i32;
         fn GetSystemMetrics(i: i32) -> i32;
@@ -633,6 +634,7 @@ mod platform {
     const HKLM: P = (i32::MIN + 2) as isize as P;
     const KEY_READ: u32 = 0x0002_0019;
     const SRCCOPY: u32 = 0x00CC_0020;
+    const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
     const MDT_EFFECTIVE_DPI: i32 = 0;
     /// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, a pseudo-handle value of -4.
     const PER_MONITOR_AWARE_V2: H = -4;
@@ -907,6 +909,91 @@ mod platform {
             px[3] = 0xFF;
         }
         Ok((width as usize, height as usize, out))
+    }
+
+    /// Grab one specific top-level window by HWND as top-down opaque BGRA,
+    /// preferring `PrintWindow(PW_RENDERFULLCONTENT)` and falling back to
+    /// capturing that window's exact desktop bounds (never the full display).
+    pub fn capture_window_bgra(window_id: u64) -> super::R<(usize, usize, Vec<u8>)> {
+        let _ = set_dpi_awareness();
+        let hwnd = window_id as H;
+        if hwnd == 0 {
+            return Err("Invalid window handle 0".to_string());
+        }
+        let mut rect = Rect::default();
+        // SAFETY: Win32 window queries check handle validity and write into stack `Rect`.
+        let visible = unsafe { IsWindowVisible(hwnd) != 0 && GetWindowRect(hwnd, &mut rect) != 0 };
+        if !visible {
+            return Err(format!("Window 0x{window_id:x} is not visible or no longer exists"));
+        }
+        let raw_w = (rect.right - rect.left).max(0) as u32;
+        let raw_h = (rect.bottom - rect.top).max(0) as u32;
+        if raw_w < 2 || raw_h < 2 {
+            return Err(format!(
+                "Window 0x{window_id:x} bounds ({raw_w}x{raw_h}) are too small to capture"
+            ));
+        }
+        let width = (raw_w as i32) & !1;
+        let height = (raw_h as i32) & !1;
+        let mut out = vec![0u8; width as usize * height as usize * 4];
+        // SAFETY: every GDI handle is checked for zero and released deterministically.
+        let printed = unsafe {
+            let win_dc = GetDC(hwnd);
+            if win_dc == 0 {
+                false
+            } else {
+                let mem_dc = CreateCompatibleDC(win_dc);
+                let bmp = CreateCompatibleBitmap(win_dc, width, height);
+                let ok = if mem_dc != 0 && bmp != 0 {
+                    let old = SelectObject(mem_dc, bmp);
+                    let pw = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0
+                        || PrintWindow(hwnd, mem_dc, 0) != 0;
+                    if pw {
+                        let mut bmi = BitmapInfoHeader {
+                            size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                            width,
+                            height: -height,
+                            planes: 1,
+                            bit_count: 32,
+                            compression: 0,
+                            size_image: 0,
+                            x_ppm: 0,
+                            y_ppm: 0,
+                            clr_used: 0,
+                            clr_important: 0,
+                        };
+                        GetDIBits(
+                            mem_dc,
+                            bmp,
+                            0,
+                            height as u32,
+                            out.as_mut_ptr() as P,
+                            &mut bmi,
+                            0,
+                        );
+                    }
+                    SelectObject(mem_dc, old);
+                    pw
+                } else {
+                    false
+                };
+                if bmp != 0 {
+                    DeleteObject(bmp);
+                }
+                if mem_dc != 0 {
+                    DeleteDC(mem_dc);
+                }
+                ReleaseDC(hwnd, win_dc);
+                ok
+            }
+        };
+        if printed {
+            for px in out.chunks_exact_mut(4) {
+                px[3] = 0xFF;
+            }
+            return Ok((width as usize, height as usize, out));
+        }
+        capture_region_bgra(CaptureRect::new(rect.left, rect.top, raw_w, raw_h).even())
     }
 
     /// Hold the system and display awake for the lifetime of a recording.
@@ -1556,6 +1643,14 @@ mod platform {
             // SAFETY: self.display and self.root are live and exclusively owned by `&mut self`.
             unsafe { capture_region_on_display(self.x, self.display, self.root, rect) }
         }
+
+        /// Capture one specific X11 client window by its XID as top-down opaque BGRA,
+        /// reading directly from the window drawable (falling back only to that window's
+        /// own translated bounding box, never the full display rectangle).
+        pub fn capture_window_bgra(&mut self, window_id: u64) -> super::R<(usize, usize, Vec<u8>)> {
+            // SAFETY: self.display and self.root are live and exclusively owned by `&mut self`.
+            unsafe { capture_window_on_display(self.x, self.display, self.root, window_id) }
+        }
     }
 
     impl Drop for X11CaptureSession {
@@ -2191,6 +2286,85 @@ mod platform {
         ))
     }
 
+    /// Grab one specific X11 window drawable on an already-open X11 connection
+    /// as top-down opaque BGRA. Falls back only to that window's own translated
+    /// root bounds if the window drawable itself cannot be read directly.
+    unsafe fn capture_window_on_display(
+        x: &XLib,
+        display: P,
+        root: usize,
+        window_id: u64,
+    ) -> super::R<(usize, usize, Vec<u8>)> {
+        if window_id == 0 {
+            return Err("Invalid X11 window id 0".to_string());
+        }
+        let mut attrs = XWindowAttributes::default();
+        if (x.get_window_attributes)(display, window_id, &mut attrs) == 0 {
+            return Err(format!(
+                "Window 0x{window_id:x} is not reachable on the current X11 display"
+            ));
+        }
+        if attrs.map_state != 2 {
+            return Err(format!(
+                "Window 0x{window_id:x} is not viewable (map_state={})",
+                attrs.map_state
+            ));
+        }
+        let raw_w = attrs.width.max(0) as u32;
+        let raw_h = attrs.height.max(0) as u32;
+        let w = raw_w & !1;
+        let h = raw_h & !1;
+        if w < 2 || h < 2 {
+            return Err(format!(
+                "Window 0x{window_id:x} dimensions ({raw_w}x{raw_h}) are too small to capture"
+            ));
+        }
+        let image = (x.get_image)(
+            display,
+            window_id as usize,
+            0,
+            0,
+            w,
+            h,
+            !0u64,
+            2, // ZPixmap
+        );
+        if !image.is_null() {
+            let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+            let copyable = copy_ximage_into(image, w as usize, h as usize, 0, 0, w as usize, &mut out);
+            (x.destroy_image)(image);
+            if copyable {
+                return Ok((w as usize, h as usize, out));
+            }
+        }
+        // Fallback strictly to this specific window's translated rectangle on root.
+        let mut ox = 0i32;
+        let mut oy = 0i32;
+        let mut child = 0u64;
+        if (x.translate_coordinates)(
+            display,
+            window_id,
+            root as u64,
+            0,
+            0,
+            &mut ox,
+            &mut oy,
+            &mut child,
+        ) == 0
+        {
+            return Err(format!(
+                "Cannot read pixels or root coordinates for window 0x{window_id:x}"
+            ));
+        }
+        capture_region_on_display(x, display, root, CaptureRect::new(ox, oy, w, h))
+    }
+
+    /// Grab one specific X11 window by XID as top-down opaque BGRA.
+    pub fn capture_window_bgra(window_id: u64) -> super::R<(usize, usize, Vec<u8>)> {
+        let mut session = X11CaptureSession::open()?;
+        session.capture_window_bgra(window_id)
+    }
+
     /// Grab one root-framebuffer region as top-down opaque BGRA through XGetImage.
     pub fn capture_region_bgra(rect: CaptureRect) -> super::R<(usize, usize, Vec<u8>)> {
         let mut session = X11CaptureSession::open()?;
@@ -2427,6 +2601,24 @@ pub fn capture_region_bgra(rect: CaptureRect) -> R<(usize, usize, Vec<u8>)> {
     {
         let _ = rect;
         Err("no screen capture path on this platform".to_string())
+    }
+}
+
+/// Grab one specific visible top-level window by platform handle/XID as
+/// top-down opaque BGRA without aliasing the full display rectangle.
+pub fn capture_window_bgra(window_id: u64) -> R<(usize, usize, Vec<u8>)> {
+    #[cfg(windows)]
+    {
+        platform::capture_window_bgra(window_id)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        platform::capture_window_bgra(window_id)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = window_id;
+        Err("no window capture path on this platform".to_string())
     }
 }
 

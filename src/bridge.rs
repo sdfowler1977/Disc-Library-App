@@ -2591,7 +2591,7 @@ impl Studio {
                 (SourceKind::MediaFile, Some(_)) => return Err("Media source needs an existing file path".into()),
                 (SourceKind::Image, Some(path)) if Path::new(path).is_file() => path.to_string(),
                 (SourceKind::Image, Some(_)) => return Err("Image source needs an existing PNG, BMP, PPM, or TGA file path".into()),
-                (SourceKind::Game | SourceKind::Browser | SourceKind::Text | SourceKind::NetworkStream | SourceKind::WhepStream, Some(spec))
+                (SourceKind::Window | SourceKind::Game | SourceKind::Browser | SourceKind::Text | SourceKind::NetworkStream | SourceKind::WhepStream, Some(spec))
                     if !spec.trim().is_empty() && !spec.chars().any(char::is_control) =>
                 {
                     spec.trim().to_string()
@@ -4652,8 +4652,18 @@ impl State {
     pub(crate) fn studio_scenes_snapshot(
         &self,
     ) -> (Vec<(String, u32, u32, usize)>, usize, Vec<(String, String, bool)>) {
-        let _ = self.shared.studio.refresh_settings();
-        let st = self.shared.studio.lock();
+        if self.shared.studio.refresh_settings().is_err() {
+            return (Vec::new(), 0, Vec::new());
+        }
+        let guard = self
+            .shared
+            .studio
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(st) = guard.as_ref() else {
+            return (Vec::new(), 0, Vec::new());
+        };
         let scenes = st
             .scenes
             .scenes
@@ -4718,8 +4728,18 @@ impl State {
         Ok(now)
     }
     pub(crate) fn studio_audio_snapshot(&self) -> (u64, Vec<(u64, bool, f64)>) {
-        let _ = self.shared.studio.refresh_settings();
-        let st = self.shared.studio.lock();
+        if self.shared.studio.refresh_settings().is_err() {
+            return (4, (1..=4).map(|t| (t, false, 0.0)).collect());
+        }
+        let guard = self
+            .shared
+            .studio
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(st) = guard.as_ref() else {
+            return (4, (1..=4).map(|t| (t, false, 0.0)).collect());
+        };
         let count = st.track_count.max(4);
         let visible = count;
         let mut tracks = Vec::with_capacity(visible as usize);
@@ -4738,8 +4758,18 @@ impl State {
         self.shared.studio.audio_solo(track, solo)
     }
     pub(crate) fn studio_solo_tracks_snapshot(&self) -> std::collections::BTreeSet<u64> {
-        let _ = self.shared.studio.refresh_settings();
-        let st = self.shared.studio.lock();
+        if self.shared.studio.refresh_settings().is_err() {
+            return std::collections::BTreeSet::new();
+        }
+        let guard = self
+            .shared
+            .studio
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(st) = guard.as_ref() else {
+            return std::collections::BTreeSet::new();
+        };
         st.audio
             .iter()
             .filter_map(|(&t, s)| s.solo.then_some(t))
@@ -4755,8 +4785,32 @@ impl State {
         Option<crate::screen_capture::frame::Frame>,
         String,
     ) {
-        let _ = self.shared.studio.refresh_settings();
-        let st = self.shared.studio.lock();
+        if self.shared.studio.refresh_settings().is_err() {
+            return (
+                std::collections::BTreeMap::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                String::new(),
+            );
+        }
+        let guard = self
+            .shared
+            .studio
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(st) = guard.as_ref() else {
+            return (
+                std::collections::BTreeMap::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                String::new(),
+            );
+        };
         let ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
         let (sl, sc, sa) = ctrl
             .latest_metrics

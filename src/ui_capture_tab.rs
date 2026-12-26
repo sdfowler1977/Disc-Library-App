@@ -751,6 +751,9 @@ impl App {
     /// The physical crop the picker's selection, region, and DPI framing
     /// resolve to through `monitor_picker`, as the line under the controls.
     fn cap_crop_line(&self) -> String {
+        if let Some(err) = self.cap_picker_decl_error.as_deref() {
+            return format!("Monitor picker unavailable: {err}");
+        }
         let selection = self.cap_selection();
         let region = match crate::capture_select::parse_region(self.cap_region_text.trim()) {
             Ok(region) => Some(region),
@@ -1147,7 +1150,9 @@ impl App {
         let cs_paused = cs_pause
             .as_ref()
             .is_some_and(|status| status.state == crate::recording_pause::PauseState::Paused);
-        let cs_badge = if cs_paused {
+        let cs_badge = if self.capture_studio_error.is_some() {
+            "WIDGET ERROR"
+        } else if cs_paused {
             "PAUSED"
         } else if cs_recording {
             "REC"
@@ -1163,7 +1168,11 @@ impl App {
             ws_h,
             "CAPTURE STUDIO",
             cs_badge,
-            if cs_recording || cs_streaming { RED } else { SOFT },
+            if self.capture_studio_error.is_some() || cs_recording || cs_streaming {
+                RED
+            } else {
+                SOFT
+            },
         );
         let cs_ix = left + 12;
         let cs_iw = cs_w - 24;

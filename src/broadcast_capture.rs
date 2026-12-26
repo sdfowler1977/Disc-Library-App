@@ -426,33 +426,95 @@ impl BroadcastStore {
 // ---------------------------------------------------------------------------
 
 static GLOBAL_BROADCAST_RESERVED_BYTES: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_BROADCAST_PEAK_BYTES: AtomicU64 = AtomicU64::new(0);
 
-/// Shared atomic memory reservation tracker enforcing ONE aggregate R16 memory
-/// ceiling across all concurrent station/podcast workers (lifted in YOLO mode).
+/// Maximum concurrent OS worker threads for due timer execution in Standard mode.
+pub const DEFAULT_MAX_STANDARD_TIMER_WORKERS: usize = 16;
+/// Maximum concurrent OS worker threads for due timer execution in Performance mode.
+pub const DEFAULT_MAX_PERFORMANCE_TIMER_WORKERS: usize = 32;
+
+/// Resolve bounded worker-pool size for due broadcast timer execution.
+///
+/// - Standard mode: multicore bounded pool (`2 * cores`, clamped to `2..=16`,
+///   capped by `due_count`) so bursts of due timers never spawn an unbounded OS
+///   thread per timer.
+/// - Performance mode: expanded bounded pool (`4 * cores`, clamped to `4..=32`).
+/// - YOLO mode (R16): software thread cap lifted (`due_count`).
+pub fn resolve_timer_worker_count(due_count: usize, mode: ResourceMode) -> usize {
+    if due_count == 0 {
+        return 0;
+    }
+    let cores = memory_budget::host_cpu_cores().max(1);
+    match mode {
+        ResourceMode::Yolo => due_count,
+        ResourceMode::Performance => {
+            let cap = cores
+                .saturating_mul(4)
+                .clamp(4, DEFAULT_MAX_PERFORMANCE_TIMER_WORKERS);
+            due_count.min(cap).max(1)
+        }
+        ResourceMode::Standard => {
+            let cap = cores
+                .saturating_mul(2)
+                .clamp(2, DEFAULT_MAX_STANDARD_TIMER_WORKERS);
+            due_count.min(cap).max(1)
+        }
+    }
+}
+
+/// Shared atomic memory reservation tracker enforcing ONE aggregate process-wide
+/// R16 memory ceiling across all concurrent station/podcast/timer operations
+/// (lifted in YOLO mode).
 #[derive(Debug)]
 pub struct SharedCaptureBudget {
     mode: ResourceMode,
     ceiling_bytes: u64,
+    enforce_process_wide: bool,
     active_bytes: AtomicU64,
     peak_bytes: AtomicU64,
 }
 
 impl SharedCaptureBudget {
-    /// Construct a shared budget honoring the active R16 resource policy.
+    /// Construct a shared budget honoring the active process-wide R16 resource
+    /// policy. All instances created via this constructor share one atomic
+    /// process-wide reservation counter and ceiling.
     pub fn from_active_policy() -> Self {
         let policy = memory_budget::shared_policy();
-        Self::with_mode_and_ceiling(policy.mode, policy.system_ceiling())
+        Self::process_wide_with_mode_and_ceiling(policy.mode, policy.system_ceiling())
     }
 
-    /// Construct a shared budget with an explicit mode and aggregate byte
-    /// ceiling (used directly in deterministic concurrency tests).
+    /// Construct a process-wide shared budget with an explicit mode and ceiling
+    /// contending on the single global atomic reservation counter.
+    pub fn process_wide_with_mode_and_ceiling(mode: ResourceMode, ceiling_bytes: u64) -> Self {
+        Self {
+            mode,
+            ceiling_bytes,
+            enforce_process_wide: true,
+            active_bytes: AtomicU64::new(0),
+            peak_bytes: AtomicU64::new(0),
+        }
+    }
+
+    /// Construct an isolated shared budget with an explicit mode and aggregate
+    /// byte ceiling (used directly in deterministic single-budget concurrency tests).
     pub fn with_mode_and_ceiling(mode: ResourceMode, ceiling_bytes: u64) -> Self {
         Self {
             mode,
             ceiling_bytes,
+            enforce_process_wide: false,
             active_bytes: AtomicU64::new(0),
             peak_bytes: AtomicU64::new(0),
         }
+    }
+
+    /// Current aggregate bytes reserved across all process-wide broadcast operations.
+    pub fn global_reserved_bytes() -> u64 {
+        GLOBAL_BROADCAST_RESERVED_BYTES.load(Ordering::Acquire)
+    }
+
+    /// Peak aggregate bytes observed across all process-wide broadcast operations.
+    pub fn global_peak_bytes() -> u64 {
+        GLOBAL_BROADCAST_PEAK_BYTES.load(Ordering::Acquire)
     }
 
     pub fn mode(&self) -> ResourceMode {
@@ -483,8 +545,29 @@ impl SharedCaptureBudget {
         if !self.is_bounded() {
             return STREAM_SPOOL_CHUNK_BYTES;
         }
-        let share = self.ceiling_bytes / (worker_count.max(1) as u64).saturating_mul(2);
+        let headroom = if self.enforce_process_wide {
+            let used = GLOBAL_BROADCAST_RESERVED_BYTES.load(Ordering::Acquire);
+            self.ceiling_bytes.saturating_sub(used).max(1024)
+        } else {
+            self.ceiling_bytes
+        };
+        let share = headroom / (worker_count.max(1) as u64).saturating_mul(2);
         (share as usize).clamp(1024, STREAM_SPOOL_CHUNK_BYTES)
+    }
+
+    fn record_peak(slot: &AtomicU64, candidate: u64) {
+        let mut peak = slot.load(Ordering::Relaxed);
+        while candidate > peak {
+            match slot.compare_exchange_weak(
+                peak,
+                candidate,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => peak = actual,
+            }
+        }
     }
 
     fn try_reserve(&self, delta: u64, purpose: &str) -> R<()> {
@@ -492,6 +575,35 @@ impl SharedCaptureBudget {
             return Ok(());
         }
         let bounded = self.is_bounded();
+        if self.enforce_process_wide {
+            let mut gcur = GLOBAL_BROADCAST_RESERVED_BYTES.load(Ordering::Acquire);
+            loop {
+                let gnext = gcur.saturating_add(delta);
+                if bounded && gnext > self.ceiling_bytes {
+                    return Err(format!(
+                        "{purpose} requires {gnext} process-wide aggregate bytes across active capture operations, exceeding the {:?} shared memory ceiling ({} bytes)",
+                        self.mode, self.ceiling_bytes
+                    ));
+                }
+                match GLOBAL_BROADCAST_RESERVED_BYTES.compare_exchange_weak(
+                    gcur,
+                    gnext,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        Self::record_peak(&GLOBAL_BROADCAST_PEAK_BYTES, gnext);
+                        let local_next = self
+                            .active_bytes
+                            .fetch_add(delta, Ordering::AcqRel)
+                            .saturating_add(delta);
+                        Self::record_peak(&self.peak_bytes, local_next);
+                        return Ok(());
+                    }
+                    Err(actual) => gcur = actual,
+                }
+            }
+        }
         let mut cur = self.active_bytes.load(Ordering::Acquire);
         loop {
             let next = cur.saturating_add(delta);
@@ -508,19 +620,7 @@ impl SharedCaptureBudget {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    let mut peak = self.peak_bytes.load(Ordering::Relaxed);
-                    while next > peak {
-                        match self.peak_bytes.compare_exchange_weak(
-                            peak,
-                            next,
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                        ) {
-                            Ok(_) => break,
-                            Err(actual) => peak = actual,
-                        }
-                    }
-                    GLOBAL_BROADCAST_RESERVED_BYTES.fetch_add(delta, Ordering::AcqRel);
+                    Self::record_peak(&self.peak_bytes, next);
                     return Ok(());
                 }
                 Err(actual) => cur = actual,
@@ -533,17 +633,19 @@ impl SharedCaptureBudget {
             return;
         }
         self.active_bytes.fetch_sub(delta, Ordering::AcqRel);
-        let mut cur = GLOBAL_BROADCAST_RESERVED_BYTES.load(Ordering::Acquire);
-        loop {
-            let next = cur.saturating_sub(delta);
-            match GLOBAL_BROADCAST_RESERVED_BYTES.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
+        if self.enforce_process_wide {
+            let mut cur = GLOBAL_BROADCAST_RESERVED_BYTES.load(Ordering::Acquire);
+            loop {
+                let next = cur.saturating_sub(delta);
+                match GLOBAL_BROADCAST_RESERVED_BYTES.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
             }
         }
     }
@@ -2758,171 +2860,185 @@ pub fn run_due_timers_for_dir(
     }
 
     let budget = SharedCaptureBudget::from_active_policy();
-    let outcomes: Vec<TimerOutcome> = thread::scope(|s| {
-        let handles: Vec<_> = claimed
-            .into_iter()
-            .map(|item| {
-                let budget_ref = &budget;
-                let default_out = default_output_dir.to_path_buf();
-                s.spawn(move || {
-                    let timer_out_dir = if item.timer.output_dir.trim().is_empty() {
-                        default_out
-                    } else {
-                        PathBuf::from(&item.timer.output_dir)
-                    };
-                    let res = match item.timer.kind.as_str() {
-                        "radio" => {
-                            let url = item
-                                .resolved_radio_url
-                                .unwrap_or_else(|| item.timer.target.clone());
-                            let cfg = RadioRecordConfig {
-                                url,
-                                station_name: item.timer.name.clone(),
-                                output_dir: timer_out_dir.clone(),
-                                output_format: item.timer.output_format.clone(),
-                                duration_seconds: item.timer.duration_seconds,
-                                max_bytes,
-                                max_tracks: 0,
-                                split_tracks: true,
-                                write_tags: true,
-                                timeout_seconds,
-                            };
-                            record_radio_station_with_budget(&cfg, budget_ref, 1).map(|rec| {
-                                let metas: Vec<CaptureMeta> = rec
-                                    .tracks
+    let worker_count = resolve_timer_worker_count(claimed.len(), budget.mode());
+    let slots: Vec<Mutex<Option<TimerOutcome>>> =
+        (0..claimed.len()).map(|_| Mutex::new(None)).collect();
+    let next_idx = AtomicUsize::new(0);
+    let claimed_ref = &claimed;
+
+    thread::scope(|s| {
+        for _ in 0..worker_count {
+            let budget_ref = &budget;
+            let next_ref = &next_idx;
+            let slots_ref = &slots;
+            let default_out = default_output_dir.to_path_buf();
+            s.spawn(move || loop {
+                let idx = next_ref.fetch_add(1, Ordering::AcqRel);
+                if idx >= claimed_ref.len() {
+                    break;
+                }
+                let item = &claimed_ref[idx];
+                let timer_out_dir = if item.timer.output_dir.trim().is_empty() {
+                    default_out.clone()
+                } else {
+                    PathBuf::from(&item.timer.output_dir)
+                };
+                let res = match item.timer.kind.as_str() {
+                    "radio" => {
+                        let url = item
+                            .resolved_radio_url
+                            .clone()
+                            .unwrap_or_else(|| item.timer.target.clone());
+                        let cfg = RadioRecordConfig {
+                            url,
+                            station_name: item.timer.name.clone(),
+                            output_dir: timer_out_dir.clone(),
+                            output_format: item.timer.output_format.clone(),
+                            duration_seconds: item.timer.duration_seconds,
+                            max_bytes,
+                            max_tracks: 0,
+                            split_tracks: true,
+                            write_tags: true,
+                            timeout_seconds,
+                        };
+                        record_radio_station_with_budget(&cfg, budget_ref, worker_count).map(|rec| {
+                            let metas: Vec<CaptureMeta> = rec
+                                .tracks
+                                .iter()
+                                .map(|trk| CaptureMeta {
+                                    artist: trk.artist.clone(),
+                                    title: trk.title.clone(),
+                                    genre: trk.genre.clone(),
+                                    bitrate_kbps: trk.bitrate_kbps,
+                                    path: PathBuf::from(&trk.path),
+                                    output_dir: timer_out_dir.clone(),
+                                })
+                                .collect();
+                            (
+                                json!({
+                                    "timer_id": item.timer.id,
+                                    "kind": "radio",
+                                    "tracks_recorded": rec.tracks.len(),
+                                    "bytes": rec.total_audio_bytes,
+                                }),
+                                metas,
+                                None,
+                            )
+                        })
+                    }
+                    "podcast" => {
+                        let mut sub = item.resolved_podcast.clone().unwrap_or_else(|| {
+                            PodcastSubscription {
+                                id: item.timer.id.clone(),
+                                name: item.timer.name.clone(),
+                                feed_url: item.timer.target.clone(),
+                                output_dir: timer_out_dir.display().to_string(),
+                                downloaded_guids: Vec::new(),
+                            }
+                        });
+                        let persisted_id = item.resolved_podcast.as_ref().map(|p| p.id.clone());
+                        let cap = if max_bytes > 0 {
+                            max_bytes
+                        } else if memory_budget::shared_policy().mode == ResourceMode::Yolo {
+                            0
+                        } else {
+                            DEFAULT_PODCAST_MAX_BYTES
+                        };
+                        sync_podcast_subscription_with_limit(
+                            &mut sub,
+                            &timer_out_dir,
+                            &item.timer.output_format,
+                            10,
+                            Duration::from_secs(timeout_seconds),
+                            cap,
+                        )
+                        .map(|eps| {
+                            let new_guids: Vec<String> =
+                                eps.iter().map(|e| e.guid.clone()).collect();
+                            let metas: Vec<CaptureMeta> = eps
+                                .iter()
+                                .map(|ep| CaptureMeta {
+                                    artist: ep.show.clone(),
+                                    title: ep.title.clone(),
+                                    genre: "podcast".to_owned(),
+                                    bitrate_kbps: 0,
+                                    path: PathBuf::from(&ep.path),
+                                    output_dir: timer_out_dir.clone(),
+                                })
+                                .collect();
+                            (
+                                json!({
+                                    "timer_id": item.timer.id,
+                                    "kind": "podcast",
+                                    "episodes_downloaded": eps.len(),
+                                }),
+                                metas,
+                                persisted_id.map(|pid| (pid, new_guids)),
+                            )
+                        })
+                    }
+                    "stream" => {
+                        let stop = AtomicBool::new(false);
+                        let mut scfg = crate::stream_ingest::StreamIngestConfig::new(
+                            timer_out_dir.clone(),
+                            item.timer.name.clone(),
+                        );
+                        scfg.timeout = Duration::from_secs(timeout_seconds.clamp(1, 120));
+                        if max_bytes > 0 {
+                            scfg.max_bytes = Some(usize::try_from(max_bytes).unwrap_or(usize::MAX));
+                        }
+                        if item.timer.duration_seconds > 0 {
+                            scfg.max_segments = Some((item.timer.duration_seconds / 2).max(1) as usize);
+                        }
+                        crate::stream_ingest::capture_stream(&item.timer.target, &scfg, &stop)
+                            .map(|summary| {
+                                let metas: Vec<CaptureMeta> = summary
+                                    .output_files
                                     .iter()
-                                    .map(|trk| CaptureMeta {
-                                        artist: trk.artist.clone(),
-                                        title: trk.title.clone(),
-                                        genre: trk.genre.clone(),
-                                        bitrate_kbps: trk.bitrate_kbps,
-                                        path: PathBuf::from(&trk.path),
+                                    .map(|path| CaptureMeta {
+                                        artist: String::new(),
+                                        title: item.timer.name.clone(),
+                                        genre: "stream".to_owned(),
+                                        bitrate_kbps: 0,
+                                        path: path.clone(),
                                         output_dir: timer_out_dir.clone(),
                                     })
                                     .collect();
                                 (
                                     json!({
                                         "timer_id": item.timer.id,
-                                        "kind": "radio",
-                                        "tracks_recorded": rec.tracks.len(),
-                                        "bytes": rec.total_audio_bytes,
+                                        "kind": "stream",
+                                        "files_captured": summary.output_files.len(),
+                                        "bytes": summary.bytes_written,
                                     }),
                                     metas,
                                     None,
                                 )
                             })
-                        }
-                        "podcast" => {
-                            let mut sub = item.resolved_podcast.clone().unwrap_or_else(|| {
-                                PodcastSubscription {
-                                    id: item.timer.id.clone(),
-                                    name: item.timer.name.clone(),
-                                    feed_url: item.timer.target.clone(),
-                                    output_dir: timer_out_dir.display().to_string(),
-                                    downloaded_guids: Vec::new(),
-                                }
-                            });
-                            let persisted_id = item.resolved_podcast.as_ref().map(|p| p.id.clone());
-                            let cap = if max_bytes > 0 {
-                                max_bytes
-                            } else if memory_budget::shared_policy().mode == ResourceMode::Yolo {
-                                0
-                            } else {
-                                DEFAULT_PODCAST_MAX_BYTES
-                            };
-                            sync_podcast_subscription_with_limit(
-                                &mut sub,
-                                &timer_out_dir,
-                                &item.timer.output_format,
-                                10,
-                                Duration::from_secs(timeout_seconds),
-                                cap,
-                            )
-                            .map(|eps| {
-                                let new_guids: Vec<String> =
-                                    eps.iter().map(|e| e.guid.clone()).collect();
-                                let metas: Vec<CaptureMeta> = eps
-                                    .iter()
-                                    .map(|ep| CaptureMeta {
-                                        artist: ep.show.clone(),
-                                        title: ep.title.clone(),
-                                        genre: "podcast".to_owned(),
-                                        bitrate_kbps: 0,
-                                        path: PathBuf::from(&ep.path),
-                                        output_dir: timer_out_dir.clone(),
-                                    })
-                                    .collect();
-                                (
-                                    json!({
-                                        "timer_id": item.timer.id,
-                                        "kind": "podcast",
-                                        "episodes_downloaded": eps.len(),
-                                    }),
-                                    metas,
-                                    persisted_id.map(|pid| (pid, new_guids)),
-                                )
-                            })
-                        }
-                        "stream" => {
-                            let stop = AtomicBool::new(false);
-                            let mut scfg = crate::stream_ingest::StreamIngestConfig::new(
-                                timer_out_dir.clone(),
-                                item.timer.name.clone(),
-                            );
-                            scfg.timeout = Duration::from_secs(timeout_seconds.clamp(1, 120));
-                            if max_bytes > 0 {
-                                scfg.max_bytes = Some(usize::try_from(max_bytes).unwrap_or(usize::MAX));
-                            }
-                            if item.timer.duration_seconds > 0 {
-                                scfg.max_segments = Some((item.timer.duration_seconds / 2).max(1) as usize);
-                            }
-                            crate::stream_ingest::capture_stream(&item.timer.target, &scfg, &stop)
-                                .map(|summary| {
-                                    let metas: Vec<CaptureMeta> = summary
-                                        .output_files
-                                        .iter()
-                                        .map(|path| CaptureMeta {
-                                            artist: String::new(),
-                                            title: item.timer.name.clone(),
-                                            genre: "stream".to_owned(),
-                                            bitrate_kbps: 0,
-                                            path: path.clone(),
-                                            output_dir: timer_out_dir.clone(),
-                                        })
-                                        .collect();
-                                    (
-                                        json!({
-                                            "timer_id": item.timer.id,
-                                            "kind": "stream",
-                                            "files_captured": summary.output_files.len(),
-                                            "bytes": summary.bytes_written,
-                                        }),
-                                        metas,
-                                        None,
-                                    )
-                                })
-                        }
-                        other => Err(format!("Unsupported timer kind {other:?}")),
-                    };
-                    TimerOutcome {
-                        timer_id: item.timer.id,
-                        kind: item.timer.kind,
-                        result: res,
                     }
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join().unwrap_or_else(|_| TimerOutcome {
+                    other => Err(format!("Unsupported timer kind {other:?}")),
+                };
+                *slots_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(TimerOutcome {
+                    timer_id: item.timer.id.clone(),
+                    kind: item.timer.kind.clone(),
+                    result: res,
+                });
+            });
+        }
+    });
+
+    let outcomes: Vec<TimerOutcome> = slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(|| TimerOutcome {
                     timer_id: "unknown".into(),
                     kind: "unknown".into(),
-                    result: Err("Timer worker panicked".into()),
+                    result: Err("Timer worker did not produce an outcome".into()),
                 })
-            })
-            .collect()
-    });
+        })
+        .collect();
 
     let mut executed = Vec::new();
     let mut failed = Vec::new();
@@ -4647,6 +4763,189 @@ mod tests {
         leased.lease_expires_epoch_secs = Some(100_000);
         assert!(!timer_is_claimable(&leased, 90_000));
         assert!(timer_is_claimable(&leased, 100_001));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn process_wide_shared_capture_budget_enforces_single_atomic_ceiling_across_operations() {
+        // Two independent operations creating separate SharedCaptureBudget handles
+        // MUST contend atomically on ONE process-wide ceiling, never multiplying
+        // the Standard budget by the number of concurrent operations.
+        let baseline = SharedCaptureBudget::global_reserved_bytes();
+        let ceiling = baseline.saturating_add(64 * 1024);
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let successes = Arc::new(AtomicUsize::new(0));
+        let peak_seen = Arc::new(AtomicU64::new(0));
+
+        thread::scope(|s| {
+            for _ in 0..8 {
+                let b = barrier.clone();
+                let ok_cnt = successes.clone();
+                let pk = peak_seen.clone();
+                s.spawn(move || {
+                    let op_budget = SharedCaptureBudget::process_wide_with_mode_and_ceiling(
+                        ResourceMode::Standard,
+                        ceiling,
+                    );
+                    let mut lease = op_budget.lease();
+                    b.wait();
+                    if lease.reserve_more(20 * 1024, "concurrent-op").is_ok() {
+                        ok_cnt.fetch_add(1, Ordering::AcqRel);
+                        let now = SharedCaptureBudget::global_reserved_bytes();
+                        let mut cur_pk = pk.load(Ordering::Relaxed);
+                        while now > cur_pk {
+                            match pk.compare_exchange_weak(
+                                cur_pk,
+                                now,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            ) {
+                                Ok(_) => break,
+                                Err(actual) => cur_pk = actual,
+                            }
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                });
+            }
+        });
+
+        let allowed = successes.load(Ordering::Acquire);
+        assert!(
+            allowed <= 3,
+            "at most 3 concurrent 20 KiB ops can fit in a 64 KiB process-wide Standard ceiling, got {allowed}"
+        );
+        assert!(allowed >= 1, "at least one concurrent operation must succeed");
+        assert!(
+            peak_seen.load(Ordering::Acquire) <= ceiling,
+            "process-wide atomic reservations exceeded ceiling ({} > {ceiling})",
+            peak_seen.load(Ordering::Acquire)
+        );
+
+        // YOLO mode lifts software caps on the process-wide budget.
+        let yolo_budget = SharedCaptureBudget::process_wide_with_mode_and_ceiling(
+            ResourceMode::Yolo,
+            1024,
+        );
+        let mut yolo_lease = yolo_budget.lease();
+        yolo_lease
+            .reserve_more(128 * 1024, "yolo-op")
+            .expect("YOLO must lift software memory ceiling");
+        drop(yolo_lease);
+    }
+
+    #[test]
+    fn due_timers_use_bounded_worker_pool_in_standard_mode_and_lift_in_yolo() {
+        assert_eq!(resolve_timer_worker_count(0, ResourceMode::Standard), 0);
+        let std_workers = resolve_timer_worker_count(64, ResourceMode::Standard);
+        assert!(
+            (2..=DEFAULT_MAX_STANDARD_TIMER_WORKERS).contains(&std_workers),
+            "Standard timer worker pool must stay bounded in 2..={DEFAULT_MAX_STANDARD_TIMER_WORKERS}, got {std_workers}"
+        );
+        assert!(
+            std_workers < 64,
+            "Standard mode must not spawn 1 OS thread per timer for 64 due timers"
+        );
+        assert_eq!(
+            resolve_timer_worker_count(64, ResourceMode::Yolo),
+            64,
+            "YOLO mode must lift software timer worker caps"
+        );
+
+        // End-to-end execution of 24 simultaneous due timers against a local server
+        // with concurrency bounded strictly by the Standard worker pool.
+        let dir = temp_dir("bounded-timers");
+        let data_dir = dir.join("data");
+        let out_dir = dir.join("out");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let peak_conns = Arc::new(AtomicUsize::new(0));
+        let total_timers = 24usize;
+        let active_c = active_conns.clone();
+        let peak_c = peak_conns.clone();
+        let server = thread::spawn(move || {
+            let mut handlers = Vec::new();
+            for _ in 0..total_timers {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let ac = active_c.clone();
+                    let pc = peak_c.clone();
+                    handlers.push(thread::spawn(move || {
+                        let cur = ac.fetch_add(1, Ordering::AcqRel) + 1;
+                        let mut pk = pc.load(Ordering::Relaxed);
+                        while cur > pk {
+                            match pc.compare_exchange_weak(
+                                pk,
+                                cur,
+                                Ordering::Relaxed,
+                                Ordering::Relaxed,
+                            ) {
+                                Ok(_) => break,
+                                Err(actual) => pk = actual,
+                            }
+                        }
+                        let mut req = [0u8; 512];
+                        let _ = stream.read(&mut req);
+                        let body = build_icy_payload(
+                            256,
+                            &[("Bounded Pool - Test Track", &vec![0x55u8; 512])],
+                        );
+                        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nicy-metaint: 256\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(hdr.as_bytes());
+                        thread::sleep(Duration::from_millis(40));
+                        let _ = stream.write_all(&body);
+                        let _ = stream.flush();
+                        ac.fetch_sub(1, Ordering::AcqRel);
+                    }));
+                }
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let now = now_epoch_secs();
+        for idx in 0..total_timers {
+            operation(&json!({
+                "action": "timer_add",
+                "data_dir": data_dir,
+                "id": format!("t-{idx:02}"),
+                "name": format!("Station {idx:02}"),
+                "kind": "radio",
+                "target": format!("http://{addr}/stream-{idx}"),
+                "schedule": "once",
+                "start_epoch_secs": now.saturating_sub(10),
+                "duration_seconds": 1,
+                "output_dir": out_dir
+            }))
+            .unwrap();
+        }
+
+        let res = run_due_timers_for_dir(
+            &data_dir,
+            &out_dir,
+            now,
+            false,
+            256 * 1024,
+            5,
+            "bounded-pool-test",
+        )
+        .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(res["executed_count"], total_timers as u64);
+        assert_eq!(res["failed_count"], 0);
+        let expected_cap = resolve_timer_worker_count(total_timers, memory_budget::shared_policy().mode);
+        let observed_peak = peak_conns.load(Ordering::Acquire);
+        assert!(
+            observed_peak <= expected_cap,
+            "peak concurrent due-timer connections ({observed_peak}) exceeded bounded worker pool ({expected_cap})"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -794,6 +794,9 @@ impl App {
     /// out-of-bounds region or incompatible source/region pair without
     /// mutating `studio.json`.
     fn try_apply_cap_selection(&mut self) -> R<()> {
+        if let Some(err) = self.cap_picker_decl_error.as_deref() {
+            return Err(err.to_owned());
+        }
         let selection = self.cap_selection();
         let region = self.cap_region_text.trim().to_owned();
         if !region.is_empty() {
@@ -1724,6 +1727,13 @@ impl App {
         self.focus = usize::MAX;
         if self.locked(key) {
             return Err("Settings unlock when all jobs finish or stop.".into());
+        }
+        if (key.starts_with("cs_") || key.starts_with("pad_"))
+            && self.capture_studio_error.is_some()
+        {
+            let err = self.capture_studio_error.clone().unwrap_or_default();
+            self.status = err.clone();
+            return Err(err);
         }
         if let Some(res) = self.handle_settings_studio_json_action(key) {
             return res;
@@ -3435,6 +3445,10 @@ impl App {
     }
 
     fn persist_capture_studio_widgets(&mut self) {
+        if let Some(err) = self.capture_studio_error.clone() {
+            self.status = err;
+            return;
+        }
         if let Err(e) =
             crate::engine_cli::save_capture_studio_widgets(&self.capture_studio, &self.stream_deck)
         {

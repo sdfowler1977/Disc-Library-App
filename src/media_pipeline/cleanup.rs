@@ -832,7 +832,7 @@ pub fn measure_motion_with_workers(
     measure_motion_with_cap(current, reference, width, height, block, range, workers, 11.0)
 }
 
-fn measure_motion_with_cap(
+pub fn measure_motion_with_cap(
     current: &[u8],
     reference: &[u8],
     width: usize,
@@ -1163,16 +1163,9 @@ pub fn compensate_with_workers(
     workers: usize,
     out: &mut [u8],
 ) {
-    let weight = weight.clamp(0.0, 1.0) as f32;
-    let block = field.block;
-    let sub = MOTION_SUB_BLOCK.min(block);
-    let parts = (block / sub).max(1);
+    let clamped = weight.clamp(0.0, 1.0) as f32;
     let limit = field.limit;
-    let sub_limit = (limit + 2.0).min(limit + 3.0);
-    // Smooth per-pixel Gaussian consistency gate: guarantees zero hard 4x4/8x8
-    // mosaic block boundaries and zero ghost tracers on dark or bright motion,
-    // while scaling cleanly on verified zero-mean stationary noise frames.
-    let (sigma, hard_cut): (f32, f32) = if weight > 0.55 {
+    let (sigma, hard_cut): (f32, f32) = if clamped > 0.55 {
         (14.0, 26.0)
     } else if limit > 11.5 {
         let s = (limit as f32 * 1.45).clamp(12.0, 24.0);
@@ -1180,11 +1173,48 @@ pub fn compensate_with_workers(
     } else {
         (5.5, 13.0)
     };
-    let effective_weight: f32 = if weight <= 0.55 && limit > 11.5 {
-        (weight * 1.45).min(0.66)
+    let effective_weight = if clamped <= 0.55 && limit > 11.5 {
+        (f64::from(clamped) * 1.45).min(0.66)
     } else {
         weight
     };
+    compensate_with_gate(
+        current,
+        reference,
+        field,
+        width,
+        height,
+        effective_weight,
+        workers,
+        sigma,
+        hard_cut,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compensate_with_gate(
+    current: &[u8],
+    reference: &[u8],
+    field: &MotionField,
+    width: usize,
+    height: usize,
+    weight: f64,
+    workers: usize,
+    sigma: f32,
+    hard_cut: f32,
+    out: &mut [u8],
+) {
+    let effective_weight = weight.clamp(0.0, 1.0) as f32;
+    let block = field.block;
+    let sub = MOTION_SUB_BLOCK.min(block);
+    let parts = (block / sub).max(1);
+    let limit = field.limit;
+    let sub_limit = (limit + 2.0).min(limit + 3.0);
+    // Smooth per-pixel Gaussian consistency gate: guarantees zero hard 4x4/8x8
+    // mosaic block boundaries and zero ghost tracers on dark or bright motion,
+    // while honoring caller-supplied gate bounds (e.g. VHS temporal denoise)
+    // and scaling cleanly on verified zero-mean stationary noise frames.
     let inv_2sigma2 = 0.5 / (sigma * sigma);
     let bands = if workers != 0 {
         workers.min(field.down.max(1))
