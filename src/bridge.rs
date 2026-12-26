@@ -6006,6 +6006,52 @@ impl Desktop {
                         }
                     }
                 });
+            } else if name == "audials_autotag" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": crate::audials_autotag::ACTIONS
+                    },
+                    "source": {"type": "string", "minLength": 1},
+                    "output_dir": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "metadata": {"type": "string", "minLength": 1},
+                    "cover": {"type": "string", "minLength": 1},
+                    "output_format": {
+                        "type": "string",
+                        "enum": crate::audio_track_splitter::OUTPUT_FORMAT_CHOICES
+                    },
+                    "silence_threshold_db": {
+                        "type": "number",
+                        "minimum": -120.0,
+                        "maximum": 0.0
+                    },
+                    "min_silence_seconds": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "maximum": 30.0
+                    },
+                    "detect_fades": {"type": "boolean"},
+                    "padding_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 20000
+                    },
+                    "min_track_seconds": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 600.0
+                    },
+                    "write_tags": {"type": "boolean"},
+                    "embed_cover": {"type": "boolean"},
+                    "name_template": {"type": "string", "minLength": 1},
+                    "album": {"type": "string", "minLength": 0},
+                    "artist": {"type": "string", "minLength": 0},
+                    "genre": {"type": "string", "minLength": 0},
+                    "match_genre": {"type": "boolean"},
+                    "wishlist_dir": {"type": "string", "minLength": 1}
+                });
             } else if name == "captions" {
                 // The captions tool is strict on the wire: the shipped DZV3
                 // widget injects its typed field properties into this schema

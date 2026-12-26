@@ -30,6 +30,8 @@ pub mod interchange_atoms;
 pub mod live_chapter_markers;
 pub mod media_organizer;
 pub mod media_hub;
+pub mod cover_art;
+pub mod audials_autotag;
 pub mod motion_graphics;
 pub mod audio_codecs;
 pub mod audio_restoration;

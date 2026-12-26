@@ -826,6 +826,20 @@ pub fn encode_flac_with_comments(
     track: &PcmTrack,
     comments: &[(String, String)],
 ) -> Result<Vec<u8>, String> {
+    encode_flac_with_comments_and_picture(track, comments, None)
+}
+
+/// Encode a `PcmTrack` into a complete native RFC 9639 `.flac` file whose
+/// VORBIS_COMMENT block carries the given playback tags and whose PICTURE
+/// block carries the given picture.
+///
+/// The picture is the body of a FLAC `PICTURE` metadata block. A file with
+/// no picture carries no PICTURE block at all.
+pub fn encode_flac_with_comments_and_picture(
+    track: &PcmTrack,
+    comments: &[(String, String)],
+    picture: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     let (streaminfo_header, packets) = encode_flac_packets(track)?;
     let comment = build_vorbis_comment(track.language, &track.name, comments);
     let payload_size: usize = packets.iter().map(|(p, _)| p.len()).sum();
@@ -835,6 +849,15 @@ pub fn encode_flac_with_comments(
     out.push(0x00); // last = false, type = 0 (STREAMINFO)
     out.extend_from_slice(&[0x00, 0x00, 34]);
     out.extend_from_slice(&streaminfo_header[8..42]);
+    // PICTURE (not last because VORBIS_COMMENT follows)
+    if let Some(picture) = picture {
+        let len = picture.len() as u32;
+        out.push(0x06);
+        out.push(((len >> 16) & 0xFF) as u8);
+        out.push(((len >> 8) & 0xFF) as u8);
+        out.push((len & 0xFF) as u8);
+        out.extend_from_slice(picture);
+    }
     // VORBIS_COMMENT (last = true, type = 4)
     let clen = comment.len() as u32;
     out.push(0x84);
@@ -857,6 +880,20 @@ pub fn encode_flac_with_comments(
 pub fn patch_flac_comments(
     bytes: &[u8],
     comments: &[(String, String)],
+) -> Result<Vec<u8>, String> {
+    patch_flac_comments_and_picture(bytes, comments, None)
+}
+
+/// Losslessly replace the `VORBIS_COMMENT` metadata block of a native RFC 9639
+/// `.flac` file, and set its `PICTURE` block, without decoding or re-encoding
+/// audio frames.
+///
+/// A picture replaces the picture the file already carries. A file with no
+/// picture keeps the picture it already has.
+pub fn patch_flac_comments_and_picture(
+    bytes: &[u8],
+    comments: &[(String, String)],
+    picture: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
     if bytes.len() < 42 || &bytes[..4] != b"fLaC" {
         return Err("File is not a native FLAC stream".into());
@@ -888,7 +925,7 @@ pub fn patch_flac_comments(
                 parse_streaminfo(body)?;
                 streaminfo = Some(body);
             }
-        } else if block_type != 4 {
+        } else if block_type != 4 && !(block_type == 6 && picture.is_some()) {
             other_blocks.push((block_type, body));
         }
         pos = end;
@@ -925,9 +962,12 @@ pub fn patch_flac_comments(
         return Err("FLAC VORBIS_COMMENT block exceeds 24-bit metadata length limit".into());
     }
 
-    let mut blocks: Vec<(u8, &[u8])> = Vec::with_capacity(2 + other_blocks.len());
+    let mut blocks: Vec<(u8, &[u8])> = Vec::with_capacity(3 + other_blocks.len());
     blocks.push((0, streaminfo));
     blocks.push((4, &comment_body));
+    if let Some(picture) = picture {
+        blocks.push((6, picture));
+    }
     blocks.extend(other_blocks);
 
     let meta_bytes: usize = blocks.iter().map(|(_, b)| 4 + b.len()).sum();

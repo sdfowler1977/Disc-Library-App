@@ -1153,6 +1153,86 @@ fn validate_strict_operation_fields(
     fields: &serde_json::Map<String, Value>,
 ) -> R<()> {
     match name {
+        "audials_autotag" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The audials_autotag action must be text")?,
+            };
+            // The list below is the module's own per-action field set: a
+            // field the operation reads but this list refuses would be
+            // unreachable from the command line, and one listed here but not
+            // read would pass the gate and then be refused deeper in.
+            let allowed: &[&str] = match action {
+                "status" => &["action", "wishlist_dir"],
+                "analyze" => &[
+                    "action",
+                    "source",
+                    "metadata",
+                    "silence_threshold_db",
+                    "min_silence_seconds",
+                    "detect_fades",
+                    "padding_ms",
+                ],
+                "split" => &[
+                    "action",
+                    "source",
+                    "metadata",
+                    "output_dir",
+                    "output_format",
+                    "cover",
+                    "embed_cover",
+                    "write_tags",
+                    "name_template",
+                    "album",
+                    "artist",
+                    "genre",
+                    "min_track_seconds",
+                    "silence_threshold_db",
+                    "min_silence_seconds",
+                    "detect_fades",
+                    "padding_ms",
+                ],
+                "wishlist" => &[
+                    "action",
+                    "source",
+                    "metadata",
+                    "output_dir",
+                    "output_format",
+                    "cover",
+                    "embed_cover",
+                    "write_tags",
+                    "name_template",
+                    "album",
+                    "artist",
+                    "genre",
+                    "match_genre",
+                    "wishlist_dir",
+                    "silence_threshold_db",
+                    "min_silence_seconds",
+                    "detect_fades",
+                    "padding_ms",
+                ],
+                "enrich" => &[
+                    "action",
+                    "source",
+                    "metadata",
+                    "output",
+                    "cover",
+                    "album",
+                    "artist",
+                    "genre",
+                ],
+                "embed_cover" => &["action", "source", "output", "cover"],
+                other => return Err(format!("Unknown audials_autotag action {other}")),
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown audials_autotag field {key:?}"));
+                }
+            }
+        }
         "live_chapter_markers" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -4940,6 +5020,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "output_projector"
             | "audio_track_splitter"
             | "radio_hub"
+            | "audials_autotag"
             | "podcast_hub"
             | "audiobook_hub"
             | "restore_presets"
@@ -5380,6 +5461,9 @@ fn operation_defaults_inner(
     if name == "audio_track_splitter" {
         crate::audio_track_splitter::validate_defaults(&values)?;
     }
+    if name == "audials_autotag" {
+        crate::audials_autotag::validate_defaults(&values)?;
+    }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
     }
@@ -5478,6 +5562,9 @@ pub(crate) fn validate_dotted_operation_setting(
 ) -> R<()> {
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("audials_autotag.") {
+        crate::audials_autotag::validate_default_field(field, value.to_json())?;
     }
     Ok(())
 }
@@ -5645,6 +5732,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "output_projector"
             | "audio_track_splitter"
             | "radio_hub"
+            | "audials_autotag"
             | "podcast_hub"
             | "audiobook_hub"
             | "restore_presets"
@@ -5751,6 +5839,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 | "library_catalog"
                 | "restore_presets"
                 | "audio_track_splitter"
+                | "audials_autotag"
         ) {
             let allowed_saved: &[&str] = match name {
                 "network_delivery" => {
@@ -5768,6 +5857,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "audials_autotag" => crate::audials_autotag::SAVED_DEFAULT_FIELDS,
                 _ => &["directory"],
             };
             for key in saved_map.keys() {
@@ -5777,6 +5867,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             }
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
+            }
+            if name == "audials_autotag" {
+                crate::audials_autotag::validate_defaults(&saved_map)?;
             }
         } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
             validate_strict_operation_fields(name, &saved_map)
@@ -5809,6 +5902,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "audio_track_splitter" => Some("audio_track_splitter."),
+        "audials_autotag" => Some("audials_autotag."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
@@ -6301,6 +6395,10 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             crate::audio_track_splitter::operation(&x)
         }
         "radio_hub" => crate::media_hub::radio_operation(&x),
+        "audials_autotag" => {
+            sync_memory_budget_settings()?;
+            crate::audials_autotag::operation(&x)
+        }
         "podcast_hub" => crate::media_hub::podcast_operation(&x),
         "audiobook_hub" => crate::media_hub::audiobook_operation(&x),
         "recording_pause" => recording_pause_operation(&x),

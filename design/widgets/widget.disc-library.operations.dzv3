@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:53cbaedc43dde9535dd2bf0e4b5779b9946cc9425f5a4ee513d8158852433e3c",
+  "content_digest": "sha256:d4c6a8a9a8a6324384e60dbe270e31c1bb12a7a2c7c575f72748b6a49521c0cc",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -136,6 +136,11 @@
       "label": "Audiobooks",
       "actions": ["status", "analyze_chapters", "split", "package_m4b"],
       "fields": ["source:path", "output:path", "output_dir:path", "output_format:choice:m4b|m4a|flac|wav|mp3|ogg|alac|aiff", "book_title:text", "author:text", "narrator:text", "silence_threshold_db:float", "min_silence_seconds:float"]
+    },
+    "audials_autotag": {
+      "label": "Wishlist and autotag",
+      "actions": ["status", "analyze", "split", "wishlist", "enrich", "embed_cover"],
+      "fields": ["source:path", "output_dir:path", "output:path", "metadata:path", "cover:path", "output_format:choice:source|wav|flac|mp3|mp2|ogg|opus|m4a|alac|aiff", "silence_threshold_db:float", "min_silence_seconds:float", "detect_fades:bool", "padding_ms:uint", "min_track_seconds:float", "write_tags:bool", "embed_cover:bool", "name_template:text", "album:text", "artist:text", "genre:text", "match_genre:bool", "wishlist_dir:path"]
     }
   }
 }

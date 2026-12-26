@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::cover_art::CoverArt;
+
 /// The playback metadata of one track. These are the only facts the tag
 /// writers carry: nothing here records how a file was made, so an output can
 /// be handed to someone else as it is.
@@ -178,57 +180,81 @@ fn push_frame(out: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-/// Append one text frame in UTF-8, skipping an absent or empty value.
-fn push_text_frame(out: &mut Vec<u8>, id: &[u8; 4], text: Option<&str>) {
-    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
-        return;
-    };
+/// The text payload of one frame, or `None` when the value is absent or empty.
+fn text_payload(text: Option<&str>) -> Option<Vec<u8>> {
+    let text = text.map(str::trim).filter(|t| !t.is_empty())?;
     let mut payload = Vec::with_capacity(1 + text.len());
     payload.push(0x03);
     payload.extend_from_slice(text.as_bytes());
-    push_frame(out, id, &payload);
+    Some(payload)
 }
 
 /// Build an ID3v2.4 tag block carrying the record's fields, or `None` when
 /// every field is unset.
 pub fn build_id3v2(tags: &TrackTags) -> Option<Vec<u8>> {
-    let mut frames: Vec<u8> = Vec::new();
-    push_text_frame(&mut frames, b"TIT2", tags.title.as_deref());
-    push_text_frame(&mut frames, b"TPE1", tags.artist.as_deref());
-    push_text_frame(&mut frames, b"TPE2", tags.album_artist.as_deref());
-    push_text_frame(&mut frames, b"TALB", tags.album.as_deref());
-    if let Some(number) = tags.track_number {
-        let mut value = number.to_string();
-        if let Some(total) = tags.track_total {
-            value.push('/');
-            value.push_str(&total.to_string());
+    build_id3v2_with_cover(tags, None)
+}
+
+/// Build an ID3v2.4 tag block carrying the record's fields and, when one is
+/// given, the picture the record carries in an `APIC` frame.
+///
+/// Each frame is unsynchronised on its own and its size is the size of the
+/// frame as it is stored, which is the size the specification names. A tag
+/// with no field and no picture is `None`.
+pub fn build_id3v2_with_cover(tags: &TrackTags, cover: Option<&CoverArt>) -> Option<Vec<u8>> {
+    let mut frames: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    {
+        let mut push = |id: [u8; 4], payload: Option<Vec<u8>>| {
+            if let Some(payload) = payload {
+                frames.push((id, payload));
+            }
+        };
+        push(*b"TIT2", text_payload(tags.title.as_deref()));
+        push(*b"TPE1", text_payload(tags.artist.as_deref()));
+        push(*b"TPE2", text_payload(tags.album_artist.as_deref()));
+        push(*b"TALB", text_payload(tags.album.as_deref()));
+        if let Some(number) = tags.track_number {
+            let mut value = number.to_string();
+            if let Some(total) = tags.track_total {
+                value.push('/');
+                value.push_str(&total.to_string());
+            }
+            push(*b"TRCK", text_payload(Some(&value)));
         }
-        push_text_frame(&mut frames, b"TRCK", Some(&value));
-    }
-    if let Some(number) = tags.disc_number {
-        let mut value = number.to_string();
-        if let Some(total) = tags.disc_total {
-            value.push('/');
-            value.push_str(&total.to_string());
+        if let Some(number) = tags.disc_number {
+            let mut value = number.to_string();
+            if let Some(total) = tags.disc_total {
+                value.push('/');
+                value.push_str(&total.to_string());
+            }
+            push(*b"TPOS", text_payload(Some(&value)));
         }
-        push_text_frame(&mut frames, b"TPOS", Some(&value));
+        if let Some(year) = tags.year {
+            push(*b"TDRC", text_payload(Some(&format!("{year:04}"))));
+        }
+        push(*b"TCON", text_payload(tags.genre.as_deref()));
+        if let Some(comment) = tags.comment.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+            let mut payload = Vec::with_capacity(5 + comment.len());
+            payload.push(0x03);
+            payload.extend_from_slice(b"eng");
+            payload.push(0x00);
+            payload.extend_from_slice(comment.as_bytes());
+            frames.push((*b"COMM", payload));
+        }
     }
-    if let Some(year) = tags.year {
-        push_text_frame(&mut frames, b"TDRC", Some(&format!("{year:04}")));
-    }
-    push_text_frame(&mut frames, b"TCON", tags.genre.as_deref());
-    if let Some(comment) = tags.comment.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-        let mut payload = Vec::with_capacity(5 + comment.len());
-        payload.push(0x03);
-        payload.extend_from_slice(b"eng");
-        payload.push(0x00);
-        payload.extend_from_slice(comment.as_bytes());
-        push_frame(&mut frames, b"COMM", &payload);
+    if let Some(art) = cover {
+        frames.push((*b"APIC", crate::cover_art::id3_apic_payload(art)));
     }
     if frames.is_empty() {
         return None;
     }
-    let (body, unsynchronised) = unsynchronise_encode(&frames);
+    let mut body = Vec::new();
+    let mut unsynchronised = false;
+    for (id, payload) in frames {
+        let (escaped, changed) = unsynchronise_encode(&payload);
+        unsynchronised |= changed;
+        push_frame(&mut body, &id, &escaped);
+    }
     let mut out = Vec::with_capacity(10 + body.len());
     out.extend_from_slice(b"ID3");
     out.push(0x04);
@@ -244,7 +270,17 @@ pub fn build_id3v2(tags: &TrackTags) -> Option<Vec<u8>> {
 /// When the record carries no tag the frames are returned untouched, so a
 /// tags-off split is byte-identical to the untagged encode.
 pub fn prepend_id3v2(mpeg: Vec<u8>, tags: &TrackTags) -> Vec<u8> {
-    let Some(tag) = build_id3v2(tags) else {
+    prepend_id3v2_with_cover(mpeg, tags, None)
+}
+
+/// Prepend an ID3v2.4 tag and, when one is given, the picture the record
+/// carries to the MPEG frames of one MP3 output.
+pub fn prepend_id3v2_with_cover(
+    mpeg: Vec<u8>,
+    tags: &TrackTags,
+    cover: Option<&CoverArt>,
+) -> Vec<u8> {
+    let Some(tag) = build_id3v2_with_cover(tags, cover) else {
         return mpeg;
     };
     let mut out = Vec::with_capacity(tag.len() + mpeg.len());
