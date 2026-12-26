@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 use disc_os_ffi::capture_devices::{self as devices, CaptureRect};
 
 use super::super::analysis::{analyze_frame, AudioChunk, FrameAnalysis, VisualKind};
-use super::super::config::EngineSettings;
+use super::super::config::{EngineSettings, GuidedInput};
+use super::guidance;
 #[cfg(windows)]
 use super::super::engine::EngineMode;
 use super::super::frame::{Frame, R};
@@ -247,7 +248,13 @@ pub struct LiveCaptureControl {
 pub fn audio_sources(scenes: &super::scene::SceneSet) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     scenes.active_scene().into_iter().flat_map(|scene| scene.layers.iter())
-        .filter(|layer| layer.visible && matches!(layer.source.kind, SourceKind::MediaFile | SourceKind::Srt))
+        .filter(|layer| {
+            #[cfg(windows)]
+            if layer.visible && layer.source.kind == SourceKind::Camera && layer.source.id == super::deck::ID {
+                return true;
+            }
+            layer.visible && matches!(layer.source.kind, SourceKind::MediaFile | SourceKind::Srt)
+        })
         .filter(|layer| seen.insert(&layer.source.id))
         .map(|layer| layer.source.id.clone()).collect()
 }
@@ -265,6 +272,8 @@ type Clock = Arc<AtomicU64>;
 /// region, so the compositor works on the pixels the user sees.
 pub struct DisplaySource {
     rect: CaptureRect,
+    #[cfg(windows)]
+    window: Option<isize>,
     pts_ms: Clock,
     #[cfg(target_os = "linux")]
     session: Option<devices::LinuxDisplaySession>,
@@ -275,9 +284,24 @@ impl DisplaySource {
         Self {
             rect,
             pts_ms,
+            #[cfg(windows)]
+            window: None,
             #[cfg(target_os = "linux")]
             session: None,
         }
+    }
+
+    fn for_session(rect: CaptureRect, clock: Clock, settings: &EngineSettings) -> Self {
+        let source = Self::new(rect, clock);
+        #[cfg(windows)]
+        if settings.automation.grab || matches!(settings.guided, Some(GuidedInput::Tape)) {
+            if let super::super::config::MonitorFocus::Window(id) = settings.basic.focus {
+                return Self { window: Some(id as isize), ..source };
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = settings;
+        source
     }
 
     /// The region the studio records: honors saved `capture.source`,
@@ -384,7 +408,21 @@ impl FrameSource for DisplaySource {
                 devices::capture_region_bgra(self.rect)?
             }
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        let (w, h, mut bgra) = if let Some(hwnd) = self.window {
+            // Bind the selected app instead of capturing whatever happens
+            // to cover its original desktop rectangle.
+            let (w, h) = (self.rect.width as i32, self.rect.height as i32);
+            if hwnd <= 0 || w <= 0 || h <= 0 {
+                return Err("The selected window is unavailable.".into());
+            }
+            let mut pixels = vec![0; w as usize * h as usize * 4];
+            disc_os_ffi::capture_win::capture_window_bgra(hwnd, w, h, &mut pixels)?;
+            (w as usize, h as usize, pixels)
+        } else {
+            devices::capture_region_bgra(self.rect)?
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
         let (w, h, mut bgra) = devices::capture_region_bgra(self.rect)?;
         if w < 2 || h < 2 {
             return Ok(None);
@@ -462,10 +500,8 @@ pub fn attach_display(session: &mut StudioSession, rect: CaptureRect, pts_ms: Cl
             }
         }
     }
-    session.registry_mut().register(
-        DISPLAY_SOURCE_ID,
-        Box::new(DisplaySource::new(rect, pts_ms)),
-    );
+    let source = DisplaySource::for_session(rect, pts_ms, session.settings());
+    session.registry_mut().register(DISPLAY_SOURCE_ID, Box::new(source));
 }
 
 /// What a finished studio capture produced.
@@ -498,6 +534,10 @@ impl StudioHandle {
     /// How long the capture has been running.
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
+    }
+
+    pub fn finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     /// The number of picture packets sent to the recorder so far.
@@ -616,8 +656,42 @@ fn run(
 ) -> R<StudioSummary> {
     #[cfg(windows)]
     let _mf = disc_os_ffi::capture_win::MfSession::start()?;
-    let mut scenes =
-        super::scene::SceneSet::load().unwrap_or_else(|_| super::scene::SceneSet::default_set());
+    let mut resolved = settings.clone();
+    let settings = &mut resolved;
+    let clock: Clock = Arc::new(AtomicU64::new(0));
+    let mut scenes = if settings.guided.is_some() {
+        super::scene::SceneSet::default_set()
+    } else {
+        super::scene::SceneSet::load().unwrap_or_else(|_| super::scene::SceneSet::default_set())
+    };
+    let mut media: Option<(String, Box<dyn FrameSource>)> = None;
+    #[cfg(windows)]
+    if let Some(GuidedInput::Deck { video, sound }) = &settings.guided {
+        let deck = super::deck::Deck::open(video, sound)?;
+        let (w, h) = (deck.size.0 & !1, deck.size.1 & !1);
+        settings.studio.camera_effects = false;
+        resize_active_scene_canvas(&mut scenes, w, h);
+        let id = super::deck::ID.to_owned();
+        scenes.scenes[0].layers.push(Layer::full_canvas(
+            "Tape", SourceSpec { kind: SourceKind::Camera, id: id.clone() }, w, h,
+        ));
+        media = Some((id, Box::new(deck)));
+    }
+    if let Some(GuidedInput::Media(path)) = &settings.guided {
+        let source = MediaFileSource::open(path, clock.clone())?;
+        let w = source.clip.width as u32 & !1;
+        let h = source.clip.height as u32 & !1;
+        resize_active_scene_canvas(&mut scenes, w, h);
+        let id = path.to_string_lossy().into_owned();
+        scenes.scenes[0].layers.push(Layer::full_canvas(
+            "Playback", SourceSpec { kind: SourceKind::MediaFile, id: id.clone() }, w, h,
+        ));
+        media = Some((id, Box::new(source)));
+    }
+    if scenes.active_scene().is_some_and(|scene| scene.layers.is_empty() ||
+        scene.layers.iter().any(|l| l.visible && matches!(l.source.kind, SourceKind::Window | SourceKind::Screen))) {
+        guidance::select_display(settings);
+    }
     let pre_resolved_display = if scenes
         .active_scene()
         .is_some_and(scene_tracks_display_bounds)
@@ -641,8 +715,58 @@ fn run(
             .map(|s| s.height)
             .unwrap_or(session.encoder_config().height),
     );
-    let clock: Clock = Arc::new(AtomicU64::new(0));
+    let embedded_sound = media.is_some();
+    if let Some((id, source)) = media {
+        session.registry_mut().register(&id, source);
+    }
     register_scene_sources(&mut session, settings, &clock, pre_resolved_display, &stop)?;
+    let runtime_reg = crate::engine_cli::runtime_settings().ok();
+    let mut audio_dsp = AudioMixDspConfig::from_registry(runtime_reg.as_ref());
+    if settings.guided.as_ref().is_some_and(GuidedInput::is_tape) {
+        audio_dsp.mic_1_disabled = !embedded_sound;
+        audio_dsp.restoration_preset = "vinyl_tape".into();
+    }
+    // A file or digitizer supplies its own soundtrack. Its first scene
+    // fader occupies the slot otherwise used by the microphone.
+    if embedded_sound {
+        audio_dsp.mic_1_disabled = false;
+    }
+    let mut audio = (!embedded_sound).then(|| AudioSource::open(!audio_dsp.mic_1_disabled));
+    let mut input_offset = 0;
+    let mut crop = None;
+    if settings.automation.start || settings.automation.crop {
+        let mut probe = guidance::Probe::default();
+        let armed = Instant::now();
+        let source_ids = audio_sources(session.scenes());
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return Err("Stopped before recording began. No file was saved.".into());
+            }
+            let pts = armed.elapsed().as_millis() as u64;
+            clock.store(pts, Ordering::Relaxed);
+            let canvas = session.render_scene_frame(session.scenes().active, pts)?;
+            let (desktop, mic) = audio.as_mut().map(AudioSource::read_inputs).unwrap_or_default();
+            let mut sound = audio_dsp.desktop_capture_enabled && desktop.is_some_and(|a| a.is_active(-420))
+                || mic.is_some_and(|a| a.is_active(-360));
+            for id in &source_ids {
+                if let Some(source) = session.registry_mut().get_mut(id) {
+                    sound |= source.take_audio(pts)?.is_some_and(|a| a.is_active(-420));
+                }
+            }
+            if let Some(area) = probe.observe(settings, canvas, sound) {
+                input_offset = pts;
+                crop = Some(area);
+                break;
+            }
+            thread::sleep(Duration::from_millis(33));
+        }
+    }
+    if crop.is_some() || settings.automation.upscale || settings.automation.calculate || settings.guided.is_some() {
+        let key_seconds = runtime_reg.as_ref().and_then(|r| r.get_int("output.keyframe_interval_sec").ok())
+            .and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+        session.apply_guidance(settings, crop, key_seconds)?;
+    }
+    let settings = &*settings;
 
     // The recording file: the platform encoder writes the composited
     // picture into a real media file, optionally gated by Audials-grade ad auto-skip.
@@ -665,9 +789,7 @@ fn run(
         program.0.push(Box::new(ReplaySink { ring: replay, first: true }));
     }
 
-    let runtime_reg = crate::engine_cli::runtime_settings().ok();
-    let audio_dsp = AudioMixDspConfig::from_registry(runtime_reg.as_ref());
-    let auto_skip_ads = runtime_reg
+    let auto_skip_ads = settings.guided.is_none() && runtime_reg
         .as_ref()
         .and_then(|r| r.get_bool("capture.auto_skip_ads").ok())
         .unwrap_or(false);
@@ -694,7 +816,9 @@ fn run(
     // fan-out!) share one hardware-accelerated live encoder and one media clock,
     // with independent ResilientSink isolation per target.
     let endpoint_text = settings.studio.stream_endpoint.trim().to_string();
-    let endpoints = collect_stream_endpoints(&endpoint_text, &extra_endpoints_raw);
+    // A guided local recording never starts a configured broadcast.
+    let endpoints = if settings.guided.is_some() { Vec::new() }
+        else { collect_stream_endpoints(&endpoint_text, &extra_endpoints_raw) };
     let mut destination_failures: Vec<(String, Arc<Mutex<Option<String>>>)> = Vec::new();
     let enc_cfg = *session.encoder_config();
     let requested_live_codec = if has_replay {
@@ -828,7 +952,7 @@ fn run(
     // machine and the encoder bound it, never a product ceiling.
     let mut audio_dsp_state = AudioMixDspState::default();
     let mut held_levels: std::collections::BTreeMap<u64, (f32, f32)> = Default::default();
-    let vcam_enabled = runtime_reg
+    let vcam_enabled = settings.guided.is_none() && runtime_reg
         .as_ref()
         .and_then(|r| r.get_bool("output.virtual_camera_enabled").ok())
         .unwrap_or(false);
@@ -863,8 +987,13 @@ fn run(
     let interval = Duration::from_nanos(1_000_000_000 / fps as u64);
     let start = Instant::now();
     let mut count = 0u64;
-    let mut audio = AudioSource::open(!audio_dsp.mic_1_disabled);
-    if let Some(note) = audio.backend_note() {
+    if settings.automation.start || settings.automation.crop {
+        pause.lock().map_err(|_| "Recording clock unavailable")?.begin_recording(start);
+        if let Some(input) = audio.as_mut() {
+            let _ = input.read_inputs();
+        }
+    }
+    if let Some(note) = audio.as_ref().and_then(AudioSource::backend_note) {
         backend.push_str("; ");
         backend.push_str(&note);
     }
@@ -884,7 +1013,7 @@ fn run(
         step_iters += 1;
         let tick = Instant::now();
         let pts = start.elapsed().as_millis() as u64;
-        clock.store(pts, Ordering::Relaxed);
+        clock.store(pts + input_offset, Ordering::Relaxed);
         if last_window_probe_ms.is_none_or(|prev| pts.saturating_sub(prev) >= 200) {
             last_window_probe_ms = Some(pts);
             if let Some((fg_title, fg_process)) = devices::active_window_info() {
@@ -926,10 +1055,10 @@ fn run(
                 session.begin_transition(prev_active, &tr_kind, tr_dur, Some(pts));
             }
         }
-        let (loopback_chunk, mic_chunk) = audio.read_inputs();
+        let (loopback_chunk, mic_chunk) = audio.as_mut().map(AudioSource::read_inputs).unwrap_or_default();
         let mixed = mix_scene_audio(
             &mut session,
-            pts,
+            pts + input_offset,
             loopback_chunk,
             mic_chunk,
             &tracks,
@@ -1429,6 +1558,9 @@ impl AudioMixDspConfig {
 
 #[derive(Default)]
 struct AudioMixDspState {
+    desktop: guidance::Level,
+    sources: std::collections::BTreeMap<String, guidance::Level>,
+    microphone: guidance::Level,
     gate_open: bool,
     hp_prev_in: [f64; 2],
     hp_prev_out: [f64; 2],
@@ -1678,7 +1810,9 @@ fn mix_scene_audio(
         }
         Ok(())
     };
-    if let Some(audio) = loopback {
+    let auto_levels = session.settings().automation.levels;
+    if let Some(mut audio) = loopback {
+        if auto_levels { dsp_state.desktop.balance(&mut audio, -22.0); }
         let loop_gain = if !dsp.desktop_capture_enabled
             || (any_input_solo && !solo_tracks.contains(&1))
         {
@@ -1696,7 +1830,8 @@ fn mix_scene_audio(
     }
     // Track 2: Live OS Microphone / Aux 1 capture (`WasapiMicCapture` on Windows, PipeWire/ALSA on Linux).
     let mut next_scene_track_id = 2u64;
-    if let Some(mic_audio) = mic_input {
+    if let Some(mut mic_audio) = mic_input {
+        if auto_levels { dsp_state.microphone.balance(&mut mic_audio, -17.0); }
         let mic_gain = gain(2);
         measured.insert(2, measure_pcm_meter(&mic_audio.samples, mic_gain, &dsp.meter_type));
         add_to(&mut samples, &mic_audio, mic_gain)?;
@@ -1722,9 +1857,10 @@ fn mix_scene_audio(
         let Some(source) = session.registry_mut().get_mut(&id) else {
             continue;
         };
-        let Some(audio) = source.take_audio(pts_ms)? else {
+        let Some(mut audio) = source.take_audio(pts_ms)? else {
             continue;
         };
+        if auto_levels { dsp_state.sources.entry(id.clone()).or_default().balance(&mut audio, -22.0); }
         let tr_gain = gain(track_id);
         measured.insert(track_id, measure_pcm_meter(&audio.samples, tr_gain, &dsp.meter_type));
         add_to(&mut samples, &audio, tr_gain)?;
@@ -1921,7 +2057,7 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
                 if matches!(*kind, SourceKind::Screen | SourceKind::Window) && id != DISPLAY_SOURCE_ID {
                     session
                         .registry_mut()
-                        .register(id, Box::new(DisplaySource::new(rect, clock.clone())));
+                        .register(id, Box::new(DisplaySource::for_session(rect, clock.clone(), settings)));
                 }
             }
         }
@@ -1986,7 +2122,7 @@ fn register_scene_sources(
             if matches!(*kind, SourceKind::Screen | SourceKind::Window) && id != DISPLAY_SOURCE_ID {
                 session
                     .registry_mut()
-                    .register(id, Box::new(DisplaySource::new(rect, clock.clone())));
+                    .register(id, Box::new(DisplaySource::for_session(rect, clock.clone(), settings)));
             }
         }
     }
@@ -3762,6 +3898,25 @@ impl PacketSink for OwnedContainerSink {
 mod tests {
     use super::*;
     use super::super::encoder::PacketKind;
+
+    #[test]
+    fn guided_mixer_balances_independent_inputs_and_respects_mute() {
+        let mut settings = EngineSettings::default();
+        settings.automation.levels = true;
+        let mut session = StudioSession::new(&settings, super::super::scene::SceneSet::default_set()).unwrap();
+        let pcm = |sample| AudioChunk { sample_rate: 48000, channels: 2, samples: vec![sample; 960] };
+        let mut state = AudioMixDspState::default();
+        let mut mix = |tracks: &std::collections::BTreeMap<u64, (bool, f64)>| mix_scene_audio(
+            &mut session, 0, Some(pcm(24000)), Some(pcm(900)), tracks, &Default::default(),
+            &AudioMixDspConfig::from_registry(None), &mut state).unwrap();
+        let result = mix(&Default::default());
+        let desktop = result.isolated_desktop.unwrap().rms_dbfs_tenths();
+        let mic = result.isolated_mic.unwrap().rms_dbfs_tenths();
+        assert!((desktop + 220).abs() < 3 && (mic + 170).abs() < 3);
+        let muted = mix(&[(2,(true,0.0))].into());
+        assert!(muted.isolated_mic.is_none());
+        assert_eq!(muted.program.unwrap().samples,muted.isolated_desktop.unwrap().samples);
+    }
 
     #[test]
     fn media_source_audio_follows_capture_clock() {
