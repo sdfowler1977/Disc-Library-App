@@ -2663,7 +2663,54 @@ fn format_legacy_intake_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
-/// One destination as a labeled line. The stream key never appears: the
+fn format_radio_podcast_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    match action {
+        "capture_station" => {
+            let rep = &response["report"];
+            let station = rep["station"].as_str().unwrap_or("Station");
+            let tracks = rep["tracks"].as_array().map_or(0, Vec::len);
+            let bytes = rep["total_audio_bytes"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Radio capture ({station}): {tracks} track(s) · {bytes} audio bytes"
+            ));
+            if let Some(arr) = rep["tracks"].as_array() {
+                for t in arr {
+                    let artist = t["artist"].as_str().unwrap_or("");
+                    let title = t["title"].as_str().unwrap_or("Track");
+                    let path = t["path"].as_str().unwrap_or("");
+                    push_wrapped(&mut lines, format!("{artist} - {title}: {path}"));
+                }
+            }
+        }
+        "capture_parallel" => {
+            let count = response["stations_captured"].as_u64().unwrap_or(0);
+            let total = response["total_tracks"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Parallel radio capture: {count} station(s) · {total} track(s)"
+            ));
+        }
+        "podcast_probe" => {
+            let show = response["show"].as_str().unwrap_or("Podcast");
+            let count = response["episode_count"].as_u64().unwrap_or(0);
+            lines.push(format!("Podcast feed ({show}): {count} episode(s)"));
+        }
+        "podcast_download" => {
+            let show = response["show"].as_str().unwrap_or("Podcast");
+            let count = response["episodes_downloaded"].as_u64().unwrap_or(0);
+            lines.push(format!("Podcast download ({show}): {count} episode(s) saved"));
+        }
+        _ => {
+            let wl = response["wishlist_count"].as_u64().unwrap_or(0);
+            let sc = response["schedule_count"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Radio & Podcast ({action}): {wl} wishlist item(s) · {sc} schedule(s)"
+            ));
+        }
+    }
+    lines
+}
 /// operation redacts it and the line says only whether a key is held.
 fn streaming_target_line(target: &OperationValue) -> String {
     let name = target["name"].as_str().unwrap_or("?");
@@ -4108,6 +4155,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "radio_podcast" {
+            let lines = format_radio_podcast_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "restore_presets" {
             let lines = format_restore_presets_lines(resp);
             if !lines.is_empty() {
@@ -4199,6 +4252,7 @@ fn operation_result_lines(
                 | "vhs_calibration"
                 | "vhs_restore"
                 | "legacy_intake"
+                | "radio_podcast"
                 | "restore_presets"
                 | "streaming_outputs"
                 | "recording_pause"
@@ -5468,6 +5522,7 @@ impl App {
                 || value == "audio_track_splitter"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
+                || value == "radio_podcast"
             {
                 "status"
             } else if value == "captions" {
@@ -6504,6 +6559,18 @@ impl App {
                 ("legacy_intake", "demux") => "Demux",
                 ("legacy_intake", "convert") => "Convert",
                 ("legacy_intake", "remux") => "Remux",
+                ("radio_podcast", "status") => "Status",
+                ("radio_podcast", "capture_station") => "Capture radio",
+                ("radio_podcast", "capture_parallel") => "Multi-station",
+                ("radio_podcast", "wishlist_add") => "Add wish",
+                ("radio_podcast", "wishlist_list") => "Wishlist",
+                ("radio_podcast", "wishlist_remove") => "Remove wish",
+                ("radio_podcast", "podcast_probe") => "Probe feed",
+                ("radio_podcast", "podcast_download") => "Download ep",
+                ("radio_podcast", "schedule_add") => "Add sched",
+                ("radio_podcast", "schedule_list") => "Schedules",
+                ("radio_podcast", "schedule_remove") => "Remove sched",
+                ("radio_podcast", "schedule_run") => "Run due",
                 ("captions", "convert") => "Convert",
                 ("captions", "conform") => "Conform",
                 ("captions", "shift") => "Shift",
@@ -7075,6 +7142,7 @@ impl App {
                                     | "vhs_calibration"
                                     | "vhs_restore"
                                     | "legacy_intake"
+                                    | "radio_podcast"
                                     | "restore_presets"
                                     | "streaming_outputs"
                                     | "disc_mastering"

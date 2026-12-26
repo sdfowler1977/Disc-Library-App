@@ -1430,14 +1430,24 @@ impl ContainerMediaSink {
                     hcfg.use_cabac = !options.profile.eq_ignore_ascii_case("baseline");
                     hcfg.rate_control = match options.rate_control.to_ascii_lowercase().as_str() {
                         "cbr" => RateControlMode::Cbr,
-                        "cqp" | "crf" => RateControlMode::Cqp {
+                        "cqp" => RateControlMode::Cqp {
                             qp: options.qp_crf.clamp(0, 51),
                         },
+                        "crf" => RateControlMode::Crf {
+                            crf: options.qp_crf.clamp(0, 51),
+                        },
+                        "vbr_2pass" | "vbr2" | "vbr-2pass" => RateControlMode::VbrTwoPass,
                         "lossless" => {
                             hcfg.qp_min = 0;
                             RateControlMode::Cqp { qp: 4 }
                         }
-                        _ => RateControlMode::Vbr,
+                        _ => {
+                            if matches!(options.multipass.as_str(), "quarter_res" | "full_res") {
+                                RateControlMode::VbrTwoPass
+                            } else {
+                                RateControlMode::Vbr
+                            }
+                        }
                     };
                     match options.preset.to_ascii_lowercase().as_str() {
                         "ultrafast" | "low_latency" => {

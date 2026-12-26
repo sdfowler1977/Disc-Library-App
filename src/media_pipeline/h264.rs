@@ -479,10 +479,16 @@ pub enum EncoderPreference {
 /// Rate-control mode for owned video encoders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateControlMode {
-    /// Variable bitrate with 1-second VBV window.
+    /// Variable bitrate (1-pass) with VBV window and optional max bitrate cap.
     Vbr,
+    /// Variable bitrate (2-pass): Pass 1 measures per-frame complexity and
+    /// Pass 2 allocates bits globally against target and max bitrate.
+    VbrTwoPass,
     /// Constant bitrate with tighter VBV window.
     Cbr,
+    /// Constant Rate Factor (perceptual quality mode modulated by frame motion
+    /// and spatial complexity, distinct from fixed CQP).
+    Crf { crf: u8 },
     /// Constant quantizer (fixed QP 0..=51; IDR uses qp.saturating_sub(2)).
     Cqp { qp: u8 },
 }
@@ -1521,8 +1527,176 @@ fn write_cavlc_block(bw: &mut BitWriter, nc: i32, coeffs: &[i32]) -> usize {
     total_coeffs
 }
 
+/// Per-frame complexity telemetry collected during VBR Pass 1 analysis.
+#[derive(Debug, Clone, Copy)]
+pub struct FramePass1Stats {
+    pub frame_index: usize,
+    pub is_idr: bool,
+    pub spatial_variance: f64,
+    pub temporal_mad: f64,
+    pub complexity: f64,
+}
+
+/// Global bitrate distribution solved between VBR Pass 1 and Pass 2.
+#[derive(Debug, Clone)]
+pub struct TwoPassPlan {
+    pub target_bitrate_kbps: u32,
+    pub max_bitrate_kbps: Option<u32>,
+    pub fps: u32,
+    pub qcomp: f64,
+    pub frame_target_bits: Vec<u64>,
+    pub frame_planned_qp: Vec<u8>,
+}
+
+/// Measure one YUV420p frame's spatial activity (block variance) and temporal
+/// motion MAD against the previous frame for VBR Pass 1 analysis.
+pub fn analyze_pass1_frame(
+    frame_index: usize,
+    y: &[u8],
+    prev_y: Option<&[u8]>,
+    width: usize,
+    height: usize,
+    keyframe_interval: u32,
+) -> FramePass1Stats {
+    let mut sum = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    let mut count = 0u64;
+    let mut py = 0usize;
+    while py < height {
+        let row = py * width;
+        let mut px = 0usize;
+        while px < width {
+            let v = f64::from(y[row + px]);
+            sum += v;
+            sum_sq += v * v;
+            count += 1;
+            px += 4;
+        }
+        py += 4;
+    }
+    let n = count.max(1) as f64;
+    let mean = sum / n;
+    let variance = (sum_sq / n - mean * mean).max(0.0);
+    let spatial_std = variance.sqrt();
+
+    let temporal_mad = if let Some(prev) = prev_y.filter(|p| p.len() == y.len()) {
+        let mut mad_sum = 0u64;
+        let mut mad_cnt = 0u64;
+        let mut r = 0usize;
+        while r < height {
+            let row = r * width;
+            let mut c = 0usize;
+            while c < width {
+                mad_sum += u64::from(y[row + c].abs_diff(prev[row + c]));
+                mad_cnt += 1;
+                c += 4;
+            }
+            r += 4;
+        }
+        mad_sum as f64 / mad_cnt.max(1) as f64
+    } else {
+        0.0
+    };
+
+    let kint = keyframe_interval.max(1) as usize;
+    let is_idr = frame_index == 0 || (frame_index % kint == 0) || temporal_mad > 45.0;
+    let idr_boost = if is_idr { 2.2 } else { 1.0 };
+    let complexity = (12.0 + spatial_std * 1.4 + temporal_mad * 2.1) * idr_boost;
+    FramePass1Stats {
+        frame_index,
+        is_idr,
+        spatial_variance: variance,
+        temporal_mad,
+        complexity,
+    }
+}
+
+impl TwoPassPlan {
+    /// Solve global per-frame bit budgets and base QPs from Pass 1 frame stats
+    /// using a `qcomp` power-law complexity curve scaled by bisection to hit
+    /// `target_bitrate_kbps` while respecting any `max_bitrate_kbps` VBV cap.
+    pub fn solve(
+        stats: &[FramePass1Stats],
+        target_bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        fps: u32,
+        qp_min: u8,
+        qp_max: u8,
+    ) -> Self {
+        let f = fps.max(1);
+        let qmin = qp_min.min(51);
+        let qmax = qp_max.clamp(qmin, 51);
+        let qcomp = 0.60f64;
+        let target_kbps = target_bitrate_kbps.max(1);
+        let max_kbps = max_bitrate_kbps.map(|m| m.max(target_kbps));
+        let avg_frame_bits = (f64::from(target_kbps) * 1000.0) / f64::from(f);
+        let max_frame_bits = max_kbps
+            .map(|m| (f64::from(m) * 1000.0 * 1.35) / f64::from(f))
+            .unwrap_or(f64::INFINITY);
+
+        let weights: Vec<f64> = stats
+            .iter()
+            .map(|s| s.complexity.max(1.0).powf(qcomp))
+            .collect();
+        let total_target_bits = avg_frame_bits * (stats.len().max(1) as f64);
+
+        // Bisection scale factor so clamped frame allocations sum to total_target_bits.
+        let mut lo = 1e-6f64;
+        let mut hi = 1e9f64;
+        for _ in 0..48 {
+            let mid = 0.5 * (lo + hi);
+            let sum: f64 = weights
+                .iter()
+                .map(|&w| (w * mid).clamp(avg_frame_bits * 0.15, max_frame_bits))
+                .sum();
+            if sum < total_target_bits {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let scale = 0.5 * (lo + hi);
+
+        let base_qp = if target_kbps >= 20_000 {
+            12.0
+        } else if target_kbps >= 10_000 {
+            16.0
+        } else if target_kbps >= 5_000 {
+            19.0
+        } else if target_kbps >= 2_000 {
+            24.0
+        } else {
+            28.0
+        };
+
+        let mut frame_target_bits = Vec::with_capacity(stats.len());
+        let mut frame_planned_qp = Vec::with_capacity(stats.len());
+        for (idx, s) in stats.iter().enumerate() {
+            let bits = (weights[idx] * scale).clamp(avg_frame_bits * 0.15, max_frame_bits);
+            frame_target_bits.push(bits.round().max(64.0) as u64);
+            // Relative complexity vs allocated bits determines per-frame QP offset.
+            let density_ratio = (bits / avg_frame_bits.max(1.0)).clamp(0.25, 4.0);
+            let qp_shift = -3.0 * density_ratio.log2();
+            let idr_adj = if s.is_idr { -2.0 } else { 0.0 };
+            let qp = (base_qp + qp_shift + idr_adj)
+                .round()
+                .clamp(f64::from(qmin), f64::from(qmax)) as u8;
+            frame_planned_qp.push(qp);
+        }
+
+        Self {
+            target_bitrate_kbps: target_kbps,
+            max_bitrate_kbps: max_kbps,
+            fps: f,
+            qcomp,
+            frame_target_bits,
+            frame_planned_qp,
+        }
+    }
+}
+
 /// VBV-style rate controller choosing slice QP to hit target bitrate_kbps at fps
-/// (or fixed QP when RateControlMode::Cqp is selected).
+/// (supporting CBR, 1-pass VBR, 2-pass VBR, perceptual CRF, and fixed CQP).
 #[derive(Debug, Clone)]
 pub struct RateController {
     pub target_bitrate_kbps: u32,
@@ -1537,6 +1711,9 @@ pub struct RateController {
     vbv_max_bits: i64,
     total_bits: u64,
     total_frames: u64,
+    recent_frame_bits: VecDeque<u64>,
+    two_pass_plan: Option<TwoPassPlan>,
+    two_pass_cursor: usize,
 }
 
 impl RateController {
@@ -1564,6 +1741,7 @@ impl RateController {
         };
         let initial_qp = match mode {
             RateControlMode::Cqp { qp } => qp.min(51),
+            RateControlMode::Crf { crf } => crf.clamp(qmin, qmax),
             _ => {
                 let raw = if kbps >= 20_000 {
                     12
@@ -1592,35 +1770,131 @@ impl RateController {
             vbv_max_bits: vbv_max,
             total_bits: 0,
             total_frames: 0,
+            recent_frame_bits: VecDeque::with_capacity(f as usize + 2),
+            two_pass_plan: None,
+            two_pass_cursor: 0,
         }
     }
 
+    /// Attach a solved Pass-1 complexity plan for Pass-2 VBR encoding.
+    pub fn set_two_pass_plan(&mut self, plan: TwoPassPlan) {
+        self.two_pass_plan = Some(plan);
+        self.two_pass_cursor = 0;
+    }
+
+    /// True when a Pass-1 plan is loaded and Pass 2 is actively executing.
+    pub fn has_two_pass_plan(&self) -> bool {
+        self.two_pass_plan.is_some()
+    }
+
+    fn recent_window_kbps(&self) -> u64 {
+        if self.recent_frame_bits.is_empty() {
+            return 0;
+        }
+        let sum: u64 = self.recent_frame_bits.iter().copied().sum();
+        let frames = self.recent_frame_bits.len() as u64;
+        (sum.saturating_mul(u64::from(self.fps))) / (frames.saturating_mul(1000)).max(1)
+    }
+
     pub fn select_qp(&self, is_idr: bool) -> u8 {
-        match self.mode {
+        self.select_qp_for_frame(is_idr, 0.0, 0.0)
+    }
+
+    /// Choose the frame QP taking into account rate-control mode, temporal
+    /// motion complexity (for perceptual CRF), Pass-2 complexity allocation,
+    /// and sliding-window `max_bitrate_kbps` VBV capping.
+    pub fn select_qp_for_frame(&self, is_idr: bool, temporal_mad: f64, spatial_std: f64) -> u8 {
+        let mut qp = match self.mode {
             RateControlMode::Cqp { qp } => {
-                if is_idr {
+                // Strictly constant quantizer (no motion/complexity adaptation).
+                return if is_idr {
                     qp.saturating_sub(2).max(self.qp_min)
                 } else {
                     qp.min(51)
+                };
+            }
+            RateControlMode::Crf { crf } => {
+                // Genuine perceptual Constant Rate Factor:
+                // - Lower QP on calm/low-motion scenes for crisp detail.
+                // - Higher QP during fast motion where temporal masking hides
+                //   quantization noise.
+                // - Mild spatial texture adaptation.
+                let base = f64::from(crf.min(51));
+                let motion_offset = if is_idr {
+                    -2.0
+                } else if temporal_mad < 2.0 {
+                    -1.5
+                } else if temporal_mad < 8.0 {
+                    0.0
+                } else {
+                    ((temporal_mad - 8.0) / 7.5).min(5.0)
+                };
+                let texture_offset = if spatial_std > 45.0 { 1.0 } else { 0.0 };
+                (base + motion_offset + texture_offset)
+                    .round()
+                    .clamp(f64::from(self.qp_min), f64::from(self.qp_max)) as u8
+            }
+            RateControlMode::VbrTwoPass => {
+                if let Some(plan) = &self.two_pass_plan {
+                    let planned = plan
+                        .frame_planned_qp
+                        .get(self.two_pass_cursor)
+                        .copied()
+                        .unwrap_or(self.current_qp);
+                    // Blend global Pass-1 plan with live VBV feedback so total
+                    // bitrate converges cleanly to target_bitrate_kbps.
+                    let blended = (i32::from(planned) * 2 + i32::from(self.current_qp) + 1) / 3;
+                    blended.clamp(i32::from(self.qp_min), i32::from(self.qp_max)) as u8
+                } else if is_idr {
+                    self.current_qp.saturating_sub(2).max(self.qp_min)
+                } else {
+                    self.current_qp.clamp(self.qp_min, self.qp_max)
                 }
             }
-            _ => {
+            RateControlMode::Vbr | RateControlMode::Cbr => {
                 if is_idr {
                     self.current_qp.saturating_sub(2).max(self.qp_min)
                 } else {
                     self.current_qp.clamp(self.qp_min, self.qp_max)
                 }
             }
+        };
+
+        // Enforce max_bitrate_kbps VBV ceiling across VBR, 2-pass VBR, CBR, and CRF.
+        if let Some(max_kbps) = self.max_bitrate_kbps.filter(|&m| m > 0) {
+            let recent = self.recent_window_kbps();
+            if recent > u64::from(max_kbps) {
+                let excess_ratio = recent as f64 / f64::from(max_kbps);
+                let bump = (excess_ratio.log2() * 6.0).ceil().clamp(1.0, 10.0) as u8;
+                qp = qp.saturating_add(bump).min(self.qp_max);
+            }
         }
+        qp
     }
 
     pub fn update_after_frame(&mut self, frame_bits: u64) {
         self.total_bits += frame_bits;
         self.total_frames += 1;
-        if matches!(self.mode, RateControlMode::Cqp { .. }) {
+        let window_cap = usize::try_from(self.fps.max(1)).unwrap_or(30);
+        if self.recent_frame_bits.len() >= window_cap {
+            self.recent_frame_bits.pop_front();
+        }
+        self.recent_frame_bits.push_back(frame_bits);
+
+        if matches!(self.mode, RateControlMode::Cqp { .. } | RateControlMode::Crf { .. }) {
             return;
         }
-        let target_frame_bits = (i64::from(self.target_bitrate_kbps) * 1000) / i64::from(self.fps);
+        let target_frame_bits = if let Some(plan) = &self.two_pass_plan {
+            let planned = plan
+                .frame_target_bits
+                .get(self.two_pass_cursor)
+                .copied()
+                .unwrap_or(((u64::from(self.target_bitrate_kbps) * 1000) / u64::from(self.fps)).max(1));
+            self.two_pass_cursor = self.two_pass_cursor.saturating_add(1);
+            planned as i64
+        } else {
+            (i64::from(self.target_bitrate_kbps) * 1000) / i64::from(self.fps)
+        };
         self.vbv_buffer_bits = (self.vbv_buffer_bits + frame_bits as i64 - target_frame_bits)
             .clamp(0, self.vbv_max_bits);
 
@@ -1648,6 +1922,11 @@ impl RateController {
             dqp = -1;
         } else if fill_pct < 20 && avg_ratio < 0.88 {
             dqp = -1;
+        }
+        if let Some(max_kbps) = self.max_bitrate_kbps.filter(|&m| m > 0) {
+            if self.recent_window_kbps() > u64::from(max_kbps) {
+                dqp = dqp.max(2);
+            }
         }
         let soft_lo = ((self.avg_qp_f64 - 5.0).round() as i32).max(i32::from(self.qp_min));
         let soft_hi = ((self.avg_qp_f64 + 8.0).round() as i32).min(i32::from(self.qp_max));
@@ -1958,6 +2237,77 @@ impl RealH264Encoder {
         out
     }
 
+    /// Attach a solved Pass-1 complexity plan so Pass 2 uses global bit allocation.
+    pub fn set_two_pass_plan(&mut self, plan: TwoPassPlan) {
+        self.rate_ctrl.set_two_pass_plan(plan);
+    }
+
+    /// Execute a genuine 2-pass VBR encode over a sequence of YUV420p frames:
+    /// Pass 1 measures per-frame complexity and solves the global bit budget
+    /// against `target_bitrate_kbps` and `max_bitrate_kbps`; Pass 2 encodes
+    /// every frame with the solved rate plan.
+    pub fn encode_two_pass_yuv420p(
+        topo: &ComputeTopology,
+        mut config: H264EncoderConfig,
+        frames: &[(&[u8], &[u8], &[u8], u64)],
+    ) -> (Vec<u8>, Vec<(CompressedFrame, ExecReceipt)>, TwoPassPlan) {
+        config.rate_control = RateControlMode::VbrTwoPass;
+        let mut stats = Vec::with_capacity(frames.len());
+        let mut prev_y: Option<&[u8]> = None;
+        for (idx, &(y, _, _, _)) in frames.iter().enumerate() {
+            let s = analyze_pass1_frame(
+                idx,
+                y,
+                prev_y,
+                config.width,
+                config.height,
+                config.keyframe_interval,
+            );
+            stats.push(s);
+            prev_y = Some(y);
+        }
+        let plan = TwoPassPlan::solve(
+            &stats,
+            config.bitrate_kbps,
+            config.max_bitrate_kbps,
+            config.fps,
+            config.qp_min,
+            config.qp_max,
+        );
+        let mut encoder = Self::with_config(config);
+        encoder.set_two_pass_plan(plan.clone());
+        let avcc = encoder.avcc_record();
+        let mut out = Vec::with_capacity(frames.len());
+        for (idx, &(y, u, v, pts_us)) in frames.iter().enumerate() {
+            let force_idr = stats.get(idx).is_some_and(|s| s.is_idr);
+            out.push(encoder.encode_yuv420p(topo, y, u, v, pts_us, force_idr));
+        }
+        (avcc, out, plan)
+    }
+
+    /// Fast 4x4-strided spatial standard deviation for perceptual CRF adaptation.
+    fn compute_spatial_std(&self, y: &[u8]) -> f64 {
+        let mut sum = 0.0f64;
+        let mut sum_sq = 0.0f64;
+        let mut cnt = 0u64;
+        let mut py = 0usize;
+        while py < self.height {
+            let row_off = py * self.width;
+            let mut px = 0usize;
+            while px < self.width {
+                let v = f64::from(y[row_off + px]);
+                sum += v;
+                sum_sq += v * v;
+                cnt += 1;
+                px += 4;
+            }
+            py += 4;
+        }
+        let n = cnt.max(1) as f64;
+        let mean = sum / n;
+        (sum_sq / n - mean * mean).max(0.0).sqrt()
+    }
+
     /// Fast 4x4-strided temporal luma MAD between current frame and last reference for
     /// scene-cut IDR detection and MB-tree / lookahead complexity QP weighting.
     fn compute_temporal_mad(&self, y: &[u8]) -> f64 {
@@ -2116,7 +2466,15 @@ impl RealH264Encoder {
         is_idr: bool,
     ) -> (CompressedFrame, ExecReceipt) {
         let start = Instant::now();
-        let qp = self.rate_ctrl.select_qp(is_idr);
+        let temporal_mad = self.compute_temporal_mad(y);
+        let spatial_std = if matches!(self.rate_ctrl.mode, RateControlMode::Crf { .. }) {
+            self.compute_spatial_std(y)
+        } else {
+            0.0
+        };
+        let qp = self
+            .rate_ctrl
+            .select_qp_for_frame(is_idr, temporal_mad, spatial_std);
         let qp_delta = i32::from(qp) - 26;
         let raw_yuv_bytes = y.len() + u.len() + v.len();
         let w = self.width;
@@ -2653,7 +3011,15 @@ impl RealH264Encoder {
         is_idr: bool,
     ) -> (CompressedFrame, ExecReceipt) {
         let start = Instant::now();
-        let qp = self.rate_ctrl.select_qp(is_idr);
+        let temporal_mad = self.compute_temporal_mad(y);
+        let spatial_std = if matches!(self.rate_ctrl.mode, RateControlMode::Crf { .. }) {
+            self.compute_spatial_std(y)
+        } else {
+            0.0
+        };
+        let qp = self
+            .rate_ctrl
+            .select_qp_for_frame(is_idr, temporal_mad, spatial_std);
         let qp_delta = i32::from(qp) - 26;
         let raw_yuv_bytes = y.len() + u.len() + v.len();
 
@@ -13828,5 +14194,77 @@ mod tests {
             "parallel CABAC P-frame with motion + Intra-in-P PSNR too low: {psnr:.2} dB (intra={})",
             f1.intra_macroblocks
         );
+    }
+
+    #[test]
+    fn crf_modulates_qp_by_motion_while_cqp_remains_constant() {
+        let rc_crf = RateController::with_mode(4000, None, 30, RateControlMode::Crf { crf: 24 }, 4, 46);
+        let rc_cqp = RateController::with_mode(4000, None, 30, RateControlMode::Cqp { qp: 24 }, 4, 46);
+
+        let crf_static_qp = rc_crf.select_qp_for_frame(false, 0.2, 6.0);
+        let crf_high_motion_qp = rc_crf.select_qp_for_frame(false, 28.0, 48.0);
+        assert!(
+            crf_high_motion_qp > crf_static_qp,
+            "CRF must raise QP on high-motion high-complexity scenes ({crf_high_motion_qp} vs {crf_static_qp})"
+        );
+
+        let cqp_static_qp = rc_cqp.select_qp_for_frame(false, 0.2, 6.0);
+        let cqp_high_motion_qp = rc_cqp.select_qp_for_frame(false, 28.0, 48.0);
+        assert_eq!(cqp_static_qp, 24, "CQP must stay fixed at 24");
+        assert_eq!(cqp_high_motion_qp, 24, "CQP must stay fixed at 24 under high motion");
+    }
+
+    #[test]
+    fn two_pass_vbr_allocates_bits_across_scenes_and_decodes_cleanly() {
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h) = (128usize, 96usize);
+        let mut frames: Vec<(Vec<u8>, Vec<u8>, Vec<u8>, u64)> = Vec::new();
+        for f in 0..10usize {
+            let (mut y, u, v) = moving_picture(w, h, if f < 5 { 0 } else { f * 3 });
+            if f >= 5 {
+                // Inject high-frequency texture burst in second half of clip
+                for py in 0..h {
+                    for px in 0..w {
+                        if (px + py + f) % 2 == 0 {
+                            y[py * w + px] = y[py * w + px].saturating_add(40);
+                        }
+                    }
+                }
+            }
+            frames.push((y, u, v, f as u64 * 40_000));
+        }
+
+        let cfg = H264EncoderConfig {
+            rate_control: RateControlMode::VbrTwoPass,
+            max_bitrate_kbps: Some(1_200),
+            keyframe_interval: 10,
+            ..H264EncoderConfig::new(w, h, 25, 600)
+        };
+        let frame_refs: Vec<(&[u8], &[u8], &[u8], u64)> = frames
+            .iter()
+            .map(|(y, u, v, pts)| (y.as_slice(), u.as_slice(), v.as_slice(), *pts))
+            .collect();
+        let (avcc, coded, plan) =
+            RealH264Encoder::encode_two_pass_yuv420p(&topo, cfg, &frame_refs);
+        assert_eq!(plan.frame_planned_qp.len(), frames.len());
+        assert_eq!(plan.frame_target_bits.len(), frames.len());
+        assert_eq!(coded.len(), frames.len());
+
+        // High-complexity second half must receive larger target budgets than static first half
+        let static_budget: f64 =
+            plan.frame_target_bits[1..5].iter().copied().sum::<u64>() as f64 / 4.0;
+        let complex_budget: f64 =
+            plan.frame_target_bits[5..10].iter().copied().sum::<u64>() as f64 / 5.0;
+        assert!(
+            complex_budget > static_budget,
+            "2-pass allocator must shift bits toward complex scenes ({complex_budget:.1} vs {static_budget:.1})"
+        );
+
+        let mut dec = BaselineH264Decoder::from_avcc(&avcc).expect("parse avcc");
+        for (i, (cf, _)) in coded.iter().enumerate() {
+            let decoded = dec.decode_avcc_sample(&cf.avcc_sample).expect("decode 2-pass frame");
+            let psnr = compute_psnr_db(&frames[i].0, &decoded.y);
+            assert!(psnr > 26.0, "2-pass frame {i} PSNR too low: {psnr:.2} dB");
+        }
     }
 }

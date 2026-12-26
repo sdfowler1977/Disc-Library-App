@@ -23,7 +23,7 @@ fn active_topology() -> ComputeTopology {
         crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
         crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
     };
-    ComputeTopology::discover(policy, false)
+    ComputeTopology::discover(policy, crate::overrides::accelerators_enabled())
 }
 use std::collections::VecDeque;
 use std::io::Read;

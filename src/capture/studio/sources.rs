@@ -477,7 +477,7 @@ mod tests {
     #[test]
     fn network_stream_source_decodes_live_h264_annex_b_into_studio_bgra_frame() {
         let (w, h) = (64usize, 64usize);
-        let topo = crate::media_pipeline::active_topology(false);
+        let topo = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
         let mut enc = crate::media_pipeline::h264::RealH264Encoder::new(w, h, 30, 800);
         let y = vec![180u8; w * h];
         let u = vec![128u8; (w / 2) * (h / 2)];

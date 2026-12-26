@@ -4939,6 +4939,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "network_delivery"
             | "memory_budget"
             | "legacy_intake"
+            | "radio_podcast"
             | "output_projector"
             | "audio_track_splitter"
             | "restore_presets"
@@ -6312,6 +6313,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "vhs_calibration" => crate::vhs_calibration::operation(&x),
         "vhs_restore" => crate::vhs_restore::operation(&x),
         "legacy_intake" => crate::legacy_intake::operation(&x),
+        "radio_podcast" => crate::radio_podcast::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
         "captions" => crate::captions_operation::operation(&x),
         // The live actions reach the recording running in this process; the

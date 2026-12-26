@@ -5,7 +5,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
     crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
         .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
-    crate::dazzle_monitor_picker::validate_shipped_declaration()
+    crate::capture_monitor_picker::validate_shipped_declaration()
         .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
     crate::dazzle_scaling_widgets::validate_shipped_scaling_declarations()
         .map_err(|e| format!("the shipped display scale widget declarations drifted: {e}"))?;

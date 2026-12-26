@@ -951,7 +951,7 @@ fn measure_encoder_rate(
     let width = MEASUREMENT_WIDTH as usize;
     let height = MEASUREMENT_HEIGHT as usize;
     let frame_rate = tuning.format.rate().max(1);
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     let mut encoder = RealH264Encoder::new(width, height, frame_rate, target_bitrate_kbps);
     let mut bytes = 0u64;
     for frame in 0..MEASUREMENT_FRAMES {

@@ -3227,7 +3227,7 @@ pub fn write_mp4_output(
         .max(1500)
         .min(u64::from(u32::MAX)) as u32;
     validate_new_output_path(output, None)?;
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
         width,
         height,

@@ -2779,7 +2779,7 @@ impl EncodedStreamSink {
             inner,
             encoder,
             encoder_label,
-            topology: crate::media_pipeline::active_topology(false),
+            topology: crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled()),
             pixel_buf: vec![0u8; buf_len],
             width,
             height,

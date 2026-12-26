@@ -1179,7 +1179,7 @@ fn trim_clip_to_window(clip: FlushedClip, fps: u32, bitrate_kbps: u32) -> R<Flus
     let mut encoder = RealH264Encoder::new(width, height, safe_fps, safe_br);
     let encoder_avcc = encoder.avcc_record();
     let stream_copy_tail = encoder_avcc == gov_config.bytes;
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
 
     if !stream_copy_tail {
         for packet in &clip.packets[boundary..] {
@@ -5511,7 +5511,56 @@ impl Desktop {
                     "default_tv_system": {"type": "string", "enum": ["auto", "ntsc", "pal"]},
                     "preserve_timecode": {"type": "boolean"},
                     "strict_header_validation": {"type": "boolean"},
-                    "demux_extract_audio": {"type": "boolean"}
+                    "demux_extract_audio": {"type": "boolean"},
+                    "video_codec": {"type": "string", "enum": ["copy", "h264", "h264_intra", "vp8", "prores_proxy", "prores_lt", "prores_422", "prores_hq", "dnxhr_lb", "dnxhr_sq", "dnxhr_hq"]},
+                    "audio_codec": {"type": "string", "enum": ["copy", "pcm", "aac", "vorbis"]},
+                    "rate_control": {"type": "string", "enum": ["cbr", "vbr", "vbr_1pass", "vbr_2pass", "crf", "cqp", "lossless"]},
+                    "bitrate_kbps": {"type": "integer", "minimum": 1},
+                    "max_bitrate_kbps": {"type": "integer", "minimum": 1},
+                    "vbr_passes": {"type": "integer", "enum": [1, 2]},
+                    "qp": {"type": "integer", "minimum": 0, "maximum": 51},
+                    "crf": {"type": "integer", "minimum": 0, "maximum": 51},
+                    "cfr": {"type": "boolean"},
+                    "audio_resync_ms": {"type": "integer", "minimum": -600000, "maximum": 600000}
+                });
+            } else if name == "radio_podcast" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": [
+                        "status",
+                        "capture_station",
+                        "capture_parallel",
+                        "wishlist_add",
+                        "wishlist_list",
+                        "wishlist_remove",
+                        "podcast_probe",
+                        "podcast_download",
+                        "schedule_add",
+                        "schedule_list",
+                        "schedule_remove",
+                        "schedule_run"
+                    ]},
+                    "url": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "station": {"type": "string"},
+                    "stations": {"type": "array", "items": {"type": "object"}},
+                    "split_on_metadata": {"type": "boolean"},
+                    "write_tags": {"type": "boolean"},
+                    "wishlist_only": {"type": "boolean"},
+                    "max_bytes": {"type": "integer", "minimum": 1},
+                    "max_tracks": {"type": "integer", "minimum": 1},
+                    "max_episodes": {"type": "integer", "minimum": 1},
+                    "timeout_ms": {"type": "integer", "minimum": 100},
+                    "artist": {"type": "string"},
+                    "title": {"type": "string"},
+                    "id": {"type": "string"},
+                    "label": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["radio", "podcast"]},
+                    "start_epoch_secs": {"type": "integer", "minimum": 0},
+                    "interval_minutes": {"type": "integer", "minimum": 0},
+                    "enabled": {"type": "boolean"},
+                    "now_epoch_secs": {"type": "integer", "minimum": 0}
                 });
             } else if name == "output_projector" {
                 // The bounds a projector request carries are the bounds the

@@ -13,7 +13,7 @@ pub mod denoise_grain;
 pub mod streaming_outputs;
 pub mod dazzle_capture_studio_widgets;
 pub mod dazzle_hdr_replay_widgets;
-pub mod dazzle_monitor_picker;
+pub mod capture_monitor_picker;
 pub mod dazzle_scaling_widgets;
 pub mod dazzle_studio_mixer_widgets;
 pub mod dazzle_studio_shell;
@@ -28,6 +28,7 @@ pub mod time_remap;
 pub mod keyframe_motion;
 pub mod interchange_atoms;
 pub mod legacy_intake;
+pub mod radio_podcast;
 pub mod tape_media;
 pub mod vhs_restore;
 pub mod live_chapter_markers;
@@ -78,6 +79,8 @@ pub mod media_pipeline {
     pub mod legacy;
     #[path = "metadata.rs"]
     pub mod metadata;
+    #[path = "mezzanine.rs"]
+    pub mod mezzanine;
     #[path = "mkv.rs"]
     pub mod mkv;
     #[path = "mp2.rs"]

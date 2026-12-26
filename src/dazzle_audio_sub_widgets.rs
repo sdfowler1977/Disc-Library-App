@@ -878,7 +878,7 @@ impl AudioMasteringSurface {
             }
             "apply_mastering" => {
                 if let Some(prog) = &mut self.program {
-                    let topology = crate::media_pipeline::active_topology(false);
+                    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
                     let req = &self.request;
                     let (results, _receipt) = crate::media_pipeline::compute::parallel_map(
                         &topology,

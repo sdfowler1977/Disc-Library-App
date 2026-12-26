@@ -3773,7 +3773,12 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "legacy_intake",
-        "Legacy tape and container intake (probe, inspect, demux, convert, remux, batch survey)",
+        "Legacy tape and container intake (probe, inspect, demux, convert, remux, batch survey, Premiere rate control and mezzanine)",
+        r#"{}"#,
+    ),
+    (
+        "radio_podcast",
+        "Streaming internet radio ICY capture with song splitting and ID3 tags, parallel multi-station capture, requested-track wishlist, podcast RSS/Atom download, and recording scheduler",
         r#"{}"#,
     ),
     (
@@ -4530,7 +4535,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.rate_control",
             "Video rate control",
             "vbr",
-            &["cbr", "vbr", "cqp", "crf", "lossless", "abr"],
+            &["cbr", "vbr", "vbr_1pass", "vbr_2pass", "cqp", "crf", "lossless", "abr"],
         ),
         (
             "output.encoder_preset",
@@ -4548,7 +4553,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.multipass",
             "Multipass encoding mode",
             "single",
-            &["single", "quarter_res", "full_res"],
+            &["single", "two_pass", "quarter_res", "full_res"],
         ),
         (
             "output.split_mode",

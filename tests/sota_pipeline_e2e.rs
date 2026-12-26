@@ -3620,7 +3620,7 @@ mod queue {
 
 pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 #[cfg(windows)]
-pub use disc_library::{dazzle_monitor_picker, streaming_outputs, transport_srt};
+pub use disc_library::{capture_monitor_picker, streaming_outputs, transport_srt};
 
 #[cfg(windows)]
 #[path = "../src/stream.rs"]

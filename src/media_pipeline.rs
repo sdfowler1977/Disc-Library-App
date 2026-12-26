@@ -997,7 +997,7 @@ pub struct PictureWork {
 /// on them, so a plan that cannot be carried out is refused before a film
 /// is encoded. The number of pictures that were worked on is returned.
 pub fn check_pictures(source: &Path, work: &PictureWork, frames: usize) -> R<u64> {
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut state = PictureState::new(false, None, None);
     let mut checked = 0u64;
     let wanted = frames.max(1) as u64;
@@ -1179,7 +1179,7 @@ fn encode_program_stream(
         Error(String),
     }
 
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut enc_cfg = H264EncoderConfig::new(
         width as usize,
         height as usize,
@@ -2441,7 +2441,7 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     let fps = frame_rate((rate_num, rate_den));
     let (scaled_width, scaled_height) = target_size(info.size, request.height)?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut enc_cfg = H264EncoderConfig::new(
         width as usize,
         height as usize,
@@ -2589,7 +2589,7 @@ fn encode_movie(
     ));
     let (scaled_width, scaled_height) = output_size(request, (video.width, video.height))?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut enc_cfg = H264EncoderConfig::new(
         width as usize,
         height as usize,
@@ -2799,7 +2799,7 @@ fn encode_matroska_from(
     };
     let (scaled_width, scaled_height) = output_size(request, (video.width.max(16), video.height.max(16)))?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut enc_cfg = H264EncoderConfig::new(
         width as usize,
         height as usize,
@@ -3226,7 +3226,7 @@ pub fn preview_stream(
             return Err("The movie has no timed pictures".into());
         }
         let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
-        let topology = active_topology(false);
+        let topology = active_topology(crate::overrides::accelerators_enabled());
         analysis::stream_ordered_avc_frames(&mut file, video, |index, picture| {
             let (w, h) = fit(picture.width, picture.height);
             let (y, u, v) = if (w, h) == (picture.width, picture.height) {
@@ -3246,7 +3246,7 @@ pub fn preview_stream(
     }
     let es = read_video(source)?;
     let fps = frame_rate(source::probe(source)?.fps).max(1);
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut reader = Mpeg2Reader::new();
     reader.push(&es);
     reader.finish();
@@ -3397,8 +3397,12 @@ mod active_topology_tests {
 
         configured.mode = ResourceMode::Yolo;
         crate::memory_budget::apply_shared_config(configured);
-        let yolo_topo = active_topology(false);
+        let yolo_topo = active_topology(crate::overrides::accelerators_enabled());
         assert_eq!(yolo_topo.memory.policy, MemoryPolicy::Yolo);
         assert_eq!(yolo_topo.memory.resident_ceiling_bytes, u64::MAX);
+        assert!(
+            crate::overrides::accelerators_enabled(),
+            "accelerators must default to enabled under R20 unless cpu is explicitly requested"
+        );
     }
 }

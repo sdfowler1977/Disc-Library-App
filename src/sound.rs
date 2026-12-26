@@ -979,7 +979,7 @@ fn audio_loudness_operation(x: &Value) -> Result<Value, String> {
         }
     }
 
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let (results, _receipt) = parallel_map(
         &topology,
         "audio_loudness",
@@ -1211,7 +1211,7 @@ fn audio_mastering_operation(x: &Value) -> Result<Value, String> {
         low_frequency: routing,
     };
 
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let (results, _receipt) = parallel_map(
         &topology,
         "audio_mastering",
@@ -1552,7 +1552,7 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
     // additional track index through the same bus configuration in parallel.
     if extra_layers > 0 {
         let layer_indices: Vec<usize> = (0..extra_layers).collect();
-        let topology = active_topology(false);
+        let topology = active_topology(crate::overrides::accelerators_enabled());
         let (layer_results, _receipt) = parallel_map(
             &topology,
             "audio_route_tracks",
