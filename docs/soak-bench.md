@@ -47,6 +47,13 @@ with the reason for the fallback, and the scenario's own facts. Live streaming
 endpoints recorded in capture facts are always redacted so stream keys and
 query tokens never appear in soak reports or responses.
 
+For Basic capture on Windows, the encoder receipt names the video codec and
+audio tracks configured on the recording writer. The hardware label requires
+recorded frames, a matching hardware encoder family for that video codec, and
+a preference that permits hardware. This is a family-level inference. It does
+not identify the specific transform selected by the writer. Accelerated
+upscaling can also put an iteration on the accelerator path.
+
 An iteration that fails (including failed hardware verification checks or a
 failed live publish in studio mode) is recorded with the reason and the run
 continues, so a soak reports the failures it found instead of stopping at the

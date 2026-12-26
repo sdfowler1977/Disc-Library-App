@@ -47,8 +47,10 @@ use super::automation::{
     AutomationController, AutomationEvent, AutomationPolicy, CapturePhase, StopReason,
 };
 use super::config::{BasicSettings, EngineSettings, MonitorFocus};
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use super::config::EncoderPreference;
+#[cfg(any(windows, test))]
+use disc_os_ffi::encode_settings::{EncodeAudioCodec, EncodeVideoCodec};
 #[cfg(windows)]
 use super::engine::EngineMode;
 #[cfg(windows)]
@@ -1392,6 +1394,36 @@ pub struct BasicSummary {
     pub fallback_reason: Option<String>,
 }
 
+/// The sink writer and the platform encoder families identify their codecs
+/// by the same FourCC. Match the exact subtype passed to configure_video,
+/// including when the saved codec was spelled with a legacy alias.
+#[cfg(any(windows, test))]
+fn mf_encoder_receipt<I>(
+    active_codec: EncodeVideoCodec,
+    audio: impl IntoIterator<Item = EncodeAudioCodec>,
+    preference: EncoderPreference,
+    frames: u64,
+    families: impl FnOnce() -> I,
+) -> (bool, String)
+where
+    I: IntoIterator<Item = (u32, bool)>,
+{
+    let accelerated = preference != EncoderPreference::Software
+        && frames > 0
+        && families()
+            .into_iter()
+            .any(|(codec, hardware)| hardware && codec == active_codec.fourcc());
+    let path = if accelerated { "hardware" } else { "software" };
+    let mut receipt = format!("Media Foundation {path} {}", active_codec.label());
+    for codec in audio {
+        receipt.push_str(match codec {
+            EncodeAudioCodec::Aac => "/AAC",
+            EncodeAudioCodec::Pcm => "/PCM",
+        });
+    }
+    (accelerated, receipt)
+}
+
 #[cfg(windows)]
 enum BasicWriterBackend {
     Mf(disc_os_ffi::capture_win::Mp4SinkWriter),
@@ -1632,7 +1664,7 @@ pub fn start_basic_capture_with_pause(
         let mut last_output: Option<PathBuf> = None;
         let mut last_stop_reason = None;
         let mut last_output_dims: (u32, u32) = (0, 0);
-        let mut used_mf_writer = false;
+        let mut mf_codecs = None;
         let session_started = Arc::new(Instant::now());
         let frame_interval = Duration::from_nanos(1_000_000_000 / fps as u64);
 
@@ -1809,9 +1841,10 @@ pub fn start_basic_capture_with_pause(
                     &pause_c,
                 )?;
                 last_output_dims = (opened.width as u32, opened.height as u32);
-                if matches!(opened.writer, BasicWriterBackend::Mf(_)) {
-                    used_mf_writer = true;
-                }
+                mf_codecs = matches!(opened.writer, BasicWriterBackend::Mf(_))
+                    .then_some((video.codec, audio));
+                // A new episode cannot inherit frames from the previous writer.
+                frames_c.store(0, Ordering::Relaxed);
                 recorder = Some(opened);
             }
 
@@ -1880,20 +1913,25 @@ pub fn start_basic_capture_with_pause(
             .unwrap_or_else(|_| session_started.elapsed().as_millis() as u64);
         let recorded_frames = frames_c.load(Ordering::Relaxed);
         let vsr_accel = session.executed_accelerator_label();
-        let mf_has_hw_encoder = used_mf_writer
-            && encoder != EncoderPreference::Software
-            && recorded_frames > 0
-            && disc_os_ffi::media_mf::encoder_families()
-                .iter()
-                .any(|f| f.hardware && f.codec == disc_os_ffi::media_mf::VideoCodec::H264);
-        let hardware_accelerated = mf_has_hw_encoder || vsr_accel.is_some();
-        let base_encoder_receipt = if mf_has_hw_encoder {
-            "Media Foundation hardware H.264/AAC".to_owned()
-        } else if used_mf_writer {
-            "Media Foundation software H.264/AAC".to_owned()
-        } else {
-            format!("Pure-Rust container encoder ({})", settings.basic.container)
+        let (mf_has_hw_encoder, base_encoder_receipt) = match mf_codecs {
+            Some((codec, audio)) => mf_encoder_receipt(
+                codec,
+                audio.into_iter().map(|track| track.codec),
+                encoder,
+                recorded_frames,
+                || {
+                    disc_os_ffi::media_mf::encoder_families()
+                        .into_iter()
+                        .map(|family| (family.codec.fourcc(), family.hardware))
+                },
+            ),
+            None if last_output.is_some() => (
+                false,
+                format!("Pure-Rust container encoder ({})", settings.basic.container),
+            ),
+            None => (false, "No recording started".to_owned()),
         };
+        let hardware_accelerated = mf_has_hw_encoder || vsr_accel.is_some();
         let encoder_receipt = match &vsr_accel {
             Some(vsr) => format!("{vsr} + {base_encoder_receipt}"),
             None => base_encoder_receipt.clone(),
@@ -1905,8 +1943,7 @@ pub fn start_basic_capture_with_pause(
             output: last_output.unwrap_or_else(|| out_dir.clone()),
             frames: recorded_frames,
             duration_ms,
-            backend: "Monitor region capture (GDI) + WASAPI loopback + Media Foundation H.264/AAC"
-                .into(),
+            backend: format!("Monitor region capture (GDI) + WASAPI loopback + {base_encoder_receipt}"),
             last_stop_reason,
             output_width: last_output_dims.0,
             output_height: last_output_dims.1,
@@ -1959,9 +1996,10 @@ fn open_basic_recorder(
         let mut mf = win::Mp4SinkWriter::create()?;
         match encoder {
             EncoderPreference::Hardware => mf.enable_hardware_transforms()?,
-            EncoderPreference::Auto | EncoderPreference::Software => {
+            EncoderPreference::Auto => {
                 let _ = mf.enable_hardware_transforms();
             }
+            EncoderPreference::Software => {}
         }
         mf.open_url(&out)?;
         mf.configure_video(video)?;
@@ -2457,6 +2495,56 @@ pub fn start_basic_capture_with_pause(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn basic_receipt_matches_the_writer_codec_and_hardware_family() {
+        for (key, fourcc, label) in [
+            ("h264", *b"H264", "H.264"),
+            ("avc", *b"H264", "H.264"),
+            ("hevc", *b"H265", "HEVC"),
+            ("H.265", *b"H265", "HEVC"),
+            ("av1", *b"AV01", "AV1"),
+            ("av01", *b"AV01", "AV1"),
+        ] {
+            let mut engine = EngineSettings::default();
+            engine.basic.video_codec = key.into();
+            engine.validate().unwrap();
+            let codec = EncodeVideoCodec::parse(&engine.basic.video_codec).unwrap();
+            let expected = u32::from_le_bytes(fourcc);
+            assert_eq!(codec.fourcc(), expected);
+            for family in [*b"H264", *b"H265", *b"AV01"] {
+                let offered = u32::from_le_bytes(family);
+                let (hardware, receipt) = mf_encoder_receipt(
+                    codec,
+                    [EncodeAudioCodec::Aac],
+                    EncoderPreference::Auto,
+                    1,
+                    || [(expected, false), (offered, true)],
+                );
+                assert_eq!(hardware, offered == expected, "{key}: {receipt}");
+                let path = if offered == expected { "hardware" } else { "software" };
+                assert_eq!(receipt, format!("Media Foundation {path} {label}/AAC"));
+            }
+        }
+    }
+
+    #[test]
+    fn basic_receipt_requires_frames_and_allows_forced_software() {
+        for (preference, frames) in [
+            (EncoderPreference::Software, 10),
+            (EncoderPreference::Hardware, 0),
+        ] {
+            let (hardware, receipt) = mf_encoder_receipt(
+                EncodeVideoCodec::Av1,
+                [EncodeAudioCodec::Pcm],
+                preference,
+                frames,
+                || -> [(u32, bool); 0] { panic!("no encoder probe expected") },
+            );
+            assert!(!hardware);
+            assert_eq!(receipt, "Media Foundation software AV1/PCM");
+        }
+    }
 
     // The capture ring.
 
