@@ -3467,16 +3467,21 @@ fn action_render_frame(fields: &Map<String, Value>) -> R<Value> {
             let text = value.as_str().ok_or_else(|| {
                 format!("source_path must be a string, found {}", json_kind(value))
             })?;
+            let candidate = Path::new(text);
+            if candidate.as_os_str().is_empty() {
+                return Err("source_path is empty".to_owned());
+            }
+            reject_path_traversal(candidate, "source_path")?;
             // source_path names a file. A name that names no file is
             // refused rather than read as a source of the show: the show
             // sources are named by the source field, and a file that does
             // not exist is not a picture to draw.
-            if !Path::new(text).is_file() {
+            if !candidate.is_file() {
                 return Err(format!(
                     "source_path {text} is not a file"
                 ));
             }
-            let path = validate_source_path(Path::new(text))?;
+            let path = validate_source_path(candidate)?;
             let frame = decode_input_picture(&path)?;
             (frame, format!("file {}", path.display()))
         }
@@ -4611,7 +4616,9 @@ mod projector_regression_tests {
         assert!(read_ppm_bytes(b"P6\n1 1\n65536\n\x00\x00\x00\x00\x00\x00", Path::new("hi.ppm")).is_err());
 
         // 6. Corrupt `.png` file returns a PNG error instead of falling back to PPM.
-        let dir = crate::overrides::TestDataDir::new("corrupt-png-no-ppm-fallback");
+        // Use a local scratch directory that does not mutate `DISC_LIBRARY_DATA`,
+        // keeping this unit test completely free of process-environment races.
+        let dir = LocalScratchDir::new("corrupt-png-no-ppm-fallback");
         let corrupt_png = dir.path.join("broken.png");
         fs::write(&corrupt_png, b"not-a-valid-png-payload").unwrap();
         let err = decode_input_picture(&corrupt_png).unwrap_err();
@@ -4619,6 +4626,128 @@ mod projector_regression_tests {
             err.contains("PNG") && !err.contains("PPM"),
             "corrupt .png must fail with a PNG error rather than PPM fallback: {err}"
         );
+    }
+
+    struct LocalScratchDir {
+        path: std::path::PathBuf,
+    }
+
+    impl LocalScratchDir {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "disc-library-output-projector-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create local scratch dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for LocalScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn corrupt_png_decode_scratch_dir_never_mutates_disc_library_data() {
+        let _lock = crate::overrides::test_env_lock();
+        let before = std::env::var_os("DISC_LIBRARY_DATA");
+        {
+            let dir = LocalScratchDir::new("env-isolation-check");
+            assert_eq!(
+                std::env::var_os("DISC_LIBRARY_DATA"),
+                before,
+                "LocalScratchDir must not mutate DISC_LIBRARY_DATA"
+            );
+            let corrupt_png = dir.path.join("broken.png");
+            fs::write(&corrupt_png, b"not-a-png").unwrap();
+            let err = decode_input_picture(&corrupt_png).unwrap_err();
+            assert!(err.contains("PNG") && !err.contains("PPM"), "{err}");
+            assert_eq!(
+                std::env::var_os("DISC_LIBRARY_DATA"),
+                before,
+                "decode_input_picture must not mutate DISC_LIBRARY_DATA"
+            );
+        }
+        assert_eq!(
+            std::env::var_os("DISC_LIBRARY_DATA"),
+            before,
+            "dropping LocalScratchDir must leave DISC_LIBRARY_DATA untouched"
+        );
+    }
+
+    #[test]
+    fn render_frame_rejects_source_path_traversal_before_existence_check() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("projector-source-path-traversal");
+        let targets = operation(&json!({"action": "targets"})).expect("targets");
+        let (x, y) = targets["displays"]
+            .as_array()
+            .and_then(|list| list.first())
+            .map(|d| (d["x"].as_i64().unwrap_or(0), d["y"].as_i64().unwrap_or(0)))
+            .unwrap_or((0, 0));
+        let open = operation(&json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": x,
+            "y": y,
+            "width": 320,
+            "height": 180
+        }))
+        .expect("open windowed projector");
+        let projector_id = open["projector"]["id"]
+            .as_str()
+            .expect("projector id")
+            .to_owned();
+        let out_path = data.path.join("out.png");
+
+        // 1. Nonexistent parent-dir traversal fails with '..' traversal error, not 'is not a file'.
+        let err_parent = operation(&json!({
+            "action": "render_frame",
+            "projector": projector_id,
+            "source_path": "../does-not-exist.png",
+            "output": out_path.to_string_lossy()
+        }))
+        .unwrap_err();
+        assert!(
+            err_parent.contains("must not contain '..'"),
+            "nonexistent '..' source_path must report traversal first: {err_parent}"
+        );
+
+        // 2. Nonexistent cur-dir traversal fails with '.' traversal error, not 'is not a file'.
+        let err_cur = operation(&json!({
+            "action": "render_frame",
+            "projector": projector_id,
+            "source_path": "./does-not-exist.png",
+            "output": out_path.to_string_lossy()
+        }))
+        .unwrap_err();
+        assert!(
+            err_cur.contains("must not contain '.'"),
+            "nonexistent '.' source_path must report traversal first: {err_cur}"
+        );
+
+        // 3. Regular missing file without traversal still reports 'is not a file'.
+        let missing = data.path.join("no-such-picture.png");
+        let err_missing = operation(&json!({
+            "action": "render_frame",
+            "projector": projector_id,
+            "source_path": missing.to_string_lossy(),
+            "output": out_path.to_string_lossy()
+        }))
+        .unwrap_err();
+        assert!(
+            err_missing.contains("is not a file"),
+            "regular missing source_path must report 'is not a file': {err_missing}"
+        );
+
+        // Clean up any opened native window on this host.
+        let _ = operation(&json!({"action": "close_all"}));
     }
 
     #[test]

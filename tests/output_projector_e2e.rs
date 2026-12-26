@@ -3104,3 +3104,82 @@ fn render_frame_decodes_p6_ppm_with_whitespace_first_pixels_and_comments_and_rej
         "corrupt .png error should cite PNG rather than PPM fallback: {stderr}"
     );
 }
+
+#[test]
+fn render_frame_rejects_source_path_traversal_regardless_of_file_existence() {
+    let data = scratch_dir("source-path-traversal-ordering");
+    let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
+    let (x, y) = window_origin(&targets);
+    run_cli(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "open",
+            "mode": "windowed",
+            "source": "program",
+            "x": x,
+            "y": y,
+            "width": 160,
+            "height": 90
+        }),
+    );
+
+    let out = data.join("never-written.png");
+
+    // 1. Nonexistent `..` traversal reports traversal before file existence.
+    let err_missing_parent = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": "../nonexistent-traversal.png",
+            "output": out.to_string_lossy()
+        }),
+    );
+    assert!(
+        err_missing_parent.contains("must not contain '..'"),
+        "nonexistent '..' source_path must be rejected for traversal first: {err_missing_parent}"
+    );
+
+    // 2. Nonexistent `.` traversal reports traversal before file existence.
+    let err_missing_cur = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": "./nonexistent-traversal.png",
+            "output": out.to_string_lossy()
+        }),
+    );
+    assert!(
+        err_missing_cur.contains("must not contain '.'"),
+        "nonexistent '.' source_path must be rejected for traversal first: {err_missing_cur}"
+    );
+
+    // 3. Existing file reached via `..` traversal also reports traversal cleanly.
+    let sub = data.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let existing = write_ppm(&data, "existing.ppm", 16, 16, [120, 40, 200]);
+    let via_parent = sub.join("..").join(existing.file_name().unwrap());
+    let err_existing_parent = run_cli_failure(
+        &data,
+        "--output-projector",
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": via_parent.to_string_lossy(),
+            "output": out.to_string_lossy()
+        }),
+    );
+    assert!(
+        err_existing_parent.contains("must not contain '..'"),
+        "existing '..' source_path must be rejected for traversal: {err_existing_parent}"
+    );
+
+    // 4. Scoped failure left no output file and left projector-0 healthy.
+    assert!(!out.exists(), "refused render_frame must not write output");
+    let status = run_cli(&data, "--output-projector", json!({"action": "status"}));
+    assert_eq!(status["active_count"], json!(1));
+}
