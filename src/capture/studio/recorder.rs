@@ -3939,7 +3939,7 @@ impl LiveVideoEncoder {
                 unreachable!()
             };
             let pts_us = pts_ms.saturating_mul(1_000);
-            let (compressed, _receipt) = sw.encode_yuv420p(topo, y, u, v, pts_us, force_key);
+            let (compressed, _receipt) = sw.try_encode_yuv420p(topo, y, u, v, pts_us, force_key)?;
             let config_record = compressed.keyframe.then(|| sw.avcc_record());
             Ok(vec![disc_os_ffi::h264_annexb::EncodedVideoFrame {
                 codec: disc_os_ffi::h264_annexb::LiveVideoCodec::H264,
@@ -4522,14 +4522,14 @@ impl PacketSink for EncodedStreamSink {
                             let LiveVideoEncoder::SoftwareCabac(ref mut sw) = self.encoder else {
                                 unreachable!()
                             };
-                            let (compressed, _) = sw.encode_yuv420p(
+                            let (compressed, _) = sw.try_encode_yuv420p(
                                 &self.topology,
                                 &y,
                                 &u,
                                 &v,
                                 packet.pts_ms.saturating_mul(1000),
                                 force_key,
-                            );
+                            )?;
                             if compressed.keyframe {
                                 self.inner.write_packet(&Packet {
                                     kind: super::encoder::PacketKind::Config,
@@ -4562,14 +4562,14 @@ impl PacketSink for EncodedStreamSink {
                     let LiveVideoEncoder::SoftwareCabac(ref mut sw) = self.encoder else {
                         unreachable!()
                     };
-                    let (compressed, _) = sw.encode_yuv420p(
+                    let (compressed, _) = sw.try_encode_yuv420p(
                         &self.topology,
                         &y,
                         &u,
                         &v,
                         packet.pts_ms.saturating_mul(1000),
                         force_key,
-                    );
+                    )?;
                     if compressed.keyframe {
                         self.inner.write_packet(&Packet {
                             kind: super::encoder::PacketKind::Config,

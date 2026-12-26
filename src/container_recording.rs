@@ -3012,7 +3012,7 @@ impl TwoPassVbrState {
         // Enforce 1-second peak window maximum bitrate when configured (`output.video_max_bitrate_kbps`).
         if let Some(max_kbps) = max_bitrate_kbps {
             let win = (fps.max(1) as usize).min(n);
-            let max_win_bits = f64::from(max_kbps.max(64)) * 1000.0 * (win as f64 / fps_f);
+            let max_win_bits = f64::from(max_kbps.max(1)) * 1000.0 * (win as f64 / fps_f);
             for _ in 0..8 {
                 let mut excess = 0.0f64;
                 let mut clamped = vec![false; n];
@@ -3572,6 +3572,9 @@ impl ContainerMediaSink {
                                 && matches!(mp_low.as_str(), "quarter_res" | "full_res" | "two_pass"));
                         if want_two_pass {
                             pass2_h264_config = Some(hcfg.clone());
+                            // Pass 1 collects unconstrained frame complexity statistics;
+                            // Pass 2 strictly enforces any configured `max_bitrate_kbps`.
+                            hcfg.max_bitrate_kbps = None;
                         }
                     }
                     VideoCoder::H264(RealH264Encoder::with_config(hcfg))
@@ -4337,7 +4340,7 @@ impl ContainerMediaSink {
         let (sample_bytes, keyframe) = match &mut self.video_coder {
             VideoCoder::H264(enc) => {
                 let (sample, _) =
-                    enc.encode_yuv420p(&self.topology, y, u, v, seg_pts_us, force_idr);
+                    enc.try_encode_yuv420p(&self.topology, y, u, v, seg_pts_us, force_idr)?;
                 (sample.avcc_sample, sample.keyframe)
             }
             VideoCoder::Hevc(enc) => {
@@ -4377,14 +4380,14 @@ impl ContainerMediaSink {
         } else {
             match &mut self.video_coder {
                 VideoCoder::H264(enc) => {
-                    let (sample, _) = enc.encode_yuv420p(
+                    let (sample, _) = enc.try_encode_yuv420p(
                         &self.topology,
                         y_slice,
                         u_slice,
                         v_slice,
                         seg_pts_us,
                         force_idr,
-                    );
+                    )?;
                     let bits = ((sample.avcc_sample.len() as u64) * 8).max(256);
                     let comp = (bits as f64)
                         * 2.0_f64.powf((f64::from(sample.qp_used) - 24.0) / 6.0);
@@ -4494,7 +4497,7 @@ impl ContainerMediaSink {
         let (sample_bytes, keyframe) = match &mut self.video_coder {
             VideoCoder::H264(enc) => {
                 let sample = enc
-                    .encode_duplicate_frame(seg_pts_us)
+                    .try_encode_duplicate_frame(seg_pts_us)?
                     .ok_or("No reference picture available to hold")?;
                 (sample.avcc_sample, sample.keyframe)
             }
@@ -4609,7 +4612,7 @@ impl ContainerMediaSink {
         let (sample_bytes, keyframe) = match &mut self.video_coder {
             VideoCoder::H264(enc) => {
                 let (sample, _) =
-                    enc.encode_yuv420p(&self.topology, &y, &u, &v, seg_pts_us, force_idr);
+                    enc.try_encode_yuv420p(&self.topology, &y, &u, &v, seg_pts_us, force_idr)?;
                 (sample.avcc_sample, sample.keyframe)
             }
             VideoCoder::Hevc(enc) => {
@@ -5251,7 +5254,7 @@ impl ContainerMediaSink {
                 target_qp += corr;
             }
             if let Some(mk) = max_kbps {
-                let max_win_bits = u64::from(mk.max(64)) * 1000;
+                let max_win_bits = u64::from(mk.max(1)) * 1000;
                 if !win_bits.is_empty() {
                     let cur_1s = win_sum.saturating_mul(u64::from(fps)) / (win_bits.len() as u64);
                     if cur_1s > max_win_bits {
@@ -5264,7 +5267,7 @@ impl ContainerMediaSink {
                 i32::from(tp.pass2_config.qp_max),
             ) as u8;
 
-            let (sample, _) = pass2_enc.encode_yuv420p_with_qp(
+            let (sample, _) = pass2_enc.try_encode_yuv420p_with_qp(
                 &self.topology,
                 &y_buf,
                 &u_buf,
@@ -5272,7 +5275,7 @@ impl ContainerMediaSink {
                 stat.pts_us,
                 stat.force_idr || stat.is_idr,
                 Some(clamped_qp),
-            );
+            )?;
             let frame_bits = (sample.avcc_sample.len() as u64) * 8;
             pass2_total_bits = pass2_total_bits.saturating_add(frame_bits);
             actual_cum_bits += frame_bits as f64;
