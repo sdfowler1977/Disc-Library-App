@@ -2115,6 +2115,11 @@ impl App {
                 "Toggle record",
                 "Toggle stream",
                 "Run macro",
+                "Pause record",
+                "Mute source",
+                "Unmute source",
+                "Push to talk",
+                "End push talk",
             ];
             let op_label = op_names[self.hk_op_idx % op_names.len()];
             c.txt(x, t + 132, half, "Key stroke", 12, true, WHITE);
@@ -2142,7 +2147,7 @@ impl App {
                 "hk:edit:target",
                 self.hk_editing == "target",
                 &target,
-                "Scene or macro name",
+                "Scene, macro, or source",
             );
             self.btn(c, x, t + 186, 144, 28, "hk:add_binding", "Add binding", 1);
             let mname = self.hk_macro_name.clone();
@@ -2474,6 +2479,17 @@ impl App {
             Operation::AddChapterMarker { label } => format!("Add chapter marker: {label}"),
             Operation::SplitRecording => "Split recording".to_owned(),
             Operation::RunMacro { name } => format!("Run macro: {name}"),
+            Operation::ToggleRecordingPause => "Pause recording".to_owned(),
+            Operation::MuteSource { source } => format!("Mute source: {source}"),
+            Operation::UnmuteSource { source } => format!("Unmute source: {source}"),
+            Operation::PushToTalk { source } => match source {
+                Some(source) => format!("Push to talk: {source}"),
+                None => "Push to talk".to_owned(),
+            },
+            Operation::PushToTalkEnd { source } => match source {
+                Some(source) => format!("End push to talk: {source}"),
+                None => "End push to talk".to_owned(),
+            },
         }
     }
 
@@ -2890,7 +2906,7 @@ impl App {
     fn current_hotkey_operation(&self) -> R<crate::hotkey_macros::Operation> {
         use crate::hotkey_macros::Operation;
         let target = self.hk_target.trim().to_owned();
-        Ok(match self.hk_op_idx % 6 {
+        Ok(match self.hk_op_idx % 11 {
             0 => {
                 if target.is_empty() {
                     return Err("Enter a target scene name.".into());
@@ -2901,12 +2917,39 @@ impl App {
             2 => Operation::FlushReplayBuffer,
             3 => Operation::ToggleRecording,
             4 => Operation::ToggleStreaming,
-            _ => {
+            5 => {
                 if target.is_empty() {
                     return Err("Enter a target macro name.".into());
                 }
                 Operation::RunMacro { name: target }
             }
+            6 => Operation::ToggleRecordingPause,
+            7 => {
+                if target.is_empty() {
+                    return Err("Enter an audio source to mute.".into());
+                }
+                Operation::MuteSource { source: target }
+            }
+            8 => {
+                if target.is_empty() {
+                    return Err("Enter an audio source to unmute.".into());
+                }
+                Operation::UnmuteSource { source: target }
+            }
+            9 => Operation::PushToTalk {
+                source: if target.is_empty() {
+                    None
+                } else {
+                    Some(target)
+                },
+            },
+            _ => Operation::PushToTalkEnd {
+                source: if target.is_empty() {
+                    None
+                } else {
+                    Some(target)
+                },
+            },
         })
     }
 
@@ -3076,7 +3119,7 @@ impl App {
                 };
             }
             "op_cycle" => {
-                self.hk_op_idx = (self.hk_op_idx + 1) % 6;
+                self.hk_op_idx = (self.hk_op_idx + 1) % 11;
             }
             "rule_kind_cycle" => {
                 self.hk_rule_kind_idx = (self.hk_rule_kind_idx + 1) % 5;

@@ -400,8 +400,15 @@ fn key_token_to_win32_vk(token: &str) -> Option<u32> {
 }
 
 thread_local! {
-    static WIN_REGISTERED_HOTKEYS: std::cell::RefCell<Vec<(H, i32)>> =
+    /// The global hotkeys this window owns: hwnd, hotkey id, virtual key, and
+    /// the stroke each registration carries. A re-sync unregisters every
+    /// previous entry, and WM_HOTKEY maps its id back through this table to
+    /// the stroke that fired - Windows does not pack the key into lParam.
+    static WIN_REGISTERED_HOTKEYS: std::cell::RefCell<Vec<(H, i32, u32, disc_library::hotkey_macros::KeyStroke)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The installed low-level keyboard hook reporting global-hotkey key
+    /// releases, or 0 when no hook is installed.
+    static WIN_HOTKEY_HOOK: std::cell::Cell<ffi::H> = const { std::cell::Cell::new(0) };
 }
 
 /// True when `win` is currently the Win32 foreground window (or in headless tests).
@@ -413,22 +420,17 @@ pub fn window_is_focused(win: H) -> bool {
 }
 
 /// Synchronize OS-level Win32 global hotkeys (`RegisterHotKey` / `UnregisterHotKey`)
-/// with the active hotkey profile so global bindings fire via `WM_HOTKEY` (`0x0312`).
+/// with the active hotkey profile so global bindings fire via `WM_HOTKEY` (`0x0312`),
+/// and keep the low-level keyboard hook that reports their key releases (`0x0313`).
 pub fn sync_global_hotkeys(
     win: H,
     strokes: &[disc_library::hotkey_macros::KeyStroke],
     enabled: bool,
 ) -> usize {
     use disc_library::hotkey_macros::Modifier;
-    WIN_REGISTERED_HOTKEYS.with(|cell| {
-        let mut list = cell.borrow_mut();
-        for (prev_hwnd, id) in list.drain(..) {
-            ffi::unregister_hot_key(prev_hwnd, id);
-        }
-        if !enabled || win == 0 {
-            return 0;
-        }
-        let mut count = 0usize;
+    let mut registered: Vec<(H, i32, u32, disc_library::hotkey_macros::KeyStroke)> = Vec::new();
+    let mut count = 0usize;
+    if enabled && win != 0 {
         for (idx, stroke) in strokes.iter().enumerate() {
             let Some(vk) = key_token_to_win32_vk(stroke.key()) else {
                 continue;
@@ -444,12 +446,89 @@ pub fn sync_global_hotkeys(
             }
             let id = 0x5100 + idx as i32;
             if ffi::register_hot_key(win, id, mods, vk) {
-                list.push((win, id));
+                registered.push((win, id, vk, stroke.clone()));
                 count += 1;
             }
         }
-        count
-    })
+    }
+    WIN_REGISTERED_HOTKEYS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        for (prev_hwnd, id, _, _) in list.drain(..) {
+            ffi::unregister_hot_key(prev_hwnd, id);
+        }
+        *list = registered;
+    });
+    set_keyboard_release_hook(count > 0);
+    count
+}
+
+/// Install or remove the low-level keyboard hook (`WH_KEYBOARD_LL` = 13) that
+/// reports the release half of a global hotkey. RegisterHotKey itself signals
+/// only the press, so without this hook a push-to-talk binding never ends when
+/// its stroke is let go.
+fn set_keyboard_release_hook(install: bool) {
+    WIN_HOTKEY_HOOK.with(|hook| {
+        let current = hook.get();
+        if install && current == 0 {
+            let handle = ffi::set_windows_hook(13, keyboard_release_hook, 0, 0);
+            if handle != 0 {
+                hook.set(handle);
+            }
+        } else if !install && current != 0 {
+            ffi::unhook_windows_hook(current);
+            hook.set(0);
+        }
+    });
+}
+
+/// WH_KEYBOARD_LL procedure: on the release of a key that a registered global
+/// hotkey carries, post a 0x0313 hotkey-release message packed the same way
+/// the X11 root-window path packs one, so the engine can end a push-to-talk.
+unsafe extern "system" fn keyboard_release_hook(code: i32, wp: usize, lp: ffi::H) -> ffi::H {
+    if code == 0 {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Kbdllhookstruct {
+            vk_code: u32,
+            scan_code: u32,
+            flags: u32,
+            time: u32,
+            extra_info: usize,
+        }
+        // For HC_ACTION (0) Windows passes a valid, readable KBDLLHOOKSTRUCT in lParam.
+        let info = *(lp as *const Kbdllhookstruct);
+        if info.flags & 0x80 != 0 {
+            let released_vk = info.vk_code;
+            let mut wmods = 0usize;
+            if ffi::get_async_key_state(0x11) {
+                wmods |= 2;
+            }
+            if ffi::get_async_key_state(0x10) {
+                wmods |= 4;
+            }
+            if ffi::get_async_key_state(0x12) {
+                wmods |= 1;
+            }
+            if ffi::get_async_key_state(0x5B) || ffi::get_async_key_state(0x5C) {
+                wmods |= 8;
+            }
+            WIN_REGISTERED_HOTKEYS.with(|cell| {
+                for (hwnd, _id, vk, _stroke) in cell.borrow().iter() {
+                    if *vk == released_vk {
+                        let _ = ffi::post_message(
+                            *hwnd,
+                            0x0313,
+                            0,
+                            (wmods | ((*vk as usize) << 16)) as isize,
+                        );
+                    }
+                }
+            });
+        }
+    }
+    // Chain to the next hook; the installed handle is passed so the system
+    // forwards this event through the rest of the chain.
+    WIN_HOTKEY_HOOK.with(|hook| ffi::call_next_hook(hook.get(), code, wp, lp))
 }
 
 /// Convert a Win32 virtual-key code and modifier mask into a hotkey engine
@@ -488,11 +567,28 @@ pub fn key_event_from_vk(
 /// [`disc_library::hotkey_macros::KeyEvent`].
 pub fn key_event_from_msg(m: &Msg) -> Option<disc_library::hotkey_macros::KeyEvent> {
     if m.id == 0x0312 {
+        // WM_HOTKEY carries the registered hotkey id in wParam; the registry
+        // maps it back to the stroke that fired. Windows does not pack the
+        // key or its modifiers into lParam for RegisterHotKey hotkeys.
+        let id = m.wp as i32;
+        return WIN_REGISTERED_HOTKEYS.with(|cell| {
+            cell.borrow()
+                .iter()
+                .find(|(_, registered_id, _, _)| *registered_id == id)
+                .map(|(_, _, _, stroke)| disc_library::hotkey_macros::KeyEvent {
+                    pressed: true,
+                    stroke: stroke.clone(),
+                })
+        });
+    }
+    if m.id == 0x0313 {
+        // The low-level keyboard hook posts the release packed as
+        // modifiers | (vk << 16), the same shape the X11 root-window path uses.
         let mods = (m.lp as usize) & 0xffff;
         let vk = ((m.lp as usize) >> 16) & 0xffff;
         return key_event_from_vk(
             vk,
-            true,
+            false,
             mods & 2 != 0,
             mods & 4 != 0,
             mods & 1 != 0,

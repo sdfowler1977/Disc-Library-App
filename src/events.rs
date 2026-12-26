@@ -242,7 +242,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         dirty = true;
                     }
                 }
-                0x0312 => {
+                // 0x0312 carries a registered hotkey press, 0x0313 its
+                // release; both feed the hotkey engine so a push-to-talk
+                // binding ends when its stroke is let go.
+                0x0312 | 0x0313 => {
                     if let Some(ref ev) = key_event_from_msg(&msg) {
                         if a.dispatch_platform_hotkey_with_focus(ev, window_is_focused(win)) {
                             dirty = true;

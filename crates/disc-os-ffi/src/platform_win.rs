@@ -27,6 +27,8 @@ pub struct Msg {
     private: u32,
 }
 pub type WindowProc = unsafe extern "system" fn(H, u32, usize, H) -> H;
+/// Low-level hook procedure signature: hook code, wParam, and lParam.
+pub type HookProc = unsafe extern "system" fn(i32, usize, H) -> H;
 #[repr(C)]
 struct Class {
     style: u32,
@@ -100,6 +102,10 @@ extern "system" {
     fn PostMessageW(w: H, m: u32, k: usize, l: isize) -> i32;
     fn RegisterHotKey(w: H, id: i32, modifiers: u32, vk: u32) -> i32;
     fn UnregisterHotKey(w: H, id: i32) -> i32;
+    fn SetWindowsHookExW(id: i32, proc: HookProc, module: H, thread: u32) -> H;
+    fn CallNextHookEx(hook: H, code: i32, wp: usize, lp: H) -> H;
+    fn UnhookWindowsHookEx(hook: H) -> i32;
+    fn GetAsyncKeyState(vk: i32) -> i16;
 }
 #[link(name = "kernel32")]
 extern "system" {
@@ -407,6 +413,32 @@ pub fn register_hot_key(hwnd: H, id: i32, modifiers: u32, vk: u32) -> bool {
 pub fn unregister_hot_key(hwnd: H, id: i32) -> bool {
     // SAFETY: UnregisterHotKey takes scalar window handle and hotkey id.
     unsafe { UnregisterHotKey(hwnd, id) != 0 }
+}
+/// Post one message to a window's queue with explicit wParam and lParam.
+pub fn post_message(hwnd: H, msg: u32, wp: usize, lp: isize) -> bool {
+    // SAFETY: PostMessageW takes scalar window handle, message id and two scalar parameters.
+    unsafe { PostMessageW(hwnd, msg, wp, lp) != 0 }
+}
+/// Install one Windows hook; returns 0 when the system refuses the hook.
+pub fn set_windows_hook(id: i32, proc: HookProc, module: H, thread: u32) -> H {
+    // SAFETY: a null module with a zero thread id installs a global hook whose
+    // procedure lives in this process, so the pointer stays valid for its life.
+    unsafe { SetWindowsHookExW(id, proc, module, thread) }
+}
+/// Chain one hook event to the next hook in the chain.
+pub fn call_next_hook(hook: H, code: i32, wp: usize, lp: H) -> H {
+    // SAFETY: CallNextHookEx forwards the hook code and both parameters unchanged.
+    unsafe { CallNextHookEx(hook, code, wp, lp) }
+}
+/// Remove one installed hook; true when Windows removed it.
+pub fn unhook_windows_hook(hook: H) -> bool {
+    // SAFETY: UnhookWindowsHookEx takes the handle SetWindowsHookExW returned.
+    unsafe { UnhookWindowsHookEx(hook) != 0 }
+}
+/// Read the asynchronous key state: negative when the key is down.
+pub fn get_async_key_state(vk: i32) -> bool {
+    // SAFETY: GetAsyncKeyState accepts any virtual-key code and takes no pointers.
+    unsafe { GetAsyncKeyState(vk) < 0 }
 }
 pub fn foreground_window() -> H {
     // SAFETY: GetForegroundWindow takes no arguments and returns the foreground HWND or 0.

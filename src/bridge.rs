@@ -223,6 +223,9 @@ struct StudioState {
     control: Arc<Mutex<crate::screen_capture::studio::recorder::LiveCaptureControl>>,
     hotkeys: Option<crate::hotkey_macros::Engine>,
     hotkey_profile_path: Option<PathBuf>,
+    /// The mute state each mixer track carried before a push-to-talk began,
+    /// so the release restores exactly what the talk changed.
+    ptt_mute_before: std::collections::BTreeMap<u64, bool>,
     events: std::collections::VecDeque<StudioEvent>,
     next_seq: u64,
 }
@@ -260,6 +263,34 @@ fn default_hotkey_profile_path(limits: &crate::settings_registry::SettingsRegist
         .filter(|path| !path.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| home().join("hotkey-profile.json"))
+}
+
+/// Resolve the mixer track one audio source names. A whole number is the
+/// track itself (1 is the program bus); a name or identifier matches the
+/// visible sources of the live scene set, each of which owns the track that
+/// follows the program bus.
+fn resolve_audio_source_track(st: &StudioState, source: &str) -> R<u64> {
+    let trimmed = source.trim();
+    if let Ok(track) = trimmed.parse::<u64>() {
+        if track >= 1 {
+            return Ok(track);
+        }
+        return Err(format!("the audio source {source:?} names track 0, which carries no audio"));
+    }
+    let sources = crate::screen_capture::studio::recorder::audio_sources(&st.scenes);
+    if let Some(position) = sources.iter().position(|id| id == trimmed) {
+        return Ok(position as u64 + 2);
+    }
+    if let Some(scene) = st.scenes.active_scene() {
+        for layer in &scene.layers {
+            if layer.name == trimmed {
+                if let Some(position) = sources.iter().position(|id| id == &layer.source.id) {
+                    return Ok(position as u64 + 2);
+                }
+            }
+        }
+    }
+    Err(format!("the studio carries no audio source named {source:?}"))
 }
 
 fn sync_auto_switcher(
@@ -514,6 +545,7 @@ impl StudioState {
             control,
             hotkeys,
             hotkey_profile_path,
+            ptt_mute_before: std::collections::BTreeMap::new(),
             events: std::collections::VecDeque::new(),
             next_seq: 1,
         })
@@ -3331,6 +3363,34 @@ impl Studio {
                 )
             }
             Operation::SplitRecording => self.split_recording(),
+            Operation::ToggleRecordingPause => self.capture_pause_toggle(),
+            Operation::MuteSource { source } => {
+                let track = resolve_audio_source_track(&self.lock(), &source)?;
+                self.audio_mute(track, Some(true))
+            }
+            Operation::UnmuteSource { source } => {
+                let track = resolve_audio_source_track(&self.lock(), &source)?;
+                self.audio_mute(track, Some(false))
+            }
+            Operation::PushToTalk { source } => {
+                let track =
+                    resolve_audio_source_track(&self.lock(), source.as_deref().unwrap_or("1"))?;
+                {
+                    let mut st = self.lock();
+                    let prior = st.audio.get(&track).is_some_and(|track| track.muted);
+                    st.ptt_mute_before.insert(track, prior);
+                }
+                self.audio_mute(track, Some(false))
+            }
+            Operation::PushToTalkEnd { source } => {
+                let track =
+                    resolve_audio_source_track(&self.lock(), source.as_deref().unwrap_or("1"))?;
+                let prior = {
+                    let mut st = self.lock();
+                    st.ptt_mute_before.remove(&track)
+                };
+                self.audio_mute(track, Some(prior.unwrap_or(true)))
+            }
         }
     }
 
@@ -3541,6 +3601,7 @@ impl Studio {
                 ("save_replay", st.limits.get_text("hotkeys.save_replay").unwrap_or_default()),
                 ("studio_transition", st.limits.get_text("hotkeys.studio_transition").unwrap_or_default()),
                 ("mute_master", st.limits.get_text("hotkeys.mute_master").unwrap_or_default()),
+                ("push_to_talk", st.limits.get_text("hotkeys.push_to_talk").unwrap_or_default()),
             ]
             .to_vec();
             // The two live recording operations bind the settings the marker
@@ -3613,12 +3674,43 @@ impl Studio {
                                     crate::live_chapter_markers::MarkerSource::Hotkey,
                                 )?,
                                 "split_recording" => self.split_recording()?,
+                                "push_to_talk" => self.execute_expanded_action(
+                                    ExpandedAction::PushToTalk { source: None },
+                                    context,
+                                )?,
                                 _ => continue,
                             };
                             return Ok(json!({
                                 "matched": true,
                                 "stroke": event.stroke.to_string(),
                                 "builtin_action": action_id,
+                                "actions_run": 1,
+                                "results": [res],
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        // A release ends a built-in push-to-talk the same way it ends a
+        // profile binding: the talk returns the program bus to its prior
+        // mute state.
+        if !event.pressed && profile.is_none() {
+            if let Some((_, stroke_text)) =
+                builtin_hotkeys.iter().find(|(action_id, _)| *action_id == "push_to_talk")
+            {
+                if !stroke_text.trim().is_empty() {
+                    if let Ok(parsed_stroke) = crate::hotkey_macros::KeyStroke::parse(stroke_text)
+                    {
+                        if parsed_stroke == event.stroke {
+                            let res = self.execute_expanded_action(
+                                ExpandedAction::PushToTalkEnd { source: None },
+                                context,
+                            )?;
+                            return Ok(json!({
+                                "matched": true,
+                                "stroke": event.stroke.to_string(),
+                                "builtin_action": "push_to_talk_end",
                                 "actions_run": 1,
                                 "results": [res],
                             }));
@@ -4295,6 +4387,59 @@ impl Studio {
                             .unwrap_or("cut");
                         self.select_transition(transition)
                     }
+                    "pause_recording" => self.command("toggle_recording_pause", &[]),
+                    "split_recording" => self.command("split_recording", &[]),
+                    "add_chapter_marker" => {
+                        let label = outcome
+                            .get("parameter")
+                            .and_then(|v| v.as_str())
+                            .filter(|v| !v.trim().is_empty());
+                        let args: Vec<(String, String)> = label
+                            .map(|label| vec![("label".to_string(), label.to_string())])
+                            .unwrap_or_default();
+                        self.command("add_chapter_marker", &args)
+                    }
+                    "switch_scene" => {
+                        let scene = outcome
+                            .get("parameter")
+                            .and_then(|v| v.as_str())
+                            .filter(|v| !v.trim().is_empty())
+                            .ok_or("The switch_scene key carries no scene name")?;
+                        self.command("scene_switch", &[("scene".to_string(), scene.to_string())])
+                    }
+                    "mute_source" | "unmute_source" => {
+                        let source = outcome
+                            .get("parameter")
+                            .and_then(|v| v.as_str())
+                            .filter(|v| !v.trim().is_empty())
+                            .ok_or("The source key carries no audio source")?;
+                        self.command(
+                            command,
+                            &[("source".to_string(), source.to_string())],
+                        )
+                    }
+                    "push_to_talk" => {
+                        // A pad key has no release event, so a pad
+                        // push-to-talk key toggles the talk instead of
+                        // holding it.
+                        let source = outcome
+                            .get("parameter")
+                            .and_then(|v| v.as_str())
+                            .filter(|v| !v.trim().is_empty())
+                            .unwrap_or("1");
+                        self.command(
+                            "push_to_talk_toggle",
+                            &[("source".to_string(), source.to_string())],
+                        )
+                    }
+                    "run_macro" => {
+                        let name = outcome
+                            .get("parameter")
+                            .and_then(|v| v.as_str())
+                            .filter(|v| !v.trim().is_empty())
+                            .ok_or("The macro key carries no macro name")?;
+                        self.command("run_macro", &[("name".to_string(), name.to_string())])
+                    }
                     other => self.command(other, &[]),
                 }
             }
@@ -4413,6 +4558,71 @@ impl Studio {
                 find("after").and_then(|v| v.parse().ok()),
                 find("limit").and_then(|v| v.parse().ok()),
             ),
+            "toggle_recording_pause" => self.capture_pause_toggle(),
+            "split_recording" => self.split_recording(),
+            "add_chapter_marker" => self.add_chapter_marker(
+                find("label"),
+                crate::live_chapter_markers::MarkerSource::Rpc,
+            ),
+            "mute_source" => {
+                let source = find("source").ok_or("Provide source")?;
+                let track = {
+                    let st = self.lock();
+                    resolve_audio_source_track(&st, source)?
+                };
+                self.audio_mute(track, Some(true))
+            }
+            "unmute_source" => {
+                let source = find("source").ok_or("Provide source")?;
+                let track = {
+                    let st = self.lock();
+                    resolve_audio_source_track(&st, source)?
+                };
+                self.audio_mute(track, Some(false))
+            }
+            "push_to_talk" => {
+                let source = find("source").unwrap_or("1");
+                let track = {
+                    let mut st = self.lock();
+                    let track = resolve_audio_source_track(&st, source)?;
+                    let prior = st.audio.get(&track).is_some_and(|track| track.muted);
+                    st.ptt_mute_before.insert(track, prior);
+                    track
+                };
+                self.audio_mute(track, Some(false))
+            }
+            "push_to_talk_end" => {
+                let source = find("source").unwrap_or("1");
+                let track = {
+                    let st = self.lock();
+                    resolve_audio_source_track(&st, source)?
+                };
+                let prior = {
+                    let mut st = self.lock();
+                    st.ptt_mute_before.remove(&track)
+                };
+                self.audio_mute(track, Some(prior.unwrap_or(true)))
+            }
+            "push_to_talk_toggle" => {
+                let source = find("source").unwrap_or("1");
+                let track = {
+                    let st = self.lock();
+                    resolve_audio_source_track(&st, source)?
+                };
+                let talking = {
+                    let st = self.lock();
+                    st.ptt_mute_before.contains_key(&track)
+                };
+                if talking {
+                    self.command("push_to_talk_end", &[("source".to_string(), source.to_string())])
+                } else {
+                    self.command("push_to_talk", &[("source".to_string(), source.to_string())])
+                }
+            }
+            "run_macro" => {
+                let name = required("name")?;
+                self.run_macro(name, None, &json!({}))
+            }
             other => Err(format!("The studio does not know the command '{other}'")),
         }
     }
@@ -5327,6 +5537,11 @@ impl Desktop {
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
  tool("audio_solo","Solo or unsolo one audio track in the live mixer, gating non-soloed input tracks in recorded and streamed output.","track:n solo?:b"),
  tool("audio_gain","Set one audio track's gain in finite decibels.","track:n gain_db"),
+ tool("mute_source","Mute one audio source by track number or by the name it carries in the live scene set.","source?"),
+ tool("unmute_source","Unmute one audio source by track number or by the name it carries in the live scene set.","source?"),
+ tool("push_to_talk","Start talking on one audio source: unmute it and remember the prior mute state.","source?"),
+ tool("push_to_talk_end","End the talk: return one audio source to the mute state it held before the talk.","source?"),
+ tool("push_to_talk_toggle","Toggle the talk on one audio source between talking and its remembered state.","source?"),
  tool("recover_recording","Inspect or recover an interrupted crash-safe Hybrid MP4 recording in place.","path recover?:b"),
  tool("encode_profile","Select the encode profile: the codec and the encoder preference the next capture records with.","codec:h264|hevc|av1 preference?:auto|software|hardware"),
  tool("replay_save","Save retained media as a clip. source_wav reads and packs a wave file when supplied; an empty replay cannot be saved. Width and height describe the clip canvas.","duration_seconds:n width?:n height?:n name? source_wav? resource_mode?:standard|performance|yolo"),
@@ -6378,18 +6593,20 @@ impl App for Desktop {
             if x.get("bindings").is_none()
                 && x.get("profile").is_none()
                 && x.get("shortcut").is_none()
+                && x.get("stroke").is_some()
             {
-                let has_loaded_profile = self.studio.lock().hotkeys.is_some();
-                if has_loaded_profile {
-                    let stroke = crate::hotkey_macros::KeyStroke::parse(
-                        x["stroke"].as_str().ok_or("Provide a stroke")?,
-                    )?;
-                    let pressed = x["pressed"].as_bool().unwrap_or(true);
-                    return self.studio.dispatch_key_event(
-                        &crate::hotkey_macros::KeyEvent { pressed, stroke },
-                        x,
-                    );
-                }
+                // A bare stroke is dispatched against the studio's own
+                // hotkey state: the built-in setting bindings, and the
+                // profile engine when one is loaded. dispatch_key_event
+                // answers matched:false when neither knows the stroke.
+                let stroke = crate::hotkey_macros::KeyStroke::parse(
+                    x["stroke"].as_str().ok_or("Provide a stroke")?,
+                )?;
+                let pressed = x["pressed"].as_bool().unwrap_or(true);
+                return self.studio.dispatch_key_event(
+                    &crate::hotkey_macros::KeyEvent { pressed, stroke },
+                    x,
+                );
             }
             if let Some(focused) = x.get("focused").and_then(V::as_bool) {
                 let focus_policy = self
@@ -7157,6 +7374,16 @@ impl App for Desktop {
                 let gain = x["gain_db"].as_f64().or_else(|| x["gain_db"].as_str().and_then(|v| v.parse::<f64>().ok()))
                     .ok_or("Provide the track gain")?;
                 self.studio.audio_gain(number(x, "track")?, gain)
+            }
+            "mute_source" | "unmute_source" | "push_to_talk" | "push_to_talk_end" | "push_to_talk_toggle" => {
+                // These commands address an audio source by track number or by
+                // the name it carries, so the studio command router resolves
+                // the source and refuses an absent or unknown one itself.
+                let mut args: Vec<(String, String)> = Vec::new();
+                if let Some(source) = x.get("source").and_then(V::as_str) {
+                    args.push(("source".to_string(), source.to_string()));
+                }
+                self.studio.command(k, &args)
             }
             "encode_profile" => self
                 .studio

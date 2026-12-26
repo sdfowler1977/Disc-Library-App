@@ -448,10 +448,10 @@ pub fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
                         _ => symbol as usize,
                     };
                     if e[4] as H != s.window {
-                        // Root-window XGrabKey event while unfocused: deliver as WM_HOTKEY (0x0312).
-                        if !pressed {
-                            continue;
-                        }
+                        // Root-window XGrabKey event while unfocused: deliver
+                        // the press as WM_HOTKEY (0x0312) and the release as
+                        // a hotkey release (0x0313), so a push-to-talk
+                        // binding ends when its stroke is let go.
                         let mut wmods = 0usize;
                         if s.alt {
                             wmods |= 1;
@@ -465,7 +465,7 @@ pub fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
                         if s.super_key {
                             wmods |= 8;
                         }
-                        m.id = 0x0312;
+                        m.id = if pressed { 0x0312 } else { 0x0313 };
                         m.wp = vk;
                         m.lp = (wmods | ((vk & 0xffff) << 16)) as isize;
                         return 1;
@@ -989,15 +989,15 @@ pub fn key_event_from_vk(
     })
 }
 
-/// Translate an X11 window message or global hotkey message (`0x0312`) into a
-/// [`disc_library::hotkey_macros::KeyEvent`].
+/// Translate an X11 window message or global hotkey message (`0x0312` press,
+/// `0x0313` release) into a [`disc_library::hotkey_macros::KeyEvent`].
 pub fn key_event_from_msg(m: &Msg) -> Option<disc_library::hotkey_macros::KeyEvent> {
-    if m.id == 0x0312 {
+    if m.id == 0x0312 || m.id == 0x0313 {
         let mods = (m.lp as usize) & 0xffff;
         let vk = ((m.lp as usize) >> 16) & 0xffff;
         return key_event_from_vk(
             vk,
-            true,
+            m.id == 0x0312,
             mods & 2 != 0,
             mods & 4 != 0,
             mods & 1 != 0,

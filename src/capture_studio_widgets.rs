@@ -85,7 +85,7 @@ pub const STREAM_DECK_PAD_COMMANDS: [&str; 3] = [
 
 /// The commands a macro key may carry: the pad's own commands plus the
 /// capture studio's, which the pad forwards to the studio.
-pub const PAD_KEY_COMMANDS: [&str; 15] = [
+pub const PAD_KEY_COMMANDS: [&str; 23] = [
     "select_playbook",
     "run_playbook",
     "save_replay_clip",
@@ -101,6 +101,14 @@ pub const PAD_KEY_COMMANDS: [&str; 15] = [
     "stop_capture",
     "start_stream",
     "stop_stream",
+    "pause_recording",
+    "split_recording",
+    "add_chapter_marker",
+    "switch_scene",
+    "mute_source",
+    "unmute_source",
+    "push_to_talk",
+    "run_macro",
 ];
 
 /// The fields the capture studio's text controls bind.
@@ -2663,6 +2671,14 @@ fn is_live_only_command(command: &str) -> bool {
             | "stop_stream"
             | "save_replay_clip"
             | "run_playbook"
+            | "pause_recording"
+            | "split_recording"
+            | "add_chapter_marker"
+            | "switch_scene"
+            | "mute_source"
+            | "unmute_source"
+            | "push_to_talk"
+            | "run_macro"
     )
 }
 
@@ -2842,6 +2858,9 @@ fn run_widget_command(
                             if let Some(ep) = endpoint {
                                 value["endpoint"] = json!(ep);
                             }
+                            if let Some(parameter) = parameter.filter(|p| !p.trim().is_empty()) {
+                                value["parameter"] = json!(parameter);
+                            }
                         }
                         _ => {
                             value["command"] = json!(name);
@@ -2860,6 +2879,9 @@ fn run_widget_command(
                         PadCommandOutcome::CommandForwarded { .. } => {
                             if let Some(ep) = endpoint {
                                 value["endpoint"] = json!(ep);
+                            }
+                            if let Some(parameter) = parameter.filter(|p| !p.trim().is_empty()) {
+                                value["parameter"] = json!(parameter);
                             }
                         }
                         _ => {

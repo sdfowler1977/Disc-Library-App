@@ -172,6 +172,20 @@ pub enum Operation {
     AddChapterMarker { label: String },
     /// Split the running recording at the current position.
     SplitRecording,
+    /// Pause the running recording, or resume the paused one.
+    ToggleRecordingPause,
+    /// Mute one named audio source. The source is a mixer track number or
+    /// the name or identifier of a source in the live scene set.
+    MuteSource { source: String },
+    /// Unmute one named audio source.
+    UnmuteSource { source: String },
+    /// Push-to-talk: while the stroke is held the source is live (unmuted);
+    /// releasing the stroke ends the talk and restores the prior mute state.
+    /// No source names the program bus.
+    PushToTalk { source: Option<String> },
+    /// The release side of a push-to-talk binding: ends the talk and restores
+    /// the mute state the source carried before the talk began.
+    PushToTalkEnd { source: Option<String> },
     /// Run another macro by name.
     RunMacro { name: String },
 }
@@ -186,6 +200,11 @@ pub enum ExpandedAction {
     ToggleStreaming,
     AddChapterMarker { label: String },
     SplitRecording,
+    ToggleRecordingPause,
+    MuteSource { source: String },
+    UnmuteSource { source: String },
+    PushToTalk { source: Option<String> },
+    PushToTalkEnd { source: Option<String> },
 }
 
 impl ExpandedAction {
@@ -200,6 +219,17 @@ impl ExpandedAction {
                 Operation::AddChapterMarker { label: label.clone() }.to_json()
             }
             Self::SplitRecording => Operation::SplitRecording.to_json(),
+            Self::ToggleRecordingPause => Operation::ToggleRecordingPause.to_json(),
+            Self::MuteSource { source } => {
+                Operation::MuteSource { source: source.clone() }.to_json()
+            }
+            Self::UnmuteSource { source } => {
+                Operation::UnmuteSource { source: source.clone() }.to_json()
+            }
+            Self::PushToTalk { source } => Operation::PushToTalk { source: source.clone() }.to_json(),
+            Self::PushToTalkEnd { source } => {
+                Operation::PushToTalkEnd { source: source.clone() }.to_json()
+            }
         }
     }
 }
@@ -215,6 +245,11 @@ impl TryFrom<Operation> for ExpandedAction {
             Operation::ToggleStreaming => Self::ToggleStreaming,
             Operation::AddChapterMarker { label } => Self::AddChapterMarker { label },
             Operation::SplitRecording => Self::SplitRecording,
+            Operation::ToggleRecordingPause => Self::ToggleRecordingPause,
+            Operation::MuteSource { source } => Self::MuteSource { source },
+            Operation::UnmuteSource { source } => Self::UnmuteSource { source },
+            Operation::PushToTalk { source } => Self::PushToTalk { source },
+            Operation::PushToTalkEnd { source } => Self::PushToTalkEnd { source },
             Operation::RunMacro { name } => return Err(format!("Macro {name:?} was not expanded")),
         })
     }
@@ -235,6 +270,23 @@ impl Operation {
                 json!({ "kind": "add_chapter_marker", "label": label })
             }
             Operation::SplitRecording => json!({ "kind": "split_recording" }),
+            Operation::ToggleRecordingPause => {
+                json!({ "kind": "toggle_recording_pause" })
+            }
+            Operation::MuteSource { source } => {
+                json!({ "kind": "mute_source", "source": source })
+            }
+            Operation::UnmuteSource { source } => {
+                json!({ "kind": "unmute_source", "source": source })
+            }
+            Operation::PushToTalk { source } => match source {
+                Some(source) => json!({ "kind": "push_to_talk", "source": source }),
+                None => json!({ "kind": "push_to_talk" }),
+            },
+            Operation::PushToTalkEnd { source } => match source {
+                Some(source) => json!({ "kind": "push_to_talk_end", "source": source }),
+                None => json!({ "kind": "push_to_talk_end" }),
+            },
             Operation::RunMacro { name } => {
                 json!({ "kind": "run_macro", "name": name })
             }
@@ -263,6 +315,19 @@ impl Operation {
                 },
             }),
             "split_recording" => Ok(Operation::SplitRecording),
+            "toggle_recording_pause" => Ok(Operation::ToggleRecordingPause),
+            "mute_source" => Ok(Operation::MuteSource {
+                source: string_field(value, "source")?,
+            }),
+            "unmute_source" => Ok(Operation::UnmuteSource {
+                source: string_field(value, "source")?,
+            }),
+            "push_to_talk" => Ok(Operation::PushToTalk {
+                source: optional_string_field(value, "source")?,
+            }),
+            "push_to_talk_end" => Ok(Operation::PushToTalkEnd {
+                source: optional_string_field(value, "source")?,
+            }),
             "run_macro" => Ok(Operation::RunMacro {
                 name: string_field(value, "name")?,
             }),
@@ -599,6 +664,7 @@ impl Profile {
                 ));
             }
             strokes.push(binding.stroke.clone());
+            validate_operation_fields(&binding.operation)?;
             if let Operation::RunMacro { name } = &binding.operation {
                 if !self.macros.iter().any(|m| &m.name == name) {
                     return Err(format!(
@@ -617,6 +683,9 @@ impl Profile {
                 return Err(format!("the macro {:?} is defined twice", macro_def.name));
             }
             names.push(macro_def.name.clone());
+            for step in &macro_def.steps {
+                validate_operation_fields(&step.operation)?;
+            }
         }
         let index: Vec<(&str, &Macro)> = self
             .macros
@@ -833,6 +902,26 @@ fn check_macro_references<'a>(
 
 /// Check one rule: a non-empty id and scene, ordered audio thresholds, and
 /// scheduled minutes inside the day.
+/// Check the fields one operation carries: a source-addressed operation
+/// needs a source it can address, and a push-to-talk source, when present,
+/// must name one.
+fn validate_operation_fields(operation: &Operation) -> Result<(), String> {
+    match operation {
+        Operation::MuteSource { source } | Operation::UnmuteSource { source }
+            if source.trim().is_empty() =>
+        {
+            Err("a source mute operation carries no source".to_owned())
+        }
+        Operation::PushToTalk { source: Some(source) }
+        | Operation::PushToTalkEnd { source: Some(source) }
+            if source.trim().is_empty() =>
+        {
+            Err("a push-to-talk operation carries an empty source".to_owned())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn validate_rule(rule: &SceneRule) -> Result<(), String> {
     if rule.id.is_empty() {
         return Err("a scene rule carries no id".to_owned());
@@ -886,6 +975,20 @@ fn string_field(value: &Value, field: &str) -> Result<String, String> {
         .ok_or_else(|| {
             format!("the persisted field {field:?} is missing or not a string")
         })
+}
+
+/// Read an optional string field: absent or null reads as none, a present
+/// value reads as given. An empty present value is kept so operation
+/// validation can refuse it with the field's own message.
+fn optional_string_field(value: &Value, field: &str) -> Result<Option<String>, String> {
+    match value.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(other) => Err(format!(
+            "the persisted field {field:?} is not a string: {}",
+            other
+        )),
+    }
 }
 
 fn u64_field(value: &Value, field: &str) -> Result<u64, String> {
@@ -965,6 +1068,23 @@ impl Engine {
         wait: &mut dyn FnMut(u64),
     ) -> Result<Option<HotkeyHit>, String> {
         if !event.pressed {
+            // A release ends a push-to-talk talk: the binding that started
+            // the talk carries the source the release restores.
+            for binding in &self.profile.bindings {
+                if binding.stroke == event.stroke {
+                    if let Operation::PushToTalk { source } = &binding.operation {
+                        let operation = Operation::PushToTalkEnd {
+                            source: source.clone(),
+                        };
+                        let hit = HotkeyHit {
+                            stroke: event.stroke.clone(),
+                            operation: operation.clone(),
+                        };
+                        act(operation);
+                        return Ok(Some(hit));
+                    }
+                }
+            }
             return Ok(None);
         }
         let binding = match self

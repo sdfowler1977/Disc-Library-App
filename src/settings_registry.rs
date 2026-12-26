@@ -5084,6 +5084,11 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("hotkeys.studio_transition", "Hotkey: Execute transition", "Ctrl+Space"),
         ("hotkeys.mute_master", "Hotkey: Mute master bus", "Ctrl+Shift+M"),
         (
+            "hotkeys.push_to_talk",
+            "Hotkey: Push to talk on the program bus (empty leaves it unbound)",
+            "",
+        ),
+        (
             "recording.chapter_marker_hotkey",
             "Hotkey: Add chapter marker",
             "Ctrl+Shift+C",
