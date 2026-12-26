@@ -53,6 +53,14 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
+/// Upper work limits shared with `overlay_removal::Settings::validate` to
+/// prevent unbounded quadratic/exponential per-pixel morphological or
+/// diffusion sweeps on invalid inputs.
+pub const OVERLAY_MAX_DILATE_RADIUS: i64 = 64;
+pub const OVERLAY_MAX_RING_MARGIN: i64 = 64;
+pub const OVERLAY_MAX_INPAINT_RADIUS: i64 = 32;
+pub const OVERLAY_MAX_INPAINT_ITERATIONS: i64 = 256;
+
 // ---------------------------------------------------------------------------
 // The modes
 // ---------------------------------------------------------------------------
@@ -1087,6 +1095,9 @@ const LEGACY_KEY_ALIASES: &[(&str, &str)] = &[
     ("adv.capture_card", "cap.pro.card"),
     ("adv.capture_encoder_tune", "cap.pro.encoder_tune"),
     ("adv.capture_auto_record", "cap.pro.auto_record"),
+    // Bounded R15 migration for persisted studio.json files authored before
+    // the operation key was renamed to its neutral domain name.
+    ("smart_crop", "frame_crop"),
 ];
 
 /// The name a saved key reads as now.
@@ -3418,7 +3429,7 @@ pub fn validate_descriptor_value(
         return descriptor.rule.check(descriptor.kind, value);
     }
     descriptor.rule.check(descriptor.kind, value)?;
-    if matches!(descriptor.key, "overlay_removal" | "smart_crop") {
+    if matches!(descriptor.key, "overlay_removal" | "frame_crop") {
         validate_overlay_or_crop_defaults(descriptor.key, value.as_text().unwrap_or(""))?;
     }
     if descriptor.key == "restore_presets.target_height" {
@@ -3835,12 +3846,12 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "overlay_removal",
-        "Broadcast overlay detection and removal (action, source, frames, output, profile, thresholds)",
+        "Broadcast overlay detection and removal (action, source, frames, output, export profile, codec, rate control, thresholds)",
         r#"{}"#,
     ),
     (
-        "smart_crop",
-        "Black bar measurement and content crop (action, source, layout, output, thresholds)",
+        "frame_crop",
+        "Black bar measurement and content crop (action, source, layout, output, export profile, codec, rate control, thresholds)",
         r#"{}"#,
     ),
     (
@@ -3935,7 +3946,7 @@ fn strict_default_float(
     Ok(n)
 }
 
-/// Validate saved JSON `operation_defaults` for `overlay_removal` and `smart_crop`.
+/// Validate saved JSON `operation_defaults` for `overlay_removal` and `frame_crop`.
 ///
 /// Rejects malformed JSON, non-object documents, request-only paths/actions,
 /// unknown keys, nulls, blanks, wrong JSON types, and out-of-range values so
@@ -3947,9 +3958,91 @@ pub fn validate_overlay_or_crop_defaults(
 ) -> Result<Map<String, Value>, String> {
     let values = serde_json::from_str::<Map<String, Value>>(text)
         .map_err(|e| format!("{name}: expected a JSON object: {e}"))?;
+    let validate_export_default = |key: &str, value: &Value| -> Result<bool, String> {
+        match key {
+            "export_profile" => match value.as_str() {
+                Some(
+                    "default"
+                    | "edit_mezzanine"
+                    | "vbr_two_pass"
+                    | "broadcast_cbr"
+                    | "archival_intra",
+                ) => Ok(true),
+                _ => Err(format!(
+                    "{name}: export_profile must be default, edit_mezzanine, vbr_two_pass, broadcast_cbr, or archival_intra"
+                )),
+            },
+            "video_codec" => match value.as_str() {
+                Some("h264" | "h264_intra" | "hevc_intra") => Ok(true),
+                _ => Err(format!(
+                    "{name}: video_codec must be h264, h264_intra, or hevc_intra"
+                )),
+            },
+            "rate_control" => match value.as_str() {
+                Some("vbr_1pass" | "vbr_2pass" | "cbr" | "cqp" | "crf") => Ok(true),
+                _ => Err(format!(
+                    "{name}: rate_control must be vbr_1pass, vbr_2pass, cbr, cqp, or crf"
+                )),
+            },
+            "video_bitrate_kbps" | "video_max_bitrate_kbps" => {
+                let _ = strict_default_int(value, key, 1, Some(i64::from(u32::MAX)))?;
+                Ok(true)
+            }
+            "qp_crf" => {
+                let _ = strict_default_int(value, key, 0, Some(51))?;
+                Ok(true)
+            }
+            "keyframe_interval" => {
+                let _ = strict_default_int(value, key, 1, Some(600))?;
+                Ok(true)
+            }
+            "video_profile" => match value.as_str() {
+                Some("baseline" | "main" | "high") => Ok(true),
+                _ => Err(format!(
+                    "{name}: video_profile must be baseline, main, or high"
+                )),
+            },
+            "cfr" => {
+                if !value.is_boolean() {
+                    return Err(format!("{name}: cfr must be a boolean"));
+                }
+                Ok(true)
+            }
+            "audio_codec" => match value.as_str() {
+                Some("passthrough" | "aac" | "pcm_s16le" | "pcm_s24le") => Ok(true),
+                _ => Err(format!(
+                    "{name}: audio_codec must be passthrough, aac, pcm_s16le, or pcm_s24le"
+                )),
+            },
+            "fps_sync" => match value.as_str() {
+                Some("conform_cfr" | "retime_audio" | "strict") => Ok(true),
+                _ => Err(format!(
+                    "{name}: fps_sync must be conform_cfr, retime_audio, or strict"
+                )),
+            },
+            "audio_sync_offset_ms" => {
+                let _ = strict_default_int(value, key, -10_000, Some(10_000))?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    };
+    if let (Some(target), Some(max_br)) = (
+        values.get("video_bitrate_kbps").and_then(Value::as_i64),
+        values.get("video_max_bitrate_kbps").and_then(Value::as_i64),
+    ) {
+        if max_br < target {
+            return Err(format!(
+                "{name}: video_max_bitrate_kbps ({max_br}) must be >= video_bitrate_kbps ({target})"
+            ));
+        }
+    }
     match name {
         "overlay_removal" => {
             for (key, value) in &values {
+                if validate_export_default(key, value)? {
+                    continue;
+                }
                 match key.as_str() {
                     "profile" => match value.as_str() {
                         Some("screen_capture" | "tape_restoration") => {}
@@ -3983,20 +4076,45 @@ pub fn validate_overlay_or_crop_defaults(
                     "temporal_half_life" | "inpaint_conductance" | "inpaint_epsilon" => {
                         let _ = strict_default_float(value, key, 0.0, true, None, false)?;
                     }
-                    "min_region_area" | "ring_margin" | "ticker_min_rows" | "inpaint_radius"
-                    | "inpaint_iterations" => {
+                    "min_region_area" | "ticker_min_rows" => {
                         let n = strict_default_int(value, key, 1, None)?;
                         usize::try_from(n).map_err(|_| format!("{key} is out of range"))?;
                     }
                     "dilate_radius" => {
-                        let _ = strict_default_int(value, key, 0, Some(64))?;
+                        let _ = strict_default_int(
+                            value,
+                            key,
+                            0,
+                            Some(OVERLAY_MAX_DILATE_RADIUS),
+                        )?;
+                    }
+                    "ring_margin" => {
+                        let _ = strict_default_int(
+                            value,
+                            key,
+                            1,
+                            Some(OVERLAY_MAX_RING_MARGIN),
+                        )?;
+                    }
+                    "inpaint_radius" => {
+                        let _ = strict_default_int(
+                            value,
+                            key,
+                            1,
+                            Some(OVERLAY_MAX_INPAINT_RADIUS),
+                        )?;
+                    }
+                    "inpaint_iterations" => {
+                        let _ = strict_default_int(
+                            value,
+                            key,
+                            1,
+                            Some(OVERLAY_MAX_INPAINT_ITERATIONS),
+                        )?;
                     }
                     "intermittent_min_frames" => {
                         let n = strict_default_int(value, key, 2, None)?;
                         usize::try_from(n).map_err(|_| format!("{key} is out of range"))?;
-                    }
-                    "video_bitrate_kbps" => {
-                        let _ = strict_default_int(value, key, 1, Some(i64::from(u32::MAX)))?;
                     }
                     "source" | "source_path" | "frames" | "output" | "output_path" | "action"
                     | "id" | "layout" => {
@@ -4011,8 +4129,11 @@ pub fn validate_overlay_or_crop_defaults(
             }
             Ok(values)
         }
-        "smart_crop" => {
+        "frame_crop" => {
             for (key, value) in &values {
+                if validate_export_default(key, value)? {
+                    continue;
+                }
                 match key.as_str() {
                     "black_luma" | "black_spread" => {
                         let _ = strict_default_int(value, key, 0, Some(255))?;
@@ -4023,9 +4144,6 @@ pub fn validate_overlay_or_crop_defaults(
                     "max_bar_percent" | "peer_max_shrink_percent" => {
                         let _ = strict_default_int(value, key, 0, Some(100))?;
                     }
-                    "video_bitrate_kbps" => {
-                        let _ = strict_default_int(value, key, 1, Some(i64::from(u32::MAX)))?;
-                    }
                     "source" | "source_path" | "frames" | "output" | "output_path" | "action"
                     | "id" | "layout" => {
                         return Err(format!(
@@ -4033,7 +4151,7 @@ pub fn validate_overlay_or_crop_defaults(
                         ))
                     }
                     other => {
-                        return Err(format!("smart_crop: unknown field {other:?}"))
+                        return Err(format!("frame_crop: unknown field {other:?}"))
                     }
                 }
             }
@@ -5341,17 +5459,37 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     }
     for (key, label, value, rule) in [
         ("overlay.min_region_area", "Smallest overlay region in pixels", 48, Rule::Positive),
-        ("overlay.dilate_radius", "Overlay mask closing radius in pixels", 2, Rule::IntRange(0, 64)),
-        ("overlay.ring_margin", "Overlay ring width in pixels", 4, Rule::Positive),
+        (
+            "overlay.dilate_radius",
+            "Overlay mask closing radius in pixels",
+            2,
+            Rule::IntRange(0, OVERLAY_MAX_DILATE_RADIUS),
+        ),
+        (
+            "overlay.ring_margin",
+            "Overlay ring width in pixels",
+            4,
+            Rule::IntRange(1, OVERLAY_MAX_RING_MARGIN),
+        ),
         ("overlay.ticker_min_rows", "Smallest overlay ticker band in rows", 3, Rule::Positive),
         ("overlay.intermittent_min_frames", "Smallest overlay intermittent frame count", 2, Rule::IntMin(2)),
-        ("overlay.inpaint_radius", "Overlay fill radius in pixels", 6, Rule::Positive),
-        ("overlay.inpaint_iterations", "Overlay fill sweep count", 24, Rule::Positive),
-        ("crop.black_luma", "Smart crop black level", 24, Rule::IntRange(0, 255)),
-        ("crop.black_spread", "Smart crop line luma spread", 12, Rule::IntRange(0, 255)),
-        ("crop.min_bar", "Smart crop shortest bar in pixels", 2, Rule::PositiveU32),
-        ("crop.max_bar_percent", "Smart crop largest bar share in percent", 45, Rule::IntRange(0, 100)),
-        ("crop.peer_max_shrink_percent", "Smart crop largest total peer shrink in percent", 50, Rule::IntRange(0, 100)),
+        (
+            "overlay.inpaint_radius",
+            "Overlay fill radius in pixels",
+            6,
+            Rule::IntRange(1, OVERLAY_MAX_INPAINT_RADIUS),
+        ),
+        (
+            "overlay.inpaint_iterations",
+            "Overlay fill sweep count",
+            24,
+            Rule::IntRange(1, OVERLAY_MAX_INPAINT_ITERATIONS),
+        ),
+        ("crop.black_luma", "Frame crop black level", 24, Rule::IntRange(0, 255)),
+        ("crop.black_spread", "Frame crop line luma spread", 12, Rule::IntRange(0, 255)),
+        ("crop.min_bar", "Frame crop shortest bar in pixels", 2, Rule::PositiveU32),
+        ("crop.max_bar_percent", "Frame crop largest bar share in percent", 45, Rule::IntRange(0, 100)),
+        ("crop.peer_max_shrink_percent", "Frame crop largest total peer shrink in percent", 50, Rule::IntRange(0, 100)),
     ] {
         entries.push(descriptor(
             key,
@@ -5364,13 +5502,69 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
-    for (key, label) in [
-        ("overlay.video_bitrate_kbps", "Overlay removal video bitrate"),
-        ("crop.video_bitrate_kbps", "Crop video bitrate"),
-    ] {
+    for (prefix, title) in [("overlay", "Overlay removal"), ("crop", "Frame crop")] {
+        let k = |suffix: &'static str| -> &'static str {
+            match (prefix, suffix) {
+                ("overlay", "export_profile") => "overlay.export_profile",
+                ("overlay", "video_codec") => "overlay.video_codec",
+                ("overlay", "rate_control") => "overlay.rate_control",
+                ("overlay", "video_bitrate_kbps") => "overlay.video_bitrate_kbps",
+                ("overlay", "video_max_bitrate_kbps") => "overlay.video_max_bitrate_kbps",
+                ("overlay", "qp_crf") => "overlay.qp_crf",
+                ("overlay", "keyframe_interval") => "overlay.keyframe_interval",
+                ("overlay", "video_profile") => "overlay.video_profile",
+                ("overlay", "cfr") => "overlay.cfr",
+                ("overlay", "audio_codec") => "overlay.audio_codec",
+                ("overlay", "fps_sync") => "overlay.fps_sync",
+                ("overlay", "audio_sync_offset_ms") => "overlay.audio_sync_offset_ms",
+                ("crop", "export_profile") => "crop.export_profile",
+                ("crop", "video_codec") => "crop.video_codec",
+                ("crop", "rate_control") => "crop.rate_control",
+                ("crop", "video_bitrate_kbps") => "crop.video_bitrate_kbps",
+                ("crop", "video_max_bitrate_kbps") => "crop.video_max_bitrate_kbps",
+                ("crop", "qp_crf") => "crop.qp_crf",
+                ("crop", "keyframe_interval") => "crop.keyframe_interval",
+                ("crop", "video_profile") => "crop.video_profile",
+                ("crop", "cfr") => "crop.cfr",
+                ("crop", "audio_codec") => "crop.audio_codec",
+                ("crop", "fps_sync") => "crop.fps_sync",
+                ("crop", "audio_sync_offset_ms") => "crop.audio_sync_offset_ms",
+                _ => unreachable!(),
+            }
+        };
         entries.push(descriptor(
-            key,
-            label,
+            k("export_profile"),
+            if prefix == "overlay" { "Overlay removal export profile" } else { "Frame crop export profile" },
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("default".into()),
+            Rule::Choice(&["default", "edit_mezzanine", "vbr_two_pass", "broadcast_cbr", "archival_intra"]),
+            BOTH_MODES,
+            1,
+        ));
+        entries.push(descriptor(
+            k("video_codec"),
+            if prefix == "overlay" { "Overlay removal video codec" } else { "Frame crop video codec" },
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("h264".into()),
+            Rule::Choice(&["h264", "h264_intra", "hevc_intra"]),
+            BOTH_MODES,
+            1,
+        ));
+        entries.push(descriptor(
+            k("rate_control"),
+            if prefix == "overlay" { "Overlay removal rate control" } else { "Frame crop rate control" },
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("vbr_1pass".into()),
+            Rule::Choice(&["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf"]),
+            BOTH_MODES,
+            1,
+        ));
+        entries.push(descriptor(
+            k("video_bitrate_kbps"),
+            if prefix == "overlay" { "Overlay removal video bitrate" } else { "Frame crop video bitrate" },
             ValueType::Int,
             Unit::KilobitsPerSecond,
             SettingValue::Int(8000),
@@ -5378,6 +5572,87 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             BOTH_MODES,
             1,
         ));
+        entries.push(descriptor(
+            k("video_max_bitrate_kbps"),
+            if prefix == "overlay" { "Overlay removal max video bitrate" } else { "Frame crop max video bitrate" },
+            ValueType::Int,
+            Unit::KilobitsPerSecond,
+            SettingValue::Int(12000),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            1,
+        ));
+        entries.push(descriptor(
+            k("qp_crf"),
+            if prefix == "overlay" { "Overlay removal quantizer or rate factor" } else { "Frame crop quantizer or rate factor" },
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(18),
+            Rule::IntRange(0, 51),
+            BOTH_MODES,
+            1,
+        ));
+        entries.push(descriptor(
+            k("keyframe_interval"),
+            if prefix == "overlay" { "Overlay removal keyframe interval" } else { "Frame crop keyframe interval" },
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(48),
+            Rule::IntRange(1, 600),
+            BOTH_MODES,
+            1,
+        ));
+        entries.push(descriptor(
+            k("video_profile"),
+            if prefix == "overlay" { "Overlay removal video profile" } else { "Frame crop video profile" },
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("high".into()),
+            Rule::Choice(&["baseline", "main", "high"]),
+            BOTH_MODES,
+            1,
+        ));
+        entries.push(descriptor(
+            k("cfr"),
+            if prefix == "overlay" { "Overlay removal constant frame rate" } else { "Frame crop constant frame rate" },
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            1,
+        ));
+        entries.push(descriptor(
+            k("audio_codec"),
+            if prefix == "overlay" { "Overlay removal audio codec" } else { "Frame crop audio codec" },
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("passthrough".into()),
+            Rule::Choice(&["passthrough", "aac", "pcm_s16le", "pcm_s24le"]),
+            BOTH_MODES,
+            1,
+        ));
+        entries.push(descriptor(
+            k("fps_sync"),
+            if prefix == "overlay" { "Overlay removal frame rate sync mode" } else { "Frame crop frame rate sync mode" },
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("conform_cfr".into()),
+            Rule::Choice(&["conform_cfr", "retime_audio", "strict"]),
+            BOTH_MODES,
+            1,
+        ));
+        entries.push(descriptor(
+            k("audio_sync_offset_ms"),
+            if prefix == "overlay" { "Overlay removal audio sync offset" } else { "Frame crop audio sync offset" },
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(0),
+            Rule::IntRange(-10_000, 10_000),
+            BOTH_MODES,
+            1,
+        ));
+        let _ = title;
     }
     // The output projectors: the mode and flags a projector opens with and
     // the geometry a windowed projector is created at.

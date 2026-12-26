@@ -1,4 +1,4 @@
-//! End-to-end verification of overlay removal and smart crop.
+//! End-to-end verification of overlay removal and frame crop.
 //!
 //! Exercises the shipped binary across CLI, `--serve` MCP (direct arguments,
 //! `input` object, `input` text, and direct JSON-RPC methods), runtime settings
@@ -34,7 +34,7 @@ impl ScratchDir {
             .as_nanos();
         let root = std::env::var_os("DISC_LIBRARY_DATA")
             .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("disc-library-overlay-smartcrop"));
+            .unwrap_or_else(|| std::env::temp_dir().join("disc-library-overlay-framecrop"));
         let path = root.join(format!("{label}-{}-{seq}-{nanos}", std::process::id()));
         fs::create_dir_all(&path).expect("create scratch directory");
         Self { path }
@@ -313,7 +313,7 @@ impl Harness {
             "method": "initialize",
             "params": {
                 "protocolVersion": "2025-11-25",
-                "clientInfo": {"name": "overlay-smartcrop-harness", "version": "1.0"},
+                "clientInfo": {"name": "overlay-framecrop-harness", "version": "1.0"},
                 "capabilities": {}
             }
         });
@@ -472,7 +472,7 @@ fn overlay_detects_static_logo_with_runtime_settings_and_removes_it() {
     let back = cli_ok(
         &data,
         &[
-            "--smart-crop",
+            "--frame-crop",
             "detect",
             &json!({ "source": output.display().to_string() }).to_string(),
         ],
@@ -608,8 +608,8 @@ fn overlay_remove_writes_every_supported_output_and_rejects_unsupported() {
 }
 
 #[test]
-fn smart_crop_detects_bars_and_applies_real_cropped_outputs() {
-    let dir = ScratchDir::new("smart-crop-apply");
+fn frame_crop_detects_bars_and_applies_real_cropped_outputs() {
+    let dir = ScratchDir::new("frame-crop-apply");
     let data = dir.path().join("data");
     fs::create_dir_all(&data).unwrap();
 
@@ -617,7 +617,7 @@ fn smart_crop_detects_bars_and_applies_real_cropped_outputs() {
     let report = cli_ok(
         &data,
         &[
-            "--smart-crop",
+            "--frame-crop",
             "detect",
             &json!({ "source": letterbox.display().to_string() }).to_string(),
         ],
@@ -640,11 +640,11 @@ fn smart_crop_detects_bars_and_applies_real_cropped_outputs() {
                "peer_max_shrink_percent": 25}).to_string()
     };
     for invalid in ["", "2,8,0,32", "0,8,63,32", "0,6,64,32", "0,8,46,32", "0,8,64,32,0"] {
-        let err = cli_fail(&data, &["--smart-crop", "apply", &apply(invalid)]);
+        let err = cli_fail(&data, &["--frame-crop", "apply", &apply(invalid)]);
         assert!(err.contains("accepted_crop"), "{err}");
         assert!(!adjusted.exists());
     }
-    cli_ok(&data, &["--smart-crop", "apply", &apply("8,12,48,24")]);
+    cli_ok(&data, &["--frame-crop", "apply", &apply("8,12,48,24")]);
     let (width, height, _) = read_ppm(&adjusted);
     assert_eq!((width, height), (48, 24));
 
@@ -652,7 +652,7 @@ fn smart_crop_detects_bars_and_applies_real_cropped_outputs() {
     let report = cli_ok(
         &data,
         &[
-            "--smart-crop",
+            "--frame-crop",
             "detect",
             &json!({ "source": pillarbox.display().to_string() }).to_string(),
         ],
@@ -668,7 +668,7 @@ fn smart_crop_detects_bars_and_applies_real_cropped_outputs() {
     let report = cli_ok(
         &data,
         &[
-            "--smart-crop",
+            "--frame-crop",
             "detect",
             &json!({ "source": window.display().to_string() }).to_string(),
         ],
@@ -683,7 +683,7 @@ fn smart_crop_detects_bars_and_applies_real_cropped_outputs() {
     let applied = cli_ok(
         &data,
         &[
-            "--smart-crop",
+            "--frame-crop",
             "apply",
             &json!({
                 "source": letterbox.display().to_string(),
@@ -701,7 +701,7 @@ fn smart_crop_detects_bars_and_applies_real_cropped_outputs() {
     let back = cli_ok(
         &data,
         &[
-            "--smart-crop",
+            "--frame-crop",
             "detect",
             &json!({ "source": mp4.display().to_string() }).to_string(),
         ],
@@ -719,7 +719,7 @@ fn smart_crop_detects_bars_and_applies_real_cropped_outputs() {
         cli_ok(
             &data,
             &[
-                "--smart-crop",
+                "--frame-crop",
                 "apply",
                 &json!({
                     "source": pillarbox.display().to_string(),
@@ -740,7 +740,7 @@ fn smart_crop_detects_bars_and_applies_real_cropped_outputs() {
         let error = cli_fail(
             &data,
             &[
-                "--smart-crop",
+                "--frame-crop",
                 "apply",
                 &json!({
                     "source": letterbox.display().to_string(),
@@ -755,7 +755,7 @@ fn smart_crop_detects_bars_and_applies_real_cropped_outputs() {
 }
 
 #[test]
-fn smart_crop_proposal_obeys_saved_limit_and_needs_explicit_acceptance() {
+fn frame_crop_proposal_obeys_saved_limit_and_needs_explicit_acceptance() {
     let dir = ScratchDir::new("review-crop");
     let data = dir.path().join("data");
     fs::create_dir_all(&data).unwrap();
@@ -802,28 +802,28 @@ fn smart_crop_proposal_obeys_saved_limit_and_needs_explicit_acceptance() {
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
     });
     let request = json!({"source":picture}).to_string();
-    let detected = cli_ok(&data, &["--smart-crop", "detect", &request]);
+    let detected = cli_ok(&data, &["--frame-crop", "detect", &request]);
     assert_eq!(detected["proposed_crop"], "8,12,48,24", "{detected}");
     peer.join().unwrap();
     let mut apply = json!({"source":picture, "output":dir.path().join("measured.ppm")});
-    let measured = cli_ok(&data, &["--smart-crop", "apply", &apply.to_string()]);
+    let measured = cli_ok(&data, &["--frame-crop", "apply", &apply.to_string()]);
     assert_eq!(measured["width"], 64);
     assert_eq!(measured["height"], 32);
     apply["output"] = json!(dir.path().join("accepted.ppm"));
     apply["accepted_crop"] = detected["proposed_crop"].clone();
-    let reviewed = cli_ok(&data, &["--smart-crop", "apply", &apply.to_string()]);
+    let reviewed = cli_ok(&data, &["--frame-crop", "apply", &apply.to_string()]);
     assert_eq!(reviewed["width"], 48);
     assert_eq!(reviewed["height"], 24);
 }
 
 #[test]
-fn smart_crop_reads_saved_settings_request_overrides_and_layout() {
-    let dir = ScratchDir::new("smart-crop-settings");
+fn frame_crop_reads_saved_settings_request_overrides_and_layout() {
+    let dir = ScratchDir::new("frame-crop-settings");
     let data = dir.path().join("data");
     fs::create_dir_all(&data).unwrap();
     let letterbox = bar_picture(dir.path(), "settings.ppm", 8, 8, 0, 0);
 
-    let positional = || cli_ok(&data, &["--smart-crop", letterbox.to_str().unwrap()]);
+    let positional = || cli_ok(&data, &["--frame-crop", letterbox.to_str().unwrap()]);
     let before = positional();
     assert_eq!(before["measured"]["borders"]["top"], 8);
     cli_ok(&data, &["--settings-set", "crop.min_bar=10"]);
@@ -831,7 +831,7 @@ fn smart_crop_reads_saved_settings_request_overrides_and_layout() {
     let report = cli_ok(
         &data,
         &[
-            "--smart-crop",
+            "--frame-crop",
             "detect",
             &json!({ "source": letterbox.display().to_string() }).to_string(),
         ],
@@ -846,7 +846,7 @@ fn smart_crop_reads_saved_settings_request_overrides_and_layout() {
     let explicit = cli_ok(
         &data,
         &[
-            "--smart-crop",
+            "--frame-crop",
             "detect",
             &json!({
                 "source": letterbox.display().to_string(),
@@ -904,7 +904,7 @@ fn smart_crop_reads_saved_settings_request_overrides_and_layout() {
         let measured = cli_ok(
             &data,
             &[
-                "--smart-crop",
+                "--frame-crop",
                 "layout",
                 &json!({ key: layout.display().to_string() }).to_string(),
             ],
@@ -918,7 +918,7 @@ fn smart_crop_reads_saved_settings_request_overrides_and_layout() {
     cli_fail(
         &data,
         &[
-            "--smart-crop",
+            "--frame-crop",
             "layout",
             &json!({
                 "source": layout.display().to_string(),
@@ -945,7 +945,7 @@ fn mcp_tools_list_declares_strict_schemas_and_all_three_call_forms_work() {
         .expect("overlay_removal in tools/list");
     let crop_tool = tools
         .iter()
-        .find(|t| t["name"] == "smart_crop")
+        .find(|t| t["name"] == "frame_crop")
         .expect("smart_crop in tools/list");
 
     // Verify explicit `additionalProperties: false` and exact property types/ranges.
@@ -959,6 +959,15 @@ fn mcp_tools_list_declares_strict_schemas_and_all_three_call_forms_work() {
     assert_eq!(op["frames"]["type"], json!("array"));
     assert_eq!(op["frames"]["minItems"], json!(1));
     assert_eq!(op["dilate_radius"], json!({"type": "integer", "minimum": 0, "maximum": 64}));
+    assert_eq!(op["ring_margin"], json!({"type": "integer", "minimum": 1, "maximum": 64}));
+    assert_eq!(op["inpaint_radius"], json!({"type": "integer", "minimum": 1, "maximum": 32}));
+    assert_eq!(op["inpaint_iterations"], json!({"type": "integer", "minimum": 1, "maximum": 256}));
+    assert_eq!(op["video_codec"], json!({"type": "string", "enum": ["h264", "h264_intra", "hevc_intra"]}));
+    assert_eq!(op["rate_control"], json!({"type": "string", "enum": ["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf"]}));
+    assert_eq!(op["video_max_bitrate_kbps"], json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
+    assert_eq!(op["qp_crf"], json!({"type": "integer", "minimum": 0, "maximum": 51}));
+    assert_eq!(op["fps_sync"], json!({"type": "string", "enum": ["conform_cfr", "retime_audio", "strict"]}));
+    assert_eq!(op["audio_codec"], json!({"type": "string", "enum": ["passthrough", "aac", "pcm_s16le", "pcm_s24le"]}));
     assert_eq!(op["min_region_area"], json!({"type": "integer", "minimum": 1}));
     assert_eq!(op["intermittent_min_frames"], json!({"type": "integer", "minimum": 2}));
     assert_eq!(op["relative_change"], json!({"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0}));
@@ -981,6 +990,11 @@ fn mcp_tools_list_declares_strict_schemas_and_all_three_call_forms_work() {
     assert_eq!(cp["peer_max_shrink_percent"], json!({"type": "integer", "minimum": 0, "maximum": 100}));
     assert_eq!(cp["accepted_crop"]["type"], "string");
     assert_eq!(cp["video_bitrate_kbps"], json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
+    assert_eq!(cp["video_max_bitrate_kbps"], json!({"type": "integer", "minimum": 1, "maximum": u32::MAX}));
+    assert_eq!(cp["video_codec"], json!({"type": "string", "enum": ["h264", "h264_intra", "hevc_intra"]}));
+    assert_eq!(cp["rate_control"], json!({"type": "string", "enum": ["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf"]}));
+    assert_eq!(cp["fps_sync"], json!({"type": "string", "enum": ["conform_cfr", "retime_audio", "strict"]}));
+    assert_eq!(cp["audio_codec"], json!({"type": "string", "enum": ["passthrough", "aac", "pcm_s16le", "pcm_s24le"]}));
 
     // All three MCP call forms (direct, input object, input text) + direct JSON-RPC method.
     let overlay_payload = json!({"action": "detect", "frames": list});
@@ -994,10 +1008,10 @@ fn mcp_tools_list_declares_strict_schemas_and_all_three_call_forms_work() {
     }
 
     let crop_payload = json!({"action": "detect", "source": letterbox.display().to_string()});
-    let c_direct = server.ok("smart_crop", crop_payload.clone());
-    let c_obj = server.ok("smart_crop", json!({"input": crop_payload.clone()}));
-    let c_text = server.ok("smart_crop", json!({"input": crop_payload.to_string()}));
-    let c_rpc = server.rpc_method("smart_crop", crop_payload.clone());
+    let c_direct = server.ok("frame_crop", crop_payload.clone());
+    let c_obj = server.ok("frame_crop", json!({"input": crop_payload.clone()}));
+    let c_text = server.ok("frame_crop", json!({"input": crop_payload.to_string()}));
+    let c_rpc = server.rpc_method("frame_crop", crop_payload.clone());
     for res in [&c_direct, &c_obj, &c_text, &c_rpc["result"]] {
         assert_eq!(res["kind"], "letterbox", "{res}");
         assert_eq!(res["borders"]["top"], 8);
@@ -1009,26 +1023,26 @@ fn mcp_tools_list_declares_strict_schemas_and_all_three_call_forms_work() {
         json!({"input": overlay_payload, "action": "detect"}),
     );
     server.fails(
-        "smart_crop",
+        "frame_crop",
         json!({"input": crop_payload, "action": "detect"}),
     );
 
     // Runtime settings via MCP `settings_set` affect live calls.
     server.ok("settings_set", json!({"key": "crop.min_bar", "value": "10"}));
     let hidden = server.ok(
-        "smart_crop",
+        "frame_crop",
         json!({"action": "detect", "source": letterbox.display().to_string()}),
     );
     assert_eq!(hidden["borders"]["top"], 0);
     server.ok("settings_set", json!({"key": "crop.min_bar", "value": "1"}));
     let shown = server.ok(
-        "smart_crop",
+        "frame_crop",
         json!({"action": "detect", "source": letterbox.display().to_string()}),
     );
     assert_eq!(shown["borders"]["top"], 8);
 
     let accepted = dir.path().join("reviewed.ppm");
-    let response = server.ok("smart_crop", json!({
+    let response = server.ok("frame_crop", json!({
         "action":"apply", "source":letterbox, "output":accepted, "accepted_crop":"4,10,56,28"
     }));
     assert_eq!((response["width"].as_u64(), response["height"].as_u64()), (Some(56), Some(28)));
@@ -1049,7 +1063,7 @@ fn mcp_tools_list_declares_strict_schemas_and_all_three_call_forms_work() {
 
     let bogus = dir.path().join("rpc-crop.avi");
     let error = server.fails(
-        "smart_crop",
+        "frame_crop",
         json!({
             "action": "apply",
             "source": letterbox.display().to_string(),
@@ -1148,7 +1162,7 @@ fn saved_operation_defaults_validated_identically_across_cli_mcp_and_dotted_sett
 
     for (key, cases) in [
         ("overlay_removal", bad_overlay_defaults.as_slice()),
-        ("smart_crop", bad_crop_defaults.as_slice()),
+        ("frame_crop", bad_crop_defaults.as_slice()),
     ] {
         let mut reg = disc_library::settings_registry::SettingsRegistry::new();
         for bad in cases {
@@ -1205,7 +1219,7 @@ fn saved_operation_defaults_validated_identically_across_cli_mcp_and_dotted_sett
     let cli_c = cli_ok(
         &data,
         &[
-            "--smart-crop",
+            "--frame-crop",
             "detect",
             &json!({"source": letterbox.display().to_string()}).to_string(),
         ],
@@ -1223,17 +1237,17 @@ fn saved_operation_defaults_validated_identically_across_cli_mcp_and_dotted_sett
 
     server.ok(
         "settings_set",
-        json!({"key": "smart_crop", "value": r#"{"min_bar":10}"#}),
+        json!({"key": "frame_crop", "value": r#"{"min_bar":10}"#}),
     );
     let hidden_c = server.ok(
-        "smart_crop",
+        "frame_crop",
         json!({"action": "detect", "source": letterbox.display().to_string()}),
     );
     assert_eq!(hidden_c["kind"], "none");
 
     // Explicit request fields still outrank saved operation defaults.
     let override_c = server.ok(
-        "smart_crop",
+        "frame_crop",
         json!({"action": "detect", "source": letterbox.display().to_string(), "min_bar": 2}),
     );
     assert_eq!(override_c["kind"], "letterbox");
@@ -1362,7 +1376,7 @@ fn strict_refusal_of_invalid_inputs_duplicate_cli_flags_and_corrupt_sources() {
         json!({"action": "apply", "source": letterbox.display().to_string(), "output": out_mp4.display().to_string(), "video_bitrate_kbps": null}),
         json!({"action": "apply", "source": letterbox.display().to_string(), "output": out_mp4.display().to_string(), "video_bitrate_kbps": 0}),
     ] {
-        assert_all_refused("smart_crop", "--smart-crop", payload);
+        assert_all_refused("frame_crop", "--frame-crop", payload);
     }
 
     // Duplicate CLI flags must fail cleanly with exit 1.
@@ -1373,21 +1387,21 @@ fn strict_refusal_of_invalid_inputs_duplicate_cli_flags_and_corrupt_sources() {
     let layout_str = layout.display().to_string();
     let letterbox_str = letterbox.display().to_string();
     let duplicated = format!(r#"{{"source":{},"min_bar":1,"min_bar":2}}"#, json!(letterbox));
-    cli_fail(&data, &["--smart-crop", "detect", &duplicated]);
-    cli_fail(&data, &["--smart-crop", &duplicated]);
-    server.fails("smart_crop", json!({"input": duplicated}));
+    cli_fail(&data, &["--frame-crop", "detect", &duplicated]);
+    cli_fail(&data, &["--frame-crop", &duplicated]);
+    server.fails("frame_crop", json!({"input": duplicated}));
     for bad_cli in [
         vec!["--overlay-removal", "--overlay-removal", valid_overlay_json.as_str()],
         vec!["--overlay-removal", "detect", dup_overlay_action.as_str()],
         vec!["--overlay-removal", "detect", "detect", valid_overlay_json.as_str()],
         vec!["--overlay-removal", "", valid_overlay_json.as_str()],
         vec!["--overlay-removal", "   ", valid_overlay_json.as_str()],
-        vec!["--smart-crop", "--smart-crop", valid_crop_json.as_str()],
-        vec!["--smart-crop", "detect", dup_crop_action.as_str()],
-        vec!["--smart-crop", "detect", "detect", valid_crop_json.as_str()],
-        vec!["--smart-crop", "--layout", layout_str.as_str(), "--layout", layout_str.as_str()],
-        vec!["--smart-crop", letterbox_str.as_str(), letterbox_str.as_str()],
-        vec!["--smart-crop"],
+        vec!["--frame-crop", "--frame-crop", valid_crop_json.as_str()],
+        vec!["--frame-crop", "detect", dup_crop_action.as_str()],
+        vec!["--frame-crop", "detect", "detect", valid_crop_json.as_str()],
+        vec!["--frame-crop", "--layout", layout_str.as_str(), "--layout", layout_str.as_str()],
+        vec!["--frame-crop", letterbox_str.as_str(), letterbox_str.as_str()],
+        vec!["--frame-crop"],
         vec!["--overlay-detect", letterbox_str.as_str(), "--overlay-detect", letterbox_str.as_str()],
         vec!["--settings-set", "crop.min_bar=2", "--settings-set", "crop.min_bar=4"],
     ] {
@@ -1422,7 +1436,7 @@ fn strict_refusal_of_invalid_inputs_duplicate_cli_flags_and_corrupt_sources() {
         json!({"action": "layout", "layout": dir.path().join("missing-layout.json").display().to_string()}),
         json!({"action": "layout", "layout": corrupt_layout.display().to_string()}),
     ] {
-        assert_all_refused("smart_crop", "--smart-crop", payload);
+        assert_all_refused("frame_crop", "--frame-crop", payload);
     }
 }
 
@@ -1463,7 +1477,7 @@ fn operations_widget_declares_both_operations_with_canonical_digest() {
     assert!(overlay_fields.contains(&"profile:choice:screen_capture|tape_restoration"));
     assert!(overlay_fields.contains(&"video_bitrate_kbps:uint"));
 
-    let crop = &controls["smart_crop"];
+    let crop = &controls["frame_crop"];
     let crop_actions: Vec<&str> = crop["actions"]
         .as_array()
         .expect("smart_crop actions declared")
@@ -1624,7 +1638,7 @@ fn h264_compressed_video_zero_false_positives_and_clean_logo_inpainting_e2e() {
         cli_ok(
             &data,
             &[
-                "--smart-crop",
+                "--frame-crop",
                 "apply",
                 &json!({
                     "source": src.display().to_string(),
@@ -1729,7 +1743,7 @@ fn h264_compressed_video_zero_false_positives_and_clean_logo_inpainting_e2e() {
         cli_ok(
             &data,
             &[
-                "--smart-crop",
+                "--frame-crop",
                 "apply",
                 &json!({
                     "source": src.display().to_string(),
@@ -2055,7 +2069,7 @@ fn inspect_mkv_sound_tracks(path: &Path) -> (Vec<(u64, String, String)>, Vec<usi
 }
 
 #[test]
-fn multi_track_audio_preserved_across_mp4_mov_and_mkv_for_overlay_and_smart_crop_e2e() {
+fn multi_track_audio_preserved_across_mp4_mov_and_mkv_for_overlay_and_frame_crop_e2e() {
     let dir = ScratchDir::new("multi-track-e2e");
     let data = dir.path().join("data");
     fs::create_dir_all(&data).unwrap();
@@ -2158,7 +2172,7 @@ fn multi_track_audio_preserved_across_mp4_mov_and_mkv_for_overlay_and_smart_crop
             let crop_rep = cli_ok(
                 &data,
                 &[
-                    "--smart-crop",
+                    "--frame-crop",
                     "apply",
                     &json!({
                         "source": src_path.display().to_string(),
@@ -2169,7 +2183,7 @@ fn multi_track_audio_preserved_across_mp4_mov_and_mkv_for_overlay_and_smart_crop
             );
             assert_eq!(crop_rep["width"], 128);
             assert_eq!(crop_rep["height"], 72);
-            verify_two_tracks(&crop_out, out_ext, &format!("CLI smart_crop {src_ext}->{out_ext}"));
+            verify_two_tracks(&crop_out, out_ext, &format!("CLI frame_crop {src_ext}->{out_ext}"));
 
             // MCP overlay_removal remove
             let ov_out = dir.path().join(format!("e2e_overlay_{src_ext}_{out_ext}.{out_ext}"));
@@ -2189,6 +2203,684 @@ fn multi_track_audio_preserved_across_mp4_mov_and_mkv_for_overlay_and_smart_crop
                 ov_rep["regions"]
             );
             verify_two_tracks(&ov_out, out_ext, &format!("MCP overlay_removal {src_ext}->{out_ext}"));
+            if out_ext == "mp4" {
+                for (label, path) in [("frame_crop", &crop_out), ("overlay_removal", &ov_out)] {
+                    let sync = disc_library::media_pipeline::audio_sync::analyze_mp4_sync(path)
+                        .unwrap_or_else(|e| panic!("{label} {src_ext}->mp4 sync probe failed: {e}"));
+                    assert_eq!(sync.audio_tracks.len(), 2);
+                    for track in &sync.audio_tracks {
+                        assert!(
+                            track.delta_vs_video_ms.abs() <= 60,
+                            "{label} {src_ext}->mp4 track {} duration drift too large: {} ms (video={} ms, audio={} ms)",
+                            track.track_index,
+                            track.delta_vs_video_ms,
+                            sync.video_duration_ms,
+                            track.effective_end_ms
+                        );
+                    }
+                }
+            }
         }
     }
+}
+
+#[test]
+fn frame_crop_handles_black_leader_mixed_aspect_and_refuses_all_black_apply() {
+    let dir = ScratchDir::new("temporal-crop-safety");
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    // 1. Video with 3 all-black opening frames followed by 7 visible letterboxed frames (64x48, 8px bars).
+    let mut leader_ppms = Vec::new();
+    for f in 0..10usize {
+        let mut rgb = vec![0u8; 64 * 48 * 3];
+        if f >= 3 {
+            for y in 8..40usize {
+                for x in 0..64usize {
+                    let i = (y * 64 + x) * 3;
+                    rgb[i] = (100 + (x * 2 + f * 7) % 120) as u8;
+                    rgb[i + 1] = (120 + (y * 3 + f * 5) % 100) as u8;
+                    rgb[i + 2] = 160;
+                }
+            }
+        }
+        let p = dir.path().join(format!("leader-{f}.ppm"));
+        write_ppm(&p, 64, 48, &rgb);
+        leader_ppms.push(p);
+    }
+    let leader_mp4 = dir.path().join("black_leader.mp4");
+    cli_ok(
+        &data,
+        &[
+            "--overlay-removal",
+            "remove",
+            &json!({
+                "frames": frame_strings(&leader_ppms),
+                "output": leader_mp4.display().to_string(),
+                "min_region_area": 100_000,
+                "video_bitrate_kbps": 3000,
+            })
+            .to_string(),
+        ],
+    );
+
+    let det = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "detect",
+            &json!({ "source": leader_mp4.display().to_string() }).to_string(),
+        ],
+    );
+    assert_eq!(det["all_black"], false, "{det}");
+    assert_eq!(det["ambiguous"], false, "{det}");
+    assert_eq!(det["black_frames"], 3, "{det}");
+    assert_eq!(det["informative_frames"], 7, "{det}");
+    assert_eq!(det["borders"]["top"], 8, "{det}");
+    assert_eq!(det["borders"]["bottom"], 8, "{det}");
+    assert_eq!(det["crop_width"], 64, "{det}");
+    assert_eq!(det["crop_height"], 32, "{det}");
+    assert!(det["confidence"].as_f64().unwrap() >= 0.75, "{det}");
+
+    let leader_cropped = dir.path().join("leader_cropped.mp4");
+    let applied = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "apply",
+            &json!({
+                "source": leader_mp4.display().to_string(),
+                "output": leader_cropped.display().to_string(),
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(applied["width"], 64);
+    assert_eq!(applied["height"], 32);
+
+    // 2. All-black clip: detect reports non-destructive full frame + ambiguous,
+    //    apply refuses without accepted_crop, and accepts explicit reviewed accepted_crop.
+    let mut black_ppms = Vec::new();
+    for f in 0..4usize {
+        let p = dir.path().join(format!("black-{f}.ppm"));
+        write_ppm(&p, 64, 48, &vec![0u8; 64 * 48 * 3]);
+        black_ppms.push(p);
+    }
+    let black_mp4 = dir.path().join("all_black.mp4");
+    cli_ok(
+        &data,
+        &[
+            "--overlay-removal",
+            "remove",
+            &json!({
+                "frames": frame_strings(&black_ppms),
+                "output": black_mp4.display().to_string(),
+                "min_region_area": 100_000,
+                "video_bitrate_kbps": 1500,
+            })
+            .to_string(),
+        ],
+    );
+    let black_det = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "detect",
+            &json!({ "source": black_mp4.display().to_string() }).to_string(),
+        ],
+    );
+    assert_eq!(black_det["all_black"], true, "{black_det}");
+    assert_eq!(black_det["ambiguous"], true, "{black_det}");
+    assert_eq!(black_det["confidence"], 0.0, "{black_det}");
+    assert_eq!(black_det["cropped"], false, "{black_det}");
+    assert_eq!(black_det["crop_width"], 64, "{black_det}");
+    assert_eq!(black_det["crop_height"], 48, "{black_det}");
+
+    let refused_black = dir.path().join("refused_black.mp4");
+    let err = cli_fail(
+        &data,
+        &[
+            "--frame-crop",
+            "apply",
+            &json!({
+                "source": black_mp4.display().to_string(),
+                "output": refused_black.display().to_string(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(err.contains("accepted_crop") || err.contains("black"), "{err}");
+    assert!(!refused_black.exists());
+
+    let reviewed_black = dir.path().join("reviewed_black.mp4");
+    let ok_black = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "apply",
+            &json!({
+                "source": black_mp4.display().to_string(),
+                "output": reviewed_black.display().to_string(),
+                "accepted_crop": "0,8,64,32",
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(ok_black["width"], 64);
+    assert_eq!(ok_black["height"], 32);
+
+    // 3. Mixed-aspect clip (first half letterboxed 8px, second half full-frame):
+    //    must preserve full frame without cropping the taller scene.
+    let mut mixed_ppms = Vec::new();
+    for f in 0..8usize {
+        let mut rgb = vec![0u8; 64 * 48 * 3];
+        let (y0, y1) = if f < 4 { (8, 40) } else { (0, 48) };
+        for y in y0..y1 {
+            for x in 0..64usize {
+                let i = (y * 64 + x) * 3;
+                rgb[i] = 140;
+                rgb[i + 1] = 130;
+                rgb[i + 2] = 150;
+            }
+        }
+        let p = dir.path().join(format!("mixed-{f}.ppm"));
+        write_ppm(&p, 64, 48, &rgb);
+        mixed_ppms.push(p);
+    }
+    let mixed_mp4 = dir.path().join("mixed_aspect.mp4");
+    cli_ok(
+        &data,
+        &[
+            "--overlay-removal",
+            "remove",
+            &json!({
+                "frames": frame_strings(&mixed_ppms),
+                "output": mixed_mp4.display().to_string(),
+                "min_region_area": 100_000,
+                "ticker_min_rows": 100,
+                "intermittent_min_frames": 100,
+                "video_bitrate_kbps": 3000,
+            })
+            .to_string(),
+        ],
+    );
+    let mixed_det = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "detect",
+            &json!({ "source": mixed_mp4.display().to_string() }).to_string(),
+        ],
+    );
+    assert_eq!(mixed_det["mixed_aspect"], true, "{mixed_det}");
+    assert_eq!(mixed_det["cropped"], false, "{mixed_det}");
+    assert_eq!(mixed_det["crop_height"], 48, "{mixed_det}");
+}
+
+#[test]
+fn fps_override_synchronizes_or_refuses_audio_bearing_media_and_verifies_av_duration() {
+    let dir = ScratchDir::new("fps-audio-sync");
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    // Build a 10-frame 25 fps (400 ms) 2-track audio-bearing MP4.
+    let mut ppms = Vec::new();
+    for f in 0..10usize {
+        let mut rgb = vec![0u8; 64 * 48 * 3];
+        for y in 8..40usize {
+            for x in 0..64usize {
+                let i = (y * 64 + x) * 3;
+                rgb[i] = (80 + (x + f * 9) % 140) as u8;
+                rgb[i + 1] = (120 + (y + f * 5) % 100) as u8;
+                rgb[i + 2] = 150;
+            }
+        }
+        let p = dir.path().join(format!("sync-{f}.ppm"));
+        write_ppm(&p, 64, 48, &rgb);
+        ppms.push(p);
+    }
+    let video_only = dir.path().join("v_only.mkv");
+    cli_ok(
+        &data,
+        &[
+            "--overlay-removal",
+            "remove",
+            &json!({
+                "frames": frame_strings(&ppms),
+                "fps": 25,
+                "output": video_only.display().to_string(),
+                "min_region_area": 100_000,
+                "video_bitrate_kbps": 2500,
+            })
+            .to_string(),
+        ],
+    );
+    let seed_mkv = dir.path().join("seed_25fps.mkv");
+    build_two_track_mkv_from_video_mkv(&video_only, &seed_mkv);
+    let src_25_mp4 = dir.path().join("src_25fps.mp4");
+    cli_ok(
+        &data,
+        &[
+            "--overlay-removal",
+            "remove",
+            &json!({
+                "source": seed_mkv.display().to_string(),
+                "output": src_25_mp4.display().to_string(),
+                "min_region_area": 100_000,
+                "video_bitrate_kbps": 2500,
+            })
+            .to_string(),
+        ],
+    );
+    let base_sync = disc_library::media_pipeline::audio_sync::analyze_mp4_sync(&src_25_mp4).unwrap();
+    assert_eq!(base_sync.video_frames, 10);
+    assert_eq!(base_sync.video_duration_ms, 400);
+
+    // 1. Default conform_cfr at fps=50: doubles frame count to 20, preserves 400 ms duration and audio sync!
+    let conform_out = dir.path().join("conform_50fps.mp4");
+    let conform_rep = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "apply",
+            &json!({
+                "source": src_25_mp4.display().to_string(),
+                "output": conform_out.display().to_string(),
+                "fps": 50,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(conform_rep["fps_sync"], "conform_cfr");
+    assert_eq!(conform_rep["export"]["output_frames"], 20);
+    assert_eq!(conform_rep["video_duration_ms"], 400);
+    let conform_sync = disc_library::media_pipeline::audio_sync::analyze_mp4_sync(&conform_out).unwrap();
+    assert_eq!(conform_sync.video_frames, 20);
+    assert_eq!(conform_sync.video_duration_ms, 400);
+    for track in &conform_sync.audio_tracks {
+        assert!(
+            track.delta_vs_video_ms.abs() <= 60,
+            "conform_cfr track {} drifted: {} ms",
+            track.track_index,
+            track.delta_vs_video_ms
+        );
+    }
+
+    // 2. Explicit retime_audio at fps=50: keeps 10 frames (200 ms) AND retimes BOTH audio tracks to ~200 ms!
+    let retime_out = dir.path().join("retime_50fps.mp4");
+    let retime_rep = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "apply",
+            &json!({
+                "source": src_25_mp4.display().to_string(),
+                "output": retime_out.display().to_string(),
+                "fps": 50,
+                "fps_sync": "retime_audio",
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(retime_rep["fps_sync"], "retime_audio");
+    assert_eq!(retime_rep["export"]["output_frames"], 10);
+    assert_eq!(retime_rep["video_duration_ms"], 200);
+    let retime_sync = disc_library::media_pipeline::audio_sync::analyze_mp4_sync(&retime_out).unwrap();
+    assert_eq!(retime_sync.video_frames, 10);
+    assert_eq!(retime_sync.video_duration_ms, 200);
+    assert_eq!(retime_sync.audio_tracks.len(), 2);
+    for track in &retime_sync.audio_tracks {
+        assert!(
+            track.delta_vs_video_ms.abs() <= 60,
+            "retime_audio track {} did not match 200ms video: audio={} ms, delta={} ms",
+            track.track_index,
+            track.effective_end_ms,
+            track.delta_vs_video_ms
+        );
+    }
+
+    // 3. Strict mode refuses conflicting fps override on audio-bearing media with zero bytes written.
+    let strict_out = dir.path().join("strict_50fps.mp4");
+    let err = cli_fail(
+        &data,
+        &[
+            "--overlay-removal",
+            "remove",
+            &json!({
+                "source": src_25_mp4.display().to_string(),
+                "output": strict_out.display().to_string(),
+                "fps": 50,
+                "fps_sync": "strict",
+            })
+            .to_string(),
+        ],
+    );
+    assert!(err.contains("fps"), "{err}");
+    assert!(!strict_out.exists());
+
+    // 4. Explicit audio_sync_offset_ms shifts audio timing cleanly (+100 ms delay).
+    let offset_out = dir.path().join("offset_100ms.mp4");
+    let offset_rep = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "apply",
+            &json!({
+                "source": src_25_mp4.display().to_string(),
+                "output": offset_out.display().to_string(),
+                "audio_sync_offset_ms": 100,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(offset_rep["audio_sync_offset_ms"], 100);
+    let offset_sync = disc_library::media_pipeline::audio_sync::analyze_mp4_sync(&offset_out).unwrap();
+    assert!(
+        offset_sync.audio_tracks[0].effective_end_ms >= base_sync.audio_tracks[0].effective_end_ms + 75,
+        "positive +100ms offset must lengthen track: base={} ms, shifted={} ms",
+        base_sync.audio_tracks[0].effective_end_ms,
+        offset_sync.audio_tracks[0].effective_end_ms
+    );
+}
+
+#[test]
+fn overlay_work_caps_and_r16_memory_budget_modes_enforced() {
+    let dir = ScratchDir::new("work-caps-and-r16");
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let frames = write_logo_clip(dir.path());
+    let list = frame_strings(&frames);
+    let letterbox = bar_picture(dir.path(), "budget.ppm", 8, 8, 0, 0);
+
+    // 1. Bounded upper limits on ring_margin, inpaint_radius, and inpaint_iterations are refused everywhere.
+    for pair in [
+        "overlay.ring_margin=65",
+        "overlay.inpaint_radius=33",
+        "overlay.inpaint_iterations=257",
+    ] {
+        cli_fail(&data, &["--settings-set", pair]);
+    }
+    for payload in [
+        json!({"action": "detect", "frames": list, "ring_margin": 65}),
+        json!({"action": "detect", "frames": list, "inpaint_radius": 33}),
+        json!({"action": "detect", "frames": list, "inpaint_iterations": 257}),
+    ] {
+        cli_fail(&data, &["--overlay-removal", &payload.to_string()]);
+    }
+
+    // 2. Under Standard mode with a tight ceiling, oversized working sets are refused truthfully.
+    cli_ok(&data, &["--settings-set", "memory_budget.mode=standard"]);
+    cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=4096"]);
+    let blocked_out = dir.path().join("blocked.mp4");
+    let err_ov = cli_fail(
+        &data,
+        &[
+            "--overlay-removal",
+            "remove",
+            &json!({"frames": list, "output": blocked_out.display().to_string()}).to_string(),
+        ],
+    );
+    assert!(err_ov.contains("memory budget") || err_ov.contains("ceiling"), "{err_ov}");
+    assert!(!blocked_out.exists());
+
+    let err_crop = cli_fail(
+        &data,
+        &[
+            "--frame-crop",
+            "apply",
+            &json!({"source": letterbox.display().to_string(), "output": blocked_out.display().to_string()}).to_string(),
+        ],
+    );
+    assert!(err_crop.contains("memory budget") || err_crop.contains("ceiling"), "{err_crop}");
+    assert!(!blocked_out.exists());
+
+    // 3. Under YOLO mode (--yolo), software memory budget ceiling is lifted and operations succeed cleanly.
+    let yolo_out = dir.path().join("yolo_crop.mp4");
+    let yolo_rep = cli_ok(
+        &data,
+        &[
+            "--yolo",
+            "--frame-crop",
+            "apply",
+            &json!({
+                "source": letterbox.display().to_string(),
+                "output": yolo_out.display().to_string(),
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(yolo_rep["execution"]["resource_mode"], "yolo");
+    assert!(yolo_rep["execution"]["memory_ceiling_bytes"].is_null());
+    assert!(yolo_out.is_file());
+}
+
+#[test]
+fn ingest_ready_codecs_rate_control_and_export_profiles_e2e() {
+    let dir = ScratchDir::new("ingest-export-matrix");
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let frames = write_logo_clip(dir.path());
+    let list = frame_strings(&frames);
+
+    // Build a 2-track audio-bearing MOV source so audio codecs can be tested too.
+    let v_only = dir.path().join("v_only.mkv");
+    cli_ok(
+        &data,
+        &[
+            "--overlay-removal",
+            "remove",
+            &json!({
+                "frames": list,
+                "output": v_only.display().to_string(),
+                "min_region_area": 100_000,
+                "video_bitrate_kbps": 3000,
+            })
+            .to_string(),
+        ],
+    );
+    let seed = dir.path().join("seed_audio.mkv");
+    build_two_track_mkv_from_video_mkv(&v_only, &seed);
+
+    // 1. VBR 2-pass with explicit target and max bitrate.
+    let vbr2 = dir.path().join("vbr2.mp4");
+    let r_vbr2 = cli_ok(
+        &data,
+        &[
+            "--overlay-removal",
+            "remove",
+            &json!({
+                "source": seed.display().to_string(),
+                "output": vbr2.display().to_string(),
+                "rate_control": "vbr_2pass",
+                "video_bitrate_kbps": 2000,
+                "video_max_bitrate_kbps": 3200,
+                "video_profile": "high",
+                "cfr": true,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(r_vbr2["export"]["rate_control"], "vbr_2pass");
+    assert_eq!(r_vbr2["export"]["passes"], 2);
+    assert_eq!(r_vbr2["export"]["video_bitrate_kbps"], 2000);
+    assert_eq!(r_vbr2["export"]["video_max_bitrate_kbps"], 3200);
+    assert_eq!(r_vbr2["export"]["cfr"], true);
+    assert_mp4_or_mov(&vbr2, b"isom");
+
+    // Max bitrate lower than target bitrate is refused cleanly.
+    let bad_max = dir.path().join("bad_max.mp4");
+    cli_fail(
+        &data,
+        &[
+            "--overlay-removal",
+            "remove",
+            &json!({
+                "source": seed.display().to_string(),
+                "output": bad_max.display().to_string(),
+                "rate_control": "vbr_1pass",
+                "video_bitrate_kbps": 5000,
+                "video_max_bitrate_kbps": 2000,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(!bad_max.exists());
+
+    // 2. Edit-ready all-intra H.264 mezzanine + 24-bit PCM audio in MOV.
+    let mez_mov = dir.path().join("mezzanine.mov");
+    let r_mez = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "apply",
+            &json!({
+                "source": seed.display().to_string(),
+                "output": mez_mov.display().to_string(),
+                "export_profile": "edit_mezzanine",
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(r_mez["export"]["video_codec"], "h264_intra");
+    assert_eq!(r_mez["export"]["all_intra"], true);
+    assert_eq!(r_mez["export"]["keyframe_count"], r_mez["export"]["output_frames"]);
+    assert_eq!(r_mez["export"]["audio_codec"], "pcm_s24le");
+    assert_mp4_or_mov(&mez_mov, b"qt  ");
+    let mez_bytes = fs::read(&mez_mov).unwrap();
+    assert!(mez_bytes.windows(4).any(|w| w == b"in24"), "MOV must carry 24-bit PCM in24 atom");
+
+    // 3. Edit-ready all-intra HEVC lossless PCM-CU mezzanine in MP4, MOV, and MKV.
+    let hevc_mp4 = dir.path().join("archival.mp4");
+    let r_hevc = cli_ok(
+        &data,
+        &[
+            "--frame-crop",
+            "apply",
+            &json!({
+                "source": seed.display().to_string(),
+                "output": hevc_mp4.display().to_string(),
+                "video_codec": "hevc_intra",
+                "audio_codec": "aac",
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(r_hevc["export"]["video_codec"], "hevc_intra");
+    assert_eq!(r_hevc["export"]["all_intra"], true);
+    let hevc_bytes = fs::read(&hevc_mp4).unwrap();
+    assert!(hevc_bytes.windows(4).any(|w| w == b"hvc1"), "MP4 must carry hvc1 entry");
+    assert!(hevc_bytes.windows(4).any(|w| w == b"hvcC"), "MP4 must carry hvcC config");
+
+    // HEVC intra + 16-bit PCM in MKV.
+    let hevc_mkv = dir.path().join("archival.mkv");
+    let r_mkv = cli_ok(
+        &data,
+        &[
+            "--overlay-removal",
+            "remove",
+            &json!({
+                "source": seed.display().to_string(),
+                "output": hevc_mkv.display().to_string(),
+                "video_codec": "hevc_intra",
+                "audio_codec": "pcm_s16le",
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(r_mkv["export"]["video_codec"], "hevc_intra");
+    assert_eq!(r_mkv["export"]["audio_codec"], "pcm_s16le");
+    let mkv_bytes = fs::read(&hevc_mkv).unwrap();
+    assert!(mkv_bytes.windows(16).any(|w| w == b"V_MPEGH/ISO/HEVC"));
+    assert!(mkv_bytes.windows(13).any(|w| w == b"A_PCM/INT/LIT"));
+
+    // PCM audio in MP4 is refused cleanly.
+    let bad_pcm_mp4 = dir.path().join("bad_pcm.mp4");
+    cli_fail(
+        &data,
+        &[
+            "--frame-crop",
+            "apply",
+            &json!({
+                "source": seed.display().to_string(),
+                "output": bad_pcm_mp4.display().to_string(),
+                "audio_codec": "pcm_s24le",
+            })
+            .to_string(),
+        ],
+    );
+    assert!(!bad_pcm_mp4.exists());
+
+    // 4. CBR, CQP, and CRF rate control modes all produce valid MP4 outputs.
+    for (rc, extra) in [
+        ("cbr", json!({"video_bitrate_kbps": 3000})),
+        ("cqp", json!({"qp_crf": 20})),
+        ("crf", json!({"qp_crf": 22, "video_max_bitrate_kbps": 4000})),
+    ] {
+        let out = dir.path().join(format!("rc_{rc}.mp4"));
+        let mut req = json!({
+            "source": seed.display().to_string(),
+            "output": out.display().to_string(),
+            "rate_control": rc,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        let rep = cli_ok(&data, &["--frame-crop", "apply", &req.to_string()]);
+        assert_eq!(rep["export"]["rate_control"], rc);
+        assert_mp4_or_mov(&out, b"isom");
+    }
+}
+
+#[test]
+fn legacy_studio_json_migrates_to_frame_crop_and_scoped_failures_stay_isolated() {
+    let dir = ScratchDir::new("r15-migration-isolation");
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    let letterbox = bar_picture(dir.path(), "mig.ppm", 8, 8, 0, 0);
+
+    // Persisted legacy studio.json with obsolete key migrates cleanly to frame_crop on read
+    // and never writes the obsolete key back.
+    let legacy_path = data.join("studio.json");
+    fs::write(
+        &legacy_path,
+        json!({
+            "capture_mode": "advanced",
+            "overrides": {
+                "smart_crop": r#"{"min_bar":10}"#
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let migrated = disc_library::settings_registry::SettingsRegistry::load_file(&legacy_path)
+        .expect("legacy studio.json must migrate cleanly");
+    assert_eq!(migrated.get_text("frame_crop").unwrap(), r#"{"min_bar":10}"#);
+    assert!(!migrated.to_json_string().contains("smart_crop"));
+
+    // Artifact-free ordinary execution followed by scoped failure leaves unrelated workflows healthy.
+    let server = Harness::start(&data);
+    let tools = server.tools();
+    assert!(tools.iter().any(|t| t["name"] == "frame_crop"));
+    assert!(!tools.iter().any(|t| t["name"] == "smart_crop"));
+
+    let ordinary = server.ok(
+        "frame_crop",
+        json!({"action": "detect", "source": letterbox.display().to_string(), "min_bar": 2}),
+    );
+    assert_eq!(ordinary["kind"], "letterbox");
+
+    // Legitimate scoped failure must stay local.
+    server.fails(
+        "frame_crop",
+        json!({"action": "apply", "source": letterbox.display().to_string(), "output": dir.path().join("bad.avi").display().to_string()}),
+    );
+
+    // Unrelated workflow (memory_budget) and subsequent frame_crop stay 100% healthy.
+    let budget = server.ok("memory_budget", json!({"action": "status"}));
+    assert!(budget.get("mode").is_some(), "{budget}");
+    let after = server.ok(
+        "frame_crop",
+        json!({"action": "detect", "source": letterbox.display().to_string(), "min_bar": 2}),
+    );
+    assert_eq!(after["kind"], "letterbox");
 }

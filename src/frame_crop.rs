@@ -619,45 +619,162 @@ impl Crop {
     }
 }
 
-/// The bars of one picture, measured deterministically.
-///
-/// A line counts as a bar line when its mean luma is at or below the
-/// setting and its luma spread is no wider than the setting allows. The
-/// bars are the runs of bar lines that reach the four edges. A bar shorter
-/// than the minimum does not count, and a bar wider than the largest share
-/// is cut down to that share. Every bar is then aligned down to an even
-/// count, so every cropped side stays on the even grid, and a picture with
-/// an odd size leaves an odd content row or column that the crop drops as
-/// well. The same picture always measures the same.
-pub fn detect(frame: &Frame<'_>, settings: &Settings) -> Crop {
+/// The maximum number of frames temporally sampled across a clip during
+/// multi-frame bar detection.
+pub const MAX_TEMPORAL_SAMPLES: usize = 64;
+
+/// A single-frame measurement paired with its black-frame and luma summary.
+#[derive(Clone, Debug, PartialEq)]
+struct FrameMeasure {
+    index: usize,
+    crop: Crop,
+    is_black: bool,
+    mean_luma: f64,
+}
+
+/// The full-frame, zero-border crop for a picture of `(width, height)`.
+fn full_frame_crop(width: u32, height: u32) -> Crop {
+    Crop {
+        borders: Borders::default(),
+        content: CaptureBounds {
+            x: 0,
+            y: 0,
+            width: width & !1,
+            height: height & !1,
+        },
+    }
+}
+
+/// Measure one picture, returning its borders, whether the whole picture is
+/// black or flat dark without a verifiable picture boundary, and its mean luma.
+fn measure_frame(index: usize, frame: &Frame<'_>, settings: &Settings) -> FrameMeasure {
     let width = frame.width();
     let height = frame.height();
-    let row_black = |y: u32| -> bool {
-        let (sum, spread) = frame.row_stats(y);
-        sum <= u64::from(settings.black_luma) * u64::from(width)
-            && u64::from(spread) <= u64::from(settings.black_spread)
-    };
-    let column_black = |x: u32| -> bool {
+    let col_is_black = |x: u32| -> bool {
         let (sum, spread) = frame.column_stats(x);
         sum <= u64::from(settings.black_luma) * u64::from(height)
             && u64::from(spread) <= u64::from(settings.black_spread)
     };
-    let mut top = 0;
-    while top < height && row_black(top) {
+
+    let pixels = (width as usize).saturating_mul(height as usize);
+    let (row_flags, col_flags, sum_luma, peak_luma) = if pixels >= 65_536 {
+        let topology = crate::media_pipeline::compute::ComputeTopology::discover(
+            crate::media_pipeline::active_memory_policy(),
+            false,
+        );
+        let row_indices: Vec<u32> = (0..height).collect();
+        let (row_info, _) = crate::media_pipeline::compute::parallel_map(
+            &topology,
+            "frame_crop_rows",
+            &row_indices,
+            |&y| {
+                let start = y as usize * width as usize;
+                let line = &frame.luma[start..start + width as usize];
+                let mut sum = 0u64;
+                let mut min = u8::MAX;
+                let mut max = 0u8;
+                for &value in line {
+                    sum += u64::from(value);
+                    if value < min {
+                        min = value;
+                    }
+                    if value > max {
+                        max = value;
+                    }
+                }
+                let spread = u16::from(max) - u16::from(min);
+                let black = sum <= u64::from(settings.black_luma) * u64::from(width)
+                    && u64::from(spread) <= u64::from(settings.black_spread);
+                (black, sum, max)
+            },
+        );
+        let col_indices: Vec<u32> = (0..width).collect();
+        let (col_flags, _) = crate::media_pipeline::compute::parallel_map(
+            &topology,
+            "frame_crop_cols",
+            &col_indices,
+            |&x| col_is_black(x),
+        );
+        let mut row_flags = Vec::with_capacity(height as usize);
+        let mut sum_luma = 0u64;
+        let mut peak_luma = 0u8;
+        for (black, sum, max) in row_info {
+            row_flags.push(black);
+            sum_luma += sum;
+            peak_luma = peak_luma.max(max);
+        }
+        (row_flags, col_flags, sum_luma, peak_luma)
+    } else {
+        let mut row_flags = Vec::with_capacity(height as usize);
+        let mut sum_luma = 0u64;
+        let mut peak_luma = 0u8;
+        for y in 0..height {
+            let start = y as usize * width as usize;
+            let line = &frame.luma[start..start + width as usize];
+            let mut sum = 0u64;
+            let mut min = u8::MAX;
+            let mut max = 0u8;
+            for &value in line {
+                sum += u64::from(value);
+                if value < min {
+                    min = value;
+                }
+                if value > max {
+                    max = value;
+                }
+            }
+            let spread = u16::from(max) - u16::from(min);
+            let black = sum <= u64::from(settings.black_luma) * u64::from(width)
+                && u64::from(spread) <= u64::from(settings.black_spread);
+            row_flags.push(black);
+            sum_luma += sum;
+            peak_luma = peak_luma.max(max);
+        }
+        let col_flags: Vec<bool> = (0..width).map(col_is_black).collect();
+        (row_flags, col_flags, sum_luma, peak_luma)
+    };
+
+    let mean_luma = if pixels > 0 {
+        sum_luma as f64 / pixels as f64
+    } else {
+        0.0
+    };
+    let mut top = 0u32;
+    while top < height && row_flags[top as usize] {
         top += 1;
     }
-    let mut bottom = 0;
-    while bottom < height && row_black(height - 1 - bottom) {
+    let mut bottom = 0u32;
+    while bottom < height && row_flags[(height - 1 - bottom) as usize] {
         bottom += 1;
     }
-    let mut left = 0;
-    while left < width && column_black(left) {
+    let mut left = 0u32;
+    while left < width && col_flags[left as usize] {
         left += 1;
     }
-    let mut right = 0;
-    while right < width && column_black(width - 1 - right) {
+    let mut right = 0u32;
+    while right < width && col_flags[(width - 1 - right) as usize] {
         right += 1;
     }
+
+    // An all-black or flat dark picture carries no visible content boundary.
+    // Treating it as four 45% bars would destroy nearly the whole picture.
+    let dark_ceiling = settings.black_luma.saturating_add(settings.black_spread);
+    let is_black = top >= height
+        || bottom >= height
+        || left >= width
+        || right >= width
+        || top.saturating_add(bottom) >= height
+        || left.saturating_add(right) >= width
+        || peak_luma <= dark_ceiling;
+    if is_black {
+        return FrameMeasure {
+            index,
+            crop: full_frame_crop(width, height),
+            is_black: true,
+            mean_luma,
+        };
+    }
+
     let row_cap = u64::from(height) * u64::from(settings.max_bar_percent) / 100;
     let column_cap = u64::from(width) * u64::from(settings.max_bar_percent) / 100;
     let bar = |count: u32, cap: u64| -> u32 {
@@ -674,15 +791,375 @@ pub fn detect(frame: &Frame<'_>, settings: &Settings) -> Crop {
     };
     let content_width = width.saturating_sub(borders.left + borders.right) & !1;
     let content_height = height.saturating_sub(borders.top + borders.bottom) & !1;
-    Crop {
-        borders,
-        content: CaptureBounds {
-            x: borders.left as i32,
-            y: borders.top as i32,
-            width: content_width,
-            height: content_height,
-        },
+    let crop = if content_width == 0 || content_height == 0 {
+        full_frame_crop(width, height)
+    } else {
+        Crop {
+            borders,
+            content: CaptureBounds {
+                x: borders.left as i32,
+                y: borders.top as i32,
+                width: content_width,
+                height: content_height,
+            },
+        }
+    };
+    FrameMeasure {
+        index,
+        crop,
+        is_black: false,
+        mean_luma,
     }
+}
+
+/// The bars of one picture, measured deterministically.
+///
+/// A line counts as a bar line when its mean luma is at or below the
+/// setting and its luma spread is no wider than the setting allows. The
+/// bars are the runs of bar lines that reach the four edges. An all-black
+/// picture carries no verifiable boundary and returns the full picture with
+/// zero bars instead of collapsing to the bar-share ceiling. A bar shorter
+/// than the minimum does not count, and a bar wider than the largest share
+/// is cut down to that share. Every bar is then aligned down to an even
+/// count, so every cropped side stays on the even grid, and a picture with
+/// an odd size leaves an odd content row or column that the crop drops as
+/// well. The same picture always measures the same.
+pub fn detect(frame: &Frame<'_>, settings: &Settings) -> Crop {
+    measure_frame(0, frame, settings).crop
+}
+
+/// Whether one picture is all black or flat dark without a verifiable picture
+/// boundary under `settings`.
+pub fn is_frame_black(frame: &Frame<'_>, settings: &Settings) -> bool {
+    measure_frame(0, frame, settings).is_black
+}
+
+/// Temporal clip measurement: the conservative union crop across visible
+/// scenes, paired with sampling counts, scene segmentation, and confidence.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClipCrop {
+    /// Measured content rectangle preserving active picture across scenes.
+    pub crop: Crop,
+    /// Total frames in the source clip.
+    pub total_frames: usize,
+    /// Number of frames temporally sampled across the clip.
+    pub sampled_frames: usize,
+    /// Number of sampled frames with visible non-black picture content.
+    pub informative_frames: usize,
+    /// Number of sampled frames excluded as all-black or dark fades.
+    pub black_frames: usize,
+    /// Distinct scene segments observed across sampled informative frames.
+    pub scene_count: usize,
+    /// Cross-frame and cross-scene border agreement confidence in `[0.0, 1.0]`.
+    pub confidence: f64,
+    /// True when informative scenes disagree on aspect borders by at least 8 px.
+    pub mixed_aspect: bool,
+    /// True when no sampled frame carried visible non-black picture content.
+    pub all_black: bool,
+    /// True when automatic cropping must not proceed without an explicit
+    /// reviewed `accepted_crop`.
+    pub ambiguous: bool,
+    /// Source frame index of the clearest informative frame for advisor review.
+    pub representative_frame: usize,
+    /// CPU worker count used during parallel frame scanning.
+    pub workers_used: usize,
+}
+
+impl ClipCrop {
+    /// Summary metadata serialized into CLI, MCP, and panel responses.
+    pub fn to_summary_value(&self) -> V {
+        json!({
+            "sampled_frames": self.sampled_frames,
+            "informative_frames": self.informative_frames,
+            "black_frames": self.black_frames,
+            "scene_count": self.scene_count,
+            "confidence": (self.confidence * 10_000.0).round() / 10_000.0,
+            "mixed_aspect": self.mixed_aspect,
+            "all_black": self.all_black,
+            "ambiguous": self.ambiguous,
+            "representative_frame": self.representative_frame,
+        })
+    }
+}
+
+/// Choose up to `max_samples` evenly spaced frame indices across a clip of
+/// `total_frames`, always covering both ends when `total_frames >= 2`.
+pub fn sample_frame_indices(total_frames: usize, max_samples: usize) -> Vec<usize> {
+    if total_frames == 0 || max_samples == 0 {
+        return Vec::new();
+    }
+    if total_frames <= max_samples {
+        return (0..total_frames).collect();
+    }
+    if max_samples == 1 {
+        return vec![0];
+    }
+    let last = total_frames - 1;
+    let span = max_samples - 1;
+    let mut out = Vec::with_capacity(max_samples);
+    for step in 0..max_samples {
+        let idx = (step * last) / span;
+        if out.last().copied() != Some(idx) {
+            out.push(idx);
+        }
+    }
+    out
+}
+
+fn max_border_diff(a: Borders, b: Borders) -> u32 {
+    a.top
+        .abs_diff(b.top)
+        .max(a.bottom.abs_diff(b.bottom))
+        .max(a.left.abs_diff(b.left))
+        .max(a.right.abs_diff(b.right))
+}
+
+fn aggregate_clip_measures(
+    width: u32,
+    height: u32,
+    total_frames: usize,
+    measures: &[FrameMeasure],
+    workers_used: usize,
+    settings: &Settings,
+) -> ClipCrop {
+    let sampled_frames = measures.len();
+    let informative: Vec<&FrameMeasure> = measures.iter().filter(|m| !m.is_black).collect();
+    let informative_frames = informative.len();
+    let black_frames = sampled_frames.saturating_sub(informative_frames);
+
+    if informative.is_empty() {
+        return ClipCrop {
+            crop: full_frame_crop(width, height),
+            total_frames,
+            sampled_frames,
+            informative_frames: 0,
+            black_frames,
+            scene_count: 0,
+            confidence: 0.0,
+            mixed_aspect: false,
+            all_black: true,
+            ambiguous: true,
+            representative_frame: 0,
+            workers_used,
+        };
+    }
+
+    let mut scene_count = 1usize;
+    for pair in informative.windows(2) {
+        let prev = pair[0];
+        let curr = pair[1];
+        if (curr.mean_luma - prev.mean_luma).abs() > 24.0
+            || max_border_diff(prev.crop.borders, curr.crop.borders) >= 8
+        {
+            scene_count += 1;
+        }
+    }
+
+    let min_side = |extract: fn(&Borders) -> u32| -> u32 {
+        let raw = informative
+            .iter()
+            .map(|m| extract(&m.crop.borders))
+            .min()
+            .unwrap_or(0)
+            & !1;
+        if raw < settings.min_bar {
+            0
+        } else {
+            raw
+        }
+    };
+    let max_side = |extract: fn(&Borders) -> u32| -> u32 {
+        informative
+            .iter()
+            .map(|m| extract(&m.crop.borders))
+            .max()
+            .unwrap_or(0)
+    };
+
+    let borders = Borders {
+        top: min_side(|b| b.top),
+        bottom: min_side(|b| b.bottom),
+        left: min_side(|b| b.left),
+        right: min_side(|b| b.right),
+    };
+    let max_spread = max_side(|b| b.top)
+        .saturating_sub(borders.top)
+        .max(max_side(|b| b.bottom).saturating_sub(borders.bottom))
+        .max(max_side(|b| b.left).saturating_sub(borders.left))
+        .max(max_side(|b| b.right).saturating_sub(borders.right));
+    let mixed_aspect = max_spread >= 8;
+
+    let content_width = width.saturating_sub(borders.left + borders.right) & !1;
+    let content_height = height.saturating_sub(borders.top + borders.bottom) & !1;
+    let crop = if content_width == 0 || content_height == 0 {
+        full_frame_crop(width, height)
+    } else {
+        Crop {
+            borders,
+            content: CaptureBounds {
+                x: borders.left as i32,
+                y: borders.top as i32,
+                width: content_width,
+                height: content_height,
+            },
+        }
+    };
+
+    let agree_count = informative
+        .iter()
+        .filter(|m| max_border_diff(m.crop.borders, borders) <= 2)
+        .count();
+    let agreement = agree_count as f64 / informative_frames as f64;
+    let informative_ratio = informative_frames as f64 / sampled_frames.max(1) as f64;
+
+    let (confidence, ambiguous) = if total_frames == 1 {
+        (1.0, false)
+    } else {
+        let mut score = agreement * (0.75 + 0.25 * informative_ratio);
+        if mixed_aspect {
+            score *= 0.65;
+        }
+        if informative_frames == 1 && sampled_frames >= 4 {
+            score = score.min(0.45);
+        }
+        let confidence = score.clamp(0.0, 1.0);
+        let has_crop = borders.top > 0 || borders.bottom > 0 || borders.left > 0 || borders.right > 0;
+        let ambiguous = confidence < 0.50 || (mixed_aspect && has_crop && agreement < 0.70);
+        (confidence, ambiguous)
+    };
+
+    let representative_frame = informative
+        .iter()
+        .filter(|m| max_border_diff(m.crop.borders, borders) <= 2)
+        .max_by(|a, b| {
+            a.mean_luma
+                .partial_cmp(&b.mean_luma)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.index.cmp(&a.index))
+        })
+        .or_else(|| {
+            informative.iter().max_by(|a, b| {
+                a.mean_luma
+                    .partial_cmp(&b.mean_luma)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.index.cmp(&a.index))
+            })
+        })
+        .map(|m| m.index)
+        .unwrap_or(0);
+
+    ClipCrop {
+        crop,
+        total_frames,
+        sampled_frames,
+        informative_frames,
+        black_frames,
+        scene_count,
+        confidence,
+        mixed_aspect,
+        all_black: false,
+        ambiguous,
+        representative_frame,
+        workers_used,
+    }
+}
+
+/// Measure bars across a sequence of luma frames with temporal sampling,
+/// bounded multicore scanning, black-leader rejection, and scene-aware
+/// confidence.
+pub fn detect_clip(frames: &[Frame<'_>], settings: &Settings) -> R<ClipCrop> {
+    let first = frames
+        .first()
+        .ok_or_else(|| "The clip carries no pictures".to_owned())?;
+    let (width, height) = (first.width(), first.height());
+    for frame in frames.iter().skip(1) {
+        if frame.width() != width || frame.height() != height {
+            return Err("Pictures in the clip disagree on size".to_owned());
+        }
+    }
+    let indices = sample_frame_indices(frames.len(), MAX_TEMPORAL_SAMPLES);
+    let topology = crate::media_pipeline::compute::ComputeTopology::discover(
+        crate::media_pipeline::active_memory_policy(),
+        false,
+    );
+    let (measures, receipt) = crate::media_pipeline::compute::parallel_map(
+        &topology,
+        "frame_crop_detect",
+        &indices,
+        |&idx| measure_frame(idx, &frames[idx], settings),
+    );
+    Ok(aggregate_clip_measures(
+        width,
+        height,
+        frames.len(),
+        &measures,
+        receipt.threads,
+        settings,
+    ))
+}
+
+/// Measure bars across packed RGB24 frames without materializing luma planes
+/// for unsampled frames. Only the temporally sampled subset is converted and
+/// scanned in parallel across CPU cores.
+pub fn detect_clip_rgb(
+    rgb_frames: &[Vec<u8>],
+    width: u32,
+    height: u32,
+    settings: &Settings,
+) -> R<ClipCrop> {
+    if rgb_frames.is_empty() {
+        return Err("The clip carries no pictures".to_owned());
+    }
+    if width == 0 || height == 0 {
+        return Err("The picture has no size".to_owned());
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| "Picture dimensions overflow".to_owned())?;
+    let indices = sample_frame_indices(rgb_frames.len(), MAX_TEMPORAL_SAMPLES);
+    for &idx in &indices {
+        if rgb_frames[idx].len() != expected {
+            return Err("A source picture has an invalid RGB24 length".to_owned());
+        }
+    }
+    let topology = crate::media_pipeline::compute::ComputeTopology::discover(
+        crate::media_pipeline::active_memory_policy(),
+        false,
+    );
+    let (measures, receipt) = crate::media_pipeline::compute::parallel_map(
+        &topology,
+        "frame_crop_detect_rgb",
+        &indices,
+        |&idx| {
+            let rgb = &rgb_frames[idx];
+            let luma: Vec<u8> = rgb
+                .chunks_exact(3)
+                .map(|pixel| {
+                    let y = (77 * u32::from(pixel[0])
+                        + 150 * u32::from(pixel[1])
+                        + 29 * u32::from(pixel[2])
+                        + 128)
+                        >> 8;
+                    y.min(255) as u8
+                })
+                .collect();
+            let view = Frame {
+                width,
+                height,
+                luma: &luma,
+            };
+            measure_frame(idx, &view, settings)
+        },
+    );
+    Ok(aggregate_clip_measures(
+        width,
+        height,
+        rgb_frames.len(),
+        &measures,
+        receipt.threads,
+        settings,
+    ))
 }
 
 /// The measured facts a peer may refine. The settings travel with the
@@ -962,18 +1439,18 @@ fn data_url(frame: &Frame<'_>) -> String {
     format!("data:image/png;base64,{}", B64.encode(&png))
 }
 
-/// The framing the product executes for one picture.
-///
-/// The measurement is the baseline and always complete. When a peer is
-/// configured it may tighten the crop inside the engine's bounds; when no
-/// peer is configured, or none answers, the measured crop stands and the
-/// answer says so.
-pub fn frame(frame: &Frame<'_>, settings: &Settings) -> VerifiedProposal<Crop> {
-    let crop = detect(frame, settings);
+/// The framing the product executes for one picture against an already-measured
+/// clip baseline, so peer refinement uses the temporal clip crop rather than a
+/// single transient frame.
+pub fn frame_with_baseline(
+    frame: &Frame<'_>,
+    baseline_crop: Crop,
+    settings: &Settings,
+) -> VerifiedProposal<Crop> {
     let mut facts = FramingFacts {
         width: frame.width(),
         height: frame.height(),
-        crop: crop.clone(),
+        crop: baseline_crop,
         settings: settings.clone(),
         picture: None,
     };
@@ -990,6 +1467,17 @@ pub fn frame(frame: &Frame<'_>, settings: &Settings) -> VerifiedProposal<Crop> {
     facts.picture = Some(data_url(frame));
     let ai = AiRouter::new(&registry, transport.as_ref());
     FramingAdvisor::refine_with_ai(&facts, baseline, &ai)
+}
+
+/// The framing the product executes for one picture.
+///
+/// The measurement is the baseline and always complete. When a peer is
+/// configured it may tighten the crop inside the engine's bounds; when no
+/// peer is configured, or none answers, the measured crop stands and the
+/// answer says so.
+pub fn frame(frame: &Frame<'_>, settings: &Settings) -> VerifiedProposal<Crop> {
+    let crop = detect(frame, settings);
+    frame_with_baseline(frame, crop, settings)
 }
 
 /// A desktop layout read from a file.
@@ -1175,13 +1663,13 @@ fn energy_report(layout: &DisplayLayout, path: &Path) -> V {
 
 /// The command line entry for the framing pass.
 ///
-/// `--smart-crop <source>` measures the first picture of a source, frames
+/// `--frame-crop <source>` temporally samples pictures of a source, frames
 /// it and answers with one JSON object that carries the measurement, the
 /// crop in force and the record of where it came from.
-/// `--smart-crop --layout <path>` measures a desktop layout file and
+/// `--frame-crop --layout <path>` measures a desktop layout file and
 /// answers with the capture bounds and the display under a point.
 pub fn cli(a: &[String]) -> Option<String> {
-    if a.get(1).map(|s| s.as_str()) != Some("--smart-crop") {
+    if a.get(1).map(|s| s.as_str()) != Some("--frame-crop") {
         return None;
     }
     if a.get(2).map(|s| s.as_str()) == Some("--layout") {
@@ -1194,34 +1682,76 @@ pub fn cli(a: &[String]) -> Option<String> {
         Some(path) if !path.trim().is_empty() && !path.starts_with("--") => PathBuf::from(path),
         _ => return Some(json!({"error": "Name a source"}).to_string()),
     };
-    let pictures = pictures_of(&path, 1);
-    let fallback;
-    let view = match pictures.as_ref().ok().and_then(|frames| frames.first()) {
-        Some(picture) => Frame::of_picture(picture),
-        None => match crate::engine_cli::crop_source_luma(&path) {
-            Ok((width, height, samples)) => {
-                fallback = samples;
-                Frame::new(width, height, &fallback)
-            }
-            Err(fault) => return Some(json!({"error": fault}).to_string()),
-        },
-    };
-    let view = match view {
-        Ok(view) => view,
-        Err(fault) => return Some(json!({"error": fault}).to_string()),
-    };
     let settings = match crate::engine_cli::crop_defaults() {
         Ok(settings) => settings,
         Err(fault) => return Some(json!({"error": fault}).to_string()),
     };
-    let measured = detect(&view, &settings);
-    let proposal = frame(&view, &settings);
+    let pictures = pictures_of(&path, MAX_TEMPORAL_SAMPLES);
+    let fallback_planes: Vec<Vec<u8>>;
+    let (width, height, clip_crop, representative_luma) =
+        if let Some(pics) = pictures.as_ref().ok().filter(|p| !p.is_empty()) {
+            let views: R<Vec<Frame<'_>>> = pics.iter().map(Frame::of_picture).collect();
+            let views = match views {
+                Ok(v) => v,
+                Err(fault) => return Some(json!({"error": fault}).to_string()),
+            };
+            let measured = match detect_clip(&views, &settings) {
+                Ok(m) => m,
+                Err(fault) => return Some(json!({"error": fault}).to_string()),
+            };
+            let rep = measured.representative_frame.min(pics.len() - 1);
+            (pics[0].width, pics[0].height, measured, pics[rep].luma.clone())
+        } else {
+            match crate::engine_cli::crop_source_sampled_luma(&path, MAX_TEMPORAL_SAMPLES) {
+                Ok((width, height, planes)) => {
+                    fallback_planes = planes;
+                    let views: R<Vec<Frame<'_>>> = fallback_planes
+                        .iter()
+                        .map(|plane| Frame::new(width, height, plane))
+                        .collect();
+                    let views = match views {
+                        Ok(v) => v,
+                        Err(fault) => return Some(json!({"error": fault}).to_string()),
+                    };
+                    let measured = match detect_clip(&views, &settings) {
+                        Ok(m) => m,
+                        Err(fault) => return Some(json!({"error": fault}).to_string()),
+                    };
+                    let rep = measured
+                        .representative_frame
+                        .min(fallback_planes.len().saturating_sub(1));
+                    (width, height, measured, fallback_planes[rep].clone())
+                }
+                Err(fault) => return Some(json!({"error": fault}).to_string()),
+            }
+        };
+    let rep_view = match Frame::new(width, height, &representative_luma) {
+        Ok(view) => view,
+        Err(fault) => return Some(json!({"error": fault}).to_string()),
+    };
+    let measured = clip_crop.crop.clone();
+    let proposal = if clip_crop.all_black {
+        keep(
+            measured.clone(),
+            "Source frames are all black; skipping advisor refinement".to_owned(),
+        )
+    } else {
+        frame_with_baseline(&rep_view, measured.clone(), &settings)
+    };
     Some(
         json!({
             "label": label_of(&path),
-            "size": [view.width(), view.height()],
+            "size": [width, height],
             "measured": measured.to_value(),
             "crop": proposal.proposal.to_value(),
+            "confidence": (clip_crop.confidence * 10_000.0).round() / 10_000.0,
+            "sampled_frames": clip_crop.sampled_frames,
+            "informative_frames": clip_crop.informative_frames,
+            "black_frames": clip_crop.black_frames,
+            "scene_count": clip_crop.scene_count,
+            "mixed_aspect": clip_crop.mixed_aspect,
+            "all_black": clip_crop.all_black,
+            "ambiguous": clip_crop.ambiguous,
             "source": match proposal.source {
                 DecisionSource::Deterministic => "deterministic",
                 DecisionSource::Refined => "refined",
@@ -1601,9 +2131,88 @@ mod tests {
         let luma = solid(0);
         let frame = frame_of(&luma);
         let crop = detect(&frame, &Settings::default());
-        assert_eq!(crop.borders.top, 216);
-        assert_eq!(crop.borders.bottom, 216);
-        assert_eq!(crop.content.height, 48);
+        assert_eq!(crop.kind(), CropKind::None);
+        assert_eq!(crop.borders.top, 0);
+        assert_eq!(crop.borders.bottom, 0);
+        assert_eq!(crop.borders.left, 0);
+        assert_eq!(crop.borders.right, 0);
+        assert_eq!(
+            crop.content,
+            CaptureBounds {
+                x: 0,
+                y: 0,
+                width: WIDTH,
+                height: HEIGHT
+            }
+        );
+        assert!(is_frame_black(&frame, &Settings::default()));
+    }
+
+    #[test]
+    fn black_leader_and_fade_do_not_corrupt_temporal_clip_crop() {
+        let black = solid(0);
+        let dark_fade = solid(18);
+        let letterbox = framed(48, 48, 0, 0);
+        let planes = vec![
+            black.clone(),
+            black.clone(),
+            dark_fade,
+            letterbox.clone(),
+            letterbox.clone(),
+            letterbox.clone(),
+            letterbox.clone(),
+            letterbox,
+        ];
+        let views: Vec<Frame<'_>> = planes.iter().map(|p| frame_of(p)).collect();
+        let clip = detect_clip(&views, &Settings::default()).unwrap();
+        assert!(!clip.all_black);
+        assert!(!clip.ambiguous);
+        assert!(!clip.mixed_aspect);
+        assert_eq!(clip.black_frames, 3);
+        assert_eq!(clip.informative_frames, 5);
+        assert!(clip.confidence >= 0.75, "confidence={}", clip.confidence);
+        assert_eq!(clip.crop.borders.top, 48);
+        assert_eq!(clip.crop.borders.bottom, 48);
+        assert_eq!(clip.crop.content.height, 384);
+        assert!(clip.representative_frame >= 3);
+    }
+
+    #[test]
+    fn mixed_aspect_scenes_preserve_full_union_and_flag_mixed_aspect() {
+        let scope = framed(80, 80, 0, 0);
+        let full = solid(140);
+        let planes = vec![
+            scope.clone(),
+            scope.clone(),
+            scope,
+            full.clone(),
+            full.clone(),
+            full,
+        ];
+        let views: Vec<Frame<'_>> = planes.iter().map(|p| frame_of(p)).collect();
+        let clip = detect_clip(&views, &Settings::default()).unwrap();
+        assert!(!clip.all_black);
+        assert!(clip.mixed_aspect);
+        assert!(clip.scene_count >= 2);
+        assert_eq!(clip.crop.borders.top, 0);
+        assert_eq!(clip.crop.borders.bottom, 0);
+        assert_eq!(clip.crop.content.height, HEIGHT);
+    }
+
+    #[test]
+    fn all_black_clip_is_ambiguous_and_non_destructive() {
+        let black = solid(0);
+        let planes = vec![black.clone(), black.clone(), black.clone(), black];
+        let views: Vec<Frame<'_>> = planes.iter().map(|p| frame_of(p)).collect();
+        let clip = detect_clip(&views, &Settings::default()).unwrap();
+        assert!(clip.all_black);
+        assert!(clip.ambiguous);
+        assert_eq!(clip.confidence, 0.0);
+        assert_eq!(clip.informative_frames, 0);
+        assert_eq!(clip.black_frames, 4);
+        assert_eq!(clip.crop.borders, Borders::default());
+        assert_eq!(clip.crop.content.width, WIDTH);
+        assert_eq!(clip.crop.content.height, HEIGHT);
     }
 
     #[test]
@@ -2083,7 +2692,7 @@ mod tests {
     impl DataDir {
         fn fresh(name: &str) -> Self {
             let path =
-                std::env::temp_dir().join(format!("smart-crop-{}-{name}", std::process::id()));
+                std::env::temp_dir().join(format!("frame-crop-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).unwrap();
             let saved = std::env::var_os("DISC_LIBRARY_DATA");
@@ -2149,7 +2758,7 @@ mod tests {
 
     #[test]
     fn the_command_line_names_a_source() {
-        let answer = cli(&["disc-library".to_owned(), "--smart-crop".to_owned()]).unwrap();
+        let answer = cli(&["disc-library".to_owned(), "--frame-crop".to_owned()]).unwrap();
         assert_eq!(serde_json::from_str::<V>(&answer).unwrap()["error"], "Name a source");
         assert_eq!(cli(&["disc-library".to_owned(), "--scene-qc".to_owned()]), None);
         assert_eq!(cli(&["disc-library".to_owned()]), None);
@@ -2159,7 +2768,7 @@ mod tests {
     #[test]
     fn the_command_line_reads_a_missing_source() {
         let answer =
-            cli(&["disc-library".to_owned(), "--smart-crop".to_owned(), "/no/such/source.m2v".to_owned()])
+            cli(&["disc-library".to_owned(), "--frame-crop".to_owned(), "/no/such/source.m2v".to_owned()])
                 .unwrap();
         let value = serde_json::from_str::<V>(&answer).unwrap();
         assert!(value["error"].as_str().is_some());
@@ -2168,14 +2777,14 @@ mod tests {
     #[test]
     fn the_command_line_names_a_layout() {
         let answer =
-            cli(&["disc-library".to_owned(), "--smart-crop".to_owned(), "--layout".to_owned()])
+            cli(&["disc-library".to_owned(), "--frame-crop".to_owned(), "--layout".to_owned()])
                 .unwrap();
         assert_eq!(serde_json::from_str::<V>(&answer).unwrap()["error"], "Name a layout");
     }
 
     #[test]
     fn the_command_line_reports_a_layout() {
-        let path = std::env::temp_dir().join(format!("smart-crop-{}-layout.json", std::process::id()));
+        let path = std::env::temp_dir().join(format!("frame-crop-{}-layout.json", std::process::id()));
         fs::write(
             &path,
             json!({
@@ -2192,7 +2801,7 @@ mod tests {
         .unwrap();
         let answer = cli(&[
             "disc-library".to_owned(),
-            "--smart-crop".to_owned(),
+            "--frame-crop".to_owned(),
             "--layout".to_owned(),
             path.display().to_string(),
         ])
@@ -2211,7 +2820,7 @@ mod tests {
 
     #[test]
     fn the_command_line_reports_a_physical_layout_without_a_hole() {
-        let path = std::env::temp_dir().join(format!("smart-crop-{}-physical.json", std::process::id()));
+        let path = std::env::temp_dir().join(format!("frame-crop-{}-physical.json", std::process::id()));
         fs::write(
             &path,
             json!({
@@ -2227,7 +2836,7 @@ mod tests {
         .unwrap();
         let answer = cli(&[
             "disc-library".to_owned(),
-            "--smart-crop".to_owned(),
+            "--frame-crop".to_owned(),
             "--layout".to_owned(),
             path.display().to_string(),
         ])
@@ -2247,11 +2856,11 @@ mod tests {
 
     #[test]
     fn the_command_line_reports_a_broken_layout() {
-        let path = std::env::temp_dir().join(format!("smart-crop-{}-broken.json", std::process::id()));
+        let path = std::env::temp_dir().join(format!("frame-crop-{}-broken.json", std::process::id()));
         fs::write(&path, "{ not json").unwrap();
         let answer = cli(&[
             "disc-library".to_owned(),
-            "--smart-crop".to_owned(),
+            "--frame-crop".to_owned(),
             "--layout".to_owned(),
             path.display().to_string(),
         ])
@@ -2269,7 +2878,7 @@ mod tests {
         // The module is one file, so the scan list is the file itself.
         // The test module is cut off first: it names the very needles it
         // looks for, and those names are test text, not product code.
-        let source = include_str!("smart_crop.rs");
+        let source = include_str!("frame_crop.rs");
         let product = source.split("#[cfg(test)]").next().unwrap();
         for needle in [
             "Command",
@@ -2285,11 +2894,8 @@ mod tests {
 
     #[test]
     fn product_text_carries_no_hype_naming_tokens() {
-        let source = include_str!("smart_crop.rs");
+        let source = include_str!("frame_crop.rs");
         let product = source.split("#[cfg(test)]").next().unwrap().to_lowercase();
-        // The command entry keeps the module's own name in its flag; the
-        // flag is the entry word, not a second naming of the product.
-        let product = product.replace("--smart-crop", "");
         for token in [
             "native",
             "sota",
@@ -2311,7 +2917,7 @@ mod tests {
 
     #[test]
     fn product_names_carry_no_version_labels() {
-        let source = include_str!("smart_crop.rs");
+        let source = include_str!("frame_crop.rs");
         let product = source.split("#[cfg(test)]").next().unwrap();
         for word in product.split(|c: char| !c.is_ascii_alphanumeric()) {
             let low = word.to_ascii_lowercase();

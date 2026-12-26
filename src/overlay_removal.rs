@@ -43,6 +43,111 @@ type R<T> = Result<T, String>;
 /// The marker a pixel carries when no overlay region claims it.
 pub const NO_REGION: u32 = u32::MAX;
 
+/// Maximum accepted mask-closing radius in pixels.
+pub const MAX_DILATE_RADIUS: usize = 64;
+/// Maximum accepted surrounding-ring width in pixels.
+pub const MAX_RING_MARGIN: usize = 64;
+/// Maximum accepted edge-aware diffusion neighborhood radius in pixels.
+pub const MAX_INPAINT_RADIUS: usize = 32;
+/// Maximum accepted diffusion sweeps per reconstructed frame.
+pub const MAX_INPAINT_ITERATIONS: usize = 256;
+
+/// Caller-supplied deterministic range-parallel executor so this module
+/// remains standalone while production callers schedule pixel/frame chunks
+/// across the bounded multicore CPU pool.
+pub trait ParallelExec: Sync {
+    /// Partition `0..total` into contiguous deterministic ranges (each at
+    /// least `min_chunk` items when possible), run `f(start, end)` across
+    /// workers, and return results in ascending range order.
+    fn map_ranges<T, F>(&self, total: usize, min_chunk: usize, f: F) -> Vec<T>
+    where
+        T: Send,
+        F: Fn(usize, usize) -> T + Sync;
+}
+
+/// Deterministic serial fallback executor used by single-call library APIs.
+pub struct SerialExec;
+
+impl ParallelExec for SerialExec {
+    fn map_ranges<T, F>(&self, total: usize, _min_chunk: usize, f: F) -> Vec<T>
+    where
+        T: Send,
+        F: Fn(usize, usize) -> T + Sync,
+    {
+        if total == 0 {
+            Vec::new()
+        } else {
+            vec![f(0, total)]
+        }
+    }
+}
+
+/// Fallible zero/fill allocation so OOM returns a truthful error instead of
+/// aborting the process.
+fn try_vec_filled<T: Clone>(len: usize, value: T, label: &str) -> R<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| format!("overlay_removal: memory allocation failed for {label} ({len} items)"))?;
+    out.resize(len, value);
+    Ok(out)
+}
+
+/// Fallible empty capacity reservation.
+fn try_vec_capacity<T>(cap: usize, label: &str) -> R<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(cap)
+        .map_err(|_| format!("overlay_removal: memory allocation failed for {label} ({cap} items)"))?;
+    Ok(out)
+}
+
+/// Integer BT.601 luma of one packed RGB24 triple.
+#[inline]
+fn rgb_pixel_luma(rgb: &[u8], pixel_index: usize) -> u8 {
+    let i = pixel_index * 3;
+    let y = (77 * u32::from(rgb[i]) + 150 * u32::from(rgb[i + 1]) + 29 * u32::from(rgb[i + 2]) + 128)
+        >> 8;
+    y.min(255) as u8
+}
+
+/// Borrowed sequence of single-channel luma samples across frames, either from
+/// explicit `LumaFrame` planes or read directly on the fly from packed RGB24
+/// frames without duplicating a full luma clip in memory.
+#[derive(Clone, Copy)]
+enum FrameSource<'a> {
+    Luma(&'a [LumaFrame]),
+    Rgb {
+        frames: &'a [Vec<u8>],
+        width: usize,
+        height: usize,
+    },
+}
+
+impl<'a> FrameSource<'a> {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Luma(frames) => frames.len(),
+            Self::Rgb { frames, .. } => frames.len(),
+        }
+    }
+
+    #[inline]
+    fn dims(&self) -> (usize, usize) {
+        match self {
+            Self::Luma(frames) => (frames[0].width, frames[0].height),
+            Self::Rgb { width, height, .. } => (*width, *height),
+        }
+    }
+
+    #[inline]
+    fn luma_at(&self, frame_idx: usize, pixel_idx: usize) -> u8 {
+        match self {
+            Self::Luma(frames) => frames[frame_idx].samples[pixel_idx],
+            Self::Rgb { frames, .. } => rgb_pixel_luma(&frames[frame_idx], pixel_idx),
+        }
+    }
+}
+
 /// A decoded picture reduced to its 8-bit luma plane. The detection runs on
 /// luma alone; a caller that carries chroma runs the same mask and the same
 /// reconstruction over each plane it holds.
@@ -369,8 +474,8 @@ impl Settings {
         refuse("ring_noise_floor", !(self.ring_noise_floor.is_finite() && self.ring_noise_floor >= 0.0))?;
         refuse("min_region_area", self.min_region_area < 1)?;
         refuse("max_region_fraction", !(self.max_region_fraction.is_finite() && self.max_region_fraction > 0.0 && self.max_region_fraction <= 1.0))?;
-        refuse("dilate_radius", self.dilate_radius > 64)?;
-        refuse("ring_margin", self.ring_margin < 1)?;
+        refuse("dilate_radius", self.dilate_radius > MAX_DILATE_RADIUS)?;
+        refuse("ring_margin", self.ring_margin < 1 || self.ring_margin > MAX_RING_MARGIN)?;
         refuse("corner_margin_fraction", !(self.corner_margin_fraction.is_finite() && self.corner_margin_fraction > 0.0 && self.corner_margin_fraction < 1.0))?;
         refuse("ticker_activity", !(self.ticker_activity.is_finite() && self.ticker_activity >= 0.0))?;
         refuse("ticker_min_rows", self.ticker_min_rows < 1)?;
@@ -379,8 +484,8 @@ impl Settings {
         refuse("intermittent_band", !(self.intermittent_band.is_finite() && self.intermittent_band >= 0.5))?;
         refuse("intermittent_min_frames", self.intermittent_min_frames < 2)?;
         refuse("temporal_half_life", !(self.temporal_half_life.is_finite() && self.temporal_half_life > 0.0))?;
-        refuse("inpaint_radius", self.inpaint_radius < 1)?;
-        refuse("inpaint_iterations", self.inpaint_iterations < 1)?;
+        refuse("inpaint_radius", self.inpaint_radius < 1 || self.inpaint_radius > MAX_INPAINT_RADIUS)?;
+        refuse("inpaint_iterations", self.inpaint_iterations < 1 || self.inpaint_iterations > MAX_INPAINT_ITERATIONS)?;
         refuse("inpaint_conductance", !(self.inpaint_conductance.is_finite() && self.inpaint_conductance > 0.0))?;
         refuse("inpaint_epsilon", !(self.inpaint_epsilon.is_finite() && self.inpaint_epsilon > 0.0))?;
         Ok(())
@@ -395,26 +500,37 @@ struct TemporalStats {
     std: Vec<f64>,
 }
 
-fn temporal_stats(frames: &[LumaFrame]) -> TemporalStats {
-    let width = frames[0].width;
-    let height = frames[0].height;
+fn temporal_stats_source(source: FrameSource<'_>, exec: &impl ParallelExec) -> R<TemporalStats> {
+    let (width, height) = source.dims();
     let count = width.saturating_mul(height);
-    let mut mean = vec![0.0f64; count];
-    let mut m2 = vec![0.0f64; count];
-    for (index, frame) in frames.iter().enumerate() {
-        let n = (index + 1) as f64;
-        for p in 0..count {
-            let v = frame.samples[p] as f64;
-            let d = v - mean[p];
-            mean[p] += d / n;
-            m2[p] += d * (v - mean[p]);
+    let frames_total = source.len();
+    let inv_n = 1.0 / frames_total.max(1) as f64;
+    let chunks = exec.map_ranges(count, 4096, |start, end| -> R<(Vec<f64>, Vec<f64>)> {
+        let len = end - start;
+        let mut mean = try_vec_filled(len, 0.0f64, "temporal mean")?;
+        let mut m2 = try_vec_filled(len, 0.0f64, "temporal variance")?;
+        for frame_idx in 0..frames_total {
+            let n = (frame_idx + 1) as f64;
+            for offset in 0..len {
+                let v = source.luma_at(frame_idx, start + offset) as f64;
+                let d = v - mean[offset];
+                mean[offset] += d / n;
+                m2[offset] += d * (v - mean[offset]);
+            }
         }
+        for v in &mut m2 {
+            *v = (v.max(0.0) * inv_n).sqrt();
+        }
+        Ok((mean, m2))
+    });
+    let mut mean = try_vec_capacity(count, "temporal mean assembly")?;
+    let mut std = try_vec_capacity(count, "temporal std assembly")?;
+    for chunk in chunks {
+        let (cm, cs) = chunk?;
+        mean.extend_from_slice(&cm);
+        std.extend_from_slice(&cs);
     }
-    let std = m2
-        .iter()
-        .map(|v| (v.max(0.0) / frames.len() as f64).sqrt())
-        .collect();
-    TemporalStats { mean, std }
+    Ok(TemporalStats { mean, std })
 }
 
 /// A quantile `q` in `[0.0, 1.0]` of a slice, by sorting a copy.
@@ -435,7 +551,7 @@ fn quantile_of(values: &[f64], q: f64) -> f64 {
 /// Genuine static overlays maintain crisp graphic contrast across frames,
 /// whereas level-set contours of smooth background surfaces do not.
 fn persistent_boundary_contrast(
-    frames: &[LumaFrame],
+    source: FrameSource<'_>,
     mask: &[bool],
     candidate: &[bool],
     width: usize,
@@ -493,12 +609,13 @@ fn persistent_boundary_contrast(
     if pairs.is_empty() {
         return 0.0;
     }
-    let mut per_frame = Vec::with_capacity(frames.len());
+    let frames_total = source.len();
+    let mut per_frame = Vec::with_capacity(frames_total);
     let mut diffs = Vec::with_capacity(pairs.len());
-    for frame in frames {
+    for frame_idx in 0..frames_total {
         diffs.clear();
         for &(pin, q) in &pairs {
-            diffs.push((frame.samples[pin] as f64 - frame.samples[q] as f64).abs());
+            diffs.push((source.luma_at(frame_idx, pin) as f64 - source.luma_at(frame_idx, q) as f64).abs());
         }
         diffs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let half = diffs.len() / 2;
@@ -865,15 +982,88 @@ fn edge_band(
 /// overlays - and an earlier pass keeps the pixels it claimed, so a pixel
 /// always belongs to the first region that covered it.
 pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
+    detect_with_exec(frames, settings, &SerialExec)
+}
+
+/// Detects the overlays a luma clip carries using a caller-supplied bounded
+/// multicore executor.
+pub fn detect_with_exec(
+    frames: &[LumaFrame],
+    settings: &Settings,
+    exec: &impl ParallelExec,
+) -> R<OverlayClip> {
     settings.validate()?;
-    let (width, height) = check_frames(frames, 2, "the overlay detection")?;
-    let count = width.saturating_mul(height);
-    let frames_total = frames.len();
-    let stats = temporal_stats(frames);
+    let _ = check_frames(frames, 2, "the overlay detection")?;
+    detect_source(FrameSource::Luma(frames), settings, exec)
+}
+
+/// Detects the overlays a packed RGB24 clip carries directly without
+/// duplicating a full luma plane per frame, using a caller-supplied bounded
+/// multicore executor.
+pub fn detect_rgb_with_exec(
+    rgb_frames: &[Vec<u8>],
+    width: usize,
+    height: usize,
+    settings: &Settings,
+    exec: &impl ParallelExec,
+) -> R<OverlayClip> {
+    settings.validate()?;
+    if rgb_frames.len() < 2 {
+        return Err(format!(
+            "overlay_removal: the overlay detection needs at least 2 frames, got {}",
+            rgb_frames.len()
+        ));
+    }
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "overlay_removal: a frame must carry at least one pixel, got {}x{}",
+            width, height
+        ));
+    }
+    let expected = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| "overlay_removal: frame dimensions overflow".to_string())?;
+    for frame in rgb_frames {
+        if frame.len() != expected {
+            return Err(format!(
+                "overlay_removal: an RGB24 frame carries {} bytes, the {}x{} geometry needs {}",
+                frame.len(),
+                width,
+                height,
+                expected
+            ));
+        }
+    }
+    detect_source(
+        FrameSource::Rgb {
+            frames: rgb_frames,
+            width,
+            height,
+        },
+        settings,
+        exec,
+    )
+}
+
+fn detect_source(
+    source: FrameSource<'_>,
+    settings: &Settings,
+    exec: &impl ParallelExec,
+) -> R<OverlayClip> {
+    let (width, height) = source.dims();
+    let count = width
+        .checked_mul(height)
+        .ok_or_else(|| "overlay_removal: frame dimensions overflow".to_string())?;
+    let frames_total = source.len();
+    let stats = temporal_stats_source(source, exec)?;
 
     let mut regions: Vec<Region> = Vec::new();
-    let mut region_of_pixel = vec![NO_REGION; count];
-    let mut present_in_frame = vec![vec![false; count]; frames_total];
+    let mut region_of_pixel = try_vec_filled(count, NO_REGION, "region map")?;
+    let mut present_in_frame = try_vec_capacity(frames_total, "presence planes")?;
+    for _ in 0..frames_total {
+        present_in_frame.push(try_vec_filled(count, false, "presence plane")?);
+    }
 
     // The quiet-region pass: a pixel is a candidate when its temporal
     // spread sits at or below the absolute threshold, or (when the whole
@@ -997,7 +1187,7 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
         // boundary across the clip so flat interior sky/wall/shirt patches are
         // rejected even when surrounded by moving texture.
         let edge_contrast =
-            persistent_boundary_contrast(frames, &mask, &candidate, width, height);
+            persistent_boundary_contrast(source, &mask, &candidate, width, height);
         if edge_contrast < 10.0 {
             continue;
         }
@@ -1054,19 +1244,28 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
     }
 
     // The ticker pass: score every row by its mean frame-to-frame change
-    // and claim the active bands anchored to the top and bottom edges when
-    // they form a distinct edge banner with a sharp activity drop inward.
-    let mut row_acc = vec![0.0f64; height];
-    for pair in 1..frames_total {
-        for y in 0..height {
-            let row = y * width;
-            for x in 0..width {
-                let delta = (frames[pair].samples[row + x] as f64
-                    - frames[pair - 1].samples[row + x] as f64)
-                    .abs();
-                row_acc[y] += delta;
+    // across CPU cores and claim the active bands anchored to the top and
+    // bottom edges when they form a distinct edge banner with a sharp activity
+    // drop inward.
+    let row_chunks = exec.map_ranges(height, 16, |y0, y1| {
+        let mut local = vec![0.0f64; y1 - y0];
+        for pair in 1..frames_total {
+            for y in y0..y1 {
+                let row = y * width;
+                let mut sum = 0.0f64;
+                for x in 0..width {
+                    let p = row + x;
+                    sum += (source.luma_at(pair, p) as f64 - source.luma_at(pair - 1, p) as f64)
+                        .abs();
+                }
+                local[y - y0] += sum;
             }
         }
+        local
+    });
+    let mut row_acc = Vec::with_capacity(height);
+    for chunk in row_chunks {
+        row_acc.extend_from_slice(&chunk);
     }
     let pairs = (frames_total - 1) as f64;
     let row_activity: Vec<f64> = row_acc
@@ -1140,22 +1339,29 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
     // The column pass, measured over the rows the horizontal bands did not
     // claim, so a bottom ticker does not leak into every column of the
     // picture.
-    let mut col_acc_free = vec![0.0f64; width];
-    let mut col_counts = vec![0usize; width];
-    for pair in 1..frames_total {
-        for y in 0..height {
-            if claimed_rows[y] {
-                continue;
-            }
-            let row = y * width;
-            for x in 0..width {
-                let delta = (frames[pair].samples[row + x] as f64
-                    - frames[pair - 1].samples[row + x] as f64)
-                    .abs();
-                col_acc_free[x] += delta;
-                col_counts[x] += 1;
+    let free_rows: Vec<usize> = (0..height).filter(|&y| !claimed_rows[y]).collect();
+    let col_chunks = exec.map_ranges(width, 16, |x0, x1| {
+        let mut local_acc = vec![0.0f64; x1 - x0];
+        let mut local_cnt = vec![0usize; x1 - x0];
+        for pair in 1..frames_total {
+            for &y in &free_rows {
+                let row = y * width;
+                for x in x0..x1 {
+                    let p = row + x;
+                    local_acc[x - x0] += (source.luma_at(pair, p) as f64
+                        - source.luma_at(pair - 1, p) as f64)
+                        .abs();
+                    local_cnt[x - x0] += 1;
+                }
             }
         }
+        (local_acc, local_cnt)
+    });
+    let mut col_acc_free = Vec::with_capacity(width);
+    let mut col_counts = Vec::with_capacity(width);
+    for (acc, cnt) in col_chunks {
+        col_acc_free.extend_from_slice(&acc);
+        col_counts.extend_from_slice(&cnt);
     }
     let col_activity_free: Vec<f64> = (0..width)
         .map(|x| {
@@ -1230,37 +1436,53 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
     // overlay covers. Genuine intermittent overlays hold a steady graphic
     // level while active and switch on and off coherently across the region,
     // distinguishing them from moving scene objects sweeping across space.
-    let mut cluster_mean = vec![0.0f64; count];
-    let mut intermittent_candidate = vec![false; count];
-    for p in 0..count {
-        let mut column: Vec<u8> = frames.iter().map(|f| f.samples[p]).collect();
-        let (cluster, cluster_count) = densest_cluster(&mut column, settings.intermittent_band);
-        cluster_mean[p] = cluster;
-        let shift = (stats.mean[p] - cluster).abs();
-        let mut outliers = 0usize;
-        let mut out_sum = 0.0f64;
-        let mut out_sq = 0.0f64;
-        for frame in frames {
-            let v = frame.samples[p] as f64;
-            if (v - cluster).abs() >= settings.intermittent_shift {
-                outliers += 1;
-                out_sum += v;
-                out_sq += v * v;
+    let inter_chunks = exec.map_ranges(count, 2048, |start, end| -> R<(Vec<f64>, Vec<bool>)> {
+        let len = end - start;
+        let mut local_mean = try_vec_filled(len, 0.0f64, "intermittent cluster mean")?;
+        let mut local_cand = try_vec_filled(len, false, "intermittent candidate")?;
+        let mut column = Vec::with_capacity(frames_total);
+        for offset in 0..len {
+            let p = start + offset;
+            column.clear();
+            for t in 0..frames_total {
+                column.push(source.luma_at(t, p));
             }
+            let (cluster, cluster_count) = densest_cluster(&mut column, settings.intermittent_band);
+            local_mean[offset] = cluster;
+            let shift = (stats.mean[p] - cluster).abs();
+            let mut outliers = 0usize;
+            let mut out_sum = 0.0f64;
+            let mut out_sq = 0.0f64;
+            for t in 0..frames_total {
+                let v = source.luma_at(t, p) as f64;
+                if (v - cluster).abs() >= settings.intermittent_shift {
+                    outliers += 1;
+                    out_sum += v;
+                    out_sq += v * v;
+                }
+            }
+            let clean = frames_total - outliers;
+            let outlier_std = if outliers > 0 {
+                let m = out_sum / outliers as f64;
+                ((out_sq / outliers as f64) - m * m).max(0.0).sqrt()
+            } else {
+                f64::MAX
+            };
+            local_cand[offset] = shift >= settings.intermittent_shift
+                && outliers >= settings.intermittent_min_frames
+                && outliers < clean
+                && clean >= 2
+                && cluster_count * 4 >= clean * 3
+                && outlier_std <= settings.change_threshold;
         }
-        let clean = frames_total - outliers;
-        let outlier_std = if outliers > 0 {
-            let m = out_sum / outliers as f64;
-            ((out_sq / outliers as f64) - m * m).max(0.0).sqrt()
-        } else {
-            f64::MAX
-        };
-        intermittent_candidate[p] = shift >= settings.intermittent_shift
-            && outliers >= settings.intermittent_min_frames
-            && outliers < clean
-            && clean >= 2
-            && cluster_count * 4 >= clean * 3
-            && outlier_std <= settings.change_threshold;
+        Ok((local_mean, local_cand))
+    });
+    let mut cluster_mean = try_vec_capacity(count, "intermittent cluster mean assembly")?;
+    let mut intermittent_candidate = try_vec_capacity(count, "intermittent candidate assembly")?;
+    for chunk in inter_chunks {
+        let (cm, cc) = chunk?;
+        cluster_mean.extend_from_slice(&cm);
+        intermittent_candidate.extend_from_slice(&cc);
     }
     let closed_intermittent =
         close(&intermittent_candidate, width, height, settings.dilate_radius);
@@ -1292,11 +1514,11 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
         // once, and in inactive frames <= 20% is outliers.
         let mut active_frames = 0usize;
         let mut bimodal = true;
-        for frame in frames {
+        for t in 0..frames_total {
             let active_px = unclaimed
                 .iter()
                 .filter(|&&p| {
-                    (frame.samples[p] as f64 - cluster_mean[p]).abs()
+                    (source.luma_at(t, p) as f64 - cluster_mean[p]).abs()
                         >= settings.intermittent_shift
                 })
                 .count();
@@ -1323,7 +1545,7 @@ pub fn detect(frames: &[LumaFrame], settings: &Settings) -> R<OverlayClip> {
         }
         for t in 0..frames_total {
             for &p in &unclaimed {
-                if (frames[t].samples[p] as f64 - cluster_mean[p]).abs()
+                if (source.luma_at(t, p) as f64 - cluster_mean[p]).abs()
                     >= settings.intermittent_shift
                 {
                     present_in_frame[t][p] = true;
@@ -1415,12 +1637,72 @@ fn band_strip(
 
 /// Refills every pixel the known mask leaves out by an isotropic boundary
 /// harmonic seed followed by synchronous (double-buffered) edge-aware
-/// diffusion: every open pixel starts from the inverse-squared-distance
-/// blend of the known perimeter around its hole component (eliminating
-/// one-sided streaks and artificial step seams), and each diffusion pass
-/// updates all open pixels simultaneously without odd-even checkerboard
-/// parity oscillation.
+/// diffusion. Diffusion executes strictly on the tight padded ROI bounding
+/// box surrounding open pixels, keeping memory and CPU proportional to the
+/// covered overlay footprint while producing identical numerical output.
 fn diffuse(
+    values: &mut [f64],
+    known: &[bool],
+    width: usize,
+    height: usize,
+    settings: &Settings,
+) {
+    let count = width.saturating_mul(height);
+    let mut rx0 = width;
+    let mut ry0 = height;
+    let mut rx1 = 0usize;
+    let mut ry1 = 0usize;
+    let mut has_open = false;
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            if !known[row + x] {
+                has_open = true;
+                rx0 = rx0.min(x);
+                ry0 = ry0.min(y);
+                rx1 = rx1.max(x);
+                ry1 = ry1.max(y);
+            }
+        }
+    }
+    if !has_open {
+        return;
+    }
+
+    let pad = settings.inpaint_radius.saturating_add(2);
+    let bx0 = rx0.saturating_sub(pad);
+    let by0 = ry0.saturating_sub(pad);
+    let bx1 = (rx1 + pad).min(width - 1);
+    let by1 = (ry1 + pad).min(height - 1);
+    let rw = bx1 - bx0 + 1;
+    let rh = by1 - by0 + 1;
+    let roi_count = rw * rh;
+
+    if roi_count * 2 < count {
+        let mut roi_vals = vec![0.0f64; roi_count];
+        let mut roi_known = vec![true; roi_count];
+        for ly in 0..rh {
+            let src_row = (by0 + ly) * width + bx0;
+            let dst_row = ly * rw;
+            roi_vals[dst_row..dst_row + rw].copy_from_slice(&values[src_row..src_row + rw]);
+            roi_known[dst_row..dst_row + rw].copy_from_slice(&known[src_row..src_row + rw]);
+        }
+        diffuse_full(&mut roi_vals, &roi_known, rw, rh, settings);
+        for ly in 0..rh {
+            let src_row = ly * rw;
+            let dst_row = (by0 + ly) * width + bx0;
+            for lx in 0..rw {
+                if !roi_known[src_row + lx] {
+                    values[dst_row + lx] = roi_vals[src_row + lx];
+                }
+            }
+        }
+    } else {
+        diffuse_full(values, known, width, height, settings);
+    }
+}
+
+fn diffuse_full(
     values: &mut [f64],
     known: &[bool],
     width: usize,
@@ -1701,6 +1983,340 @@ pub fn reconstruct(
         });
     }
     Ok(out)
+}
+
+/// Bounded-memory, streaming RGB24 overlay reconstructor.
+///
+/// Precomputes only the O(1 frame) per-channel temporal mean and sparse
+/// per-region unmix estimates once, then reconstructs bounded frame windows
+/// in parallel across CPU cores directly from packed RGB24 input without
+/// duplicating full separate R, G, and B clip buffers in memory.
+pub struct RgbReconstructor {
+    width: usize,
+    height: usize,
+    temporal_mean: [Vec<f64>; 3],
+    unmix_overlay: [Vec<Vec<f64>>; 3],
+}
+
+impl RgbReconstructor {
+    /// Prepare shared temporal statistics and unmix tables for a clip.
+    pub fn prepare_with_exec(
+        rgb_frames: &[Vec<u8>],
+        clip: &OverlayClip,
+        settings: &Settings,
+        exec: &impl ParallelExec,
+    ) -> R<Self> {
+        settings.validate()?;
+        if rgb_frames.is_empty() {
+            return Err("overlay_removal: the clip carries no frames".to_string());
+        }
+        let width = clip.width;
+        let height = clip.height;
+        let count = width
+            .checked_mul(height)
+            .ok_or_else(|| "overlay_removal: frame dimensions overflow".to_string())?;
+        let expected_rgb = count
+            .checked_mul(3)
+            .ok_or_else(|| "overlay_removal: frame dimensions overflow".to_string())?;
+        if clip.present_in_frame.len() != rgb_frames.len() {
+            return Err(format!(
+                "overlay_removal: the overlay map carries {} presence planes but the clip has {} frames",
+                clip.present_in_frame.len(),
+                rgb_frames.len()
+            ));
+        }
+        for frame in rgb_frames {
+            if frame.len() != expected_rgb {
+                return Err("overlay_removal: RGB24 frame length mismatch".to_string());
+            }
+        }
+        let frames_total = rgb_frames.len();
+        let inv_n = 1.0 / frames_total as f64;
+        let mean_chunks = exec.map_ranges(count, 4096, |start, end| -> R<[Vec<f64>; 3]> {
+            let len = end - start;
+            let mut mr = try_vec_filled(len, 0.0f64, "rgb mean r")?;
+            let mut mg = try_vec_filled(len, 0.0f64, "rgb mean g")?;
+            let mut mb = try_vec_filled(len, 0.0f64, "rgb mean b")?;
+            for rgb in rgb_frames {
+                for offset in 0..len {
+                    let i = (start + offset) * 3;
+                    mr[offset] += rgb[i] as f64;
+                    mg[offset] += rgb[i + 1] as f64;
+                    mb[offset] += rgb[i + 2] as f64;
+                }
+            }
+            for v in &mut mr {
+                *v *= inv_n;
+            }
+            for v in &mut mg {
+                *v *= inv_n;
+            }
+            for v in &mut mb {
+                *v *= inv_n;
+            }
+            Ok([mr, mg, mb])
+        });
+        let mut mean_r = try_vec_capacity(count, "rgb temporal mean r")?;
+        let mut mean_g = try_vec_capacity(count, "rgb temporal mean g")?;
+        let mut mean_b = try_vec_capacity(count, "rgb temporal mean b")?;
+        for chunk in mean_chunks {
+            let [cr, cg, cb] = chunk?;
+            mean_r.extend_from_slice(&cr);
+            mean_g.extend_from_slice(&cg);
+            mean_b.extend_from_slice(&cb);
+        }
+        let temporal_mean = [mean_r, mean_g, mean_b];
+
+        let mut unmix_r = vec![Vec::new(); clip.regions.len()];
+        let mut unmix_g = vec![Vec::new(); clip.regions.len()];
+        let mut unmix_b = vec![Vec::new(); clip.regions.len()];
+        for (index, region) in clip.regions.iter().enumerate() {
+            if !region_can_unmix(region, settings) {
+                continue;
+            }
+            let alpha = region.opacity as f64 / 255.0;
+            let mut mask = try_vec_filled(count, false, "unmix region mask")?;
+            let mut bg_known = try_vec_filled(count, true, "unmix bg mask")?;
+            for p in 0..count {
+                if clip.region_of_pixel[p] == index as u32 {
+                    mask[p] = true;
+                    bg_known[p] = false;
+                }
+            }
+            let has_known = bg_known.iter().any(|&k| k);
+            for (ch, target_slot) in [&mut unmix_r, &mut unmix_g, &mut unmix_b]
+                .into_iter()
+                .enumerate()
+            {
+                let mut bg_mean = try_vec_capacity(count, "unmix bg mean")?;
+                bg_mean.extend_from_slice(&temporal_mean[ch]);
+                if has_known {
+                    diffuse(&mut bg_mean, &bg_known, width, height, settings);
+                }
+                let mut overlay = try_vec_filled(count, 0.0f64, "unmix overlay")?;
+                for p in 0..count {
+                    if mask[p] {
+                        overlay[p] = ((temporal_mean[ch][p] - (1.0 - alpha) * bg_mean[p]) / alpha)
+                            .clamp(0.0, 255.0);
+                    }
+                }
+                target_slot[index] = overlay;
+            }
+        }
+        Ok(Self {
+            width,
+            height,
+            temporal_mean,
+            unmix_overlay: [unmix_r, unmix_g, unmix_b],
+        })
+    }
+
+    /// Reconstruct one RGB24 frame on demand, touching only pixels covered by
+    /// the overlay map. Returns `(rebuilt_rgb, changed_pixel_count)`.
+    pub fn reconstruct_frame(
+        &self,
+        frame_index: usize,
+        rgb_frames: &[Vec<u8>],
+        clip: &OverlayClip,
+        settings: &Settings,
+    ) -> R<(Vec<u8>, usize)> {
+        let count = self.width.saturating_mul(self.height);
+        let mask = &clip.present_in_frame[frame_index];
+        let src = &rgb_frames[frame_index];
+        if !mask.iter().any(|&m| m) {
+            let mut copy = try_vec_capacity(src.len(), "passthrough rgb frame")?;
+            copy.extend_from_slice(src);
+            return Ok((copy, 0));
+        }
+
+        // Compute tight padded ROI covering all masked pixels in this frame
+        // so working float arrays stay proportional to overlay area rather than
+        // full frame area whenever overlays are localized.
+        let mut rx0 = self.width;
+        let mut ry0 = self.height;
+        let mut rx1 = 0usize;
+        let mut ry1 = 0usize;
+        for y in 0..self.height {
+            let row = y * self.width;
+            for x in 0..self.width {
+                if mask[row + x] {
+                    rx0 = rx0.min(x);
+                    ry0 = ry0.min(y);
+                    rx1 = rx1.max(x);
+                    ry1 = ry1.max(y);
+                }
+            }
+        }
+        let pad = settings.inpaint_radius.saturating_add(2);
+        let bx0 = rx0.saturating_sub(pad);
+        let by0 = ry0.saturating_sub(pad);
+        let bx1 = (rx1 + pad).min(self.width - 1);
+        let by1 = (ry1 + pad).min(self.height - 1);
+        let rw = bx1 - bx0 + 1;
+        let rh = by1 - by0 + 1;
+        let roi_count = rw * rh;
+
+        let mut out = try_vec_capacity(src.len(), "rebuilt rgb frame")?;
+        out.extend_from_slice(src);
+
+        let mut work_r = try_vec_filled(roi_count, 0.0f64, "roi work r")?;
+        let mut work_g = try_vec_filled(roi_count, 0.0f64, "roi work g")?;
+        let mut work_b = try_vec_filled(roi_count, 0.0f64, "roi work b")?;
+        let mut known = try_vec_filled(roi_count, true, "roi known")?;
+
+        for ly in 0..rh {
+            let gy = by0 + ly;
+            let g_row = gy * self.width + bx0;
+            let l_row = ly * rw;
+            for lx in 0..rw {
+                let p = g_row + lx;
+                let lp = l_row + lx;
+                let i = p * 3;
+                work_r[lp] = src[i] as f64;
+                work_g[lp] = src[i + 1] as f64;
+                work_b[lp] = src[i + 2] as f64;
+                known[lp] = !mask[p];
+            }
+        }
+
+        // Temporal refill + semi-transparent unmixing on masked ROI pixels.
+        for ly in 0..rh {
+            let gy = by0 + ly;
+            let g_row = gy * self.width + bx0;
+            let l_row = ly * rw;
+            for lx in 0..rw {
+                let p = g_row + lx;
+                let lp = l_row + lx;
+                if known[lp] {
+                    continue;
+                }
+                let mut acc_r = 0.0f64;
+                let mut acc_g = 0.0f64;
+                let mut acc_b = 0.0f64;
+                let mut total = 0.0f64;
+                for (other, other_rgb) in rgb_frames.iter().enumerate() {
+                    if clip.present_in_frame[other][p] {
+                        continue;
+                    }
+                    let distance = (other as i64 - frame_index as i64).abs() as f64;
+                    let weight = 0.5f64.powf(distance / settings.temporal_half_life);
+                    let oi = p * 3;
+                    acc_r += weight * other_rgb[oi] as f64;
+                    acc_g += weight * other_rgb[oi + 1] as f64;
+                    acc_b += weight * other_rgb[oi + 2] as f64;
+                    total += weight;
+                }
+                if total > 0.0 {
+                    work_r[lp] = acc_r / total;
+                    work_g[lp] = acc_g / total;
+                    work_b[lp] = acc_b / total;
+                    known[lp] = true;
+                    continue;
+                }
+                let id = clip.region_of_pixel[p];
+                if id != NO_REGION {
+                    let region = &clip.regions[id as usize];
+                    let alpha = region.opacity as f64 / 255.0;
+                    if region_can_unmix(region, settings)
+                        && !self.unmix_overlay[0][id as usize].is_empty()
+                    {
+                        let i = p * 3;
+                        work_r[lp] = ((src[i] as f64
+                            - alpha * self.unmix_overlay[0][id as usize][p])
+                            / (1.0 - alpha))
+                            .clamp(0.0, 255.0);
+                        work_g[lp] = ((src[i + 1] as f64
+                            - alpha * self.unmix_overlay[1][id as usize][p])
+                            / (1.0 - alpha))
+                            .clamp(0.0, 255.0);
+                        work_b[lp] = ((src[i + 2] as f64
+                            - alpha * self.unmix_overlay[2][id as usize][p])
+                            / (1.0 - alpha))
+                            .clamp(0.0, 255.0);
+                        known[lp] = true;
+                    } else if alpha <= 0.02 {
+                        known[lp] = true;
+                    }
+                }
+            }
+        }
+
+        let any_known = known.iter().any(|&k| k);
+        if !any_known {
+            for ly in 0..rh {
+                let g_row = (by0 + ly) * self.width + bx0;
+                let l_row = ly * rw;
+                for lx in 0..rw {
+                    let p = g_row + lx;
+                    let lp = l_row + lx;
+                    work_r[lp] = self.temporal_mean[0][p];
+                    work_g[lp] = self.temporal_mean[1][p];
+                    work_b[lp] = self.temporal_mean[2][p];
+                }
+            }
+        } else {
+            diffuse_full(&mut work_r, &known, rw, rh, settings);
+            diffuse_full(&mut work_g, &known, rw, rh, settings);
+            diffuse_full(&mut work_b, &known, rw, rh, settings);
+        }
+
+        let mut changed_pixels = 0usize;
+        for ly in 0..rh {
+            let g_row = (by0 + ly) * self.width + bx0;
+            let l_row = ly * rw;
+            for lx in 0..rw {
+                let p = g_row + lx;
+                if p >= count || !mask[p] {
+                    continue;
+                }
+                let lp = l_row + lx;
+                let nr = work_r[lp].round().clamp(0.0, 255.0) as u8;
+                let ng = work_g[lp].round().clamp(0.0, 255.0) as u8;
+                let nb = work_b[lp].round().clamp(0.0, 255.0) as u8;
+                let i = p * 3;
+                if nr != src[i] || ng != src[i + 1] || nb != src[i + 2] {
+                    changed_pixels += 1;
+                }
+                out[i] = nr;
+                out[i + 1] = ng;
+                out[i + 2] = nb;
+            }
+        }
+        Ok((out, changed_pixels))
+    }
+
+    /// Reconstruct a bounded window `[start..end]` of RGB24 frames in parallel
+    /// across CPU cores while maintaining deterministic order.
+    pub fn reconstruct_window_with_exec(
+        &self,
+        start: usize,
+        end: usize,
+        rgb_frames: &[Vec<u8>],
+        clip: &OverlayClip,
+        settings: &Settings,
+        exec: &impl ParallelExec,
+    ) -> R<(Vec<Vec<u8>>, usize)> {
+        let len = end.saturating_sub(start);
+        let chunks = exec.map_ranges(len, 1, |c0, c1| -> R<(Vec<Vec<u8>>, usize)> {
+            let mut local_frames = try_vec_capacity(c1 - c0, "window rgb frames")?;
+            let mut local_changed = 0usize;
+            for offset in c0..c1 {
+                let (frame, changed) =
+                    self.reconstruct_frame(start + offset, rgb_frames, clip, settings)?;
+                local_frames.push(frame);
+                local_changed += changed;
+            }
+            Ok((local_frames, local_changed))
+        });
+        let mut out = try_vec_capacity(len, "window assembly")?;
+        let mut total_changed = 0usize;
+        for chunk in chunks {
+            let (frames, changed) = chunk?;
+            out.extend(frames);
+            total_changed += changed;
+        }
+        Ok((out, total_changed))
+    }
 }
 
 /// A clip after the overlay removal: the map of what was found and the
@@ -2266,7 +2882,7 @@ mod tests {
                 samples: vec![200],
             },
         ];
-        let stats = temporal_stats(&pair);
+        let stats = temporal_stats_source(FrameSource::Luma(&pair), &SerialExec).unwrap();
         assert!((stats.mean[0] - 150.0).abs() < 1e-9);
         assert!((stats.std[0] - 50.0).abs() < 1e-9);
 
@@ -2491,6 +3107,15 @@ mod tests {
         settings = Settings::default();
         settings.inpaint_radius = 0;
         assert!(settings.validate().unwrap_err().contains("inpaint_radius"));
+        settings = Settings::default();
+        settings.inpaint_radius = MAX_INPAINT_RADIUS + 1;
+        assert!(settings.validate().unwrap_err().contains("inpaint_radius"));
+        settings = Settings::default();
+        settings.inpaint_iterations = MAX_INPAINT_ITERATIONS + 1;
+        assert!(settings.validate().unwrap_err().contains("inpaint_iterations"));
+        settings = Settings::default();
+        settings.ring_margin = MAX_RING_MARGIN + 1;
+        assert!(settings.validate().unwrap_err().contains("ring_margin"));
 
         // A map that does not match the clip is refused.
         let mut clip = detect(&frames, &Settings::default()).unwrap();

@@ -67,7 +67,7 @@ struct App {
     stream: Option<Video>,
     viewport: crate::dazzle_viewport::ViewportBridge,
     /// The crop a peer proposed for the picture on the surface.
-    crop: Option<Receiver<crate::smart_crop::CaptureBounds>>,
+    crop: Option<Receiver<crate::frame_crop::CaptureBounds>>,
     paused: bool,
     ms: i64,
     prev_error: String,
@@ -965,10 +965,10 @@ impl App {
                     let luma = crate::dazzle_viewport::luma_plane(&p);
                     let sender = crop_tx.clone();
                     thread::spawn(move || {
-                        let proposal = crate::smart_crop::Frame::new(size.0, size.1, &luma)
+                        let proposal = crate::frame_crop::Frame::new(size.0, size.1, &luma)
                             .ok()
                             .map(|frame| {
-                                crate::smart_crop::frame(&frame, &crate::smart_crop::Settings::default())
+                                crate::frame_crop::frame(&frame, &crate::frame_crop::Settings::default())
                             });
                         if let Some(proposal) = proposal {
                             if proposal.source == crate::autopilot::DecisionSource::Refined {
@@ -997,7 +997,7 @@ impl App {
             .into_iter()
             .map(|monitor| crate::dazzle_viewport::DisplayTarget {
                 index: monitor.index,
-                bounds: crate::smart_crop::CaptureBounds {
+                bounds: crate::frame_crop::CaptureBounds {
                     x: monitor.bounds.x,
                     y: monitor.bounds.y,
                     width: monitor.bounds.width,

@@ -1430,8 +1430,11 @@ impl ContainerMediaSink {
                     hcfg.use_cabac = !options.profile.eq_ignore_ascii_case("baseline");
                     hcfg.rate_control = match options.rate_control.to_ascii_lowercase().as_str() {
                         "cbr" => RateControlMode::Cbr,
-                        "cqp" | "crf" => RateControlMode::Cqp {
+                        "cqp" => RateControlMode::Cqp {
                             qp: options.qp_crf.clamp(0, 51),
+                        },
+                        "crf" => RateControlMode::Crf {
+                            crf: options.qp_crf.clamp(0, 51),
                         },
                         "lossless" => {
                             hcfg.qp_min = 0;
@@ -4595,6 +4598,7 @@ pub struct ContainerAudioTrack<'a> {
     pub samples: &'a [f32],
 }
 
+#[derive(Clone)]
 pub(crate) struct EncodedTrack {
     pub name: String,
     pub language: [u8; 3],
@@ -4608,6 +4612,350 @@ pub(crate) struct EncodedTrack {
 pub(crate) enum ExportAudio<'a> {
     Pcm(&'a [ContainerAudioTrack<'a>]),
     Aac(&'a [EncodedTrack]),
+}
+
+/// Selectable video codec for file-to-file media operation exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportVideoCodec {
+    /// Standard H.264/AVC inter+intra stream (`avc1`).
+    H264,
+    /// Edit-ready all-intra H.264/AVC mezzanine (`avc1`, every frame IDR).
+    H264Intra,
+    /// Edit-ready all-intra H.265/HEVC lossless PCM-CU mezzanine (`hvc1`).
+    HevcIntra,
+}
+
+impl ExportVideoCodec {
+    pub(crate) fn parse(raw: &str) -> R<Self> {
+        match raw {
+            "h264" => Ok(Self::H264),
+            "h264_intra" => Ok(Self::H264Intra),
+            "hevc_intra" => Ok(Self::HevcIntra),
+            other => Err(format!(
+                "Unsupported video_codec {other:?} (expected h264, h264_intra, or hevc_intra)"
+            )),
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::H264Intra => "h264_intra",
+            Self::HevcIntra => "hevc_intra",
+        }
+    }
+
+    pub(crate) fn is_intra(self) -> bool {
+        matches!(self, Self::H264Intra | Self::HevcIntra)
+    }
+}
+
+/// Selectable rate-control mode for ingest-ready exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportRateControl {
+    /// Variable bitrate 1-pass with target and optional max bitrate.
+    Vbr1Pass,
+    /// Variable bitrate 2-pass with Pass-1 complexity analysis and Pass-2 bit allocation.
+    Vbr2Pass,
+    /// Constant bitrate with tight VBV buffer.
+    Cbr,
+    /// Constant quantizer (`qp_crf` 0..=51).
+    Cqp,
+    /// Constant rate factor (`qp_crf` 0..=51) with perceptual complexity adaptation and optional max bitrate cap.
+    Crf,
+}
+
+impl ExportRateControl {
+    pub(crate) fn parse(raw: &str) -> R<Self> {
+        match raw {
+            "vbr_1pass" => Ok(Self::Vbr1Pass),
+            "vbr_2pass" => Ok(Self::Vbr2Pass),
+            "cbr" => Ok(Self::Cbr),
+            "cqp" => Ok(Self::Cqp),
+            "crf" => Ok(Self::Crf),
+            other => Err(format!(
+                "Unsupported rate_control {other:?} (expected vbr_1pass, vbr_2pass, cbr, cqp, or crf)"
+            )),
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Vbr1Pass => "vbr_1pass",
+            Self::Vbr2Pass => "vbr_2pass",
+            Self::Cbr => "cbr",
+            Self::Cqp => "cqp",
+            Self::Crf => "crf",
+        }
+    }
+}
+
+/// Selectable audio delivery codec for file-to-file media operation exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportAudioCodec {
+    /// Pass AAC packets through losslessly when timing is unchanged; otherwise encode AAC.
+    Passthrough,
+    /// Encode soundtracks to AAC-LC.
+    Aac,
+    /// Uncompressed 16-bit little-endian PCM (QuickTime MOV `sowt`, Matroska `A_PCM/INT/LIT`).
+    PcmS16Le,
+    /// Uncompressed 24-bit little-endian PCM (QuickTime MOV `in24`, Matroska `A_PCM/INT/LIT`).
+    PcmS24Le,
+}
+
+impl ExportAudioCodec {
+    pub(crate) fn parse(raw: &str) -> R<Self> {
+        match raw {
+            "passthrough" => Ok(Self::Passthrough),
+            "aac" => Ok(Self::Aac),
+            "pcm_s16le" => Ok(Self::PcmS16Le),
+            "pcm_s24le" => Ok(Self::PcmS24Le),
+            other => Err(format!(
+                "Unsupported audio_codec {other:?} (expected passthrough, aac, pcm_s16le, or pcm_s24le)"
+            )),
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Passthrough => "passthrough",
+            Self::Aac => "aac",
+            Self::PcmS16Le => "pcm_s16le",
+            Self::PcmS24Le => "pcm_s24le",
+        }
+    }
+}
+
+/// Full ingest-ready encoding profile for file-to-file media exports.
+#[derive(Clone, Debug)]
+pub(crate) struct ExportVideoProfile {
+    pub codec: ExportVideoCodec,
+    pub rate_control: ExportRateControl,
+    pub video_bitrate_kbps: u32,
+    pub video_max_bitrate_kbps: Option<u32>,
+    pub qp_crf: u8,
+    pub keyframe_interval: Option<u32>,
+    pub profile: String,
+    pub cfr: bool,
+    pub audio_codec: ExportAudioCodec,
+    pub audio_sync_offset_ms: i64,
+}
+
+impl ExportVideoProfile {
+    pub(crate) fn default_with_bitrate(video_bitrate_kbps: u32) -> Self {
+        Self {
+            codec: ExportVideoCodec::H264,
+            rate_control: ExportRateControl::Vbr1Pass,
+            video_bitrate_kbps: video_bitrate_kbps.max(1),
+            video_max_bitrate_kbps: None,
+            qp_crf: 18,
+            keyframe_interval: None,
+            profile: "high".to_owned(),
+            cfr: true,
+            audio_codec: ExportAudioCodec::Passthrough,
+            audio_sync_offset_ms: 0,
+        }
+    }
+
+    pub(crate) fn validate_for_container(&self, container: RecordingContainer) -> R<()> {
+        if self.video_bitrate_kbps == 0 {
+            return Err("video_bitrate_kbps must be positive".into());
+        }
+        if let Some(max_kbps) = self.video_max_bitrate_kbps {
+            if max_kbps == 0 {
+                return Err("video_max_bitrate_kbps must be positive".into());
+            }
+            if matches!(
+                self.rate_control,
+                ExportRateControl::Vbr1Pass | ExportRateControl::Vbr2Pass | ExportRateControl::Cbr
+            ) && max_kbps < self.video_bitrate_kbps
+            {
+                return Err(format!(
+                    "video_max_bitrate_kbps ({max_kbps}) must be greater than or equal to video_bitrate_kbps ({})",
+                    self.video_bitrate_kbps
+                ));
+            }
+        }
+        if self.qp_crf > 51 {
+            return Err("qp_crf must be between 0 and 51".into());
+        }
+        if let Some(gop) = self.keyframe_interval {
+            if gop == 0 || gop > 600 {
+                return Err("keyframe_interval must be between 1 and 600 frames".into());
+            }
+        }
+        if !matches!(
+            self.profile.as_str(),
+            "baseline" | "main" | "high"
+        ) {
+            return Err(format!(
+                "Unsupported video profile {:?} (expected baseline, main, or high)",
+                self.profile
+            ));
+        }
+        if self.audio_sync_offset_ms.abs() > 10_000 {
+            return Err("audio_sync_offset_ms must be between -10000 and 10000".into());
+        }
+        if matches!(
+            self.audio_codec,
+            ExportAudioCodec::PcmS16Le | ExportAudioCodec::PcmS24Le
+        ) && container == RecordingContainer::Mp4
+        {
+            return Err(
+                "Uncompressed PCM audio requires a QuickTime (.mov) or Matroska (.mkv) container; use aac or passthrough for .mp4"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Measured encoding receipt returned by `write_rgb_container_streamed`.
+#[derive(Clone, Debug)]
+pub(crate) struct ExportSummary {
+    pub bytes: u64,
+    pub video_codec: &'static str,
+    pub rate_control: &'static str,
+    pub passes: u8,
+    pub all_intra: bool,
+    pub cfr: bool,
+    pub keyframe_count: usize,
+    pub output_frames: usize,
+    pub average_bitrate_kbps: u32,
+    pub peak_window_bitrate_kbps: u32,
+    pub audio_codec: &'static str,
+    pub audio_tracks: usize,
+    pub threads_used: usize,
+}
+
+enum PreparedAudioTrack {
+    Aac(EncodedTrack),
+    Pcm {
+        name: String,
+        language: [u8; 3],
+        rate: u32,
+        channels: u16,
+        bits_per_sample: u16,
+        chunks: Vec<(Vec<u8>, u32, u64)>, // (bytes, sample_frames, pts_us)
+    },
+}
+
+impl PreparedAudioTrack {
+    fn header(&self, enabled: bool) -> AudioTrackHeader<'_> {
+        match self {
+            Self::Aac(track) => AudioTrackHeader {
+                name: &track.name,
+                language: track.language,
+                rate: track.rate,
+                channels: track.channels,
+                enabled,
+                codec: AudioHeaderCodec::Aac {
+                    asc: track.asc,
+                    bitrate_bps: track.bitrate_bps,
+                },
+            },
+            Self::Pcm {
+                name,
+                language,
+                rate,
+                channels,
+                bits_per_sample,
+                ..
+            } => AudioTrackHeader {
+                name,
+                language: *language,
+                rate: *rate,
+                channels: *channels,
+                enabled,
+                codec: AudioHeaderCodec::Pcm {
+                    bits_per_sample: *bits_per_sample,
+                },
+            },
+        }
+    }
+
+    fn duration_ms(&self) -> f64 {
+        match self {
+            Self::Aac(track) => {
+                let samples: u64 = track
+                    .packets
+                    .iter()
+                    .map(|p| u64::from(p.samples_per_channel))
+                    .sum();
+                samples as f64 * 1000.0 / f64::from(track.rate.max(1))
+            }
+            Self::Pcm { rate, chunks, .. } => {
+                let samples: u64 = chunks.iter().map(|(_, frames, _)| u64::from(*frames)).sum();
+                samples as f64 * 1000.0 / f64::from((*rate).max(1))
+            }
+        }
+    }
+}
+
+fn shift_pcm_samples_for_offset(
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    offset_ms: i64,
+) -> Vec<f32> {
+    if offset_ms == 0 || channels == 0 || sample_rate == 0 {
+        return samples.to_vec();
+    }
+    let shift_frames =
+        ((offset_ms.unsigned_abs() as u128 * u128::from(sample_rate) + 500) / 1_000) as usize;
+    let shift_samples = shift_frames.saturating_mul(channels);
+    if offset_ms > 0 {
+        let mut out = vec![0.0f32; shift_samples.saturating_add(samples.len())];
+        out[shift_samples..].copy_from_slice(samples);
+        out
+    } else if shift_samples >= samples.len() {
+        Vec::new()
+    } else {
+        samples[shift_samples..].to_vec()
+    }
+}
+
+fn pack_pcm_chunks(
+    samples: &[f32],
+    channels: usize,
+    sample_rate: u32,
+    bits_per_sample: u16,
+) -> Vec<(Vec<u8>, u32, u64)> {
+    const BLOCK_FRAMES: usize = 1024;
+    let total_frames = samples.len() / channels.max(1);
+    let mut chunks = Vec::new();
+    let mut frame_cursor = 0usize;
+    while frame_cursor < total_frames {
+        let take = (total_frames - frame_cursor).min(BLOCK_FRAMES);
+        let start = frame_cursor * channels;
+        let end = (frame_cursor + take) * channels;
+        let bytes_per_sample = if bits_per_sample >= 24 { 3 } else { 2 };
+        let mut raw = Vec::with_capacity(take * channels * bytes_per_sample);
+        if bits_per_sample >= 24 {
+            for &s in &samples[start..end] {
+                let v = (s.clamp(-1.0, 1.0) * 8_388_607.0).round() as i32;
+                let le = v.to_le_bytes();
+                raw.extend_from_slice(&le[..3]);
+            }
+        } else {
+            for &s in &samples[start..end] {
+                let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let pts_us = (frame_cursor as u128 * 1_000_000 / u128::from(sample_rate.max(1))) as u64;
+        chunks.push((raw, take as u32, pts_us));
+        frame_cursor += take;
+    }
+    if chunks.is_empty() {
+        let bytes_per_sample = if bits_per_sample >= 24 { 3 } else { 2 };
+        chunks.push((
+            vec![0u8; BLOCK_FRAMES * channels.max(1) * bytes_per_sample],
+            BLOCK_FRAMES as u32,
+            0,
+        ));
+    }
+    chunks
 }
 
 /// Encode RGB24 video frames together with all source soundtracks (`0..N` tracks,
@@ -4648,24 +4996,58 @@ pub(crate) fn write_rgb_container(
     frames: &[Vec<u8>],
     soundtracks: ExportAudio<'_>,
 ) -> R<u64> {
+    let profile = ExportVideoProfile::default_with_bitrate(video_bitrate_kbps);
+    let summary = write_rgb_container_streamed(
+        path,
+        container,
+        width,
+        height,
+        fps,
+        &profile,
+        frames.len(),
+        soundtracks,
+        |idx| Ok(std::borrow::Cow::Borrowed(frames[idx].as_slice())),
+    )?;
+    Ok(summary.bytes)
+}
+
+/// Stream-encode RGB24 video frames through ingest-ready codecs (`h264`,
+/// `h264_intra`, `hevc_intra`), rate-control modes (`vbr_1pass`, `vbr_2pass`,
+/// `cbr`, `cqp`, `crf` with target and max bitrate), constant frame rate, and
+/// multi-track audio (`passthrough`, `aac`, `pcm_s16le`, `pcm_s24le`) with
+/// millisecond-accurate audio offset resync.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_rgb_container_streamed<'a, F>(
+    path: &Path,
+    container: RecordingContainer,
+    width: usize,
+    height: usize,
+    fps: (u32, u32),
+    export_profile: &ExportVideoProfile,
+    total_frames: usize,
+    soundtracks: ExportAudio<'_>,
+    mut produce_frame: F,
+) -> R<ExportSummary>
+where
+    F: FnMut(usize) -> R<std::borrow::Cow<'a, [u8]>>,
+{
     if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
         return Err(format!(
             "Container output needs even dimensions of at least 16 pixels (requested {width}x{height})"
         ));
     }
-    if fps.0 == 0 || fps.1 == 0 || video_bitrate_kbps == 0 {
-        return Err("Invalid picture rate or bitrate".into());
+    if fps.0 == 0 || fps.1 == 0 {
+        return Err("Invalid picture rate".into());
     }
-    if frames.is_empty() {
+    if total_frames == 0 {
         return Err("The output carries no pictures".into());
     }
+    export_profile.validate_for_container(container)?;
     let expected_rgb = width
         .checked_mul(height)
         .and_then(|n| n.checked_mul(3))
         .ok_or("Picture dimensions overflow")?;
-    if frames.iter().any(|f| f.len() != expected_rgb) {
-        return Err("A processed picture has an invalid RGB24 length".into());
-    }
+
     let audio = match soundtracks {
         ExportAudio::Pcm(tracks) => tracks,
         ExportAudio::Aac(_) => &[],
@@ -4675,128 +5057,297 @@ pub(crate) fn write_rgb_container(
             || sound.sample_rate == 0
             || sound.samples.len() % sound.channels != 0
         {
-            return Err("The soundtrack format is unsupported by the AAC encoder".into());
+            return Err("The soundtrack format is unsupported by the audio encoder".into());
         }
         if sound.samples.iter().any(|sample| !sample.is_finite()) {
             return Err("The soundtrack contains a nonfinite sample".into());
         }
     }
     validate_safe_new_output_path(path)?;
+
     let rounded_fps =
         ((u64::from(fps.0) + u64::from(fps.1) / 2) / u64::from(fps.1.max(1))).max(1) as u32;
-    let options = ContainerEncodeOptions::basic_default(
+    let mut options = ContainerEncodeOptions::basic_default(
         container,
         width,
         height,
         fps,
-        video_bitrate_kbps,
+        export_profile.video_bitrate_kbps,
         None,
     );
-    let mut hcfg = H264EncoderConfig::new(width, height, rounded_fps, video_bitrate_kbps.max(64));
-    hcfg.keyframe_interval = options.keyframe_interval_frames.max(1);
-    hcfg.use_cabac = true;
-    hcfg.rate_control = RateControlMode::Vbr;
-    hcfg.texture_cleanup = TextureCleanup::Balanced;
-    hcfg.encoder_preference = H264Pref::PreferHardware;
-    let mut v_encoder = RealH264Encoder::with_config(hcfg);
-    let avcc_record = v_encoder.avcc_record();
-    let mem_policy = match crate::memory_budget::shared_policy().mode {
+    options.cfr = export_profile.cfr;
+    options.video_codec = match export_profile.codec {
+        ExportVideoCodec::HevcIntra => RecordingVideoCodec::Hevc,
+        ExportVideoCodec::H264 | ExportVideoCodec::H264Intra => RecordingVideoCodec::H264,
+    };
+    options.rate_control = export_profile.rate_control.key().to_owned();
+    options.max_bitrate_kbps = export_profile.video_max_bitrate_kbps;
+    options.qp_crf = export_profile.qp_crf;
+    options.profile = export_profile.profile.clone();
+    options.audio_sync_offset_ms = export_profile.audio_sync_offset_ms;
+    options.keyframe_interval_frames = if export_profile.codec.is_intra() {
+        1
+    } else {
+        export_profile
+            .keyframe_interval
+            .unwrap_or_else(|| rounded_fps.saturating_mul(2).max(1))
+    };
+
+    let mem_policy_cfg = crate::memory_budget::shared_policy();
+    let mem_policy = match mem_policy_cfg.mode {
         crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
         crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
         crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
     };
-    let topology = ComputeTopology::discover(mem_policy, false);
+    let ceiling_opt = (mem_policy_cfg.system_ceiling() != crate::memory_budget::UNBOUNDED_CEILING)
+        .then_some(mem_policy_cfg.system_ceiling());
+    let topology = ComputeTopology::discover_with_memory(
+        mem_policy_cfg.capacity.system_total,
+        ceiling_opt,
+        mem_policy,
+        crate::overrides::accelerators_enabled(),
+    );
 
-    let mut encoded = Vec::with_capacity(audio.len());
-    for sound in audio {
-        let rate = if matches!(
-            sound.sample_rate,
-            7_350
-                | 8_000
-                | 11_025
-                | 12_000
-                | 16_000
-                | 22_050
-                | 24_000
-                | 32_000
-                | 44_100
-                | 48_000
-                | 64_000
-                | 88_200
-                | 96_000
-        ) {
-            sound.sample_rate
-        } else {
-            48_000
-        };
-        let audio_kbps = if sound.channels > 2 {
-            (video_bitrate_kbps / 4).clamp(192, 640)
-        } else {
-            (video_bitrate_kbps / 8).clamp(96, 512)
-        };
-        let enc = AacEncoder::new(rate, sound.channels as u16, audio_kbps);
-        let mut pcm: Vec<i16> = sound
-            .samples
-            .iter()
-            .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
-            .collect();
-        if rate != sound.sample_rate {
-            pcm = crate::media_pipeline::aac::resample_pcm_i16(
-                &pcm,
-                sound.channels,
-                sound.sample_rate,
-                rate,
+    // True Pass-1 complexity analysis for VBR 2-pass (bounded O(1 frame) RAM).
+    let two_pass_plan: Option<Vec<u64>> = if export_profile.rate_control == ExportRateControl::Vbr2Pass
+        && export_profile.codec != ExportVideoCodec::HevcIntra
+    {
+        let mut complexities = Vec::with_capacity(total_frames);
+        let mut prev_y: Option<Vec<u8>> = None;
+        for idx in 0..total_frames {
+            let rgb = produce_frame(idx)?;
+            if rgb.len() != expected_rgb {
+                return Err("A processed picture has an invalid RGB24 length".into());
+            }
+            let (y, _u, _v) = rgb24_to_yuv420p(&rgb, width, height)?;
+            let c = crate::media_pipeline::h264::measure_frame_complexity(
+                &y,
+                prev_y.as_deref(),
+                width,
+                height,
             );
+            complexities.push(c);
+            prev_y = Some(y);
         }
-        let frame_len = 1024 * sound.channels;
-        if pcm.is_empty() {
-            pcm.resize(frame_len, 0);
-        } else if pcm.len() % frame_len != 0 {
-            pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
-        }
-        let packets = enc.encode_pcm(&pcm, 0);
-        let lower_lang = [
-            sound.language[0].to_ascii_lowercase(),
-            sound.language[1].to_ascii_lowercase(),
-            sound.language[2].to_ascii_lowercase(),
-        ];
-        let language = if lower_lang.iter().all(u8::is_ascii_lowercase) {
-            lower_lang
-        } else {
-            *b"und"
-        };
-        encoded.push(EncodedTrack {
-            name: sound.name.to_owned(),
-            language,
-            rate: enc.sample_rate,
-            channels: enc.channels,
-            asc: enc.audio_specific_config(),
-            bitrate_bps: audio_kbps * 1_000,
-            packets,
-        });
+        Some(crate::media_pipeline::h264::allocate_two_pass_bits(
+            &complexities,
+            export_profile.video_bitrate_kbps,
+            export_profile.video_max_bitrate_kbps,
+            fps,
+        ))
+    } else {
+        None
+    };
+
+    enum StreamVideoEncoder {
+        H264(RealH264Encoder),
+        HevcIntra(HevcIntraEncoder),
     }
 
-    let encoded_audio = match soundtracks {
-        ExportAudio::Pcm(_) => encoded.as_slice(),
-        ExportAudio::Aac(tracks) => tracks,
+    let (mut video_enc, v_fourcc, v_cfg_fourcc, v_config) = match export_profile.codec {
+        ExportVideoCodec::HevcIntra => {
+            let enc = HevcIntraEncoder::new(width, height, fps);
+            let hvcc = enc.hvcc.clone();
+            (StreamVideoEncoder::HevcIntra(enc), *b"hvc1", *b"hvcC", hvcc)
+        }
+        ExportVideoCodec::H264 | ExportVideoCodec::H264Intra => {
+            let mut hcfg = H264EncoderConfig::new(
+                width,
+                height,
+                rounded_fps,
+                export_profile.video_bitrate_kbps.max(64),
+            );
+            hcfg.max_bitrate_kbps = export_profile.video_max_bitrate_kbps;
+            hcfg.keyframe_interval = options.keyframe_interval_frames.max(1);
+            hcfg.use_cabac = !export_profile.profile.eq_ignore_ascii_case("baseline");
+            if export_profile.codec == ExportVideoCodec::H264Intra {
+                hcfg.qp_min = 4;
+            }
+            hcfg.rate_control = match export_profile.rate_control {
+                ExportRateControl::Vbr1Pass | ExportRateControl::Vbr2Pass => RateControlMode::Vbr,
+                ExportRateControl::Cbr => RateControlMode::Cbr,
+                ExportRateControl::Cqp => RateControlMode::Cqp {
+                    qp: export_profile.qp_crf.clamp(0, 51),
+                },
+                ExportRateControl::Crf => RateControlMode::Crf {
+                    crf: export_profile.qp_crf.clamp(0, 51),
+                },
+            };
+            hcfg.texture_cleanup = TextureCleanup::Balanced;
+            hcfg.encoder_preference = H264Pref::PreferHardware;
+            let enc = RealH264Encoder::with_config(hcfg);
+            let avcc = enc.avcc_record();
+            (StreamVideoEncoder::H264(enc), *b"avc1", *b"avcC", avcc)
+        }
     };
+
+    // Prepare audio tracks according to export_profile.audio_codec and offset.
+    let mut prepared_audio: Vec<PreparedAudioTrack> = Vec::new();
+    let effective_audio_codec_label: &'static str;
+    match (soundtracks, export_profile.audio_codec) {
+        (ExportAudio::Aac(tracks), ExportAudioCodec::Passthrough)
+            if export_profile.audio_sync_offset_ms == 0 =>
+        {
+            effective_audio_codec_label = if tracks.is_empty() { "none" } else { "aac" };
+            for track in tracks {
+                prepared_audio.push(PreparedAudioTrack::Aac(track.clone()));
+            }
+        }
+        (ExportAudio::Aac(_), _) => {
+            return Err(
+                "Internal error: PCM soundtracks are required when transcoding or shifting audio"
+                    .into(),
+            );
+        }
+        (ExportAudio::Pcm(tracks), codec) => {
+            let use_pcm = matches!(
+                codec,
+                ExportAudioCodec::PcmS16Le | ExportAudioCodec::PcmS24Le
+            );
+            effective_audio_codec_label = if tracks.is_empty() {
+                "none"
+            } else {
+                match codec {
+                    ExportAudioCodec::Passthrough | ExportAudioCodec::Aac => "aac",
+                    ExportAudioCodec::PcmS16Le => "pcm_s16le",
+                    ExportAudioCodec::PcmS24Le => "pcm_s24le",
+                }
+            };
+            for sound in tracks {
+                let lower_lang = [
+                    sound.language[0].to_ascii_lowercase(),
+                    sound.language[1].to_ascii_lowercase(),
+                    sound.language[2].to_ascii_lowercase(),
+                ];
+                let language = if lower_lang.iter().all(u8::is_ascii_lowercase) {
+                    lower_lang
+                } else {
+                    *b"und"
+                };
+                let shifted = shift_pcm_samples_for_offset(
+                    sound.samples,
+                    sound.channels,
+                    sound.sample_rate,
+                    export_profile.audio_sync_offset_ms,
+                );
+                if use_pcm {
+                    let bits_per_sample = if codec == ExportAudioCodec::PcmS24Le { 24 } else { 16 };
+                    let chunks =
+                        pack_pcm_chunks(&shifted, sound.channels, sound.sample_rate, bits_per_sample);
+                    prepared_audio.push(PreparedAudioTrack::Pcm {
+                        name: sound.name.to_owned(),
+                        language,
+                        rate: sound.sample_rate,
+                        channels: sound.channels as u16,
+                        bits_per_sample,
+                        chunks,
+                    });
+                } else {
+                    let rate = if matches!(
+                        sound.sample_rate,
+                        7_350
+                            | 8_000
+                            | 11_025
+                            | 12_000
+                            | 16_000
+                            | 22_050
+                            | 24_000
+                            | 32_000
+                            | 44_100
+                            | 48_000
+                            | 64_000
+                            | 88_200
+                            | 96_000
+                    ) {
+                        sound.sample_rate
+                    } else {
+                        48_000
+                    };
+                    let audio_kbps = if sound.channels > 2 {
+                        (export_profile.video_bitrate_kbps / 4).clamp(192, 640)
+                    } else {
+                        (export_profile.video_bitrate_kbps / 8).clamp(96, 512)
+                    };
+                    let enc = AacEncoder::new(rate, sound.channels as u16, audio_kbps);
+                    let mut pcm: Vec<i16> = shifted
+                        .iter()
+                        .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+                        .collect();
+                    if rate != sound.sample_rate {
+                        pcm = crate::media_pipeline::aac::resample_pcm_i16(
+                            &pcm,
+                            sound.channels,
+                            sound.sample_rate,
+                            rate,
+                        );
+                    }
+                    let frame_len = 1024 * sound.channels;
+                    if pcm.is_empty() {
+                        pcm.resize(frame_len, 0);
+                    } else if pcm.len() % frame_len != 0 {
+                        pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
+                    }
+                    let packets = enc.encode_pcm(&pcm, 0);
+                    prepared_audio.push(PreparedAudioTrack::Aac(EncodedTrack {
+                        name: sound.name.to_owned(),
+                        language,
+                        rate: enc.sample_rate,
+                        channels: enc.channels,
+                        asc: enc.audio_specific_config(),
+                        bitrate_bps: audio_kbps * 1_000,
+                        packets,
+                    }));
+                }
+            }
+        }
+    }
+
+    let mut keyframe_count = 0usize;
+    let mut total_video_bits = 0u64;
+    let mut hevc_peak_kbps = 0u32;
+
+    let mut encode_one = |idx: usize,
+                          rgb: &[u8],
+                          pts_us: u64,
+                          enc: &mut StreamVideoEncoder|
+     -> R<(Vec<u8>, bool)> {
+        if rgb.len() != expected_rgb {
+            return Err("A processed picture has an invalid RGB24 length".into());
+        }
+        let (y, u, v) = rgb24_to_yuv420p(rgb, width, height)?;
+        match enc {
+            StreamVideoEncoder::H264(h264) => {
+                if let Some(plan) = two_pass_plan.as_ref() {
+                    h264.set_planned_frame_bits(plan.get(idx).copied());
+                }
+                let force_key = idx == 0 || export_profile.codec == ExportVideoCodec::H264Intra;
+                let (sample, _) = h264.encode_yuv420p(&topology, &y, &u, &v, pts_us, force_key);
+                total_video_bits = total_video_bits.saturating_add((sample.avcc_sample.len() as u64) * 8);
+                if sample.keyframe {
+                    keyframe_count += 1;
+                }
+                Ok((sample.avcc_sample, sample.keyframe))
+            }
+            StreamVideoEncoder::HevcIntra(hevc) => {
+                let sample = hevc.encode_idr_hvcc(&y, &u, &v);
+                let bits = (sample.len() as u64) * 8;
+                total_video_bits = total_video_bits.saturating_add(bits);
+                let inst_kbps = ((bits as u128 * u128::from(fps.0)) / u128::from(fps.1.max(1)) / 1000) as u32;
+                hevc_peak_kbps = hevc_peak_kbps.max(inst_kbps);
+                keyframe_count += 1;
+                Ok((sample, true))
+            }
+        }
+    };
+
     let track_headers = || {
-        encoded_audio
+        prepared_audio
             .iter()
             .enumerate()
-            .map(|(idx, track)| AudioTrackHeader {
-                name: &track.name,
-                language: track.language,
-                rate: track.rate,
-                channels: track.channels,
-                enabled: idx == 0,
-                codec: AudioHeaderCodec::Aac {
-                    asc: track.asc,
-                    bitrate_bps: track.bitrate_bps,
-                },
-            })
+            .map(|(idx, track)| track.header(idx == 0))
             .collect::<Vec<_>>()
     };
+
     write_new_media_file(path, |file| match container {
         RecordingContainer::Mp4 => {
             let mut writer = Mp4Writer::create_with_file(
@@ -4809,9 +5360,12 @@ pub(crate) fn write_rgb_container(
                 &[],
             )?;
             writer.set_picture_rate(fps.0, fps.1)?;
-            writer.set_video_config(avcc_record);
-            let mut track_ids = Vec::with_capacity(encoded_audio.len());
-            for track in encoded_audio {
+            writer.set_video_codec(v_fourcc, v_cfg_fourcc, v_config);
+            let mut track_ids = Vec::with_capacity(prepared_audio.len());
+            for track in &prepared_audio {
+                let PreparedAudioTrack::Aac(track) = track else {
+                    return Err("MP4 container only accepts AAC audio tracks".into());
+                };
                 let id = writer.add_audio(AudioTrackSpec::aac(
                     &track.name,
                     track.language,
@@ -4821,17 +5375,19 @@ pub(crate) fn write_rgb_container(
                 ));
                 track_ids.push(id);
             }
-            for (idx, rgb) in frames.iter().enumerate() {
-                let (y, u, v) = rgb24_to_yuv420p(rgb, width, height)?;
+            for idx in 0..total_frames {
+                let rgb = produce_frame(idx)?;
                 let pts_us =
                     (idx as u128 * 1_000_000 * u128::from(fps.1) / u128::from(fps.0)) as u64;
-                let (sample, _) = v_encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, idx == 0);
-                writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+                let (sample, keyframe) = encode_one(idx, &rgb, pts_us, &mut video_enc)?;
+                writer.write_video_sample(&sample, keyframe)?;
             }
-            for (id, track) in track_ids.into_iter().zip(encoded_audio) {
-                for pkt in &track.packets {
-                    writer.set_audio_frame_samples(id, pkt.samples_per_channel);
-                    writer.write_audio_sample(id, &pkt.data)?;
+            for (id, track) in track_ids.into_iter().zip(&prepared_audio) {
+                if let PreparedAudioTrack::Aac(track) = track {
+                    for pkt in &track.packets {
+                        writer.set_audio_frame_samples(id, pkt.samples_per_channel);
+                        writer.write_audio_sample(id, &pkt.data)?;
+                    }
                 }
             }
             writer.finish().map(|_| ())
@@ -4841,21 +5397,30 @@ pub(crate) fn write_rgb_container(
                 file,
                 true,
                 &options,
-                *b"avc1",
-                &avcc_record,
+                v_fourcc,
+                &v_config,
                 &track_headers(),
-                !encoded_audio.is_empty(),
+                !prepared_audio.is_empty(),
             )?;
-            for (idx, rgb) in frames.iter().enumerate() {
-                let (y, u, v) = rgb24_to_yuv420p(rgb, width, height)?;
+            for idx in 0..total_frames {
+                let rgb = produce_frame(idx)?;
                 let pts_us =
                     (idx as u128 * 1_000_000 * u128::from(fps.1) / u128::from(fps.0)) as u64;
-                let (sample, _) = v_encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, idx == 0);
-                writer.write_video(&sample.avcc_sample, options.fps.1, sample.keyframe)?;
+                let (sample, keyframe) = encode_one(idx, &rgb, pts_us, &mut video_enc)?;
+                writer.write_video(&sample, options.fps.1, keyframe)?;
             }
-            for (t_idx, track) in encoded_audio.iter().enumerate() {
-                for pkt in &track.packets {
-                    writer.write_audio_track(t_idx, &pkt.data, pkt.samples_per_channel)?;
+            for (t_idx, track) in prepared_audio.iter().enumerate() {
+                match track {
+                    PreparedAudioTrack::Aac(track) => {
+                        for pkt in &track.packets {
+                            writer.write_audio_track(t_idx, &pkt.data, pkt.samples_per_channel)?;
+                        }
+                    }
+                    PreparedAudioTrack::Pcm { chunks, .. } => {
+                        for (raw, frames, _) in chunks {
+                            writer.write_audio_track(t_idx, raw, *frames)?;
+                        }
+                    }
                 }
             }
             writer.finish()
@@ -4864,50 +5429,67 @@ pub(crate) fn write_rgb_container(
             let mut writer = MatroskaWriter::create(
                 file,
                 &options,
-                *b"avc1",
-                &avcc_record,
+                v_fourcc,
+                &v_config,
                 &track_headers(),
-                !encoded_audio.is_empty(),
+                !prepared_audio.is_empty(),
             )?;
-            let mut audio_cursors = vec![0usize; encoded_audio.len()];
-            for (idx, rgb) in frames.iter().enumerate() {
-                let (y, u, v) = rgb24_to_yuv420p(rgb, width, height)?;
+            let mut audio_cursors = vec![0usize; prepared_audio.len()];
+            for idx in 0..total_frames {
+                let rgb = produce_frame(idx)?;
                 let pts_us =
                     (idx as u128 * 1_000_000 * u128::from(fps.1) / u128::from(fps.0)) as u64;
                 let pts_ms = pts_us / 1_000;
                 let next_video_us = (((idx + 1) as u128) * 1_000_000 * u128::from(fps.1)
                     / u128::from(fps.0)) as u64;
-                let (sample, _) = v_encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, idx == 0);
-                writer.write_video(&sample.avcc_sample, pts_ms, sample.keyframe)?;
-                for (t_idx, track) in encoded_audio.iter().enumerate() {
-                    while let Some(pkt) = track.packets.get(audio_cursors[t_idx]) {
-                        if pkt.pts_us < next_video_us {
-                            let a_ms = pkt.pts_us / 1_000;
-                            writer.write_audio_track(t_idx, &pkt.data, a_ms)?;
-                            audio_cursors[t_idx] += 1;
-                        } else {
-                            break;
+                let (sample, keyframe) = encode_one(idx, &rgb, pts_us, &mut video_enc)?;
+                writer.write_video(&sample, pts_ms, keyframe)?;
+                for (t_idx, track) in prepared_audio.iter().enumerate() {
+                    match track {
+                        PreparedAudioTrack::Aac(track) => {
+                            while let Some(pkt) = track.packets.get(audio_cursors[t_idx]) {
+                                if pkt.pts_us < next_video_us {
+                                    writer.write_audio_track(t_idx, &pkt.data, pkt.pts_us / 1_000)?;
+                                    audio_cursors[t_idx] += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        PreparedAudioTrack::Pcm { chunks, .. } => {
+                            while let Some((raw, _, a_pts_us)) = chunks.get(audio_cursors[t_idx]) {
+                                if *a_pts_us < next_video_us {
+                                    writer.write_audio_track(t_idx, raw, *a_pts_us / 1_000)?;
+                                    audio_cursors[t_idx] += 1;
+                                } else {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
             }
-            for (t_idx, track) in encoded_audio.iter().enumerate() {
-                while let Some(pkt) = track.packets.get(audio_cursors[t_idx]) {
-                    let a_ms = pkt.pts_us / 1_000;
-                    writer.write_audio_track(t_idx, &pkt.data, a_ms)?;
-                    audio_cursors[t_idx] += 1;
+            for (t_idx, track) in prepared_audio.iter().enumerate() {
+                match track {
+                    PreparedAudioTrack::Aac(track) => {
+                        while let Some(pkt) = track.packets.get(audio_cursors[t_idx]) {
+                            writer.write_audio_track(t_idx, &pkt.data, pkt.pts_us / 1_000)?;
+                            audio_cursors[t_idx] += 1;
+                        }
+                    }
+                    PreparedAudioTrack::Pcm { chunks, .. } => {
+                        while let Some((raw, _, a_pts_us)) = chunks.get(audio_cursors[t_idx]) {
+                            writer.write_audio_track(t_idx, raw, *a_pts_us / 1_000)?;
+                            audio_cursors[t_idx] += 1;
+                        }
+                    }
                 }
             }
             let frame_dur_ms = (1_000.0 * f64::from(fps.1)) / f64::from(fps.0);
-            let v_dur_ms = frames.len() as f64 * frame_dur_ms;
-            let duration_ms = encoded_audio.iter().fold(v_dur_ms, |end, track| {
-                let samples: u64 = track
-                    .packets
-                    .iter()
-                    .map(|p| u64::from(p.samples_per_channel))
-                    .sum();
-                end.max(samples as f64 * 1000.0 / f64::from(track.rate))
-            });
+            let v_dur_ms = total_frames as f64 * frame_dur_ms;
+            let duration_ms = prepared_audio
+                .iter()
+                .fold(v_dur_ms, |end, track| end.max(track.duration_ms()));
             writer.finish(duration_ms)
         }
         other => {
@@ -4917,9 +5499,42 @@ pub(crate) fn write_rgb_container(
             ));
         }
     })?;
-    std::fs::metadata(path)
+
+    let bytes = std::fs::metadata(path)
         .map(|meta| meta.len())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let (average_bitrate_kbps, peak_window_bitrate_kbps) = match &video_enc {
+        StreamVideoEncoder::H264(h264) => (
+            h264.average_bitrate_kbps(),
+            h264.peak_window_bitrate_kbps(),
+        ),
+        StreamVideoEncoder::HevcIntra(_) => {
+            let avg = if total_frames > 0 {
+                ((total_video_bits as u128 * u128::from(fps.0))
+                    / (total_frames as u128 * u128::from(fps.1.max(1)))
+                    / 1000) as u32
+            } else {
+                0
+            };
+            (avg, hevc_peak_kbps.max(avg))
+        }
+    };
+
+    Ok(ExportSummary {
+        bytes,
+        video_codec: export_profile.codec.key(),
+        rate_control: export_profile.rate_control.key(),
+        passes: if two_pass_plan.is_some() { 2 } else { 1 },
+        all_intra: export_profile.codec.is_intra() || keyframe_count == total_frames,
+        cfr: export_profile.cfr,
+        keyframe_count,
+        output_frames: total_frames,
+        average_bitrate_kbps,
+        peak_window_bitrate_kbps,
+        audio_codec: effective_audio_codec_label,
+        audio_tracks: prepared_audio.len(),
+        threads_used: topology.active_workers(total_frames),
+    })
 }
 
 // ---------------------------------------------------------------------------

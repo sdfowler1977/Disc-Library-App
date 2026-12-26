@@ -236,7 +236,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "overlay_removal"
-                | "smart_crop"
+                | "frame_crop"
                 | "output_projector"
                 | "layout_scaling"
                 | "restore_presets"

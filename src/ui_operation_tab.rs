@@ -3953,7 +3953,7 @@ fn format_overlay_removal_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
-fn format_smart_crop_lines(response: &OperationValue) -> Vec<String> {
+fn format_frame_crop_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("detect");
     let source = response["source"].as_str().unwrap_or("");
@@ -3967,7 +3967,7 @@ fn format_smart_crop_lines(response: &OperationValue) -> Vec<String> {
         push_wrapped(
             &mut lines,
             format!(
-                "Smart crop layout ({space}): {} display(s)",
+                "Frame crop layout ({space}): {} display(s)",
                 displays.len()
             ),
         );
@@ -4033,7 +4033,7 @@ fn format_smart_crop_lines(response: &OperationValue) -> Vec<String> {
         push_wrapped(
             &mut lines,
             format!(
-                "Smart crop apply ({kind}): {crop_w}x{crop_h} from {src_w}x{src_h}  ·  {format} ({size})"
+                "Frame crop apply ({kind}): {crop_w}x{crop_h} from {src_w}x{src_h}  ·  {format} ({size})"
             ),
         );
         if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
@@ -4043,7 +4043,7 @@ fn format_smart_crop_lines(response: &OperationValue) -> Vec<String> {
         push_wrapped(
             &mut lines,
             format!(
-                "Smart crop detect ({kind}): {crop_w}x{crop_h} from {src_w}x{src_h} ({frames} frame(s))"
+                "Frame crop detect ({kind}): {crop_w}x{crop_h} from {src_w}x{src_h} ({frames} frame(s))"
             ),
         );
     }
@@ -4107,8 +4107,8 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
-        if kind == "smart_crop" {
-            let lines = format_smart_crop_lines(resp);
+        if kind == "frame_crop" {
+            let lines = format_frame_crop_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -4295,7 +4295,7 @@ fn operation_result_lines(
                 | "codec_widgets"
                 | "library_catalog"
                 | "overlay_removal"
-                | "smart_crop"
+                | "frame_crop"
                 | "output_projector"
                 | "audio_track_splitter"
                 | "layout_scaling"
@@ -4515,16 +4515,47 @@ impl OperationPanel {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
                 match self.action {
-                    "detect" => !matches!(key, "output" | "video_bitrate_kbps"),
+                    "detect" => !matches!(
+                        key,
+                        "output"
+                            | "export_profile"
+                            | "video_codec"
+                            | "rate_control"
+                            | "video_bitrate_kbps"
+                            | "video_max_bitrate_kbps"
+                            | "qp_crf"
+                            | "keyframe_interval"
+                            | "video_profile"
+                            | "cfr"
+                            | "audio_codec"
+                            | "fps_sync"
+                            | "audio_sync_offset_ms"
+                    ),
                     _ => true,
                 }
             });
-        } else if self.kind == "smart_crop" {
+        } else if self.kind == "frame_crop" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
                 match self.action {
                     "layout" => key == "source",
-                    "detect" => !matches!(key, "output" | "video_bitrate_kbps" | "accepted_crop"),
+                    "detect" => !matches!(
+                        key,
+                        "output"
+                            | "accepted_crop"
+                            | "export_profile"
+                            | "video_codec"
+                            | "rate_control"
+                            | "video_bitrate_kbps"
+                            | "video_max_bitrate_kbps"
+                            | "qp_crf"
+                            | "keyframe_interval"
+                            | "video_profile"
+                            | "cfr"
+                            | "audio_codec"
+                            | "fps_sync"
+                            | "audio_sync_offset_ms"
+                    ),
                     _ => true,
                 }
             });
@@ -4852,7 +4883,7 @@ impl OperationPanel {
                 | "memory_budget"
                 | "library_catalog"
                 | "overlay_removal"
-                | "smart_crop"
+                | "frame_crop"
                 | "output_projector"
                 | "audio_track_splitter"
                 | "recording_pause"
@@ -5583,7 +5614,7 @@ impl App {
                 || value == "live_chapter_markers"
             {
                 "status"
-            } else if matches!(value, "overlay_removal" | "smart_crop") {
+            } else if matches!(value, "overlay_removal" | "frame_crop") {
                 "detect"
             } else if value == "captions" {
                 "report"
@@ -6588,10 +6619,10 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
-                ("overlay_removal" | "smart_crop", "detect") => "Detect",
+                ("overlay_removal" | "frame_crop", "detect") => "Detect",
                 ("overlay_removal", "remove") => "Remove",
-                ("smart_crop", "layout") => "Layout",
-                ("smart_crop", "apply") => "Apply",
+                ("frame_crop", "layout") => "Layout",
+                ("frame_crop", "apply") => "Apply",
                 ("output_projector", "targets") => "Targets",
                 ("output_projector", "open") => "Open",
                 ("output_projector", "render_frame") => "Render frame",
@@ -7176,7 +7207,7 @@ impl App {
                                     | "codec_widgets"
                                     | "library_catalog"
                                     | "overlay_removal"
-                                    | "smart_crop"
+                                    | "frame_crop"
                                     | "output_projector"
                                     | "layout_scaling"
                                     | "vhs_calibration"
@@ -12664,9 +12695,9 @@ mod operation_tests {
 
 
     #[test]
-    fn overlay_and_smart_crop_operations_tab_outranks_settings_formats_human_lines_and_clears_stale_response() {
+    fn overlay_and_frame_crop_operations_tab_outranks_settings_formats_human_lines_and_clears_stale_response() {
         let _lock = crate::overrides::test_env_lock();
-        let data = crate::overrides::TestDataDir::new("overlay-smartcrop-panel");
+        let data = crate::overrides::TestDataDir::new("overlay-framecrop-panel");
         let dir = data.path.join("media");
         fs::create_dir_all(&dir).unwrap();
         let write_ppm = |path: &std::path::Path, rgb: &[u8]| {
@@ -12828,10 +12859,10 @@ mod operation_tests {
         assert!(remove_lines.iter().any(|l| l.starts_with("Output:")), "{remove_lines:?}");
         assert!(remove_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{remove_lines:?}");
 
-        // Switch to smart_crop and test detect, invalid input clearing, layout, and apply.
+        // Switch to frame_crop and test detect, invalid input clearing, layout, and apply.
         let mut app = App::new(start(true));
         app.action("operations_page").unwrap();
-        app.action("op:kind:smart_crop").unwrap();
+        app.action("op:kind:frame_crop").unwrap();
         app.draw(&mut canvas);
         assert_eq!(app.operation.action, "detect");
         assert!(
@@ -12843,31 +12874,31 @@ mod operation_tests {
         app.action("op:field:min_bar").unwrap();
         app.input("2");
         execute(&mut app, &mut canvas);
-        let resp = app.operation.last_response.as_ref().expect("smart_crop detect stored");
+        let resp = app.operation.last_response.as_ref().expect("frame_crop detect stored");
         if let Some(dir) = std::env::var_os("DISC_LIBRARY_PANEL_SNAPSHOT_DIR") {
             canvas.save_snapshot(&PathBuf::from(dir).join("crop.png").to_string_lossy(), "Crop");
         }
         assert_eq!(resp["kind"], "letterbox");
         let (crop_detect_lines, _) = operation_result_lines(
-            "smart_crop",
+            "frame_crop",
             app.operation.last_response.as_ref(),
             &app.operation.result,
         )
-        .expect("smart_crop detect formats human-readable lines");
-        assert!(crop_detect_lines[0].starts_with("Smart crop detect (letterbox):"), "{crop_detect_lines:?}");
+        .expect("frame_crop detect formats human-readable lines");
+        assert!(crop_detect_lines[0].starts_with("Frame crop detect (letterbox):"), "{crop_detect_lines:?}");
         assert!(crop_detect_lines.iter().any(|l| l.starts_with("Borders:")), "{crop_detect_lines:?}");
         assert!(crop_detect_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{crop_detect_lines:?}");
         assert!(!app.operation.visible_fields().contains(&"accepted_crop:text"));
-        let hint = format_smart_crop_lines(&serde_json::json!({"proposed_crop": "4,10,56,28"}));
+        let hint = format_frame_crop_lines(&serde_json::json!({"proposed_crop": "4,10,56,28"}));
         assert!(hint.iter().any(|line| line.contains("4,10,56,28")));
 
-        // Invalid input on smart_crop clears stale last_response.
+        // Invalid input on frame_crop clears stale last_response.
         app.action("op:field:min_bar").unwrap();
         app.input("xyz");
         app.action("op:execute").unwrap();
         assert!(
             app.operation.last_response.is_none(),
-            "stale smart_crop last_response must clear on invalid input"
+            "stale frame_crop last_response must clear on invalid input"
         );
         assert!(app.operation.result.starts_with("Error:"));
 
@@ -12878,12 +12909,12 @@ mod operation_tests {
         app.operation.source = layout_file.to_str().unwrap().to_owned();
         execute(&mut app, &mut canvas);
         let (layout_lines, _) = operation_result_lines(
-            "smart_crop",
+            "frame_crop",
             app.operation.last_response.as_ref(),
             &app.operation.result,
         )
-        .expect("smart_crop layout formats human-readable lines");
-        assert!(layout_lines[0].starts_with("Smart crop layout (physical):"), "{layout_lines:?}");
+        .expect("frame_crop layout formats human-readable lines");
+        assert!(layout_lines[0].starts_with("Frame crop layout (physical):"), "{layout_lines:?}");
         assert!(layout_lines.iter().any(|l| l.starts_with("Capture bounds:")), "{layout_lines:?}");
         assert!(layout_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{layout_lines:?}");
 
@@ -12902,12 +12933,12 @@ mod operation_tests {
         let bytes = fs::read(&cropped).unwrap();
         assert!(bytes.starts_with(b"P6\n64 32\n255\n"));
         let (apply_lines, _) = operation_result_lines(
-            "smart_crop",
+            "frame_crop",
             app.operation.last_response.as_ref(),
             &app.operation.result,
         )
-        .expect("smart_crop apply formats human-readable lines");
-        assert!(apply_lines[0].starts_with("Smart crop apply (letterbox):"), "{apply_lines:?}");
+        .expect("frame_crop apply formats human-readable lines");
+        assert!(apply_lines[0].starts_with("Frame crop apply (letterbox):"), "{apply_lines:?}");
         assert!(apply_lines.iter().any(|l| l.starts_with("Output:")), "{apply_lines:?}");
         assert!(apply_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{apply_lines:?}");
 
@@ -12918,11 +12949,11 @@ mod operation_tests {
         assert!(!bogus.exists());
         assert!(app.operation.last_response.is_none());
         let (refusal_lines, _) = operation_result_lines(
-            "smart_crop",
+            "frame_crop",
             app.operation.last_response.as_ref(),
             &app.operation.result,
         )
-        .expect("smart_crop refusal formats human-readable error lines");
+        .expect("frame_crop refusal formats human-readable error lines");
         assert!(refusal_lines[0].starts_with("Error:"), "{refusal_lines:?}");
         assert!(refusal_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{refusal_lines:?}");
     }

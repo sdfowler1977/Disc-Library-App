@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:80fe5767ca961db901f6cdd82648910c4061f3322aac7e292cc1763884abea90",
+  "content_digest": "sha256:b1ad2e2362b49530767861fd2faece2e9a971bff2bce39adbdf759e56a8ae2fd",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -81,12 +81,12 @@
     "overlay_removal": {
       "label": "Overlay removal",
       "actions": ["detect", "remove"],
-      "fields": ["source:path", "frames:list:path.path", "fps:text", "output:path", "profile:choice:screen_capture|tape_restoration", "change_threshold:float", "relative_change:float", "ring_noise_floor:float", "min_region_area:uint", "max_region_fraction:float", "dilate_radius:uint", "ring_margin:uint", "corner_margin_fraction:float", "ticker_activity:float", "ticker_min_rows:uint", "ticker_max_height_fraction:float", "intermittent_shift:float", "intermittent_band:float", "intermittent_min_frames:uint", "temporal_half_life:float", "inpaint_radius:uint", "inpaint_iterations:uint", "inpaint_conductance:float", "inpaint_epsilon:float", "video_bitrate_kbps:uint"]
+      "fields": ["source:path", "frames:list:path.path", "fps:text", "fps_sync:choice:conform_cfr|retime_audio|strict", "audio_sync_offset_ms:int", "output:path", "export_profile:choice:default|edit_mezzanine|vbr_two_pass|broadcast_cbr|archival_intra", "video_codec:choice:h264|h264_intra|hevc_intra", "rate_control:choice:vbr_1pass|vbr_2pass|cbr|cqp|crf", "video_bitrate_kbps:uint", "video_max_bitrate_kbps:uint", "qp_crf:uint", "keyframe_interval:uint", "video_profile:choice:baseline|main|high", "cfr:bool", "audio_codec:choice:passthrough|aac|pcm_s16le|pcm_s24le", "profile:choice:screen_capture|tape_restoration", "change_threshold:float", "relative_change:float", "ring_noise_floor:float", "min_region_area:uint", "max_region_fraction:float", "dilate_radius:uint", "ring_margin:uint", "corner_margin_fraction:float", "ticker_activity:float", "ticker_min_rows:uint", "ticker_max_height_fraction:float", "intermittent_shift:float", "intermittent_band:float", "intermittent_min_frames:uint", "temporal_half_life:float", "inpaint_radius:uint", "inpaint_iterations:uint", "inpaint_conductance:float", "inpaint_epsilon:float"]
     },
-    "smart_crop": {
-      "label": "Smart crop",
+    "frame_crop": {
+      "label": "Frame crop",
       "actions": ["detect", "layout", "apply"],
-      "fields": ["source:path", "fps:text", "output:path", "accepted_crop:text", "black_luma:uint", "black_spread:uint", "min_bar:uint", "max_bar_percent:uint", "peer_max_shrink_percent:uint", "video_bitrate_kbps:uint"]
+      "fields": ["source:path", "fps:text", "fps_sync:choice:conform_cfr|retime_audio|strict", "audio_sync_offset_ms:int", "output:path", "export_profile:choice:default|edit_mezzanine|vbr_two_pass|broadcast_cbr|archival_intra", "video_codec:choice:h264|h264_intra|hevc_intra", "rate_control:choice:vbr_1pass|vbr_2pass|cbr|cqp|crf", "video_bitrate_kbps:uint", "video_max_bitrate_kbps:uint", "qp_crf:uint", "keyframe_interval:uint", "video_profile:choice:baseline|main|high", "cfr:bool", "audio_codec:choice:passthrough|aac|pcm_s16le|pcm_s24le", "accepted_crop:text", "black_luma:uint", "black_spread:uint", "min_bar:uint", "max_bar_percent:uint", "peer_max_shrink_percent:uint"]
     },
     "audio_track_splitter": {
       "label": "Audio Track Splitter",

@@ -49,7 +49,7 @@ mod library_catalog;
 mod media_pipeline;
 mod scene_chapters;
 mod scene_qc;
-mod smart_crop;
+mod frame_crop;
 mod series;
 mod subtitles_chapters;
 mod series_planner;
@@ -336,7 +336,7 @@ fn main() {
         println!("{}", series_planner::cli(&a).unwrap_or_default());
         return;
     }
-    if a.get(1).is_some_and(|s| s == "--smart-crop") {
+    if a.get(1).is_some_and(|s| s == "--frame-crop") {
         let legacy_layout = a.get(2).map(String::as_str) == Some("--layout") && a.len() == 4;
         let legacy_path = a.len() == 3
             && a.get(2).is_some_and(|arg| {
@@ -347,7 +347,7 @@ fn main() {
                     && !matches!(arg.as_str(), "detect" | "layout" | "apply")
             });
         if legacy_layout || legacy_path {
-            let out = smart_crop::cli(&a).unwrap_or_default();
+            let out = frame_crop::cli(&a).unwrap_or_default();
             if serde_json::from_str::<serde_json::Value>(&out)
                 .ok()
                 .and_then(|v| v.get("error").cloned())

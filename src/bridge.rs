@@ -5522,15 +5522,26 @@ impl Desktop {
                     },
                     "output": {"type": "string", "minLength": 1},
                     "fps": {"type": ["number", "string"]},
+                    "fps_sync": {"type": "string", "enum": ["conform_cfr", "retime_audio", "strict"]},
+                    "audio_sync_offset_ms": {"type": "integer", "minimum": -10000, "maximum": 10000},
+                    "export_profile": {"type": "string", "enum": ["default", "edit_mezzanine", "vbr_two_pass", "broadcast_cbr", "archival_intra"]},
+                    "video_codec": {"type": "string", "enum": ["h264", "h264_intra", "hevc_intra"]},
+                    "rate_control": {"type": "string", "enum": ["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf"]},
                     "video_bitrate_kbps": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
+                    "video_max_bitrate_kbps": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
+                    "qp_crf": {"type": "integer", "minimum": 0, "maximum": 51},
+                    "keyframe_interval": {"type": "integer", "minimum": 1, "maximum": 600},
+                    "video_profile": {"type": "string", "enum": ["baseline", "main", "high"]},
+                    "cfr": {"type": "boolean"},
+                    "audio_codec": {"type": "string", "enum": ["passthrough", "aac", "pcm_s16le", "pcm_s24le"]},
                     "profile": {"type": "string", "enum": ["screen_capture", "tape_restoration"]},
                     "change_threshold": {"type": "number", "minimum": 0.0},
                     "relative_change": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0},
                     "ring_noise_floor": {"type": "number", "minimum": 0.0},
                     "min_region_area": {"type": "integer", "minimum": 1},
                     "max_region_fraction": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1.0},
-                    "dilate_radius": {"type": "integer", "minimum": 0, "maximum": 64},
-                    "ring_margin": {"type": "integer", "minimum": 1},
+                    "dilate_radius": {"type": "integer", "minimum": 0, "maximum": disc_library::overlay_removal::MAX_DILATE_RADIUS},
+                    "ring_margin": {"type": "integer", "minimum": 1, "maximum": disc_library::overlay_removal::MAX_RING_MARGIN},
                     "corner_margin_fraction": {"type": "number", "exclusiveMinimum": 0.0, "exclusiveMaximum": 1.0},
                     "ticker_activity": {"type": "number", "minimum": 0.0},
                     "ticker_min_rows": {"type": "integer", "minimum": 1},
@@ -5539,12 +5550,12 @@ impl Desktop {
                     "intermittent_band": {"type": "number", "minimum": 0.5},
                     "intermittent_min_frames": {"type": "integer", "minimum": 2},
                     "temporal_half_life": {"type": "number", "exclusiveMinimum": 0.0},
-                    "inpaint_radius": {"type": "integer", "minimum": 1},
-                    "inpaint_iterations": {"type": "integer", "minimum": 1},
+                    "inpaint_radius": {"type": "integer", "minimum": 1, "maximum": disc_library::overlay_removal::MAX_INPAINT_RADIUS},
+                    "inpaint_iterations": {"type": "integer", "minimum": 1, "maximum": disc_library::overlay_removal::MAX_INPAINT_ITERATIONS},
                     "inpaint_conductance": {"type": "number", "exclusiveMinimum": 0.0},
                     "inpaint_epsilon": {"type": "number", "exclusiveMinimum": 0.0}
                 });
-            } else if name == "smart_crop" {
+            } else if name == "frame_crop" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -5553,13 +5564,24 @@ impl Desktop {
                     "layout": {"type": "string", "minLength": 1},
                     "output": {"type": "string", "minLength": 1},
                     "fps": {"type": ["number", "string"]},
+                    "fps_sync": {"type": "string", "enum": ["conform_cfr", "retime_audio", "strict"]},
+                    "audio_sync_offset_ms": {"type": "integer", "minimum": -10000, "maximum": 10000},
+                    "export_profile": {"type": "string", "enum": ["default", "edit_mezzanine", "vbr_two_pass", "broadcast_cbr", "archival_intra"]},
+                    "video_codec": {"type": "string", "enum": ["h264", "h264_intra", "hevc_intra"]},
+                    "rate_control": {"type": "string", "enum": ["vbr_1pass", "vbr_2pass", "cbr", "cqp", "crf"]},
+                    "video_bitrate_kbps": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
+                    "video_max_bitrate_kbps": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
+                    "qp_crf": {"type": "integer", "minimum": 0, "maximum": 51},
+                    "keyframe_interval": {"type": "integer", "minimum": 1, "maximum": 600},
+                    "video_profile": {"type": "string", "enum": ["baseline", "main", "high"]},
+                    "cfr": {"type": "boolean"},
+                    "audio_codec": {"type": "string", "enum": ["passthrough", "aac", "pcm_s16le", "pcm_s24le"]},
                     "black_luma": {"type": "integer", "minimum": 0, "maximum": 255},
                     "black_spread": {"type": "integer", "minimum": 0, "maximum": 255},
                     "min_bar": {"type": "integer", "minimum": 1, "maximum": u32::MAX},
                     "max_bar_percent": {"type": "integer", "minimum": 0, "maximum": 100},
                     "peer_max_shrink_percent": {"type": "integer", "minimum": 0, "maximum": 100},
-                    "accepted_crop": {"type": "string", "minLength": 1, "description": "Apply a reviewed crop in even pixels (x,y,width,height) inside measured content."},
-                    "video_bitrate_kbps": {"type": "integer", "minimum": 1, "maximum": u32::MAX}
+                    "accepted_crop": {"type": "string", "minLength": 1, "description": "Apply a reviewed crop in even pixels (x,y,width,height) inside measured content."}
                 });
             } else if name == "output_projector" {
                 // The bounds a projector request carries are the bounds the
@@ -6478,7 +6500,7 @@ impl App for Desktop {
                     if matches!(
                         k,
                         "overlay_removal"
-                            | "smart_crop"
+                            | "frame_crop"
                             | "network_delivery"
                             | "memory_budget"
                             | "layout_scaling"

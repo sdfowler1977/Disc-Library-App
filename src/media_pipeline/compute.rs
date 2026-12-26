@@ -143,6 +143,14 @@ fn detect_total_memory_bytes() -> u64 {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        if let Some((total, _)) = disc_os_ffi::fs::system_memory_bytes() {
+            if total > 0 {
+                return total;
+            }
+        }
+    }
     32u64 * 1024 * 1024 * 1024
 }
 

@@ -44,7 +44,7 @@ use crate::hdr_color::{PictureSettings, ToneMapper, TransferFunction};
 use crate::native::Canvas;
 use crate::paint::CYAN;
 use crate::preview_viewport::{Rect, Size};
-use crate::smart_crop::{CaptureBounds, Crop, Display, Frame as LumaFrame, Settings as CropSettings};
+use crate::frame_crop::{CaptureBounds, Crop, Display, Frame as LumaFrame, Settings as CropSettings};
 
 /// Current image compute selection, shared with the preview settings surface.
 pub fn accelerator_status() -> serde_json::Value {
@@ -832,7 +832,7 @@ impl ViewportBridge {
         let size = frame.size();
         let luma = luma_of(frame);
         let plane = LumaFrame::new(size.width, size.height, &luma).ok()?;
-        let crop = crate::smart_crop::detect(&plane, &CropSettings::default());
+        let crop = crate::frame_crop::detect(&plane, &CropSettings::default());
         let overlay = overlay_from_crop(size, &crop)?;
         self.measured = Some((timestamp, overlay));
         self.overlay = Some(overlay);

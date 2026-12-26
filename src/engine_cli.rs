@@ -1861,7 +1861,18 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     "frames",
                     "output",
                     "fps",
+                    "fps_sync",
+                    "audio_sync_offset_ms",
+                    "export_profile",
+                    "video_codec",
+                    "rate_control",
                     "video_bitrate_kbps",
+                    "video_max_bitrate_kbps",
+                    "qp_crf",
+                    "keyframe_interval",
+                    "video_profile",
+                    "cfr",
+                    "audio_codec",
                     "profile",
                     "change_threshold",
                     "relative_change",
@@ -1891,7 +1902,7 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 allowed,
             )?;
         }
-        "smart_crop" => {
+        "frame_crop" => {
             let action = match fields.get("action") {
                 None => "detect",
                 Some(Value::String(s)) if matches!(s.as_str(), "detect" | "layout" | "apply") => {
@@ -1899,7 +1910,7 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
                 Some(_) => {
                     return Err(
-                        "smart_crop: action must be \"detect\", \"layout\" or \"apply\"".into(),
+                        "frame_crop: action must be \"detect\", \"layout\" or \"apply\"".into(),
                     );
                 }
             };
@@ -1919,18 +1930,29 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     "source",
                     "output",
                     "fps",
+                    "fps_sync",
+                    "audio_sync_offset_ms",
+                    "export_profile",
+                    "video_codec",
+                    "rate_control",
+                    "video_bitrate_kbps",
+                    "video_max_bitrate_kbps",
+                    "qp_crf",
+                    "keyframe_interval",
+                    "video_profile",
+                    "cfr",
+                    "audio_codec",
                     "black_luma",
                     "black_spread",
                     "min_bar",
                     "max_bar_percent",
                     "peer_max_shrink_percent",
                     "accepted_crop",
-                    "video_bitrate_kbps",
                 ],
                 "layout" => &["action", "source", "layout"],
                 _ => unreachable!(),
             };
-            reject_unknown_fields(&Value::Object(fields.clone()), "smart_crop", allowed)?;
+            reject_unknown_fields(&Value::Object(fields.clone()), "frame_crop", allowed)?;
         }
         _ => {}
     }
@@ -3692,19 +3714,538 @@ fn region_kind_name(kind: crate::overlay_removal::RegionKind) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// overlay removal and smart crop
+// overlay removal and frame crop
 // ---------------------------------------------------------------------------
 
-/// The pictures one overlay removal or smart crop request names, with their
-/// geometry, picture rate and soundtrack.
+const MEDIA_EXPORT_ONLY_FIELDS: &[&str] = &[
+    "export_profile",
+    "video_codec",
+    "rate_control",
+    "video_bitrate_kbps",
+    "video_max_bitrate_kbps",
+    "qp_crf",
+    "keyframe_interval",
+    "video_profile",
+    "cfr",
+    "audio_codec",
+    "fps_sync",
+    "audio_sync_offset_ms",
+];
+
+/// How an explicit `fps` override synchronizes audio-bearing video sources.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FpsSyncMode {
+    /// Preserve exact timeline duration by conforming video frames onto the
+    /// constant output frame rate grid (keeps audio timing aligned).
+    ConformCfr,
+    /// Keep the source frame count played at the requested frame rate and
+    /// resample every audio soundtrack to match the new video duration.
+    RetimeAudio,
+    /// Refuse any conflicting `fps` override on audio-bearing media.
+    Strict,
+}
+
+impl FpsSyncMode {
+    fn parse(raw: &str) -> R<Self> {
+        match raw {
+            "conform_cfr" => Ok(Self::ConformCfr),
+            "retime_audio" => Ok(Self::RetimeAudio),
+            "strict" => Ok(Self::Strict),
+            other => Err(format!(
+                "Unsupported fps_sync {other:?} (expected conform_cfr, retime_audio, or strict)"
+            )),
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::ConformCfr => "conform_cfr",
+            Self::RetimeAudio => "retime_audio",
+            Self::Strict => "strict",
+        }
+    }
+}
+
+/// The pictures one overlay removal or frame crop request names, with their
+/// geometry, source/target picture rates, and soundtracks.
 struct EngineMedia {
     width: u32,
     height: u32,
+    source_fps: (u32, u32),
     fps: (u32, u32),
+    fps_overridden: bool,
     frames: Vec<Vec<u8>>,
     audio: Vec<crate::audio_mastering::Soundtrack>,
     packets: Option<Vec<crate::container_recording::EncodedTrack>>,
     still: bool,
+}
+
+/// RAII residency guard registering working memory against `memory_budget`
+/// and unloading the module immediately when the operation completes or fails.
+struct BudgetReservation(&'static str, u64);
+
+impl BudgetReservation {
+    fn acquire(module: &'static str, bytes: u64) -> R<Self> {
+        let bytes = bytes.max(1);
+        crate::memory_budget::load_shared(module, bytes, 0).map_err(|failure| {
+            let binding = match failure.binding {
+                crate::memory_budget::BudgetBinding::System => "system",
+                crate::memory_budget::BudgetBinding::Accelerator => "accelerator",
+                crate::memory_budget::BudgetBinding::Unified => "unified",
+            };
+            format!(
+                "{module}: working set ({} bytes) exceeds active {binding} memory budget ceiling ({} bytes); raise ceiling or select Performance/YOLO resource mode",
+                failure.system_bytes, failure.ceiling
+            )
+        })?;
+        Ok(Self(module, bytes))
+    }
+
+    fn reserved_bytes(&self) -> u64 {
+        self.1
+    }
+}
+
+impl Drop for BudgetReservation {
+    fn drop(&mut self) {
+        let _ = crate::memory_budget::unload_shared(self.0);
+    }
+}
+
+/// Multicore `ParallelExec` adapter backed by the shared `ComputeTopology`
+/// worker pool.
+struct ComputeExec<'a>(&'a crate::media_pipeline::compute::ComputeTopology);
+
+impl crate::overlay_removal::ParallelExec for ComputeExec<'_> {
+    fn map_ranges<T, F>(&self, total: usize, min_chunk: usize, f: F) -> Vec<T>
+    where
+        T: Send,
+        F: Fn(usize, usize) -> T + Sync,
+    {
+        if total == 0 {
+            return Vec::new();
+        }
+        let min_chunk = min_chunk.max(1);
+        let max_chunks = total.div_ceil(min_chunk).max(1);
+        let workers = self.0.active_workers(max_chunks);
+        if workers <= 1 {
+            return vec![f(0, total)];
+        }
+        let chunk = total.div_ceil(workers).max(min_chunk);
+        let mut ranges = Vec::new();
+        let mut start = 0usize;
+        while start < total {
+            let end = (start + chunk).min(total);
+            ranges.push((start, end));
+            start = end;
+        }
+        let (out, _) = crate::media_pipeline::compute::parallel_map(
+            self.0,
+            "overlay_removal_chunks",
+            &ranges,
+            |&(s, e)| f(s, e),
+        );
+        out
+    }
+}
+
+fn active_compute_topology() -> (
+    crate::memory_budget::BudgetPolicy,
+    crate::media_pipeline::compute::ComputeTopology,
+) {
+    let policy = crate::memory_budget::shared_policy();
+    let mem_policy = match policy.mode {
+        crate::memory_budget::ResourceMode::Yolo => crate::media_pipeline::types::MemoryPolicy::Yolo,
+        crate::memory_budget::ResourceMode::Performance => {
+            crate::media_pipeline::types::MemoryPolicy::Performance
+        }
+        crate::memory_budget::ResourceMode::Standard => {
+            crate::media_pipeline::types::MemoryPolicy::Standard
+        }
+    };
+    let ceiling_opt = (policy.system_ceiling() != crate::memory_budget::UNBOUNDED_CEILING)
+        .then_some(policy.system_ceiling());
+    let topology = crate::media_pipeline::compute::ComputeTopology::discover_with_memory(
+        policy.capacity.system_total,
+        ceiling_opt,
+        mem_policy,
+        crate::overrides::accelerators_enabled(),
+    );
+    (policy, topology)
+}
+
+fn compute_window_frames(
+    policy: &crate::memory_budget::BudgetPolicy,
+    total_frames: usize,
+    per_frame_bytes: u64,
+    fixed_bytes: u64,
+) -> usize {
+    if total_frames <= 1 {
+        return total_frames.max(1);
+    }
+    if policy.mode.is_yolo() || !policy.bounded() {
+        return total_frames;
+    }
+    let ceiling = policy.system_ceiling();
+    let available = ceiling.saturating_sub(fixed_bytes);
+    let per_frame = per_frame_bytes.max(1);
+    let fit = (available / per_frame).clamp(1, 16) as usize;
+    fit.min(total_frames).max(1)
+}
+
+/// Probe the header dimensions of a P6 PPM file without reading its pixel body.
+fn engine_probe_ppm_dims(path: &Path) -> R<(u32, u32)> {
+    use std::io::Read;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut header = vec![0u8; 512];
+    let n = file
+        .read(&mut header)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    header.truncate(n);
+    let mut at = 0usize;
+    if engine_ppm_token(&header, &mut at)? != "P6" {
+        return Err(format!(
+            "{}: only binary P6 PPM pictures are supported",
+            path.display()
+        ));
+    }
+    let width = engine_ppm_token(&header, &mut at)?
+        .parse::<u32>()
+        .map_err(|_| "Invalid PPM width")?;
+    let height = engine_ppm_token(&header, &mut at)?
+        .parse::<u32>()
+        .map_err(|_| "Invalid PPM height")?;
+    if width == 0 || height == 0 {
+        return Err("The picture has no size".into());
+    }
+    Ok((width, height))
+}
+
+/// Estimate decoded source geometry `(width, height, frame_count)` before
+/// full frame materialization so R16 Standard/Performance budgets can refuse
+/// oversized clips before allocating unbounded buffers.
+fn estimate_source_footprint(x: &Value, allow_frames: bool) -> R<Option<(u32, u32, usize)>> {
+    if allow_frames {
+        if let Some(items) = x.get("frames").and_then(Value::as_array) {
+            if let Some(first) = items.first() {
+                let first_path = match first {
+                    Value::String(text) if !text.trim().is_empty() => text.as_str(),
+                    Value::Object(map) => match map.get("path") {
+                        Some(Value::String(text)) if !text.trim().is_empty() => text.as_str(),
+                        _ => return Ok(None),
+                    },
+                    _ => return Ok(None),
+                };
+                if let Ok((w, h)) = engine_probe_ppm_dims(Path::new(first_path)) {
+                    return Ok(Some((w, h, items.len())));
+                }
+            }
+            return Ok(None);
+        }
+    }
+    let Some(source) = strict_opt_path(x, "source")? else {
+        return Ok(None);
+    };
+    let path = Path::new(source);
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ppm"))
+    {
+        if let Ok((w, h)) = engine_probe_ppm_dims(path) {
+            return Ok(Some((w, h, 1)));
+        }
+        return Ok(None);
+    }
+    use crate::media_pipeline::source::{detect, SourceKind};
+    if matches!(detect(path), Ok(SourceKind::Mp4)) {
+        if let Ok(tracks) = crate::media_pipeline::mp4::read_tracks(path) {
+            if let Some(v) = tracks.iter().find(|t| t.is_video()) {
+                if v.width > 0 && v.height > 0 && !v.sizes.is_empty() {
+                    return Ok(Some((v.width, v.height, v.sizes.len())));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Resample interleaved `f32` PCM samples by `dur_scale = new_duration / old_duration`
+/// while preserving sample rate, channels, language, and track name.
+fn retime_soundtrack_duration(
+    track: &crate::audio_mastering::Soundtrack,
+    dur_scale: f64,
+) -> R<crate::audio_mastering::Soundtrack> {
+    if !dur_scale.is_finite() || !(0.25..=4.0).contains(&dur_scale) {
+        return Err(format!(
+            "Audio retime ratio ({dur_scale:.4}) is outside the supported 0.25x..=4.0x range"
+        ));
+    }
+    let ch = track.channels.max(1);
+    let src_frames = track.samples.len() / ch;
+    if src_frames == 0 {
+        return Ok(track.clone());
+    }
+    let dst_frames = ((src_frames as f64) * dur_scale).round().max(1.0) as usize;
+    let total_samples = dst_frames
+        .checked_mul(ch)
+        .ok_or("Retimed audio sample count overflows")?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_samples)
+        .map_err(|_| "Memory allocation failed while retiming soundtrack".to_string())?;
+    if src_frames == 1 || dst_frames == 1 {
+        for _ in 0..dst_frames {
+            out.extend_from_slice(&track.samples[..ch]);
+        }
+    } else {
+        let step = (src_frames - 1) as f64 / (dst_frames - 1) as f64;
+        for i in 0..dst_frames {
+            let pos = (i as f64) * step;
+            let idx0 = (pos.floor() as usize).min(src_frames - 1);
+            let idx1 = (idx0 + 1).min(src_frames - 1);
+            let frac = (pos - idx0 as f64) as f32;
+            let base0 = idx0 * ch;
+            let base1 = idx1 * ch;
+            for c in 0..ch {
+                let s0 = track.samples[base0 + c];
+                let s1 = track.samples[base1 + c];
+                out.push(s0 + (s1 - s0) * frac);
+            }
+        }
+    }
+    let mut retimed = crate::audio_mastering::Soundtrack::new(track.sample_rate, ch, out);
+    retimed.name = track.name.clone();
+    retimed.language = track.language;
+    Ok(retimed)
+}
+
+/// Build the full ingest-ready export profile and FPS sync policy from a
+/// request and its merged settings defaults.
+fn parse_media_export_controls(
+    x: &Value,
+    format: EngineOutputFormat,
+) -> R<(crate::container_recording::ExportVideoProfile, FpsSyncMode)> {
+    use crate::container_recording::{
+        ExportAudioCodec, ExportRateControl, ExportVideoCodec, ExportVideoProfile,
+        RecordingContainer,
+    };
+
+    let export_preset = match x.get("export_profile") {
+        None => "default",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => {
+            return Err(
+                "export_profile must be \"default\", \"edit_mezzanine\", \"vbr_two_pass\", \"broadcast_cbr\", or \"archival_intra\""
+                    .into(),
+            )
+        }
+    };
+
+    let mut profile = ExportVideoProfile::default_with_bitrate(8000);
+    match export_preset {
+        "default" => {}
+        "edit_mezzanine" => {
+            profile.codec = ExportVideoCodec::H264Intra;
+            profile.rate_control = ExportRateControl::Cqp;
+            profile.qp_crf = 12;
+            profile.keyframe_interval = Some(1);
+            profile.video_bitrate_kbps = 50_000;
+            profile.cfr = true;
+            profile.audio_codec = match format {
+                EngineOutputFormat::Mov | EngineOutputFormat::Mkv => ExportAudioCodec::PcmS24Le,
+                _ => ExportAudioCodec::Aac,
+            };
+        }
+        "vbr_two_pass" => {
+            profile.codec = ExportVideoCodec::H264;
+            profile.rate_control = ExportRateControl::Vbr2Pass;
+            profile.video_bitrate_kbps = 16_000;
+            profile.video_max_bitrate_kbps = Some(24_000);
+            profile.profile = "high".to_owned();
+            profile.cfr = true;
+        }
+        "broadcast_cbr" => {
+            profile.codec = ExportVideoCodec::H264;
+            profile.rate_control = ExportRateControl::Cbr;
+            profile.video_bitrate_kbps = 15_000;
+            profile.video_max_bitrate_kbps = Some(15_000);
+            profile.profile = "high".to_owned();
+            profile.cfr = true;
+        }
+        "archival_intra" => {
+            profile.codec = ExportVideoCodec::HevcIntra;
+            profile.rate_control = ExportRateControl::Cqp;
+            profile.qp_crf = 12;
+            profile.keyframe_interval = Some(1);
+            profile.cfr = true;
+            profile.audio_codec = match format {
+                EngineOutputFormat::Mov | EngineOutputFormat::Mkv => ExportAudioCodec::PcmS24Le,
+                _ => ExportAudioCodec::Aac,
+            };
+        }
+        other => {
+            return Err(format!(
+                "Unsupported export_profile {other:?} (expected default, edit_mezzanine, vbr_two_pass, broadcast_cbr, or archival_intra)"
+            ))
+        }
+    }
+
+    if let Some(v) = x.get("video_codec") {
+        let text = v.as_str().ok_or("video_codec must be a string")?;
+        profile.codec = ExportVideoCodec::parse(text)?;
+    }
+    if let Some(v) = x.get("rate_control") {
+        let text = v.as_str().ok_or("rate_control must be a string")?;
+        profile.rate_control = ExportRateControl::parse(text)?;
+    }
+    if let Some(v) = strict_opt_int(x, "video_bitrate_kbps", 1, Some(i64::from(u32::MAX)))? {
+        profile.video_bitrate_kbps = v as u32;
+        if x.get("video_max_bitrate_kbps").is_none() {
+            if let Some(max_br) = profile.video_max_bitrate_kbps {
+                if max_br < profile.video_bitrate_kbps {
+                    profile.video_max_bitrate_kbps = Some(profile.video_bitrate_kbps);
+                }
+            }
+        }
+    }
+    if let Some(v) = strict_opt_int(x, "video_max_bitrate_kbps", 1, Some(i64::from(u32::MAX)))? {
+        profile.video_max_bitrate_kbps = Some(v as u32);
+    }
+    if let Some(v) = strict_opt_int(x, "qp_crf", 0, Some(51))? {
+        profile.qp_crf = v as u8;
+    }
+    if let Some(v) = strict_opt_int(x, "keyframe_interval", 1, Some(600))? {
+        profile.keyframe_interval = Some(v as u32);
+    }
+    if let Some(v) = x.get("video_profile") {
+        let text = v.as_str().ok_or("video_profile must be a string")?;
+        if !matches!(text, "baseline" | "main" | "high") {
+            return Err(format!(
+                "Unsupported video_profile {text:?} (expected baseline, main, or high)"
+            ));
+        }
+        profile.profile = text.to_owned();
+    }
+    if let Some(v) = x.get("cfr") {
+        profile.cfr = v.as_bool().ok_or("cfr must be a boolean")?;
+    }
+    if let Some(v) = x.get("audio_codec") {
+        let text = v.as_str().ok_or("audio_codec must be a string")?;
+        profile.audio_codec = ExportAudioCodec::parse(text)?;
+    }
+    if let Some(v) = strict_opt_int(x, "audio_sync_offset_ms", -10_000, Some(10_000))? {
+        profile.audio_sync_offset_ms = v;
+    }
+
+    let fps_sync = match x.get("fps_sync") {
+        None => FpsSyncMode::ConformCfr,
+        Some(Value::String(s)) => FpsSyncMode::parse(s)?,
+        Some(_) => {
+            return Err(
+                "fps_sync must be \"conform_cfr\", \"retime_audio\", or \"strict\"".into(),
+            )
+        }
+    };
+
+    if let Some(container) = match format {
+        EngineOutputFormat::Mp4 => Some(RecordingContainer::Mp4),
+        EngineOutputFormat::Mov => Some(RecordingContainer::QuickTime),
+        EngineOutputFormat::Mkv => Some(RecordingContainer::Matroska),
+        EngineOutputFormat::Png | EngineOutputFormat::Ppm => None,
+    } {
+        profile.validate_for_container(container)?;
+    }
+    Ok((profile, fps_sync))
+}
+
+/// Resolve timeline frame mapping and audio synchronization when an explicit
+/// `fps` override is requested on audio-bearing media.
+struct PreparedTimeline {
+    output_fps: (u32, u32),
+    frame_map: Vec<usize>,
+    retimed_audio: Option<Vec<crate::audio_mastering::Soundtrack>>,
+    video_duration_ms: u64,
+}
+
+fn prepare_output_timeline(
+    media: &EngineMedia,
+    fps_sync: FpsSyncMode,
+    export_profile: &crate::container_recording::ExportVideoProfile,
+) -> R<PreparedTimeline> {
+    let source_frames = media.frames.len();
+    if source_frames == 0 {
+        return Err("The output carries no pictures".into());
+    }
+    let has_audio = !media.audio.is_empty()
+        || media.packets.as_ref().is_some_and(|tracks| !tracks.is_empty());
+    let src_fps = media.source_fps;
+    let out_fps = media.fps;
+    let fps_differs = media.fps_overridden
+        && src_fps.0 > 0
+        && src_fps.1 > 0
+        && (u64::from(out_fps.0) * u64::from(src_fps.1)
+            != u64::from(src_fps.0) * u64::from(out_fps.1));
+
+    let (frame_map, retimed_audio) = if fps_differs && has_audio {
+        match fps_sync {
+            FpsSyncMode::Strict => {
+                return Err(format!(
+                    "Conflicting fps override ({}/{}) on audio-bearing media ({}/{}): keep source fps or set fps_sync to \"conform_cfr\" or \"retime_audio\"",
+                    out_fps.0, out_fps.1, src_fps.0, src_fps.1
+                ));
+            }
+            FpsSyncMode::ConformCfr => {
+                let denom = u128::from(src_fps.0) * u128::from(out_fps.1);
+                let numer = (source_frames as u128) * u128::from(src_fps.1) * u128::from(out_fps.0);
+                let out_count = ((numer + denom / 2) / denom.max(1)).max(1) as usize;
+                let mut map = Vec::new();
+                map.try_reserve_exact(out_count)
+                    .map_err(|_| "Memory allocation failed for CFR frame map".to_string())?;
+                for k in 0..out_count {
+                    let src_idx = (((k as u128) * u128::from(out_fps.1) * u128::from(src_fps.0))
+                        / (u128::from(out_fps.0) * u128::from(src_fps.1)).max(1))
+                        as usize;
+                    map.push(src_idx.min(source_frames - 1));
+                }
+                (map, None)
+            }
+            FpsSyncMode::RetimeAudio => {
+                let dur_scale = (f64::from(src_fps.0) * f64::from(out_fps.1))
+                    / (f64::from(src_fps.1) * f64::from(out_fps.0));
+                let mut retimed = Vec::with_capacity(media.audio.len());
+                for track in &media.audio {
+                    retimed.push(retime_soundtrack_duration(track, dur_scale)?);
+                }
+                ((0..source_frames).collect(), Some(retimed))
+            }
+        }
+    } else if fps_differs && export_profile.cfr && fps_sync == FpsSyncMode::ConformCfr && !media.still {
+        let denom = u128::from(src_fps.0) * u128::from(out_fps.1);
+        let numer = (source_frames as u128) * u128::from(src_fps.1) * u128::from(out_fps.0);
+        let out_count = ((numer + denom / 2) / denom.max(1)).max(1) as usize;
+        let mut map = Vec::new();
+        map.try_reserve_exact(out_count)
+            .map_err(|_| "Memory allocation failed for CFR frame map".to_string())?;
+        for k in 0..out_count {
+            let src_idx = (((k as u128) * u128::from(out_fps.1) * u128::from(src_fps.0))
+                / (u128::from(out_fps.0) * u128::from(src_fps.1)).max(1))
+                as usize;
+            map.push(src_idx.min(source_frames - 1));
+        }
+        (map, None)
+    } else {
+        ((0..source_frames).collect(), None)
+    };
+
+    let video_duration_ms = (((frame_map.len() as u128) * 1000 * u128::from(out_fps.1)
+        + u128::from(out_fps.0) / 2)
+        / u128::from(out_fps.0.max(1))) as u64;
+    Ok(PreparedTimeline {
+        output_fps: out_fps,
+        frame_map,
+        retimed_audio,
+        video_duration_ms,
+    })
 }
 
 /// The output container or picture format a request names by extension.
@@ -4035,10 +4576,14 @@ fn engine_audio_packets(path: &Path) -> Option<Vec<crate::container_recording::E
         .collect()
 }
 
-/// Load the source of an overlay removal or smart crop request. A request
+/// Load the source of an overlay removal or frame crop request. A request
 /// names a media file, a PPM picture, or (when allowed) a frame list of PPM
 /// pictures. Present optional fields are validated strictly before reading.
-fn engine_load_media(x: &Value, allow_frames: bool) -> R<(EngineMedia, String)> {
+fn engine_load_media(
+    x: &Value,
+    allow_frames: bool,
+    force_decode_audio: bool,
+) -> R<(EngineMedia, String)> {
     let requested_fps = engine_fps(x)?;
     let explicit_fps = x.get("fps").is_some();
     let source = strict_opt_path(x, "source")?;
@@ -4056,7 +4601,10 @@ fn engine_load_media(x: &Value, allow_frames: bool) -> R<(EngineMedia, String)> 
         if items.is_empty() {
             return Err("frames must carry at least one picture".into());
         }
-        let mut frames = Vec::with_capacity(items.len());
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(items.len())
+            .map_err(|_| "Memory allocation failed for frame list".to_string())?;
         let mut geometry: Option<(u32, u32)> = None;
         for item in items {
             let text = match item {
@@ -4090,7 +4638,9 @@ fn engine_load_media(x: &Value, allow_frames: bool) -> R<(EngineMedia, String)> 
             EngineMedia {
                 width,
                 height,
+                source_fps: requested_fps,
                 fps: requested_fps,
+                fps_overridden: false,
                 frames,
                 audio: Vec::new(),
                 packets: None,
@@ -4114,7 +4664,9 @@ fn engine_load_media(x: &Value, allow_frames: bool) -> R<(EngineMedia, String)> 
             EngineMedia {
                 width,
                 height,
+                source_fps: requested_fps,
                 fps: requested_fps,
+                fps_overridden: false,
                 frames: vec![rgb],
                 audio: Vec::new(),
                 packets: None,
@@ -4123,7 +4675,11 @@ fn engine_load_media(x: &Value, allow_frames: bool) -> R<(EngineMedia, String)> 
             source.to_owned(),
         ));
     }
-    let packets = engine_audio_packets(path);
+    let packets = if force_decode_audio {
+        None
+    } else {
+        engine_audio_packets(path)
+    };
     use crate::media_pipeline::source::{detect, SourceKind};
     let clip = match detect(path) {
         Ok(SourceKind::Mp4) => crate::footage::read_mp4_for_edit(path, packets.is_none()),
@@ -4149,18 +4705,23 @@ fn engine_load_media(x: &Value, allow_frames: bool) -> R<(EngineMedia, String)> 
     if clip.frames.iter().any(|frame| frame.len() != expected) {
         return Err("A source picture has an invalid RGB24 length".into());
     }
-    let fps = if explicit_fps {
-        requested_fps
-    } else if clip.fps.0 > 0 && clip.fps.1 > 0 {
+    let source_fps = if clip.fps.0 > 0 && clip.fps.1 > 0 {
         clip.fps
     } else {
         requested_fps
+    };
+    let fps = if explicit_fps {
+        requested_fps
+    } else {
+        source_fps
     };
     Ok((
         EngineMedia {
             width,
             height,
+            source_fps,
             fps,
+            fps_overridden: explicit_fps,
             frames: clip.frames,
             audio: clip.audio,
             packets,
@@ -4182,31 +4743,39 @@ fn engine_luma_plane(rgb: &[u8]) -> Vec<u8> {
     rgb.chunks_exact(3).map(engine_rgb_luma).collect()
 }
 
-/// Write processed RGB24 pictures to a real file of the requested format.
-fn engine_write_media(
+/// Write processed RGB24 pictures to a real file of the requested format via
+/// streaming frame production, ingest-ready codecs/rate-control, and
+/// synchronized multi-track audio.
+#[allow(clippy::too_many_arguments)]
+fn engine_write_media_streamed<'a, F>(
     path: &Path,
     format: EngineOutputFormat,
     media: &EngineMedia,
-    frames: &[Vec<u8>],
+    timeline: &PreparedTimeline,
     width: u32,
     height: u32,
-    bitrate_kbps: u32,
-) -> R<u64> {
+    export_profile: &crate::container_recording::ExportVideoProfile,
+    mut produce_frame: F,
+) -> R<Option<crate::container_recording::ExportSummary>>
+where
+    F: FnMut(usize) -> R<std::borrow::Cow<'a, [u8]>>,
+{
     if path.exists() {
         return Err(format!("{}: the output already exists", path.display()));
     }
-    let Some(first) = frames.first() else {
+    if timeline.frame_map.is_empty() {
         return Err("The output carries no pictures".into());
-    };
+    }
     let expected = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(3))
         .ok_or("Picture dimensions overflow")?;
-    if frames.iter().any(|frame| frame.len() != expected) {
-        return Err("A processed picture has an invalid RGB24 length".into());
-    }
     match format {
         EngineOutputFormat::Png => {
+            let first = produce_frame(0)?;
+            if first.len() != expected {
+                return Err("A processed picture has an invalid RGB24 length".into());
+            }
             let pixels: Vec<u32> = first
                 .chunks_exact(3)
                 .map(|pixel| {
@@ -4215,13 +4784,17 @@ fn engine_write_media(
                 .collect();
             let bytes = crate::snapshot_png::encode(width as usize, height as usize, &pixels, &[]);
             engine_write_new(path, &bytes)?;
-            Ok(bytes.len() as u64)
+            Ok(None)
         }
         EngineOutputFormat::Ppm => {
+            let first = produce_frame(0)?;
+            if first.len() != expected {
+                return Err("A processed picture has an invalid RGB24 length".into());
+            }
             let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
-            bytes.extend_from_slice(first);
+            bytes.extend_from_slice(&first);
             engine_write_new(path, &bytes)?;
-            Ok(bytes.len() as u64)
+            Ok(None)
         }
         EngineOutputFormat::Mp4 | EngineOutputFormat::Mov | EngineOutputFormat::Mkv => {
             if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
@@ -4229,7 +4802,7 @@ fn engine_write_media(
                     "Container output needs even dimensions of at least 16 pixels (requested {width}x{height})"
                 ));
             }
-            if media.fps.0 == 0 || media.fps.1 == 0 {
+            if timeline.output_fps.0 == 0 || timeline.output_fps.1 == 0 {
                 return Err("The picture rate is invalid".into());
             }
             let container = match format {
@@ -4242,31 +4815,41 @@ fn engine_write_media(
                     return Err("The picture format is not a container".into());
                 }
             };
-            let audio_tracks: Vec<crate::container_recording::ContainerAudioTrack<'_>> = media
-                .audio
-                .iter()
-                .map(|t| crate::container_recording::ContainerAudioTrack {
-                    name: &t.name,
-                    language: t.language,
-                    sample_rate: t.sample_rate,
-                    channels: t.channels,
-                    samples: &t.samples,
-                })
-                .collect();
-            let soundtracks = match &media.packets {
-                Some(tracks) => crate::container_recording::ExportAudio::Aac(tracks),
-                None => crate::container_recording::ExportAudio::Pcm(&audio_tracks),
+            let active_audio = timeline
+                .retimed_audio
+                .as_deref()
+                .unwrap_or(&media.audio);
+            let audio_tracks: Vec<crate::container_recording::ContainerAudioTrack<'_>> =
+                active_audio
+                    .iter()
+                    .map(|t| crate::container_recording::ContainerAudioTrack {
+                        name: &t.name,
+                        language: t.language,
+                        sample_rate: t.sample_rate,
+                        channels: t.channels,
+                        samples: &t.samples,
+                    })
+                    .collect();
+            let use_aac_passthrough = timeline.retimed_audio.is_none()
+                && export_profile.audio_codec
+                    == crate::container_recording::ExportAudioCodec::Passthrough
+                && export_profile.audio_sync_offset_ms == 0;
+            let soundtracks = match (&media.packets, use_aac_passthrough) {
+                (Some(tracks), true) => crate::container_recording::ExportAudio::Aac(tracks),
+                _ => crate::container_recording::ExportAudio::Pcm(&audio_tracks),
             };
-            crate::container_recording::write_rgb_container(
+            let summary = crate::container_recording::write_rgb_container_streamed(
                 path,
                 container,
                 width as usize,
                 height as usize,
-                media.fps,
-                bitrate_kbps,
-                frames,
+                timeline.output_fps,
+                export_profile,
+                timeline.frame_map.len(),
                 soundtracks,
-            )
+                produce_frame,
+            )?;
+            Ok(Some(summary))
         }
     }
 }
@@ -4336,8 +4919,18 @@ fn overlay_operation_settings(x: &Value) -> R<crate::overlay_removal::Settings> 
         Ok(())
     };
     usize_field("min_region_area", 1, None, &mut settings.min_region_area)?;
-    usize_field("dilate_radius", 0, Some(64), &mut settings.dilate_radius)?;
-    usize_field("ring_margin", 1, None, &mut settings.ring_margin)?;
+    usize_field(
+        "dilate_radius",
+        0,
+        Some(crate::overlay_removal::MAX_DILATE_RADIUS as i64),
+        &mut settings.dilate_radius,
+    )?;
+    usize_field(
+        "ring_margin",
+        1,
+        Some(crate::overlay_removal::MAX_RING_MARGIN as i64),
+        &mut settings.ring_margin,
+    )?;
     usize_field("ticker_min_rows", 1, None, &mut settings.ticker_min_rows)?;
     usize_field(
         "intermittent_min_frames",
@@ -4345,20 +4938,25 @@ fn overlay_operation_settings(x: &Value) -> R<crate::overlay_removal::Settings> 
         None,
         &mut settings.intermittent_min_frames,
     )?;
-    usize_field("inpaint_radius", 1, None, &mut settings.inpaint_radius)?;
+    usize_field(
+        "inpaint_radius",
+        1,
+        Some(crate::overlay_removal::MAX_INPAINT_RADIUS as i64),
+        &mut settings.inpaint_radius,
+    )?;
     usize_field(
         "inpaint_iterations",
         1,
-        None,
+        Some(crate::overlay_removal::MAX_INPAINT_ITERATIONS as i64),
         &mut settings.inpaint_iterations,
     )?;
     settings.validate()?;
     Ok(settings)
 }
 
-/// Build the smart crop settings from a request and its saved defaults.
-fn smart_crop_operation_settings(x: &Value) -> R<crate::smart_crop::Settings> {
-    let mut settings = crate::smart_crop::Settings::default();
+/// Build the frame crop settings from a request and its saved defaults.
+fn frame_crop_operation_settings(x: &Value) -> R<crate::frame_crop::Settings> {
+    let mut settings = crate::frame_crop::Settings::default();
     if let Some(value) = strict_opt_int(x, "black_luma", 0, Some(255))? {
         settings.black_luma = value as u8;
     }
@@ -4378,25 +4976,32 @@ fn smart_crop_operation_settings(x: &Value) -> R<crate::smart_crop::Settings> {
 }
 
 /// The positional crop command also accepts the picture and container
-/// sources understood by the operation when its MPEG reader has no frame.
-pub(crate) fn crop_source_luma(path: &Path) -> R<(u32, u32, Vec<u8>)> {
+/// sources understood by the operation when its MPEG reader has no frame,
+/// sampling up to `max_samples` pictures temporally across the clip.
+pub(crate) fn crop_source_sampled_luma(
+    path: &Path,
+    max_samples: usize,
+) -> R<(u32, u32, Vec<Vec<u8>>)> {
     let request = json!({"source": path});
-    let (media, _) = engine_load_media(&request, false)?;
-    Ok((
-        media.width,
-        media.height,
-        engine_luma_plane(&media.frames[0]),
-    ))
+    let (media, _) = engine_load_media(&request, false, false)?;
+    let indices = crate::frame_crop::sample_frame_indices(media.frames.len(), max_samples.max(1));
+    let planes = indices
+        .into_iter()
+        .map(|idx| engine_luma_plane(&media.frames[idx]))
+        .collect();
+    Ok((media.width, media.height, planes))
 }
 
-pub(crate) fn crop_defaults() -> R<crate::smart_crop::Settings> {
-    smart_crop_operation_settings(&operation_input("smart_crop", "{}", false)?)
+pub(crate) fn crop_defaults() -> R<crate::frame_crop::Settings> {
+    frame_crop_operation_settings(&operation_input("frame_crop", "{}", false)?)
 }
 
 /// The overlay removal operation: `detect` reads the overlay map a real
-/// source carries, `remove` rebuilds the covered pixels and writes the result
-/// as a real media file of the requested container or format.
+/// source carries, `remove` rebuilds the covered pixels in bounded multicore
+/// windows and writes the result as a real media file of the requested
+/// container, codec, rate control, and timing sync mode.
 fn overlay_removal_operation(x: &Value) -> R<Value> {
+    sync_memory_budget_settings()?;
     let action = match x.get("action") {
         None => "detect",
         Some(Value::String(s)) if matches!(s.as_str(), "detect" | "remove") => s.as_str(),
@@ -4411,24 +5016,58 @@ fn overlay_removal_operation(x: &Value) -> R<Value> {
         if output.exists() {
             return Err(format!("{}: the output already exists", output.display()));
         }
-        let bitrate = strict_opt_int(x, "video_bitrate_kbps", 1, Some(i64::from(u32::MAX)))?
-            .map(|value| value as u32)
-            .unwrap_or(8000);
-        Some((output, format, bitrate))
+        let (export_profile, fps_sync) = parse_media_export_controls(x, format)?;
+        Some((output, format, export_profile, fps_sync))
     } else {
         None
     };
-    let (media, source) = engine_load_media(x, true)?;
-    let luma: Vec<crate::overlay_removal::LumaFrame> = media
-        .frames
-        .iter()
-        .map(|rgb| crate::overlay_removal::LumaFrame {
-            width: media.width as usize,
-            height: media.height as usize,
-            samples: engine_luma_plane(rgb),
-        })
-        .collect();
-    let clip = crate::overlay_removal::detect(&luma, &settings)?;
+
+    let (policy, topology) = active_compute_topology();
+
+    // Enforce active R16 Standard/Performance budget before full decode when
+    // geometry can be probed up front.
+    if let Some((pw, ph, pframes)) = estimate_source_footprint(x, true)? {
+        let px = (pw as u64).saturating_mul(ph as u64);
+        let source_bytes = px.saturating_mul(3).saturating_mul(pframes as u64);
+        let presence_bytes = px.saturating_mul(pframes as u64);
+        let working_fixed = px.saturating_mul(24);
+        let min_window = px.saturating_mul(3);
+        let min_required = source_bytes
+            .saturating_add(presence_bytes)
+            .saturating_add(working_fixed)
+            .saturating_add(min_window);
+        let preflight = BudgetReservation::acquire("overlay_removal", min_required)?;
+        drop(preflight);
+    }
+
+    let force_decode_audio = remove_target.as_ref().is_some_and(|(_, _, prof, sync)| {
+        *sync == FpsSyncMode::RetimeAudio
+            || prof.audio_sync_offset_ms != 0
+            || prof.audio_codec != crate::container_recording::ExportAudioCodec::Passthrough
+    });
+    let (media, source) = engine_load_media(x, true, force_decode_audio)?;
+    let w = media.width as usize;
+    let h = media.height as usize;
+    let px = (w as u64).saturating_mul(h as u64);
+    let source_bytes = px
+        .saturating_mul(3)
+        .saturating_mul(media.frames.len() as u64);
+    let presence_bytes = px.saturating_mul(media.frames.len() as u64);
+    let fixed_bytes = source_bytes
+        .saturating_add(presence_bytes)
+        .saturating_add(px.saturating_mul(24));
+    let window_frames = compute_window_frames(
+        &policy,
+        media.frames.len(),
+        px.saturating_mul(6),
+        fixed_bytes,
+    );
+    let reserved_bytes =
+        fixed_bytes.saturating_add(px.saturating_mul(3).saturating_mul(window_frames as u64));
+    let _budget_guard = BudgetReservation::acquire("overlay_removal", reserved_bytes)?;
+
+    let exec = ComputeExec(&topology);
+    let clip = crate::overlay_removal::detect_rgb_with_exec(&media.frames, w, h, &settings, &exec)?;
     let regions = clip
         .regions
         .iter()
@@ -4452,6 +5091,12 @@ fn overlay_removal_operation(x: &Value) -> R<Value> {
             })
         })
         .collect::<Vec<Value>>();
+    let workers_used = topology.active_workers(w.saturating_mul(h).div_ceil(4096).max(1));
+    let ceiling_json = if policy.bounded() {
+        json!(policy.system_ceiling())
+    } else {
+        Value::Null
+    };
     let mut report = json!({
         "operation": "overlay_removal",
         "action": action,
@@ -4462,156 +5107,230 @@ fn overlay_removal_operation(x: &Value) -> R<Value> {
         "still": media.still,
         "region_count": regions.len(),
         "regions": regions,
+        "execution": {
+            "device_id": "cpu:0",
+            "engine": "cpu-multicore",
+            "threads": workers_used,
+            "resource_mode": policy.mode.key(),
+            "memory_ceiling_bytes": ceiling_json,
+            "reserved_bytes": _budget_guard.reserved_bytes(),
+            "window_frames": window_frames,
+            "accelerators_enabled": topology.accelerators_enabled,
+        },
     });
-    let Some((output, format, bitrate)) = remove_target else {
+    let Some((output, format, export_profile, fps_sync)) = remove_target else {
         return Ok(report);
     };
-    let (processed, reconstructed_pixels) = if clip.regions.is_empty() {
-        (media.frames.clone(), 0usize)
+
+    let timeline = prepare_output_timeline(&media, fps_sync, &export_profile)?;
+    let reconstructor = if clip.regions.is_empty() {
+        None
     } else {
-        let w = media.width as usize;
-        let h = media.height as usize;
-        let px_count = w.saturating_mul(h);
-        let mut r_frames = Vec::with_capacity(media.frames.len());
-        let mut g_frames = Vec::with_capacity(media.frames.len());
-        let mut b_frames = Vec::with_capacity(media.frames.len());
-        for rgb in &media.frames {
-            let mut r = Vec::with_capacity(px_count);
-            let mut g = Vec::with_capacity(px_count);
-            let mut b = Vec::with_capacity(px_count);
-            for pixel in rgb.chunks_exact(3) {
-                r.push(pixel[0]);
-                g.push(pixel[1]);
-                b.push(pixel[2]);
-            }
-            r_frames.push(crate::overlay_removal::LumaFrame {
-                width: w,
-                height: h,
-                samples: r,
-            });
-            g_frames.push(crate::overlay_removal::LumaFrame {
-                width: w,
-                height: h,
-                samples: g,
-            });
-            b_frames.push(crate::overlay_removal::LumaFrame {
-                width: w,
-                height: h,
-                samples: b,
-            });
-        }
-        let topology = crate::media_pipeline::compute::ComputeTopology::discover(
-            crate::media_pipeline::active_memory_policy(),
-            false,
-        );
-        let (rebuilt, _) = crate::media_pipeline::compute::parallel_map(
-            &topology,
-            "overlay_removal",
-            &[r_frames, g_frames, b_frames],
-            |plane| crate::overlay_removal::reconstruct(plane, &clip, &settings),
-        );
-        let [rebuilt_r, rebuilt_g, rebuilt_b]: [_; 3] = rebuilt
-            .try_into()
-            .map_err(|_| "Expected three reconstructed colour planes")?;
-        let (rebuilt_r, rebuilt_g, rebuilt_b) = (rebuilt_r?, rebuilt_g?, rebuilt_b?);
-        let mut changed_pixels = 0usize;
-        let mut out_frames = Vec::with_capacity(media.frames.len());
-        for (frame_idx, rgb) in media.frames.iter().enumerate() {
-            let mut out = Vec::with_capacity(rgb.len());
-            let mask = &clip.present_in_frame[frame_idx];
-            let rr = &rebuilt_r[frame_idx].samples;
-            let gg = &rebuilt_g[frame_idx].samples;
-            let bb = &rebuilt_b[frame_idx].samples;
-            for (p, pixel) in rgb.chunks_exact(3).enumerate() {
-                if mask[p] {
-                    let nr = rr[p];
-                    let ng = gg[p];
-                    let nb = bb[p];
-                    if nr != pixel[0] || ng != pixel[1] || nb != pixel[2] {
-                        changed_pixels += 1;
-                    }
-                    out.extend_from_slice(&[nr, ng, nb]);
-                } else {
-                    out.extend_from_slice(pixel);
-                }
-            }
-            out_frames.push(out);
-        }
-        (out_frames, changed_pixels)
+        Some(crate::overlay_removal::RgbReconstructor::prepare_with_exec(
+            &media.frames,
+            &clip,
+            &settings,
+            &exec,
+        )?)
     };
-    let bytes = engine_write_media(
+
+    let mut cached_window: Option<(usize, Vec<Vec<u8>>)> = None;
+    let mut counted_source_frames = vec![false; media.frames.len()];
+    let mut reconstructed_pixels = 0usize;
+
+    let summary = engine_write_media_streamed(
         output,
         format,
         &media,
-        &processed,
+        &timeline,
         media.width,
         media.height,
-        bitrate,
+        &export_profile,
+        |out_idx| {
+            let src_idx = timeline.frame_map[out_idx];
+            let Some(recon) = reconstructor.as_ref() else {
+                return Ok(std::borrow::Cow::Borrowed(media.frames[src_idx].as_slice()));
+            };
+            let need_reload = match &cached_window {
+                Some((win_start, frames)) => {
+                    src_idx < *win_start || src_idx >= win_start + frames.len()
+                }
+                None => true,
+            };
+            if need_reload {
+                let win_start = (src_idx / window_frames) * window_frames;
+                let win_end = (win_start + window_frames).min(media.frames.len());
+                let (rebuilt, changed) = recon.reconstruct_window_with_exec(
+                    win_start,
+                    win_end,
+                    &media.frames,
+                    &clip,
+                    &settings,
+                    &exec,
+                )?;
+                if !counted_source_frames[win_start] {
+                    reconstructed_pixels = reconstructed_pixels.saturating_add(changed);
+                    for flag in &mut counted_source_frames[win_start..win_end] {
+                        *flag = true;
+                    }
+                }
+                cached_window = Some((win_start, rebuilt));
+            }
+            let (win_start, frames) = cached_window
+                .as_ref()
+                .ok_or("Missing reconstructed frame window")?;
+            Ok(std::borrow::Cow::Owned(frames[src_idx - *win_start].clone()))
+        },
     )?;
+
+    let bytes = match &summary {
+        Some(s) => s.bytes,
+        None => std::fs::metadata(output)
+            .map(|m| m.len())
+            .map_err(|e| e.to_string())?,
+    };
     report["output"] = json!(output.display().to_string());
     report["format"] = json!(format.key());
     report["bytes"] = json!(bytes);
     report["width"] = json!(media.width);
     report["height"] = json!(media.height);
     report["reconstructed_pixels"] = json!(reconstructed_pixels);
+    report["source_fps"] = json!([media.source_fps.0, media.source_fps.1]);
+    report["output_fps"] = json!([timeline.output_fps.0, timeline.output_fps.1]);
+    report["fps_sync"] = json!(fps_sync.key());
+    report["audio_sync_offset_ms"] = json!(export_profile.audio_sync_offset_ms);
+    report["video_duration_ms"] = json!(timeline.video_duration_ms);
+    if let Some(s) = summary {
+        report["export"] = json!({
+            "video_codec": s.video_codec,
+            "rate_control": s.rate_control,
+            "passes": s.passes,
+            "all_intra": s.all_intra,
+            "cfr": s.cfr,
+            "video_bitrate_kbps": export_profile.video_bitrate_kbps,
+            "video_max_bitrate_kbps": export_profile.video_max_bitrate_kbps,
+            "qp_crf": export_profile.qp_crf,
+            "video_profile": export_profile.profile,
+            "keyframe_count": s.keyframe_count,
+            "output_frames": s.output_frames,
+            "average_bitrate_kbps": s.average_bitrate_kbps,
+            "peak_window_bitrate_kbps": s.peak_window_bitrate_kbps,
+            "audio_codec": s.audio_codec,
+            "audio_tracks": s.audio_tracks,
+        });
+    }
     Ok(report)
 }
 
-/// The smart crop operation: `detect` measures the black bars of a real
-/// source, `apply` writes the cropped result as a real media file of the
-/// requested container or format, and `layout` measures a desktop layout.
-fn smart_crop_operation(x: &Value) -> R<Value> {
+/// The frame crop operation: `detect` temporally samples frames and measures
+/// black bars with scene-aware confidence, `apply` streams cropped windows
+/// through ingest-ready codecs and synchronized audio, and `layout` measures
+/// a desktop layout.
+fn frame_crop_operation(x: &Value) -> R<Value> {
+    sync_memory_budget_settings()?;
     let action = match x.get("action") {
         None => "detect",
         Some(Value::String(s)) if matches!(s.as_str(), "detect" | "layout" | "apply") => s.as_str(),
         Some(_) => {
-            return Err("smart_crop: action must be \"detect\", \"layout\" or \"apply\"".into())
+            return Err("frame_crop: action must be \"detect\", \"layout\" or \"apply\"".into())
         }
     };
     if action == "layout" {
         let source = strict_opt_path(x, "source")?;
         let layout = strict_opt_path(x, "layout")?;
         if source.is_some() && layout.is_some() {
-            return Err("smart_crop: supply either source or layout, not both".into());
+            return Err("frame_crop: supply either source or layout, not both".into());
         }
         let chosen = source
             .or(layout)
-            .ok_or("smart_crop: layout needs a layout file")?;
-        let mut report = crate::smart_crop::layout_value(Path::new(chosen))?;
+            .ok_or("frame_crop: layout needs a layout file")?;
+        let mut report = crate::frame_crop::layout_value(Path::new(chosen))?;
         if let Some(object) = report.as_object_mut() {
-            object.insert("operation".into(), json!("smart_crop"));
+            object.insert("operation".into(), json!("frame_crop"));
             object.insert("action".into(), json!("layout"));
             object.insert("source".into(), json!(chosen));
         }
         return Ok(report);
     }
-    let settings = smart_crop_operation_settings(x)?;
+    let settings = frame_crop_operation_settings(x)?;
     let apply_target = if action == "apply" {
         let output_str =
-            strict_opt_path(x, "output")?.ok_or("smart_crop: apply needs an output path")?;
+            strict_opt_path(x, "output")?.ok_or("frame_crop: apply needs an output path")?;
         let output = Path::new(output_str);
         let format = EngineOutputFormat::from_path(output)?;
         if output.exists() {
             return Err(format!("{}: the output already exists", output.display()));
         }
-        let bitrate = strict_opt_int(x, "video_bitrate_kbps", 1, Some(i64::from(u32::MAX)))?
-            .map(|value| value as u32)
-            .unwrap_or(8000);
-        Some((output, format, bitrate))
+        let (export_profile, fps_sync) = parse_media_export_controls(x, format)?;
+        Some((output, format, export_profile, fps_sync))
     } else {
         None
     };
-    let (media, source) = engine_load_media(x, false)?;
-    let luma = engine_luma_plane(&media.frames[0]);
-    let view = crate::smart_crop::Frame::new(media.width, media.height, &luma)?;
-    let crop = crate::smart_crop::detect(&view, &settings);
+
+    let (policy, topology) = active_compute_topology();
+
+    // Enforce R16 Standard/Performance memory budget before full clip decode.
+    if let Some((pw, ph, pframes)) = estimate_source_footprint(x, false)? {
+        let px = (pw as u64).saturating_mul(ph as u64);
+        let source_bytes = px.saturating_mul(3).saturating_mul(pframes as u64);
+        let sample_luma_bytes =
+            px.saturating_mul(pframes.min(crate::frame_crop::MAX_TEMPORAL_SAMPLES) as u64);
+        let min_window = px.saturating_mul(3);
+        let min_required = source_bytes
+            .saturating_add(sample_luma_bytes)
+            .saturating_add(min_window);
+        let preflight = BudgetReservation::acquire("frame_crop", min_required)?;
+        drop(preflight);
+    }
+
+    let force_decode_audio = apply_target.as_ref().is_some_and(|(_, _, prof, sync)| {
+        *sync == FpsSyncMode::RetimeAudio
+            || prof.audio_sync_offset_ms != 0
+            || prof.audio_codec != crate::container_recording::ExportAudioCodec::Passthrough
+    });
+    let (media, source) = engine_load_media(x, false, force_decode_audio)?;
+    let px = (media.width as u64).saturating_mul(media.height as u64);
+    let source_bytes = px
+        .saturating_mul(3)
+        .saturating_mul(media.frames.len() as u64);
+    let sample_luma_bytes = px.saturating_mul(
+        media
+            .frames
+            .len()
+            .min(crate::frame_crop::MAX_TEMPORAL_SAMPLES) as u64,
+    );
+    let fixed_bytes = source_bytes.saturating_add(sample_luma_bytes);
+    let window_frames = compute_window_frames(
+        &policy,
+        media.frames.len(),
+        px.saturating_mul(3),
+        fixed_bytes,
+    );
+    let reserved_bytes =
+        fixed_bytes.saturating_add(px.saturating_mul(3).saturating_mul(window_frames as u64));
+    let _budget_guard = BudgetReservation::acquire("frame_crop", reserved_bytes)?;
+
+    let clip_crop = crate::frame_crop::detect_clip_rgb(
+        &media.frames,
+        media.width,
+        media.height,
+        &settings,
+    )?;
+    let crop = &clip_crop.crop;
+    let explicit_accepted = x.get("accepted_crop").is_some();
     let content = match x.get("accepted_crop") {
         None => crop.content,
         Some(Value::String(bounds)) => crop.accepted_bounds(bounds, &settings)?,
         Some(_) => return Err("accepted_crop must be x,y,width,height".into()),
     };
+    let cropped = content.width != media.width || content.height != media.height;
+    let ceiling_json = if policy.bounded() {
+        json!(policy.system_ceiling())
+    } else {
+        Value::Null
+    };
     let mut report = json!({
-        "operation": "smart_crop",
+        "operation": "frame_crop",
         "action": action,
         "source": source,
         "width": media.width,
@@ -4627,22 +5346,57 @@ fn smart_crop_operation(x: &Value) -> R<Value> {
         "y": content.y,
         "crop_width": content.width,
         "crop_height": content.height,
-        "cropped": content.width != media.width || content.height != media.height,
+        "cropped": cropped,
+        "sampled_frames": clip_crop.sampled_frames,
+        "informative_frames": clip_crop.informative_frames,
+        "black_frames": clip_crop.black_frames,
+        "scene_count": clip_crop.scene_count,
+        "confidence": (clip_crop.confidence * 10_000.0).round() / 10_000.0,
+        "mixed_aspect": clip_crop.mixed_aspect,
+        "all_black": clip_crop.all_black,
+        "ambiguous": clip_crop.ambiguous,
+        "representative_frame": clip_crop.representative_frame,
+        "execution": {
+            "device_id": "cpu:0",
+            "engine": "cpu-multicore",
+            "threads": clip_crop.workers_used,
+            "resource_mode": policy.mode.key(),
+            "memory_ceiling_bytes": ceiling_json,
+            "reserved_bytes": _budget_guard.reserved_bytes(),
+            "window_frames": window_frames,
+            "accelerators_enabled": topology.accelerators_enabled,
+        },
     });
-    let Some((output, format, bitrate)) = apply_target else {
-        // Only detection consults the configured advisor. Applying the
-        // result is deterministic and never calls a provider a second time.
-        if settings.peer_max_shrink_percent > 0 {
-            let advice = crate::smart_crop::frame(&view, &settings);
+    let Some((output, format, export_profile, fps_sync)) = apply_target else {
+        if settings.peer_max_shrink_percent > 0 && !clip_crop.all_black {
+            let rep_idx = clip_crop
+                .representative_frame
+                .min(media.frames.len().saturating_sub(1));
+            let rep_luma = engine_luma_plane(&media.frames[rep_idx]);
+            let rep_view = crate::frame_crop::Frame::new(media.width, media.height, &rep_luma)?;
+            let advice = crate::frame_crop::frame_with_baseline(
+                &rep_view,
+                crop.clone(),
+                &settings,
+            );
             if matches!(advice.source, crate::autopilot::DecisionSource::Refined) {
                 let b = advice.proposal.content;
-                report["proposed_crop"] = json!(format!("{},{},{},{}", b.x, b.y, b.width, b.height));
+                report["proposed_crop"] =
+                    json!(format!("{},{},{},{}", b.x, b.y, b.width, b.height));
             }
         }
         return Ok(report);
     };
+
+    if !explicit_accepted && (clip_crop.all_black || (clip_crop.ambiguous && cropped)) {
+        return Err(
+            "frame_crop: source is all black or ambiguous across scenes; review and supply accepted_crop to apply a crop"
+                .into(),
+        );
+    }
+
     if content.x < 0 || content.y < 0 || content.width == 0 || content.height == 0 {
-        return Err("smart_crop: the measured crop leaves no picture".into());
+        return Err("frame_crop: the measured crop leaves no picture".into());
     }
     let x0 = content.x as u32;
     let y0 = content.y as u32;
@@ -4655,31 +5409,111 @@ fn smart_crop_operation(x: &Value) -> R<Value> {
             .checked_add(crop_height)
             .is_none_or(|edge| edge > media.height)
     {
-        return Err("smart_crop: the measured crop lies outside the picture".into());
+        return Err("frame_crop: the measured crop lies outside the picture".into());
     }
-    let mut processed = Vec::with_capacity(media.frames.len());
-    for rgb in &media.frames {
-        let mut out = Vec::with_capacity((crop_width as usize) * (crop_height as usize) * 3);
-        for row in 0..crop_height {
-            let start = (((y0 + row) as usize) * (media.width as usize) + x0 as usize) * 3;
-            out.extend_from_slice(&rgb[start..start + (crop_width as usize) * 3]);
-        }
-        processed.push(out);
-    }
-    let bytes = engine_write_media(
+
+    let timeline = prepare_output_timeline(&media, fps_sync, &export_profile)?;
+    let row_bytes = (crop_width as usize)
+        .checked_mul(3)
+        .ok_or("Crop width overflows")?;
+    let frame_bytes = row_bytes
+        .checked_mul(crop_height as usize)
+        .ok_or("Crop dimensions overflow")?;
+    let src_stride = (media.width as usize) * 3;
+    let x0_bytes = (x0 as usize) * 3;
+    let identity_crop = x0 == 0 && y0 == 0 && crop_width == media.width && crop_height == media.height;
+
+    let mut cached_window: Option<(usize, Vec<Vec<u8>>)> = None;
+    let summary = engine_write_media_streamed(
         output,
         format,
         &media,
-        &processed,
+        &timeline,
         crop_width,
         crop_height,
-        bitrate,
+        &export_profile,
+        |out_idx| {
+            let src_idx = timeline.frame_map[out_idx];
+            if identity_crop {
+                return Ok(std::borrow::Cow::Borrowed(media.frames[src_idx].as_slice()));
+            }
+            let need_reload = match &cached_window {
+                Some((win_start, frames)) => {
+                    src_idx < *win_start || src_idx >= win_start + frames.len()
+                }
+                None => true,
+            };
+            if need_reload {
+                let win_start = (src_idx / window_frames) * window_frames;
+                let win_end = (win_start + window_frames).min(media.frames.len());
+                let slice = &media.frames[win_start..win_end];
+                let (cropped_results, _) = crate::media_pipeline::compute::parallel_map(
+                    &topology,
+                    "frame_crop_apply",
+                    slice,
+                    |rgb| -> R<Vec<u8>> {
+                        let mut out = Vec::new();
+                        out.try_reserve_exact(frame_bytes).map_err(|_| {
+                            "frame_crop: memory allocation failed while cropping frame".to_string()
+                        })?;
+                        for row in 0..crop_height as usize {
+                            let start = ((y0 as usize) + row) * src_stride + x0_bytes;
+                            out.extend_from_slice(&rgb[start..start + row_bytes]);
+                        }
+                        Ok(out)
+                    },
+                );
+                let mut rebuilt = Vec::new();
+                rebuilt
+                    .try_reserve_exact(cropped_results.len())
+                    .map_err(|_| "frame_crop: memory allocation failed for window".to_string())?;
+                for item in cropped_results {
+                    rebuilt.push(item?);
+                }
+                cached_window = Some((win_start, rebuilt));
+            }
+            let (win_start, frames) = cached_window
+                .as_ref()
+                .ok_or("Missing cropped frame window")?;
+            Ok(std::borrow::Cow::Owned(frames[src_idx - *win_start].clone()))
+        },
     )?;
+
+    let bytes = match &summary {
+        Some(s) => s.bytes,
+        None => std::fs::metadata(output)
+            .map(|m| m.len())
+            .map_err(|e| e.to_string())?,
+    };
     report["output"] = json!(output.display().to_string());
     report["format"] = json!(format.key());
     report["bytes"] = json!(bytes);
     report["width"] = json!(crop_width);
     report["height"] = json!(crop_height);
+    report["source_fps"] = json!([media.source_fps.0, media.source_fps.1]);
+    report["output_fps"] = json!([timeline.output_fps.0, timeline.output_fps.1]);
+    report["fps_sync"] = json!(fps_sync.key());
+    report["audio_sync_offset_ms"] = json!(export_profile.audio_sync_offset_ms);
+    report["video_duration_ms"] = json!(timeline.video_duration_ms);
+    if let Some(s) = summary {
+        report["export"] = json!({
+            "video_codec": s.video_codec,
+            "rate_control": s.rate_control,
+            "passes": s.passes,
+            "all_intra": s.all_intra,
+            "cfr": s.cfr,
+            "video_bitrate_kbps": export_profile.video_bitrate_kbps,
+            "video_max_bitrate_kbps": export_profile.video_max_bitrate_kbps,
+            "qp_crf": export_profile.qp_crf,
+            "video_profile": export_profile.profile,
+            "keyframe_count": s.keyframe_count,
+            "output_frames": s.output_frames,
+            "average_bitrate_kbps": s.average_bitrate_kbps,
+            "peak_window_bitrate_kbps": s.peak_window_bitrate_kbps,
+            "audio_codec": s.audio_codec,
+            "audio_tracks": s.audio_tracks,
+        });
+    }
     Ok(report)
 }
 
@@ -6313,7 +7147,7 @@ mod tests {
         let _data = crate::overrides::TestDataDir::new("crop-export-defaults");
         for (name, prefix, action) in [
             ("overlay_removal", "overlay", "remove"),
-            ("smart_crop", "crop", "apply"),
+            ("frame_crop", "crop", "apply"),
         ] {
             let save = |v| settings_command(&[
                 "--settings-set".to_owned(), format!("{prefix}.video_bitrate_kbps={v}"),
@@ -6334,7 +7168,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_and_smart_crop_preserve_all_multi_language_audio_tracks_across_mp4_mov_and_mkv() {
+    fn overlay_and_frame_crop_preserve_all_multi_language_audio_tracks_across_mp4_mov_and_mkv() {
         let _lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("multi-audio-preserve");
         let dir = scratch("multi-audio-preserve");
@@ -6420,7 +7254,7 @@ mod tests {
             for out_ext in ["mp4", "mov", "mkv"] {
                 let crop_out = dir.join(format!("crop_{src_ext}_to_{out_ext}.{out_ext}"));
                 let crop_res = operation(
-                    "smart_crop",
+                    "frame_crop",
                     &json!({
                         "action": "apply",
                         "source": src_path.display().to_string(),
@@ -6428,7 +7262,7 @@ mod tests {
                     })
                     .to_string(),
                 )
-                .unwrap_or_else(|e| panic!("smart_crop {src_ext}->{out_ext} failed: {e}"));
+                .unwrap_or_else(|e| panic!("frame_crop {src_ext}->{out_ext} failed: {e}"));
                 assert_eq!(crop_res["width"], 128);
                 assert_eq!(crop_res["height"], 72);
 
@@ -6446,7 +7280,7 @@ mod tests {
                 assert_eq!(overlay_res["width"], 128);
                 assert_eq!(overlay_res["height"], 96);
 
-                for (op_label, produced) in [("smart_crop", &crop_out), ("overlay_removal", &overlay_out)] {
+                for (op_label, produced) in [("frame_crop", &crop_out), ("overlay_removal", &overlay_out)] {
                     // Playback may prefer English. An edit must preserve the
                     // original track order and all compatible AAC packets.
                     let output = engine_audio_packets(produced).expect("read output packets");
@@ -6558,9 +7392,9 @@ pub fn help() -> String {
 --render-queue cancel   '{"id":1}'
 --overlay-removal detect '{"frames":["f0.ppm","f1.ppm"]}'
 --overlay-removal remove '{"frames":["f0.ppm","f1.ppm"],"output":"clean.mp4"}'
---smart-crop detect     '{"source":"letterbox.ppm"}'
---smart-crop apply      '{"source":"letterbox.ppm","output":"cropped.mp4"}'
---smart-crop layout     '{"layout":"desktop.json"}'
+--frame-crop detect     '{"source":"letterbox.ppm"}'
+--frame-crop apply      '{"source":"letterbox.ppm","output":"cropped.mp4"}'
+--frame-crop layout     '{"layout":"desktop.json"}'
 --captions report       '{"source":"captions.srt"}'
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
 --captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
@@ -6608,7 +7442,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "network_delivery"
             | "memory_budget"
             | "overlay_removal"
-            | "smart_crop"
+            | "frame_crop"
             | "output_projector"
             | "audio_track_splitter"
             | "restore_presets"
@@ -6628,7 +7462,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if action.trim().is_empty() {
         return Err("Action must not be blank".into());
     }
-    let media_action = matches!(name, "overlay_removal" | "smart_crop");
+    let media_action = matches!(name, "overlay_removal" | "frame_crop");
     if media_action {
         reject_duplicate_json_keys(body)?;
     }
@@ -7108,7 +7942,7 @@ fn operation_defaults_inner(
             }
         }
     }
-    if matches!(name, "overlay_removal" | "smart_crop") {
+    if matches!(name, "overlay_removal" | "frame_crop") {
         let _ = crate::settings_registry::validate_overlay_or_crop_defaults(name, text)?;
     }
     if name == "output_projector" {
@@ -7314,7 +8148,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route" | "overlay_removal" | "smart_crop"
+        "audio_loudness" | "audio_mastering" | "audio_route" | "overlay_removal" | "frame_crop"
     ) {
         reject_duplicate_json_keys(input)?;
     }
@@ -7326,7 +8160,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "memory_budget"
             | "library_catalog"
             | "overlay_removal"
-            | "smart_crop"
+            | "frame_crop"
             | "output_projector"
             | "audio_track_splitter"
             | "restore_presets"
@@ -7356,9 +8190,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         String::new()
     };
-    let media_request = matches!(name, "overlay_removal" | "smart_crop");
+    let media_request = matches!(name, "overlay_removal" | "frame_crop");
     let media_action = explicit.get("action").and_then(Value::as_str);
-    let layout_request = name == "smart_crop" && media_action == Some("layout");
+    let layout_request = name == "frame_crop" && media_action == Some("layout");
     let media_export = media_request && matches!(media_action, Some("remove" | "apply"));
     let output_projector_action = if name == "output_projector" {
         explicit
@@ -7407,7 +8241,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             // panel left out and the panel's own values are re-applied over
             // them at the end of the merge.
             fields.extend(explicit.clone());
-        } else if matches!(name, "scene_collections" | "audio_track_splitter" | "overlay_removal" | "smart_crop") {
+        } else if matches!(name, "scene_collections" | "audio_track_splitter" | "overlay_removal" | "frame_crop") {
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
@@ -7486,6 +8320,12 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         } else if name == "output_projector" && output_projector_action == "configure" {
             // `configure` writes only the settings explicitly supplied in this request;
             // prior persisted defaults must never masquerade as newly configured fields.
+        } else if media_request && !media_export {
+            for (k, v) in saved_map {
+                if !MEDIA_EXPORT_ONLY_FIELDS.contains(&k.as_str()) {
+                    fields.insert(k, v);
+                }
+            }
         } else {
             fields.extend(saved_map);
         }
@@ -7498,7 +8338,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         "overlay_removal" => Some("overlay."),
-        "smart_crop" if !layout_request => Some("crop."),
+        "frame_crop" if !layout_request => Some("crop."),
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
         "restore_presets" => Some("restore_presets."),
@@ -7515,7 +8355,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             let Some(field) = key.strip_prefix(prefix) else {
                 continue;
             };
-            if media_request && field == "video_bitrate_kbps" && !media_export {
+            if media_request && MEDIA_EXPORT_ONLY_FIELDS.contains(&field) && !media_export {
                 continue;
             }
             if prefix == "audio." {
@@ -7579,7 +8419,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     continue
                 }
                 None if origin == Origin::BuiltInDefault
-                    && (matches!(name, "overlay_removal" | "smart_crop")
+                    && (matches!(name, "overlay_removal" | "frame_crop")
                         || fields.contains_key(field)
                         || saved.to_json() == ""
                         || name == "output_projector"
@@ -8008,7 +8848,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
         "overlay_removal" => overlay_removal_operation(&x),
-        "smart_crop" => smart_crop_operation(&x),
+        "frame_crop" => frame_crop_operation(&x),
         "vhs_calibration" => crate::vhs_calibration::operation(&x),
         "vhs_restore" => crate::vhs_restore::operation(&x),
         "legacy_intake" => crate::legacy_intake::operation(&x),
