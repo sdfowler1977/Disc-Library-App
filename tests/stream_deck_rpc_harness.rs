@@ -113,7 +113,7 @@ impl Harness {
                 .unwrap_or_default();
             panic!("the server did not serve on loopback: {address:?} {err}");
         }
-        let key = fs::read_to_string(data.join("harness-v2.key"))
+        let key = fs::read_to_string(data.join("server.key"))
             .expect("the bearer key exists once the server starts");
         let key = key.trim().to_string();
         assert_eq!(key.len(), 64, "the bearer key is 64 hex characters");
@@ -347,7 +347,7 @@ fn stream_deck_rpc_harness() {
     // Shared, product, studio, picture and monitor-capture tools plus
     // registered file operations.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 14 + 30 + 4 + 7 + operations.len(), "the catalog carries every tool");
+    assert_eq!(tools.len(), 13 + 15 + 30 + 4 + 7 + operations.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
@@ -386,6 +386,7 @@ fn stream_deck_rpc_harness() {
         "studio_set_mode",
         "settings_get",
         "settings_set",
+        "settings_describe",
         "capture_start",
         "capture_stop",
         "scene_switch",

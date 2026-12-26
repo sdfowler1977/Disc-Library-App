@@ -225,6 +225,10 @@ pub struct ExtraSettings {
     pub node_advertise: bool,
     // Row 64: Headless MCP server port (--serve [port])
     pub serve_port: Option<u16>,
+    // The ACP agent endpoint switch on the serve surface (adv.serve_acp)
+    pub serve_acp: bool,
+    // The A2A task exchange endpoint switch on the serve surface (adv.serve_a2a)
+    pub serve_a2a: bool,
     // Row 65: Import action source path (--import)
     pub import_source: String,
     // Row 66: Guided DVD action source path (--queen-dvd)
@@ -328,6 +332,8 @@ impl Default for ExtraSettings {
             node_ip: String::new(),
             node_advertise: false,
             serve_port: None,
+            serve_acp: false,
+            serve_a2a: false,
             import_source: String::new(),
             queen_dvd_source: String::new(),
             library_scan_queen: false,
@@ -442,6 +448,8 @@ impl ExtraSettings {
                 "adv.node_ip" => self.node_ip = v.to_owned(),
                 "adv.node_advertise" => self.node_advertise = parse_truthy(v),
                 "adv.serve_port" => self.serve_port = v.parse::<u16>().ok(),
+                "adv.serve_acp" => self.serve_acp = parse_truthy(v),
+                "adv.serve_a2a" => self.serve_a2a = parse_truthy(v),
                 "adv.import_source" => self.import_source = v.to_owned(),
                 "adv.queen_dvd_source" => self.queen_dvd_source = v.to_owned(),
                 "adv.library_scan_queen" => self.library_scan_queen = parse_truthy(v),
@@ -535,6 +543,12 @@ impl ExtraSettings {
         }
         if let Some(p) = self.serve_port {
             out.push_str(&format!("adv.serve_port={p}\n"));
+        }
+        if self.serve_acp {
+            out.push_str("adv.serve_acp=true\n");
+        }
+        if self.serve_a2a {
+            out.push_str("adv.serve_a2a=true\n");
         }
         push_str(&mut out, "adv.import_source", &self.import_source);
         push_str(&mut out, "adv.queen_dvd_source", &self.queen_dvd_source);
@@ -1813,6 +1827,8 @@ mod tests {
             node_ip: "127.0.0.1".into(),
             node_advertise: true,
             serve_port: Some(18770),
+            serve_acp: true,
+            serve_a2a: true,
             import_source: "D:\\".into(),
             queen_dvd_source: "E:\\".into(),
             library_scan_queen: true,
@@ -2022,6 +2038,8 @@ mod tests {
             node_ip: "10.0.0.2".into(),
             node_advertise: true,
             serve_port: Some(18777),
+            serve_acp: false,
+            serve_a2a: false,
             import_source: "D:\\".into(),
             queen_dvd_source: "E:\\".into(),
             library_scan_queen: true,
