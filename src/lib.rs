@@ -11,12 +11,12 @@ pub mod settings_registry;
 pub mod projector_limits;
 pub mod denoise_grain;
 pub mod streaming_outputs;
-pub mod dazzle_capture_studio_widgets;
-pub mod dazzle_hdr_replay_widgets;
-pub mod dazzle_monitor_picker;
-pub mod dazzle_scaling_widgets;
-pub mod dazzle_studio_mixer_widgets;
-pub mod dazzle_studio_shell;
+pub mod capture_studio_widgets;
+pub mod hdr_replay_widgets;
+pub mod monitor_picker;
+pub mod scaling_widgets;
+pub mod studio_mixer_widgets;
+pub mod studio_shell;
 pub mod scene_transitions;
 pub mod timeline_edl;
 pub mod multicam_sync;
@@ -29,9 +29,11 @@ pub mod keyframe_motion;
 pub mod interchange_atoms;
 pub mod live_chapter_markers;
 pub mod media_organizer;
+pub mod media_hub;
 pub mod motion_graphics;
 pub mod audio_codecs;
 pub mod audio_restoration;
+pub mod tape_audio;
 pub mod audio_track_splitter;
 pub mod captions_engine;
 pub mod disc_mastering;
@@ -64,6 +66,8 @@ pub mod media_pipeline {
     pub mod containers;
     #[path = "deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "ffv1.rs"]
+    pub mod ffv1;
     #[path = "h264.rs"]
     pub mod h264;
     #[path = "h264_cabac.rs"]

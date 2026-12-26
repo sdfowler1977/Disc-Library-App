@@ -70,6 +70,22 @@ impl ProResProfile {
         }
     }
 
+    /// Alias matching SMPTE RDD 36 quantization index naming.
+    pub const fn default_qidx(self) -> u8 {
+        self.default_qscale()
+    }
+
+    /// Parse a profile name or QuickTime FourCC.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "prores_proxy" | "prores-proxy" | "apco" => Some(Self::Proxy),
+            "prores_lt" | "prores-lt" | "apcs" => Some(Self::Lt),
+            "prores" | "prores_422" | "prores-422" | "prores422" | "apcn" => Some(Self::Standard),
+            "prores_hq" | "prores-hq" | "prores_422_hq" | "prores422hq" | "apch" => Some(Self::Hq),
+            _ => None,
+        }
+    }
+
     /// Standard SMPTE RDD 36 8x8 luma quantization matrix in raster order.
     pub const fn luma_qmat(self) -> [u8; 64] {
         match self {
@@ -200,32 +216,71 @@ const LEVEL_CODEBOOK: [u8; 10] = [0x04, 0x0A, 0x05, 0x06, 0x04, 0x28, 0x28, 0x28
 
 /// Color signaling metadata written into the SMPTE RDD 36 frame header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ProResColor {
+pub struct ProResColorInfo {
     pub primaries: u8,
     pub transfer: u8,
     pub matrix: u8,
+    pub interlace_mode: u8,
 }
 
-impl Default for ProResColor {
+pub type ProResColor = ProResColorInfo;
+
+impl Default for ProResColorInfo {
     fn default() -> Self {
         Self {
             primaries: 1, // BT.709
             transfer: 1,  // BT.709
             matrix: 1,    // BT.709
+            interlace_mode: 0,
         }
     }
 }
 
-/// Decoded 10-bit 4:2:2 ProRes picture (`y`: `w * h`, `cb`/`cr`: `(w / 2) * h`).
+/// Map SMPTE RDD 36 quantization index `1..=224` to linear `qscale`.
+pub fn qidx_to_qscale(qidx: u8) -> i32 {
+    decode_qscale(qidx.clamp(1, 224))
+}
+
+/// Decoded 10-bit 4:2:2 picture (`y`: `w * h`, `cb`/`cr`: `(w / 2) * h`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedProResFrame {
     pub width: usize,
     pub height: usize,
     pub frame_rate_code: u8,
-    pub color: ProResColor,
+    pub color: ProResColorInfo,
     pub y10: Vec<u16>,
     pub cb10: Vec<u16>,
     pub cr10: Vec<u16>,
+}
+
+impl DecodedProResFrame {
+    /// Downsample decoded 10-bit 4:2:2 planes back to 8-bit planar YUV420p.
+    pub fn to_yuv420p_8bit(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let y: Vec<u8> = self
+            .y10
+            .iter()
+            .map(|&v| ((v.min(1023) + 2) >> 2).min(255) as u8)
+            .collect();
+        let cw = self.width / 2;
+        let ch = self.height / 2;
+        let mut u = Vec::with_capacity(cw * ch);
+        let mut v = Vec::with_capacity(cw * ch);
+        for row in 0..ch {
+            let r0 = (row * 2).min(self.height.saturating_sub(1));
+            let r1 = (row * 2 + 1).min(self.height.saturating_sub(1));
+            for x in 0..cw {
+                let c0 = u32::from(self.cb10[r0 * cw + x]);
+                let c1 = u32::from(self.cb10[r1 * cw + x]);
+                let avg_c = ((c0 + c1 + 4) >> 3).min(255) as u8;
+                u.push(avg_c);
+                let d0 = u32::from(self.cr10[r0 * cw + x]);
+                let d1 = u32::from(self.cr10[r1 * cw + x]);
+                let avg_d = ((d0 + d1 + 4) >> 3).min(255) as u8;
+                v.push(avg_d);
+            }
+        }
+        (y, u, v)
+    }
 }
 
 /// SMPTE RDD 36 4:2:2 intraframe mezzanine encoder.
@@ -236,37 +291,55 @@ pub struct ProResEncoder {
     pub fps: (u32, u32),
     pub profile: ProResProfile,
     pub qscale: u8,
-    pub color: ProResColor,
+    pub color: ProResColorInfo,
     dct_cos: [[f64; 8]; 8],
+    last_frame_bytes: Option<Vec<u8>>,
 }
 
 impl ProResEncoder {
-    pub fn new(
-        width: usize,
-        height: usize,
-        fps: (u32, u32),
-        profile: ProResProfile,
-        color: ProResColor,
-    ) -> Self {
+    pub fn new(width: usize, height: usize, profile: ProResProfile) -> Self {
         Self {
             width,
             height,
-            fps: (fps.0.max(1), fps.1.max(1)),
+            fps: (30, 1),
             profile,
             qscale: profile.default_qscale(),
-            color,
+            color: ProResColorInfo::default(),
             dct_cos: build_dct_cos_table(),
+            last_frame_bytes: None,
         }
+    }
+
+    pub fn with_color(mut self, color: ProResColorInfo) -> Self {
+        self.color = color;
+        self
+    }
+
+    pub fn with_fps(mut self, fps: (u32, u32)) -> Self {
+        self.fps = (fps.0.max(1), fps.1.max(1));
+        self
     }
 
     pub fn fourcc(&self) -> [u8; 4] {
         self.profile.fourcc()
     }
 
+    pub fn last_frame(&self) -> Option<&[u8]> {
+        self.last_frame_bytes.as_deref()
+    }
+
+    /// Encode one 8-bit planar YUV420p frame into a complete SMPTE RDD 36
+    /// intraframe and retain the last encoded frame for container writers.
+    pub fn encode_yuv420p(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
+        let frame = self.encode_yuv420p_checked(y, u, v).unwrap_or_default();
+        self.last_frame_bytes = Some(frame.clone());
+        frame
+    }
+
     /// Encode one 8-bit planar YUV420p frame by upsampling cleanly to 10-bit
     /// 4:2:2 (`y << 2`, vertical linear chroma interpolation) and coding a full
     /// SMPTE RDD 36 intraframe.
-    pub fn encode_yuv420p(&self, y: &[u8], u: &[u8], v: &[u8]) -> R<Vec<u8>> {
+    pub fn encode_yuv420p_checked(&self, y: &[u8], u: &[u8], v: &[u8]) -> R<Vec<u8>> {
         let w = self.width;
         let h = self.height;
         if w < 16 || h < 16 || w % 2 != 0 || h % 2 != 0 {
@@ -429,10 +502,11 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
         return Err(format!("ProRes unsupported chroma format {chroma_format} (expected 4:2:2)"));
     }
     let frame_rate_code = hdr[13] & 0x0F;
-    let color = ProResColor {
+    let color = ProResColorInfo {
         primaries: hdr[14],
         transfer: hdr[15],
         matrix: hdr[16],
+        interlace_mode: (hdr[12] >> 2) & 0x03,
     };
     let qmat_flags = hdr[19];
     let mut cursor = 20usize;
@@ -1175,7 +1249,9 @@ mod tests {
             ProResProfile::Standard,
             ProResProfile::Hq,
         ] {
-            let enc = ProResEncoder::new(w, h, (24_000, 1001), profile, ProResColor::default());
+            let enc = ProResEncoder::new(w, h, profile)
+                .with_fps((24_000, 1001))
+                .with_color(ProResColor::default());
             let frame = enc.encode_yuv422p10(&y10, &cb10, &cr10).expect("encode prores");
             assert_eq!(&frame[4..8], b"icpf");
             let dec = decode_prores_frame(&frame).expect("decode prores");
@@ -1339,7 +1415,9 @@ mod tests {
                 "R15 neutral naming violated in compressor_name: {label:?}"
             );
 
-            let enc = ProResEncoder::new(w, h, (30, 1), profile, ProResColor::default());
+            let enc = ProResEncoder::new(w, h, profile)
+                .with_fps((30, 1))
+                .with_color(ProResColor::default());
             let frame = enc.encode_yuv422p10(&y10, &cb10, &cr10).unwrap();
             assert_eq!(u32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize, frame.len());
             assert_eq!(&frame[4..8], b"icpf");
@@ -1486,7 +1564,9 @@ mod tests {
         );
 
         // 6. Full frame with zero qscale or truncated frame tail must return Err.
-        let enc = ProResEncoder::new(16, 16, (24, 1), ProResProfile::Standard, ProResColor::default());
+        let enc = ProResEncoder::new(16, 16, ProResProfile::Standard)
+            .with_fps((24, 1))
+            .with_color(ProResColor::default());
         let y10: Vec<u16> = (0..256).map(|i| (200 + (i * 3) % 500) as u16).collect();
         let cb10 = vec![512u16; 128];
         let cr10 = vec![512u16; 128];

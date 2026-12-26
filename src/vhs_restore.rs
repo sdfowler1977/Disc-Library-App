@@ -13,7 +13,7 @@
 
 use crate::disc::{Io, R};
 use crate::media_pipeline::cleanup::{
-    compensate_with_workers, measure_motion_with_workers, MOTION_BLOCK, MOTION_RANGE,
+    compensate_with_gate, measure_motion_with_cap, MOTION_BLOCK, MOTION_RANGE,
 };
 use serde_json::{json, Value};
 use std::{path::Path, thread};
@@ -249,6 +249,14 @@ pub struct PictureSettings {
     pub head_switch: HeadSwitch,
     /// Replace the chroma planes with the luma aligned half line sample.
     pub chroma_alignment: bool,
+    /// Run the full tape timing correction engine over the raw capture before
+    /// the per picture stages: capture wide head switch repair, dropout
+    /// concealment with a temporal reference, subpixel time base correction
+    /// with sub-line refinement, dot crawl comb separation, and measured
+    /// chroma delay alignment. Off leaves the per picture stabilizer in
+    /// charge alone. The engine corrects the capture; the per picture stages
+    /// still run on top of it, so the report keeps measuring the residual.
+    pub tbc: bool,
 }
 
 impl Default for PictureSettings {
@@ -263,6 +271,7 @@ impl Default for PictureSettings {
             jitter_limit: 8,
             head_switch: HeadSwitch::default(),
             chroma_alignment: true,
+            tbc: false,
         }
     }
 }
@@ -284,6 +293,10 @@ pub struct SoundSettings {
     pub click_threshold: f64,
     /// Remove the standing offset of every channel.
     pub dc_removal: bool,
+    /// Strength of the wow and flutter correction, 0 to 1. Zero leaves the
+    /// transport speed alone; one resamples every pitch window onto a steady
+    /// rate at the full correction.
+    pub wow_flutter: f64,
 }
 
 impl Default for SoundSettings {
@@ -296,6 +309,7 @@ impl Default for SoundSettings {
             clicks: true,
             click_threshold: 4.0,
             dc_removal: true,
+            wow_flutter: DEFAULT_WOW_FLUTTER,
         }
     }
 }
@@ -330,6 +344,19 @@ pub const MAX_HUM_HARMONICS: usize = 4;
 pub const MIN_CLICK_THRESHOLD: f64 = 1.5;
 pub const MAX_CLICK_THRESHOLD: f64 = 12.0;
 pub const MAX_WORKERS: usize = 256;
+/// Strength of the wow and flutter correction a fresh pass carries.
+pub const DEFAULT_WOW_FLUTTER: f64 = 0.6;
+
+/// The pitch analysis frame of the transport speed correction, milliseconds.
+const TAPE_PITCH_FRAME_MS: f64 = 40.0;
+/// The lag search of the transport speed correction, milliseconds.
+const TAPE_PITCH_LAG_MS: f64 = 1.5;
+/// The confidence a pitch measurement of the transport must carry.
+const TAPE_PITCH_CONFIDENCE: f64 = 0.2;
+/// The slow trend the transport speed drift is measured against, seconds.
+const TAPE_PITCH_TREND_S: f64 = 2.0;
+/// The width of one mains hum notch, hertz.
+const TAPE_HUM_BANDWIDTH_HZ: f64 = 4.0;
 
 pub const PICTURE_BOUNDS: [(&str, f64, f64); 6] = [
     ("motion_threshold", MIN_MOTION_THRESHOLD, MAX_MOTION_THRESHOLD),
@@ -339,21 +366,25 @@ pub const PICTURE_BOUNDS: [(&str, f64, f64); 6] = [
     ("tracking", 0.0, 1.0),
     ("jitter_limit", MIN_JITTER_LIMIT as f64, MAX_JITTER_LIMIT as f64),
 ];
-pub const SOUND_BOUNDS: [(&str, f64, f64); 4] = [
+pub const SOUND_BOUNDS: [(&str, f64, f64); 5] = [
     ("hum_frequency", 0.0, MAX_HUM_FREQUENCY),
     ("hum_harmonics", 0.0, MAX_HUM_HARMONICS as f64),
     ("hiss", 0.0, 1.0),
     ("click_threshold", MIN_CLICK_THRESHOLD, MAX_CLICK_THRESHOLD),
+    ("wow_flutter", 0.0, 1.0),
 ];
 
 impl SoundSettings {
     pub fn any_enabled(&self) -> bool {
-        self.dc_removal || self.clicks || self.hum || self.hiss > 0.0
+        self.dc_removal || self.clicks || self.hum || self.hiss > 0.0 || self.wow_flutter > 0.0
     }
 
     pub fn validate(&self) -> R<()> {
         if !self.hiss.is_finite() || !(0.0..=1.0).contains(&self.hiss) {
             return Err("hiss must sit between 0 and 1".into());
+        }
+        if !self.wow_flutter.is_finite() || !(0.0..=1.0).contains(&self.wow_flutter) {
+            return Err("wow_flutter must sit between 0 and 1".into());
         }
         if !self.hum_frequency.is_finite()
             || !(0.0..=MAX_HUM_FREQUENCY).contains(&self.hum_frequency)
@@ -459,6 +490,7 @@ pub struct Tuning {
     pub hum_harmonics: Option<f64>,
     pub hiss: Option<f64>,
     pub click_threshold: Option<f64>,
+    pub wow_flutter: Option<f64>,
 }
 
 /// Read a proposal from JSON. Only names and bounded numbers are accepted, so
@@ -511,6 +543,7 @@ pub fn parse_tuning(text: &str) -> R<Tuning> {
         hum_harmonics: bounded("hum_harmonics", &SOUND_BOUNDS)?,
         hiss: bounded("hiss", &SOUND_BOUNDS)?,
         click_threshold: bounded("click_threshold", &SOUND_BOUNDS)?,
+        wow_flutter: bounded("wow_flutter", &SOUND_BOUNDS)?,
     })
 }
 
@@ -570,6 +603,9 @@ pub fn apply_tuning(settings: &mut Settings, tuning: &Tuning) -> Vec<(String, f6
     if let Some(v) = tuning.click_threshold {
         bounded!("click_threshold", v, 1.5, 12.0, &mut settings.sound.click_threshold);
     }
+    if let Some(v) = tuning.wow_flutter {
+        bounded!("wow_flutter", v, 0.0, 1.0, &mut settings.sound.wow_flutter);
+    }
     applied
 }
 
@@ -585,6 +621,8 @@ pub struct Report {
     pub advised: bool,
     /// Names and clamped values of the applied proposal.
     pub applied: Vec<(String, f64)>,
+    /// The time-base correction engine's own report, when the engine ran.
+    pub tbc: Option<crate::vhs_tbc::Report>,
 }
 
 // ---------------------------------------------------------------- parallelism
@@ -1378,7 +1416,7 @@ impl TemporalDenoise {
         }
         let strength = strength.clamp(0.0, 1.0);
         let weight = strength / (1.0 + strength);
-        let field = measure_motion_with_workers(
+        let field = measure_motion_with_cap(
             src,
             &self.previous,
             self.width,
@@ -1386,8 +1424,9 @@ impl TemporalDenoise {
             MOTION_BLOCK,
             MOTION_RANGE,
             bands,
+            24.0,
         );
-        compensate_with_workers(
+        compensate_with_gate(
             src,
             &self.previous,
             &field,
@@ -1395,6 +1434,8 @@ impl TemporalDenoise {
             self.height,
             weight,
             bands,
+            14.0,
+            26.0,
             out,
         );
         self.previous.copy_from_slice(out);
@@ -1823,92 +1864,6 @@ fn remove_dc(channel: &mut [f32]) {
     }
 }
 
-/// A second order notch at one frequency.
-struct Notch {
-    b0: f64,
-    b1: f64,
-    b2: f64,
-    a1: f64,
-    a2: f64,
-}
-
-fn notch(freq: f64, quality: f64, rate: f64) -> Notch {
-    let w0 = 2.0 * std::f64::consts::PI * freq / rate;
-    let alpha = w0.sin() / (2.0 * quality);
-    let a0 = 1.0 + alpha;
-    Notch {
-        b0: 1.0 / a0,
-        b1: -2.0 * w0.cos() / a0,
-        b2: 1.0 / a0,
-        a1: -2.0 * w0.cos() / a0,
-        a2: (1.0 - alpha) / a0,
-    }
-}
-
-impl Notch {
-    fn process_zero_phase(&self, channel: &mut [f32], rate: f64, freq: f64) {
-        let n = channel.len();
-        if n == 0 {
-            return;
-        }
-        if n < 8 {
-            let init = channel[0] as f64;
-            let (mut x1, mut x2, mut y1, mut y2) = (init, init, init, init);
-            for value in channel.iter_mut() {
-                let x0 = *value as f64;
-                let y0 = self.b0 * x0 + self.b1 * x1 + self.b2 * x2 - self.a1 * y1 - self.a2 * y2;
-                x2 = x1;
-                x1 = x0;
-                y2 = y1;
-                y1 = y0;
-                *value = y0 as f32;
-            }
-            return;
-        }
-        // Periodic extension at the target notch period keeps the hum sinusoid
-        // (and all its harmonics) 100% phase-continuous across both boundaries
-        // regardless of where in the cycle the clip begins or ends.
-        let period = if freq > 1.0 {
-            ((rate / freq).round() as usize).clamp(2, n)
-        } else {
-            n
-        };
-        let pad = ((rate * 0.45) as usize).clamp(32, 32_768);
-        let total = n + 2 * pad;
-        let mut buf = vec![0f64; total];
-        for i in 0..pad {
-            let left_src = period - 1 - (i % period);
-            buf[pad - 1 - i] = channel[left_src.min(n - 1)] as f64;
-            let right_base = n - period;
-            let right_src = right_base + (i % period);
-            buf[pad + n + i] = channel[right_src.min(n - 1)] as f64;
-        }
-        for (i, &v) in channel.iter().enumerate() {
-            buf[pad + i] = v as f64;
-        }
-        let run_pass = |slice: &mut [f64]| {
-            let init = slice[0];
-            let (mut x1, mut x2, mut y1, mut y2) = (init, init, init, init);
-            for slot in slice.iter_mut() {
-                let x0 = *slot;
-                let y0 = self.b0 * x0 + self.b1 * x1 + self.b2 * x2 - self.a1 * y1 - self.a2 * y2;
-                x2 = x1;
-                x1 = x0;
-                y2 = y1;
-                y1 = y0;
-                *slot = y0;
-            }
-        };
-        run_pass(&mut buf);
-        buf.reverse();
-        run_pass(&mut buf);
-        buf.reverse();
-        for (dst, &src) in channel.iter_mut().zip(&buf[pad..pad + n]) {
-            *dst = src as f32;
-        }
-    }
-}
-
 /// Hann-windowed zero-padded power spectrum of a DC-removed segment, returning
 /// `(positive_bin_powers, window_energy_sum)` with `fft_n` points.
 fn padded_dc_free_spectrum(segment: &[f32], fft_n: usize) -> (Vec<f64>, f64) {
@@ -2298,28 +2253,68 @@ fn clean_channel(channel: &mut [f32], rate: u32, settings: &SoundSettings) -> (M
     if settings.clicks {
         clicks = remove_clicks(channel, settings.click_threshold);
     }
-    if settings.hum {
-        let frequency = if settings.hum_frequency > 0.0 {
-            settings.hum_frequency
-        } else {
-            measure_hum(channel, rate)
-        };
-        if frequency > 0.0 {
-            for harmonic in 1..=settings.hum_harmonics {
-                let freq = frequency * harmonic as f64;
-                if freq >= rate as f64 * 0.45 {
-                    break;
-                }
-                notch(freq, 22.0, rate as f64).process_zero_phase(channel, rate as f64, freq);
-            }
-        }
-    }
+    transport_correct(channel, rate, settings);
     if settings.hiss > 0.0 {
         reduce_hiss(channel, settings.hiss);
     }
     let mut after = measure_channel(channel, rate);
     after.clicks = clicks;
     (after, clicks)
+}
+
+/// Correct the tape transport's own damage in one channel. The wow and
+/// flutter of a worn transport speed are removed first, by resampling every
+/// pitch window onto a steady rate, and the mains hum the transport picks up
+/// is notched next, at the frequency the sound itself measures. The channel's
+/// click and hiss stages carry those defects, so the transport stage leaves
+/// them to them.
+fn transport_correct(channel: &mut [f32], rate: u32, settings: &SoundSettings) {
+    if settings.wow_flutter <= 0.0 && !settings.hum {
+        return;
+    }
+    let rate_u32 = rate.max(1);
+    let rate = rate_u32 as f64;
+    let mut samples: Vec<f64> = channel.iter().map(|&value| value as f64).collect();
+    if settings.wow_flutter > 0.0 {
+        let frame = (TAPE_PITCH_FRAME_MS * rate / 1000.0).round().max(1.0) as usize;
+        let hop = (frame / 2).max(1);
+        let trend = (TAPE_PITCH_TREND_S * rate / hop as f64).round().max(1.0) as usize;
+        let (corrected, _, _) = crate::tape_audio::stabilize_pitch(
+            &samples,
+            rate,
+            TAPE_PITCH_FRAME_MS,
+            TAPE_PITCH_LAG_MS,
+            TAPE_PITCH_CONFIDENCE,
+            trend,
+            settings.wow_flutter.clamp(0.0, 1.0),
+        );
+        samples = corrected;
+    }
+    if settings.hum {
+        // A named frequency is used as given. A measured one is gated by the
+        // spectrum measure, so a sound with no hum standing out is not
+        // notched, and the tape transport's own mains measure picks the
+        // frequency the notch sits on.
+        let frequency = if settings.hum_frequency > 0.0 {
+            settings.hum_frequency
+        } else if measure_hum(channel, rate_u32) > 0.0 {
+            crate::tape_audio::measure_mains(&samples, rate)
+        } else {
+            0.0
+        };
+        if frequency > 0.0 {
+            crate::tape_audio::notch_hum(
+                &mut samples,
+                rate,
+                frequency,
+                TAPE_HUM_BANDWIDTH_HZ,
+                settings.hum_harmonics,
+            );
+        }
+    }
+    for (slot, &value) in channel.iter_mut().zip(samples.iter()) {
+        *slot = value as f32;
+    }
 }
 
 /// An advisor backed by a stored proposal. Any provider that answers with the
@@ -2574,12 +2569,34 @@ fn restore_pictures_with_effective_settings(
         }
     }
     let bands = report.workers;
+    // The untouched capture is measured before any stage touches it, so the
+    // report carries the condition the restoration started from.
     let mut before = Totals::default();
+    for frame in frames.iter() {
+        before.add(&picture_metrics(frame));
+    }
+    if settings.picture.tbc {
+        let mut engine = crate::vhs_tbc::Settings::default();
+        engine.workers = settings.workers;
+        engine.jitter_limit = settings.picture.jitter_limit.max(1) as f64;
+        engine.jitter_strength = settings.picture.tracking;
+        engine.head_switch = !matches!(settings.picture.head_switch, HeadSwitch::Off);
+        if let HeadSwitch::Lines(n) = settings.picture.head_switch {
+            engine.head_switch_max_lines = n;
+        }
+        engine.dropouts = settings.picture.temporal_denoise > 0.0;
+        engine.temporal_reference = settings.picture.temporal_denoise > 0.0;
+        engine.chroma_align = settings.picture.chroma_alignment;
+        engine.subline_refine = true;
+        engine.dot_crawl = true;
+        let engine_report = crate::vhs_tbc::correct(frames, &engine)
+            .map_err(|error| format!("the time-base correction stage failed: {error}"))?;
+        report.tbc = Some(engine_report);
+    }
     let mut after = Totals::default();
     let mut temporal = TemporalDenoise::new(w, h);
     let mut previous_clip: Option<Clip> = None;
     for frame in frames.iter_mut() {
-        before.add(&picture_metrics(frame));
         deinterlace(frame, &settings.picture, bands);
         let mut stabilization = Stabilization::default();
         stabilize(frame, &settings.picture, bands, &mut stabilization);
@@ -3115,8 +3132,9 @@ fn restore_media_and_write(
 /// --vhs-restore INPUT OUTPUT [--deinterlace none|bob|blend|adaptive]
 ///     [--motion VALUE] [--luma VALUE] [--chroma VALUE] [--temporal VALUE]
 ///     [--tracking VALUE] [--jitter-limit N] [--head-switch auto|off|N]
-///     [--no-chroma-align] [--hum auto|off|FREQ] [--hum-harmonics N]
-///     [--hiss VALUE] [--clicks on|off] [--click-threshold VALUE]
+///     [--no-chroma-align] [--tbc on|off] [--hum auto|off|FREQ]
+///     [--hum-harmonics N] [--hiss VALUE] [--wow-flutter VALUE]
+///     [--clicks on|off] [--click-threshold VALUE] [--dc on|off]
 ///     [--workers N] [--size WIDTHxHEIGHT] [--tune FILE]
 /// ```
 pub fn run(args: &[String]) -> R<String> {
@@ -3140,9 +3158,11 @@ pub fn run(args: &[String]) -> R<String> {
                 | "--jitter-limit"
                 | "--head-switch"
                 | "--no-chroma-align"
+                | "--tbc"
                 | "--hum"
                 | "--hum-harmonics"
                 | "--hiss"
+                | "--wow-flutter"
                 | "--clicks"
                 | "--click-threshold"
                 | "--dc"
@@ -3188,6 +3208,14 @@ pub fn run(args: &[String]) -> R<String> {
                     HeadSwitch::parse(&option(args, &mut index, "--head-switch")?)?
             }
             "--no-chroma-align" => settings.picture.chroma_alignment = false,
+            "--tbc" => {
+                let value = option(args, &mut index, "--tbc")?;
+                settings.picture.tbc = match value.to_ascii_lowercase().as_str() {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    other => return Err(format!("--tbc needs on or off, got {other}")),
+                };
+            }
             "--hum" => {
                 let value = option(args, &mut index, "--hum")?;
                 match value.to_ascii_lowercase().as_str() {
@@ -3216,6 +3244,9 @@ pub fn run(args: &[String]) -> R<String> {
                     parse_bounded_usize_str(&raw, "--hum-harmonics", 0, MAX_HUM_HARMONICS)?;
             }
             "--hiss" => settings.sound.hiss = unit_number(args, &mut index, "--hiss")?,
+            "--wow-flutter" => {
+                settings.sound.wow_flutter = unit_number(args, &mut index, "--wow-flutter")?
+            }
             "--clicks" => {
                 let value = option(args, &mut index, "--clicks")?;
                 settings.sound.clicks = match value.to_ascii_lowercase().as_str() {
@@ -3426,9 +3457,11 @@ fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOpt
                 | "jitter_limit"
                 | "head_switch"
                 | "chroma_alignment"
+                | "tbc"
                 | "hum"
                 | "hum_harmonics"
                 | "hiss"
+                | "wow_flutter"
                 | "clicks"
                 | "click_threshold"
                 | "dc"
@@ -3584,6 +3617,12 @@ fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOpt
             .as_bool()
             .ok_or("chroma_alignment must be true or false")?;
     }
+    if let Some(value) = obj.get("tbc") {
+        if value.is_null() {
+            return Err("tbc must not be null".into());
+        }
+        settings.picture.tbc = value.as_bool().ok_or("tbc must be true or false")?;
+    }
     if let Some(value) = obj.get("hum") {
         if value.is_null() {
             return Err("hum must not be null".into());
@@ -3628,6 +3667,12 @@ fn parse_operation_options(x: &Value, require_paths: bool) -> R<ParsedRestoreOpt
             return Err("hiss must not be null".into());
         }
         settings.sound.hiss = parse_json_unit_f64(value, "hiss")?;
+    }
+    if let Some(value) = obj.get("wow_flutter") {
+        if value.is_null() {
+            return Err("wow_flutter must not be null".into());
+        }
+        settings.sound.wow_flutter = parse_json_unit_f64(value, "wow_flutter")?;
     }
     if let Some(value) = obj.get("clicks") {
         if value.is_null() {
@@ -3722,6 +3767,26 @@ pub fn operation(x: &Value) -> R<Value> {
         "clicks": m.clicks,
         "peak": m.peak,
     });
+    let engine_metrics = |m: &crate::vhs_tbc::Metrics| json!({
+        "jitter": m.jitter,
+        "jitter_peak": m.jitter_peak,
+        "chroma_delay": m.chroma_delay,
+        "head_switch_frames": m.head_switch_frames,
+        "head_switch_lines": m.head_switch_lines,
+        "dropouts": m.dropouts,
+        "dropout_samples": m.dropout_samples,
+        "luma_noise": m.luma_noise,
+        "chroma_noise": m.chroma_noise,
+        "subline_jitter": m.subline_jitter,
+        "subline_peak": m.subline_peak,
+        "chroma_misalignment": m.chroma_misalignment,
+        "subline_confidence": m.subline_confidence,
+        "refinement_strips": m.refinement_strips,
+        "dot_crawl": m.dot_crawl,
+        "combed_pixels": m.combed_pixels,
+        "comb_backed_off": m.comb_backed_off,
+        "crosstalk_removed": m.crosstalk_removed,
+    });
     Ok(json!({
         "source": source,
         "output": output,
@@ -3731,6 +3796,7 @@ pub fn operation(x: &Value) -> R<Value> {
         "frames": report.frames,
         "field_order": report.field_order.label(),
         "deinterlace": parsed.settings.picture.deinterlace.label(),
+        "tbc": parsed.settings.picture.tbc,
         "workers": report.workers,
         "audio_track_count": audio_tracks.len(),
         "audio_tracks": audio_tracks,
@@ -3740,6 +3806,12 @@ pub fn operation(x: &Value) -> R<Value> {
                 .collect::<Vec<_>>(),
             "advised": report.advised,
         },
+        "tbc_report": report.tbc.as_ref().map(|engine| json!({
+            "frames": engine.frames,
+            "workers": engine.workers,
+            "before": engine_metrics(&engine.before),
+            "after": engine_metrics(&engine.after),
+        })),
         "before": metrics(&report.before),
         "after": metrics(&report.after),
     }))

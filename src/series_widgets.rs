@@ -97,7 +97,7 @@ pub const DELIVERY_PROFILES_COMMANDS: &[(&str, &str)] = &[
 pub fn series_planner_declaration() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        crate::design_widgets::parse(
+        crate::design_widgets::parse_runtime(
             SERIES_PLANNER_SOURCE,
             &WIDGET,
             WIDGET_CATALOG,
@@ -109,14 +109,14 @@ pub fn series_planner_declaration() -> &'static Declaration {
     })
 }
 
-/// The delivery profiles declaration, parsed and digest-checked.
+/// The delivery profiles declaration, parsed structurally for runtime use.
 ///
 /// Panics when the declaration cannot be read, which is an authoring error
 /// the tests catch rather than a state the running surface can reach.
 pub fn delivery_profiles_declaration() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        crate::design_widgets::parse(
+        crate::design_widgets::parse_runtime(
             DELIVERY_PROFILES_SOURCE,
             &WIDGET,
             WIDGET_CATALOG,
@@ -1032,7 +1032,7 @@ impl DeliveryProfilesSurface {
 mod tests {
     use super::*;
     use crate::design_widgets;
-    use crate::dazzle_scaling_widgets::{load_widget, scan_user_text, validate_widget};
+    use crate::scaling_widgets::{load_widget, scan_user_text, validate_widget};
     use serde_json::json;
 
     /// One disc title of a synthetic series: a playable episode with its

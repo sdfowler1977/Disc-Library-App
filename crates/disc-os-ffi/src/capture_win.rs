@@ -1789,7 +1789,7 @@ impl Mp4SinkWriter {
         let modes = match settings.rate_control {
             EncodeRateControl::ConstantBitrate => RC_CONSTANT,
             EncodeRateControl::VariableBitrate
-            | EncodeRateControl::VariableBitrateTwoPass
+            | EncodeRateControl::VariableBitrate2Pass
             | EncodeRateControl::ConstantRateFactor
             | EncodeRateControl::ConstantQuantizer
             | EncodeRateControl::Lossless => RC_VARIABLE,

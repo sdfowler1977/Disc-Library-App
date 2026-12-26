@@ -78,12 +78,12 @@ const BINDING_ID: Guid = Guid(
 unsafe extern "system" {
     fn CreateEventW(attributes: Raw, manual: i32, initial: i32, name: *const u16) -> Raw;
     fn WaitForSingleObject(handle: Raw, millis: u32) -> u32;
-    fn CloseHandle(handle: Raw) -> i32;
     fn GlobalMemoryStatusEx(status: *mut MemoryStatus) -> i32;
     fn GetCurrentProcess() -> Raw;
     fn LoadLibraryExW(name: *const u16, file: Raw, flags: u32) -> Raw;
     fn FreeLibrary(module: Raw) -> i32;
 }
+use crate::win_kernel::CloseHandle;
 
 #[link(name = "psapi")]
 unsafe extern "system" {

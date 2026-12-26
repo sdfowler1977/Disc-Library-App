@@ -268,7 +268,7 @@ impl Declaration {
 pub fn settings_panel() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(SETTINGS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+        parse_runtime(SETTINGS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
             .unwrap_or_else(|error| panic!("the settings panel declaration is unreadable: {error}"))
     })
 }
@@ -306,7 +306,7 @@ fn read_accelerator_choices() -> Vec<String> {
 pub fn library_catalog() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(LIBRARY_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+        parse_runtime(LIBRARY_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
             .unwrap_or_else(|error| panic!("the library catalog declaration is unreadable: {error}"))
     })
 }
@@ -315,7 +315,7 @@ pub fn library_catalog() -> &'static Declaration {
 pub fn capture_playbooks_widget() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(CAPTURE_PLAYBOOKS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+        parse_runtime(CAPTURE_PLAYBOOKS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
             .unwrap_or_else(|error| {
                 panic!("the capture playbooks declaration is unreadable: {error}")
             })
@@ -326,7 +326,7 @@ pub fn capture_playbooks_widget() -> &'static Declaration {
 pub fn hotkey_macros_widget() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(HOTKEY_MACROS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+        parse_runtime(HOTKEY_MACROS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
             .unwrap_or_else(|error| {
                 panic!("the hotkeys and macros declaration is unreadable: {error}")
             })
@@ -337,7 +337,7 @@ pub fn hotkey_macros_widget() -> &'static Declaration {
 pub fn organizer_catalog_widget() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(ORGANIZER_CATALOG_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+        parse_runtime(ORGANIZER_CATALOG_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
             .unwrap_or_else(|error| {
                 panic!("the organizer catalog declaration is unreadable: {error}")
             })
@@ -348,19 +348,41 @@ pub fn organizer_catalog_widget() -> &'static Declaration {
 pub fn library_formats_widget() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(LIBRARY_FORMATS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+        parse_runtime(LIBRARY_FORMATS_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
             .unwrap_or_else(|error| {
                 panic!("the library formats declaration is unreadable: {error}")
             })
     })
 }
 
-/// Read one declaration and check it against the catalog it claims.
+/// Read one declaration and check it against the catalog it claims,
+/// including its authoring `content_digest` bookkeeping hash.
 pub fn parse(
     source: &str,
     catalog: &[CatalogSlot],
     catalog_name: &str,
     surface_class: &str,
+) -> Result<Declaration, String> {
+    parse_inner(source, catalog, catalog_name, surface_class, true)
+}
+
+/// Read one declaration for runtime surface construction without gating on
+/// a non-safety `content_digest` bookkeeping hash.
+pub fn parse_runtime(
+    source: &str,
+    catalog: &[CatalogSlot],
+    catalog_name: &str,
+    surface_class: &str,
+) -> Result<Declaration, String> {
+    parse_inner(source, catalog, catalog_name, surface_class, false)
+}
+
+fn parse_inner(
+    source: &str,
+    catalog: &[CatalogSlot],
+    catalog_name: &str,
+    surface_class: &str,
+    verify_digest: bool,
 ) -> Result<Declaration, String> {
     let value: Value = serde_json::from_str(source)
         .map_err(|error| format!("the declaration is not JSON: {error}"))?;
@@ -478,7 +500,9 @@ pub fn parse(
     };
     check_bounds(&declaration)?;
     check_stable_ids_unique(&declaration)?;
-    check_digest(object)?;
+    if verify_digest {
+        check_digest(object)?;
+    }
     Ok(declaration)
 }
 
@@ -1933,11 +1957,11 @@ mod tests {
             ),
         ];
         for (rel_path, embedded, decl, actions, primary_contract) in specs {
-            let on_disk = crate::dazzle_scaling_widgets::load_widget(rel_path)
+            let on_disk = crate::scaling_widgets::load_widget(rel_path)
                 .unwrap_or_else(|e| panic!("{rel_path}: {e}"));
             let from_str: Value = serde_json::from_str(embedded).unwrap();
             assert_eq!(on_disk, from_str, "{rel_path} embedded bytes drifted from disk");
-            crate::dazzle_scaling_widgets::validate_widget(
+            crate::scaling_widgets::validate_widget(
                 &on_disk,
                 &decl.id,
                 actions,

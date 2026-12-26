@@ -3737,6 +3737,21 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
     ),
     (
+        "radio_hub",
+        "Internet radio catalog, ICY/Shoutcast/Icecast live stream recording, automatic song splitting, ad filtering, wishlist auto-capture, parallel multi-station recording, and scheduled recordings",
+        r#"{"output_format":"source","split_songs":true,"skip_ads":true}"#,
+    ),
+    (
+        "podcast_hub",
+        "Podcast RSS/Atom/Podlove feed subscriptions, episode discovery, search, format-converting downloads, and scheduled auto-sync",
+        r#"{"output_format":"source","auto_download":true,"keep_latest":5}"#,
+    ),
+    (
+        "audiobook_hub",
+        "Audiobook chapter detection, tagged chapter splitting, and chapter-marked M4B packaging",
+        r#"{"output_format":"flac","silence_threshold_db":-45.0,"min_silence_seconds":1.2}"#,
+    ),
+    (
         "crash_safe_recover",
         "Crash-safe MP4 recovery (finish the interrupted hybrid recordings at a path, then report what each holds)",
         r#"{}"#,
@@ -3773,7 +3788,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "vhs_restore",
-        "Tape restoration (source, output, size, field order, deinterlace, tracking, jitter limit, head switch, chroma alignment, hum, hiss, clicks, dc)",
+        "Tape restoration (source, output, size, field order, deinterlace, tracking, jitter limit, head switch, chroma alignment, tbc, hum, hiss, wow flutter, clicks, dc)",
         r#"{}"#,
     ),
     (
@@ -4186,6 +4201,117 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    // First-class Internet Radio, Podcast, and Audiobook hub defaults.
+    entries.push(descriptor(
+        "radio.output_format",
+        "Radio recording output format",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(crate::media_hub::MEDIA_HUB_OUTPUT_FORMATS),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "radio.split_songs",
+        "Split radio recordings into individual songs on metadata and silence transitions",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "radio.skip_ads",
+        "Filter radio commercials, station IDs, and jingles",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "radio.min_song_seconds",
+        "Minimum recorded radio track duration in seconds",
+        ValueType::Int,
+        Unit::Seconds,
+        SettingValue::Int(30),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "podcast.output_format",
+        "Podcast download output format",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(crate::media_hub::MEDIA_HUB_OUTPUT_FORMATS),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "podcast.auto_download",
+        "Automatically download new subscribed podcast episodes on schedule",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "podcast.keep_latest",
+        "Number of recent podcast episodes kept per subscription",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(5),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "podcast.refresh_interval_minutes",
+        "Podcast feed scheduled refresh interval in minutes",
+        ValueType::Int,
+        Unit::Minutes,
+        SettingValue::Int(60),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audiobook.output_format",
+        "Audiobook chapter export format",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("m4b".into()),
+        Rule::Choice(crate::media_hub::MEDIA_HUB_OUTPUT_FORMATS),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audiobook.chapter_silence_db",
+        "Audiobook chapter-break silence threshold in decibels",
+        ValueType::Float,
+        Unit::Decibels,
+        SettingValue::Float(-45.0),
+        Rule::SilenceThresholdDb,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audiobook.chapter_min_silence_seconds",
+        "Audiobook chapter-break minimum pause in seconds",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(1.2),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
     // The restoration and upscale presets: the catalog entry the operations
     // pick when a request names none, the picture height they drive when a
     // request names none, and whether a registered peer may add refinement
@@ -4548,22 +4674,15 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "prores_lt",
                 "prores_422",
                 "prores_422_hq",
+                "prores_hq",
+                "ffv1",
             ],
         ),
         (
             "output.rate_control",
             "Video rate control",
             "vbr",
-            &[
-                "cbr",
-                "vbr",
-                "vbr_1pass",
-                "vbr_2pass",
-                "cqp",
-                "crf",
-                "lossless",
-                "abr",
-            ],
+            &["cbr", "vbr", "vbr_1pass", "vbr_2pass", "cqp", "crf", "lossless", "abr"],
         ),
         (
             "output.encoder_preset",

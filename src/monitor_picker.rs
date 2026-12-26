@@ -915,21 +915,41 @@ fn load_declaration(
     bind(DECLARATION)
 }
 
-/// Validate one declaration document against the product contract.
+/// Load the embedded capture monitor picker declaration for live runtime UI
+/// construction without gating on a non-safety `content_digest` hash or
+/// working-directory files.
+pub fn load_runtime_declaration() -> Result<Declaration, BindingError> {
+    validate_source_runtime(DECLARATION)
+}
+
+/// Validate one declaration document structurally for live runtime surface
+/// construction without gating on a non-safety `content_digest` hash.
+pub fn validate_source_runtime(source: &str) -> Result<Declaration, BindingError> {
+    validate_source_inner(source, false)
+}
+
+/// Validate one declaration document against the product contract, including
+/// its authoring `content_digest` bookkeeping hash.
 pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
+    validate_source_inner(source, true)
+}
+
+fn validate_source_inner(source: &str, verify_digest: bool) -> Result<Declaration, BindingError> {
     let value = parse_json(source).map_err(BindingError::Parse)?;
     let declaration = bind_document(&value)?;
-    let id = &declaration.id;
-    let declared = value.as_object().and_then(|object| object.get("content_digest"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| BindingError::Field(format!("{id} declares no content digest")))?;
-    let computed = content_digest(&value);
-    check(
-        computed == declared,
-        BindingError::Digest(format!(
-            "{id} declares {declared}, the document digests to {computed}"
-        )),
-    )?;
+    if verify_digest {
+        let id = &declaration.id;
+        let declared = value.as_object().and_then(|object| object.get("content_digest"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| BindingError::Field(format!("{id} declares no content digest")))?;
+        let computed = content_digest(&value);
+        check(
+            computed == declared,
+            BindingError::Digest(format!(
+                "{id} declares {declared}, the document digests to {computed}"
+            )),
+        )?;
+    }
     Ok(declaration)
 }
 

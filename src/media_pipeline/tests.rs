@@ -309,13 +309,17 @@ fn the_pipeline_holds_no_way_to_start_a_program() {
         .collect();
     module_files.sort_by(|a, b| a.0.cmp(&b.0));
     assert!(
-        module_files.len() >= 31,
+        module_files.len() >= 32,
         "expected full media_pipeline source tree, found {} files",
         module_files.len()
     );
     assert!(
         module_files.iter().any(|(name, _)| name == "prores.rs"),
         "expected prores.rs to be scanned in src/media_pipeline"
+    );
+    assert!(
+        module_files.iter().any(|(name, _)| name == "ffv1.rs"),
+        "expected ffv1.rs to be scanned in src/media_pipeline"
     );
     paths.extend(module_files);
 

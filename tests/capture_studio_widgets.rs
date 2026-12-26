@@ -4,9 +4,9 @@
 //! the uncapped rate controls, the live record, stream and replay-save state,
 //! the configurable macro grid, the tally, the playbook and the instant clip.
 
-use disc_library::dazzle_capture_studio_widgets;
+use disc_library::capture_studio_widgets;
 
-use dazzle_capture_studio_widgets::{
+use capture_studio_widgets::{
     canonical_digest, classes_for, forbidden_label, validate_declaration, version_number,
     well_formed_stable_id, BindingError, CaptureStudioState, PadCommandOutcome, ProductMode,
     SceneTransition, SourceEntry, SourceKind, StudioCommandOutcome, StreamDeckPadState, TallyState,
@@ -75,7 +75,7 @@ fn sorted_strings(value: Option<&Value>) -> Vec<String> {
 
 #[test]
 fn capture_studio_declaration_validates_against_the_binding() {
-    let document = dazzle_capture_studio_widgets::capture_studio_declaration()
+    let document = capture_studio_widgets::capture_studio_declaration()
         .expect("the capture studio declaration validates");
     assert_eq!(
         document.get("id").and_then(|v| v.as_str()),
@@ -96,7 +96,7 @@ fn capture_studio_declaration_validates_against_the_binding() {
 
 #[test]
 fn stream_deck_pad_declaration_validates_against_the_binding() {
-    let document = dazzle_capture_studio_widgets::stream_deck_pad_declaration()
+    let document = capture_studio_widgets::stream_deck_pad_declaration()
         .expect("the macro pad declaration validates");
     assert_eq!(
         document.get("id").and_then(|v| v.as_str()),
@@ -1391,7 +1391,7 @@ fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
         path.display()
     );
 
-    // When ffprobe/ffmpeg are installed on the host, additionally cross-check with them.
+    // Optional external ffprobe/ffmpeg cross-check when installed on host PATH.
     if let Ok(probe) = std::process::Command::new("ffprobe")
         .args([
             "-v",
@@ -1412,13 +1412,14 @@ fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
         );
         let info: Value = serde_json::from_slice(&probe.stdout).expect("ffprobe JSON");
         let streams = info["streams"].as_array().expect("streams array");
-        let v = streams
+        let ext_video = streams
             .iter()
             .find(|s| s["codec_type"] == "video")
             .unwrap_or_else(|| panic!("no video stream in {}: {info}", path.display()));
         assert!(
-            v["width"].as_u64().unwrap_or(0) > 0 && v["height"].as_u64().unwrap_or(0) > 0,
-            "invalid video dimensions: {v}"
+            ext_video["width"].as_u64().unwrap_or(0) > 0
+                && ext_video["height"].as_u64().unwrap_or(0) > 0,
+            "invalid video dimensions: {ext_video}"
         );
     }
     if let Ok(decode) = std::process::Command::new("ffmpeg")
@@ -1756,14 +1757,19 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         "double start_capture must fail consistently: {double_start}"
     );
 
-    // Wait briefly so real Studio capture encodes real H.264 frames into ReplayBuffer.
-    std::thread::sleep(std::time::Duration::from_millis(450));
-
-    // Save replay clip via Macro Pad press_key (key 2 -> save_replay_clip, 2s window).
-    let saved_clip = call1(
-        "capture_studio_widgets",
-        json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 2}]}),
-    );
+    // Wait until real Studio capture encodes H.264 frames into ReplayBuffer, then save clip
+    // via Macro Pad press_key (key 2 -> save_replay_clip, 2s window).
+    let mut saved_clip = Value::Null;
+    for _ in 0..25 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        saved_clip = call1(
+            "capture_studio_widgets",
+            json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 2}]}),
+        );
+        if saved_clip["isError"] == false {
+            break;
+        }
+    }
     assert_eq!(saved_clip["isError"], false, "press_key clip save failed: {saved_clip}");
     let clip_path = saved_clip["structuredContent"]["studio_sync"]["bound"][0]["studio"]["result"]
         ["saved"]
@@ -2101,7 +2107,7 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
     let empty_cwd = root.join("empty-widgets");
     std::fs::create_dir_all(empty_cwd.join("design").join("widgets")).unwrap();
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[empty_cwd.clone(), manifest.clone()],
             CAPTURE_STUDIO_DOCUMENT_PATH,
         ),
@@ -2120,7 +2126,7 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
     )
     .unwrap();
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[incomplete_pad.clone(), manifest.clone()],
             STREAM_DECK_PAD_DOCUMENT_PATH,
         ),
@@ -2145,7 +2151,7 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
     std::fs::create_dir_all(file_cwd.join("design")).unwrap();
     std::fs::write(file_cwd.join("design").join("widgets"), "not-a-directory").unwrap();
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[file_cwd.clone(), manifest.clone()],
             CAPTURE_STUDIO_DOCUMENT_PATH,
         ),
@@ -2165,7 +2171,7 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
         )
         .unwrap();
         assert_eq!(
-            dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+            capture_studio_widgets::resolve_widget_document_path_in(
                 &[broken_link_cwd.clone(), manifest.clone()],
                 CAPTURE_STUDIO_DOCUMENT_PATH,
             ),
@@ -2185,7 +2191,7 @@ fn local_widget_audit_keeps_its_search_order_without_disabling_the_runtime() {
     std::fs::copy(bin, &standalone_bin).unwrap();
     check_runtime(&standalone_bin, &empty_cwd, "standalone-empty-cwd");
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[standalone_dir, clean_cwd],
             CAPTURE_STUDIO_DOCUMENT_PATH,
         ),

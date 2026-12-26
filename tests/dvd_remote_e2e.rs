@@ -1015,7 +1015,7 @@ fn widget_registry_and_catalog_carry_the_operation() {
     // The digest is the canonical digest of the whole declaration.
     assert_eq!(
         document["content_digest"],
-        disc_library::dazzle_capture_studio_widgets::canonical_digest(&source),
+        disc_library::capture_studio_widgets::canonical_digest(&source),
         "the widget digest must cover the new control"
     );
 

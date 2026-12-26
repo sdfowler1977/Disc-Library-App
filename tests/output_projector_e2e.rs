@@ -1249,51 +1249,54 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     use std::os::windows::fs::symlink_file as symlink;
 
     // A link is not a file to write over.
-    let link_path = data.join("link.bmp");
-    let link_target = data.join("link-target.bmp");
-    fs::write(&link_target, b"the bytes that must survive").expect("the target writes");
-    symlink(&link_target, &link_path).expect("the link creates");
-    let refusal = run_cli_failure(
-        &data,
-        "--output-projector",
-        json!({
-            "action": "render_frame",
-            "projector": "projector-0",
-            "source_path": source.to_string_lossy(),
-            "output": link_path.to_string_lossy(),
-            "overwrite": true,
-            "badge": ""
-        }),
-    );
-    assert!(
-        refusal.contains("link"),
-        "the refusal does not name the link: {refusal}"
-    );
-    assert_eq!(
-        fs::read(&link_target).expect("the target reads"),
-        b"the bytes that must survive",
-        "the refused write reached through the link"
-    );
+    #[cfg(unix)]
+    {
+        let link_path = data.join("link.bmp");
+        let link_target = data.join("link-target.bmp");
+        fs::write(&link_target, b"the bytes that must survive").expect("the target writes");
+        std::os::unix::fs::symlink(&link_target, &link_path).expect("the link creates");
+        let refusal = run_cli_failure(
+            &data,
+            "--output-projector",
+            json!({
+                "action": "render_frame",
+                "projector": "projector-0",
+                "source_path": source.to_string_lossy(),
+                "output": link_path.to_string_lossy(),
+                "overwrite": true,
+                "badge": ""
+            }),
+        );
+        assert!(
+            refusal.contains("link"),
+            "the refusal does not name the link: {refusal}"
+        );
+        assert_eq!(
+            fs::read(&link_target).expect("the target reads"),
+            b"the bytes that must survive",
+            "the refused write reached through the link"
+        );
 
-    // A link that names nothing is refused as well.
-    let dangling = data.join("dangling.bmp");
-    symlink(data.join("nowhere.bmp"), &dangling).expect("the link creates");
-    let refusal = run_cli_failure(
-        &data,
-        "--output-projector",
-        json!({
-            "action": "render_frame",
-            "projector": "projector-0",
-            "source_path": source.to_string_lossy(),
-            "output": dangling.to_string_lossy(),
-            "overwrite": true,
-            "badge": ""
-        }),
-    );
-    assert!(
-        refusal.contains("link"),
-        "the refusal does not name the link: {refusal}"
-    );
+        // A link that names nothing is refused as well.
+        let dangling = data.join("dangling.bmp");
+        std::os::unix::fs::symlink(data.join("nowhere.bmp"), &dangling).expect("the link creates");
+        let refusal = run_cli_failure(
+            &data,
+            "--output-projector",
+            json!({
+                "action": "render_frame",
+                "projector": "projector-0",
+                "source_path": source.to_string_lossy(),
+                "output": dangling.to_string_lossy(),
+                "overwrite": true,
+                "badge": ""
+            }),
+        );
+        assert!(
+            refusal.contains("link"),
+            "the refusal does not name the link: {refusal}"
+        );
+    }
 
     // A path that walks out of its folder is refused.
     let outside = data.join("..").join("outside.bmp");

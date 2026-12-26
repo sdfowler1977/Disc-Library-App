@@ -12,10 +12,10 @@ mod dv;
 #[path = "../../src/legacy_footage/smacker.rs"]
 mod smacker;
 #[path = "../../src/legacy_footage"]
-mod decoder {
+mod hevc_root {
     pub(crate) mod hevc;
 }
-pub(crate) use decoder::hevc;
+pub(crate) use hevc_root::hevc;
 
 fn u16le(data: &[u8], at: usize) -> Result<u16, String> {
     Ok(u16::from_le_bytes(

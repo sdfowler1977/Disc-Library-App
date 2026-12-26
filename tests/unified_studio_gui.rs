@@ -10,8 +10,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use disc_library::dazzle_capture_studio_widgets::{validate_declaration, BindingError};
-use disc_library::dazzle_studio_shell::{
+use disc_library::capture_studio_widgets::{validate_declaration, BindingError};
+use disc_library::studio_shell::{
     pro_studio_workspace_declaration, settings_page_declaration, settings_studio_json_declaration,
     studio_header_chrome_declaration, studio_page_declaration, validate_page_declaration,
     validate_shipped_studio_shell, PRO_STUDIO_WORKSPACE_COMMANDS, PRO_STUDIO_WORKSPACE_SOURCE,
@@ -145,7 +145,7 @@ fn studio_shell_declarations_refuse_tampering_and_web_projection() {
         let mut web_doc: Value = serde_json::from_str(source).unwrap();
         web_doc["web_policy"]["authorizes_web"] = Value::Bool(true);
         let recomputed =
-            disc_library::dazzle_capture_studio_widgets::canonical_digest(&web_doc.to_string());
+            disc_library::capture_studio_widgets::canonical_digest(&web_doc.to_string());
         web_doc["content_digest"] = Value::String(recomputed);
         let err = validate_page_declaration(&web_doc.to_string(), page_id).unwrap_err();
         assert!(
