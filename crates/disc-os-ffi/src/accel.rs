@@ -109,6 +109,9 @@ pub struct Accelerator {
     /// Dedicated device memory in bytes; zero when the operating system
     /// reports none.
     pub device_bytes: u64,
+    /// Available (free) device-local memory in bytes; zero when the operating
+    /// system has not measured free device memory (never copied from total).
+    pub available_bytes: u64,
     /// Shared system memory in bytes; zero when the operating system reports
     /// none.
     pub shared_bytes: u64,
@@ -132,32 +135,127 @@ pub struct Accelerator {
     pub ml: Option<MlDispatch>,
 }
 
+/// Canonical PCI domain/bus/device/function address used to correlate sysfs
+/// render nodes (`0000:2d:00.0`) with driver PCI strings (`00000000:2D:00.0`).
+#[cfg(any(not(windows), test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PciAddress {
+    pub domain: u32,
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+}
+
+/// Parse a PCI bus ID (`DDDD:BB:DD.F`, `DDDDDDDD:BB:DD.F`, or `BB:DD.F`) into
+/// its canonical numeric tuple.
+#[cfg(any(not(windows), test))]
+pub(crate) fn parse_pci_address(raw: &str) -> Option<PciAddress> {
+    let trimmed = raw.trim();
+    let (head, func_str) = trimmed.rsplit_once('.')?;
+    let function = u8::from_str_radix(func_str, 16).ok()?;
+    if function > 7 {
+        return None;
+    }
+    let mut parts = head.split(':');
+    let first = parts.next()?;
+    let second = parts.next()?;
+    let (domain_str, bus_str, dev_str) = match (parts.next(), parts.next()) {
+        (Some(third), None) => (first, second, third),
+        (None, None) => ("0", first, second),
+        _ => return None,
+    };
+    let domain = u32::from_str_radix(domain_str, 16).ok()?;
+    let bus = u8::from_str_radix(bus_str, 16).ok()?;
+    let device = u8::from_str_radix(dev_str, 16).ok()?;
+    if device > 31 {
+        return None;
+    }
+    Some(PciAddress {
+        domain,
+        bus,
+        device,
+        function,
+    })
+}
+
+/// Compare two PCI bus ID strings canonically regardless of 4-digit vs
+/// 8-digit domain zero-padding or ASCII hex casing.
+#[cfg(any(not(windows), test))]
+pub(crate) fn pci_bus_ids_match(left: &str, right: &str) -> bool {
+    match (parse_pci_address(left), parse_pci_address(right)) {
+        (Some(a), Some(b)) => a == b,
+        _ => left.trim().eq_ignore_ascii_case(right.trim()),
+    }
+}
+
+/// Natural numeric-suffix sort key for device paths (`/dev/dri/renderD128`
+/// before `/dev/dri/renderD129` before `/dev/dri/renderD1000`).
+#[cfg(any(not(windows), test))]
+pub(crate) fn natural_device_path_key(path: &str) -> (&str, Option<u64>, &str) {
+    let digits_len = path
+        .as_bytes()
+        .iter()
+        .rev()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits_len == 0 {
+        (path, None, path)
+    } else {
+        let split = path.len() - digits_len;
+        let prefix = &path[..split];
+        let num = path[split..].parse::<u64>().ok();
+        (prefix, num, path)
+    }
+}
+
+static LAST_ACCELERATORS: std::sync::Mutex<Option<Vec<Accelerator>>> =
+    std::sync::Mutex::new(None);
+
+/// Return the most recent in-process accelerator inventory snapshot without
+/// initiating any OS, driver, or COM hardware probe. Intended for non-blocking
+/// GUI paint and click paths.
+pub fn cached_accelerators() -> Option<Vec<Accelerator>> {
+    LAST_ACCELERATORS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
 /// The accelerators the operating system reports.
 ///
 /// This is the report a scheduler routes on: the device identity, the
 /// memory the operating system measures, the compute preference it ranks
 /// the device under, and the machine-learning operator dispatch targets it
-/// publishes. An accelerator the operating system does not report is
+/// publishes. Results are cached behind a lightweight hardware fingerprint so
+/// repeated memory-budget and scheduling reads do not trigger uncached
+/// driver/COM probes. An accelerator the operating system does not report is
 /// absent, and the caller falls back to the CPU baseline.
 pub fn accelerators() -> Vec<Accelerator> {
-    #[cfg(windows)]
-    {
-        dxcore::accelerators()
-    }
-    #[cfg(not(windows))]
-    {
-        node_accelerators()
-    }
+    let report = {
+        #[cfg(windows)]
+        {
+            dxcore::accelerators()
+        }
+        #[cfg(not(windows))]
+        {
+            node_accelerators()
+        }
+    };
+    let mut guard = LAST_ACCELERATORS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(report.clone());
+    report
 }
 
 /// The accelerators the device nodes report.
 ///
 /// The device nodes carry no preference or dispatch facts, so those stay
-/// unmeasured: no preference, no dispatch. The GPU driver measures the
-/// device memory and the workgroup limits; those measurements merge into
-/// the matching device entries by the PCI bus ID the kernel and the driver
-/// both report for the device. A device the driver does not see keeps its
-/// figures unmeasured.
+/// unmeasured: no preference, no dispatch. Context-free GPU driver metadata
+/// and DRM sysfs attributes merge into matching device entries by canonical
+/// PCI `(domain, bus, device, function)` identity. Unified/integrated GPUs
+/// report their memory under `shared_bytes` with `unified: true` and
+/// `device_bytes: 0` so coherent memory is never double-counted.
 #[cfg(not(windows))]
 fn node_accelerators() -> Vec<Accelerator> {
     #[cfg(target_os = "linux")]
@@ -171,32 +269,96 @@ fn node_accelerators() -> Vec<Accelerator> {
                 pci_bus_id(&device.path).and_then(|bus| {
                     measurements
                         .iter()
-                        .find(|info| info.id.eq_ignore_ascii_case(&bus))
+                        .find(|info| pci_bus_ids_match(&info.id, &bus))
                 })
             } else {
                 None
             };
+            let (sysfs_vendor, sysfs_device, sysfs_vram_total, sysfs_vram_free) =
+                if device.kind == Kind::Gpu {
+                    sysfs_gpu_facts(&device.path)
+                } else {
+                    (0, 0, None, None)
+                };
+            let unified = measurement.is_some_and(|info| info.unified);
+            let (device_bytes, available_bytes, shared_bytes) = if unified {
+                (
+                    0,
+                    0,
+                    measurement.and_then(|info| info.shared_bytes).unwrap_or(0),
+                )
+            } else {
+                let total = measurement
+                    .and_then(|info| info.dedicated_bytes)
+                    .or(sysfs_vram_total)
+                    .unwrap_or(0);
+                let avail = measurement
+                    .and_then(|info| info.available_bytes)
+                    .or(sysfs_vram_free)
+                    .unwrap_or(0)
+                    .min(total);
+                let shared = measurement.and_then(|info| info.shared_bytes).unwrap_or(0);
+                (total, avail, shared)
+            };
             Accelerator {
                 compute: device.kind == Kind::Gpu,
                 device,
-                device_bytes: measurement
-                    .and_then(|info| info.dedicated_bytes)
-                    .unwrap_or(0),
-                device_id: 0,
+                device_bytes,
+                available_bytes,
+                device_id: sysfs_device,
                 preference: ComputePreference::Unspecified,
-                shared_bytes: measurement
-                    .and_then(|info| info.shared_bytes)
-                    .unwrap_or(0),
-                unified: false,
-                vendor_id: 0,
-                // The device nodes measure no vector length; the driver
-                // measures no vector length either, so it stays unmeasured.
-                vector_bytes: 0,
+                shared_bytes,
+                unified,
+                vendor_id: sysfs_vendor,
+                vector_bytes: measurement.map(|info| info.vector_bytes).unwrap_or(0),
                 workgroup: measurement.map(|info| info.workgroup).unwrap_or((0, 0, 0)),
                 ml: None,
             }
         })
         .collect()
+}
+
+/// Read lightweight DRM sysfs PCI vendor/device IDs and VRAM total/free bytes
+/// (when published by the kernel driver, e.g. amdgpu) without opening any
+/// graphics/compute device context.
+#[cfg(not(windows))]
+fn sysfs_gpu_facts(path: &str) -> (u32, u32, Option<u64>, Option<u64>) {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(node) = path.strip_prefix("/dev/dri/") else {
+            return (0, 0, None, None);
+        };
+        let base = format!("/sys/class/drm/{node}/device");
+        let read_hex = |file: &str| -> u32 {
+            std::fs::read_to_string(format!("{base}/{file}"))
+                .ok()
+                .and_then(|s| {
+                    let s = s.trim();
+                    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+                    u32::from_str_radix(hex, 16).ok()
+                })
+                .unwrap_or(0)
+        };
+        let read_u64 = |file: &str| -> Option<u64> {
+            std::fs::read_to_string(format!("{base}/{file}"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+        };
+        let vendor = read_hex("vendor");
+        let device = read_hex("device");
+        let vram_total = read_u64("mem_info_vram_total");
+        let vram_used = read_u64("mem_info_vram_used");
+        let vram_free = match (vram_total, vram_used) {
+            (Some(total), Some(used)) => Some(total.saturating_sub(used)),
+            _ => None,
+        };
+        (vendor, device, vram_total, vram_free)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        (0, 0, None, None)
+    }
 }
 
 /// The PCI bus ID of the device behind one node path, taken from the device
@@ -249,6 +411,9 @@ fn gpus() -> Vec<Device> {
             path: format!("/dev/dri/{node}"),
         });
     }
+    out.sort_by(|a, b| {
+        natural_device_path_key(&a.path).cmp(&natural_device_path_key(&b.path))
+    });
     out
 }
 
@@ -276,6 +441,9 @@ fn npus() -> Vec<Device> {
             path: format!("/sys/class/accel/{node}"),
         });
     }
+    out.sort_by(|a, b| {
+        natural_device_path_key(&a.path).cmp(&natural_device_path_key(&b.path))
+    });
     out
 }
 
@@ -1022,6 +1190,8 @@ mod dxcore {
     struct Facts {
         /// The adapter's identity.
         identity: String,
+        /// The adapter's 64-bit LUID key for capability caching.
+        luid_key: u64,
         /// The adapter's driver description.
         name: String,
         /// The device class, when the adapter is a hardware accelerator the
@@ -1033,8 +1203,14 @@ mod dxcore {
         device_id: u32,
         /// Dedicated device memory in bytes.
         dedicated_bytes: u64,
+        /// Measured free local memory in bytes (zero when unmeasured or unified).
+        available_bytes: u64,
         /// Shared system memory in bytes.
         shared_bytes: u64,
+        /// Measured neural vector length in bytes (zero when unmeasured).
+        vector_bytes: u32,
+        /// Measured graphics compute workgroup extents (zeros when unmeasured).
+        workgroup: (u32, u32, u32),
         /// Whether the adapter is integrated with the system.
         is_integrated: bool,
         /// Whether the adapter carries graphics compute.
@@ -1048,6 +1224,10 @@ mod dxcore {
     /// # Safety
     /// The adapter must be a live adapter pointer.
     unsafe fn facts(adapter: *mut c_void) -> Facts {
+        let luid = read_property::<Luid>(adapter, PROPERTY_INSTANCE_LUID);
+        let luid_key = luid.map_or(0, |l| {
+            (u64::from(l.high_part as u32) << 32) | u64::from(l.low_part)
+        });
         let identity = identity(adapter);
         let name = driver_description(adapter).unwrap_or_else(|| identity.clone());
         let is_npu = attribute_supported(adapter, &ATTRIBUTE_NPU);
@@ -1061,24 +1241,77 @@ mod dxcore {
             _ => None,
         };
         let parts = read_property::<HardwareIdParts>(adapter, PROPERTY_HARDWARE_ID_PARTS);
+        let dedicated_bytes =
+            read_property::<u64>(adapter, PROPERTY_DEDICATED_ADAPTER_MEMORY).unwrap_or(0);
+        let shared_bytes =
+            read_property::<u64>(adapter, PROPERTY_SHARED_SYSTEM_MEMORY).unwrap_or(0);
+        let is_integrated = read_property::<u8>(adapter, PROPERTY_IS_INTEGRATED)
+            .map(|value| value != 0)
+            .unwrap_or(false);
+        let unified = is_integrated && shared_bytes > 0;
+        let available_bytes = if unified {
+            0
+        } else {
+            crate::compute::adapters::query_local_available_bytes(adapter)
+                .unwrap_or(0)
+                .min(dedicated_bytes)
+        };
+        let compute = attribute_supported(adapter, &ATTRIBUTE_D3D12_CORE_COMPUTE);
+        let workgroup = if kind == Some(Kind::Gpu) && compute {
+            crate::compute::adapters::cached_d3d12_workgroup(adapter, luid_key, true)
+        } else {
+            (0, 0, 0)
+        };
+        let vector_bytes = if kind == Some(Kind::Npu) {
+            crate::compute::npu_graph::probe_hvx_vector_bytes()
+        } else {
+            0
+        };
         Facts {
             identity,
+            luid_key,
             name,
             kind,
             vendor_id: parts.map(|parts| parts.vendor_id).unwrap_or(0),
             device_id: parts.map(|parts| parts.device_id).unwrap_or(0),
-            dedicated_bytes: read_property::<u64>(adapter, PROPERTY_DEDICATED_ADAPTER_MEMORY).unwrap_or(0),
-            shared_bytes: read_property::<u64>(adapter, PROPERTY_SHARED_SYSTEM_MEMORY).unwrap_or(0),
-            is_integrated: read_property::<u8>(adapter, PROPERTY_IS_INTEGRATED)
-                .map(|value| value != 0)
-                .unwrap_or(false),
-            compute: attribute_supported(adapter, &ATTRIBUTE_D3D12_CORE_COMPUTE),
+            dedicated_bytes,
+            available_bytes,
+            shared_bytes,
+            vector_bytes,
+            workgroup,
+            is_integrated,
+            compute,
             engines: ml_engines(adapter),
         }
     }
 
-    /// The accelerators the operating system reports.
+    /// The accelerators the operating system reports, cached briefly so
+    /// hot-path memory-budget and scheduler queries avoid repeating full
+    /// DXCore COM enumeration on every call.
     pub(super) fn accelerators() -> Vec<Accelerator> {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        static CACHE: Mutex<Option<(Instant, Vec<Accelerator>)>> = Mutex::new(None);
+        const TTL: Duration = Duration::from_secs(2);
+        {
+            let guard = CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((at, cached)) = guard.as_ref() {
+                if at.elapsed() < TTL {
+                    return cached.clone();
+                }
+            }
+        }
+        let fresh = accelerators_uncached();
+        let mut guard = CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some((Instant::now(), fresh.clone()));
+        fresh
+    }
+
+    fn accelerators_uncached() -> Vec<Accelerator> {
         let Some(factory) = adapter_factory() else {
             return Vec::new();
         };
@@ -1112,6 +1345,7 @@ mod dxcore {
             let facts = unsafe { facts(adapter) };
             // SAFETY: the reference this probe holds is dropped.
             unsafe { release(adapter) };
+            let _ = facts.luid_key;
             let Some(kind) = facts.kind else {
                 continue;
             };
@@ -1134,6 +1368,7 @@ mod dxcore {
             } else {
                 None
             };
+            let unified = facts.is_integrated && facts.shared_bytes > 0;
             out.push(Accelerator {
                 device: Device {
                     kind,
@@ -1142,14 +1377,12 @@ mod dxcore {
                 },
                 vendor_id: facts.vendor_id,
                 device_id: facts.device_id,
-                device_bytes: facts.dedicated_bytes,
+                device_bytes: if unified { 0 } else { facts.dedicated_bytes },
+                available_bytes: facts.available_bytes,
                 shared_bytes: facts.shared_bytes,
-                // The DXCore adapter enumeration measures the adapter memory
-                // but not a vector length or the workgroup limits; zero
-                // records them as unmeasured.
-                vector_bytes: 0,
-                workgroup: (0, 0, 0),
-                unified: facts.is_integrated && facts.shared_bytes > 0,
+                vector_bytes: facts.vector_bytes,
+                workgroup: facts.workgroup,
+                unified,
                 compute: facts.compute,
                 preference,
                 ml,
@@ -1160,6 +1393,93 @@ mod dxcore {
             release(list);
             release(factory.pointer);
         }
+        // Deterministic ordering: HighPerformance first, then Unspecified,
+        // then MinimumPower, with LUID path as tiebreaker.
+        out.sort_by(|a, b| {
+            let rank = |pref: ComputePreference| match pref {
+                ComputePreference::HighPerformance => 0u8,
+                ComputePreference::Unspecified => 1u8,
+                ComputePreference::MinimumPower => 2u8,
+            };
+            rank(a.preference)
+                .cmp(&rank(b.preference))
+                .then_with(|| a.device.path.cmp(&b.device.path))
+        });
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_pci_address_matches_four_and_eight_digit_domains() {
+        assert_eq!(
+            parse_pci_address("0000:2d:00.0"),
+            Some(PciAddress {
+                domain: 0,
+                bus: 0x2d,
+                device: 0,
+                function: 0,
+            })
+        );
+        assert_eq!(
+            parse_pci_address("00000000:2D:00.0"),
+            parse_pci_address("0000:2d:00.0")
+        );
+        assert!(pci_bus_ids_match("0000:2d:00.0", "00000000:2D:00.0"));
+        assert!(pci_bus_ids_match("0001:0a:1f.7", "00000001:0A:1F.7"));
+        assert!(pci_bus_ids_match("2d:00.0", "0000:2d:00.0"));
+        assert!(!pci_bus_ids_match("0000:2d:00.0", "0000:2e:00.0"));
+        assert_eq!(parse_pci_address("0000:2d:20.0"), None); // device > 31
+        assert_eq!(parse_pci_address("0000:2d:00.8"), None); // function > 7
+        assert_eq!(parse_pci_address(""), None);
+    }
+
+    #[test]
+    fn natural_device_path_key_orders_render_nodes_and_accel_nodes_deterministically() {
+        let mut paths = vec![
+            "/dev/dri/renderD129",
+            "/dev/dri/renderD1000",
+            "/dev/dri/renderD128",
+        ];
+        paths.sort_by(|a, b| natural_device_path_key(a).cmp(&natural_device_path_key(b)));
+        assert_eq!(
+            paths,
+            vec![
+                "/dev/dri/renderD128",
+                "/dev/dri/renderD129",
+                "/dev/dri/renderD1000",
+            ]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cuda_memory_classification_separates_discrete_and_unified_devices() {
+        let (ded, shr, avail, unified) =
+            crate::compute::driver::classify_cuda_memory(24 << 30, false, Some(18 << 30));
+        assert_eq!(ded, Some(24 << 30));
+        assert_eq!(shr, None);
+        assert_eq!(avail, Some(18 << 30));
+        assert!(!unified);
+
+        // Unmeasured free VRAM stays None (never fabricated as total).
+        let (ded, shr, avail, unified) =
+            crate::compute::driver::classify_cuda_memory(24 << 30, false, None);
+        assert_eq!(ded, Some(24 << 30));
+        assert_eq!(shr, None);
+        assert_eq!(avail, None);
+        assert!(!unified);
+
+        // Integrated / coherent UMA (e.g. DGX Spark GB10 / Jetson): moves to
+        // shared_bytes with unified=true and dedicated_bytes=None.
+        let (ded, shr, avail, unified) =
+            crate::compute::driver::classify_cuda_memory(128 << 30, true, Some(100 << 30));
+        assert_eq!(ded, None);
+        assert_eq!(shr, Some(128 << 30));
+        assert_eq!(avail, None);
+        assert!(unified);
     }
 }

@@ -2,9 +2,11 @@
 //! successful device creation is required before an adapter is selectable.
 
 use super::{Device, DeviceInfo, Report};
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::mem::size_of;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -245,25 +247,169 @@ fn hardware(adapter: &Com) -> bool {
     (unsafe { valid(adapter.0) }) && property(adapter, 11).as_deref() == Some(&[1][..])
 }
 
-fn viable(adapter: &Com, feature_level: u32) -> bool {
-    if !hardware(adapter) { return false; }
+/// D3D12 compute shader thread-group limits guaranteed by Shader Model 5.1+
+/// and D3D12 Feature Level 11.0+ / 1.0 Core once verified via
+/// `ID3D12Device::CheckFeatureSupport`.
+const D3D12_CS_WORKGROUP_LIMITS: (u32, u32, u32) = (1024, 1024, 64);
+
+/// Query real D3D12 compute shader capability on a live `ID3D12Device` via
+/// `CheckFeatureSupport` (vtable slot 13), returning `(1024, 1024, 64)` when
+/// Shader Model 5.1+/6.x or D3D12 Feature Level >= 11.0 / 1.0 Core is
+/// verified, or `(0, 0, 0)` when unverified.
+unsafe fn query_d3d12_workgroup_on_device(device: *mut c_void) -> (u32, u32, u32) {
+    type CheckFeatureSupport =
+        unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32;
+    // SAFETY: ID3D12Device::CheckFeatureSupport sits at vtable slot 13.
+    let check: CheckFeatureSupport = slot(device, 13);
+    // D3D12_FEATURE_SHADER_MODEL = 7; probe descending from SM 6.8 to SM 5.1.
+    for requested in [0x68u32, 0x67, 0x66, 0x65, 0x60, 0x51] {
+        let mut model: u32 = requested;
+        let hr = check(
+            device,
+            7,
+            (&mut model as *mut u32).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        );
+        if hr >= 0 && model >= 0x51 {
+            return D3D12_CS_WORKGROUP_LIMITS;
+        }
+    }
+    // Fallback: D3D12_FEATURE_FEATURE_LEVELS = 3.
+    #[repr(C)]
+    struct FeatureLevels {
+        count: u32,
+        requested: *const u32,
+        max_supported: u32,
+    }
+    let levels: [u32; 6] = [0xc200, 0xc100, 0xc000, 0xb100, 0xb000, 0x1000];
+    let mut data = FeatureLevels {
+        count: levels.len() as u32,
+        requested: levels.as_ptr(),
+        max_supported: 0,
+    };
+    let hr = check(
+        device,
+        3,
+        (&mut data as *mut FeatureLevels).cast::<c_void>(),
+        size_of::<FeatureLevels>() as u32,
+    );
+    if hr >= 0 && (data.max_supported >= 0xb000 || data.max_supported == 0x1000) {
+        return D3D12_CS_WORKGROUP_LIMITS;
+    }
+    (0, 0, 0)
+}
+
+/// Create a D3D12 device on `adapter` at `feature_level` and verify real
+/// compute-shader workgroup limits via `CheckFeatureSupport`.
+fn probe_d3d12_limits(adapter: *mut c_void, feature_level: u32) -> Option<(u32, u32, u32)> {
     let Ok(dll) = d3d12() else {
-        return false;
+        return None;
     };
     // SAFETY: the system module remains loaded and the symbol is terminated.
     let symbol = unsafe { GetProcAddress(dll, b"D3D12CreateDevice\0".as_ptr()) };
     if symbol.is_null() {
-        return false;
+        return None;
     }
     // SAFETY: this named export has the documented D3D12CreateDevice ABI.
     let create: CreateDevice = unsafe { std::mem::transmute(symbol) };
     let mut device = ptr::null_mut();
     // SAFETY: DXCore adapters implement IUnknown and D3D12 accepts IUnknown;
     // the output pointer is writable and the selected feature level is valid.
-    let hr = unsafe { create(adapter.0, feature_level, &D3D_DEVICE, &mut device) };
-    // SAFETY: any returned interface is owned by this probe.
+    let hr = unsafe { create(adapter, feature_level, &D3D_DEVICE, &mut device) };
+    if hr < 0 || device.is_null() {
+        // SAFETY: release any partial interface returned on error.
+        unsafe { release(device) };
+        return None;
+    }
+    // SAFETY: `device` is a live ID3D12Device created above.
+    let workgroup = unsafe { query_d3d12_workgroup_on_device(device) };
+    // SAFETY: release our owned reference.
     unsafe { release(device) };
-    hr >= 0 && !device.is_null()
+    Some(workgroup)
+}
+
+fn viable_with_limits(adapter: &Com, feature_level: u32) -> Option<(u32, u32, u32)> {
+    if !hardware(adapter) {
+        return None;
+    }
+    probe_d3d12_limits(adapter.0, feature_level)
+}
+
+/// Measure (and cache by adapter LUID) real D3D12 compute-shader workgroup
+/// limits for a DXCore GPU adapter. Called by `accel::dxcore::accelerators`.
+pub(crate) fn cached_d3d12_workgroup(adapter: *mut c_void, luid_key: u64, compute: bool) -> (u32, u32, u32) {
+    if !compute || adapter.is_null() {
+        return (0, 0, 0);
+    }
+    static WG_CACHE: OnceLock<Mutex<HashMap<u64, (u32, u32, u32)>>> = OnceLock::new();
+    let cache = WG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&wg) = guard.get(&luid_key) {
+            return wg;
+        }
+    }
+    let measured = probe_d3d12_limits(adapter, 0xb000)
+        .or_else(|| probe_d3d12_limits(adapter, 0x1000))
+        .unwrap_or((0, 0, 0));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(luid_key, measured);
+    }
+    measured
+}
+
+/// Query free local memory from DXCore `DXCoreAdapterState::AdapterMemoryBudget`
+/// (`state = 1`, `DXCoreSegmentGroup::Local = 0`). Returns `None` when
+/// unsupported so callers never fabricate free memory.
+pub(crate) unsafe fn query_local_available_bytes(adapter: *mut c_void) -> Option<u64> {
+    if adapter.is_null() {
+        return None;
+    }
+    #[repr(C)]
+    struct SegmentGroupInput {
+        node_index: u32,
+        segment_group: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryBudgetOutput {
+        budget: u64,
+        current_usage: u64,
+        available_for_reservation: u64,
+        current_reservation: u64,
+    }
+    type IsQueryStateSupported = unsafe extern "system" fn(*mut c_void, u32) -> bool;
+    type QueryState = unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        usize,
+        *const c_void,
+        usize,
+        *mut c_void,
+    ) -> i32;
+    // SAFETY: IDXCoreAdapter::IsQueryStateSupported is slot 8, QueryState is slot 9.
+    let supported: IsQueryStateSupported = slot(adapter, 8);
+    if !supported(adapter, 1) {
+        return None;
+    }
+    let query: QueryState = slot(adapter, 9);
+    let input = SegmentGroupInput {
+        node_index: 0,
+        segment_group: 0, // Local
+    };
+    let mut output = MemoryBudgetOutput::default();
+    let hr = query(
+        adapter,
+        1,
+        size_of::<SegmentGroupInput>(),
+        (&input as *const SegmentGroupInput).cast::<c_void>(),
+        size_of::<MemoryBudgetOutput>(),
+        (&mut output as *mut MemoryBudgetOutput).cast::<c_void>(),
+    );
+    if hr >= 0 {
+        Some(output.budget.saturating_sub(output.current_usage))
+    } else {
+        None
+    }
 }
 
 fn named_htp(description: &str) -> bool {
@@ -342,7 +488,17 @@ fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Optio
                 .and_then(|bytes| bytes.as_slice().try_into().ok().map(u64::from_le_bytes))
                 .map(|luid| format!("{luid:016x}"))
                 .unwrap_or_default();
-            let usable = matches && !id.is_empty() && if npu { hardware(&adapter) } else { viable(&adapter, level) };
+            let (usable, workgroup) = if matches && !id.is_empty() {
+                if npu {
+                    (hardware(&adapter), (0, 0, 0))
+                } else if let Some(wg) = viable_with_limits(&adapter, level) {
+                    (true, wg)
+                } else {
+                    (false, (0, 0, 0))
+                }
+            } else {
+                (false, (0, 0, 0))
+            };
             if npu && matches && !usable {
                 rejected.push(format!("{description} ({id}): invalid, non-hardware, or missing adapter identity"));
             }
@@ -353,6 +509,9 @@ fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Optio
             {
                 let adapter_bytes = memory(&adapter, 7);
                 let system_bytes = memory(&adapter, 8);
+                let shared_bytes = memory(&adapter, 9);
+                let is_integrated = property(&adapter, 12).as_deref() == Some(&[1][..]);
+                let unified = is_integrated && shared_bytes.unwrap_or(0) > 0;
                 let dedicated_bytes = if adapter_bytes.is_some() || system_bytes.is_some() {
                     adapter_bytes
                         .unwrap_or(0)
@@ -360,16 +519,28 @@ fn scan(npu: bool, requested_id: Option<&str>) -> Result<(Vec<DeviceInfo>, Optio
                 } else {
                     None
                 };
+                let available_bytes = if unified {
+                    None
+                } else {
+                    // SAFETY: `adapter.0` is a live IDXCoreAdapter.
+                    unsafe { query_local_available_bytes(adapter.0) }
+                        .map(|avail| dedicated_bytes.map_or(avail, |ded| avail.min(ded)))
+                };
+                let vector_bytes = if npu {
+                    super::npu_graph::probe_hvx_vector_bytes()
+                } else {
+                    0
+                };
                 descriptions.push(DeviceInfo {
                     id: id.clone(),
                     name: description.clone(),
                     backend: if npu { "npu" } else { "gpu" }.into(),
                     dedicated_bytes,
-                    shared_bytes: memory(&adapter, 9),
-                    // The DXCore adapter enumeration measures memory but
-                    // not the workgroup limits; zero records them as
-                    // unmeasured.
-                    workgroup: (0, 0, 0),
+                    shared_bytes,
+                    available_bytes,
+                    unified,
+                    vector_bytes,
+                    workgroup,
                 });
             }
             let id_matches = requested_id.is_none_or(|req| req == id);
@@ -400,7 +571,7 @@ pub(super) fn select(npu: bool) -> Result<Device, String> {
         None => None,
     };
     let (_, chosen) = scan(npu, requested_id)?;
-    let (_, _, adapter, feature_level) = chosen.ok_or_else(|| {
+    let (_, description, adapter, feature_level) = chosen.ok_or_else(|| {
         if let Some(choice) = &job {
             format!("selected device {choice} unavailable")
         } else if npu {
@@ -415,6 +586,7 @@ pub(super) fn select(npu: bool) -> Result<Device, String> {
         adapter: pointer,
         npu,
         feature_level,
+        name: description,
     })
 }
 

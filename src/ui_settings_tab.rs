@@ -734,7 +734,7 @@ impl App {
                 "All Settings",
                 1,
             );
-            let live_budget = crate::memory_budget::shared_status();
+            let live_budget = crate::memory_budget::cached_shared_status();
             let rt = live_budget.runtime_limits;
             let budget_line_1 = format!(
                 "Mode: {}  ·  Ceiling: {}  ·  Reserve: {}",
@@ -1117,7 +1117,7 @@ impl App {
             let jx = x + list_w + gap;
             let jw = w - list_w - gap;
             let jb = c.dock_pane(jx, y, jw, h, "CONFIGURATION SUMMARY", "VALIDATED", GREEN);
-            let live_budget = crate::memory_budget::shared_status();
+            let live_budget = crate::memory_budget::cached_shared_status();
             let rt = live_budget.runtime_limits;
             let mut summary_lines: Vec<(String, u32, bool)> = vec![
                 (

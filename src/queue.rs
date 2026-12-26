@@ -1833,7 +1833,7 @@ fn parallel_encode_slots() -> usize {
     if resolved.source == crate::overrides::OverrideSource::Default
         && crate::memory_budget::shared_config().mode.is_yolo()
     {
-        return crate::memory_budget::shared_policy()
+        return crate::memory_budget::shared_system_policy()
             .runtime_limits()
             .parallel_encodes
             .max(1);

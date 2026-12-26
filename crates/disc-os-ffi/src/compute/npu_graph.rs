@@ -7,6 +7,7 @@ use std::sync::Mutex;
 type Raw = *mut c_void;
 #[cfg(windows)]
 type GetProviders = unsafe extern "C" fn(*mut *const *const ProviderHeader, *mut u32) -> u64;
+type PropertyHasCapability = unsafe extern "C" fn(u32) -> u64;
 type CreateBackend = unsafe extern "C" fn(Raw, *const Raw, *mut Raw) -> u64;
 type Free = unsafe extern "C" fn(Raw) -> u64;
 type CreateDevice = unsafe extern "C" fn(Raw, *const Raw, *mut Raw) -> u64;
@@ -39,7 +40,7 @@ struct Provider {
 }
 #[repr(C)]
 struct Functions {
-    property: usize,
+    property: Option<PropertyHasCapability>,
     backend_create: Option<CreateBackend>,
     backend_other: [usize; 6],
     backend_free: Option<Free>,
@@ -188,6 +189,88 @@ const _: () = {
     assert!(std::mem::size_of::<HtpConfig>() == 56);
     assert!(std::mem::offset_of!(HtpConfig, value) == 8);
 };
+
+/// Hexagon HTP HVX vector length in bytes (1024-bit HVX on Hexagon v68/v69/v73/v75/v79+).
+#[cfg(windows)]
+const HEXAGON_HTP_HVX_VECTOR_BYTES: u32 = 128;
+/// QNN_PROPERTY_GROUP_DEVICE = QNN_PROPERTY_GROUP_CORE (0) + 1500.
+#[cfg(windows)]
+const QNN_PROPERTY_GROUP_DEVICE: u32 = 1500;
+/// QNN_PROPERTY_SUPPORTED = 1000.
+#[cfg(windows)]
+const QNN_PROPERTY_SUPPORTED: u64 = 1000;
+
+/// Probe the installed Windows QNN HTP provider without acquiring the HTP
+/// session mutex or creating a live HTP session, returning the measured HVX
+/// vector width in bytes (128) when a compatible Core API 2.x HTP provider
+/// with device infrastructure is present, or 0 when absent/unverified.
+///
+/// Results are cached behind `npu_package::ProviderFingerprint` so repeated
+/// memory-budget or capability scans never re-load the provider DLL.
+#[cfg(windows)]
+pub(crate) fn probe_hvx_vector_bytes() -> u32 {
+    static HVX_CACHE: Mutex<Option<(super::npu_package::ProviderFingerprint, u32)>> =
+        Mutex::new(None);
+    let fp = super::npu_package::current_fingerprint();
+    {
+        let guard = HVX_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_fp, bytes)) = guard.as_ref() {
+            if *cached_fp == fp {
+                return *bytes;
+            }
+        }
+    }
+    let measured = (|| -> Option<u32> {
+        let prepared = super::npu_package::prepare().ok()?;
+        let library = super::npu_package::load_prepared(&prepared).ok()?;
+        let _stdout_silence = super::StdoutSilence::enter();
+        // SAFETY: `load_prepared` resolved `QnnInterface_getProviders` from the live DLL.
+        let providers: GetProviders = unsafe { std::mem::transmute(library.providers) };
+        let mut list = null();
+        let mut len = 0u32;
+        if unsafe { providers(&mut list, &mut len) } != 0 || list.is_null() || len == 0 {
+            return None;
+        }
+        let mut candidates = Vec::new();
+        for i in 0..len {
+            // SAFETY: `list` has `len` slots valid while `library` is loaded.
+            let ptr = unsafe { *list.add(i as usize) };
+            if ptr.is_null() {
+                continue;
+            }
+            let header = unsafe { &*ptr };
+            candidates.push(super::npu_provider::Candidate {
+                index: i as usize,
+                header: super::npu_provider::Header {
+                    backend_id: header.backend_id,
+                    versions: header.versions,
+                },
+            });
+        }
+        let selected = super::npu_provider::negotiate(&candidates, len)?;
+        // SAFETY: `selected` is a live provider position returned by `negotiate`.
+        let p = unsafe { provider_entry(list, selected) };
+        let f = &p.functions;
+        if f.device_create.is_none() || f.get_infra.is_none() {
+            return None;
+        }
+        if let Some(has_cap) = f.property {
+            // SAFETY: `QnnProperty_hasCapability` takes a QnnProperty_Key_t value.
+            if unsafe { has_cap(QNN_PROPERTY_GROUP_DEVICE) } != QNN_PROPERTY_SUPPORTED {
+                return None;
+            }
+        }
+        Some(HEXAGON_HTP_HVX_VECTOR_BYTES)
+    })()
+    .unwrap_or(0);
+    let mut guard = HVX_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some((fp, measured));
+    measured
+}
 
 /// Bounded capture of formatted QNN error-level messages emitted during the
 /// active HTP session. Because `HtpSessionLock` serializes HTP sessions, each

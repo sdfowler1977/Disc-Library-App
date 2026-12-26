@@ -388,7 +388,7 @@ fn inventory(
     compute: Option<&disc_os_ffi::compute::Report>,
     signal: Option<&disc_os_ffi::signal::Report>,
 ) -> Vec<Value> {
-    let memory = crate::memory_budget::measure();
+    let memory = crate::memory_budget::measure_system();
     let mut listed = vec![
         json!({"id":"cpu","name":"CPU","backend":"cpu","available":true,
         "dedicated_bytes":null,"shared_bytes":memory.system_total}),
@@ -1519,6 +1519,9 @@ mod tests {
             backend: "npu".into(),
             dedicated_bytes: None,
             shared_bytes: Some(16 * 1024 * 1024 * 1024),
+            available_bytes: None,
+            unified: true,
+            vector_bytes: 128,
             workgroup: (0, 0, 0),
         };
         let gpu_dev = disc_os_ffi::compute::DeviceInfo {
@@ -1527,7 +1530,10 @@ mod tests {
             backend: "gpu".into(),
             dedicated_bytes: Some(512 * 1024 * 1024),
             shared_bytes: Some(16 * 1024 * 1024 * 1024),
-            workgroup: (0, 0, 0),
+            available_bytes: None,
+            unified: true,
+            vector_bytes: 0,
+            workgroup: (1024, 1024, 64),
         };
 
         // Verified NPU: listed available, auto selects npu without contention status.

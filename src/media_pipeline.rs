@@ -51,7 +51,7 @@ use ps::{EsKind, PsDemuxer};
 
 /// The active media-pipeline memory policy matching the shared R16 resource mode.
 pub fn active_memory_policy() -> MemoryPolicy {
-    match crate::memory_budget::shared_policy().mode {
+    match crate::memory_budget::shared_config().mode {
         crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
         crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
         crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
@@ -61,7 +61,7 @@ pub fn active_memory_policy() -> MemoryPolicy {
 /// Discover the host compute topology under the active R16 resource mode,
 /// honoring measured host RAM and any explicit user-configured ceiling.
 pub fn active_topology(accelerators_enabled: bool) -> ComputeTopology {
-    let shared = crate::memory_budget::shared_policy();
+    let shared = crate::memory_budget::shared_system_policy();
     let policy = active_memory_policy();
     let ceiling_override = if policy == MemoryPolicy::Yolo {
         None

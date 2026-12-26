@@ -247,37 +247,62 @@ impl MemoryCapacity {
     }
 }
 
-/// Measure system memory and accelerator memory from the platform. The
-/// accelerator figures are the device-local memory the operating system's
-/// accelerator report measures. A platform that cannot report yields an
-/// unmeasured capacity, and an automatic ceiling carries no invented limit.
-pub fn measure() -> MemoryCapacity {
+/// Measure host system RAM only (`/proc/meminfo` on Linux,
+/// `GlobalMemoryStatusEx` on Windows). Never touches GPU, NPU, CUDA, or
+/// DXCore drivers, so CPU-only and UI paint paths stay non-blocking and free
+/// of accelerator side effects.
+pub fn measure_system() -> MemoryCapacity {
+    measure_platform()
+}
+
+/// Measure host system RAM and merge any already-cached accelerator snapshot
+/// without initiating a new hardware or driver probe. Intended for
+/// non-blocking GUI paint paths.
+pub fn measure_cached() -> MemoryCapacity {
     let mut capacity = measure_platform();
-    measure_accelerators(&mut capacity);
+    if let Some(report) = disc_os_ffi::accel::cached_accelerators() {
+        measure_accelerators_from(&mut capacity, &report);
+    }
     capacity
 }
 
-/// Fill the accelerator figures from the operating system's accelerator
-/// report — the same report the scheduler routes on, so the budget and the
-/// routing never disagree about what the machine carries. The device-local
-/// memory of the accelerators that report any is summed into the accelerator
-/// capacity. A coherent (unified) device draws its memory from the system
-/// pool, which is counted once, so its bytes are not added a second time;
-/// the capacity is coherent only when every reported device is. A report
-/// that names no accelerator, or names one that measures no memory, leaves
-/// the accelerator capacity unmeasured rather than inventing a figure.
-fn measure_accelerators(capacity: &mut MemoryCapacity) {
+/// Measure system memory and accelerator memory from the platform. The
+/// accelerator figures are the device-local memory the operating system's
+/// accelerator report measures (fingerprint-cached and context-free). A
+/// platform that cannot report yields an unmeasured capacity, and an
+/// automatic ceiling carries no invented limit.
+pub fn measure() -> MemoryCapacity {
+    let mut capacity = measure_platform();
     let report = disc_os_ffi::accel::accelerators();
+    measure_accelerators_from(&mut capacity, &report);
+    capacity
+}
+
+/// Fill the accelerator figures from an operating system accelerator report.
+/// Device-local memory of non-unified accelerators is summed into
+/// `accelerator_total`; measured free VRAM is summed into
+/// `accelerator_available` (never fabricated from total when unmeasured). A
+/// coherent (unified) device draws from system RAM, which is counted once, so
+/// its bytes are not added a second time; `capacity.unified` is true only
+/// when every reported accelerator is unified.
+pub fn measure_accelerators_from(
+    capacity: &mut MemoryCapacity,
+    report: &[disc_os_ffi::accel::Accelerator],
+) {
     let mut total: u64 = 0;
+    let mut available: u64 = 0;
     let mut coherent = !report.is_empty();
-    for accelerator in &report {
+    for accelerator in report {
         coherent &= accelerator.unified;
         if !accelerator.unified {
             total = total.saturating_add(accelerator.device_bytes);
+            available = available.saturating_add(
+                accelerator.available_bytes.min(accelerator.device_bytes),
+            );
         }
     }
     capacity.accelerator_total = total;
-    capacity.accelerator_available = total;
+    capacity.accelerator_available = available.min(total);
     capacity.unified = coherent;
 }
 
@@ -472,6 +497,24 @@ impl BudgetPolicy {
         share(self.mode, self.reserve, self.capacity.accelerator_total)
     }
 
+    /// The mode-governed memory ceiling for a single device reporting
+    /// `device_bytes` of usable capacity:
+    /// - Standard: 50% (`device_bytes / 2`)
+    /// - Performance: `device_bytes.saturating_sub(self.reserve).max(device_bytes / 2)`
+    /// - YOLO: full measured `device_bytes`
+    pub fn device_ceiling(&self, device_bytes: u64) -> u64 {
+        if device_bytes == 0 {
+            return 0;
+        }
+        match self.mode {
+            ResourceMode::Standard => device_bytes / 2,
+            ResourceMode::Performance => device_bytes
+                .saturating_sub(self.reserve)
+                .max(device_bytes / 2),
+            ResourceMode::Yolo => device_bytes,
+        }
+    }
+
     /// The ceiling covering both resources. In YOLO mode all software caps
     /// are lifted; on a coherent pool this is the single system-pool ceiling,
     /// counted once; on separate resources it is the sum of the two
@@ -584,9 +627,16 @@ pub fn set_shared_config(config: BudgetConfig) -> BudgetConfig {
 
 /// The policy for a run under the active shared configuration: the
 /// configured mode, ceiling and reservation over a fresh measurement of the
-/// host.
+/// host (system + fingerprint-cached context-free accelerator capacity).
 pub fn shared_policy() -> BudgetPolicy {
     shared_config().to_policy(measure())
+}
+
+/// The policy for CPU-only / system-memory-only workflows under the active
+/// shared configuration. Reads only host system RAM without touching any
+/// GPU/NPU/CUDA/DXCore driver.
+pub fn shared_system_policy() -> BudgetPolicy {
+    shared_config().to_policy(measure_system())
 }
 
 /// The policy for a run under the shared configuration: the configured
@@ -598,6 +648,16 @@ pub fn policy_for(mode: ResourceMode) -> BudgetPolicy {
     config.ceiling = shared.ceiling;
     config.reserve = shared.reserve;
     config.to_policy(measure())
+}
+
+/// System-memory-only policy under the named resource mode (never probes
+/// accelerators).
+pub fn system_policy_for(mode: ResourceMode) -> BudgetPolicy {
+    let shared = shared_config();
+    let mut config = BudgetConfig::new(mode);
+    config.ceiling = shared.ceiling;
+    config.reserve = shared.reserve;
+    config.to_policy(measure_system())
 }
 
 /// The byte budget for a rolling capture ring under `policy`, using
@@ -663,13 +723,26 @@ pub fn shared_ledger() -> &'static Mutex<ResidencyLedger> {
 }
 
 fn merged_host_capacity(current: MemoryCapacity, fresh: MemoryCapacity) -> MemoryCapacity {
-    MemoryCapacity {
-        system_total: fresh.system_total,
-        system_available: fresh.system_available,
+    let _ = current;
+    fresh
+}
+
+fn merged_cached_host_capacity(
+    current: MemoryCapacity,
+    fresh_system: MemoryCapacity,
+    cached_accelerators: Option<&[disc_os_ffi::accel::Accelerator]>,
+) -> MemoryCapacity {
+    let mut capacity = MemoryCapacity {
+        system_total: fresh_system.system_total,
+        system_available: fresh_system.system_available,
         accelerator_total: current.accelerator_total,
         accelerator_available: current.accelerator_available,
         unified: current.unified,
+    };
+    if let Some(report) = cached_accelerators {
+        measure_accelerators_from(&mut capacity, report);
     }
+    capacity
 }
 
 /// Apply a configuration to the running program's budget: the mode, the
@@ -682,6 +755,22 @@ pub fn apply_shared_config(config: BudgetConfig) -> ModeReport {
     let capacity = merged_host_capacity(ledger.capacity(), fresh);
     let policy = config.to_policy(capacity);
     ledger.apply(policy)
+}
+
+/// Non-blocking telemetry for GUI paint paths. Refreshes host system RAM and
+/// merges any already-cached accelerator snapshot without initiating a
+/// synchronous GPU/NPU/DXCore/CUDA hardware probe.
+pub fn cached_shared_status() -> BudgetStatus {
+    let fresh_system = measure_system();
+    let cached_accels = disc_os_ffi::accel::cached_accelerators();
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    let merged = merged_cached_host_capacity(
+        ledger.capacity(),
+        fresh_system,
+        cached_accels.as_deref(),
+    );
+    ledger.refresh_host_capacity(merged);
+    ledger.status()
 }
 
 /// The telemetry for the running program's budget, re-measuring host memory
@@ -957,8 +1046,8 @@ impl ResidencyLedger {
         self.apply(policy)
     }
 
-    /// Refresh the host's measured system memory figures without replacing
-    /// any accelerator capacities or recording a synthetic mode-change report.
+    /// Refresh the host's measured system and accelerator memory figures
+    /// without recording a synthetic mode-change report.
     pub fn refresh_host_capacity(&mut self, fresh: MemoryCapacity) {
         self.policy.capacity = merged_host_capacity(self.policy.capacity, fresh);
     }
@@ -1636,18 +1725,138 @@ mod tests {
         assert!(measured.system_available <= measured.system_total);
         // The accelerator figures are the device-local memory the operating
         // system's accelerator report measures: the sum over the accelerators
-        // that report any and are not coherent with the system pool.
+        // that report any and are not coherent with the system pool. Free
+        // VRAM comes only from real measurements (zero when unmeasured, never
+        // fabricated from total).
         let report = disc_os_ffi::accel::accelerators();
         let expected_total: u64 = report
             .iter()
             .filter(|accelerator| !accelerator.unified)
             .map(|accelerator| accelerator.device_bytes)
             .sum();
+        let expected_available: u64 = report
+            .iter()
+            .filter(|accelerator| !accelerator.unified)
+            .map(|accelerator| accelerator.available_bytes.min(accelerator.device_bytes))
+            .sum();
         let expected_coherent =
             !report.is_empty() && report.iter().all(|accelerator| accelerator.unified);
         assert_eq!(measured.accelerator_total, expected_total);
-        assert_eq!(measured.accelerator_available, expected_total);
+        assert_eq!(measured.accelerator_available, expected_available);
+        assert!(measured.accelerator_available <= measured.accelerator_total);
         assert_eq!(measured.unified, expected_coherent);
+    }
+
+    #[test]
+    fn device_ceiling_enforces_standard_half_performance_reserve_and_yolo_full() {
+        let cap = MemoryCapacity::new(32 * GIB, 16 * GIB, 0, 0, false);
+        let std_policy = BudgetPolicy::new(ResourceMode::Standard, cap);
+        let perf_policy = BudgetPolicy::new(ResourceMode::Performance, cap);
+        let yolo_policy = BudgetPolicy::new(ResourceMode::Yolo, cap);
+
+        assert_eq!(std_policy.device_ceiling(8 * GIB), 4 * GIB);
+        assert_eq!(perf_policy.device_ceiling(8 * GIB), 6 * GIB);
+        assert_eq!(yolo_policy.device_ceiling(8 * GIB), 8 * GIB);
+
+        // Dual 24 GiB workstation: per-device Standard cap is 12 GiB (50%).
+        let dual_cap = MemoryCapacity::new(64 * GIB, 32 * GIB, 48 * GIB, 40 * GIB, false);
+        assert_eq!(
+            BudgetPolicy::new(ResourceMode::Standard, dual_cap).device_ceiling(24 * GIB),
+            12 * GIB
+        );
+        assert_eq!(
+            BudgetPolicy::new(ResourceMode::Performance, dual_cap).device_ceiling(24 * GIB),
+            22 * GIB
+        );
+        assert_eq!(
+            BudgetPolicy::new(ResourceMode::Yolo, dual_cap).device_ceiling(24 * GIB),
+            24 * GIB
+        );
+        // Zero stays zero.
+        assert_eq!(std_policy.device_ceiling(0), 0);
+        assert_eq!(yolo_policy.device_ceiling(0), 0);
+    }
+
+    #[test]
+    fn measure_accelerators_from_never_fabricates_available_and_never_double_counts_unified() {
+        use disc_os_ffi::accel::{Accelerator, ComputePreference, Device, Kind};
+        let make = |kind, device_bytes, available_bytes, shared_bytes, unified| Accelerator {
+            device: Device {
+                kind,
+                name: "dev".into(),
+                path: "path".into(),
+            },
+            vendor_id: 0,
+            device_id: 0,
+            device_bytes,
+            available_bytes,
+            shared_bytes,
+            vector_bytes: 0,
+            workgroup: (0, 0, 0),
+            unified,
+            compute: kind == Kind::Gpu,
+            preference: ComputePreference::Unspecified,
+            ml: None,
+        };
+
+        // Discrete GPU with unmeasured free VRAM (available_bytes = 0) MUST
+        // report accelerator_available == 0, never fabricated as total.
+        let mut cap = MemoryCapacity::new(64 * GIB, 48 * GIB, 0, 0, false);
+        measure_accelerators_from(&mut cap, &[make(Kind::Gpu, 24 * GIB, 0, 0, false)]);
+        assert_eq!(cap.accelerator_total, 24 * GIB);
+        assert_eq!(cap.accelerator_available, 0);
+        assert!(!cap.unified);
+
+        // Dual discrete GPUs with real measured free VRAM.
+        let mut cap = MemoryCapacity::new(64 * GIB, 48 * GIB, 0, 0, false);
+        measure_accelerators_from(
+            &mut cap,
+            &[
+                make(Kind::Gpu, 24 * GIB, 10 * GIB, 0, false),
+                make(Kind::Gpu, 24 * GIB, 12 * GIB, 0, false),
+            ],
+        );
+        assert_eq!(cap.accelerator_total, 48 * GIB);
+        assert_eq!(cap.accelerator_available, 22 * GIB);
+        assert!(!cap.unified);
+
+        // Coherent UMA GPU (e.g. DGX Spark GB10): counted once in system RAM,
+        // NOT added to accelerator_total.
+        let mut cap = MemoryCapacity::new(128 * GIB, 100 * GIB, 0, 0, false);
+        measure_accelerators_from(&mut cap, &[make(Kind::Gpu, 0, 0, 128 * GIB, true)]);
+        assert_eq!(cap.accelerator_total, 0);
+        assert_eq!(cap.accelerator_available, 0);
+        assert!(cap.unified);
+
+        // Hybrid iGPU (unified) + discrete GPU (non-unified): capacity.unified
+        // is false and only discrete VRAM enters accelerator_total.
+        let mut cap = MemoryCapacity::new(64 * GIB, 48 * GIB, 0, 0, false);
+        measure_accelerators_from(
+            &mut cap,
+            &[
+                make(Kind::Gpu, 0, 0, 32 * GIB, true),
+                make(Kind::Gpu, 16 * GIB, 12 * GIB, 0, false),
+            ],
+        );
+        assert_eq!(cap.accelerator_total, 16 * GIB);
+        assert_eq!(cap.accelerator_available, 12 * GIB);
+        assert!(!cap.unified);
+    }
+
+    #[test]
+    fn refresh_host_capacity_updates_live_accelerator_capacity_without_discarding() {
+        let initial = MemoryCapacity::new(32 * GIB, 16 * GIB, 0, 0, false);
+        let mut ledger = ResidencyLedger::new(BudgetPolicy::new(ResourceMode::Standard, initial));
+        assert_eq!(ledger.status().measured_accelerator_total, 0);
+        assert_eq!(ledger.status().accelerator_ceiling, 0);
+
+        let updated = MemoryCapacity::new(32 * GIB, 20 * GIB, 24 * GIB, 18 * GIB, false);
+        ledger.refresh_host_capacity(updated);
+        let status = ledger.status();
+        assert_eq!(status.measured_accelerator_total, 24 * GIB);
+        assert_eq!(status.measured_accelerator_available, 18 * GIB);
+        assert_eq!(status.accelerator_ceiling, 12 * GIB);
+        assert!(!status.unified);
     }
 
     #[test]

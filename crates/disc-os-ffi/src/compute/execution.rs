@@ -1,6 +1,6 @@
 //! Direct3D command submission and tensor transfers for one DirectML tile.
 
-use super::{adapters, graph, half, Device};
+use super::{adapters, graph, half, interpolation, Device, ResampleKernel};
 use core::ffi::c_void;
 use core::mem::transmute;
 use core::ptr::{null, null_mut};
@@ -164,6 +164,7 @@ impl Drop for Com {
 
 struct CachedGraph {
     npu: bool,
+    device_name: String,
     d3d: Com,
     graph: graph::CompiledGraph,
     persistent: Option<Com>,
@@ -179,8 +180,18 @@ unsafe impl Sync for CachedGraph {}
 
 #[derive(Default)]
 struct GraphCache {
-    entries: HashMap<(bool, String, u32, u32, u32, u32, u32), Arc<CachedGraph>>,
+    entries: HashMap<(bool, String, u32, u32, u32, u32, u32, u8), Arc<CachedGraph>>,
     clock: u64,
+}
+
+fn kernel_tag(kernel: Option<ResampleKernel>) -> u8 {
+    match kernel {
+        None => 0,
+        Some(ResampleKernel::Nearest) => 1,
+        Some(ResampleKernel::Bilinear) => 2,
+        Some(ResampleKernel::Bicubic) => 3,
+        Some(ResampleKernel::Lanczos3) => 4,
+    }
 }
 
 static GRAPHS: OnceLock<Mutex<GraphCache>> = OnceLock::new();
@@ -235,16 +246,21 @@ fn expand_reservation(
     Ok(())
 }
 
-fn projected_graph_bytes(width: u32, height: u32, scale: u32) -> Result<u64, String> {
+fn projected_graph_bytes(width: u32, height: u32, scale: u32, kernel: ResampleKernel) -> Result<u64, String> {
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
         .ok_or("tile dimensions overflow")?;
     let output = pixels
         .checked_mul(u64::from(scale).pow(2))
         .ok_or("output dimensions overflow")?;
+    let ksize = if scale == 2 {
+        (interpolation::kernel_radius(kernel) * 2 + 1) as u64
+    } else {
+        3
+    };
     pixels
         .checked_add(output)
-        .and_then(|sum| sum.checked_add(u64::from(scale).pow(2) * if scale == 2 { 25 } else { 9 }))
+        .and_then(|sum| sum.checked_add(u64::from(scale).pow(2) * ksize * ksize))
         .and_then(|sum| sum.checked_mul(2))
         .ok_or_else(|| "compute tensor projection overflow".into())
 }
@@ -905,7 +921,13 @@ unsafe fn readback(resource: Raw, count: usize) -> Result<Vec<f32>, String> {
     }
     let lut = half::from_f16_lut();
     let src = core::slice::from_raw_parts(mapped as *const u16, count);
-    let mut values = Vec::with_capacity(count);
+    let mut values = Vec::new();
+    if values.try_reserve_exact(count).is_err() {
+        let unmap: unsafe extern "system" fn(Raw, u32, *const c_void) =
+            transmute(method(resource, 9));
+        unmap(resource, 0, null());
+        return Err("DirectML readback host allocation failed".into());
+    }
     for &value in src {
         values.push(lut[usize::from(value)]);
     }
@@ -921,14 +943,29 @@ pub(super) fn dispatch(
     height: usize,
     scale: usize,
 ) -> Result<Vec<f32>, String> {
+    dispatch_kernel(npu, ResampleKernel::Bicubic, pixels, width, height, scale).map(|(v, _)| v)
+}
+
+pub(super) fn dispatch_kernel(
+    npu: bool,
+    kernel: ResampleKernel,
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    scale: usize,
+) -> Result<(Vec<f32>, String), String> {
     if scale == 1 {
-        return dispatch_inner(npu, pixels, width, height, 1, 1, 1, None);
+        let (values, dev_name) =
+            dispatch_inner(npu, pixels, width, height, 1, 1, 1, None, Some(kernel))?;
+        return Ok((values, format!("DirectML ({dev_name})")));
     }
     if scale != 2 {
-        return Err("device bicubic kernel supports scale two only".into());
+        return Err("device resampling kernel supports scale 1 or 2 only".into());
     }
-    let padded_width = width.checked_add(4).ok_or("padded width overflow")?;
-    let padded_height = height.checked_add(4).ok_or("padded height overflow")?;
+    let radius = interpolation::kernel_radius(kernel);
+    let pad = radius.checked_mul(2).ok_or("padded border overflow")?;
+    let padded_width = width.checked_add(pad).ok_or("padded width overflow")?;
+    let padded_height = height.checked_add(pad).ok_or("padded height overflow")?;
     let count = padded_width
         .checked_mul(padded_height)
         .ok_or("padded tile overflow")?;
@@ -937,13 +974,23 @@ pub(super) fn dispatch(
         .try_reserve_exact(count)
         .map_err(|_| "padded tile allocation failed")?;
     for y in 0..padded_height {
-        let source_y = y.saturating_sub(2).min(height - 1);
+        let source_y = y.saturating_sub(radius).min(height - 1);
         for x in 0..padded_width {
-            let source_x = x.saturating_sub(2).min(width - 1);
+            let source_x = x.saturating_sub(radius).min(width - 1);
             padded.push(pixels[source_y * width + source_x]);
         }
     }
-    let output = dispatch_inner(npu, &padded, padded_width, padded_height, 1, 4, 2, None)?;
+    let (output, dev_name) = dispatch_inner(
+        npu,
+        &padded,
+        padded_width,
+        padded_height,
+        1,
+        4,
+        2,
+        None,
+        Some(kernel),
+    )?;
     let stride = padded_width
         .checked_mul(2)
         .ok_or("device output stride overflow")?;
@@ -951,6 +998,7 @@ pub(super) fn dispatch(
     let out_height = height
         .checked_mul(2)
         .ok_or("device output height overflow")?;
+    let crop_off = radius.checked_mul(2).ok_or("device crop offset overflow")?;
     let mut cropped = Vec::new();
     cropped
         .try_reserve_exact(
@@ -960,9 +1008,9 @@ pub(super) fn dispatch(
         )
         .map_err(|_| "device output allocation failed")?;
     for y in 0..out_height {
-        let start = (y + 4)
+        let start = (y + crop_off)
             .checked_mul(stride)
-            .and_then(|n| n.checked_add(4))
+            .and_then(|n| n.checked_add(crop_off))
             .ok_or("device crop overflow")?;
         cropped.extend_from_slice(
             output
@@ -970,7 +1018,7 @@ pub(super) fn dispatch(
                 .ok_or("device crop out of bounds")?,
         );
     }
-    Ok(cropped)
+    Ok((cropped, format!("DirectML ({dev_name})")))
 }
 
 pub(super) fn convolve(
@@ -999,7 +1047,9 @@ pub(super) fn convolve(
         output_channels,
         1,
         Some(weights),
+        None,
     )
+    .map(|(v, _)| v)
 }
 
 fn dispatch_inner(
@@ -1011,7 +1061,8 @@ fn dispatch_inner(
     output_channels: usize,
     scale: usize,
     weights: Option<&[f32]>,
-) -> Result<Vec<f32>, String> {
+    resample_kernel: Option<ResampleKernel>,
+) -> Result<(Vec<f32>, String), String> {
     let width_u32 = u32::try_from(width).map_err(|_| "tile width exceeds device limits")?;
     let height_u32 = u32::try_from(height).map_err(|_| "tile height exceeds device limits")?;
     let output_count = width
@@ -1029,6 +1080,7 @@ fn dispatch_inner(
     let out_u32 =
         u32::try_from(output_channels).map_err(|_| "output channels exceed device limits")?;
     let device_key = super::JOB_DEVICE.with_borrow(|choice| choice.clone()).unwrap_or_default();
+    let ktag = kernel_tag(if weights.is_some() { None } else { resample_kernel });
     let key = (
         npu,
         device_key,
@@ -1037,6 +1089,7 @@ fn dispatch_inner(
         in_u32,
         out_u32,
         if weights.is_some() { 0 } else { scale as u32 },
+        ktag,
     );
     let (cached, _operation_reservation) = {
         let mut cache = graphs().lock().map_err(|_| "compute cache state failed")?;
@@ -1054,7 +1107,12 @@ fn dispatch_inner(
                     .and_then(|v| v.checked_mul(2))
                     .ok_or("compute tensor projection overflow")?
             } else {
-                projected_graph_bytes(width_u32, height_u32, scale as u32)?
+                projected_graph_bytes(
+                    width_u32,
+                    height_u32,
+                    scale as u32,
+                    resample_kernel.unwrap_or(ResampleKernel::Bicubic),
+                )?
             };
             let reservation = reserve(&mut cache, projected)?;
             let device = adapters::select(npu)?;
@@ -1069,6 +1127,7 @@ fn dispatch_inner(
                 in_u32,
                 out_u32,
                 weights.is_some(),
+                resample_kernel.unwrap_or(ResampleKernel::Bicubic),
                 reservation,
                 &mut cache,
             )?;
@@ -1124,7 +1183,7 @@ fn dispatch_inner(
             }
         }
     }
-    result
+    result.map(|values| (values, cached.device_name.clone()))
 }
 
 fn prepare(
@@ -1135,6 +1194,7 @@ fn prepare(
     input_channels: u32,
     output_channels: u32,
     learned: bool,
+    resample_kernel: ResampleKernel,
     mut reservation: Reservation,
     cache: &mut GraphCache,
 ) -> Result<CachedGraph, String> {
@@ -1142,7 +1202,7 @@ fn prepare(
     let graph = if learned {
         graph::compile_convolution(d3d.0, width, height, input_channels, output_channels)?
     } else {
-        graph::compile(d3d.0, width, height, scale)?
+        graph::compile_kernel(d3d.0, width, height, scale, resample_kernel)?
     };
     let exec_props = unsafe { binding_properties(graph.compiled) };
     let cache_bytes = graph
@@ -1223,6 +1283,7 @@ fn prepare(
     };
     Ok(CachedGraph {
         npu: device.npu,
+        device_name: device.name.clone(),
         d3d,
         graph,
         persistent,

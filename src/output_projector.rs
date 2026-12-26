@@ -176,7 +176,7 @@ fn validate_pixel_budget(width: u32, height: u32, budget_bytes: usize) -> R<()> 
 /// and explicit `memory_budget` ceiling caps (`ceiling_bytes`) are honored
 /// verbatim.
 fn default_operation_budget_bytes() -> usize {
-    let policy = crate::memory_budget::shared_policy();
+    let policy = crate::memory_budget::shared_system_policy();
     let ceiling = policy.system_ceiling();
     usize::try_from(ceiling).unwrap_or(usize::MAX)
 }

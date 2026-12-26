@@ -69,6 +69,8 @@ pub struct ModelLayer<'a> {
     pub out_channels: usize,
 }
 
+pub use interpolation::ResampleKernel;
+
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
     pub id: String,
@@ -76,6 +78,13 @@ pub struct DeviceInfo {
     pub backend: String,
     pub dedicated_bytes: Option<u64>,
     pub shared_bytes: Option<u64>,
+    /// Available (free) device-local memory in bytes when measured; `None`
+    /// when free memory has not been measured.
+    pub available_bytes: Option<u64>,
+    /// Whether the device shares a coherent/unified memory pool with the CPU.
+    pub unified: bool,
+    /// Measured neural vector length in bytes; zero when unmeasured.
+    pub vector_bytes: u32,
     /// The measured maximum local workgroup extents. A zero extent records
     /// that axis as unmeasured.
     pub workgroup: (u32, u32, u32),
@@ -188,18 +197,15 @@ pub fn cached_hardware_profile() -> HardwareProfile {
 #[cfg(windows)]
 pub(crate) mod adapters;
 #[cfg(target_os = "linux")]
-mod driver;
+pub(crate) mod driver;
 #[cfg(windows)]
 mod execution;
 #[cfg(windows)]
 mod graph;
 pub(crate) mod half;
-#[cfg(windows)]
-pub(crate) mod interpolation;
-#[cfg(all(test, not(windows)))]
 pub(crate) mod interpolation;
 #[cfg(any(windows, test))]
-mod npu_graph;
+pub(crate) mod npu_graph;
 mod npu_lock;
 #[cfg(any(windows, test))]
 mod npu_package;
@@ -220,6 +226,7 @@ pub(super) struct Device {
     pub(super) adapter: *mut core::ffi::c_void,
     pub(super) npu: bool,
     pub(super) feature_level: u32,
+    pub(super) name: String,
 }
 
 #[cfg(windows)]
@@ -645,14 +652,63 @@ fn probe_uncached() -> Report {
     }
 }
 
-/// The GPU measurements the driver takes, for the accelerator report to
-/// merge into the device entries it reads from the operating system. The
-/// entries carry the PCI bus ID the driver reports for each device, so the
-/// report can correlate them with its own sysfs entries. Empty when the
-/// driver sees no device.
+/// The lightweight, context-free GPU metadata measurements the driver takes,
+/// cached behind the host hardware fingerprint. Never creates CUDA contexts
+/// or launches verification kernels during memory-budget or UI inventory
+/// reads. Empty when the driver sees no device or GPUs are masked out.
 #[cfg(target_os = "linux")]
 pub(crate) fn gpu_measurements() -> Vec<DeviceInfo> {
-    driver::probe().0
+    driver::measure_devices()
+}
+
+/// Execute one planar single-channel 2× resampling tile using the exact
+/// requested filter kernel. Input pixels must be normalized to `[0.0, 1.0]`.
+/// Returns the output tile together with the truthful runtime backend/device
+/// label that executed it.
+pub fn dispatch_kernel(
+    npu: bool,
+    kernel: ResampleKernel,
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    scale: usize,
+) -> Result<(Vec<f32>, String), String> {
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(pixels.len()) {
+        return Err("tile dimensions do not match pixel count".to_string());
+    }
+    if scale == 0 {
+        return Err("compute scale must be positive".to_string());
+    }
+    if width.checked_mul(scale).is_none() || height.checked_mul(scale).is_none() {
+        return Err("compute output dimensions overflow".to_string());
+    }
+    if pixels.iter().any(|value| !value.is_finite()) {
+        return Err("compute input contains a non-finite pixel".to_string());
+    }
+    #[cfg(windows)]
+    {
+        if npu {
+            let device = select_npu_for_dispatch()?;
+            let (values, detail) = npu_tiles::dispatch_kernel(kernel, pixels, width, height, scale)?;
+            NPU_DETAIL.set(Some(format!("device={}; {detail}", device.id)));
+            Ok((values, format!("Hexagon NPU ({})", device.name)))
+        } else {
+            execution::dispatch_kernel(false, kernel, pixels, width, height, scale)
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if npu {
+            Err("no supported Linux NPU execution path".into())
+        } else {
+            driver::dispatch_kernel(kernel, pixels, width, height, scale)
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (npu, kernel);
+        Err("DirectML acceleration requires Windows; use the deterministic CPU path".to_string())
+    }
 }
 
 /// Execute one planar single-channel tile. A returned result represents real
@@ -1067,6 +1123,9 @@ mod tests {
                 backend: "npu".into(),
                 dedicated_bytes: None,
                 shared_bytes: Some(16 << 30),
+                available_bytes: None,
+                unified: true,
+                vector_bytes: 128,
                 workgroup: (0, 0, 0),
             }],
             npu: npu.map(str::to_owned).map_err(str::to_owned),
@@ -1140,7 +1199,10 @@ mod tests {
                     backend: "gpu".into(),
                     dedicated_bytes: Some(24u64 << 30),
                     shared_bytes: None,
-                    workgroup: (0, 0, 0),
+                    available_bytes: Some(20u64 << 30),
+                    unified: false,
+                    vector_bytes: 0,
+                    workgroup: (1024, 1024, 64),
                 },
                 DeviceInfo {
                     id: "0000:02:00.0".into(),
@@ -1148,7 +1210,10 @@ mod tests {
                     backend: "gpu".into(),
                     dedicated_bytes: Some(24u64 << 30),
                     shared_bytes: None,
-                    workgroup: (0, 0, 0),
+                    available_bytes: Some(20u64 << 30),
+                    unified: false,
+                    vector_bytes: 0,
+                    workgroup: (1024, 1024, 64),
                 },
             ],
             npu: Err("none".into()),
@@ -1169,7 +1234,10 @@ mod tests {
                 backend: "gpu".into(),
                 dedicated_bytes: None,
                 shared_bytes: Some(128u64 << 30),
-                workgroup: (0, 0, 0),
+                available_bytes: None,
+                unified: true,
+                vector_bytes: 0,
+                workgroup: (1024, 1024, 64),
             }],
             npu: Err("none".into()),
             gpu: Ok("ok".into()),

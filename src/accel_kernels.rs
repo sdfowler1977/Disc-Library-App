@@ -1118,24 +1118,29 @@ impl DispatchBudget {
     }
 
     /// A budget controller under the policy's ceiling for the pool,
-    /// additionally capped by the device's own measured memory when the
-    /// device reports any. A measured device memory never raises the pool
-    /// ceiling above the device it describes, and an unmeasured pool ceiling
-    /// stands in on the device's own figure, so an unmeasured pool aggregate
-    /// can never starve a device that carries real memory. A device reporting
-    /// no memory leaves the pool ceiling untouched.
+    /// additionally bounded by the mode-governed per-device share
+    /// (`policy.device_ceiling(measured)`: 50% in Standard, reserve-preserving
+    /// in Performance, full measured memory in YOLO). When the accelerator
+    /// pool aggregate is genuinely unmeasured (`accelerator_total == 0`) and
+    /// the device itself reports memory, the device's own mode-governed share
+    /// stands in so an unmeasured aggregate never starves a real device while
+    /// still honoring R16's 50% Standard cap and Performance reserve.
     pub fn with_device_bytes(policy: &BudgetPolicy, pool: MemoryPool, device_bytes: u64) -> Self {
-        let ceiling = match pool {
+        let pool_ceiling = match pool {
             MemoryPool::System => policy.system_ceiling(),
             MemoryPool::Accelerator => policy.accelerator_ceiling(),
             MemoryPool::Unified => policy.combined_ceiling(),
         };
         let ceiling = match device_bytes {
-            0 => ceiling,
-            measured => match ceiling {
-                0 => measured,
-                pool_ceiling => pool_ceiling.min(measured),
-            },
+            0 => pool_ceiling,
+            measured => {
+                let device_share = policy.device_ceiling(measured);
+                if pool == MemoryPool::Accelerator && policy.capacity.accelerator_total == 0 {
+                    device_share
+                } else {
+                    pool_ceiling.min(device_share)
+                }
+            }
         };
         Self {
             ceiling,
@@ -1420,64 +1425,350 @@ pub fn capability_scan(accelerators: &[OsAccelerator]) -> Vec<EngineCapability> 
     capabilities
 }
 
-/// Lower one job onto the first eligible accelerator engine the capability
-/// scan reports, and execute it on that engine's device. The binding is the
-/// negotiation the device runs under; the deterministic CPU reference stays
-/// the authority, and this reports what the device did or refused. A job
-/// with no eligible accelerator engine, or one the platform has not
-/// measured, stays on the CPU reference.
+fn engine_pool(engine: Engine, accelerators: &[OsAccelerator]) -> MemoryPool {
+    let matched = match engine {
+        Engine::HexagonNpu => accelerators
+            .iter()
+            .find(|a| a.device.kind == OsKind::Npu && a.vector_bytes > 0)
+            .or_else(|| accelerators.iter().find(|a| a.device.kind == OsKind::Npu)),
+        Engine::DirectMl | Engine::Vulkan => accelerators
+            .iter()
+            .find(|a| {
+                a.device.kind == OsKind::Gpu
+                    && (a.workgroup != (0, 0, 0) || a.device_bytes > 0)
+            })
+            .or_else(|| accelerators.iter().find(|a| a.device.kind == OsKind::Gpu)),
+        Engine::Cpu => return MemoryPool::System,
+    };
+    if matched.is_some_and(|a| a.unified) {
+        MemoryPool::Unified
+    } else {
+        MemoryPool::Accelerator
+    }
+}
+
+/// Lower one job across eligible accelerator engines in priority order,
+/// enforcing R16 `DispatchBudget`, fallible host allocations, bounded tiled
+/// execution with clamp-to-edge halos, `[0.0, 1.0]` normalization, and exact
+/// numerical verification against the deterministic CPU reference.
+///
+/// An unmeasured, over-budget, failing, or verification-mismatched accelerator
+/// is recorded in `attempts` and cleanly fails over to the next eligible
+/// accelerator before falling back to the CPU reference.
+#[allow(clippy::too_many_arguments)]
 fn execute_bound(
     capabilities: &[EngineCapability],
+    accelerators: &[OsAccelerator],
+    policy: &BudgetPolicy,
     graph: &ComputeGraph,
     tile: TileShape,
-    samples: &[u8],
-    width: u32,
-    height: u32,
-    scale: usize,
-    mut run_device: impl FnMut(Engine, &[f32], usize, usize, usize) -> Result<Vec<f32>, String>,
+    source: &Frame,
+    target: &FrameSpec,
+    reference: &Frame,
+    mut run_device: impl FnMut(
+        Engine,
+        KernelKind,
+        &[f32],
+        usize,
+        usize,
+        usize,
+    ) -> Result<(Vec<f32>, String), String>,
 ) -> serde_json::Value {
-    let Some((engine, capability)) = [Engine::HexagonNpu, Engine::DirectMl, Engine::Vulkan]
-        .into_iter()
-        .find_map(|engine| {
-            capabilities
-                .iter()
-                .find(|capability| capability.engine == engine && capability.eligible())
-                .map(|capability| (engine, capability))
-        })
-    else {
+    let Some(stage) = graph.stages().first() else {
         return serde_json::json!({
             "engine": Engine::Cpu.label(),
+            "backend": "CPU reference",
             "bound": false,
             "executed": false,
-            "error": "no eligible accelerator engine is exposed",
+            "verified": true,
+            "error": "compute graph carries no stages",
+            "attempts": [],
         });
     };
-    let binding = match bind(engine, 0, graph, capability, tile) {
-        Ok(binding) => binding,
-        Err(error) => {
+    if graph.stages().len() != 1 {
+        return serde_json::json!({
+            "engine": Engine::Cpu.label(),
+            "backend": "CPU reference",
+            "kernel": stage.kernel.label(),
+            "bound": false,
+            "executed": false,
+            "verified": true,
+            "error": "device execution currently supports single-stage graphs only; using CPU reference",
+            "attempts": [],
+        });
+    }
+    let kernel = stage.kernel;
+    let src_width = source.spec().width();
+    let src_height = source.spec().height();
+    let dst_width = target.width();
+    let dst_height = target.height();
+    let scale = if src_width > 0
+        && src_height > 0
+        && dst_width == src_width.saturating_mul(2)
+        && dst_height == src_height.saturating_mul(2)
+    {
+        2usize
+    } else {
+        return serde_json::json!({
+            "engine": Engine::Cpu.label(),
+            "backend": "CPU reference",
+            "kernel": kernel.label(),
+            "bound": false,
+            "executed": false,
+            "verified": true,
+            "error": "device kernel execution requires 2x scaling; using CPU reference",
+            "attempts": [],
+        });
+    };
+    let source_samples = source.planes()[0].samples();
+    let reference_samples = reference.planes()[0].samples();
+    let out_len = match usize::try_from(u64::from(dst_width) * u64::from(dst_height)) {
+        Ok(len) if len == reference_samples.len() => len,
+        _ => {
             return serde_json::json!({
-                "engine": engine.label(),
+                "engine": Engine::Cpu.label(),
+                "backend": "CPU reference",
+                "kernel": kernel.label(),
                 "bound": false,
                 "executed": false,
-                "error": error.to_string(),
+                "verified": true,
+                "error": "target dimensions overflow host address space; using CPU reference",
+                "attempts": [],
             });
         }
     };
-    let input: Vec<f32> = samples.iter().map(|&sample| f32::from(sample)).collect();
-    match run_device(engine, &input, width as usize, height as usize, scale) {
-        Ok(values) => serde_json::json!({
+    let tile_rects = TileRect::grid(dst_width, dst_height, tile);
+    let halo = kernel.radius() as isize;
+    let mut attempts: Vec<serde_json::Value> = Vec::new();
+    let mut last_error: Option<String> = None;
+
+    for engine in [Engine::HexagonNpu, Engine::DirectMl, Engine::Vulkan] {
+        let Some(capability) = capabilities
+            .iter()
+            .find(|capability| capability.engine == engine && capability.eligible())
+        else {
+            continue;
+        };
+        let binding = match bind(engine, 0, graph, capability, tile) {
+            Ok(binding) => binding,
+            Err(error) => {
+                let message = error.to_string();
+                attempts.push(serde_json::json!({
+                    "engine": engine.label(),
+                    "bound": false,
+                    "executed": false,
+                    "verified": false,
+                    "error": message,
+                }));
+                last_error = Some(message);
+                continue;
+            }
+        };
+        let bound_desc = binding.describe();
+        let pool = engine_pool(engine, accelerators);
+        let mut device_budget = DispatchBudget::with_device_bytes(policy, pool, capability.device_bytes);
+        let budget_ceiling = device_budget.ceiling();
+        let tolerance: u8 = match engine {
+            Engine::HexagonNpu | Engine::DirectMl => 2,
+            Engine::Vulkan | Engine::Cpu => 1,
+        };
+
+        let mut device_output = Vec::<u8>::new();
+        if device_output.try_reserve_exact(out_len).is_err() {
+            let message = format!(
+                "device output host allocation failed ({out_len} bytes)"
+            );
+            attempts.push(serde_json::json!({
+                "engine": engine.label(),
+                "bound": bound_desc,
+                "executed": false,
+                "verified": false,
+                "error": message,
+            }));
+            last_error = Some(message);
+            continue;
+        }
+        device_output.resize(out_len, 0);
+
+        let mut backend_label: Option<String> = None;
+        let mut tile_error: Option<String> = None;
+        for (tile_idx, rect) in tile_rects.iter().enumerate() {
+            let dispatch = match KernelDispatch::new(
+                tile_idx as u64,
+                kernel,
+                SlotRef { slot: 0, generation: 0 },
+                SlotRef { slot: 1, generation: 0 },
+                *rect,
+            ) {
+                Ok(d) => d,
+                Err(err) => {
+                    tile_error = Some(err);
+                    break;
+                }
+            };
+            if let Err(err) = device_budget.admit(&dispatch, source.spec(), target) {
+                tile_error = Some(err.to_string());
+                break;
+            }
+
+            let src_x0 = (rect.x / scale as u32) as isize;
+            let src_x1 = (rect.x + rect.width).div_ceil(scale as u32) as isize;
+            let src_y0 = (rect.y / scale as u32) as isize;
+            let src_y1 = (rect.y + rect.height).div_ceil(scale as u32) as isize;
+            let tw = (src_x1 - src_x0 + 2 * halo) as usize;
+            let th = (src_y1 - src_y0 + 2 * halo) as usize;
+
+            let tile_pixels = match tw.checked_mul(th) {
+                Some(n) if n > 0 => n,
+                _ => {
+                    let _ = device_budget.release(tile_idx as u64);
+                    tile_error = Some("device tile dimensions overflow".into());
+                    break;
+                }
+            };
+            // Account for normalized f32 input + 2x f32 output resident on the
+            // device (plus host transfer buffer) against the R16 device budget.
+            let tile_device_bytes = (tile_pixels as u64)
+                .saturating_mul(1 + (scale as u64) * (scale as u64))
+                .saturating_mul(4);
+            if tile_device_bytes > budget_ceiling {
+                let _ = device_budget.release(tile_idx as u64);
+                tile_error = Some(format!(
+                    "device tile working set requires {tile_device_bytes} bytes, exceeding the {budget_ceiling}-byte device ceiling"
+                ));
+                break;
+            }
+
+            let mut tile_input = Vec::<f32>::new();
+            if tile_input.try_reserve_exact(tile_pixels).is_err() {
+                let _ = device_budget.release(tile_idx as u64);
+                tile_error = Some(format!(
+                    "device tile host allocation failed ({} bytes)",
+                    tile_pixels.saturating_mul(4)
+                ));
+                break;
+            }
+            for ty in 0..th {
+                let sy = (src_y0 - halo + ty as isize).clamp(0, src_height as isize - 1) as usize;
+                let row_off = sy * src_width as usize;
+                for tx in 0..tw {
+                    let sx =
+                        (src_x0 - halo + tx as isize).clamp(0, src_width as isize - 1) as usize;
+                    tile_input.push(f32::from(source_samples[row_off + sx]) / 255.0);
+                }
+            }
+
+            let run_result = run_device(engine, kernel, &tile_input, tw, th, scale);
+            let _ = device_budget.release(tile_idx as u64);
+            let (tile_out, label) = match run_result {
+                Ok(res) => res,
+                Err(err) => {
+                    tile_error = Some(err);
+                    break;
+                }
+            };
+            let expected_tile_out = tile_pixels.saturating_mul(scale * scale);
+            if tile_out.len() != expected_tile_out
+                || tile_out.iter().any(|v| !v.is_finite())
+            {
+                tile_error = Some(format!(
+                    "device returned invalid tile output ({} samples, expected {expected_tile_out})",
+                    tile_out.len()
+                ));
+                break;
+            }
+            if backend_label.is_none() {
+                backend_label = Some(label);
+            }
+
+            let tile_out_stride = tw * scale;
+            let origin_x = (src_x0 - halo) * scale as isize;
+            let origin_y = (src_y0 - halo) * scale as isize;
+            for dy in rect.y..rect.y + rect.height {
+                let local_dy = (dy as isize - origin_y) as usize;
+                let dst_row = dy as usize * dst_width as usize;
+                let src_row = local_dy * tile_out_stride;
+                for dx in rect.x..rect.x + rect.width {
+                    let local_dx = (dx as isize - origin_x) as usize;
+                    let v = f64::from(tile_out[src_row + local_dx]);
+                    device_output[dst_row + dx as usize] =
+                        (v * 255.0 + 0.5).floor().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+
+        if let Some(error) = tile_error {
+            attempts.push(serde_json::json!({
+                "engine": engine.label(),
+                "backend": backend_label,
+                "bound": bound_desc,
+                "executed": false,
+                "verified": false,
+                "error": error,
+            }));
+            last_error = Some(error);
+            continue;
+        }
+
+        let mut max_abs_diff: u8 = 0;
+        let mut sum_abs_diff: u64 = 0;
+        for (&dev, &ref_px) in device_output.iter().zip(reference_samples.iter()) {
+            let diff = dev.abs_diff(ref_px);
+            if diff > max_abs_diff {
+                max_abs_diff = diff;
+            }
+            sum_abs_diff += u64::from(diff);
+        }
+        let mean_abs_diff = if out_len > 0 {
+            sum_abs_diff as f64 / out_len as f64
+        } else {
+            0.0
+        };
+        let backend_name = backend_label.unwrap_or_else(|| engine.label().to_string());
+        if max_abs_diff > tolerance {
+            let message = format!(
+                "device output failed numerical verification against CPU reference (max_abs_diff={max_abs_diff} > tolerance={tolerance})"
+            );
+            attempts.push(serde_json::json!({
+                "engine": engine.label(),
+                "backend": backend_name,
+                "bound": bound_desc,
+                "executed": false,
+                "verified": false,
+                "max_abs_diff": max_abs_diff,
+                "mean_abs_diff": mean_abs_diff,
+                "error": message,
+            }));
+            last_error = Some(message);
+            continue;
+        }
+
+        return serde_json::json!({
             "engine": engine.label(),
-            "bound": binding.describe(),
+            "backend": backend_name,
+            "kernel": kernel.label(),
+            "bound": bound_desc,
             "executed": true,
-            "device_samples": values.len(),
-        }),
-        Err(error) => serde_json::json!({
-            "engine": engine.label(),
-            "bound": binding.describe(),
-            "executed": false,
-            "error": error,
-        }),
+            "verified": true,
+            "tiles_executed": tile_rects.len(),
+            "device_samples": device_output.len(),
+            "device_budget_bytes": budget_ceiling,
+            "max_abs_diff": max_abs_diff,
+            "mean_abs_diff": mean_abs_diff,
+            "attempts": attempts,
+        });
     }
+
+    serde_json::json!({
+        "engine": Engine::Cpu.label(),
+        "backend": "CPU reference",
+        "kernel": kernel.label(),
+        "bound": false,
+        "executed": false,
+        "verified": true,
+        "error": last_error.unwrap_or_else(|| "no eligible accelerator engine is exposed".into()),
+        "attempts": attempts,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2274,6 +2565,10 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
             "mode": dispatch_policy.mode.key(),
             "system_total_bytes": dispatch_policy.capacity.system_total,
             "system_ceiling_bytes": dispatch_policy.system_ceiling(),
+            "accelerator_total_bytes": dispatch_policy.capacity.accelerator_total,
+            "accelerator_available_bytes": dispatch_policy.capacity.accelerator_available,
+            "accelerator_ceiling_bytes": dispatch_policy.accelerator_ceiling(),
+            "unified": dispatch_policy.capacity.unified,
         },
         "devices": report
             .iter()
@@ -2281,6 +2576,16 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
                 "kind": accelerator.device.kind.label(),
                 "name": accelerator.device.name,
                 "path": accelerator.device.path,
+                "device_bytes": accelerator.device_bytes,
+                "available_bytes": accelerator.available_bytes,
+                "shared_bytes": accelerator.shared_bytes,
+                "unified": accelerator.unified,
+                "vector_bytes": accelerator.vector_bytes,
+                "workgroup": [
+                    accelerator.workgroup.0,
+                    accelerator.workgroup.1,
+                    accelerator.workgroup.2,
+                ],
             }))
             .collect::<Vec<_>>(),
         "engines": capabilities
@@ -2441,19 +2746,34 @@ pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
         },
         "deterministic": output == single_worker,
     });
-    // The bound engine executes the job when the operating system's report
-    // measures a capability for it. The CPU reference above stays the
-    // authority; this reports what the device did or refused.
+    // Lower and execute the bound graph over bounded tiles when an eligible
+    // accelerator is measured, enforcing R16 DispatchBudget, [0, 1]
+    // normalization, numerical verification against the CPU reference, and
+    // clean multi-engine failover before CPU fallback.
     out["execution"] = execute_bound(
         &capabilities,
+        &report,
+        &dispatch_policy,
         &graph,
         tile,
-        source.planes()[0].samples(),
-        width,
-        height,
-        (target_width / width) as usize,
-        |engine, pixels, w, h, scale| {
-            disc_os_ffi::compute::dispatch(engine == Engine::HexagonNpu, pixels, w, h, scale)
+        &source,
+        &target,
+        &output,
+        |engine, kernel_kind, pixels, w, h, scale| {
+            let rk = match kernel_kind {
+                KernelKind::Nearest => disc_os_ffi::compute::ResampleKernel::Nearest,
+                KernelKind::Bilinear => disc_os_ffi::compute::ResampleKernel::Bilinear,
+                KernelKind::Bicubic => disc_os_ffi::compute::ResampleKernel::Bicubic,
+                KernelKind::Lanczos3 => disc_os_ffi::compute::ResampleKernel::Lanczos3,
+            };
+            disc_os_ffi::compute::dispatch_kernel(
+                engine == Engine::HexagonNpu,
+                rk,
+                pixels,
+                w,
+                h,
+                scale,
+            )
         },
     );
     Ok(out)
@@ -2482,6 +2802,7 @@ mod tests {
             vendor_id: 0,
             device_id: 0,
             device_bytes,
+            available_bytes: 0,
             shared_bytes: 0,
             vector_bytes,
             workgroup,
@@ -3432,28 +3753,89 @@ mod tests {
             DispatchBudget::with_device_bytes(&policy, MemoryPool::Accelerator, 0).ceiling(),
             DispatchBudget::new(&policy, MemoryPool::Accelerator).ceiling(),
         );
-        // A measured device memory below the pool ceiling caps the budget.
+        // A measured 2 GiB device under Standard mode enforces R16's 50% share
+        // (1 GiB), below the 4 GiB aggregate pool ceiling.
         assert_eq!(
             DispatchBudget::with_device_bytes(&policy, MemoryPool::Accelerator, 2 << 30).ceiling(),
-            2 << 30
+            1 << 30
         );
-        // A measured device memory above the pool ceiling never raises it.
+        // An 8 GiB device under Standard mode (pool ceiling 4 GiB) gets 4 GiB.
         assert_eq!(
             DispatchBudget::with_device_bytes(&policy, MemoryPool::Accelerator, 8 << 30).ceiling(),
             4 << 30
         );
-        // An unmeasured accelerator pool in Standard mode carries no budget;
-        // a device reporting its own memory stands in for the pool, so the
-        // device is schedulable instead of being skipped over budget.
-        let unmeasured_pool = BudgetPolicy::new(
-            ResourceMode::Standard,
-            MemoryCapacity::new(32 << 30, 24 << 30, 0, 0, false),
-        );
-        assert_eq!(unmeasured_pool.accelerator_ceiling(), 0);
+        // Dual 24 GiB workstation (48 GiB aggregate -> 24 GiB Standard pool
+        // ceiling): a single 24 GiB device is still capped at 12 GiB (50%).
+        let dual_cap = MemoryCapacity::new(64 << 30, 48 << 30, 48 << 30, 40 << 30, false);
         assert_eq!(
-            DispatchBudget::with_device_bytes(&unmeasured_pool, MemoryPool::Accelerator, 6 << 30)
-                .ceiling(),
+            DispatchBudget::with_device_bytes(
+                &BudgetPolicy::new(ResourceMode::Standard, dual_cap),
+                MemoryPool::Accelerator,
+                24 << 30,
+            )
+            .ceiling(),
+            12 << 30
+        );
+        assert_eq!(
+            DispatchBudget::with_device_bytes(
+                &BudgetPolicy::new(ResourceMode::Performance, dual_cap),
+                MemoryPool::Accelerator,
+                24 << 30,
+            )
+            .ceiling(),
+            22 << 30
+        );
+        assert_eq!(
+            DispatchBudget::with_device_bytes(
+                &BudgetPolicy::new(ResourceMode::Yolo, dual_cap),
+                MemoryPool::Accelerator,
+                24 << 30,
+            )
+            .ceiling(),
+            24 << 30
+        );
+        // An unmeasured accelerator pool (`accelerator_total == 0`) uses the
+        // device's mode-governed share: 4 GiB (Standard 50%), 6 GiB
+        // (Performance w/ 2 GiB reserve), 8 GiB (YOLO) for an 8 GiB device.
+        let unmeasured = MemoryCapacity::new(32 << 30, 24 << 30, 0, 0, false);
+        assert_eq!(
+            DispatchBudget::with_device_bytes(
+                &BudgetPolicy::new(ResourceMode::Standard, unmeasured),
+                MemoryPool::Accelerator,
+                8 << 30,
+            )
+            .ceiling(),
+            4 << 30
+        );
+        assert_eq!(
+            DispatchBudget::with_device_bytes(
+                &BudgetPolicy::new(ResourceMode::Performance, unmeasured),
+                MemoryPool::Accelerator,
+                8 << 30,
+            )
+            .ceiling(),
             6 << 30
+        );
+        assert_eq!(
+            DispatchBudget::with_device_bytes(
+                &BudgetPolicy::new(ResourceMode::Yolo, unmeasured),
+                MemoryPool::Accelerator,
+                8 << 30,
+            )
+            .ceiling(),
+            8 << 30
+        );
+        // A tiny measured accelerator aggregate (`accelerator_total == 1`, where
+        // Standard ceiling is `1 / 2 == 0`) must NOT be treated as unmeasured.
+        let tiny_measured = MemoryCapacity::new(32 << 30, 24 << 30, 1, 1, false);
+        assert_eq!(
+            DispatchBudget::with_device_bytes(
+                &BudgetPolicy::new(ResourceMode::Standard, tiny_measured),
+                MemoryPool::Accelerator,
+                8 << 30,
+            )
+            .ceiling(),
+            0
         );
     }
 
@@ -3680,46 +4062,258 @@ mod tests {
         assert_eq!(direct_ml, cfg!(windows));
     }
 
+    /// Reference software implementation of 2× normalized resampling used by
+    /// unit tests to simulate honest vs proxy/corrupt device kernels.
+    fn simulated_device_resample(
+        kernel: KernelKind,
+        pixels: &[f32],
+        width: usize,
+        height: usize,
+        scale: usize,
+    ) -> Vec<f32> {
+        let out_w = width * scale;
+        let out_h = height * scale;
+        let mut out = vec![0.0f32; out_w * out_h];
+        for dy in 0..out_h {
+            let sy = (dy as f64 + 0.5) / scale as f64 - 0.5;
+            let ytaps = kernel_taps(kernel, sy);
+            for dx in 0..out_w {
+                let sx = (dx as f64 + 0.5) / scale as f64 - 0.5;
+                let xtaps = kernel_taps(kernel, sx);
+                let mut acc = 0.0f64;
+                for yt in &ytaps {
+                    let y = yt.at.clamp(0, height as i64 - 1) as usize;
+                    let mut row = 0.0f64;
+                    for xt in &xtaps {
+                        let x = xt.at.clamp(0, width as i64 - 1) as usize;
+                        row += xt.weight * f64::from(pixels[y * width + x]);
+                    }
+                    acc += yt.weight * row;
+                }
+                out[dy * out_w + dx] = acc as f32;
+            }
+        }
+        out
+    }
+
     #[test]
     fn a_measured_capability_lowers_the_job_onto_the_device() {
-        // Windows carries DirectML for the GPU, so the first eligible
-        // accelerator engine is the platform's graphics-compute engine.
         let graphics = if cfg!(windows) {
             Engine::DirectMl
         } else {
             Engine::Vulkan
         };
-        let capabilities =
-            capability_scan(&[os_accelerator(OsKind::Gpu, 0, (256, 256, 1), 8u64 << 30)]);
-        let graph =
-            ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 64, 64).unwrap()])
+        let accelerators = [os_accelerator(OsKind::Gpu, 0, (256, 256, 1), 8u64 << 30)];
+        let capabilities = capability_scan(&accelerators);
+        let policy = standard_policy();
+        let source = ramp_gray8(8, 8);
+        let target = FrameSpec::new(FrameFormat::Gray8, 16, 16).unwrap();
+        let tile = TileShape::new(8, 8).unwrap();
+        for kernel in [
+            KernelKind::Nearest,
+            KernelKind::Bilinear,
+            KernelKind::Bicubic,
+            KernelKind::Lanczos3,
+        ] {
+            let graph = ComputeGraph::new(vec![GraphStage::new(kernel, 16, 16).unwrap()]).unwrap();
+            let dispatches: Vec<_> = TileRect::grid(16, 16, tile)
+                .into_iter()
+                .enumerate()
+                .map(|(idx, rect)| {
+                    KernelDispatch::new(
+                        idx as u64,
+                        kernel,
+                        SlotRef { slot: 0, generation: 0 },
+                        SlotRef { slot: 1, generation: 0 },
+                        rect,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            let reference = ReferenceExecutor::new(1)
+                .execute(&source, &dispatches, &target)
                 .unwrap();
-        let tile = TileShape::new(64, 64).unwrap();
 
-        let mut calls: Vec<(Engine, usize)> = Vec::new();
-        let execution = execute_bound(
+            let mut calls: Vec<(Engine, KernelKind)> = Vec::new();
+            let execution = execute_bound(
+                &capabilities,
+                &accelerators,
+                &policy,
+                &graph,
+                tile,
+                &source,
+                &target,
+                &reference,
+                |engine, k, pixels, w, h, scale| {
+                    // Verify input is normalized to [0.0, 1.0], never raw 0..255.
+                    assert!(pixels.iter().all(|&p| (0.0..=1.0).contains(&p)));
+                    calls.push((engine, k));
+                    let out = simulated_device_resample(k, pixels, w, h, scale);
+                    // Simulate NPU/DirectML [0.0, 1.0] clamping to prove normalized values survive.
+                    let clamped = out.into_iter().map(|v| v.clamp(0.0, 1.0)).collect();
+                    Ok((clamped, format!("SimulatedBackend ({})", engine.label())))
+                },
+            );
+            assert_eq!(execution["engine"], graphics.label());
+            assert_eq!(
+                execution["backend"],
+                format!("SimulatedBackend ({})", graphics.label())
+            );
+            assert_eq!(execution["kernel"], kernel.label());
+            assert_eq!(execution["executed"], true);
+            assert_eq!(execution["verified"], true);
+            assert_eq!(execution["tiles_executed"], 4);
+            assert_eq!(execution["device_samples"], 256);
+            assert_eq!(execution["device_budget_bytes"], 4u64 << 30);
+            assert!(execution["max_abs_diff"].as_u64().unwrap() <= 1);
+            assert_eq!(calls.len(), 4);
+            assert!(calls.iter().all(|&(e, k)| e == graphics && k == kernel));
+            assert!(execution["bound"]
+                .as_str()
+                .unwrap()
+                .starts_with(graphics.label()));
+        }
+    }
+
+    #[test]
+    fn execute_bound_rejects_wrong_kernel_proxy_and_corrupted_output() {
+        let accelerators = [os_accelerator(OsKind::Gpu, 0, (256, 256, 1), 8u64 << 30)];
+        let capabilities = capability_scan(&accelerators);
+        let policy = standard_policy();
+        // High-contrast checkerboard where Bicubic/constant differs sharply from Nearest.
+        let samples: Vec<u8> = (0..64)
+            .map(|i| if ((i / 8) + (i % 8)) % 2 == 0 { 0 } else { 255 })
+            .collect();
+        let source = Frame::gray8(8, 8, samples).unwrap();
+        let target = FrameSpec::new(FrameFormat::Gray8, 16, 16).unwrap();
+        let tile = TileShape::new(16, 16).unwrap();
+        let graph =
+            ComputeGraph::new(vec![GraphStage::new(KernelKind::Nearest, 16, 16).unwrap()]).unwrap();
+        let dispatches = vec![KernelDispatch::new(
+            0,
+            KernelKind::Nearest,
+            SlotRef { slot: 0, generation: 0 },
+            SlotRef { slot: 1, generation: 0 },
+            TileRect { x: 0, y: 0, width: 16, height: 16 },
+        )
+        .unwrap()];
+        let reference = ReferenceExecutor::new(1)
+            .execute(&source, &dispatches, &target)
+            .unwrap();
+
+        // Proxy device ignores requested Nearest kernel and runs Bicubic instead.
+        let proxy_exec = execute_bound(
             &capabilities,
+            &accelerators,
+            &policy,
             &graph,
             tile,
-            &[7u8; 16],
-            4,
-            4,
-            2,
-            |engine, pixels, _width, _height, _scale| {
-                calls.push((engine, pixels.len()));
-                Ok(vec![0.5f32; 64])
+            &source,
+            &target,
+            &reference,
+            |_engine, _k, pixels, w, h, scale| {
+                let wrong = simulated_device_resample(KernelKind::Bicubic, pixels, w, h, scale);
+                Ok((wrong, "CUDA (Proxy)".into()))
             },
         );
-        assert_eq!(execution["engine"], graphics.label());
+        assert_eq!(proxy_exec["executed"], false);
+        assert_eq!(proxy_exec["engine"], "CPU");
+        assert!(
+            proxy_exec["error"]
+                .as_str()
+                .unwrap()
+                .contains("numerical verification"),
+            "{proxy_exec}"
+        );
+    }
+
+    #[test]
+    fn execute_bound_fails_over_from_unmeasured_npu_and_overbudget_engine() {
+        let graphics = if cfg!(windows) {
+            Engine::DirectMl
+        } else {
+            Engine::Vulkan
+        };
+        // Unmeasured NPU (vector_bytes == 0) alongside a measured GPU:
+        // execute_bound must skip the unmeasured NPU and execute on the GPU.
+        let accelerators = [
+            os_accelerator(OsKind::Npu, 0, (0, 0, 0), 0),
+            os_accelerator(OsKind::Gpu, 0, (256, 256, 1), 8u64 << 30),
+        ];
+        let capabilities = capability_scan(&accelerators);
+        let policy = standard_policy();
+        let source = ramp_gray8(8, 8);
+        let target = FrameSpec::new(FrameFormat::Gray8, 16, 16).unwrap();
+        let tile = TileShape::new(16, 16).unwrap();
+        let graph =
+            ComputeGraph::new(vec![GraphStage::new(KernelKind::Bilinear, 16, 16).unwrap()])
+                .unwrap();
+        let dispatches = vec![KernelDispatch::new(
+            0,
+            KernelKind::Bilinear,
+            SlotRef { slot: 0, generation: 0 },
+            SlotRef { slot: 1, generation: 0 },
+            TileRect { x: 0, y: 0, width: 16, height: 16 },
+        )
+        .unwrap()];
+        let reference = ReferenceExecutor::new(1)
+            .execute(&source, &dispatches, &target)
+            .unwrap();
+
+        let execution = execute_bound(
+            &capabilities,
+            &accelerators,
+            &policy,
+            &graph,
+            tile,
+            &source,
+            &target,
+            &reference,
+            |engine, k, pixels, w, h, scale| {
+                assert_eq!(engine, graphics);
+                Ok((
+                    simulated_device_resample(k, pixels, w, h, scale),
+                    "CUDA (RTX)".into(),
+                ))
+            },
+        );
         assert_eq!(execution["executed"], true);
-        assert_eq!(execution["device_samples"], 64);
-        // The device executed the bound job over the job's source samples.
-        assert_eq!(calls, vec![(graphics, 16)]);
-        // The binding the device runs under is reported.
-        assert!(execution["bound"]
-            .as_str()
-            .unwrap()
-            .starts_with(graphics.label()));
+        assert_eq!(execution["verified"], true);
+        assert_eq!(execution["engine"], graphics.label());
+        assert_eq!(execution["backend"], "CUDA (RTX)");
+        let attempts = execution["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0]["engine"], Engine::HexagonNpu.label());
+        assert_eq!(attempts[0]["bound"], false);
+
+        // Over-budget GPU under Standard mode (device_bytes = 256 B -> 128 B
+        // ceiling, smaller than tile VRAM requirement): refuses cleanly without
+        // invoking the device and falls back to CPU reference.
+        let tiny_accels = [os_accelerator(OsKind::Gpu, 0, (256, 256, 1), 256)];
+        let tiny_caps = capability_scan(&tiny_accels);
+        let mut called = 0usize;
+        let refused = execute_bound(
+            &tiny_caps,
+            &tiny_accels,
+            &policy,
+            &graph,
+            tile,
+            &source,
+            &target,
+            &reference,
+            |_e, _k, _p, _w, _h, _s| {
+                called += 1;
+                Ok((Vec::new(), "never".into()))
+            },
+        );
+        assert_eq!(called, 0);
+        assert_eq!(refused["executed"], false);
+        assert_eq!(refused["engine"], "CPU");
+        assert!(
+            refused["error"].as_str().unwrap().contains("ceiling")
+                || refused["error"].as_str().unwrap().contains("budget"),
+            "{refused}"
+        );
     }
 
     #[test]
@@ -3729,58 +4323,90 @@ mod tests {
         } else {
             Engine::Vulkan
         };
-        let capabilities = capability_scan(&[os_accelerator(OsKind::Gpu, 0, (0, 0, 0), 0)]);
+        let accelerators = [os_accelerator(OsKind::Gpu, 0, (0, 0, 0), 0)];
+        let capabilities = capability_scan(&accelerators);
+        let policy = standard_policy();
+        let source = ramp_gray8(4, 4);
+        let target = FrameSpec::new(FrameFormat::Gray8, 8, 8).unwrap();
         let graph =
-            ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 64, 64).unwrap()])
-                .unwrap();
-        let tile = TileShape::new(64, 64).unwrap();
+            ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 8, 8).unwrap()]).unwrap();
+        let tile = TileShape::new(8, 8).unwrap();
+        let dispatches = vec![KernelDispatch::new(
+            0,
+            KernelKind::Bicubic,
+            SlotRef { slot: 0, generation: 0 },
+            SlotRef { slot: 1, generation: 0 },
+            TileRect { x: 0, y: 0, width: 8, height: 8 },
+        )
+        .unwrap()];
+        let reference = ReferenceExecutor::new(1)
+            .execute(&source, &dispatches, &target)
+            .unwrap();
 
         let mut calls = 0;
         let execution = execute_bound(
             &capabilities,
+            &accelerators,
+            &policy,
             &graph,
             tile,
-            &[7u8; 16],
-            4,
-            4,
-            2,
-            |_engine, _pixels, _width, _height, _scale| {
+            &source,
+            &target,
+            &reference,
+            |_engine, _k, _pixels, _width, _height, _scale| {
                 calls += 1;
-                Ok(Vec::new())
+                Ok((Vec::new(), "never".into()))
             },
         );
         // The refused binding names its error and the device never runs.
         assert_eq!(calls, 0);
-        assert_eq!(execution["engine"], graphics.label());
+        assert_eq!(execution["engine"], "CPU");
         assert_eq!(execution["bound"], false);
         assert_eq!(execution["executed"], false);
-        assert_eq!(
-            execution["error"],
-            format!("the {} workgroup limits were never measured", graphics.label())
-        );
+        assert!(execution["error"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("workgroup limits were never measured")));
+        let attempts = execution["attempts"].as_array().unwrap();
+        assert!(attempts.iter().any(|a| a["engine"] == graphics.label()));
     }
 
     #[test]
     fn a_machine_without_an_accelerator_stays_on_the_cpu_reference() {
         let capabilities = capability_scan(&[]);
+        let policy = standard_policy();
+        let source = ramp_gray8(4, 4);
+        let target = FrameSpec::new(FrameFormat::Gray8, 8, 8).unwrap();
         let graph =
-            ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 64, 64).unwrap()])
-                .unwrap();
-        let tile = TileShape::new(64, 64).unwrap();
+            ComputeGraph::new(vec![GraphStage::new(KernelKind::Bicubic, 8, 8).unwrap()]).unwrap();
+        let tile = TileShape::new(8, 8).unwrap();
+        let dispatches = vec![KernelDispatch::new(
+            0,
+            KernelKind::Bicubic,
+            SlotRef { slot: 0, generation: 0 },
+            SlotRef { slot: 1, generation: 0 },
+            TileRect { x: 0, y: 0, width: 8, height: 8 },
+        )
+        .unwrap()];
+        let reference = ReferenceExecutor::new(1)
+            .execute(&source, &dispatches, &target)
+            .unwrap();
 
         let execution = execute_bound(
             &capabilities,
+            &[],
+            &policy,
             &graph,
             tile,
-            &[7u8; 16],
-            4,
-            4,
-            2,
-            |_engine, _pixels, _width, _height, _scale| Ok(Vec::new()),
+            &source,
+            &target,
+            &reference,
+            |_engine, _k, _pixels, _width, _height, _scale| Ok((Vec::new(), "never".into())),
         );
         assert_eq!(execution["engine"], "CPU");
         assert_eq!(execution["bound"], false);
         assert_eq!(execution["executed"], false);
+        assert_eq!(execution["verified"], true);
     }
 
     // -----------------------------------------------------------------------

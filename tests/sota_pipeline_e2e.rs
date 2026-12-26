@@ -3901,6 +3901,7 @@ fn os_accelerator(kind: Kind, preference: ComputePreference, compute: bool, devi
         vendor_id: 0,
         device_id: 0,
         device_bytes,
+        available_bytes: 0,
         shared_bytes: 0,
         vector_bytes: 0,
         workgroup: (0, 0, 0),

@@ -2663,7 +2663,7 @@ fn source_profile(source: &Path) -> R<crate::media_pipeline::profile::Profile> {
 /// scheduling (enabled by default unless user explicitly chose `"cpu"`) and
 /// R16 Standard/Performance/YOLO memory budgets.
 fn active_restore_topology() -> ComputeTopology {
-    let shared = crate::memory_budget::shared_policy();
+    let shared = crate::memory_budget::shared_system_policy();
     let policy = match shared.mode {
         crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
         crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
