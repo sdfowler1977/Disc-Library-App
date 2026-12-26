@@ -773,7 +773,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                             / output.channels as f64
                     })
                     .collect();
-                crate::dazzle_studio_mixer_widgets::gated_loudness_lufs(&mono, output.sample_rate)
+                crate::studio_mixer_widgets::gated_loudness_lufs(&mono, output.sample_rate)
             } else {
                 report.output_loudness.integrated_lufs
             };

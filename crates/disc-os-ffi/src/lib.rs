@@ -30,3 +30,14 @@ pub mod media_linux;
 pub mod vulkan_video;
 #[cfg(windows)]
 pub mod capture_win;
+
+/// Canonical Windows kernel32 handle-close declaration shared across all
+/// Windows FFI modules in this crate so `CloseHandle` has a single extern
+/// signature everywhere.
+#[cfg(windows)]
+pub(crate) mod win_kernel {
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub(crate) fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+}

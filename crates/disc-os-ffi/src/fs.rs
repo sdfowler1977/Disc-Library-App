@@ -300,8 +300,8 @@ pub fn bind_child_to_parent_job(pid: u32) {
         ) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
         fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
     }
+    use crate::win_kernel::CloseHandle;
 
     static JOB_HANDLE: OnceLock<usize> = OnceLock::new();
     let job = *JOB_HANDLE.get_or_init(|| {
@@ -376,8 +376,8 @@ pub fn terminate_stale_worker_pid(pid: u32) {
         ) -> i32;
         fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
         fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
     }
+    use crate::win_kernel::CloseHandle;
     // PROCESS_TERMINATE (0x0001) | SYNCHRONIZE (0x0010_0000) | PROCESS_QUERY_LIMITED_INFORMATION (0x1000)
     let handle = unsafe { OpenProcess(0x0010_1001, 0, pid) };
     if handle.is_null() {

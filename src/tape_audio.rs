@@ -274,6 +274,10 @@ pub fn de_click(samples: &mut [f64], threshold: f64, window: usize, max_run: usi
         while end < n && flagged[end] {
             end += 1;
         }
+        if end - index > max_run {
+            index = end;
+            continue;
+        }
         // Rebuild the run between the clean samples on either side of it.
         let (anchor_left, anchor_right) = if index > 0 && end < n {
             (index - 1, end)
@@ -646,7 +650,9 @@ fn correlate_hum(samples: &[f64], sample_rate: f64, hertz: f64) -> f64 {
 /// whose zeros sit on the unit circle at the notch frequency, so the steady
 /// state at the notch frequency is exactly zero, and whose poles sit just
 /// inside it. The pole radius follows from `bandwidth_hz`: a narrow notch
-/// needs a radius close to one.
+/// needs a radius close to one. Every section runs zero-phase, forward and
+/// then backward over a periodic extension of the signal, so the removal
+/// leaves no start-up transient behind in the notched output.
 pub fn notch_hum(
     samples: &mut [f64],
     sample_rate: f64,
@@ -675,22 +681,102 @@ pub fn notch_hum(
     applied
 }
 
-/// One second-order notch at `hertz` with the pole radius `radius`, in
-/// direct form II transposed, which keeps its state to two numbers.
+/// One second-order notch at `hertz` with the pole radius `radius`, run
+/// zero-phase for every non-empty length (including short tracks of fewer than
+/// eight samples): the section is filtered forward and then backward, which
+/// squares its magnitude response and leaves the programme phase untouched.
+///
+/// Tracks covering at least one full notch period are wrapped at the notch
+/// period on both sides so a mains hum sinusoid and its harmonics stay
+/// phase-continuous across the boundaries. Shorter tracks (including
+/// single-sample and sub-period inputs) are extended with half-sample
+/// symmetric reflection so both boundaries stay continuous and exact
+/// time-reversal symmetry (zero phase) holds without distorting the first
+/// sample. Each pass starts from the section's DC steady state for the first
+/// padded sample so constant signals carry zero start-up transient.
 fn apply_notch(samples: &mut [f64], hertz: f64, sample_rate: f64, radius: f64) {
+    let n = samples.len();
+    if n == 0 {
+        return;
+    }
     let omega = TWO_PI * hertz / sample_rate;
     let cos = omega.cos();
-    let b0 = 1.0;
     let b1 = -2.0 * cos;
-    let b2 = 1.0;
     let a1 = -2.0 * radius * cos;
     let a2 = radius * radius;
-    let (mut s1, mut s2) = (0.0, 0.0);
+
+    let period_raw = ((sample_rate / hertz).round() as usize).max(2);
+    let pad = ((sample_rate * 0.45) as usize).clamp(32, 32_768);
+    let total = n + 2 * pad;
+    let mut buf = vec![0.0f64; total];
+    if n >= period_raw {
+        let period = period_raw;
+        for i in 0..pad {
+            buf[pad - 1 - i] = samples[(period - 1 - (i % period)).min(n - 1)];
+            buf[pad + n + i] = samples[(n - period + (i % period)).min(n - 1)];
+        }
+    } else {
+        // Half-sample symmetric reflection around both endpoints keeps every
+        // short track continuous at the boundaries and strictly zero-phase
+        // under forward-backward filtering, down to n == 1.
+        let mirror_period = 2 * n;
+        for i in 0..pad {
+            let m = i % mirror_period;
+            let left_idx = if m < n { m } else { mirror_period - 1 - m };
+            let right_idx = if m < n { n - 1 - m } else { m - n };
+            buf[pad - 1 - i] = samples[left_idx];
+            buf[pad + n + i] = samples[right_idx];
+        }
+    }
+    buf[pad..pad + n].copy_from_slice(samples);
+    if n >= period_raw {
+        notch_section(&mut buf, b1, a1, a2);
+        buf.reverse();
+        notch_section(&mut buf, b1, a1, a2);
+        buf.reverse();
+        samples.copy_from_slice(&buf[pad..pad + n]);
+    } else {
+        // Combining forward-then-backward and backward-then-forward over the
+        // mirrored short-track buffer makes the response strictly symmetric
+        // (zero-phase to machine precision) even when the pole radius decays
+        // slowly relative to the pad length.
+        let mut fb = buf.clone();
+        notch_section(&mut fb, b1, a1, a2);
+        fb.reverse();
+        notch_section(&mut fb, b1, a1, a2);
+        fb.reverse();
+
+        let mut bf = buf;
+        bf.reverse();
+        notch_section(&mut bf, b1, a1, a2);
+        bf.reverse();
+        notch_section(&mut bf, b1, a1, a2);
+
+        for i in 0..n {
+            samples[i] = 0.5 * (fb[pad + i] + bf[pad + i]);
+        }
+    }
+}
+
+/// One forward pass of the notch section in direct form II transposed, which
+/// keeps its state to two numbers. The numerator is the fixed unit-circle zero
+/// pair of the notch, so only the feedback coefficients vary. State starts at
+/// the exact DC steady state for `samples[0]` so constant signals incur zero
+/// start-up transient.
+fn notch_section(samples: &mut [f64], b1: f64, a1: f64, a2: f64) {
+    let denom = 1.0 + a1 + a2;
+    let (mut s1, mut s2) = if !samples.is_empty() && denom.abs() > 1e-12 {
+        let x0 = samples[0];
+        let y_ss = ((2.0 + b1) / denom) * x0;
+        (y_ss - x0, x0 - a2 * y_ss)
+    } else {
+        (0.0, 0.0)
+    };
     for sample in samples.iter_mut() {
         let input = *sample;
-        let output = b0 * input + s1;
+        let output = input + s1;
         s1 = b1 * input + s2 - a1 * output;
-        s2 = b2 * input - a2 * output;
+        s2 = input - a2 * output;
         *sample = output;
     }
 }
@@ -1197,6 +1283,20 @@ mod tests {
                 "Sample {i} of the burst moved"
             );
         }
+        // A 7-sample burst inside a window of 8 still stands above the local
+        // median on every sample, so `max_run = 6` must explicitly preserve it.
+        let mut short_burst = vec![0.05; 256];
+        for i in 100..107 {
+            short_burst[i] = 0.8;
+        }
+        let clicks_short = de_click(&mut short_burst, 0.35, 8, 6);
+        assert_eq!(clicks_short, 0, "A 7-sample run exceeds max_run=6 and must stay untouched");
+        for i in 100..107 {
+            assert!(
+                (short_burst[i] - 0.8).abs() < 1e-12,
+                "Sample {i} of the 7-sample burst moved"
+            );
+        }
     }
 
     #[test]
@@ -1522,6 +1622,75 @@ mod tests {
             0,
             "An empty track notches nothing"
         );
+    }
+
+    #[test]
+    fn hum_notch_short_tracks_stay_zero_phase_and_preserve_first_sample() {
+        let rate = 48_000.0;
+        // Constant DC tracks of lengths 1..=7 must never double samples[0]
+        // and must stay uniform across all samples.
+        for len in 1..=7 {
+            let mut dc = vec![0.5; len];
+            let applied = notch_hum(&mut dc, rate, 60.0, 2.0, 1);
+            assert_eq!(applied, 1);
+            for (idx, &v) in dc.iter().enumerate() {
+                assert!(
+                    (v - 0.5).abs() < 0.01,
+                    "len={len} sample[{idx}] distorted from 0.5 to {v}"
+                );
+                assert!(
+                    (v - dc[0]).abs() < 1e-12,
+                    "len={len} constant input broke uniformity at [{idx}]: {v} vs {}",
+                    dc[0]
+                );
+            }
+        }
+
+        // Symmetric short impulse must remain strictly symmetric (zero-phase).
+        let mut impulse = vec![0.0, 0.25, 1.0, 0.25, 0.0];
+        notch_hum(&mut impulse, rate, 60.0, 4.0, 2);
+        assert!(
+            (impulse[0] - impulse[4]).abs() < 1e-9 && (impulse[1] - impulse[3]).abs() < 1e-9,
+            "short-track notch broke zero-phase symmetry: {impulse:?}"
+        );
+        assert!(
+            (impulse[2] - 1.0).abs() < 0.02,
+            "short-track center peak distorted: {impulse:?}"
+        );
+
+        // Asymmetric short track must satisfy time-reversal invariance
+        // (zero-phase: notch(rev(x)) == rev(notch(x))) and must not double x[0].
+        let orig = vec![0.75, -0.2, 0.4, -0.6, 0.15, 0.3];
+        let mut forward = orig.clone();
+        notch_hum(&mut forward, rate, 60.0, 4.0, 2);
+        assert!(
+            (forward[0] - orig[0]).abs() < 0.05,
+            "first sample was altered/doubled: {} -> {}",
+            orig[0],
+            forward[0]
+        );
+        let mut reversed: Vec<f64> = orig.iter().copied().rev().collect();
+        notch_hum(&mut reversed, rate, 60.0, 4.0, 2);
+        reversed.reverse();
+        for i in 0..orig.len() {
+            assert!(
+                (forward[i] - reversed[i]).abs() < 1e-5,
+                "short-track notch is not zero-phase at sample {i}: {} vs {}",
+                forward[i],
+                reversed[i]
+            );
+        }
+
+        // Short track carrying a full Nyquist cycle (period == 2 <= 4) still
+        // attenuates the notch frequency cleanly.
+        let mut nyquist = vec![1.0, -1.0, 1.0, -1.0];
+        notch_hum(&mut nyquist, 1_000.0, 500.0, 20.0, 1);
+        for (i, &v) in nyquist.iter().enumerate() {
+            assert!(
+                v.abs() < 0.05,
+                "short Nyquist hum sample {i} not attenuated: {v}"
+            );
+        }
     }
 
     // ------------------------------------------------------------ hiss

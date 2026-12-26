@@ -3033,7 +3033,7 @@ fn rate_control_mode_from_choice(
         RateControlChoice::Cqp => RateControlMode::Cqp {
             qp: options.qp.unwrap_or(18),
         },
-        RateControlChoice::Crf => RateControlMode::Crf {
+        RateControlChoice::Crf => RateControlMode::CrfTenths {
             crf_tenths: options.crf_tenths.unwrap_or(180),
         },
         RateControlChoice::Lossless => RateControlMode::Lossless,
@@ -3074,7 +3074,7 @@ fn build_h264_config(
             if cfg.max_bitrate_kbps.is_some() {
                 cfg.qp_max = 51;
             }
-            RateControlMode::Crf {
+            RateControlMode::CrfTenths {
                 crf_tenths: options.crf_tenths.unwrap_or(180),
             }
         }

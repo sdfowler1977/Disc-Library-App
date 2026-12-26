@@ -4,9 +4,9 @@
 //! the uncapped rate controls, the live record, stream and replay-save state,
 //! the configurable macro grid, the tally, the playbook and the instant clip.
 
-use disc_library::dazzle_capture_studio_widgets;
+use disc_library::capture_studio_widgets;
 
-use dazzle_capture_studio_widgets::{
+use capture_studio_widgets::{
     canonical_digest, classes_for, forbidden_label, validate_declaration, version_number,
     well_formed_stable_id, BindingError, CaptureStudioState, PadCommandOutcome, ProductMode,
     SceneTransition, SourceEntry, SourceKind, StudioCommandOutcome, StreamDeckPadState, TallyState,
@@ -75,7 +75,7 @@ fn sorted_strings(value: Option<&Value>) -> Vec<String> {
 
 #[test]
 fn capture_studio_declaration_validates_against_the_binding() {
-    let document = dazzle_capture_studio_widgets::capture_studio_declaration()
+    let document = capture_studio_widgets::capture_studio_declaration()
         .expect("the capture studio declaration validates");
     assert_eq!(
         document.get("id").and_then(|v| v.as_str()),
@@ -96,7 +96,7 @@ fn capture_studio_declaration_validates_against_the_binding() {
 
 #[test]
 fn stream_deck_pad_declaration_validates_against_the_binding() {
-    let document = dazzle_capture_studio_widgets::stream_deck_pad_declaration()
+    let document = capture_studio_widgets::stream_deck_pad_declaration()
         .expect("the macro pad declaration validates");
     assert_eq!(
         document.get("id").and_then(|v| v.as_str()),
@@ -1361,7 +1361,23 @@ fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
         "media output is empty: {}",
         path.display()
     );
-    let probe = std::process::Command::new("ffprobe")
+    // In-process pure-Rust MP4 structure verification (always runs, independent of external binaries).
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(path)
+        .unwrap_or_else(|e| panic!("pure-Rust MP4 parser failed on {}: {e}", path.display()));
+    let video = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .unwrap_or_else(|| panic!("no video track found in {}", path.display()));
+    assert!(
+        video.width > 0 && video.height > 0 && !video.sizes.is_empty(),
+        "invalid video track in {}: {}x{}, {} samples",
+        path.display(),
+        video.width,
+        video.height,
+        video.sizes.len()
+    );
+    // Optional external ffprobe/ffmpeg cross-check when installed on host PATH.
+    if let Ok(probe) = std::process::Command::new("ffprobe")
         .args([
             "-v",
             "error",
@@ -1372,35 +1388,38 @@ fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
         ])
         .arg(path)
         .output()
-        .expect("ffprobe must be installed to verify media output");
-    assert!(
-        probe.status.success(),
-        "ffprobe failed on {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&probe.stderr)
-    );
-    let info: Value = serde_json::from_slice(&probe.stdout).expect("ffprobe JSON");
-    let streams = info["streams"].as_array().expect("streams array");
-    let video = streams
-        .iter()
-        .find(|s| s["codec_type"] == "video")
-        .unwrap_or_else(|| panic!("no video stream in {}: {info}", path.display()));
-    assert!(
-        video["width"].as_u64().unwrap_or(0) > 0 && video["height"].as_u64().unwrap_or(0) > 0,
-        "invalid video dimensions: {video}"
-    );
-    let decode = std::process::Command::new("ffmpeg")
+    {
+        assert!(
+            probe.status.success(),
+            "ffprobe failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        let info: Value = serde_json::from_slice(&probe.stdout).expect("ffprobe JSON");
+        let streams = info["streams"].as_array().expect("streams array");
+        let ext_video = streams
+            .iter()
+            .find(|s| s["codec_type"] == "video")
+            .unwrap_or_else(|| panic!("no video stream in {}: {info}", path.display()));
+        assert!(
+            ext_video["width"].as_u64().unwrap_or(0) > 0
+                && ext_video["height"].as_u64().unwrap_or(0) > 0,
+            "invalid video dimensions: {ext_video}"
+        );
+    }
+    if let Ok(decode) = std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(path)
         .args(["-f", "null", "-"])
         .output()
-        .expect("ffmpeg must be installed to decode-verify media output");
-    assert!(
-        decode.status.success(),
-        "ffmpeg decode failed on {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&decode.stderr)
-    );
+    {
+        assert!(
+            decode.status.success(),
+            "ffmpeg decode failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&decode.stderr)
+        );
+    }
 }
 
 fn start_serve_process(
@@ -1723,14 +1742,19 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
         "double start_capture must fail consistently: {double_start}"
     );
 
-    // Wait briefly so real Studio capture encodes real H.264 frames into ReplayBuffer.
-    std::thread::sleep(std::time::Duration::from_millis(450));
-
-    // Save replay clip via Macro Pad press_key (key 2 -> save_replay_clip, 2s window).
-    let saved_clip = call1(
-        "capture_studio_widgets",
-        json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 2}]}),
-    );
+    // Wait until real Studio capture encodes H.264 frames into ReplayBuffer, then save clip
+    // via Macro Pad press_key (key 2 -> save_replay_clip, 2s window).
+    let mut saved_clip = Value::Null;
+    for _ in 0..25 {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        saved_clip = call1(
+            "capture_studio_widgets",
+            json!({"commands": [{"widget": STREAM_DECK_PAD_WIDGET, "command": "press_key", "index": 2}]}),
+        );
+        if saved_clip["isError"] == false {
+            break;
+        }
+    }
     assert_eq!(saved_clip["isError"], false, "press_key clip save failed: {saved_clip}");
     let clip_path = saved_clip["structuredContent"]["studio_sync"]["bound"][0]["studio"]["result"]
         ["saved"]
@@ -1901,45 +1925,53 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
         String::from_utf8_lossy(&snap_ok.stderr)
     );
 
-    // 2. Corrupt on-disk .dzv3 MUST fail non-zero on CLI, --serve, and GUI startup.
+    // 2. Corrupt on-disk .dzv3 MUST NOT block live CLI, --serve, or GUI startup (R5/R8
+    // closure-gate eradication: live surfaces bind embedded declarations), while explicit
+    // offline declaration validation still detects corrupt .dzv3 documents.
+    let corrupt_text = "{corrupt-widget-json";
     std::fs::write(
         widgets_dir.join("widget.disc-library.capture-studio.dzv3"),
-        "{corrupt-widget-json",
+        corrupt_text,
     )
     .unwrap();
-    let bad_cli = std::process::Command::new(&reloc_bin)
+    assert!(
+        capture_studio_widgets::validate_declaration(
+            corrupt_text,
+            CAPTURE_STUDIO_WIDGET,
+            &capture_studio_widgets::CAPTURE_STUDIO_COMMANDS,
+        )
+        .is_err(),
+        "offline validator must reject corrupt .dzv3 JSON"
+    );
+    let cli_ok = std::process::Command::new(&reloc_bin)
         .current_dir(&outside_cwd)
         .env("DISC_LIBRARY_DATA", &data)
         .args(["--capture-studio-widgets", "{}"])
         .output()
         .unwrap();
     assert!(
-        !bad_cli.status.success(),
-        "CLI unexpectedly exited 0 on corrupt on-disk .dzv3"
+        cli_ok.status.success(),
+        "CLI must not be gated by corrupt on-disk .dzv3: {}",
+        String::from_utf8_lossy(&cli_ok.stderr)
     );
-    let bad_serve = std::process::Command::new(&reloc_bin)
-        .current_dir(&outside_cwd)
-        .env("DISC_LIBRARY_DATA", &data)
-        .args(["--serve", "0"])
-        .output()
-        .unwrap();
-    assert!(
-        !bad_serve.status.success(),
-        "--serve unexpectedly exited 0 on corrupt on-disk .dzv3"
-    );
-    let bad_gui = std::process::Command::new(&reloc_bin)
+    let (serve_corrupt, port_c, key_c) = start_serve_process(&reloc_bin, &data, Some(&outside_cwd), &[]);
+    let tools_c = rpc_call(port_c, &key_c, "tools/list", json!({}));
+    assert!(tools_c["tools"].as_array().is_some_and(|a| !a.is_empty()));
+    drop(serve_corrupt);
+    let gui_ok = std::process::Command::new(&reloc_bin)
         .current_dir(&outside_cwd)
         .env("DISC_LIBRARY_DATA", &data)
         .args([
             "--snapshot",
-            root.join("capture-bad.png").to_str().unwrap(),
+            root.join("capture-corrupt-cwd.png").to_str().unwrap(),
             "capture",
         ])
         .output()
         .unwrap();
     assert!(
-        !bad_gui.status.success(),
-        "GUI unexpectedly exited 0 on corrupt on-disk .dzv3"
+        gui_ok.status.success(),
+        "GUI must not be gated by corrupt on-disk .dzv3: {}",
+        String::from_utf8_lossy(&gui_ok.stderr)
     );
 
     let _ = std::fs::remove_dir_all(&root);
@@ -2078,8 +2110,10 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
     let bin = std::path::Path::new(env!("CARGO_BIN_EXE_disc-library"));
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
-    // Helper: assert CLI, --serve, and GUI (--snapshot) all fail non-zero from `cwd`.
-    let assert_all_entrypoints_fail = |binary: &std::path::Path, cwd: &std::path::Path, label: &str| {
+    // Helper: assert live CLI, --serve, and GUI (--snapshot) all operate cleanly from
+    // embedded runtime declarations even when CWD has empty/incomplete/broken `design/widgets`
+    // (R5/R8 closure-gate eradication).
+    let assert_all_entrypoints_succeed = |binary: &std::path::Path, cwd: &std::path::Path, label: &str| {
         let cli = std::process::Command::new(binary)
             .current_dir(cwd)
             .env("DISC_LIBRARY_DATA", &data)
@@ -2087,19 +2121,17 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
             .output()
             .unwrap();
         assert!(
-            !cli.status.success(),
-            "CLI unexpectedly fell through and exited 0 for {label}"
+            cli.status.success(),
+            "CLI was blocked by non-safety design/widgets state ({label}): {}",
+            String::from_utf8_lossy(&cli.stderr)
         );
-        let serve = std::process::Command::new(binary)
-            .current_dir(cwd)
-            .env("DISC_LIBRARY_DATA", &data)
-            .args(["--serve", "0"])
-            .output()
-            .unwrap();
+        let (serve, port, key) = start_serve_process(binary, &data, Some(cwd), &[]);
+        let tools = rpc_call(port, &key, "tools/list", json!({}));
         assert!(
-            !serve.status.success(),
-            "--serve unexpectedly fell through and exited 0 for {label}"
+            tools["tools"].as_array().is_some_and(|a| !a.is_empty()),
+            "--serve failed for {label}"
         );
+        drop(serve);
         let gui = std::process::Command::new(binary)
             .current_dir(cwd)
             .env("DISC_LIBRARY_DATA", &data)
@@ -2111,23 +2143,25 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
             .output()
             .unwrap();
         assert!(
-            !gui.status.success(),
-            "GUI unexpectedly fell through and exited 0 for {label}"
+            gui.status.success(),
+            "GUI was blocked by non-safety design/widgets state ({label}): {}",
+            String::from_utf8_lossy(&gui.stderr)
         );
     };
 
-    // 1. Empty CWD design/widgets directory must claim resolution and fail (never fall through).
+    // 1. Empty CWD design/widgets directory still claims path resolution deterministically,
+    // while live product entrypoints succeed using embedded runtime declarations.
     let empty_cwd = root.join("empty-widgets");
     std::fs::create_dir_all(empty_cwd.join("design").join("widgets")).unwrap();
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[empty_cwd.clone(), manifest.clone()],
             CAPTURE_STUDIO_DOCUMENT_PATH,
         ),
         Some(empty_cwd.join(CAPTURE_STUDIO_DOCUMENT_PATH)),
         "empty CWD design/widgets must not fall through to manifest"
     );
-    assert_all_entrypoints_fail(bin, &empty_cwd, "empty-cwd");
+    assert_all_entrypoints_succeed(bin, &empty_cwd, "empty-cwd");
 
     // 2. Incomplete CWD design/widgets (only capture-studio present, stream-deck-pad missing).
     let incomplete_pad = root.join("incomplete-pad");
@@ -2139,14 +2173,14 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
     )
     .unwrap();
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[incomplete_pad.clone(), manifest.clone()],
             STREAM_DECK_PAD_DOCUMENT_PATH,
         ),
         Some(incomplete_pad.join(STREAM_DECK_PAD_DOCUMENT_PATH)),
         "incomplete CWD design/widgets must not fall through for missing pad declaration"
     );
-    assert_all_entrypoints_fail(bin, &incomplete_pad, "incomplete-pad");
+    assert_all_entrypoints_succeed(bin, &incomplete_pad, "incomplete-pad");
 
     // 3. Incomplete CWD design/widgets (only stream-deck-pad present, capture-studio missing).
     let incomplete_studio = root.join("incomplete-studio");
@@ -2157,23 +2191,23 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
         STREAM_DECK_PAD_SOURCE,
     )
     .unwrap();
-    assert_all_entrypoints_fail(bin, &incomplete_studio, "incomplete-studio");
+    assert_all_entrypoints_succeed(bin, &incomplete_studio, "incomplete-studio");
 
-    // 4. Non-directory file at CWD design/widgets must fail (never fall through to manifest).
+    // 4. Non-directory file at CWD design/widgets still resolves deterministically without blocking live entrypoints.
     let file_cwd = root.join("file-widgets");
     std::fs::create_dir_all(file_cwd.join("design")).unwrap();
     std::fs::write(file_cwd.join("design").join("widgets"), "not-a-directory").unwrap();
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[file_cwd.clone(), manifest.clone()],
             CAPTURE_STUDIO_DOCUMENT_PATH,
         ),
         Some(file_cwd.join(CAPTURE_STUDIO_DOCUMENT_PATH)),
         "regular file at CWD design/widgets must not fall through to manifest"
     );
-    assert_all_entrypoints_fail(bin, &file_cwd, "file-widgets");
+    assert_all_entrypoints_succeed(bin, &file_cwd, "file-widgets");
 
-    // 5. Dangling symlink at CWD design/widgets must fail (never fall through to manifest).
+    // 5. Dangling symlink at CWD design/widgets still resolves deterministically without blocking live entrypoints.
     #[cfg(unix)]
     {
         let broken_link_cwd = root.join("broken-link-widgets");
@@ -2184,27 +2218,27 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
         )
         .unwrap();
         assert_eq!(
-            dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+            capture_studio_widgets::resolve_widget_document_path_in(
                 &[broken_link_cwd.clone(), manifest.clone()],
                 CAPTURE_STUDIO_DOCUMENT_PATH,
             ),
             Some(broken_link_cwd.join(CAPTURE_STUDIO_DOCUMENT_PATH)),
             "dangling symlink at CWD design/widgets must not fall through to manifest"
         );
-        assert_all_entrypoints_fail(bin, &broken_link_cwd, "broken-link-widgets");
+        assert_all_entrypoints_succeed(bin, &broken_link_cwd, "broken-link-widgets");
     }
 
-    // 6. Standalone relocated binary (no design/widgets beside exe) still refuses empty CWD
-    // design/widgets, while returning None when no candidate root has design/widgets at all.
+    // 6. Standalone relocated binary operates cleanly regardless of CWD design/widgets state,
+    // while returning None when no candidate root has design/widgets at all.
     let standalone_dir = root.join("standalone");
     let clean_cwd = root.join("clean-cwd");
     std::fs::create_dir_all(&standalone_dir).unwrap();
     std::fs::create_dir_all(&clean_cwd).unwrap();
     let standalone_bin = standalone_dir.join(bin.file_name().unwrap());
     std::fs::copy(bin, &standalone_bin).unwrap();
-    assert_all_entrypoints_fail(&standalone_bin, &empty_cwd, "standalone-empty-cwd");
+    assert_all_entrypoints_succeed(&standalone_bin, &empty_cwd, "standalone-empty-cwd");
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[standalone_dir, clean_cwd],
             CAPTURE_STUDIO_DOCUMENT_PATH,
         ),

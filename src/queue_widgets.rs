@@ -109,7 +109,7 @@ pub const SCENE_QC_COMMANDS: [(&str, &str); 4] = [
 pub fn batch_queue() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        crate::design_widgets::parse(
+        crate::design_widgets::parse_runtime(
             BATCH_QUEUE_SOURCE,
             &WIDGET,
             WIDGET_CATALOG,
@@ -126,7 +126,7 @@ pub fn batch_queue() -> &'static Declaration {
 pub fn scene_review() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        crate::design_widgets::parse(
+        crate::design_widgets::parse_runtime(
             SCENE_QC_SOURCE,
             &WIDGET,
             WIDGET_CATALOG,

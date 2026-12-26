@@ -893,7 +893,7 @@ pub fn gtk_message_dialog_new_text(msg: &CString) -> P {
     unsafe {
         let dialog: unsafe extern "C" fn(P, i32, i32, i32, *const c_char, ...) -> P =
             std::mem::transmute(symbol(gtk(), b"gtk_message_dialog_new\0".as_ptr()));
-        dialog(null_mut(), 1, 2, 4, c"%s".as_ptr().cast(), msg.as_ptr())
+        dialog(null_mut(), 1, 2, 4, c"%s".as_ptr(), msg.as_ptr())
     }
 }
 

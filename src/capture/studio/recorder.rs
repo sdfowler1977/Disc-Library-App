@@ -176,7 +176,7 @@ impl StreamEncoderSettings {
         match rate_control.trim().to_ascii_lowercase().as_str() {
             "cbr" => RateControlMode::Cbr,
             "cqp" => RateControlMode::Cqp { qp: 22 },
-            "crf" => RateControlMode::Crf { crf_tenths: 210 },
+            "crf" => RateControlMode::Crf { crf: 21 },
             "lossless" => RateControlMode::Lossless,
             // "vbr", "abr", or default
             _ => RateControlMode::Vbr,
