@@ -125,35 +125,9 @@ pub mod media_pipeline {
     pub use source::{probe, SourceKind};
     pub use types::{MarkerSpan, MediaTags};
 
-    use compute::ComputeTopology;
-    use types::MemoryPolicy;
-
-    /// The active media-pipeline memory policy matching the shared R16 resource mode.
-    pub fn active_memory_policy() -> MemoryPolicy {
-        match crate::memory_budget::shared_policy().mode {
-            crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
-            crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
-            crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
-        }
-    }
-
-    /// Discover the host compute topology under the active R16 resource mode,
-    /// honoring measured host RAM and any explicit user-configured ceiling.
-    pub fn active_topology(accelerators_enabled: bool) -> ComputeTopology {
-        let shared = crate::memory_budget::shared_policy();
-        let policy = active_memory_policy();
-        let ceiling_override = if policy == MemoryPolicy::Yolo {
-            None
-        } else {
-            Some(shared.system_ceiling())
-        };
-        ComputeTopology::discover_with_memory(
-            shared.capacity.system_total,
-            ceiling_override,
-            policy,
-            accelerators_enabled,
-        )
-    }
+    #[path = "topology.rs"]
+    mod topology;
+    pub use topology::{active_memory_policy, active_topology};
 
     /// A scratch directory for a test, emptied before the test uses it.
     ///

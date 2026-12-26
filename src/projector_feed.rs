@@ -582,7 +582,7 @@ impl ProjectorFeed {
                     capture_rect: Some(rect),
                 })
             }
-            SourceKind::Window | SourceKind::GameCapture => {
+            SourceKind::Window => {
                 let rect = resolve_window_rect(&spec.id)?;
                 let clock: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
                 Ok(LiveHandle {

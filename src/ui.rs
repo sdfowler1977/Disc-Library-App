@@ -86,6 +86,9 @@ struct App {
     cap_sources: Vec<crate::capture::CaptureSource>,
     cap_idx: usize,
     cap_title: String,
+    guided_source: Option<PathBuf>,
+    guided_job: Option<Receiver<R<serde_json::Value>>>,
+    capture_details: bool,
     cap_is_tv: bool,
     cap_mode: crate::capture::CaptureMode,
     /// Which capture-workspace text field keyboard input routes to. Empty edits the capture
@@ -120,6 +123,7 @@ struct App {
     accelerator_editing: Option<(&'static str, String)>,
     adv_open: bool,
     accel_probe_started: HashSet<String>,
+    encoder_selection: Option<EncoderSelection>,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
     /// The serve surface controls: the endpoint switches, the binding, the
@@ -245,7 +249,14 @@ impl App {
             studio_settings.descriptors().len(),
             studio_settings.override_count()
         );
-        let (capture_studio, mut stream_deck) = crate::engine_cli::load_capture_studio_widgets()?;
+        let (mut capture_studio, mut stream_deck) = crate::engine_cli::load_capture_studio_widgets()?;
+        let product_mode = if crate::overrides::capture_mode_is_advanced(&cfg.extra) {
+            crate::capture_studio_widgets::ProductMode::Professional
+        } else {
+            crate::capture_studio_widgets::ProductMode::Standard
+        };
+        capture_studio.set_mode(product_mode);
+        stream_deck.set_mode(product_mode);
         let mcp = bridge::State::default();
         let serve_controls = crate::serve_controls::ServeControls::load(&cfg);
         stream_deck.sync_playbooks(&mcp.studio_playbooks());
@@ -313,6 +324,9 @@ impl App {
             cap_sources: crate::capture::list_sources(),
             cap_idx: 0,
             cap_title: "Stream Capture".into(),
+            guided_source: None,
+            guided_job: None,
+            capture_details: false,
             cap_is_tv: false,
             cap_mode: crate::capture::CaptureMode::Window,
             cap_editing: String::new(),
@@ -331,6 +345,7 @@ impl App {
             accelerator_editing: None,
             adv_open: false,
             accel_probe_started: HashSet::new(),
+            encoder_selection: None,
             serve: None,
             operation: OperationPanel::default(),
             restore: RestorePanel::default(),
@@ -698,9 +713,9 @@ impl App {
     ) {
         // The compute devices are a live selection the shared document does
         // not carry, so they survive the reload.
-        let devices = self.studio_settings.compute_devices();
+        let devices = self.studio_settings.published_compute_devices().map(<[_]>::to_vec);
         self.studio_settings = refreshed;
-        if !devices.is_empty() {
+        if let Some(devices) = devices {
             self.studio_settings.set_compute_devices(devices);
         }
         self.studio_settings_stamp = Some(stamp);
@@ -739,6 +754,7 @@ impl App {
     }
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
+        change |= self.poll_guided();
         if self
             .studio_settings_checked
             .is_none_or(|checked| checked.elapsed() >= STUDIO_SETTINGS_CHECK_INTERVAL)
@@ -1867,12 +1883,17 @@ impl App {
             .unwrap_or_else(|_| if professional { "hybrid_mp4" } else { "mp4" }.into())
             .replace('_', " ")
             .to_uppercase();
+        let footer = if !professional && self.page == Page::Capture && !self.capture_details {
+            "Standard Auto   ·   DISC LIBRARY".to_owned()
+        } else {
+            format!("{mode_tag}   ·   {container_tag}   ·   DISC LIBRARY")
+        };
         c.text(
             w - 352,
             h - 23,
             334,
             20,
-            &format!("{mode_tag}   ·   {container_tag}   ·   DISC LIBRARY"),
+            &footer,
             11,
             true,
             MUTED,
@@ -1897,6 +1918,7 @@ include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
 include!("ui_restore_tab.rs");
 include!("ui_capture_tab.rs");
+include!("ui_guided.rs");
 include!("ui_pro_workspace.rs");
 include!("events.rs");
 
@@ -2259,6 +2281,32 @@ mod ui_tests {
                 "Main page still hosts the Live Config control {k}"
             );
         }
+    }
+
+    #[test]
+    fn encoder_discovery_waits_off_thread_and_preserves_newer_settings() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("encoder-inventory");
+        let mut app = App::new(start(true));
+        let prior = app.studio_settings.get_text("enc.device").unwrap();
+        let (sender, inventory) = mpsc::channel();
+        app.encoder_selection = Some(EncoderSelection {
+            requested: "gpu:0000000000000001".into(),
+            prior: prior.clone(),
+            inventory,
+        });
+        app.finish_encoder_selection();
+        assert!(app.encoder_selection.is_some());
+        let newer = if prior == "auto" { "cpu" } else { "auto" };
+        app.studio_settings.set_user("enc.device",
+            crate::settings_registry::SettingValue::Text(newer.into())).unwrap();
+        sender.send(vec![crate::settings_registry::ComputeDevice {
+            id: "gpu:0000000000000001".into(), name: "Adapter".into(),
+            backend: "gpu".into(), available: true,
+        }]).unwrap();
+        app.finish_encoder_selection();
+        assert!(app.encoder_selection.is_none());
+        assert_eq!(app.studio_settings.get_text("enc.device").unwrap(), newer);
     }
 
     #[test]
@@ -2670,6 +2718,41 @@ mod ui_tests {
         assert_eq!(crate::accelerator::options().accelerator, "cpu");
         assert_eq!(crate::overrides::accelerator_options().unwrap(), ("cpu".into(), 192, 12, 8.25));
         assert_eq!(crate::overrides::denoise_grain_mode().unwrap(), "preserve");
+    }
+
+    #[test]
+    fn guided_controls_persist_across_modes_and_save_from_the_capture_pane() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("guided-ui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("capture_page").unwrap();
+        app.draw(&mut canvas);
+        for action in ["guided:record","guided:digitize","guided:source"] {
+            assert!(app.hits.iter().any(|h| h.action == action));
+        }
+        assert!(!app.hits.iter().any(|h| h.action.contains("bitrate") || h.action.contains("codec")));
+        app.action("cfg:toggle:capture.auto_start").unwrap();
+        app.action("capmode:professional").unwrap();
+        app.draw(&mut canvas);
+        for suffix in ["grab","crop","upscale","start","levels","calculate"] {
+            let key = format!("cfg:toggle:capture.auto_{suffix}");
+            assert!(app.hits.iter().any(|h| h.action == key),"{key}");
+        }
+        app.action("cfg:toggle:capture.auto_start").unwrap();
+        app.action("capmode:basic").unwrap();
+        assert!(crate::engine_cli::runtime_settings().unwrap().get_bool("capture.auto_start").unwrap());
+        app.guided_source = Some(crate::guided::tests::tape(&data.path));
+        app.action("guided:digitize").unwrap();
+        assert!(app.guided_job.is_some());
+        let started = Instant::now();
+        while !app.poll_guided() && started.elapsed() < Duration::from_secs(90) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(app.status.starts_with("Saved "), "{}",app.status);
+        let saved = crate::mp4_mux::probe_mp4(&app.jobs[0].saved).unwrap();
+        assert!(saved.tracks.iter().any(|t| (t.width,t.height)==(1440,1080)));
+        assert!(saved.tracks.iter().any(|t| t.handler==*b"soun"));
     }
 
     #[test]

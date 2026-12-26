@@ -83,27 +83,28 @@ pub const ACTIONS: [&str; 7] = [
 
 /// One RGBA picture the projector composes.
 #[derive(Clone, Debug, PartialEq)]
-struct Frame {
+struct Raster<T> {
     width: u32,
     height: u32,
-    pixels: Vec<u8>,
+    pixels: Vec<T>,
 }
 
-impl Frame {
+type Frame = Raster<u8>;
+
+impl<T: Copy + Default> Raster<T> {
     fn new(width: u32, height: u32) -> R<Self> {
         let area = (width as usize)
             .checked_mul(height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
             .ok_or("projector frame dimensions overflow".to_owned())?;
-        Ok(Self {
-            width,
-            height,
-            pixels: vec![0u8; area],
-        })
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(area).map_err(|e| e.to_string())?;
+        pixels.resize(area, T::default());
+        Ok(Self { width, height, pixels })
     }
 
     #[cfg(test)]
-    fn get(&self, x: u32, y: u32) -> [u8; 4] {
+    fn get(&self, x: u32, y: u32) -> [T; 4] {
         let offset = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
         [
             self.pixels[offset],
@@ -113,7 +114,7 @@ impl Frame {
         ]
     }
 
-    fn put(&mut self, x: u32, y: u32, color: [u8; 4]) {
+    fn put(&mut self, x: u32, y: u32, color: [T; 4]) {
         let offset = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
         self.pixels[offset..offset + 4].copy_from_slice(&color);
     }
@@ -176,7 +177,7 @@ fn validate_pixel_budget(width: u32, height: u32, budget_bytes: usize) -> R<()> 
 /// and explicit `memory_budget` ceiling caps (`ceiling_bytes`) are honored
 /// verbatim.
 fn default_operation_budget_bytes() -> usize {
-    let policy = crate::memory_budget::shared_policy();
+    let policy = crate::memory_budget::shared_system_policy();
     let ceiling = policy.system_ceiling();
     usize::try_from(ceiling).unwrap_or(usize::MAX)
 }
@@ -751,6 +752,10 @@ fn inflate(data: &[u8], budget_bytes: usize) -> R<Vec<u8>> {
 
 /// Decode PNG bytes into an RGBA frame.
 fn decode_png(data: &[u8]) -> R<Frame> {
+    png_raster(data, |s| (s >> 8) as u8)
+}
+
+fn png_raster<T: Copy + Default>(data: &[u8], convert: fn(u16) -> T) -> R<Raster<T>> {
     if data.len() < 8 || data[..8] != PNG_SIGNATURE {
         return Err("projector picture is not a PNG".to_owned());
     }
@@ -861,8 +866,14 @@ fn decode_png(data: &[u8]) -> R<Frame> {
         (height as usize).saturating_mul(2)
     };
     let raw = inflate(&compressed, budget.saturating_add(filter_overhead))?;
+    // Every pixel appears once, including in an interlaced image. Check this
+    // lower bound before allocating a canvas for a truncated source.
+    let bits = u64::from(width) * u64::from(height) * u64::from(channels) * u64::from(depth);
+    if bits.div_ceil(8) > raw.len() as u64 {
+        return Err("projector picture PNG pixel data is truncated".to_owned());
+    }
     let bpp = (usize::from(channels) * usize::from(depth)).div_ceil(8).max(1);
-    let mut frame = Frame::new(width, height)?;
+    let mut frame = Raster::new(width, height)?;
     let mut input = 0usize;
     if interlace == 0 {
         let stride = (width as usize * usize::from(channels) * usize::from(depth)).div_ceil(8);
@@ -892,7 +903,7 @@ fn decode_png(data: &[u8]) -> R<Frame> {
                         depth,
                         &palette,
                         transparency.as_deref(),
-                    )?,
+                    )?.map(convert),
                 );
             }
             previous.copy_from_slice(&current);
@@ -942,7 +953,7 @@ fn decode_png(data: &[u8]) -> R<Frame> {
                             depth,
                             &palette,
                             transparency.as_deref(),
-                        )?,
+                        )?.map(convert),
                     );
                 }
                 previous.copy_from_slice(&current);
@@ -961,10 +972,14 @@ fn decode_png_sample(
     depth: u8,
     palette: &[u8],
     transparency: Option<&[u8]>,
-) -> R<[u8; 4]> {
+) -> R<[u16; 4]> {
     let d = usize::from(depth);
     let c = usize::from(channels);
     let read_bits = |bit: usize, bits: usize| -> R<u32> {
+        if bits == 8 || bits == 16 {
+            let bytes = row.get(bit / 8..(bit + bits) / 8).ok_or("Truncated PNG sample")?;
+            return Ok(if bits == 8 { bytes[0] as u32 } else { u16::from_be_bytes([bytes[0], bytes[1]]) as u32 });
+        }
         let mut value = 0u32;
         for b in 0..bits {
             let position = bit + b;
@@ -975,15 +990,7 @@ fn decode_png_sample(
         }
         Ok(value)
     };
-    let scale = |value: u32, bits: u32| -> u8 {
-        match bits {
-            16 => (value >> 8) as u8,
-            8 => value as u8,
-            4 => (value * 17) as u8,
-            2 => (value * 85) as u8,
-            _ => (value * 255) as u8,
-        }
-    };
+    let scale = |value: u32, bits: u32| (value * (65535 / ((1 << bits) - 1))) as u16;
     let base = x as usize * c * d;
     match color {
         0 => {
@@ -996,10 +1003,10 @@ fn decode_png_sample(
                     {
                         0
                     } else {
-                        255
+                        u16::MAX
                     }
                 })
-                .unwrap_or(255);
+                .unwrap_or(u16::MAX);
             Ok([gray, gray, gray, alpha])
         }
         2 => {
@@ -1015,10 +1022,10 @@ fn decode_png_sample(
                     {
                         0
                     } else {
-                        255
+                        u16::MAX
                     }
                 })
-                .unwrap_or(255);
+                .unwrap_or(u16::MAX);
             Ok([
                 scale(r_raw, u32::from(depth)),
                 scale(g_raw, u32::from(depth)),
@@ -1037,7 +1044,7 @@ fn decode_png_sample(
             let alpha = transparency
                 .and_then(|values| values.get(index).copied())
                 .unwrap_or(255);
-            Ok([palette[start], palette[start + 1], palette[start + 2], alpha])
+            Ok([palette[start], palette[start + 1], palette[start + 2], alpha].map(crate::scene_transitions::lift8))
         }
         4 => {
             let gray = scale(read_bits(base, d)?, u32::from(depth));
@@ -1109,6 +1116,10 @@ fn paeth_predictor(left: u32, up: u32, up_left: u32) -> u32 {
 // ---------------------------------------------------------------------------
 
 fn read_ppm_bytes(data: &[u8], path: &Path) -> R<Frame> {
+    ppm_raster(data, path, 255, |v| v as u8)
+}
+
+fn ppm_raster<T: Copy + Default + Send>(data: &[u8], path: &Path, full: u32, convert: fn(u32) -> T) -> R<Raster<T>> {
     fn is_ppm_ws(byte: u8) -> bool {
         matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
     }
@@ -1202,17 +1213,12 @@ fn read_ppm_bytes(data: &[u8], path: &Path) -> R<Frame> {
         return Err("projector picture PPM pixel data is truncated".to_owned());
     }
     let raster = &data[cursor..cursor + required];
-    let mut frame = Frame::new(width, height)?;
+    let mut frame = Raster::new(width, height)?;
     let workers = crate::projector_window::projector_worker_count(height as usize, pixel_count);
     let dst_row_bytes = width as usize * 4;
     let src_row_bytes = width as usize * bytes_per_pixel;
-    let scale_sample = move |sample: u32| -> u8 {
-        if maxval == 255 {
-            sample as u8
-        } else {
-            let clamped = sample.min(maxval);
-            ((clamped * 255 + (maxval / 2)) / maxval) as u8
-        }
+    let scale_sample = move |sample: u32| {
+        convert((sample.min(maxval) * full + maxval / 2) / maxval)
     };
     crate::projector_window::run_row_bands(
         &mut frame.pixels,
@@ -1224,20 +1230,11 @@ fn read_ppm_bytes(data: &[u8], path: &Path) -> R<Frame> {
                 let y = start_y + local_y;
                 let src_row = &raster[y * src_row_bytes..(y + 1) * src_row_bytes];
                 if bytes_per_sample == 1 {
-                    if maxval == 255 {
-                        for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(3)) {
-                            dst[0] = src[0];
-                            dst[1] = src[1];
-                            dst[2] = src[2];
-                            dst[3] = 255;
-                        }
-                    } else {
-                        for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(3)) {
-                            dst[0] = scale_sample(u32::from(src[0]));
-                            dst[1] = scale_sample(u32::from(src[1]));
-                            dst[2] = scale_sample(u32::from(src[2]));
-                            dst[3] = 255;
-                        }
+                    for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(3)) {
+                        dst[0] = scale_sample(u32::from(src[0]));
+                        dst[1] = scale_sample(u32::from(src[1]));
+                        dst[2] = scale_sample(u32::from(src[2]));
+                        dst[3] = convert(full);
                     }
                 } else {
                     for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(6)) {
@@ -1247,7 +1244,7 @@ fn read_ppm_bytes(data: &[u8], path: &Path) -> R<Frame> {
                         dst[0] = scale_sample(u32::from(r));
                         dst[1] = scale_sample(u32::from(g));
                         dst[2] = scale_sample(u32::from(b));
-                        dst[3] = 255;
+                        dst[3] = convert(full);
                     }
                 }
             }
@@ -1421,6 +1418,26 @@ pub(crate) fn decode_picture_for_feed(path: &Path) -> R<ProjectorPicture> {
         height: frame.height,
         rgba: frame.pixels,
     })
+}
+
+/// Offline composition keeps all source samples until the delivery codec.
+pub(crate) fn still_picture(path: &Path, data: &[u8]) -> R<crate::scene_transitions::Picture> {
+    use crate::scene_transitions::Picture;
+    let raster = if data.starts_with(&PNG_SIGNATURE) {
+        png_raster(data, std::convert::identity)?
+    } else if data.starts_with(b"P6") {
+        ppm_raster(data, path, 65535, |v| v as u16)?
+    } else if data.starts_with(b"BM") {
+        let mut frame = decode_bmp_bytes(data, path)?;
+        // BI_RGB's unused fourth byte is often zero, even on opaque pictures.
+        if frame.pixels.chunks_exact(4).all(|p| p[3] == 0) {
+            for p in frame.pixels.chunks_exact_mut(4) { p[3] = 255; }
+        }
+        return Picture::from_rgba8(frame.width, frame.height, &frame.pixels);
+    } else {
+        return Err("Unsupported photo. Choose baseline JPEG, PNG, BMP or binary PPM".into());
+    };
+    Picture::new(raster.width, raster.height, raster.pixels)
 }
 
 /// Decode the input picture named by its extension.
@@ -4328,6 +4345,17 @@ mod projector_regression_tests {
         png_chunk(&mut corrupt, b"IEND", &[]);
         let err = decode_png(&corrupt).unwrap_err();
         assert!(err.contains("checksum"), "expected checksum error, got {err}");
+    }
+
+    #[test]
+    fn photo_slideshow_keeps_png_low_bits_and_projector_pixels() {
+        let raw = [0, 0x80, 0xff, 0x20, 0x1c, 0xa0, 0xfc, 0x55, 0x31];
+        let bytes = encode_test_png(1, 1, 16, 6, 0, None, None, &raw, "fixed");
+        let still = still_picture(Path::new("photo.png"), &bytes).unwrap();
+        assert_eq!(still.samples(), &[0x80ff, 0x201c, 0xa0fc, 0x5531]);
+        assert_eq!(decode_png(&bytes).unwrap().get(0, 0), [0x80, 0x20, 0xa0, 0x55]);
+        let short = encode_test_png(1024, 512, 16, 6, 1, None, None, &raw, "fixed");
+        assert!(still_picture(Path::new("short.png"), &short).unwrap_err().contains("truncated"));
     }
 
     #[test]

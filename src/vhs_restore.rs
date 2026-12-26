@@ -2771,7 +2771,7 @@ fn bounded_number(args: &[String], index: &mut usize, name: &str, lo: f64, hi: f
     parse_bounded_f64_str(&raw, name, lo, hi)
 }
 
-fn map_media_order(order: crate::tape_media::MediaFieldOrder) -> FieldOrder {
+pub fn map_media_order(order: crate::tape_media::MediaFieldOrder) -> FieldOrder {
     match order {
         crate::tape_media::MediaFieldOrder::Unknown => FieldOrder::Unknown,
         crate::tape_media::MediaFieldOrder::Progressive => FieldOrder::Progressive,

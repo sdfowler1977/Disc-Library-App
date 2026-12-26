@@ -3,16 +3,16 @@
 use disc_library::streaming_outputs::{CameraConfig, Frame, PixelFormat};
 use std::sync::{Mutex, OnceLock};
 
-pub(super) struct LiveVcamState {
-    pub(super) camera: disc_library::streaming_outputs::VirtualCamera,
-    pub(super) config: CameraConfig,
+pub(crate) struct LiveVcamState {
+    pub(crate) camera: disc_library::streaming_outputs::VirtualCamera,
+    pub(crate) config: CameraConfig,
     #[cfg(windows)]
-    pub(super) win_vcam: Option<disc_os_ffi::vcam_win::WindowsVirtualCamera>,
+    pub(crate) win_vcam: Option<disc_os_ffi::vcam_win::WindowsVirtualCamera>,
 }
 
 static LIVE_VCAM_RING: OnceLock<Mutex<Option<LiveVcamState>>> = OnceLock::new();
 
-pub(super) fn live_vcam_slot() -> &'static Mutex<Option<LiveVcamState>> {
+pub(crate) fn live_vcam_slot() -> &'static Mutex<Option<LiveVcamState>> {
     LIVE_VCAM_RING.get_or_init(|| Mutex::new(None))
 }
 

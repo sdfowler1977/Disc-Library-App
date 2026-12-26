@@ -123,7 +123,7 @@ fn resize_clip(
     if target_width < 16 {
         return Err("render width would be below 16".into());
     }
-    let mem_policy = match crate::memory_budget::shared_policy().mode {
+    let mem_policy = match crate::memory_budget::shared_config().mode {
         crate::memory_budget::ResourceMode::Standard => {
             crate::media_pipeline::types::MemoryPolicy::Standard
         }
@@ -590,7 +590,7 @@ fn watch_start(input: &Value) -> Result<Value, String> {
     if workers == 0 {
         return Err("workers must be positive".into());
     }
-    if crate::memory_budget::shared_policy().mode.is_yolo() {
+    if crate::memory_budget::shared_config().mode.is_yolo() {
         workers = workers.max(host_cores);
     }
     for key in ["max_attempts", "factor"] {
@@ -912,7 +912,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
     if workers == 0 {
         return Err("workers must be positive".into());
     }
-    if crate::memory_budget::shared_policy().mode.is_yolo() {
+    if crate::memory_budget::shared_config().mode.is_yolo() {
         workers = workers.max(host_cores);
     }
     let policy = RenderPolicy {

@@ -134,9 +134,9 @@ pub fn cli(a: &[String]) -> R<String> {
             | "capture_pause" | "capture_resume"
             | "replay_save" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"
             | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan"
-            | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav"
+            | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "photo_slideshow"
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
-            | "vhs_calibration" | "vhs_restore"
+            | "vhs_calibration" | "vhs_restore" | "guided_start"
             | "legacy_intake" | "restore_presets" | "streaming_outputs" | "disc_mastering") {
             return Err("Unknown studio action".into());
         }
@@ -148,6 +148,7 @@ pub fn cli(a: &[String]) -> R<String> {
         client.call(method, arguments).map(|v|v.to_string())
     },
     "--help" | "-h" => Ok(crate::engine_cli::help()),
+    "--guided" => crate::guided::cli(&a[2..]),
     "--vsr-status" => {
         let report = disc_os_ffi::compute::probe();
         let profile = disc_os_ffi::compute::hardware_profile_from(&report);
