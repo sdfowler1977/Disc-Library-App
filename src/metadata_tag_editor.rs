@@ -29,7 +29,7 @@ type R<T> = Result<T, String>;
 include!("metadata_tag_editor/resources.rs");
 
 /// The canonical tags this editor moves between containers.
-const TAGS: [&str; 12] = [
+const TAGS: [&str; 28] = [
     "title",
     "artist",
     "album",
@@ -42,6 +42,22 @@ const TAGS: [&str; 12] = [
     "episode",
     "copyright",
     "language",
+    "album_artist",
+    "composer",
+    "conductor",
+    "disc",
+    "subtitle",
+    "grouping",
+    "publisher",
+    "bpm",
+    "isrc",
+    "catalog_number",
+    "lyrics",
+    "network",
+    "synopsis",
+    "sort_title",
+    "sort_artist",
+    "sort_album",
 ];
 
 /// The neutral format marker newly exported JSON sidecars carry.
@@ -267,7 +283,20 @@ impl Container {
             Container::Wav => {
                 matches!(
                     tag,
-                    "title" | "artist" | "album" | "date" | "genre" | "comment" | "copyright"
+                    "title"
+                        | "artist"
+                        | "album"
+                        | "date"
+                        | "genre"
+                        | "comment"
+                        | "copyright"
+                        | "album_artist"
+                        | "composer"
+                        | "subtitle"
+                        | "grouping"
+                        | "publisher"
+                        | "isrc"
+                        | "synopsis"
                 )
             }
             Container::Flac
@@ -285,6 +314,22 @@ impl Container {
                     | "track"
                     | "language"
                     | "copyright"
+                    | "album_artist"
+                    | "composer"
+                    | "conductor"
+                    | "disc"
+                    | "subtitle"
+                    | "grouping"
+                    | "publisher"
+                    | "bpm"
+                    | "isrc"
+                    | "catalog_number"
+                    | "lyrics"
+                    | "network"
+                    | "synopsis"
+                    | "sort_title"
+                    | "sort_artist"
+                    | "sort_album"
             ),
             Container::Mp4 | Container::M4a | Container::Mov => matches!(
                 tag,
@@ -299,6 +344,22 @@ impl Container {
                     | "season"
                     | "episode"
                     | "copyright"
+                    | "album_artist"
+                    | "composer"
+                    | "conductor"
+                    | "disc"
+                    | "subtitle"
+                    | "grouping"
+                    | "publisher"
+                    | "bpm"
+                    | "isrc"
+                    | "catalog_number"
+                    | "lyrics"
+                    | "network"
+                    | "synopsis"
+                    | "sort_title"
+                    | "sort_artist"
+                    | "sort_album"
             ),
             Container::Mkv | Container::Webm => true,
         }
@@ -723,8 +784,14 @@ fn parse_tag_value(tag: &str, value: &Value) -> R<TagChange> {
             if tag == "language" {
                 return Ok(TagChange::Set(normalize_language(trimmed)?));
             }
-            if matches!(tag, "track" | "season" | "episode") {
+            if matches!(tag, "track" | "disc" | "season" | "episode") {
                 return Ok(TagChange::Set(parse_tag_number(tag, trimmed)?));
+            }
+            if tag == "bpm" {
+                let bpm = trimmed
+                    .parse::<u32>()
+                    .map_err(|_| format!("The bpm tag {trimmed:?} must be a whole number"))?;
+                return Ok(TagChange::Set(bpm.to_string()));
             }
             Ok(TagChange::Set(trimmed.to_owned()))
         }
@@ -743,10 +810,17 @@ fn parse_tag_value(tag: &str, value: &Value) -> R<TagChange> {
     }
 }
 
-/// Validate a numeric tag (`track`, `season`, or `episode`) using the same
-/// whole-number / `count/total` rule enforced on `write`, so persisted settings
-/// defaults can be checked before writing `studio.json`.
+/// Validate a numeric tag (`track`, `disc`, `season`, `episode`, or `bpm`)
+/// using the same whole-number / `count/total` rule enforced on `write`, so
+/// persisted settings defaults can be checked before writing `studio.json`.
 pub fn validate_tag_number(tag: &str, text: &str) -> R<String> {
+    if tag == "bpm" {
+        let bpm = text
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("The bpm tag {text:?} must be a whole number"))?;
+        return Ok(bpm.to_string());
+    }
     parse_tag_number(tag, text)
 }
 
@@ -1268,7 +1342,7 @@ fn tag_reads_back(container: Container, tag: &str, expected: &str, actual: &str)
     if actual == expected {
         return true;
     }
-    if container.family() == "mp4" && tag == "track" && !expected.contains('/') {
+    if container.family() == "mp4" && matches!(tag, "track" | "disc") && !expected.contains('/') {
         return actual.starts_with(&format!("{expected}/"));
     }
     false
@@ -1392,33 +1466,24 @@ fn apply_tags_stream(
     budget: &IoBudget,
     fields: Option<&Value>,
 ) -> R<u64> {
-    if fields.is_some()
-        && !matches!(
-            container,
-            Container::Flac | Container::Mkv | Container::Webm
-        )
-    {
-        return Err(format!(
-            "Extended fields cannot be applied to {}",
-            container.name()
-        ));
-    }
     let mut src = File::open(source).map_err(|e| format!("{}: {e}", source.display()))?;
     let file_len = src
         .metadata()
         .map_err(|e| format!("{}: {e}", source.display()))?
         .len();
     match container {
-        Container::Opus => write_opus_stream(&mut src, file_len, dst, changes, budget),
-        Container::Aiff => write_aiff_stream(&mut src, file_len, dst, changes, budget),
-        Container::Packed => write_packed_stream(&mut src, file_len, dst, changes, budget),
-        Container::Wav => write_wav_stream(&mut src, file_len, dst, changes, budget),
+        Container::Opus => write_opus_stream(&mut src, file_len, dst, changes, budget, fields),
+        Container::Aiff => {
+            write_aiff_stream(&mut src, file_len, dst, changes, &options.language, budget, fields)
+        }
+        Container::Packed => write_packed_stream(&mut src, file_len, dst, changes, budget, fields),
+        Container::Wav => write_wav_stream(&mut src, file_len, dst, changes, budget, fields),
         Container::Flac => write_flac_stream(&mut src, file_len, dst, changes, budget, fields),
         Container::Mp3 => {
-            write_mp3_stream(&mut src, file_len, dst, changes, &options.language, budget)
+            write_mp3_stream(&mut src, file_len, dst, changes, &options.language, budget, fields)
         }
         Container::Mp4 | Container::M4a | Container::Mov => {
-            write_mp4_stream(&mut src, file_len, dst, changes, budget)
+            write_mp4_stream(&mut src, file_len, dst, changes, budget, fields)
         }
         Container::Mkv | Container::Webm => {
             write_mkv_stream(&mut src, file_len, dst, changes, budget, fields)

@@ -11,6 +11,13 @@ fn wav_atom(tag: &str) -> Option<[u8; 4]> {
         "genre" => *b"IGNR",
         "comment" => *b"ICMT",
         "copyright" => *b"ICOP",
+        "album_artist" => *b"IAAR",
+        "composer" => *b"ICMP",
+        "subtitle" => *b"ISBJ",
+        "grouping" => *b"IGRP",
+        "publisher" => *b"IPUB",
+        "isrc" => *b"ISRC",
+        "synopsis" => *b"ISYN",
         _ => return None,
     };
     Some(id)
@@ -25,6 +32,13 @@ fn wav_tag(id: &[u8; 4]) -> Option<&'static str> {
         b"IGNR" => "genre",
         b"ICMT" => "comment",
         b"ICOP" => "copyright",
+        b"IAAR" => "album_artist",
+        b"ICMP" => "composer",
+        b"ISBJ" => "subtitle",
+        b"IGRP" => "grouping",
+        b"IPUB" => "publisher",
+        b"ISRC" => "isrc",
+        b"ISYN" => "synopsis",
         _ => return None,
     })
 }
@@ -227,44 +241,134 @@ fn read_wav_tags_file(file: &mut File, file_len: u64, budget: &IoBudget) -> R<Ta
     Ok(tags)
 }
 
+fn wav_fields(path: &Path, budget: &IoBudget) -> R<Value> {
+    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    let chunks = scan_wave_chunks_file(&mut file, file_len)?;
+    let mut info = Vec::new();
+    for chunk in &chunks {
+        check_cancelled()?;
+        if chunk.is_info {
+            let info_body =
+                budget.read_exact_at(&mut file, chunk.payload + 4, chunk.size - 4, "WAV INFO list")?;
+            let subs = parse_info_subs(&info_body, 0, info_body.len())?;
+            for sub in subs {
+                if private_info_atom(&sub.id) {
+                    continue;
+                }
+                let id = std::str::from_utf8(&sub.id)
+                    .map_err(|_| "WAV INFO atom id is not ASCII")?;
+                let value = decode_info_value(&info_body[sub.payload..sub.payload + sub.size]);
+                reserve_entry(&mut info, "WAV INFO fields")?;
+                info.push(json!({"id": id, "value": value}));
+            }
+        }
+    }
+    Ok(json!({"container": "wav", "info": info}))
+}
+
 fn write_wav_stream(
     src: &mut File,
     file_len: u64,
     dst: &mut File,
     changes: &TagChanges,
     budget: &IoBudget,
+    fields: Option<&Value>,
 ) -> R<u64> {
     let chunks = scan_wave_chunks_file(src, file_len)?;
     let info_index = chunks.iter().position(|chunk| chunk.is_info);
     let mut subs: Vec<([u8; 4], Vec<u8>)> = Vec::new();
     let mut emitted: Vec<&str> = Vec::new();
-    for chunk in chunks.iter().filter(|chunk| chunk.is_info) {
-        let info_body =
-            budget.read_exact_at(src, chunk.payload + 4, chunk.size - 4, "WAV INFO list")?;
-        let parsed = parse_info_subs(&info_body, 0, info_body.len())?;
-        for sub in parsed {
-            if private_info_atom(&sub.id) {
-                continue;
+    if let Some(fields) = fields {
+        let object = fields.as_object().ok_or("WAV fields must be an object")?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "container" | "info") {
+                return Err(format!("Unknown WAV fields key {key:?}"));
             }
-            match wav_tag(&sub.id) {
+        }
+        if object.get("container").and_then(Value::as_str) != Some("wav") {
+            return Err("WAV fields require container wav".into());
+        }
+        let entries = object
+            .get("info")
+            .and_then(Value::as_array)
+            .ok_or("WAV info must be an array")?;
+        for entry in entries {
+            check_cancelled()?;
+            let item = entry
+                .as_object()
+                .ok_or("WAV info entry must be an object")?;
+            if item.len() != 2 || !item.contains_key("id") || !item.contains_key("value") {
+                return Err("WAV info entry requires id and value only".into());
+            }
+            let id_str = item["id"].as_str().ok_or("WAV info id must be text")?;
+            let value = item["value"]
+                .as_str()
+                .ok_or("WAV info value must be text")?;
+            let id_bytes = id_str.as_bytes();
+            if id_bytes.len() != 4
+                || !id_bytes.iter().all(|b| (0x20..=0x7e).contains(b))
+                || value.contains('\0')
+            {
+                return Err(format!("Invalid WAV INFO atom {id_str:?}"));
+            }
+            let id: [u8; 4] = id_bytes.try_into().unwrap();
+            if private_info_atom(&id) {
+                return Err(format!("Private or identity WAV INFO atom {id_str:?} is not allowed"));
+            }
+            match wav_tag(&id) {
                 Some(tag) => match changes.get(tag) {
-                    Some(TagChange::Set(value)) => {
-                        if emitted.contains(&tag) {
-                            continue;
+                    Some(TagChange::Set(updated)) => {
+                        if !emitted.contains(&tag) {
+                            reserve_entry(&mut subs, "WAV INFO fields")?;
+                            subs.push((id, encode_info_value(updated)));
+                            emitted.push(tag);
                         }
-                        subs.push((sub.id, encode_info_value(value)));
-                        emitted.push(tag);
                     }
                     Some(TagChange::Remove) => {}
+                    None => {
+                        reserve_entry(&mut subs, "WAV INFO fields")?;
+                        subs.push((id, encode_info_value(value)));
+                    }
+                },
+                None => {
+                    reserve_entry(&mut subs, "WAV INFO fields")?;
+                    subs.push((id, encode_info_value(value)));
+                }
+            }
+        }
+    } else {
+        for chunk in chunks.iter().filter(|chunk| chunk.is_info) {
+            let info_body =
+                budget.read_exact_at(src, chunk.payload + 4, chunk.size - 4, "WAV INFO list")?;
+            let parsed = parse_info_subs(&info_body, 0, info_body.len())?;
+            for sub in parsed {
+                if private_info_atom(&sub.id) {
+                    continue;
+                }
+                match wav_tag(&sub.id) {
+                    Some(tag) => match changes.get(tag) {
+                        Some(TagChange::Set(value)) => {
+                            if emitted.contains(&tag) {
+                                continue;
+                            }
+                            subs.push((sub.id, encode_info_value(value)));
+                            emitted.push(tag);
+                        }
+                        Some(TagChange::Remove) => {}
+                        None => subs.push((
+                            sub.id,
+                            info_body[sub.payload..sub.payload + sub.size].to_vec(),
+                        )),
+                    },
                     None => subs.push((
                         sub.id,
                         info_body[sub.payload..sub.payload + sub.size].to_vec(),
                     )),
-                },
-                None => subs.push((
-                    sub.id,
-                    info_body[sub.payload..sub.payload + sub.size].to_vec(),
-                )),
+                }
             }
         }
     }
@@ -277,7 +381,7 @@ fn write_wav_stream(
             }
         }
     }
-    let new_info = if subs.is_empty() && info_index.is_none() {
+    let new_info = if subs.is_empty() && (fields.is_some() || info_index.is_none()) {
         None
     } else {
         Some(info_chunk(&subs))
@@ -419,6 +523,22 @@ fn flac_atom(tag: &str) -> &'static str {
         "track" => "TRACKNUMBER",
         "language" => "LANGUAGE",
         "copyright" => "COPYRIGHT",
+        "album_artist" => "ALBUMARTIST",
+        "composer" => "COMPOSER",
+        "conductor" => "CONDUCTOR",
+        "disc" => "DISCNUMBER",
+        "subtitle" => "SUBTITLE",
+        "grouping" => "GROUPING",
+        "publisher" => "PUBLISHER",
+        "bpm" => "BPM",
+        "isrc" => "ISRC",
+        "catalog_number" => "CATALOGNUMBER",
+        "lyrics" => "LYRICS",
+        "network" => "NETWORK",
+        "synopsis" => "SYNOPSIS",
+        "sort_title" => "TITLESORT",
+        "sort_artist" => "ARTISTSORT",
+        "sort_album" => "ALBUMSORT",
         _ => "",
     }
 }
@@ -427,8 +547,14 @@ fn flac_atom(tag: &str) -> &'static str {
 /// editor does not map.
 fn flac_canonical(atom: &str) -> Option<&'static str> {
     let upper = atom.to_ascii_uppercase();
-    if upper == "DESCRIPTION" {
-        return Some("comment");
+    match upper.as_str() {
+        "DESCRIPTION" => return Some("comment"),
+        "ALBUM_ARTIST" => return Some("album_artist"),
+        "LABEL" | "ORGANIZATION" => return Some("publisher"),
+        "CATALOG_NUMBER" => return Some("catalog_number"),
+        "UNSYNCEDLYRICS" => return Some("lyrics"),
+        "SUMMARY" => return Some("synopsis"),
+        _ => {}
     }
     TAGS.iter()
         .find(|tag| {

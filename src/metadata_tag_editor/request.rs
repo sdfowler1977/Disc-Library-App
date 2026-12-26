@@ -23,10 +23,12 @@ fn extended_fields(container: Container, path: &Path, budget: &IoBudget) -> R<Va
     match container {
         Container::Flac => flac_fields(path, budget),
         Container::Mkv | Container::Webm => mkv_fields(path, budget),
-        _ => Err(format!(
-            "Extended fields are unavailable for {}",
-            container.name()
-        )),
+        Container::Opus => opus_fields(path, budget),
+        Container::Packed => packed_fields(path, budget),
+        Container::Wav => wav_fields(path, budget),
+        Container::Aiff => aiff_fields(path, budget),
+        Container::Mp3 => mp3_fields(path, budget),
+        Container::Mp4 | Container::M4a | Container::Mov => mp4_fields(path, budget),
     }
 }
 
@@ -116,6 +118,9 @@ fn execute_request(
     let mut results = if action == "inspect" {
         run_batch_indexed(&sources, workers, |_, source| {
             let (container, _) = detect_file(source, &budget)?;
+            let module = acquire_container_module(container)?;
+            debug_assert_eq!(module.get().family, container.family());
+            debug_assert_eq!(module.get().crc_table.len(), 256);
             let tags = read_tags_path(container, source, &budget)?;
             let mut result = json!({
                 "operation": "metadata_tag_editor", "action": action,
@@ -132,6 +137,7 @@ fn execute_request(
         let source = &sources[0];
         let original = FileState::source(source)?;
         let (container, _) = detect_file(source, &budget)?;
+        let _module = acquire_container_module(container)?;
         let sidecar = require_path(input, "sidecar")?;
         let tags = read_tags_path(container, source, &budget)?;
         let (target, format) = resolve_sidecar_target(&sidecar, &options)?;
@@ -225,6 +231,7 @@ fn execute_request(
                 None
             };
             let (container, _) = detect_file(source, &budget)?;
+            let _module = acquire_container_module(container)?;
             let mut effective = changes.clone();
             if action == "write" {
                 effective.retain(|tag, _| {

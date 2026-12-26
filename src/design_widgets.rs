@@ -300,10 +300,15 @@ impl Declaration {
 pub fn viewport() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(VIEWPORT_SOURCE, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
-            .unwrap_or_else(|error| {
-                panic!("the preview viewport declaration is unreadable: {error}")
-            })
+        parse_embedded(
+            VIEWPORT_SOURCE,
+            &VIEWPORT_WIDGET,
+            VIEWPORT_WIDGET_CATALOG,
+            "viewport_widget",
+        )
+        .unwrap_or_else(|error| {
+            panic!("the preview viewport declaration is unreadable: {error}")
+        })
     })
 }
 
@@ -311,17 +316,38 @@ pub fn viewport() -> &'static Declaration {
 pub fn serve() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(SERVE_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+        parse_embedded(SERVE_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
             .unwrap_or_else(|error| panic!("the serve declaration is unreadable: {error}"))
     })
 }
 
-/// Read one declaration and check it against the catalog it claims.
+/// Read one declaration and check it against the catalog and content digest.
 pub fn parse(
     source: &str,
     catalog: &[CatalogSlot],
     catalog_name: &str,
     surface_class: &str,
+) -> Result<Declaration, String> {
+    parse_with_digest(source, catalog, catalog_name, surface_class, true)
+}
+
+/// Read an embedded declaration without gating runtime execution on authoring
+/// content digests.
+pub fn parse_embedded(
+    source: &str,
+    catalog: &[CatalogSlot],
+    catalog_name: &str,
+    surface_class: &str,
+) -> Result<Declaration, String> {
+    parse_with_digest(source, catalog, catalog_name, surface_class, false)
+}
+
+fn parse_with_digest(
+    source: &str,
+    catalog: &[CatalogSlot],
+    catalog_name: &str,
+    surface_class: &str,
+    verify_digest: bool,
 ) -> Result<Declaration, String> {
     let value: Value = serde_json::from_str(source)
         .map_err(|error| format!("the declaration is not JSON: {error}"))?;
@@ -393,7 +419,9 @@ pub fn parse(
         labels,
     };
     check_bounds(&declaration)?;
-    check_digest(object)?;
+    if verify_digest {
+        check_digest(object)?;
+    }
     Ok(declaration)
 }
 

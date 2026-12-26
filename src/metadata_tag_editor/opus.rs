@@ -273,15 +273,99 @@ fn emit_packet(dst: &mut File, packet: &[u8], serial: [u8; 4], seq: &mut u32, bo
     Ok(written)
 }
 
+fn opus_fields(path: &Path, budget: &IoBudget) -> R<Value> {
+    use base64::Engine as _;
+    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    let headers = opus_headers(&mut file, file_len, budget)?;
+    let mut comments = Vec::new();
+    let mut pictures = Vec::new();
+    for (key, value) in opus_comments(&headers.tags)? {
+        check_cancelled()?;
+        if identity_field(&key) {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE") {
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(value.trim())
+                .map_err(|_| "Invalid Opus METADATA_BLOCK_PICTURE base64")?;
+            reserve_entry(&mut pictures, "Opus pictures")?;
+            pictures.push(flac_picture(&raw, budget)?);
+        } else {
+            reserve_entry(&mut comments, "Opus comments")?;
+            comments.push(json!({"key": key, "value": value}));
+        }
+    }
+    Ok(json!({"container": "opus", "comments": comments, "pictures": pictures}))
+}
+
 fn transform_opus(
     src: &mut File,
     file_len: u64,
     dst: &mut File,
     changes: Option<&TagChanges>,
     budget: &IoBudget,
+    fields: Option<&Value>,
 ) -> R<u64> {
+    use base64::Engine as _;
     let headers = opus_headers(src, file_len, budget)?;
-    let mut entries = if changes.is_some() {
+    let mut entries = if let Some(fields) = fields {
+        let object = fields.as_object().ok_or("Opus fields must be an object")?;
+        for key in object.keys() {
+            if !matches!(key.as_str(), "container" | "comments" | "pictures") {
+                return Err(format!("Unknown Opus fields key {key:?}"));
+            }
+        }
+        if object.get("container").and_then(Value::as_str) != Some("opus") {
+            return Err("Opus fields require container opus".into());
+        }
+        let comments = object
+            .get("comments")
+            .and_then(Value::as_array)
+            .ok_or("Opus comments must be an array")?;
+        let picture_values = match object.get("pictures") {
+            Some(Value::Array(items)) => items.as_slice(),
+            None => &[],
+            Some(_) => return Err("Opus pictures must be an array".into()),
+        };
+        let mut parsed = Vec::new();
+        for comment in comments {
+            check_cancelled()?;
+            let item = comment
+                .as_object()
+                .ok_or("Opus comment must be an object")?;
+            if item.len() != 2 || !item.contains_key("key") || !item.contains_key("value") {
+                return Err("Opus comment requires key and value only".into());
+            }
+            let key = item["key"]
+                .as_str()
+                .ok_or("Opus comment key must be text")?;
+            let value = item["value"]
+                .as_str()
+                .ok_or("Opus comment value must be text")?;
+            if key.is_empty()
+                || !key.bytes().all(|b| (0x20..=0x7d).contains(&b) && b != b'=')
+                || identity_field(key)
+                || key.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE")
+                || value.contains('\0')
+            {
+                return Err("Invalid or private Opus comment".into());
+            }
+            reserve_entry(&mut parsed, "Opus comments")?;
+            parsed.push((key.to_owned(), value.to_owned()));
+        }
+        for picture in picture_values {
+            check_cancelled()?;
+            let raw = flac_picture_bytes(picture, budget)?;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+            reserve_entry(&mut parsed, "Opus pictures")?;
+            parsed.push(("METADATA_BLOCK_PICTURE".to_owned(), encoded));
+        }
+        parsed
+    } else if changes.is_some() {
         opus_comments(&headers.tags)?
     } else {
         Vec::new()
@@ -381,9 +465,10 @@ fn write_opus_stream(
     dst: &mut File,
     changes: &TagChanges,
     budget: &IoBudget,
+    fields: Option<&Value>,
 ) -> R<u64> {
-    transform_opus(src, file_len, dst, Some(changes), budget)
+    transform_opus(src, file_len, dst, Some(changes), budget, fields)
 }
 fn strip_opus_stream(src: &mut File, file_len: u64, dst: &mut File, budget: &IoBudget) -> R<u64> {
-    transform_opus(src, file_len, dst, None, budget)
+    transform_opus(src, file_len, dst, None, budget, None)
 }

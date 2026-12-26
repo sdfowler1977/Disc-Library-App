@@ -5493,19 +5493,36 @@ impl Desktop {
                     "episode",
                     "copyright",
                     "language",
+                    "album_artist",
+                    "composer",
+                    "conductor",
+                    "disc",
+                    "subtitle",
+                    "grouping",
+                    "publisher",
+                    "bpm",
+                    "isrc",
+                    "catalog_number",
+                    "lyrics",
+                    "network",
+                    "synopsis",
+                    "sort_title",
+                    "sort_artist",
+                    "sort_album",
                 ] {
-                    let types = if matches!(tag, "track" | "season" | "episode") {
+                    let types = if matches!(tag, "track" | "disc" | "season" | "episode" | "bpm") {
                         json!({"type": ["string", "integer", "null"]})
                     } else {
                         json!({"type": ["string", "null"]})
                     };
                     properties.insert(tag.to_owned(), types.clone());
                     let mut nested_types = types;
-                    nested_types["type"] = if matches!(tag, "track" | "season" | "episode") {
-                        json!(["string", "integer", "null", "object"])
-                    } else {
-                        json!(["string", "null", "object"])
-                    };
+                    nested_types["type"] =
+                        if matches!(tag, "track" | "disc" | "season" | "episode" | "bpm") {
+                            json!(["string", "integer", "null", "object"])
+                        } else {
+                            json!(["string", "null", "object"])
+                        };
                     tag_properties.insert(tag.to_owned(), nested_types);
                 }
                 properties.insert(

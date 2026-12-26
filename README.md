@@ -37,12 +37,19 @@ If publication stops partway through, check the reported committed, failed
 and unstarted paths before retrying.
 
 The editor handles WAV, FLAC, MP3, AIFF/AIFC, WavPack, single-stream Ogg Opus,
-MP4, M4A, MOV, Matroska and WebM. NFO sidecars use movie, episode or album
-records. For repeated fields, use an extended JSON sidecar. Its `fields`
-object holds ordered FLAC comments and embedded pictures, or Matroska/WebM
-tag trees with their original target identities. Edit that object and use
-`import_sidecar` with `preview` first. Import replaces the extended inventory.
-The scalar `tags` summary is for display when `fields` is present.
+MP4, M4A, MOV, Matroska and WebM across 28 portable canonical content tags
+(including album artist, composer, conductor, disc, subtitle, grouping,
+publisher, BPM, ISRC, catalog number, lyrics, network, synopsis, and sort
+keys). NFO sidecars use movie, episode or album records. For repeated fields,
+custom atoms/frames, and embedded artwork across any supported container, use
+an extended JSON sidecar (`extended: true`). Its `fields` object holds the
+container's full structured non-identity inventory (ordered FLAC/Opus comments
+and pictures, WavPack APEv2 text and binary items, WAV `LIST/INFO` atoms,
+MP3/AIFF ID3v2 frames and `APIC` artwork, MP4/M4A/MOV `ilst`/freeform/`covr`
+entries, or Matroska/WebM tag trees with their original target identities).
+Edit that object and use `import_sidecar` with `preview` first. Import replaces
+the extended inventory. The scalar `tags` summary is for display when `fields`
+is present.
 
 ## Quick Build & Verification
 

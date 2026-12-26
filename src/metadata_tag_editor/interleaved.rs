@@ -141,12 +141,45 @@ fn aiff_write_chunk(dst: &mut File, id: &[u8; 4], data: &[u8]) -> R<u64> {
     }
     Ok(8 + size as u64 + u64::from(size & 1))
 }
+fn aiff_fields(path: &Path, budget: &IoBudget) -> R<Value> {
+    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    let mut text_chunks = Vec::new();
+    let mut id3_frames = Vec::new();
+    let mut pictures = Vec::new();
+    for chunk in aiff_chunks(&mut file, file_len)? {
+        check_cancelled()?;
+        if aiff_key(&chunk.id).is_some() {
+            let id = std::str::from_utf8(&chunk.id).map_err(|_| "AIFF chunk id is not ASCII")?;
+            let data = budget.read_exact_at(&mut file, chunk.start + 8, chunk.size, "AIFF text")?;
+            reserve_entry(&mut text_chunks, "AIFF text fields")?;
+            text_chunks.push(json!({"id": id, "value": aiff_text(&data)}));
+        } else if &chunk.id == b"ID3 " {
+            let (version, frames) = aiff_id3(&mut file, &chunk, budget)?;
+            let (parsed_frames, parsed_pictures) = id3_frames_to_fields(&frames, version, budget)?;
+            id3_frames.extend(parsed_frames);
+            pictures.extend(parsed_pictures);
+        }
+    }
+    Ok(json!({
+        "container": "aiff",
+        "text_chunks": text_chunks,
+        "id3_frames": id3_frames,
+        "pictures": pictures,
+    }))
+}
+
 fn aiff_stream(
     src: &mut File,
     file_len: u64,
     dst: &mut File,
     changes: Option<&TagChanges>,
+    language_default: &str,
     budget: &IoBudget,
+    fields: Option<&Value>,
 ) -> R<u64> {
     let chunks = aiff_chunks(src, file_len)?;
     if let Some(changes) = changes {
@@ -159,15 +192,74 @@ fn aiff_stream(
     let mut legacy = Vec::new();
     let mut version = 4u8;
     let mut has_id3 = false;
-    for chunk in &chunks {
-        if &chunk.id == b"ID3 " {
-            if has_id3 {
-                return Err("Multiple AIFF ID3 chunks need explicit reconciliation".into());
+    let mut field_text_chunks: Option<Vec<([u8; 4], Vec<u8>)>> = None;
+    if let Some(fields) = fields {
+        let obj = fields.as_object().ok_or("AIFF fields must be an object")?;
+        for key in obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "container" | "text_chunks" | "id3_frames" | "pictures"
+            ) {
+                return Err(format!("Unknown AIFF fields key {key:?}"));
             }
-            has_id3 = true;
-            let (v, frames) = aiff_id3(src, chunk, budget)?;
-            version = v;
-            legacy = frames;
+        }
+        if obj.get("container").and_then(Value::as_str) != Some("aiff") {
+            return Err("AIFF fields require container aiff".into());
+        }
+        let raw_chunks = obj
+            .get("text_chunks")
+            .and_then(Value::as_array)
+            .ok_or("AIFF text_chunks must be an array")?;
+        let raw_frames = match obj.get("id3_frames") {
+            Some(Value::Array(items)) => items.as_slice(),
+            None => &[],
+            Some(_) => return Err("AIFF id3_frames must be an array".into()),
+        };
+        let raw_pictures = match obj.get("pictures") {
+            Some(Value::Array(items)) => items.as_slice(),
+            None => &[],
+            Some(_) => return Err("AIFF pictures must be an array".into()),
+        };
+        let mut parsed_chunks = Vec::new();
+        for entry in raw_chunks {
+            check_cancelled()?;
+            let item = entry
+                .as_object()
+                .ok_or("AIFF text chunk entry must be an object")?;
+            if item.len() != 2 || !item.contains_key("id") || !item.contains_key("value") {
+                return Err("AIFF text chunk entry requires id and value only".into());
+            }
+            let id_str = item["id"]
+                .as_str()
+                .ok_or("AIFF text chunk id must be text")?;
+            let value = item["value"]
+                .as_str()
+                .ok_or("AIFF text chunk value must be text")?;
+            let bytes = id_str.as_bytes();
+            if bytes.len() != 4 {
+                return Err(format!("Invalid AIFF text chunk id {id_str:?}"));
+            }
+            let id: [u8; 4] = bytes.try_into().unwrap();
+            if aiff_key(&id).is_none() {
+                return Err(format!("Unsupported AIFF text chunk id {id_str:?}"));
+            }
+            reserve_entry(&mut parsed_chunks, "AIFF text fields")?;
+            parsed_chunks.push((id, aiff_bytes(value)?));
+        }
+        field_text_chunks = Some(parsed_chunks);
+        legacy = parse_id3_extended_frames(raw_frames, raw_pictures, budget)?;
+        version = 4;
+    } else {
+        for chunk in &chunks {
+            if &chunk.id == b"ID3 " {
+                if has_id3 {
+                    return Err("Multiple AIFF ID3 chunks need explicit reconciliation".into());
+                }
+                has_id3 = true;
+                let (v, frames) = aiff_id3(src, chunk, budget)?;
+                version = v;
+                legacy = frames;
+            }
         }
     }
     let mut id3 = Vec::new();
@@ -192,7 +284,7 @@ fn aiff_stream(
     if let Some(changes) = changes {
         let language = match changes.get("language") {
             Some(TagChange::Set(v)) => normalize_language(v)?,
-            _ => "eng".to_owned(),
+            _ => language_default.to_owned(),
         };
         for key in ID3_ORDER {
             if let Some(TagChange::Set(value)) = changes.get(key) {
@@ -228,7 +320,44 @@ fn aiff_stream(
     }
     let mut total = 12u64;
     let mut canonical = Vec::new();
-    if let Some(changes) = changes {
+    if let Some(mut supplied) = field_text_chunks {
+        let mut emitted = Vec::new();
+        for (id, bytes) in supplied.drain(..) {
+            if let Some(key) = aiff_key(&id) {
+                if let Some(changes) = changes {
+                    match changes.get(key) {
+                        Some(TagChange::Set(value)) => {
+                            if !emitted.contains(&key) {
+                                reserve_entry(&mut canonical, "AIFF text fields")?;
+                                canonical.push((id, aiff_bytes(value)?));
+                                emitted.push(key);
+                            }
+                        }
+                        Some(TagChange::Remove) => {}
+                        None => {
+                            reserve_entry(&mut canonical, "AIFF text fields")?;
+                            canonical.push((id, bytes));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(changes) = changes {
+            for (key, id) in [
+                ("title", *b"NAME"),
+                ("artist", *b"AUTH"),
+                ("comment", *b"ANNO"),
+                ("copyright", *b"(c) "),
+            ] {
+                if !emitted.contains(&key) {
+                    if let Some(TagChange::Set(value)) = changes.get(key) {
+                        reserve_entry(&mut canonical, "AIFF text fields")?;
+                        canonical.push((id, aiff_bytes(value)?));
+                    }
+                }
+            }
+        }
+    } else if let Some(changes) = changes {
         for (key, id) in [
             ("title", *b"NAME"),
             ("artist", *b"AUTH"),
@@ -241,11 +370,12 @@ fn aiff_stream(
             }
         }
     }
+    let replace_text = fields.is_some();
     for chunk in &chunks {
         let omit = aiff_identity(src, chunk)?
             || &chunk.id == b"ID3 "
             || aiff_key(&chunk.id).is_some_and(|key| {
-                changes.is_some_and(|c| c.contains_key(key)) || changes.is_none()
+                replace_text || changes.is_some_and(|c| c.contains_key(key)) || changes.is_none()
             });
         if !omit {
             total = total
@@ -274,7 +404,7 @@ fn aiff_stream(
         let omit = aiff_identity(src, chunk)?
             || &chunk.id == b"ID3 "
             || aiff_key(&chunk.id).is_some_and(|key| {
-                changes.is_some_and(|c| c.contains_key(key)) || changes.is_none()
+                replace_text || changes.is_some_and(|c| c.contains_key(key)) || changes.is_none()
             });
         if !omit {
             budget.copy_range(src, dst, chunk.start, chunk.end - chunk.start)?;
@@ -293,10 +423,12 @@ fn write_aiff_stream(
     file_len: u64,
     dst: &mut File,
     changes: &TagChanges,
+    language_default: &str,
     budget: &IoBudget,
+    fields: Option<&Value>,
 ) -> R<u64> {
-    aiff_stream(src, file_len, dst, Some(changes), budget)
+    aiff_stream(src, file_len, dst, Some(changes), language_default, budget, fields)
 }
 fn strip_aiff_stream(src: &mut File, file_len: u64, dst: &mut File, budget: &IoBudget) -> R<u64> {
-    aiff_stream(src, file_len, dst, None, budget)
+    aiff_stream(src, file_len, dst, None, "eng", budget, None)
 }

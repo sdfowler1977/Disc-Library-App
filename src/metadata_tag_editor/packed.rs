@@ -156,17 +156,124 @@ fn packed_write_item(dst: &mut File, item: &PackedItem) -> R<u64> {
         .map_err(|e| format!("Failed to write WavPack item: {e}"))?;
     Ok(9 + item.key.len() as u64 + item.value.len() as u64)
 }
+fn packed_fields(path: &Path, budget: &IoBudget) -> R<Value> {
+    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    let image = packed_image(&mut file, len, budget)?;
+    let mut items = Vec::new();
+    for item in image.items {
+        check_cancelled()?;
+        if identity_field(&item.key) {
+            continue;
+        }
+        reserve_entry(&mut items, "WavPack APE items")?;
+        if item.flags & 6 == 0 {
+            let text =
+                std::str::from_utf8(&item.value).map_err(|_| "A WavPack text item is not UTF-8")?;
+            items.push(json!({"key": item.key, "value": text}));
+        } else {
+            items.push(json!({
+                "key": item.key,
+                "flags": item.flags,
+                "data_hex": flac_hex(&item.value)?
+            }));
+        }
+    }
+    Ok(json!({"container": "wv", "items": items}))
+}
+
+fn parse_packed_fields(fields: &Value, budget: &IoBudget) -> R<Vec<PackedItem>> {
+    let object = fields
+        .as_object()
+        .ok_or("WavPack fields must be an object")?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "container" | "items") {
+            return Err(format!("Unknown WavPack fields key {key:?}"));
+        }
+    }
+    if object.get("container").and_then(Value::as_str) != Some("wv") {
+        return Err("WavPack fields require container wv".into());
+    }
+    let raw_items = object
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or("WavPack items must be an array")?;
+    let mut out = Vec::new();
+    for entry in raw_items {
+        check_cancelled()?;
+        let item = entry
+            .as_object()
+            .ok_or("WavPack APE item must be an object")?;
+        for k in item.keys() {
+            if !matches!(k.as_str(), "key" | "value" | "flags" | "data_hex") {
+                return Err(format!("Unknown WavPack APE item key {k:?}"));
+            }
+        }
+        let key = item
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or("WavPack APE item key must be text")?;
+        if !(2..=255).contains(&key.len())
+            || !key.bytes().all(|b| (0x20..=0x7e).contains(&b))
+            || identity_field(key)
+        {
+            return Err("Invalid or private WavPack APE item key".into());
+        }
+        let (flags, value) = match (item.get("value"), item.get("data_hex")) {
+            (Some(Value::String(text)), None) => {
+                if item.contains_key("flags") {
+                    return Err("Text WavPack APE item must not set binary flags".into());
+                }
+                (0u32, text.as_bytes().to_vec())
+            }
+            (None, Some(Value::String(hex))) => {
+                let flags = u32::try_from(
+                    item.get("flags")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(2),
+                )
+                .map_err(|_| "WavPack APE item flags exceed u32")?;
+                if flags & 6 == 0 {
+                    return Err("Binary WavPack APE item requires non-text flags".into());
+                }
+                let data = flac_unhex(hex, budget)?;
+                (flags, data)
+            }
+            _ => {
+                return Err(
+                    "WavPack APE item must carry either text value or binary data_hex".into(),
+                );
+            }
+        };
+        reserve_entry(&mut out, "WavPack output items")?;
+        out.push(PackedItem {
+            key: key.to_owned(),
+            flags,
+            value,
+        });
+    }
+    Ok(out)
+}
+
 fn write_packed_stream(
     src: &mut File,
     len: u64,
     dst: &mut File,
     changes: &TagChanges,
     budget: &IoBudget,
+    fields: Option<&Value>,
 ) -> R<u64> {
     let image = packed_image(src, len, budget)?;
+    let source_items = match fields {
+        Some(fields) => parse_packed_fields(fields, budget)?,
+        None => image.items,
+    };
     let mut output = Vec::new();
     let mut emitted = Vec::new();
-    for item in image.items {
+    for item in source_items {
         check_cancelled()?;
         if identity_field(&item.key) {
             continue;

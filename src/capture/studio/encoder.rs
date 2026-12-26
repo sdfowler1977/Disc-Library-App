@@ -38,8 +38,13 @@ use crate::hw_encoder_tuning::{
 /// asks the machine for the best profile its writer can take and hands the
 /// picture over in the format that profile names, which is what keeps the
 /// receipt true.
-const PATH_CODECS: &[VideoCodec] =
-    &[VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1];
+const PATH_CODECS: &[VideoCodec] = &[
+    VideoCodec::H264,
+    VideoCodec::Hevc,
+    VideoCodec::Av1,
+    VideoCodec::H264Intra,
+    VideoCodec::HevcIntra,
+];
 
 /// The depth the studio's own picture paths carry.
 const PATH_DEPTH: u32 = 10;
@@ -200,13 +205,28 @@ impl EncoderConfig {
         if studio.audio_bitrate_kbps == 0 {
             return Err("The audio bitrate must be positive".into());
         }
-        let (profile, changes) = negotiate_profile(
+        if let Some(max_kbps) = studio.video_max_bitrate_kbps {
+            if max_kbps < studio.video_bitrate_kbps {
+                return Err(
+                    "The maximum video bitrate must be at least the target video bitrate".into(),
+                );
+            }
+        }
+        if !(1..=2).contains(&studio.vbr_passes) {
+            return Err("The VBR pass count must be 1 or 2".into());
+        }
+        if let Some(crf) = studio.crf_quality {
+            if crf > 51 {
+                return Err("The CRF quality must be between 0 and 51".into());
+            }
+        }
+        let (profile, changes) = negotiate_profile_for_settings(
+            studio,
             width,
             height,
-            studio.fps,
-            studio.video_bitrate_kbps,
-            studio.encoder,
             &crate::media::encoder_families(),
+            PATH_CODECS,
+            PATH_DEPTH,
         );
         Ok(Self {
             width,
@@ -247,23 +267,167 @@ impl EncoderConfig {
     pub fn announcement(&self) -> String {
         let receipt = self.receipt();
         let mut text = format!(
-            "codec={} format={} depth={} rate={} hardware={} bitrate={} lookahead={} \
-             keyframes={}",
+            "codec={} format={} depth={} rate={} hardware={} bitrate={} max_bitrate={} passes={} \
+             lookahead={} keyframes={}",
             receipt.codec.label(),
             receipt.pixel_format.label(),
             receipt.bit_depth,
             hw_encoder_tuning::mode_label(receipt.rate_control),
             receipt.hardware,
             receipt.bitrate_kbps,
+            self.profile.rate.max_bitrate_kbps,
+            self.profile.rate.passes,
             receipt.lookahead_frames,
             self.profile.keyframe_interval_frames,
         );
+        if let Some(crf) = self.profile.rate.crf_quality {
+            text.push_str(&format!(" crf={crf}"));
+        }
         for change in receipt.changes() {
             text.push_str(" | ");
             text.push_str(&change);
         }
         text
     }
+}
+
+fn parse_studio_codec(raw: &str) -> VideoCodec {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hevc" | "h265" | "h.265" => VideoCodec::Hevc,
+        "av1" | "av01" => VideoCodec::Av1,
+        "h264_intra" | "h264-intra" | "avc_intra" | "avc-intra" => VideoCodec::H264Intra,
+        "hevc_intra" | "hevc-intra" | "h265_intra" | "h265-intra" => VideoCodec::HevcIntra,
+        _ => VideoCodec::H264,
+    }
+}
+
+fn parse_studio_rate_control(raw: &str, vbr_passes: u8) -> RateControlMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cbr" | "constant" | "constantbitrate" => RateControlMode::ConstantBitrate,
+        "vbr_2pass" | "vbr2" | "vbr-2pass" | "2pass" | "twopass" => {
+            RateControlMode::VariableBitrate2Pass
+        }
+        "vbr" | "vbr_1pass" | "vbr1" | "vbr-1pass" | "variable" | "variablebitrate" => {
+            if vbr_passes >= 2 {
+                RateControlMode::VariableBitrate2Pass
+            } else {
+                RateControlMode::VariableBitrate
+            }
+        }
+        "cqp" | "constantquantizer" | "cq" => RateControlMode::ConstantQuantizer,
+        "crf" | "constantratefactor" => RateControlMode::ConstantRateFactor,
+        "lossless" => RateControlMode::Lossless,
+        _ => RateControlMode::VariableBitrate,
+    }
+}
+
+/// Negotiate the live Studio encoder profile directly from the saved
+/// `StudioSettings` (honoring chosen codec including edit-ready All-Intra
+/// mezzanine options, rate-control mode, explicit target+max bitrate, 1/2-pass
+/// VBR, CRF quality, lookahead depth, and keyframe interval).
+fn negotiate_profile_for_settings(
+    studio: &StudioSettings,
+    width: u32,
+    height: u32,
+    families: &[CodecSupport],
+    path_codecs: &[VideoCodec],
+    path_depth: u32,
+) -> (EncoderProfile, ProfileChanges) {
+    let hardware = !matches!(studio.encoder, EncoderPreference::Software);
+    let requested_codec = parse_studio_codec(&studio.video_codec);
+    let requested_rate_control = parse_studio_rate_control(&studio.rate_control, studio.vbr_passes);
+    let request = CodecProfile {
+        codec: requested_codec,
+        bit_depth: requested_codec.default_bit_depth(),
+        rate_control: requested_rate_control,
+        lookahead_frames: studio.lookahead_frames,
+        hardware,
+    };
+    let mut codec = crate::media::negotiate(&request, families);
+    let mut changes = codec.adjustments.clone();
+
+    if !path_codecs.contains(&codec.codec) {
+        let allowed = path_codecs[0];
+        changes.push(CodecAdjustment::CarryPath {
+            asked: codec.codec,
+            allowed,
+            asked_depth: codec.bit_depth,
+            allowed_depth: path_depth,
+        });
+        codec.codec = allowed;
+        codec.bit_depth = codec.bit_depth.min(path_depth);
+        codec.pixel_format = PixelFormat::for_bit_depth(codec.bit_depth);
+    }
+
+    let entry = families
+        .iter()
+        .find(|entry| entry.codec == codec.codec && entry.hardware == codec.hardware)
+        .or_else(|| families.iter().find(|entry| entry.codec == codec.codec));
+    match entry {
+        Some(entry) => {
+            if entry.hardware != codec.hardware {
+                changes.push(CodecAdjustment::SoftwarePath);
+                codec.hardware = entry.hardware;
+            }
+            if !entry.rate_control_modes.is_empty()
+                && !entry.rate_control_modes.contains(&codec.rate_control)
+            {
+                let allowed = entry.rate_control_modes[0];
+                changes.push(CodecAdjustment::RateControl {
+                    asked: codec.rate_control,
+                    allowed,
+                });
+                codec.rate_control = allowed;
+            }
+            if codec.bit_depth > entry.max_bit_depth {
+                changes.push(CodecAdjustment::BitDepth {
+                    asked: codec.bit_depth,
+                    allowed: entry.max_bit_depth,
+                });
+                codec.bit_depth = entry.max_bit_depth;
+                codec.pixel_format = PixelFormat::for_bit_depth(codec.bit_depth);
+            }
+        }
+        None => {
+            codec.hardware = false;
+            changes.push(CodecAdjustment::SoftwarePath);
+        }
+    }
+    codec.adjustments = changes.clone();
+
+    let effective_passes = if codec.rate_control == RateControlMode::VariableBitrate2Pass {
+        2
+    } else {
+        studio.vbr_passes.clamp(1, 2)
+    };
+    let rate = RateProfile::for_bitrate_bounds(
+        studio.video_bitrate_kbps,
+        studio.video_max_bitrate_kbps,
+        codec.rate_control,
+        effective_passes,
+        studio.crf_quality,
+    );
+    let settings = RateControlSettings::for_rate(&rate, &codec);
+    let keyframe_interval_frames = if codec.codec.is_intraframe() {
+        1
+    } else if studio.keyframe_interval_frames > 0 {
+        studio.keyframe_interval_frames
+    } else {
+        GopProfile::for_format(PictureFormat::new(width, height, studio.fps))
+            .keyframe_interval_frames
+    };
+    (
+        EncoderProfile {
+            codec: codec.codec,
+            pixel_format: codec.pixel_format,
+            bit_depth: codec.bit_depth,
+            rate,
+            lookahead_frames: settings.lookahead_frames,
+            hardware: codec.hardware,
+            keyframe_interval_frames,
+        },
+        ProfileChanges::from_adjustments(&changes),
+    )
 }
 
 /// The profile the studio records with, worked out from what the machine's
@@ -1235,5 +1399,79 @@ mod tests {
             packetizer.next_video(250 + 8 * 250).unwrap(),
             PacketKind::KeyFrame
         );
+    }
+
+    #[test]
+    fn saved_rate_control_max_bitrate_passes_crf_and_mezzanine_codecs_reach_live_encoder() {
+        // 1. VBR 2-pass with explicit target and max bitrate pair.
+        let vbr2 = StudioSettings {
+            video_codec: "h264".into(),
+            rate_control: "vbr_2pass".into(),
+            video_bitrate_kbps: 15_000,
+            video_max_bitrate_kbps: Some(25_000),
+            vbr_passes: 2,
+            keyframe_interval_frames: 48,
+            ..StudioSettings::default()
+        };
+        let cfg = EncoderConfig::from_settings(&vbr2, 1_920, 1_080).unwrap();
+        assert_eq!(cfg.profile.codec, VideoCodec::H264);
+        assert_eq!(cfg.profile.rate.mode, RateControlMode::VariableBitrate2Pass);
+        assert_eq!(cfg.profile.rate.target_bitrate_kbps, 15_000);
+        assert_eq!(cfg.profile.rate.max_bitrate_kbps, 25_000);
+        assert_eq!(cfg.profile.rate.passes, 2);
+        assert_eq!(cfg.profile.keyframe_interval_frames, 48);
+        assert!(cfg.announcement().contains("max_bitrate=25000"));
+        assert!(cfg.announcement().contains("passes=2"));
+
+        // 2. CBR honors constant bitrate without inflating max_bitrate by 50%.
+        let cbr = StudioSettings {
+            video_codec: "h264".into(),
+            rate_control: "cbr".into(),
+            video_bitrate_kbps: 10_000,
+            video_max_bitrate_kbps: None,
+            ..StudioSettings::default()
+        };
+        let cbr_cfg = EncoderConfig::from_settings(&cbr, 1_920, 1_080).unwrap();
+        assert_eq!(cbr_cfg.profile.rate.mode, RateControlMode::ConstantBitrate);
+        assert_eq!(cbr_cfg.profile.rate.target_bitrate_kbps, 10_000);
+        assert_eq!(cbr_cfg.profile.rate.max_bitrate_kbps, 10_000);
+
+        // 3. CRF propagates explicit quality factor and mode.
+        let crf = StudioSettings {
+            video_codec: "h264".into(),
+            rate_control: "crf".into(),
+            crf_quality: Some(18),
+            ..StudioSettings::default()
+        };
+        let crf_cfg = EncoderConfig::from_settings(&crf, 1_920, 1_080).unwrap();
+        assert_eq!(crf_cfg.profile.rate.mode, RateControlMode::ConstantRateFactor);
+        assert_eq!(crf_cfg.profile.rate.crf_quality, Some(18));
+        assert!(crf_cfg.announcement().contains("crf=18"));
+
+        // 4. Edit-ready intraframe mezzanine codecs enforce keyframe_interval_frames = 1.
+        let h264_intra = StudioSettings {
+            video_codec: "h264_intra".into(),
+            rate_control: "vbr_1pass".into(),
+            video_bitrate_kbps: 80_000,
+            video_max_bitrate_kbps: Some(100_000),
+            ..StudioSettings::default()
+        };
+        let intra_cfg = EncoderConfig::from_settings(&h264_intra, 1_920, 1_080).unwrap();
+        assert_eq!(intra_cfg.profile.codec, VideoCodec::H264Intra);
+        assert_eq!(intra_cfg.profile.keyframe_interval_frames, 1);
+        assert_eq!(intra_cfg.profile.rate.max_bitrate_kbps, 100_000);
+
+        let hevc_intra = StudioSettings {
+            video_codec: "hevc_intra".into(),
+            rate_control: "cqp".into(),
+            crf_quality: Some(14),
+            ..StudioSettings::default()
+        };
+        let hevc_cfg = EncoderConfig::from_settings(&hevc_intra, 1_920, 1_080).unwrap();
+        assert_eq!(hevc_cfg.profile.codec, VideoCodec::HevcIntra);
+        assert_eq!(hevc_cfg.profile.bit_depth, 10);
+        assert_eq!(hevc_cfg.profile.pixel_format, PixelFormat::P010);
+        assert_eq!(hevc_cfg.profile.keyframe_interval_frames, 1);
+        assert_eq!(hevc_cfg.profile.rate.mode, RateControlMode::ConstantQuantizer);
     }
 }

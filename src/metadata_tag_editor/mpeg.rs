@@ -2,7 +2,7 @@
 // MP3 (ID3v2.2 / v2.3 / v2.4, APEv2/Lyrics3 trailers, ID3v1 / ID3v1.1)
 // ---------------------------------------------------------------------------
 
-const ID3_ORDER: [&str; 9] = [
+const ID3_ORDER: [&str; 25] = [
     "title",
     "artist",
     "album",
@@ -12,6 +12,22 @@ const ID3_ORDER: [&str; 9] = [
     "language",
     "copyright",
     "comment",
+    "album_artist",
+    "composer",
+    "conductor",
+    "disc",
+    "subtitle",
+    "grouping",
+    "publisher",
+    "bpm",
+    "isrc",
+    "catalog_number",
+    "lyrics",
+    "network",
+    "synopsis",
+    "sort_title",
+    "sort_artist",
+    "sort_album",
 ];
 
 /// Standard 192-entry ID3v1 / Winamp genre table (indices 0..=191; 255 = unset).
@@ -221,8 +237,31 @@ fn id3_atom(tag: &str) -> &'static str {
         "language" => "TLAN",
         "copyright" => "TCOP",
         "comment" => "COMM",
+        "album_artist" => "TPE2",
+        "composer" => "TCOM",
+        "conductor" => "TPE3",
+        "disc" => "TPOS",
+        "subtitle" => "TIT3",
+        "grouping" => "TIT1",
+        "publisher" => "TPUB",
+        "bpm" => "TBPM",
+        "isrc" => "TSRC",
+        "catalog_number" | "network" | "synopsis" => "TXXX",
+        "lyrics" => "USLT",
+        "sort_title" => "TSOT",
+        "sort_artist" => "TSOP",
+        "sort_album" => "TSOA",
         _ => "",
     }
+}
+
+fn id3_txxx_desc(tag: &str) -> Option<&'static str> {
+    Some(match tag {
+        "catalog_number" => "CATALOGNUMBER",
+        "network" => "NETWORK",
+        "synopsis" => "SYNOPSIS",
+        _ => return None,
+    })
 }
 
 fn id3_tag(id: &str, version: u8) -> Option<&'static str> {
@@ -237,6 +276,19 @@ fn id3_tag(id: &str, version: u8) -> Option<&'static str> {
             "TLA" => "language",
             "TCR" => "copyright",
             "COM" => "comment",
+            "TP2" => "album_artist",
+            "TCM" => "composer",
+            "TP3" => "conductor",
+            "TPA" => "disc",
+            "TT3" => "subtitle",
+            "TT1" => "grouping",
+            "TPB" => "publisher",
+            "TBP" => "bpm",
+            "TRC" => "isrc",
+            "ULT" => "lyrics",
+            "TST" => "sort_title",
+            "TSP" => "sort_artist",
+            "TSA" => "sort_album",
             _ => return None,
         });
     }
@@ -250,6 +302,19 @@ fn id3_tag(id: &str, version: u8) -> Option<&'static str> {
         "TLAN" | "TLA" => "language",
         "TCOP" | "TCR" => "copyright",
         "COMM" | "COM" => "comment",
+        "TPE2" | "TP2" => "album_artist",
+        "TCOM" | "TCM" => "composer",
+        "TPE3" | "TP3" => "conductor",
+        "TPOS" | "TPA" => "disc",
+        "TIT3" | "TT3" => "subtitle",
+        "TIT1" | "TT1" => "grouping",
+        "TPUB" | "TPB" => "publisher",
+        "TBPM" | "TBP" => "bpm",
+        "TSRC" | "TRC" => "isrc",
+        "USLT" | "ULT" => "lyrics",
+        "TSOT" | "TST" => "sort_title",
+        "TSOP" | "TSP" => "sort_artist",
+        "TSOA" | "TSA" => "sort_album",
         _ => return None,
     })
 }
@@ -265,6 +330,20 @@ fn id3_v22_atom(tag: &str) -> &'static str {
         "language" => "TLA",
         "copyright" => "TCR",
         "comment" => "COM",
+        "album_artist" => "TP2",
+        "composer" => "TCM",
+        "conductor" => "TP3",
+        "disc" => "TPA",
+        "subtitle" => "TT3",
+        "grouping" => "TT1",
+        "publisher" => "TPB",
+        "bpm" => "TBP",
+        "isrc" => "TRC",
+        "catalog_number" | "network" | "synopsis" => "TXX",
+        "lyrics" => "ULT",
+        "sort_title" => "TST",
+        "sort_artist" => "TSP",
+        "sort_album" => "TSA",
         _ => "",
     }
 }
@@ -888,29 +967,28 @@ fn decode_id3_text(enc: u8, bytes: &[u8], _version: u8) -> String {
     decoded.trim_end_matches('\0').to_owned()
 }
 
-fn decode_comm(payload: &[u8], version: u8) -> String {
-    // ID3v2.2 COM, v2.3 COMM, and v2.4 COMM all share the same payload layout:
-    // [text_encoding: u8][language: 3 bytes][short_desc + terminator][text].
+fn decode_comm_parts(payload: &[u8], version: u8) -> Option<(String, String, String)> {
     if payload.len() < 5 {
-        return String::new();
+        return None;
     }
     let enc = payload[0];
+    let lang = String::from_utf8_lossy(&payload[1..4]).into_owned();
     let rest = &payload[4..];
     let term_len = if enc == 1 || enc == 2 { 2 } else { 1 };
-    let mut desc_end = None;
     let mut index = 0;
     while index + term_len <= rest.len() {
         if rest[index..index + term_len].iter().all(|byte| *byte == 0) {
-            desc_end = Some(index + term_len);
-            break;
+            let desc = decode_id3_text(enc, &rest[..index], version);
+            let text = decode_id3_text(enc, &rest[index + term_len..], version);
+            return Some((lang, desc, text));
         }
         index += term_len;
     }
-    let text = match desc_end {
-        Some(end) => &rest[end..],
-        None => rest,
-    };
-    decode_id3_text(enc, text, version)
+    Some((lang, String::new(), decode_id3_text(enc, rest, version)))
+}
+
+fn decode_comm(payload: &[u8], version: u8) -> String {
+    decode_comm_parts(payload, version).map_or_else(String::new, |(_, _, text)| text)
 }
 
 fn decode_txxx(payload: &[u8], version: u8) -> Option<(String, String)> {
@@ -936,22 +1014,26 @@ fn is_txxx_frame(id: &str, version: u8) -> bool {
     id == "TXXX" || (version == 2 && id == "TXX")
 }
 
-fn is_txxx_comment(frame: &Id3Frame, version: u8) -> bool {
+fn id3_txxx_tag(frame: &Id3Frame, version: u8) -> Option<&'static str> {
     if !is_txxx_frame(&frame.id, version) {
-        return false;
+        return None;
     }
-    decode_txxx(&frame.payload, version)
-        .is_some_and(|(desc, _)| desc.trim().eq_ignore_ascii_case("comment"))
+    let (desc, _) = decode_txxx(&frame.payload, version)?;
+    let upper = desc.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "COMMENT" => Some("comment"),
+        "CATALOGNUMBER" | "CATALOG_NUMBER" => Some("catalog_number"),
+        "NETWORK" => Some("network"),
+        "SYNOPSIS" | "SUMMARY" => Some("synopsis"),
+        _ => None,
+    }
 }
 
 fn id3_frame_tag(frame: &Id3Frame, version: u8) -> Option<&'static str> {
     if let Some(tag) = id3_tag(&frame.id, version) {
         return Some(tag);
     }
-    if is_txxx_comment(frame, version) {
-        return Some("comment");
-    }
-    None
+    id3_txxx_tag(frame, version)
 }
 
 fn decode_id3_frame_text(frame: &Id3Frame, tag: &str, version: u8) -> Option<String> {
@@ -970,7 +1052,7 @@ fn decode_frame_text(tag: &str, payload: &[u8], version: u8) -> Option<String> {
     if payload.is_empty() {
         return None;
     }
-    if tag == "comment" {
+    if matches!(tag, "comment" | "lyrics") {
         let text = decode_comm(payload, version);
         return if text.trim().is_empty() {
             None
@@ -1150,11 +1232,15 @@ fn id3_frame_value(tag: &str, value: &str, language: &str) -> String {
 
 fn build_frame(tag: &str, value: &str, language: &str) -> Vec<u8> {
     let id = id3_atom(tag);
-    let mut payload = Vec::with_capacity(4 + value.len());
+    let mut payload = Vec::with_capacity(16 + value.len());
     // The text of an ID3v2.4 frame is written as UTF-8.
     payload.push(3u8);
-    if tag == "comment" {
+    if matches!(tag, "comment" | "lyrics") {
         payload.extend_from_slice(language.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(value.as_bytes());
+    } else if let Some(desc) = id3_txxx_desc(tag) {
+        payload.extend_from_slice(desc.as_bytes());
         payload.push(0);
         payload.extend_from_slice(value.as_bytes());
     } else {
@@ -1193,16 +1279,27 @@ fn build_v23_frame(tag: &str, value: &str, language: &str) -> R<Vec<u8>> {
     let (enc, text) = encode_id3_v22_text(value);
     let mut payload = Vec::new();
     payload
-        .try_reserve_exact(text.len() + 8)
+        .try_reserve_exact(text.len() + 32)
         .map_err(|_| "Failed to allocate an ID3 frame")?;
     payload.push(enc);
-    if tag == "comment" {
+    if matches!(tag, "comment" | "lyrics") {
         payload.extend_from_slice(language.as_bytes());
         payload.extend_from_slice(if enc == 1 {
             &[0xff, 0xfe, 0, 0][..]
         } else {
             &[0][..]
         });
+    } else if let Some(desc) = id3_txxx_desc(tag) {
+        if enc == 1 {
+            payload.extend_from_slice(&[0xff, 0xfe]);
+            for unit in desc.encode_utf16() {
+                payload.extend_from_slice(&unit.to_le_bytes());
+            }
+            payload.extend_from_slice(&[0, 0]);
+        } else {
+            payload.extend_from_slice(desc.as_bytes());
+            payload.push(0);
+        }
     }
     payload.extend_from_slice(&text);
     rebuild_v23_frame(
@@ -1271,18 +1368,316 @@ fn rebuild_v22_frame(id: &str, payload: &[u8]) -> R<Vec<u8>> {
 fn build_v22_frame(tag: &str, value: &str, language: &str) -> R<Vec<u8>> {
     let id = id3_v22_atom(tag);
     let (enc, text_bytes) = encode_id3_v22_text(value);
-    let mut payload = Vec::with_capacity(6 + text_bytes.len());
+    let mut payload = Vec::with_capacity(32 + text_bytes.len());
     payload.push(enc);
-    if tag == "comment" {
+    if matches!(tag, "comment" | "lyrics") {
         payload.extend_from_slice(language.as_bytes());
         if enc == 1 {
+            payload.extend_from_slice(&[0xff, 0xfe, 0, 0]);
+        } else {
+            payload.push(0);
+        }
+    } else if let Some(desc) = id3_txxx_desc(tag) {
+        if enc == 1 {
+            payload.extend_from_slice(&[0xff, 0xfe]);
+            for unit in desc.encode_utf16() {
+                payload.extend_from_slice(&unit.to_le_bytes());
+            }
             payload.extend_from_slice(&[0, 0]);
         } else {
+            payload.extend_from_slice(desc.as_bytes());
             payload.push(0);
         }
     }
     payload.extend_from_slice(&text_bytes);
     rebuild_v22_frame(id, &payload)
+}
+
+fn decode_apic_payload(payload: &[u8], version: u8, budget: &IoBudget) -> R<Value> {
+    if payload.len() < 4 {
+        return Err("Truncated ID3 APIC frame".into());
+    }
+    let enc = payload[0];
+    let rest = &payload[1..];
+    let mime_end = rest
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or("Unterminated ID3 APIC MIME")?;
+    let mime = std::str::from_utf8(&rest[..mime_end]).map_err(|_| "Invalid ID3 APIC MIME")?;
+    if mime == "-->" || mime.contains("://") || !mime.contains('/') {
+        return Err("ID3 picture must embed image data, not a URL".into());
+    }
+    let after_mime = rest.get(mime_end + 1..).ok_or("Truncated ID3 APIC frame")?;
+    let kind = *after_mime.first().ok_or("Truncated ID3 APIC picture type")?;
+    let desc_and_data = &after_mime[1..];
+    let term_len = if enc == 1 || enc == 2 { 2 } else { 1 };
+    let mut pos = 0usize;
+    let mut desc_end = None;
+    while pos + term_len <= desc_and_data.len() {
+        if desc_and_data[pos..pos + term_len].iter().all(|&b| b == 0) {
+            desc_end = Some(pos);
+            break;
+        }
+        pos += term_len;
+    }
+    let desc_end = desc_end.ok_or("Unterminated ID3 APIC description")?;
+    let description = decode_id3_text(enc, &desc_and_data[..desc_end], version);
+    let data = &desc_and_data[desc_end + term_len..];
+    if data.is_empty() {
+        return Err("ID3 APIC picture data is empty".into());
+    }
+    budget.check_allocation(data.len() as u64, "ID3 APIC picture")?;
+    Ok(json!({
+        "type": kind,
+        "mime": mime,
+        "description": description,
+        "data_hex": flac_hex(data)?,
+    }))
+}
+
+fn encode_apic_payload(value: &Value, budget: &IoBudget) -> R<Vec<u8>> {
+    let object = value.as_object().ok_or("ID3 picture must be an object")?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "type" | "mime" | "description" | "data_hex") {
+            return Err(format!("Unknown ID3 picture field {key:?}"));
+        }
+    }
+    let kind = u8::try_from(
+        object
+            .get("type")
+            .and_then(Value::as_u64)
+            .ok_or("ID3 picture type must be an integer 0..=255")?,
+    )
+    .map_err(|_| "ID3 picture type exceeds u8")?;
+    let mime = object
+        .get("mime")
+        .and_then(Value::as_str)
+        .ok_or("ID3 picture mime must be text")?;
+    let description = object
+        .get("description")
+        .and_then(Value::as_str)
+        .ok_or("ID3 picture description must be text")?;
+    if mime.is_empty()
+        || !mime.contains('/')
+        || mime.contains("://")
+        || mime.chars().any(|c| c.is_control())
+        || description.chars().any(|c| c.is_control())
+    {
+        return Err("Invalid ID3 picture descriptor".into());
+    }
+    let data = flac_unhex(
+        object
+            .get("data_hex")
+            .and_then(Value::as_str)
+            .ok_or("ID3 picture data_hex must be text")?,
+        budget,
+    )?;
+    if data.is_empty() {
+        return Err("ID3 picture data is empty".into());
+    }
+    let mut payload = Vec::new();
+    let total = 4usize
+        .checked_add(mime.len())
+        .and_then(|n| n.checked_add(description.len()))
+        .and_then(|n| n.checked_add(data.len()))
+        .ok_or("ID3 picture length overflow")?;
+    payload
+        .try_reserve_exact(total)
+        .map_err(|_| "ID3 picture exceeds available memory")?;
+    payload.push(3u8);
+    payload.extend_from_slice(mime.as_bytes());
+    payload.push(0);
+    payload.push(kind);
+    payload.extend_from_slice(description.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(&data);
+    Ok(payload)
+}
+
+fn id3_frames_to_fields(
+    frames: &[Id3Frame],
+    version: u8,
+    budget: &IoBudget,
+) -> R<(Vec<Value>, Vec<Value>)> {
+    let mut out_frames = Vec::new();
+    let mut pictures = Vec::new();
+    for frame in frames {
+        check_cancelled()?;
+        if id3_identity_frame(frame, version) {
+            continue;
+        }
+        let (id, payload): (String, &[u8]) = if version == 2 {
+            if frame.id == "PIC" {
+                if let Some(apic) = convert_v22_pic_to_apic(&frame.payload) {
+                    reserve_entry(&mut pictures, "ID3 pictures")?;
+                    pictures.push(decode_apic_payload(&apic, 4, budget)?);
+                }
+                continue;
+            }
+            match v22_to_v24(&frame.id) {
+                Some(mapped) => (mapped.to_owned(), frame.payload.as_slice()),
+                None => continue,
+            }
+        } else {
+            (frame.id.clone(), frame.payload.as_slice())
+        };
+        if id == "APIC" {
+            reserve_entry(&mut pictures, "ID3 pictures")?;
+            pictures.push(decode_apic_payload(payload, version, budget)?);
+        } else if id == "TXXX" {
+            if let Some((desc, value)) = decode_txxx(payload, version) {
+                if !identity_field(&desc) {
+                    reserve_entry(&mut out_frames, "ID3 extended frames")?;
+                    out_frames.push(json!({"id": "TXXX", "description": desc, "value": value}));
+                }
+            }
+        } else if matches!(id.as_str(), "COMM" | "USLT") {
+            if let Some((lang, desc, value)) = decode_comm_parts(payload, version) {
+                reserve_entry(&mut out_frames, "ID3 extended frames")?;
+                out_frames.push(json!({
+                    "id": id,
+                    "language": lang,
+                    "description": desc,
+                    "value": value,
+                }));
+            }
+        } else if id.starts_with('T') && !payload.is_empty() {
+            let value = decode_id3_text(payload[0], &payload[1..], version);
+            reserve_entry(&mut out_frames, "ID3 extended frames")?;
+            out_frames.push(json!({"id": id, "value": value}));
+        }
+    }
+    Ok((out_frames, pictures))
+}
+
+fn parse_id3_extended_frames(
+    raw_frames: &[Value],
+    raw_pictures: &[Value],
+    budget: &IoBudget,
+) -> R<Vec<Id3Frame>> {
+    let mut out = Vec::new();
+    for entry in raw_frames {
+        check_cancelled()?;
+        let obj = entry.as_object().ok_or("ID3 frame entry must be an object")?;
+        let id = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or("ID3 frame id must be text")?;
+        if id.len() != 4
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return Err(format!("Invalid ID3v2 frame id {id:?}"));
+        }
+        if matches!(
+            id,
+            "TENC" | "TSSE" | "WOAR" | "WXXX" | "UFID" | "PRIV" | "POPM" | "APIC"
+        ) {
+            return Err(format!("ID3 frame {id:?} is not allowed in frames list"));
+        }
+        let payload = if id == "TXXX" {
+            for k in obj.keys() {
+                if !matches!(k.as_str(), "id" | "description" | "value") {
+                    return Err(format!("Unknown TXXX frame field {k:?}"));
+                }
+            }
+            let desc = obj
+                .get("description")
+                .and_then(Value::as_str)
+                .ok_or("TXXX frame requires description text")?;
+            let value = obj
+                .get("value")
+                .and_then(Value::as_str)
+                .ok_or("TXXX frame requires value text")?;
+            if desc.is_empty() || identity_field(desc) || desc.contains('\0') || value.contains('\0')
+            {
+                return Err("Invalid or private TXXX frame".into());
+            }
+            let mut p = Vec::with_capacity(2 + desc.len() + value.len());
+            p.push(3u8);
+            p.extend_from_slice(desc.as_bytes());
+            p.push(0);
+            p.extend_from_slice(value.as_bytes());
+            p
+        } else if matches!(id, "COMM" | "USLT") {
+            for k in obj.keys() {
+                if !matches!(k.as_str(), "id" | "language" | "description" | "value") {
+                    return Err(format!("Unknown {id} frame field {k:?}"));
+                }
+            }
+            let lang = normalize_language(
+                obj.get("language")
+                    .and_then(Value::as_str)
+                    .unwrap_or("eng"),
+            )?;
+            let desc = obj
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let value = obj
+                .get("value")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{id} frame requires value text"))?;
+            if desc.contains('\0') || value.contains('\0') {
+                return Err(format!("Invalid NUL byte in {id} frame"));
+            }
+            let mut p = Vec::with_capacity(5 + desc.len() + value.len());
+            p.push(3u8);
+            p.extend_from_slice(lang.as_bytes());
+            p.extend_from_slice(desc.as_bytes());
+            p.push(0);
+            p.extend_from_slice(value.as_bytes());
+            p
+        } else if id.starts_with('T') {
+            for k in obj.keys() {
+                if !matches!(k.as_str(), "id" | "value") {
+                    return Err(format!("Unknown {id} text frame field {k:?}"));
+                }
+            }
+            let value = obj
+                .get("value")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("{id} frame requires value text"))?;
+            if value.contains('\0') {
+                return Err(format!("Invalid NUL byte in {id} frame"));
+            }
+            let mut p = Vec::with_capacity(1 + value.len());
+            p.push(3u8);
+            p.extend_from_slice(value.as_bytes());
+            p
+        } else {
+            return Err(format!("Unsupported extended ID3 frame id {id:?}"));
+        };
+        reserve_entry(&mut out, "ID3 extended frames")?;
+        out.push(Id3Frame {
+            id: id.to_owned(),
+            flags: [0, 0],
+            payload,
+        });
+    }
+    for picture in raw_pictures {
+        check_cancelled()?;
+        let payload = encode_apic_payload(picture, budget)?;
+        reserve_entry(&mut out, "ID3 pictures")?;
+        out.push(Id3Frame {
+            id: "APIC".to_owned(),
+            flags: [0, 0],
+            payload,
+        });
+    }
+    Ok(out)
+}
+
+fn mp3_fields(path: &Path, budget: &IoBudget) -> R<Value> {
+    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    let image = parse_mp3_file(&mut file, file_len, budget)?;
+    let (frames, pictures) = id3_frames_to_fields(&image.frames, image.version, budget)?;
+    Ok(json!({"container": "mp3", "frames": frames, "pictures": pictures}))
 }
 
 fn scrub_ape_trailer(trailer: &[u8]) -> R<Vec<u8>> {
@@ -1397,19 +1792,47 @@ fn write_mp3_stream(
     changes: &TagChanges,
     language_default: &str,
     budget: &IoBudget,
+    fields: Option<&Value>,
 ) -> R<u64> {
     let image = parse_mp3_file(src, file_len, budget)?;
-    let v1_existing = image
-        .id3v1
-        .as_ref()
-        .map(read_id3v1_tags)
-        .unwrap_or_default();
+    let v1_existing = if fields.is_some() {
+        TagMap::new()
+    } else {
+        image
+            .id3v1
+            .as_ref()
+            .map(read_id3v1_tags)
+            .unwrap_or_default()
+    };
+    let (source_frames, source_version) = if let Some(fields) = fields {
+        let obj = fields.as_object().ok_or("MP3 fields must be an object")?;
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "container" | "frames" | "pictures") {
+                return Err(format!("Unknown MP3 fields key {key:?}"));
+            }
+        }
+        if obj.get("container").and_then(Value::as_str) != Some("mp3") {
+            return Err("MP3 fields require container mp3".into());
+        }
+        let raw_frames = obj
+            .get("frames")
+            .and_then(Value::as_array)
+            .ok_or("MP3 frames must be an array")?;
+        let raw_pictures = match obj.get("pictures") {
+            Some(Value::Array(items)) => items.as_slice(),
+            None => &[],
+            Some(_) => return Err("MP3 pictures must be an array".into()),
+        };
+        (parse_id3_extended_frames(raw_frames, raw_pictures, budget)?, 4u8)
+    } else {
+        (image.frames, image.version)
+    };
     let mut existing_tlan: Option<String> = None;
     let mut existing_comm_lang: Option<String> = None;
-    for frame in &image.frames {
-        match id3_tag(&frame.id, image.version) {
+    for frame in &source_frames {
+        match id3_tag(&frame.id, source_version) {
             Some("language") if existing_tlan.is_none() && frame.payload.len() >= 2 => {
-                let raw = decode_id3_text(frame.payload[0], &frame.payload[1..], image.version);
+                let raw = decode_id3_text(frame.payload[0], &frame.payload[1..], source_version);
                 if let Ok(norm) = normalize_language(&raw) {
                     existing_tlan = Some(norm);
                 }
@@ -1433,9 +1856,8 @@ fn write_mp3_stream(
     // (including PIC -> APIC MIME conversion and all standard v2.2 frames). If
     // any preserved v2.2 frame cannot be mapped losslessly, keep ID3v2.2 framing
     // so zero metadata or artwork bytes are ever silently dropped.
-    let keep_v22 = image.version == 2
-        && image
-            .frames
+    let keep_v22 = source_version == 2
+        && source_frames
             .iter()
             .filter(|frame| !id3_identity_frame(frame, 2))
             .any(|frame| match id3_frame_tag(frame, 2) {
@@ -1448,19 +1870,19 @@ fn write_mp3_stream(
     let mut out_frames: Vec<Vec<u8>> = Vec::new();
     let mut emitted: Vec<&str> = Vec::new();
     let mut final_tags = TagMap::new();
-    for frame in &image.frames {
+    for frame in &source_frames {
         check_cancelled()?;
-        if id3_identity_frame(frame, image.version) {
+        if id3_identity_frame(frame, source_version) {
             continue;
         }
-        match id3_frame_tag(frame, image.version) {
+        match id3_frame_tag(frame, source_version) {
             Some(tag) => match changes.get(tag) {
                 Some(TagChange::Set(value)) => {
                     if !emitted.contains(&tag) {
                         let frame_value = id3_frame_value(tag, value, &language);
                         let built = if keep_v22 {
                             build_v22_frame(tag, &frame_value, &language)?
-                        } else if image.version == 3 {
+                        } else if source_version == 3 {
                             build_v23_frame(tag, &frame_value, &language)?
                         } else {
                             build_frame(tag, &frame_value, &language)
@@ -1474,7 +1896,7 @@ fn write_mp3_stream(
                 }
                 Some(TagChange::Remove) => {}
                 None => {
-                    if let Some(val) = decode_id3_frame_text(frame, tag, image.version) {
+                    if let Some(val) = decode_id3_frame_text(frame, tag, source_version) {
                         final_tags.entry(tag.to_owned()).or_insert(val);
                     }
                     if !emitted.contains(&tag) {
@@ -1484,14 +1906,14 @@ fn write_mp3_stream(
                     if keep_v22 {
                         reserve_entry(&mut out_frames, "ID3 output frames")?;
                         out_frames.push(rebuild_v22_frame(&frame.id, &frame.payload)?);
-                    } else if image.version == 2 {
+                    } else if source_version == 2 {
                         let (id, payload) = convert_v22_frame_to_v24(frame)
                             .unwrap_or_else(|| (frame.id.clone(), frame.payload.clone()));
                         reserve_entry(&mut out_frames, "ID3 output frames")?;
                         out_frames.push(rebuild_frame(&id, &[0, 0], &payload));
                     } else {
                         reserve_entry(&mut out_frames, "ID3 output frames")?;
-                        out_frames.push(if image.version == 3 {
+                        out_frames.push(if source_version == 3 {
                             rebuild_v23_frame(&frame.id, &frame.flags, &frame.payload)?
                         } else {
                             rebuild_frame(&frame.id, &frame.flags, &frame.payload)
@@ -1503,14 +1925,14 @@ fn write_mp3_stream(
                 if keep_v22 {
                     reserve_entry(&mut out_frames, "ID3 output frames")?;
                     out_frames.push(rebuild_v22_frame(&frame.id, &frame.payload)?);
-                } else if image.version == 2 {
+                } else if source_version == 2 {
                     if let Some((id, payload)) = convert_v22_frame_to_v24(frame) {
                         reserve_entry(&mut out_frames, "ID3 output frames")?;
                         out_frames.push(rebuild_frame(&id, &[0, 0], &payload));
                     }
                 } else {
                     reserve_entry(&mut out_frames, "ID3 output frames")?;
-                    out_frames.push(if image.version == 3 {
+                    out_frames.push(if source_version == 3 {
                         rebuild_v23_frame(&frame.id, &frame.flags, &frame.payload)?
                     } else {
                         rebuild_frame(&frame.id, &frame.flags, &frame.payload)
@@ -1525,7 +1947,7 @@ fn write_mp3_stream(
                 let frame_value = id3_frame_value(tag, value, &language);
                 let built = if keep_v22 {
                     build_v22_frame(tag, &frame_value, &language)?
-                } else if image.version == 3 {
+                } else if source_version == 3 {
                     build_v23_frame(tag, &frame_value, &language)?
                 } else {
                     build_frame(tag, &frame_value, &language)
@@ -1543,7 +1965,7 @@ fn write_mp3_stream(
                 let frame_value = id3_frame_value(tag, v1_val, &language);
                 let built = if keep_v22 {
                     build_v22_frame(tag, &frame_value, &language)?
-                } else if image.version == 3 {
+                } else if source_version == 3 {
                     build_v23_frame(tag, &frame_value, &language)?
                 } else {
                     build_frame(tag, &frame_value, &language)
@@ -1569,7 +1991,7 @@ fn write_mp3_stream(
     header[0..3].copy_from_slice(b"ID3");
     header[3] = if keep_v22 {
         2
-    } else if image.version == 3 {
+    } else if source_version == 3 {
         3
     } else {
         4

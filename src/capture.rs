@@ -1000,8 +1000,21 @@ pub fn start_capture_with_container(
     opts.cfr = cfr;
     opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(video.codec.as_str())?;
     opts.rate_control = video.rate_control.as_str().to_owned();
-    if video.keyframe_interval_frames > 0 {
-        opts.keyframe_interval_frames = video.keyframe_interval_frames;
+    if let Some(max_bps) = video.max_bitrate_bps {
+        opts.max_bitrate_kbps = Some((max_bps / 1_000).max(u64::from(kbps)) as u32);
+    }
+    if let Some(crf) = video.crf_quality {
+        opts.qp_crf = crf.min(51);
+    }
+    if video.rate_control_passes >= 2 {
+        opts.multipass = "full_res".into();
+    }
+    let effective_kf = video.effective_keyframe_interval();
+    if effective_kf > 0 {
+        opts.keyframe_interval_frames = effective_kf;
+    }
+    if video.codec.is_intraframe() {
+        opts.bframes = 0;
     }
     let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
 

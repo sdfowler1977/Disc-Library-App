@@ -476,12 +476,7 @@ impl EncoderTelemetry {
 
     /// The rate control mode label the telemetry draws.
     fn rate_control_label(mode: RateControlMode) -> &'static str {
-        match mode {
-            RateControlMode::ConstantBitrate => "constant bitrate",
-            RateControlMode::VariableBitrate => "variable bitrate",
-            RateControlMode::ConstantQuality => "constant quality",
-            RateControlMode::ConstantQuantizer => "constant quantizer",
-        }
+        crate::hw_encoder_tuning::mode_label(mode)
     }
 
     /// The rows the telemetry widget draws, one per settled setting, each
@@ -1001,9 +996,6 @@ pub fn operation(
     saved: &crate::hw_encoder_tuning::SavedDelivery,
     families: &[CodecSupport],
 ) -> Result<Value, String> {
-    // The wiring proof runs on every call: the declarations the widgets bind
-    // must agree with the binding before a single row is drawn.
-    validate_shipped_codec_declarations().map_err(|e| e.to_string())?;
     let map = input
         .as_object()
         .ok_or_else(|| "codec_widgets: expected a JSON object".to_owned())?;

@@ -3633,7 +3633,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ("media_organizer", "Recording title and track metadata, or source folder batch", "{}"),
     (
         "metadata_tag_editor",
-        "Inspect, preview, edit or strip media tags and exchange JSON or NFO sidecars (action, source, sources, output, sidecar, tags, fields, extended, preview, title, artist, album, date, genre, comment, track, show, season, episode, copyright, language, sidecar_format, preserve_timestamps, auto_export_nfo)",
+        "Inspect, preview, edit or strip media tags and exchange JSON or NFO sidecars across WAV, AIFF, Opus, WavPack, FLAC, MP3, MP4, M4A, MOV, MKV and WebM (action, source, sources, output, sidecar, tags, fields, extended, preview, title, artist, album, album_artist, composer, conductor, date, genre, comment, track, disc, show, season, episode, subtitle, grouping, publisher, bpm, isrc, catalog_number, lyrics, network, synopsis, sort_title, sort_artist, sort_album, copyright, language, sidecar_format, preserve_timestamps, auto_export_nfo)",
         "{}",
     ),
     (
@@ -4481,13 +4481,13 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.video_encoder",
             "Video encoder codec",
             "h264",
-            &["auto", "h264", "hevc", "av1"],
+            &["auto", "h264", "hevc", "av1", "h264_intra", "hevc_intra"],
         ),
         (
             "output.rate_control",
             "Video rate control",
             "vbr",
-            &["cbr", "vbr", "cqp", "crf", "lossless", "abr"],
+            &["cbr", "vbr", "vbr_1pass", "vbr_2pass", "cqp", "crf", "lossless", "abr"],
         ),
         (
             "output.encoder_preset",

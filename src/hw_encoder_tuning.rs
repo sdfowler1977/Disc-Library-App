@@ -253,13 +253,18 @@ fn class_megapixels(height: u32) -> f64 {
 pub enum RateControlMode {
     /// Every picture group is given the same budget.
     ConstantBitrate,
-    /// The encoder may spend freely between the picture groups, up to the
-    /// ceiling.
+    /// Single-pass variable bitrate between target and ceiling.
     VariableBitrate,
+    /// Two-pass variable bitrate between target and ceiling.
+    VariableBitrate2Pass,
     /// The encoder is given a quality target and works out the rate.
     ConstantQuality,
     /// The encoder is given a quantizer and spends what the picture needs.
     ConstantQuantizer,
+    /// Constant rate factor quality target (0..=51).
+    ConstantRateFactor,
+    /// Unconstrained lossless encoding.
+    Lossless,
 }
 
 /// The rate settings for one encoder.
@@ -277,6 +282,10 @@ pub struct RateProfile {
     pub min_quantizer: u8,
     /// The highest quantizer the encoder may use.
     pub max_quantizer: u8,
+    /// Number of encoding passes (1 or 2).
+    pub passes: u8,
+    /// Optional CRF / CQP quality value (0..=51).
+    pub crf_quality: Option<u8>,
 }
 
 impl RateProfile {
@@ -297,13 +306,48 @@ impl RateProfile {
     /// ladder uses: the encoder may reach half again the target and the
     /// buffer holds two seconds at the target rate.
     pub fn for_bitrate(target_bitrate_kbps: u32, mode: RateControlMode) -> Self {
+        Self::for_bitrate_bounds(target_bitrate_kbps, None, mode, 1, None)
+    }
+
+    /// Rate settings honoring an explicit target + optional max bitrate pair,
+    /// pass count (1 or 2), and optional CRF/CQP quality target.
+    pub fn for_bitrate_bounds(
+        target_bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        mode: RateControlMode,
+        passes: u8,
+        crf_quality: Option<u8>,
+    ) -> Self {
+        let max_kbps = match mode {
+            RateControlMode::ConstantBitrate => {
+                max_bitrate_kbps.unwrap_or(target_bitrate_kbps).max(target_bitrate_kbps)
+            }
+            _ => max_bitrate_kbps
+                .unwrap_or_else(|| target_bitrate_kbps.saturating_add(target_bitrate_kbps / 2))
+                .max(target_bitrate_kbps),
+        };
+        let effective_passes = if mode == RateControlMode::VariableBitrate2Pass {
+            2
+        } else {
+            passes.clamp(1, 2)
+        };
+        let (min_q, max_q) = if mode == RateControlMode::Lossless {
+            (0, 0)
+        } else if let Some(crf) = crf_quality {
+            let q = crf.min(51);
+            (q, q)
+        } else {
+            (10, 51)
+        };
         Self {
             mode,
             target_bitrate_kbps,
-            max_bitrate_kbps: target_bitrate_kbps + target_bitrate_kbps / 2,
-            buffer_size_kbits: target_bitrate_kbps * 2,
-            min_quantizer: 10,
-            max_quantizer: 51,
+            max_bitrate_kbps: max_kbps,
+            buffer_size_kbits: target_bitrate_kbps.saturating_mul(2),
+            min_quantizer: min_q,
+            max_quantizer: max_q,
+            passes: effective_passes,
+            crf_quality: crf_quality.map(|q| q.min(51)),
         }
     }
 }
@@ -701,6 +745,10 @@ pub enum VideoCodec {
     Hevc,
     /// The newest codec.
     Av1,
+    /// Edit-ready All-Intra H.264 mezzanine stream (every picture is a keyframe).
+    H264Intra,
+    /// Edit-ready All-Intra HEVC mezzanine stream (every picture is a keyframe).
+    HevcIntra,
 }
 
 impl VideoCodec {
@@ -710,27 +758,34 @@ impl VideoCodec {
             VideoCodec::H264 => "H.264",
             VideoCodec::Hevc => "HEVC",
             VideoCodec::Av1 => "AV1",
+            VideoCodec::H264Intra => "H.264 All-Intra",
+            VideoCodec::HevcIntra => "HEVC All-Intra",
         }
     }
 
     /// The name the codec's sample entry carries in a movie file.
     pub const fn sample_entry(self) -> &'static str {
         match self {
-            VideoCodec::H264 => "avc1",
-            VideoCodec::Hevc => "hvc1",
+            VideoCodec::H264 | VideoCodec::H264Intra => "avc1",
+            VideoCodec::Hevc | VideoCodec::HevcIntra => "hvc1",
             VideoCodec::Av1 => "av01",
         }
+    }
+
+    /// True when the codec emits edit-ready all-intra mezzanine frames.
+    pub const fn is_intraframe(self) -> bool {
+        matches!(self, VideoCodec::H264Intra | VideoCodec::HevcIntra)
     }
 
     /// The depth the codec is used at when nothing deeper is asked for.
     ///
     /// The baseline codec is used at eight bits, because that is the depth
-    /// every encoder on every machine takes. The two newer codecs are used at
-    /// ten bits, which is the depth they were made for.
+    /// every encoder on every machine takes. The two newer codecs and HEVC
+    /// All-Intra are used at ten bits, which is the depth they were made for.
     pub const fn default_bit_depth(self) -> u32 {
         match self {
-            VideoCodec::H264 => 8,
-            VideoCodec::Hevc => 10,
+            VideoCodec::H264 | VideoCodec::H264Intra => 8,
+            VideoCodec::Hevc | VideoCodec::HevcIntra => 10,
             VideoCodec::Av1 => 10,
         }
     }
@@ -894,7 +949,49 @@ impl CodecSupport {
             rate_control_modes: &[
                 RateControlMode::ConstantBitrate,
                 RateControlMode::VariableBitrate,
+                RateControlMode::VariableBitrate2Pass,
                 RateControlMode::ConstantQuality,
+                RateControlMode::ConstantQuantizer,
+                RateControlMode::ConstantRateFactor,
+                RateControlMode::Lossless,
+            ],
+            max_lookahead_frames: 0,
+            hardware: false,
+        }
+    }
+
+    /// Built-in pure-Rust edit-ready All-Intra H.264 mezzanine support.
+    pub const fn baseline_h264_intra() -> Self {
+        Self {
+            codec: VideoCodec::H264Intra,
+            max_bit_depth: 8,
+            rate_control_modes: &[
+                RateControlMode::ConstantBitrate,
+                RateControlMode::VariableBitrate,
+                RateControlMode::VariableBitrate2Pass,
+                RateControlMode::ConstantQuality,
+                RateControlMode::ConstantQuantizer,
+                RateControlMode::ConstantRateFactor,
+                RateControlMode::Lossless,
+            ],
+            max_lookahead_frames: 0,
+            hardware: false,
+        }
+    }
+
+    /// Built-in pure-Rust edit-ready All-Intra HEVC mezzanine support.
+    pub const fn baseline_hevc_intra() -> Self {
+        Self {
+            codec: VideoCodec::HevcIntra,
+            max_bit_depth: 10,
+            rate_control_modes: &[
+                RateControlMode::ConstantBitrate,
+                RateControlMode::VariableBitrate,
+                RateControlMode::VariableBitrate2Pass,
+                RateControlMode::ConstantQuality,
+                RateControlMode::ConstantQuantizer,
+                RateControlMode::ConstantRateFactor,
+                RateControlMode::Lossless,
             ],
             max_lookahead_frames: 0,
             hardware: false,
@@ -1024,8 +1121,11 @@ pub const fn mode_label(mode: RateControlMode) -> &'static str {
     match mode {
         RateControlMode::ConstantBitrate => "constant bitrate",
         RateControlMode::VariableBitrate => "variable bitrate",
+        RateControlMode::VariableBitrate2Pass => "variable bitrate (2-pass)",
         RateControlMode::ConstantQuality => "constant quality",
         RateControlMode::ConstantQuantizer => "constant quantizer",
+        RateControlMode::ConstantRateFactor => "constant rate factor",
+        RateControlMode::Lossless => "lossless",
     }
 }
 
@@ -1177,9 +1277,11 @@ impl RateControlSettings {
             target_bitrate_kbps: rate.target_bitrate_kbps,
             max_bitrate_kbps: rate.max_bitrate_kbps,
             min_bitrate_kbps: rate.target_bitrate_kbps / 2,
-            quantizer: rate.max_quantizer,
+            quantizer: rate.crf_quality.unwrap_or(rate.max_quantizer),
             lookahead_frames: codec.lookahead_frames,
-            two_pass: codec.rate_control == RateControlMode::ConstantQuality,
+            two_pass: codec.rate_control == RateControlMode::ConstantQuality
+                || codec.rate_control == RateControlMode::VariableBitrate2Pass
+                || rate.passes >= 2,
         }
     }
 }

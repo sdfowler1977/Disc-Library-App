@@ -19,10 +19,14 @@ type R<T> = Result<T, String>;
 pub use crate::media_pipeline::source::Info;
 
 /// The rate control modes the machine's encoders offer.
-const MODES: [RateControlMode; 3] = [
+const MODES: [RateControlMode; 7] = [
     RateControlMode::ConstantBitrate,
     RateControlMode::VariableBitrate,
+    RateControlMode::VariableBitrate2Pass,
     RateControlMode::ConstantQuality,
+    RateControlMode::ConstantQuantizer,
+    RateControlMode::ConstantRateFactor,
+    RateControlMode::Lossless,
 ];
 
 /// The encoder families the machine's driver stack offers.
@@ -55,8 +59,12 @@ pub fn encoder_families() -> Vec<CodecSupport> {
         VideoCodec::Hevc => 0,
         VideoCodec::Av1 => 1,
         VideoCodec::H264 => 2,
+        VideoCodec::H264Intra => 3,
+        VideoCodec::HevcIntra => 4,
     });
     support.push(CodecSupport::baseline());
+    support.push(CodecSupport::baseline_h264_intra());
+    support.push(CodecSupport::baseline_hevc_intra());
     support
 }
 

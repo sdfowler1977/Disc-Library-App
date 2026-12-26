@@ -4308,8 +4308,34 @@ fn operation_names() -> Vec<&'static str> {
 }
 
 const METADATA_TAG_FIELDS: &[&str] = &[
-    "title", "artist", "album", "date", "genre", "comment", "track", "show",
-    "season", "episode", "copyright", "language",
+    "title",
+    "artist",
+    "album",
+    "date",
+    "genre",
+    "comment",
+    "track",
+    "show",
+    "season",
+    "episode",
+    "copyright",
+    "language",
+    "album_artist",
+    "composer",
+    "conductor",
+    "disc",
+    "subtitle",
+    "grouping",
+    "publisher",
+    "bpm",
+    "isrc",
+    "catalog_number",
+    "lyrics",
+    "network",
+    "synopsis",
+    "sort_title",
+    "sort_artist",
+    "sort_album",
 ];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

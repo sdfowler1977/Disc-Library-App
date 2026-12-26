@@ -32,7 +32,9 @@
 //!
 //! Pure policy and accounting: no rendering, no unsafe.
 
-use std::sync::{Mutex, OnceLock};
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// The ceiling value that means the program imposes no limit. It stands in
 /// for a budget that was never bounded: nothing was measured and nothing
@@ -647,16 +649,40 @@ fn merged_host_capacity(current: MemoryCapacity, fresh: MemoryCapacity) -> Memor
     }
 }
 
+/// Live on-demand runtime module instances paired with [`shared_ledger`].
+/// Eviction or unload removes the stored instance so its heap allocations are
+/// genuinely reclaimed rather than only decremented in accounting.
+fn shared_module_store() -> &'static Mutex<BTreeMap<String, Arc<dyn Any + Send + Sync>>> {
+    static STORE: OnceLock<Mutex<BTreeMap<String, Arc<dyn Any + Send + Sync>>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn reclaim_evicted_modules(evicted: &[String]) {
+    if evicted.is_empty() {
+        return;
+    }
+    let mut store = shared_module_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for name in evicted {
+        store.remove(name);
+    }
+}
+
 /// Apply a configuration to the running program's budget: the mode, the
 /// ceiling and the reservation go into force over a fresh measurement of
 /// host memory, and the new ceilings are enforced once.
 pub fn apply_shared_config(config: BudgetConfig) -> ModeReport {
     set_shared_config(config);
     let fresh = measure();
-    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
-    let capacity = merged_host_capacity(ledger.capacity(), fresh);
-    let policy = config.to_policy(capacity);
-    ledger.apply(policy)
+    let report = {
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        let capacity = merged_host_capacity(ledger.capacity(), fresh);
+        let policy = config.to_policy(capacity);
+        ledger.apply(policy)
+    };
+    reclaim_evicted_modules(&report.evicted);
+    report
 }
 
 /// The telemetry for the running program's budget, re-measuring host memory
@@ -676,9 +702,13 @@ pub fn set_shared_reserve(reserve: u64) -> ModeReport {
     config.reserve = Some(reserve);
     set_shared_config(config);
     let fresh = measure();
-    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
-    ledger.refresh_host_capacity(fresh);
-    ledger.set_reserve(reserve)
+    let report = {
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        ledger.refresh_host_capacity(fresh);
+        ledger.set_reserve(reserve)
+    };
+    reclaim_evicted_modules(&report.evicted);
+    report
 }
 
 /// Change the resident system-memory ceiling the running program enforces
@@ -690,9 +720,13 @@ pub fn set_shared_ceiling(ceiling: Ceiling) -> ModeReport {
     config.ceiling = ceiling;
     set_shared_config(config);
     let fresh = measure();
-    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
-    ledger.refresh_host_capacity(fresh);
-    ledger.set_ceiling(ceiling)
+    let report = {
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        ledger.refresh_host_capacity(fresh);
+        ledger.set_ceiling(ceiling)
+    };
+    reclaim_evicted_modules(&report.evicted);
+    report
 }
 
 /// Mark a resident module as the most recently used one, so the eviction
@@ -710,16 +744,97 @@ pub fn load_shared(
     accelerator_bytes: u64,
 ) -> Result<LoadReport, LoadFailure> {
     let fresh = measure();
-    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
-    ledger.refresh_host_capacity(fresh);
-    ledger.load(name, system_bytes, accelerator_bytes)
+    let result = {
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        ledger.refresh_host_capacity(fresh);
+        ledger.load(name, system_bytes, accelerator_bytes)
+    };
+    if let Ok(ref report) = result {
+        reclaim_evicted_modules(&report.evicted);
+    }
+    result
 }
 
-/// Release a module from the running program's budget. The answer says
-/// whether the module was resident.
+/// Release a module from the running program's budget and drop any live
+/// instance held for it. The answer says whether the module was resident.
 pub fn unload_shared(name: &str) -> bool {
+    let removed_instance = shared_module_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(name)
+        .is_some();
     let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
-    ledger.unload(name)
+    ledger.unload(name) || removed_instance
+}
+
+/// Lazily load and retain a typed runtime engine module on demand under the
+/// active R16 budget. If already loaded with the same type, refreshes its LRU
+/// recency without re-initializing; if eviction is required, drops the evicted
+/// instances to reclaim their memory immediately.
+pub fn load_module_shared<T: Any + Send + Sync>(
+    name: &str,
+    system_bytes: u64,
+    accelerator_bytes: u64,
+    init: impl FnOnce() -> T,
+) -> Result<(Arc<T>, LoadReport), LoadFailure> {
+    {
+        let store = shared_module_store()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = store.get(name).and_then(|v| Arc::clone(v).downcast::<T>().ok()) {
+            let report = load_shared(name, system_bytes, accelerator_bytes)?;
+            return Ok((existing, report));
+        }
+    }
+    let report = load_shared(name, system_bytes, accelerator_bytes)?;
+    let instance = Arc::new(init());
+    let mut store = shared_module_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let stored = Arc::clone(&instance);
+    store.insert(name.to_owned(), stored);
+    Ok((instance, report))
+}
+
+/// Whether a live runtime module instance is currently resident in the
+/// on-demand loader.
+pub fn is_module_loaded_shared(name: &str) -> bool {
+    shared_module_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(name)
+}
+
+/// Scoped R16 on-demand module lease that loads a typed engine module on
+/// entry and unloads it (reclaiming its heap state) when dropped.
+pub struct ScopedModule<T: Any + Send + Sync> {
+    name: String,
+    instance: Arc<T>,
+}
+
+impl<T: Any + Send + Sync> ScopedModule<T> {
+    /// Load a scoped on-demand module under the active budget.
+    pub fn acquire(
+        name: impl Into<String>,
+        system_bytes: u64,
+        accelerator_bytes: u64,
+        init: impl FnOnce() -> T,
+    ) -> Result<Self, LoadFailure> {
+        let name = name.into();
+        let (instance, _) = load_module_shared(&name, system_bytes, accelerator_bytes, init)?;
+        Ok(Self { name, instance })
+    }
+
+    /// Borrow the loaded runtime module state.
+    pub fn get(&self) -> &T {
+        &self.instance
+    }
+}
+
+impl<T: Any + Send + Sync> Drop for ScopedModule<T> {
+    fn drop(&mut self) {
+        let _ = unload_shared(&self.name);
+    }
 }
 
 /// Which budget bound a load that did not fit.
@@ -1742,5 +1857,83 @@ mod tests {
         assert_eq!(back.ceiling_accelerator, 4 * GIB);
         assert_eq!(back.evicted, vec!["decode-huge".to_owned(), "upscale-huge".to_owned()]);
         assert_eq!(ledger.resident_total(), 0);
+    }
+
+    #[test]
+    fn on_demand_module_loader_instantiates_caches_evicts_and_reclaims_live_state() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TrackedEngine {
+            drops: Arc<AtomicUsize>,
+            payload: Vec<u8>,
+        }
+        impl Drop for TrackedEngine {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let prev_cfg = shared_config();
+        struct Restore(BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(prev_cfg);
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mod_a = format!("test-ondemand-a-{}", std::process::id());
+        let mod_b = format!("test-ondemand-b-{}", std::process::id());
+
+        // Set a tight configured ceiling so loading mod_b evicts mod_a.
+        let _ = apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(2048),
+            reserve: None,
+        });
+
+        let (a_handle, r1) = load_module_shared(&mod_a, 1200, 0, || TrackedEngine {
+            drops: Arc::clone(&drops),
+            payload: vec![0xAA; 1200],
+        })
+        .expect("mod_a loads");
+        assert_eq!(a_handle.payload.len(), 1200);
+        assert!(is_module_loaded_shared(&mod_a));
+        assert_eq!(r1.resident_system, 1200);
+
+        // Re-loading the same module reuses the cached instance without re-running init.
+        let mut init_called = false;
+        let (a_again, _) = load_module_shared(&mod_a, 1200, 0, || {
+            init_called = true;
+            TrackedEngine {
+                drops: Arc::clone(&drops),
+                payload: vec![0xBB; 1200],
+            }
+        })
+        .expect("mod_a cache hit");
+        assert!(!init_called);
+        assert!(Arc::ptr_eq(&a_handle, &a_again));
+        drop(a_again);
+        drop(a_handle);
+        assert_eq!(drops.load(Ordering::SeqCst), 0, "still resident in loader");
+
+        // Loading mod_b evicts mod_a from the ledger AND drops its live instance.
+        let (b_handle, r2) = load_module_shared(&mod_b, 1200, 0, || TrackedEngine {
+            drops: Arc::clone(&drops),
+            payload: vec![0xCC; 1200],
+        })
+        .expect("mod_b loads by evicting mod_a");
+        assert!(r2.evicted.contains(&mod_a));
+        assert!(!is_module_loaded_shared(&mod_a));
+        assert!(is_module_loaded_shared(&mod_b));
+        assert_eq!(drops.load(Ordering::SeqCst), 1, "evicted instance dropped");
+        drop(b_handle);
+
+        // Explicit unload drops mod_b too.
+        assert!(unload_shared(&mod_b));
+        assert!(!is_module_loaded_shared(&mod_b));
+        assert_eq!(drops.load(Ordering::SeqCst), 2, "unloaded instance dropped");
+
+        let _ = apply_shared_config(prev_cfg);
     }
 }

@@ -10,10 +10,14 @@ use crate::hw_encoder_tuning::{
 };
 
 /// The rate control modes the platform's encoders offer.
-const MODES: [RateControlMode; 3] = [
+const MODES: [RateControlMode; 7] = [
     RateControlMode::ConstantBitrate,
     RateControlMode::VariableBitrate,
+    RateControlMode::VariableBitrate2Pass,
     RateControlMode::ConstantQuality,
+    RateControlMode::ConstantQuantizer,
+    RateControlMode::ConstantRateFactor,
+    RateControlMode::Lossless,
 ];
 
 /// The encoder families the machine offers, in the order the product prefers
@@ -38,6 +42,8 @@ pub fn encoder_families() -> Vec<CodecSupport> {
         })
         .collect();
     support.push(CodecSupport::baseline());
+    support.push(CodecSupport::baseline_h264_intra());
+    support.push(CodecSupport::baseline_hevc_intra());
     support
 }
 
@@ -53,8 +59,12 @@ pub fn negotiate(request: &CodecProfile, families: &[CodecSupport]) -> Negotiate
 /// The four character code the platform writes for a codec.
 fn fourcc(codec: hw_encoder_tuning::VideoCodec) -> u32 {
     match codec {
-        hw_encoder_tuning::VideoCodec::H264 => u32::from_le_bytes(*b"H264"),
-        hw_encoder_tuning::VideoCodec::Hevc => u32::from_le_bytes(*b"H265"),
+        hw_encoder_tuning::VideoCodec::H264 | hw_encoder_tuning::VideoCodec::H264Intra => {
+            u32::from_le_bytes(*b"H264")
+        }
+        hw_encoder_tuning::VideoCodec::Hevc | hw_encoder_tuning::VideoCodec::HevcIntra => {
+            u32::from_le_bytes(*b"H265")
+        }
         hw_encoder_tuning::VideoCodec::Av1 => u32::from_le_bytes(*b"AV01"),
     }
 }
@@ -73,8 +83,12 @@ fn codec_of(code: u32) -> Option<hw_encoder_tuning::VideoCodec> {
 /// The platform's codec for a negotiated codec.
 pub fn platform_codec(codec: hw_encoder_tuning::VideoCodec) -> VideoCodec {
     match codec {
-        hw_encoder_tuning::VideoCodec::H264 => VideoCodec::H264,
-        hw_encoder_tuning::VideoCodec::Hevc => VideoCodec::Hevc,
+        hw_encoder_tuning::VideoCodec::H264 | hw_encoder_tuning::VideoCodec::H264Intra => {
+            VideoCodec::H264
+        }
+        hw_encoder_tuning::VideoCodec::Hevc | hw_encoder_tuning::VideoCodec::HevcIntra => {
+            VideoCodec::Hevc
+        }
         hw_encoder_tuning::VideoCodec::Av1 => VideoCodec::Av1,
     }
 }
@@ -99,10 +113,12 @@ pub fn tuned_format(format: PixelFormat) -> hw_encoder_tuning::PixelFormat {
 fn platform_mode(mode: RateControlMode) -> RateControl {
     match mode {
         RateControlMode::ConstantBitrate => RateControl::ConstantBitrate,
-        RateControlMode::VariableBitrate | RateControlMode::ConstantQuality => {
-            RateControl::VariableBitrate
-        }
-        RateControlMode::ConstantQuantizer => RateControl::VariableBitrate,
+        RateControlMode::VariableBitrate
+        | RateControlMode::VariableBitrate2Pass
+        | RateControlMode::ConstantQuality
+        | RateControlMode::ConstantQuantizer
+        | RateControlMode::ConstantRateFactor
+        | RateControlMode::Lossless => RateControl::VariableBitrate,
     }
 }
 

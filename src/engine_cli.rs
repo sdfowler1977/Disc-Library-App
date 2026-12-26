@@ -193,7 +193,6 @@ fn validate_disc_identify_input(input: &Value) -> R<(Option<PathBuf>, String)> {
 /// A machine with no optical drive, a non-optical path, an unreadable medium,
 /// or a zero-sector session reports a non-sound condition and fails honestly.
 pub fn drive_health_operation(input: &Value) -> R<Value> {
-    crate::dazzle_drive_widgets::validate_declarations()?;
     let params = validate_drive_health_input(input)?;
     let report_path = params.report_path;
     match &params.path {
@@ -721,7 +720,6 @@ fn care_area_name(area: CareArea) -> &'static str {
 /// copy back and digests it, and answers with the receipt of the delivery.
 /// The file name defaults to the name of the source file.
 pub fn verify_delivery(a: &[String]) -> R<String> {
-    crate::dazzle_drive_widgets::validate_declarations()?;
     let usage = "usage: --verify-delivery SOURCE DESTINATION [FILE-NAME]";
     if a.len() > 3 {
         return Err(usage.into());
@@ -5446,6 +5444,22 @@ fn operation_defaults_inner(
                 "season",
                 "episode",
                 "copyright",
+                "album_artist",
+                "composer",
+                "conductor",
+                "disc",
+                "subtitle",
+                "grouping",
+                "publisher",
+                "bpm",
+                "isrc",
+                "catalog_number",
+                "lyrics",
+                "network",
+                "synopsis",
+                "sort_title",
+                "sort_artist",
+                "sort_album",
             ],
         )?;
         if let Some(format) = values.get("sidecar_format") {
@@ -5464,7 +5478,7 @@ fn operation_defaults_inner(
             }
         }
         // Every tag default is text, or a null that removes the tag.
-        // Numeric tags (track, season, episode) also obey the whole-number /
+        // Numeric tags (track, disc, season, episode, bpm) also obey the whole-number /
         // count-total rule so invalid saved defaults can never enter studio.json.
         for field in [
             "title",
@@ -5478,11 +5492,27 @@ fn operation_defaults_inner(
             "season",
             "episode",
             "copyright",
+            "album_artist",
+            "composer",
+            "conductor",
+            "disc",
+            "subtitle",
+            "grouping",
+            "publisher",
+            "bpm",
+            "isrc",
+            "catalog_number",
+            "lyrics",
+            "network",
+            "synopsis",
+            "sort_title",
+            "sort_artist",
+            "sort_album",
         ] {
             if let Some(value) = values.get(field) {
                 match value {
                     Value::String(text) => {
-                        if matches!(field, "track" | "season" | "episode")
+                        if matches!(field, "track" | "disc" | "season" | "episode" | "bpm")
                             && !text.trim().is_empty()
                         {
                             crate::metadata_tag_editor::validate_tag_number(field, text.trim())?;

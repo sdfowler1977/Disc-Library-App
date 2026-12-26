@@ -113,7 +113,7 @@ pub const VHS_RESTORE_COMMANDS: [&str; 6] = [
 pub fn restore_presets_declaration() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        design_widgets::parse(
+        design_widgets::parse_embedded(
             RESTORE_PRESETS_SOURCE,
             &design_widgets::WIDGET,
             design_widgets::WIDGET_CATALOG,
@@ -127,7 +127,7 @@ pub fn restore_presets_declaration() -> &'static Declaration {
 pub fn vhs_restore_declaration() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        design_widgets::parse(
+        design_widgets::parse_embedded(
             VHS_RESTORE_SOURCE,
             &design_widgets::WIDGET,
             design_widgets::WIDGET_CATALOG,

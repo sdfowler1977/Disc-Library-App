@@ -22,11 +22,15 @@
 pub enum EncodeRateControl {
     /// The encoder holds a constant rate.
     ConstantBitrate,
-    /// The encoder may spend freely between picture groups up to the rate.
+    /// Single-pass variable bitrate with target and optional max bitrate.
     VariableBitrate,
+    /// Two-pass variable bitrate with target and optional max bitrate.
+    VariableBitrate2Pass,
     /// The encoder is given a quantizer target and spends what the picture
     /// needs.
     ConstantQuantizer,
+    /// Constant rate factor quality target (0..=51).
+    ConstantRateFactor,
     /// The encoder spends what the picture needs with no rate held.
     Lossless,
 }
@@ -37,7 +41,9 @@ impl EncodeRateControl {
         match self {
             Self::ConstantBitrate => "cbr",
             Self::VariableBitrate => "vbr",
+            Self::VariableBitrate2Pass => "vbr_2pass",
             Self::ConstantQuantizer => "cqp",
+            Self::ConstantRateFactor => "crf",
             Self::Lossless => "lossless",
         }
     }
@@ -47,8 +53,18 @@ impl EncodeRateControl {
         match self {
             Self::ConstantBitrate => "CBR",
             Self::VariableBitrate => "VBR",
+            Self::VariableBitrate2Pass => "VBR 2-Pass",
             Self::ConstantQuantizer => "CQP",
+            Self::ConstantRateFactor => "CRF",
             Self::Lossless => "Lossless",
+        }
+    }
+
+    /// Number of rate-control encoding passes (1 or 2).
+    pub const fn passes(self) -> u8 {
+        match self {
+            Self::VariableBitrate2Pass => 2,
+            _ => 1,
         }
     }
 
@@ -56,18 +72,26 @@ impl EncodeRateControl {
     pub fn parse(v: &str) -> Option<Self> {
         match v.trim().to_ascii_lowercase().as_str() {
             "cbr" | "constant" | "constantbitrate" => Some(Self::ConstantBitrate),
-            "vbr" | "variable" | "variablebitrate" => Some(Self::VariableBitrate),
+            "vbr" | "vbr_1pass" | "vbr1" | "vbr-1pass" | "variable" | "variablebitrate" => {
+                Some(Self::VariableBitrate)
+            }
+            "vbr_2pass" | "vbr2" | "vbr-2pass" | "2pass" | "twopass" => {
+                Some(Self::VariableBitrate2Pass)
+            }
             "cqp" | "constantquantizer" | "cq" => Some(Self::ConstantQuantizer),
+            "crf" | "constantratefactor" => Some(Self::ConstantRateFactor),
             "lossless" => Some(Self::Lossless),
             _ => None,
         }
     }
 
     /// Every mode, in the order the product offers them.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::ConstantBitrate,
         Self::VariableBitrate,
+        Self::VariableBitrate2Pass,
         Self::ConstantQuantizer,
+        Self::ConstantRateFactor,
         Self::Lossless,
     ];
 }
@@ -75,20 +99,24 @@ impl EncodeRateControl {
 /// The compressed picture codec the writer is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EncodeVideoCodec {
-    /// The baseline codec, the one Premiere edits without transcode.
+    /// The baseline codec, the one editors ingest without transcode.
     H264,
     /// The high efficiency codec.
     Hevc,
     /// The newest codec.
     Av1,
+    /// Edit-ready All-Intra H.264 mezzanine stream (every picture is a keyframe).
+    H264Intra,
+    /// Edit-ready All-Intra HEVC mezzanine stream (every picture is a keyframe).
+    HevcIntra,
 }
 
 impl EncodeVideoCodec {
     /// The four character code the platform names the codec by.
     pub const fn fourcc(self) -> u32 {
         match self {
-            Self::H264 => u32::from_le_bytes(*b"H264"),
-            Self::Hevc => u32::from_le_bytes(*b"H265"),
+            Self::H264 | Self::H264Intra => u32::from_le_bytes(*b"H264"),
+            Self::Hevc | Self::HevcIntra => u32::from_le_bytes(*b"H265"),
             Self::Av1 => u32::from_le_bytes(*b"AV01"),
         }
     }
@@ -99,6 +127,8 @@ impl EncodeVideoCodec {
             Self::H264 => "H.264",
             Self::Hevc => "HEVC",
             Self::Av1 => "AV1",
+            Self::H264Intra => "H.264 All-Intra",
+            Self::HevcIntra => "HEVC All-Intra",
         }
     }
 
@@ -108,7 +138,14 @@ impl EncodeVideoCodec {
             Self::H264 => "h264",
             Self::Hevc => "hevc",
             Self::Av1 => "av1",
+            Self::H264Intra => "h264_intra",
+            Self::HevcIntra => "hevc_intra",
         }
+    }
+
+    /// True when the codec emits edit-ready all-intra mezzanine frames.
+    pub const fn is_intraframe(self) -> bool {
+        matches!(self, Self::H264Intra | Self::HevcIntra)
     }
 
     /// Parse a stored or typed key. Unknown keys are refused, never guessed.
@@ -117,12 +154,20 @@ impl EncodeVideoCodec {
             "h264" | "h.264" | "avc" => Some(Self::H264),
             "hevc" | "h265" | "h.265" => Some(Self::Hevc),
             "av1" | "av01" => Some(Self::Av1),
+            "h264_intra" | "h264-intra" | "avc_intra" | "avc-intra" => Some(Self::H264Intra),
+            "hevc_intra" | "hevc-intra" | "h265_intra" | "h265-intra" => Some(Self::HevcIntra),
             _ => None,
         }
     }
 
     /// Every codec, in the order the product prefers them.
-    pub const ALL: [Self; 3] = [Self::Hevc, Self::Av1, Self::H264];
+    pub const ALL: [Self; 5] = [
+        Self::Hevc,
+        Self::Av1,
+        Self::H264,
+        Self::H264Intra,
+        Self::HevcIntra,
+    ];
 }
 
 /// The picture format an encoder is fed.
@@ -236,10 +281,16 @@ pub struct VideoEncodeSettings {
     pub height: u32,
     /// Frames per second of a constant frame rate recording.
     pub fps: u32,
-    /// The average picture rate in bits a second.
+    /// The average/target picture rate in bits a second.
     pub bitrate_bps: u64,
+    /// Optional explicit peak/maximum bitrate ceiling in bits a second.
+    pub max_bitrate_bps: Option<u64>,
     /// How the encoder holds the rate.
     pub rate_control: EncodeRateControl,
+    /// Number of rate-control encoding passes (1 or 2).
+    pub rate_control_passes: u8,
+    /// Optional CRF / quality factor (0..=51) when using CRF or CQP.
+    pub crf_quality: Option<u8>,
     /// Pictures the encoder may look ahead before it spends the rate.
     pub lookahead_frames: u32,
     /// Bidirectional pictures the encoder may hold.
@@ -263,6 +314,22 @@ impl VideoEncodeSettings {
     /// rather than refused or silently wrapped.
     pub fn bitrate_attr(&self) -> u32 {
         u32::try_from(self.bitrate_bps).unwrap_or(u32::MAX)
+    }
+
+    /// Optional peak/maximum bitrate clamped to 32-bit platform attribute range.
+    pub fn max_bitrate_attr(&self) -> Option<u32> {
+        self.max_bitrate_bps
+            .map(|bps| u32::try_from(bps).unwrap_or(u32::MAX))
+    }
+
+    /// Effective keyframe interval: 1 for all-intra mezzanine codecs, otherwise
+    /// the caller's configured interval.
+    pub const fn effective_keyframe_interval(&self) -> u32 {
+        if self.codec.is_intraframe() {
+            1
+        } else {
+            self.keyframe_interval_frames
+        }
     }
 
     /// The duration of one picture of a constant frame rate recording, in
@@ -343,7 +410,10 @@ mod tests {
             height: 1080,
             fps: 30,
             bitrate_bps: 8_000_000,
+            max_bitrate_bps: Some(12_000_000),
             rate_control: EncodeRateControl::VariableBitrate,
+            rate_control_passes: 1,
+            crf_quality: None,
             lookahead_frames: 4,
             bframes: 3,
             keyframe_interval_frames: 60,
@@ -351,6 +421,11 @@ mod tests {
             pixel_format: EncodePixelFormat::Nv12,
         };
         assert_eq!(settings.bitrate_attr(), 8_000_000);
+        assert_eq!(settings.max_bitrate_attr(), Some(12_000_000));
+        assert_eq!(settings.effective_keyframe_interval(), 60);
+        settings.codec = EncodeVideoCodec::H264Intra;
+        assert_eq!(settings.effective_keyframe_interval(), 1);
+        settings.codec = EncodeVideoCodec::H264;
         // A rate beyond the 32-bit attribute field is carried at the maximum,
         // never refused and never wrapped.
         settings.bitrate_bps = u64::from(u32::MAX) + 1;

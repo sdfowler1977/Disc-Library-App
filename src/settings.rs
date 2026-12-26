@@ -230,19 +230,44 @@ pub fn apply_studio(
     }
     if let Some(SettingValue::Text(v)) = is_explicit("output.rate_control") {
         let mapped = match v.as_str() {
-            "crf" => "cqp",
             "abr" => "vbr",
             other => other,
         };
         if disc_os_ffi::encode_settings::EncodeRateControl::parse(mapped).is_some() {
             engine.basic.rate_control = mapped.to_owned();
             engine.studio.rate_control = mapped.to_owned();
+            if mapped == "vbr_2pass" {
+                engine.basic.vbr_passes = 2;
+                engine.studio.vbr_passes = 2;
+            }
         }
     }
     if let Some(SettingValue::Int(v)) = is_explicit("output.video_bitrate_kbps") {
         let kbps = pixels_or_rate("output.video_bitrate_kbps", v)?;
         engine.basic.video_bitrate_kbps = kbps;
         engine.studio.video_bitrate_kbps = kbps;
+    }
+    if let Some(SettingValue::Int(v)) = is_explicit("output.video_max_bitrate_kbps") {
+        let max_kbps = if v <= 0 {
+            None
+        } else {
+            Some(pixels_or_rate("output.video_max_bitrate_kbps", v)?)
+        };
+        engine.basic.video_max_bitrate_kbps = max_kbps;
+        engine.studio.video_max_bitrate_kbps = max_kbps;
+    }
+    if let Some(SettingValue::Text(v)) = is_explicit("output.multipass") {
+        let passes = match v.as_str() {
+            "quarter_res" | "full_res" => 2u8,
+            _ => 1u8,
+        };
+        engine.basic.vbr_passes = passes;
+        engine.studio.vbr_passes = passes;
+    }
+    if let Some(SettingValue::Int(v)) = is_explicit("output.qp_crf") {
+        let crf = u8::try_from(v.clamp(0, 51)).unwrap_or(18);
+        engine.basic.crf_quality = Some(crf);
+        engine.studio.crf_quality = Some(crf);
     }
     if let Some(SettingValue::Int(v)) = is_explicit("output.audio_bitrate_kbps") {
         let kbps = pixels_or_rate("output.audio_bitrate_kbps", v)?;
@@ -555,11 +580,25 @@ pub fn video_settings(
     height: u32,
     pixel_format: EncodePixelFormat,
 ) -> VideoEncodeSettings {
-    let (bitrate_kbps, fps, rate_control, codec, keyframes, bframes, lookahead) = match mode {
+    let (
+        bitrate_kbps,
+        max_bitrate_kbps,
+        fps,
+        rate_control,
+        vbr_passes,
+        crf_quality,
+        codec,
+        keyframes,
+        bframes,
+        lookahead,
+    ) = match mode {
         EngineMode::Basic => (
             engine.basic.video_bitrate_kbps,
+            engine.basic.video_max_bitrate_kbps,
             engine.basic.fps,
             engine.basic.rate_control.as_str(),
+            engine.basic.vbr_passes,
+            engine.basic.crf_quality,
             engine.basic.video_codec.as_str(),
             engine.basic.keyframe_interval_frames,
             engine.basic.bframes,
@@ -567,25 +606,37 @@ pub fn video_settings(
         ),
         EngineMode::Studio => (
             engine.studio.video_bitrate_kbps,
+            engine.studio.video_max_bitrate_kbps,
             engine.studio.fps,
             engine.studio.rate_control.as_str(),
+            engine.studio.vbr_passes,
+            engine.studio.crf_quality,
             engine.studio.video_codec.as_str(),
             engine.studio.keyframe_interval_frames,
             engine.studio.bframes,
             engine.studio.lookahead_frames,
         ),
     };
+    let parsed_rc = EncodeRateControl::parse(rate_control)
+        .unwrap_or(EncodeRateControl::VariableBitrate);
+    let parsed_codec = EncodeVideoCodec::parse(codec).unwrap_or(EncodeVideoCodec::H264);
     VideoEncodeSettings {
         width,
         height,
         fps,
         bitrate_bps: u64::from(bitrate_kbps) * 1_000,
-        rate_control: EncodeRateControl::parse(rate_control)
-            .unwrap_or(EncodeRateControl::VariableBitrate),
+        max_bitrate_bps: max_bitrate_kbps.map(|k| u64::from(k) * 1_000),
+        rate_control: parsed_rc,
+        rate_control_passes: if parsed_rc == EncodeRateControl::VariableBitrate2Pass {
+            2
+        } else {
+            vbr_passes.clamp(1, 2)
+        },
+        crf_quality: crf_quality.map(|q| q.min(51)),
         lookahead_frames: lookahead,
-        bframes,
-        keyframe_interval_frames: keyframes,
-        codec: EncodeVideoCodec::parse(codec).unwrap_or(EncodeVideoCodec::H264),
+        bframes: if parsed_codec.is_intraframe() { 0 } else { bframes },
+        keyframe_interval_frames: if parsed_codec.is_intraframe() { 1 } else { keyframes },
+        codec: parsed_codec,
         pixel_format,
     }
 }
@@ -833,7 +884,10 @@ mod tests {
                 height: 1080,
                 fps,
                 bitrate_bps: 8_000_000,
+                max_bitrate_bps: None,
                 rate_control: EncodeRateControl::VariableBitrate,
+                rate_control_passes: 1,
+                crf_quality: None,
                 lookahead_frames: 4,
                 bframes: 3,
                 keyframe_interval_frames: 0,

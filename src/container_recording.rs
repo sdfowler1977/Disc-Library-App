@@ -170,13 +170,15 @@ pub enum RecordingVideoCodec {
 impl RecordingVideoCodec {
     pub fn parse(raw: &str) -> R<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "auto" | "h264" | "avc" | "avc1" => Ok(Self::H264),
-            "hevc" | "h265" | "hvc1" => Ok(Self::Hevc),
+            "" | "auto" | "h264" | "avc" | "avc1" | "h264_intra" | "h264-intra" | "avc_intra"
+            | "avc-intra" => Ok(Self::H264),
+            "hevc" | "h265" | "hvc1" | "hevc_intra" | "hevc-intra" | "h265_intra"
+            | "h265-intra" => Ok(Self::Hevc),
             "av1" => Err(
                 "Software AV1 capture encoding is unavailable on this machine; select H.264 or HEVC"
                     .into(),
             ),
-            other => Err(format!("Unsupported video encoder {other:?} (expected auto, h264, hevc, or av1)")),
+            other => Err(format!("Unsupported video encoder {other:?} (expected auto, h264, hevc, h264_intra, hevc_intra, or av1)")),
         }
     }
 }

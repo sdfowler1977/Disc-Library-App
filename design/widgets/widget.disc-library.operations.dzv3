@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:ef507a3b600bac2b75e4206f76bf80cacbbadc8e3c877f180e3c65bf7a10b691",
+  "content_digest": "sha256:fb1be3e163b5e1a5f5aa8bd110218a371852aabfdda7eb89fcf299b0193e308d",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -78,7 +78,7 @@
       "actions": ["status", "configure", "policy", "reserve", "ceiling", "load", "unload", "touch"],
       "fields": ["mode:choice:standard|performance|yolo", "ceiling_bytes:uint", "reserve_bytes:uint", "name:text", "system_bytes:uint", "accelerator_bytes:uint"]
     },
-    "metadata_tag_editor": {"label":"Metadata tags","actions":["inspect","write","strip","export_sidecar","import_sidecar"],"fields":["source:path","sources:list:source.path","output:path","sidecar:path","title:text","artist:text","album:text","date:text","genre:text","comment:text","track:text","show:text","season:text","episode:text","copyright:text","language:text","sidecar_format:choice:json|nfo","preserve_timestamps:bool","auto_export_nfo:bool","overwrite:bool","extended:bool","preview:bool"]},
+    "metadata_tag_editor": {"label":"Metadata tags","actions":["inspect","write","strip","export_sidecar","import_sidecar"],"fields":["source:path","sources:list:source.path","output:path","sidecar:path","title:text","artist:text","album:text","album_artist:text","composer:text","conductor:text","date:text","genre:text","comment:text","track:text","disc:text","show:text","season:text","episode:text","subtitle:text","grouping:text","publisher:text","bpm:text","isrc:text","catalog_number:text","lyrics:text","network:text","synopsis:text","sort_title:text","sort_artist:text","sort_album:text","copyright:text","language:text","sidecar_format:choice:json|nfo","preserve_timestamps:bool","auto_export_nfo:bool","overwrite:bool","extended:bool","preview:bool"]},
     "audio_track_splitter": {
       "label": "Audio Track Splitter",
       "actions": ["analyze", "split", "tag", "status"],

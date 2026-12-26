@@ -23,6 +23,7 @@ use std::time::{Duration, UNIX_EPOCH};
 // ---------------------------------------------------------------------------
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+static BUDGET_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 fn scratch(label: &str) -> PathBuf {
     let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
@@ -34,10 +35,12 @@ fn scratch(label: &str) -> PathBuf {
 }
 
 fn op_ok(input: V) -> V {
+    let _guard = BUDGET_LOCK.read().unwrap_or_else(|e| e.into_inner());
     operation(&input).unwrap_or_else(|error| panic!("the operation succeeds: {error} for {input}"))
 }
 
 fn op_err(input: V) -> String {
+    let _guard = BUDGET_LOCK.read().unwrap_or_else(|e| e.into_inner());
     match operation(&input) {
         Ok(value) => panic!("the operation must fail: {value} for {input}"),
         Err(text) => text,
@@ -3527,6 +3530,18 @@ fn matroska_rfc9559_targets_wrapper_and_preserves_scoped_track_chapter_tags() {
 fn r16_streaming_under_tight_standard_ceiling_and_yolo_unbounded_mode() {
     use disc_library::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
 
+    let _exclusive = BUDGET_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let run_ok = |input: V| -> V {
+        operation(&input)
+            .unwrap_or_else(|error| panic!("the operation succeeds: {error} for {input}"))
+    };
+    let run_err = |input: V| -> String {
+        match operation(&input) {
+            Ok(value) => panic!("the operation must fail: {value} for {input}"),
+            Err(text) => text,
+        }
+    };
+
     let dir = scratch("r16-streaming");
     let saved = memory_budget::shared_config();
     struct Restore(BudgetConfig);
@@ -3576,7 +3591,7 @@ fn r16_streaming_under_tight_standard_ceiling_and_yolo_unbounded_mode() {
 
     // Both 1.5 MiB files MUST succeed via streaming I/O under the 128 KiB Standard ceiling!
     let wav_out = dir.join("big-tagged.wav");
-    op_ok(json!({
+    run_ok(json!({
         "action": "write",
         "source": wav_src.display().to_string(),
         "output": wav_out.display().to_string(),
@@ -3584,18 +3599,18 @@ fn r16_streaming_under_tight_standard_ceiling_and_yolo_unbounded_mode() {
     }));
     assert_eq!(wav_data_payload(&read_file(&wav_out)).len(), payload_len);
     assert_eq!(
-        op_ok(json!({"action": "inspect", "source": wav_out.display().to_string()}))["tags"]["title"],
+        run_ok(json!({"action": "inspect", "source": wav_out.display().to_string()}))["tags"]["title"],
         "Streamed Under 128 KiB"
     );
 
     let mkv_out = dir.join("big-tagged.mkv");
-    op_ok(json!({
+    run_ok(json!({
         "action": "write",
         "source": mkv_src.display().to_string(),
         "output": mkv_out.display().to_string(),
         "title": "Streamed MKV"
     }));
-    let mkv_inspect = op_ok(json!({"action": "inspect", "source": mkv_out.display().to_string()}));
+    let mkv_inspect = run_ok(json!({"action": "inspect", "source": mkv_out.display().to_string()}));
     assert_eq!(mkv_inspect["tags"]["title"], "Streamed MKV");
 
     // Now test a metadata block larger than a tight 16 KiB Standard ceiling:
@@ -3609,7 +3624,7 @@ fn r16_streaming_under_tight_standard_ceiling_and_yolo_unbounded_mode() {
         ceiling: Ceiling::Bytes(16 * 1024),
         reserve: None,
     });
-    let err = op_err(json!({
+    let err = run_err(json!({
         "action": "inspect",
         "source": big_meta_flac.display().to_string()
     }));
@@ -3622,22 +3637,22 @@ fn r16_streaming_under_tight_standard_ceiling_and_yolo_unbounded_mode() {
     padded.extend(std::iter::repeat_n(' ', 2 * 1024 * 1024));
     fs::write(&sidecar, padded).unwrap();
     let import = json!({"action":"import_sidecar","source":wav_src,"sidecar":sidecar});
-    assert!(op_err(import.clone()).contains("memory budget ceiling"));
+    assert!(run_err(import.clone()).contains("memory budget ceiling"));
     assert_eq!(fs::read(&wav_src).unwrap(), big_wav);
     let oversized = json!({"action":"write","source":wav_src,"title":"Z".repeat(32768)});
-    assert!(op_err(oversized).contains("memory budget ceiling"));
+    assert!(run_err(oversized).contains("memory budget ceiling"));
 
     memory_budget::apply_shared_config(BudgetConfig {
         mode: ResourceMode::Yolo,
         ceiling: Ceiling::Bytes(16 * 1024),
         reserve: None,
     });
-    let yolo_ok = op_ok(json!({
+    let yolo_ok = run_ok(json!({
         "action": "inspect",
         "source": big_meta_flac.display().to_string()
     }));
     assert_eq!(yolo_ok["tags"]["comment"], big_comment);
-    assert_eq!(op_ok(import)["applied"]["title"], "Small");
+    assert_eq!(run_ok(import)["applied"]["title"], "Small");
 }
 
 #[test]

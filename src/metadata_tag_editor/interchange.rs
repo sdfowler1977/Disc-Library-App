@@ -106,11 +106,22 @@ fn nfo_field<'a>(root: &str, key: &'a str) -> &'a str {
         ("movie", "date") => "year",
         ("movie", "comment") => "plot",
         ("movie", "artist") => "director",
+        ("movie", "subtitle") => "tagline",
+        ("movie", "publisher") => "studio",
+        ("movie", "synopsis") => "outline",
         ("episodedetails", "show") => "showtitle",
         ("episodedetails", "date") => "aired",
         ("episodedetails", "comment") => "plot",
+        ("episodedetails", "subtitle") => "tagline",
+        ("episodedetails", "publisher") => "studio",
+        ("episodedetails", "synopsis") => "outline",
         ("album", "date") => "year",
         ("album", "comment") => "review",
+        ("album", "publisher") => "label",
+        (_, "album_artist") => "albumartist",
+        (_, "sort_title") => "sorttitle",
+        (_, "sort_artist") => "sortartist",
+        (_, "sort_album") => "sortalbum",
         _ => key,
     }
 }
@@ -121,6 +132,15 @@ fn nfo_key(root: &str, field: &str) -> Option<&'static str> {
         ("movie", "plot") | ("episodedetails", "plot") | ("album", "review") => Some("comment"),
         ("movie", "director") => Some("artist"),
         ("episodedetails", "showtitle") => Some("show"),
+        ("movie", "tagline") | ("episodedetails", "tagline") => Some("subtitle"),
+        ("movie", "studio") | ("episodedetails", "studio") | ("album", "label") => {
+            Some("publisher")
+        }
+        ("movie", "outline") | ("episodedetails", "outline") => Some("synopsis"),
+        (_, "albumartist") => Some("album_artist"),
+        (_, "sorttitle") => Some("sort_title"),
+        (_, "sortartist") => Some("sort_artist"),
+        (_, "sortalbum") => Some("sort_album"),
         _ => TAGS.iter().copied().find(|key| *key == field),
     }
 }

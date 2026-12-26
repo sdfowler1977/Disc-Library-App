@@ -61,7 +61,7 @@ impl Reservation {
         if ceiling == UNBOUNDED_CEILING {
             return Ok(Self(0));
         }
-        RESIDENT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+        RESIDENT.try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
             used.checked_add(bytes).filter(|total| *total <= ceiling)
         }).map_err(|used| {
             CURRENT.with_borrow(|ctx| {
@@ -131,6 +131,45 @@ impl Drop for WorkerPermits {
     fn drop(&mut self) {
         ACTIVE_WORKERS.fetch_sub(self.0, Ordering::Release);
     }
+}
+
+static MODULE_LEASE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// On-demand per-container metadata codec module loaded through R16
+/// `memory_budget::ScopedModule` and unloaded when the operation completes.
+struct ContainerCodecModule {
+    family: &'static str,
+    crc_table: Vec<u32>,
+}
+
+fn acquire_container_module(
+    container: Container,
+) -> R<memory_budget::ScopedModule<ContainerCodecModule>> {
+    let family = container.family();
+    let seq = MODULE_LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let key = format!("metadata_tag_editor::{family}::{seq}");
+    let table_bytes = (256 * std::mem::size_of::<u32>()) as u64;
+    memory_budget::ScopedModule::acquire(key, table_bytes, 0, || {
+        let mut crc_table = Vec::with_capacity(256);
+        for n in 0..256u32 {
+            let mut c = n;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            crc_table.push(c);
+        }
+        ContainerCodecModule { family, crc_table }
+    })
+    .map_err(|failure| {
+        format!(
+            "Failed to load on-demand metadata module for {family}: needs {} bytes against active memory budget ceiling ({} bytes)",
+            failure.system_bytes, failure.ceiling
+        )
+    })
 }
 
 // These are operator, device and encoding fields. Authored artist, title,
