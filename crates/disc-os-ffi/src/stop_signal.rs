@@ -162,16 +162,20 @@ pub fn reraise_stop() {
     }
     #[cfg(windows)]
     {
-        let _ = stop_signal();
+        // The recording handler consumed this event before the server or
+        // UI handler could see it. Forward it after every encoder drained.
+        if stop_requested() {
+            crate::fs::request_shutdown();
+        }
     }
 }
 
 #[cfg(windows)]
-type ConsoleHandler = unsafe extern "C" fn(u32) -> i32;
+type ConsoleHandler = unsafe extern "system" fn(u32) -> i32;
 
 #[cfg(windows)]
-extern "C" {
-    fn SetConsoleCtrlHandler(handler: Option<ConsoleHandler>, add: i32) -> i32;
+extern "system" {
+    fn SetConsoleCtrlHandler(handler: ConsoleHandler, add: i32) -> i32;
 }
 
 #[cfg(windows)]
@@ -186,7 +190,7 @@ const CTRL_LOGOFF_EVENT: u32 = 5;
 const CTRL_SHUTDOWN_EVENT: u32 = 6;
 
 #[cfg(windows)]
-unsafe extern "C" fn record_stop(ctrl: u32) -> i32 {
+unsafe extern "system" fn record_stop(ctrl: u32) -> i32 {
     if matches!(
         ctrl,
         CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT
@@ -206,7 +210,7 @@ impl StopSignalGuard {
     /// stack: removing this entry on drop restores whatever handler the
     /// application had installed before.
     pub fn install() -> Self {
-        let installed = unsafe { SetConsoleCtrlHandler(Some(record_stop), 1) != 0 };
+        let installed = unsafe { SetConsoleCtrlHandler(record_stop, 1) != 0 };
         Self { installed }
     }
 }
@@ -216,7 +220,7 @@ impl Drop for StopSignalGuard {
     fn drop(&mut self) {
         if self.installed {
             unsafe {
-                SetConsoleCtrlHandler(Some(record_stop), 0);
+                SetConsoleCtrlHandler(record_stop, 0);
             }
         }
     }

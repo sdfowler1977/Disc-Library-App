@@ -1834,10 +1834,13 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     .to_ascii_lowercase(),
             };
             let allowed: &[&str] = match action.as_str() {
-                "list_sessions" | "stop" | "status" => &["action"],
+                "list_sessions" => &["action"],
+                "stop" | "status" => &["action", "label"],
                 "start" => &[
                     "action",
                     "pid",
+                    "window", "executable", "match_priority", "label",
+                    "overwrite", "bitrate_kbps", "bit_depth",
                     "mode",
                     "audio_source",
                     "format",
@@ -5668,19 +5671,21 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route"
+        "audio_loudness" | "audio_mastering" | "audio_route" | "per_app_audio"
     ) {
         reject_duplicate_json_keys(input)?;
     }
     let mut fields = object(built_in.2)?;
     let mut explicit = object(input)?;
-    if name == "per_app_audio" {
+    if name == "per_app_audio" && explicit.get("action").and_then(Value::as_str).is_some_and(|s| s.trim().eq_ignore_ascii_case("start")) {
         // The saved capture preferences fill the request fields the caller
         // omits; a field the request names itself is left alone. This runs
         // before the GUI merge drains the request, so the check holds on
         // both the CLI and the served paths.
         for (field, key) in [
             ("mode", "capture.per_app_audio_mode"),
+            ("bit_depth", "capture.per_app_audio_bit_depth"),
+            ("bitrate_kbps", "capture.per_app_audio_bitrate_kbps"),
             ("format", "capture.per_app_audio_format"),
             ("mute_speakers", "capture.mute_speakers_while_recording"),
             ("audio_source", "capture.audio_source"),
@@ -5692,7 +5697,11 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             if origin == Origin::BuiltInDefault {
                 continue;
             }
-            fields.insert(field.into(), saved.to_json());
+            // A legacy saved exclusion meant PID-only. Never broaden a saved recording.
+            let value = if field == "mode" && saved.as_text() == Some("exclude_tree") {
+                json!("single_pid")
+            } else { saved.to_json() };
+            fields.insert(field.into(), value);
         }
     }
     if matches!(

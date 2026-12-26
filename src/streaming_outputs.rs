@@ -2933,7 +2933,9 @@ pub const MAX_FRAME_RATE: u32 = 1_000;
 pub const MAX_BUFFER_FRAMES: u32 = 1_024;
 pub const MAX_FANOUT_FRAMES: u32 = 10_000;
 pub const MAX_KEYFRAME_INTERVAL_SECONDS: u32 = 60;
-pub const MAX_AUDIO_TRACKS: u32 = 8;
+/// RTMP carries a one-byte track ID. The live packet transport uses
+/// the high bit to signal audio, leaving seven bits for its track ID.
+pub const MAX_AUDIO_TRACKS: u32 = u8::MAX as u32 + 1;
 
 /// Every recording container extension accepted by the unified recording
 /// pipeline and advertised by the strict closed MCP schema: MP4, Matroska,
@@ -3110,10 +3112,12 @@ fn validate_keyframe_interval(value: u32) -> R<u32> {
     Ok(value)
 }
 
-fn validate_audio_tracks(value: u32) -> R<u32> {
-    if value > MAX_AUDIO_TRACKS {
+pub fn validate_audio_tracks(value: u32, protocol: StreamProtocol) -> R<u32> {
+    let limit = if protocol == StreamProtocol::Srt { 128 } else { MAX_AUDIO_TRACKS };
+    if value > limit {
         return Err(format!(
-            "the streaming_outputs field 'audio_tracks' must be between 0 and {MAX_AUDIO_TRACKS}"
+            "the streaming_outputs field 'audio_tracks' must be between 0 and {limit} for {}",
+            protocol.id()
         ));
     }
     Ok(value)
@@ -3393,7 +3397,7 @@ impl TargetRecord {
         };
         let audio_tracks = match get_optional_u32("audio_tracks")? {
             None => 2,
-            Some(v) => validate_audio_tracks(v)?,
+            Some(v) => validate_audio_tracks(v, protocol)?,
         };
         let record = Self {
             id,
@@ -5027,7 +5031,7 @@ fn action_add(object: &Map<String, Value>, state: &mut OperationState) -> R<Valu
     };
     let audio_tracks = match optional_u32(object, "audio_tracks")? {
         None => 2,
-        Some(v) => validate_audio_tracks(v)?,
+        Some(v) => validate_audio_tracks(v, protocol)?,
     };
     let has_stream_key = !stream_key.is_empty();
     let record = TargetRecord {

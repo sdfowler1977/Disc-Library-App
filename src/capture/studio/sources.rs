@@ -25,6 +25,9 @@ use crate::media_pipeline::color::yuv420p_to_rgb24;
 use crate::media_pipeline::h264::BaselineH264Decoder;
 use std::time::Duration;
 
+#[path = "application_audio.rs"]
+pub(super) mod application_audio;
+
 /// The kinds of input an Studio scene layer can name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceKind {

@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+//! Process audio arrives in device-sized callbacks. The video presentation
+//! clock defines the number of stereo frames on *every* bus for each tick.
+//! Keep a callback remainder across ticks, and advance silent inputs too.
+use crate::per_app_audio::AppStream;
+use crate::screen_capture::analysis::AudioChunk;
+use crate::screen_capture::frame::R;
+use disc_library::studio_audio_mixer::{
+    ApplicationInput, Block, BusSettings, Mixer, Route, TrackSettings,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Default)]
+struct ClockedInput {
+    pending: VecDeque<f32>,
+}
+
+impl ClockedInput {
+    fn block(&mut self, incoming: Vec<f32>, len: usize) -> R<Block> {
+        if incoming.len() % 2 != 0 || !incoming.iter().all(|s| s.is_finite()) {
+            return Err("Application audio must be finite interleaved stereo".into());
+        }
+        // A faster device must never build a recording-length backlog. Keep
+        // only the current interval and one callback's worth of carry.
+        let keep = len.max(incoming.len());
+        self.pending
+            .try_reserve(incoming.len())
+            .map_err(|e| e.to_string())?;
+        self.pending.extend(incoming);
+        self.pending
+            .drain(..self.pending.len().saturating_sub(len.saturating_add(keep)));
+        let mut out = Vec::new();
+        out.try_reserve_exact(len).map_err(|e| e.to_string())?;
+        out.extend(self.pending.drain(..len.min(self.pending.len())));
+        out.resize(len, 0.0);
+        Block::new(2, out).map_err(|e| e.to_string())
+    }
+}
+
+pub(crate) struct ApplicationSources {
+    streams: Vec<AppStream>,
+    alignment: Vec<ClockedInput>,
+    last_ms: Option<u64>,
+    pub desk: ApplicationDesk,
+}
+
+impl ApplicationSources {
+    pub fn open(
+        inputs: &[ApplicationInput],
+        mic: bool,
+        stream_track: u64,
+        vod: Option<u64>,
+    ) -> R<Self> {
+        let desk = ApplicationDesk::new(inputs, mic, stream_track, vod)?;
+        let mut streams = Vec::new();
+        for input in inputs {
+            streams.push(
+                AppStream::open(&input.target()).map_err(|e| format!("{}: {e}", input.label))?,
+            );
+        }
+        Ok(Self {
+            streams,
+            alignment: (0..desk.channels.len())
+                .map(|_| ClockedInput::default())
+                .collect(),
+            last_ms: None,
+            desk,
+        })
+    }
+
+    pub fn read(
+        &mut self,
+        pts_ms: u64,
+        mic: Option<AudioChunk>,
+        faders: &BTreeMap<u64, (bool, f64)>,
+        solo: &BTreeSet<u64>,
+    ) -> R<Option<ApplicationFrame>> {
+        let previous = self.last_ms.replace(pts_ms);
+        let elapsed = pts_ms.saturating_sub(previous.unwrap_or(pts_ms));
+        let len = usize::try_from(elapsed)
+            .ok()
+            .and_then(|n| n.checked_mul(96))
+            .ok_or("Studio audio clock overflow")?;
+        // Account for alignment, sources, planar f64 DSP buffers, all routed
+        // outputs and the interleaved recording copies before allocating.
+        let n = self.alignment.len() as u64;
+        let bytes = (len as u64)
+            .saturating_mul(n.saturating_add(3))
+            .saturating_mul(48);
+        let policy = disc_library::memory_budget::shared_policy();
+        if !policy.mode.is_yolo() && bytes > policy.system_ceiling() {
+            return Err("Studio audio block exceeds the available memory budget".into());
+        }
+        let mut blocks = Vec::with_capacity(self.alignment.len());
+        if self.desk.mic && previous.is_some() {
+            let samples = mic.map_or_else(Vec::new, |chunk| {
+                chunk
+                    .samples
+                    .into_iter()
+                    .map(|x| f32::from(x) / 32768.0)
+                    .collect()
+            });
+            blocks.push(self.alignment[0].block(samples, len)?);
+        }
+        for (i, stream) in self.streams.iter_mut().enumerate() {
+            let index = i + usize::from(self.desk.mic);
+            let samples = stream
+                .read()
+                .map_err(|e| format!("{}: {e}", self.desk.channels[index].label))?;
+            // Drop pre-roll while the recorder and network sinks were opening.
+            if previous.is_some() {
+                blocks.push(self.alignment[index].block(samples, len)?);
+            }
+        }
+        if len == 0 {
+            return Ok(None);
+        }
+        self.desk.mix(&blocks, faders, solo).map(Some)
+    }
+}
+
+struct Channel {
+    id: u64,
+    label: String,
+    isolated: bool,
+    stream: bool,
+}
+
+pub(crate) struct ApplicationDesk {
+    mixer: Mixer,
+    channels: Vec<Channel>,
+    pub mic: bool,
+    pub app_count: usize,
+    pub vod_enabled: bool,
+}
+
+pub(crate) struct ApplicationFrame {
+    pub program: Block,
+    pub stream: Block,
+    pub vod: Option<Block>,
+    /// Monitor each post-fader channel independently, including muted ones.
+    pub channels: Vec<(u64, Block)>,
+    pub app_count: usize,
+}
+
+impl ApplicationDesk {
+    pub fn new(
+        inputs: &[ApplicationInput],
+        mic: bool,
+        stream_track: u64,
+        vod: Option<u64>,
+    ) -> R<Self> {
+        let mut mixer = Mixer::new(48_000);
+        let mut add_bus = |name: &str| {
+            mixer
+                .add_bus(BusSettings {
+                    name: name.to_owned(),
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())
+        };
+        let program_bus = add_bus("Program Mix")?;
+        let stream_bus = add_bus("Stream")?;
+        let vod_bus = add_bus("VOD Clean")?;
+        let mut channels = Vec::new();
+        let mut add = |id: u64,
+                       name: &str,
+                       program: bool,
+                       stream: bool,
+                       archive: bool,
+                       isolated: bool|
+         -> R<()> {
+            let stream = stream && (stream_track == 1 || stream_track == id);
+            let mut routes = Vec::new();
+            for (bus, enabled) in [
+                (program_bus, program),
+                (stream_bus, stream),
+                (vod_bus, archive && vod.is_some() && vod != Some(id)),
+            ] {
+                if enabled {
+                    routes.push(Route::post_fader(bus, 0.0));
+                }
+            }
+            let individual = mixer
+                .add_bus(BusSettings {
+                    name: name.to_owned(),
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())?;
+            routes.push(Route::post_fader(individual, 0.0));
+            mixer
+                .add_track(TrackSettings {
+                    name: name.to_owned(),
+                    routes,
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())?;
+            channels.push(Channel {
+                id,
+                label: name.to_owned(),
+                isolated,
+                stream,
+            });
+            Ok(())
+        };
+        if mic {
+            add(2, "Microphone", true, true, true, true)?;
+        }
+        for (index, input) in inputs.iter().enumerate() {
+            add(
+                index as u64 + 3,
+                &input.label,
+                input.program,
+                input.stream,
+                input.vod,
+                input.isolated,
+            )?;
+        }
+        Ok(Self {
+            mixer,
+            channels,
+            mic,
+            app_count: inputs.len(),
+            vod_enabled: vod.is_some(),
+        })
+    }
+
+    pub fn labels(&self) -> Vec<String> {
+        let mut names: Vec<_> = self
+            .channels
+            .iter()
+            .filter(|c| c.isolated)
+            .map(|c| c.label.clone())
+            .collect();
+        if self.vod_enabled {
+            names.push("VOD Clean".into());
+        }
+        names
+    }
+
+    pub fn stems<'a>(&self, frame: &'a ApplicationFrame) -> Vec<&'a [f32]> {
+        self.channels
+            .iter()
+            .zip(&frame.channels)
+            .filter(|(channel, _)| channel.isolated)
+            .map(|(_, (_, signal))| signal.samples())
+            .collect()
+    }
+
+    pub fn stream_channels(&self, frame: &ApplicationFrame) -> Vec<Vec<i16>> {
+        self.channels
+            .iter()
+            .zip(&frame.channels)
+            .map(|(channel, (_, signal))| {
+                if channel.stream {
+                    pcm(signal)
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect()
+    }
+
+    pub fn mix(
+        &mut self,
+        blocks: &[Block],
+        faders: &BTreeMap<u64, (bool, f64)>,
+        solo: &BTreeSet<u64>,
+    ) -> R<ApplicationFrame> {
+        for (i, channel) in self.channels.iter().enumerate() {
+            let (muted, gain_db) = faders.get(&channel.id).copied().unwrap_or_default();
+            let mut settings = self
+                .mixer
+                .track_settings(i)
+                .map_err(|e| e.to_string())?
+                .clone();
+            settings.mute = muted || (!solo.is_empty() && !solo.contains(&channel.id));
+            settings.gain_db = gain_db;
+            self.mixer
+                .set_track_settings(i, settings)
+                .map_err(|e| e.to_string())?;
+        }
+        let mut outputs = self
+            .mixer
+            .mix_buses(blocks)
+            .map_err(|e| e.to_string())?
+            .into_iter();
+        let program = outputs.next().ok_or("No program bus")?;
+        let stream = outputs.next().ok_or("No stream bus")?;
+        let vod = outputs.next().filter(|_| self.vod_enabled);
+        let channels = self
+            .channels
+            .iter()
+            .zip(outputs)
+            .map(|(c, signal)| (c.id, signal))
+            .collect();
+        Ok(ApplicationFrame {
+            program,
+            stream,
+            vod,
+            channels,
+            app_count: self.app_count,
+        })
+    }
+}
+
+pub(crate) fn pcm(block: &Block) -> Vec<i16> {
+    block
+        .samples()
+        .iter()
+        .map(|s| (s * 32768.0).round() as i16)
+        .collect()
+}

@@ -457,6 +457,15 @@ impl StudioSession {
     /// whose source is not registered, or has no frame ready, is skipped -
     /// never fatal.
     pub fn step(&mut self, pts_ms: u64, audio: Option<&AudioChunk>) -> R<StudioStepResult> {
+        self.step_with_stems(pts_ms, audio, &[])
+    }
+
+    fn step_with_stems(
+        &mut self,
+        pts_ms: u64,
+        audio: Option<&AudioChunk>,
+        stems: &[&[f32]],
+    ) -> R<StudioStepResult> {
         if self.scenes.active_scene().is_none() {
             return Err("The scene set holds no active scene".into());
         }
@@ -568,7 +577,7 @@ impl StudioSession {
                 bytes: audio_packet_bytes(&chunk),
             };
             for sink in self.sinks.iter_mut() {
-                sink.write_packet(&packet)?;
+                sink.write_bundle(&packet, stems)?;
                 sent += 1;
             }
             audio_scheduled = true;

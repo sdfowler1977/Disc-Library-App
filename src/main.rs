@@ -155,7 +155,9 @@ fn main() {
             overrides::set_cli_override("serve_port", "--serve", &p.to_string());
         }
         let port = cli_port.or_else(|| overrides::resolve_serve_port(&queue::Config::load().extra).value);
-        if let Err(e) = bridge::headless(port.map(u64::from)) {
+        let served = bridge::headless(port.map(u64::from));
+        let recordings = per_app_audio::shutdown();
+        if let Err(e) = served.and(recordings) {
             eprintln!("{e}");
             std::process::exit(1)
         }

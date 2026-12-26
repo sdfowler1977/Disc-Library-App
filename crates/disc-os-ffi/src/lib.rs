@@ -9,6 +9,10 @@ pub mod encode_settings;
 pub mod dvd_css_io;
 pub mod fs;
 pub mod pipewire_audio;
+#[cfg(any(windows, test))]
+pub mod audio_sessions;
+#[cfg(target_os = "linux")]
+pub mod window_inventory;
 pub mod optical_burn;
 pub mod signal;
 pub mod stop_signal;

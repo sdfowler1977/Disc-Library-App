@@ -72,6 +72,7 @@ impl Scratch {
         let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
         command
             .env_clear()
+            .env("CUDA_VISIBLE_DEVICES", "")
             .env("DISC_LIBRARY_DATA", &self.data)
             .env("HOME", &self.data)
             .env("XDG_RUNTIME_DIR", runtime);
@@ -432,6 +433,7 @@ impl LiveServer {
         fs::write(data.join("settings"), rows.join("\n")).expect("the MCP switch is written");
         let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
             .env_clear()
+            .env("CUDA_VISIBLE_DEVICES", "")
             .env("DISC_LIBRARY_DATA", &data)
             .env("HOME", &data)
             .env("XDG_RUNTIME_DIR", runtime_dir())
@@ -454,7 +456,7 @@ impl LiveServer {
             .to_owned();
         assert!(endpoint.contains("127.0.0.1"), "the endpoint is local");
         assert!(endpoint.contains(&port.to_string()));
-        let key_path = data.join("harness-v2.key");
+        let key_path = data.join("server.key");
         let mut key = String::new();
         for _ in 0..200 {
             if let Ok(text) = fs::read_to_string(&key_path) {
@@ -612,7 +614,12 @@ fn strict_validation_refuses_malformed_requests() {
         (start(json!({"output": wrong_extension.display().to_string()})), "must end in .wav"),
         (start(json!({"output": ""})), "must not be blank"),
         (start(json!({"duration_ms": 0})), "at least 1"),
-        (start(json!({"duration_ms": 3_600_001})), "must not exceed 3600000"),
+        (start(json!({"bitrate_kbps": 191})), "bitrate_kbps"),
+        (start(json!({"bitrate_kbps": 577})), "bitrate_kbps"),
+        (start(json!({"bit_depth": 20})), "bit_depth"),
+        (start(json!({"window": "title:class:exe"})), "exactly one"),
+        (start(json!({"match_priority": "unknown"})), "match_priority"),
+        (start(json!({"overwrite": "yes"})), "truth value"),
         (start(json!({"duration_ms": 2.5})), "whole number of milliseconds"),
         (start(json!({"mute_speakers": "yes"})), "must be a truth value"),
         (start(json!({"mute_speakers": 1})), "must be a truth value"),
@@ -763,7 +770,7 @@ fn a_known_tone_is_captured_to_a_real_wav_file() {
     }));
     assert_eq!(recorded["status"], json!("stopped"));
     assert_eq!(recorded["pid"], json!(child.pid));
-    assert_eq!(recorded["mode"], json!("exclude_tree"));
+    assert_eq!(recorded["mode"], json!("single_pid"));
     assert_eq!(recorded["format"], json!("wav"));
     assert_eq!(recorded["sample_rate"], json!(48000));
     assert_eq!(recorded["channels"], json!(2));
@@ -804,7 +811,7 @@ fn a_known_tone_is_captured_to_a_real_wav_file() {
     );
     assert_eq!(
         bytes.len(),
-        46 + wav.data_size,
+        82 + wav.data_size,
         "the file is one header plus exactly that payload"
     );
 
@@ -853,7 +860,7 @@ fn an_interrupt_finalizes_the_recording_early() {
             "format": "wav",
             "output": output.display().to_string(),
             "mute_speakers": true,
-            "duration_ms": 10_000,
+            "duration_ms": 3_600_001,
         })
         .to_string())
         .stdout(Stdio::piped())
@@ -870,7 +877,15 @@ fn an_interrupt_finalizes_the_recording_early() {
         .expect("kill delivers the interrupt");
     assert!(delivered.success(), "the interrupt signal was delivered");
 
-    let _recorder_status = recorder.wait().expect("the recording process ends");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while recorder.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = recorder.kill();
+            let _ = recorder.wait();
+            panic!("the recording did not finalize after interruption");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let mut report = String::new();
     if let Some(mut pipe) = recorder.stdout.take() {
         let _ = pipe.read_to_string(&mut report);
@@ -882,7 +897,7 @@ fn an_interrupt_finalizes_the_recording_early() {
     assert!(frames > 0, "the interrupted recording still holds its capture");
     assert!(
         frames < 9 * 48000,
-        "the recording ended well before its full 10-second length: {frames} frames"
+        "the recording requested for over an hour should end promptly: {frames} frames"
     );
     let mono: Vec<f32> = wav.samples.iter().step_by(wav.channels as usize).copied().collect();
     let near = tone_magnitude(&mono, wav.sample_rate, 440.0);
@@ -1031,11 +1046,13 @@ fn flac_and_aac_outputs_carry_their_real_magic() {
         "pid": child.pid,
         "audio_source": "per_application",
         "format": "aac",
+        "bitrate_kbps": 320,
         "output": aac.display().to_string(),
         "mute_speakers": true,
         "duration_ms": 1200,
     }));
     assert_eq!(aac_result["status"], json!("stopped"));
+    assert_eq!(aac_result["bitrate_kbps"], 320);
     assert_eq!(aac_result["restored_mute"], aac_result["previous_mute"]);
     let aac_bytes = fs::read(&aac).expect("the AAC recording landed");
     assert_eq!(
@@ -1127,6 +1144,14 @@ fn the_served_mcp_surface_runs_the_operation() {
         .iter()
         .find(|tool| tool["name"].as_str() == Some(OPERATION))
         .expect("per_app_audio is registered on the served surface");
+    let properties = &tool["inputSchema"]["properties"];
+    assert_eq!(properties["pid"]["minimum"], 1);
+    assert_eq!(properties["pid"]["maximum"], u32::MAX);
+    assert_eq!(properties["duration_ms"]["minimum"], 1);
+    assert!(properties["duration_ms"].get("maximum").is_none());
+    assert_eq!(properties["output"]["minLength"], 1);
+    assert_eq!(properties["bit_depth"]["enum"], json!([16,24,32]));
+    assert_eq!(properties["match_priority"]["enum"], json!(["class","executable","title"]));
     assert_eq!(
         tool["inputSchema"]["additionalProperties"],
         json!(false),
@@ -1160,8 +1185,8 @@ fn the_served_mcp_surface_runs_the_operation() {
     );
     assert_eq!(
         tool["inputSchema"]["properties"]["mode"]["enum"],
-        json!(["include_tree", "exclude_tree"]),
-        "the mode enum names both process-tree modes"
+        json!(["single_pid", "include_tree", "exclude_from_system_mix", "exclude_tree"]),
+        "the mode enum names all process selection modes"
     );
     assert_eq!(
         tool["inputSchema"]["properties"]["audio_source"]["enum"],
@@ -1231,7 +1256,7 @@ fn the_served_mcp_surface_runs_the_operation() {
     );
     assert_eq!(started["status"], json!("recording"));
     assert_eq!(started["pid"], json!(child.pid));
-    assert_eq!(started["mode"], json!("exclude_tree"));
+    assert_eq!(started["mode"], json!("single_pid"));
     assert_eq!(started["muted_speakers"], json!(true));
 
     std::thread::sleep(Duration::from_millis(1500));
@@ -1239,7 +1264,7 @@ fn the_served_mcp_surface_runs_the_operation() {
     let status = server.call(OPERATION, json!({"action": "status"}));
     assert_eq!(status["status"], json!("recording"));
     assert_eq!(status["pid"], json!(child.pid));
-    assert_eq!(status["mode"], json!("exclude_tree"));
+    assert_eq!(status["mode"], json!("single_pid"));
     assert!(
         status["frames_captured"].as_u64().unwrap_or(0) > 0,
         "frames accrue while the served recording runs: {status}"
@@ -1347,6 +1372,7 @@ fn saved_capture_preferences_fill_omitted_request_fields() {
         "capture.per_app_audio_mode=include_tree",
         "capture.mute_speakers_while_recording=false",
         "capture.per_app_audio_format=flac",
+        "capture.per_app_audio_bit_depth=24",
     ] {
         let (key, value) = pair.split_once('=').expect("the pair carries a key and a value");
         let output = scratch
@@ -1380,6 +1406,7 @@ fn saved_capture_preferences_fill_omitted_request_fields() {
         "duration_ms": 1500,
     }));
     assert_eq!(recorded["status"], json!("stopped"));
+    assert_eq!(recorded["bit_depth"], 24);
     assert_eq!(
         recorded["format"],
         json!("flac"),
@@ -1408,7 +1435,7 @@ fn saved_capture_preferences_fill_omitted_request_fields() {
 
 /// `include_tree` captures the whole process tree: a shell that plays no
 /// audio itself but owns a playing child records the child's tone, which
-/// the same target under `exclude_tree` cannot reach - the shell has no
+/// the same target under `single_pid` cannot reach - the shell has no
 /// output stream of its own.
 #[test]
 fn include_tree_captures_a_child_processes_audio() {
@@ -1454,12 +1481,12 @@ fn include_tree_captures_a_child_processes_audio() {
     };
     wait_for_session(&scratch, player_pid);
 
-    // The same target under exclude_tree has no output stream of its own.
+    // The same target under single_pid has no output stream of its own.
     let alone = scratch.try_operation(json!({
         "action": "start",
         "pid": shell_pid,
         "audio_source": "per_application",
-        "mode": "exclude_tree",
+        "mode": "single_pid",
         "format": "wav",
         "output": scratch.recordings.join("shell-alone.wav").display().to_string(),
         "mute_speakers": false,
@@ -1468,7 +1495,7 @@ fn include_tree_captures_a_child_processes_audio() {
     let error = alone.expect_err("the shell alone produces no audio");
     assert!(
         error.contains("has no audio output stream"),
-        "the exclude_tree refusal is honest: {error}"
+        "the single_pid refusal is honest: {error}"
     );
     assert!(
         !scratch.recordings.join("shell-alone.wav").exists(),
@@ -1514,3 +1541,293 @@ fn include_tree_captures_a_child_processes_audio() {
     let _ = shell.kill();
     let _ = shell.wait();
 }
+
+#[test]
+fn destination_preflight_rejects_overwrite_traversal_and_symlinks_before_audio() {
+    let scratch = Scratch::new();
+    let sentinel = b"existing file must be preserved";
+    for format in ["wav", "aac", "flac"] {
+        let existing = scratch.recordings.join(format!("existing.{format}"));
+        fs::write(&existing, sentinel).unwrap();
+        let reject = |path: &Path, overwrite: bool, expected: &str| {
+            let result = scratch
+                .command_with(&scratch.root.join("no-audio-server"))
+                .arg("--per_app_audio")
+                .arg(
+                    json!({"action":"start","pid":1,"audio_source":"per_application",
+                    "format":format,"output":path,"mute_speakers":true,"duration_ms":3_600_001,
+                    "overwrite":overwrite})
+                    .to_string(),
+                )
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            let error = String::from_utf8_lossy(&result.stderr);
+            assert!(
+                error.contains(expected),
+                "{path:?} failed at wrong boundary: {error}"
+            );
+            assert_eq!(fs::read(&existing).unwrap(), sentinel);
+        };
+        reject(&existing, false, "already exists");
+        for component in [".", ".."] {
+            let path = scratch
+                .recordings
+                .join(component)
+                .join(format!("escape.{format}"));
+            reject(&path, true, "traversal");
+            assert!(!path.exists());
+        }
+        reject(
+            &scratch.recordings.join(format!("missing/new.{format}")),
+            false,
+            "directory",
+        );
+        #[cfg(unix)]
+        {
+            let link = scratch.recordings.join(format!("link.{format}"));
+            std::os::unix::fs::symlink(&existing, &link).unwrap();
+            reject(&link, true, "symlink");
+            reject(&link, false, "symlink");
+            let parent = scratch.root.join(format!("link-{format}"));
+            std::os::unix::fs::symlink(&scratch.recordings, &parent).unwrap();
+            reject(&parent.join(format!("escape.{format}")), true, "symlink");
+        }
+        // The duration makes it through to device discovery even beyond one hour.
+        reject(&existing, true, "PipeWire");
+    }
+    assert!(!fs::read_dir(&scratch.recordings)
+        .unwrap()
+        .flatten()
+        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "part")));
+    assert_eq!(
+        scratch.operation(json!({"action":"status"}))["recording"],
+        false
+    );
+}
+
+#[test]
+fn two_live_labels_are_independent_and_system_exclusion_omits_selected_tree() {
+    let scratch = Scratch::new();
+    if !live_audio_available(&scratch) {
+        assert_honest_error(&scratch.operation_error(json!({"action":"list_sessions"})));
+        return;
+    }
+    let mut server = LiveServer::start(&scratch.root);
+    let start_player = |hz| {
+        let path = scratch.root.join(format!("{hz}.wav"));
+        write_tone(&path, hz, 20.0);
+        let player = ChildGuard::spawn(&path);
+        wait_for_session(&scratch, player.pid);
+        player
+    };
+    let first = start_player(440.0);
+    let _second = start_player(880.0);
+    let path_a = scratch.recordings.join("first.wav");
+    let path_b = scratch.recordings.join("other.wav");
+    fs::write(&path_b, b"old contents").unwrap();
+    for (name, path, mode, replace) in [
+        ("First", &path_a, "single_pid", false),
+        ("Other", &path_b, "exclude_from_system_mix", true),
+    ] {
+        let result = server.call(
+            OPERATION,
+            json!({"action":"start","label":name,
+            "pid":first.pid,"mode":mode,"audio_source":"per_application",
+            "output":path,"overwrite":replace,"mute_speakers":true}),
+        );
+        assert_eq!(result["label"], name);
+        assert_eq!(result["mode"], mode);
+        assert!(result["queue_limit_samples"].as_u64().unwrap() > 0);
+    }
+    std::thread::sleep(Duration::from_millis(1300));
+    assert!(!path_a.exists());
+    assert_eq!(fs::read(&path_b).unwrap(), b"old contents");
+    let status = server.call(OPERATION, json!({"action":"status"}));
+    let tracks = status["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 2);
+    assert!(tracks
+        .iter()
+        .all(|t| t["frames_captured"].as_u64().unwrap() > 0));
+    let done = server.call(OPERATION, json!({"action":"stop","label":"First"}));
+    assert_eq!(done["mute_held_by_other_track"], true);
+    assert_eq!(
+        server.call(OPERATION, json!({"action":"status"}))["label"],
+        "Other"
+    );
+    let done = server.call(OPERATION, json!({"action":"stop","label":"Other"}));
+    assert_eq!(done["mute_held_by_other_track"], false);
+    assert_eq!(done["previous_mute"], done["restored_mute"]);
+    for (path, keep, omit) in [(&path_a, 440.0, 880.0), (&path_b, 880.0, 440.0)] {
+        let wav = parse_wav(&fs::read(path).unwrap());
+        let mono: Vec<_> = wav.samples.iter().step_by(2).copied().collect();
+        let near = tone_magnitude(&mono, wav.sample_rate, keep);
+        let far = tone_magnitude(&mono, wav.sample_rate, omit);
+        assert!(
+            near > 0.04 && far < near * 0.1,
+            "{path:?} wanted {near}, leakage {far}"
+        );
+    }
+    assert_eq!(
+        server.call(OPERATION, json!({"action":"status"}))["recording"],
+        false
+    );
+    server.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_executable_subscription_reattaches_after_a_player_restart() {
+    let scratch = Scratch::new();
+    if !live_audio_available(&scratch) {
+        assert_honest_error(&scratch.operation_error(json!({"action":"list_sessions"})));
+        return;
+    }
+    let mut server = LiveServer::start(&scratch.root);
+    let tone = scratch.root.join("restart.wav");
+    write_tone(&tone, 523.25, 12.0);
+    let first = ChildGuard::spawn(&tone);
+    let listing = wait_for_session(&scratch, first.pid);
+    let exe = fs::read_link(format!("/proc/{}/exe", first.pid)).unwrap();
+    assert!(listing["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["pid"] == first.pid
+            && s["executable"] == exe.file_name().unwrap().to_string_lossy().as_ref()));
+    let out = scratch.recordings.join("restart.wav");
+    let started = server.call(
+        OPERATION,
+        json!({"action":"start","executable":exe,
+        "audio_source":"per_application","mute_speakers":false,"output":out,"bit_depth":24}),
+    );
+    assert_eq!(started["pid"], first.pid);
+    let wait = |pid: Option<u32>| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let status = server.call(OPERATION, json!({"action":"status"}));
+            let matched = match pid {
+                Some(p) => status["pid"] == p && status["attached"] == true,
+                None => status["attached"] == false,
+            };
+            if matched {
+                break status["frames_captured"].as_u64().unwrap();
+            }
+            assert!(Instant::now() < deadline, "expected {pid:?}, got {status}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    std::thread::sleep(Duration::from_millis(550));
+    drop(first);
+    let before = wait(None);
+    assert!(before > 0);
+    let second = ChildGuard::spawn(&tone);
+    wait(Some(second.pid));
+    std::thread::sleep(Duration::from_millis(600));
+    let done = server.call(OPERATION, json!({"action":"stop"}));
+    assert!(done["frames"].as_u64().unwrap() > before + 1024);
+    let bytes = fs::read(&out).unwrap();
+    assert_eq!(u16::from_le_bytes(bytes[70..72].try_into().unwrap()), 24);
+    server.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn recording_obeys_shared_memory_policy_and_streams_before_publication() {
+    let scratch = Scratch::new();
+    if !live_audio_available(&scratch) {
+        assert_honest_error(&scratch.operation_error(json!({"action":"list_sessions"})));
+        return;
+    }
+    let tone = scratch.root.join("realtime.wav");
+    write_tone(&tone, 370.0, 20.0);
+    let player = ChildGuard::spawn(&tone);
+    wait_for_session(&scratch, player.pid);
+    let path = scratch.recordings.join("performance.wav");
+    let request = json!({"action":"start","pid":player.pid,"audio_source":"per_application",
+        "output":path,"format":"wav","mute_speakers":false,"duration_ms":6500,"bit_depth":32});
+    let mut recorder = scratch
+        .command()
+        .arg(format!("--{OPERATION}"))
+        .arg(request.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lengths = Vec::new();
+    let mut resident_kib = Vec::new();
+    while recorder.try_wait().unwrap().is_none() {
+        if let Some(bytes) = fs::read_dir(&scratch.recordings)
+            .unwrap()
+            .flatten()
+            .find(|e| e.path().extension().is_some_and(|ext| ext == "part"))
+            .and_then(|e| e.metadata().ok())
+            .map(|meta| meta.len())
+            .filter(|&len| len > 1024)
+        {
+            lengths.push(bytes);
+            if let Ok(status) = fs::read_to_string(format!("/proc/{}/status", recorder.id())) {
+                if let Some(rss) = status
+                    .lines()
+                    .find(|line| line.starts_with("VmRSS:"))
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .and_then(|v| v.parse::<usize>().ok())
+                {
+                    resident_kib.push(rss);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let finished = recorder.wait_with_output().unwrap();
+    assert!(
+        finished.status.success(),
+        "{}",
+        String::from_utf8_lossy(&finished.stderr)
+    );
+    let result: Value = serde_json::from_slice(&finished.stdout).unwrap();
+    let limit = result["queue_limit_samples"].as_u64().unwrap();
+    assert!(limit > 0 && result["frames"].as_u64().unwrap() * 2 > limit);
+    assert!(
+        lengths.windows(2).any(|pair| pair[0] < pair[1]),
+        "{lengths:?}"
+    );
+    eprintln!("live WAV staging bytes {lengths:?}, recorder RSS KiB {resident_kib:?}");
+    assert_eq!(
+        fs::metadata(&path).unwrap().len(),
+        result["bytes"].as_u64().unwrap()
+    );
+    assert_eq!(fs::read_dir(&scratch.recordings).unwrap().count(), 1);
+
+    let set = scratch
+        .command()
+        .args(["--settings-set", "memory_budget.ceiling_bytes=8192"])
+        .output()
+        .unwrap();
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let mut small = request;
+    small["output"] = json!(scratch.recordings.join("uncapped.wav"));
+    small["duration_ms"] = json!(550);
+    let refusal = scratch.operation_error(small.clone());
+    assert!(refusal.contains("memory budget"), "{refusal}");
+    assert_eq!(fs::read_dir(&scratch.recordings).unwrap().count(), 1);
+    let uncapped = scratch
+        .command()
+        .args(["--yolo", &format!("--{OPERATION}"), &small.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        uncapped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&uncapped.stderr)
+    );
+    let result: Value = serde_json::from_slice(&uncapped.stdout).unwrap();
+    assert_eq!(result.get("queue_limit_samples"), Some(&Value::Null));
+    assert!(result["frames"].as_u64().unwrap() > 0);
+}
+
+include!("support/application_recording.rs");
