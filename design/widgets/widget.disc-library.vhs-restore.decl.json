@@ -68,7 +68,7 @@
     "vhs.restore",
     "vhs.report"
   ],
-  "content_digest": "sha256:23634e4d1885a11f74965e2ddd4abc2b75d6debfac38e885cc7dcb7a05363b19",
+  "content_digest": "sha256:49da70ffa1a8ed8c15f2db0f5688bc4ced6f862c29df07e5d483a703123b88b9",
   "data_contracts": [
     "vhs.report"
   ],
@@ -583,12 +583,87 @@
             "stable_id": "084f5d20-d8ae-482f-892b-1271b43c0961",
             "type": "component.v3.control.switch",
             "widget_class": "switch"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.correction.tbc",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 2,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "set_tbc",
+              "field": "tbc",
+              "label": "Time base correction",
+              "summary": "Rebuilds the tape's timing errors line by line.",
+              "title": "Time base correction"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Rebuilds the tape's timing errors line by line.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Time base correction",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "switch",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "557959b1-9899-451e-b747-ba45983f1262",
+            "type": "component.v3.control.switch",
+            "widget_class": "switch"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.vhs_restore.correction.wow_flutter",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 3,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "set_wow_flutter",
+              "control": "stepper",
+              "field": "wow_flutter",
+              "label": "Wow & flutter",
+              "maximum": 1,
+              "minimum": 0,
+              "summary": "How much the engine corrects capstan speed drift.",
+              "title": "Wow & flutter"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "How much the engine corrects capstan speed drift.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Wow & flutter",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "spinbutton",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "59a26da5-59dd-4f60-8046-145f9ba245a2",
+            "type": "component.v3.control.stepper",
+            "widget_class": "stepper"
           }
         ],
         "id": "content.disc-library.vhs_restore.correction",
         "layout": {
           "container_queries": "required",
-          "minimum_height_dip": 76,
+          "minimum_height_dip": 160,
           "minimum_width_dip": 220,
           "order": 3,
           "overflow": "clip",

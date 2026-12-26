@@ -1430,7 +1430,7 @@ fn real_mp4_and_dv_avi_preserve_all_audio_tracks_through_calibration_and_restore
 }
 
 #[test]
-fn operations_widget_preserves_all_39_master_controls_plus_vhs_and_valid_digest() {
+fn operations_widget_preserves_all_40_master_controls_plus_vhs_and_valid_digest() {
     let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("design/widgets/widget.disc-library.operations.decl.json");
     let ops: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
@@ -2397,9 +2397,11 @@ fn present_null_empty_and_blank_optionals_and_duplicate_cli_flags_are_refused() 
             "jitter_limit",
             "head_switch",
             "chroma_alignment",
+            "tbc",
             "hum",
             "hum_harmonics",
             "hiss",
+            "wow_flutter",
             "clicks",
             "click_threshold",
             "dc",
@@ -3521,4 +3523,524 @@ fn head_switch_bounds_calibration_border_levels_tbc_sine_jitter_and_live_r16_mem
         "YOLO mode must lift software budget ceiling and succeed: {yolo_passed}"
     );
     assert!(yolo_unbounded_out.exists());
+}
+
+// ---------------------------------------------------------------------------
+// P1-1: the wired transport correction stabilizes a speed-drifted tape
+// ---------------------------------------------------------------------------
+
+/// A cubic interpolation of `signal` at the fractional position `position`,
+/// by the Catmull-Rom kernel through the four surrounding samples. Positions
+/// outside the signal clamp to its ends.
+fn cubic_sample(signal: &[f64], position: f64) -> f64 {
+    let n = signal.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return signal[0];
+    }
+    let position = position.clamp(0.0, (n - 1) as f64);
+    let base = position.floor() as usize;
+    let base = base.min(n - 2);
+    let t = position - base as f64;
+    let at = |index: usize| signal[index.min(n - 1)];
+    let y1 = at(base);
+    let y2 = at(base + 1);
+    let y0 = if base == 0 { 2.0 * y1 - y2 } else { at(base - 1) };
+    let y3 = if base + 2 >= n { 2.0 * y2 - y1 } else { at(base + 2) };
+    y1 + 0.5
+        * t
+        * (y2 - y0 + t * (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3 + t * (3.0 * (y1 - y2) + y3 - y0)))
+}
+
+/// The largest windowed offset between two copies of the same tone, in
+/// samples, found by cross-correlating short windows with parabolic peak
+/// interpolation. A tape that wanders in speed shifts different windows by
+/// different amounts; this measures the size of that wobble.
+fn largest_offset(reference: &[f64], measured: &[f64]) -> f64 {
+    let window = 1024;
+    let hop = 512;
+    let max_lag = 8;
+    let n = reference.len().min(measured.len());
+    let mut worst: f64 = 0.0;
+    let mut scores = vec![0.0; 2 * max_lag + 1];
+    let mut start = 0;
+    while start + window <= n {
+        let a = &reference[start..start + window];
+        let b = &measured[start..start + window];
+        let mut mean_a = 0.0;
+        let mut mean_b = 0.0;
+        for value in a {
+            mean_a += *value;
+        }
+        for value in b {
+            mean_b += *value;
+        }
+        mean_a /= window as f64;
+        mean_b /= window as f64;
+        for (position, lag) in (-(max_lag as i64)..=(max_lag as i64)).enumerate() {
+            let (left, right) = if lag >= 0 {
+                let l = lag as usize;
+                (&a[l..], &b[..window - l])
+            } else {
+                let l = (-lag) as usize;
+                (&a[..window - l], &b[l..])
+            };
+            let mut score = 0.0;
+            for k in 0..left.len() {
+                score += (left[k] - mean_a) * (right[k] - mean_b);
+            }
+            scores[position] = score;
+        }
+        let mut best = 0;
+        let mut best_score = f64::NEG_INFINITY;
+        for (position, score) in scores.iter().enumerate() {
+            if *score > best_score {
+                best = position;
+                best_score = *score;
+            }
+        }
+        let mut offset = (best as i64 - max_lag as i64) as f64;
+        if best > 0 && best + 1 < scores.len() {
+            let (yl, ym, yr) = (scores[best - 1], scores[best], scores[best + 1]);
+            let denominator = yl - 2.0 * ym + yr;
+            if denominator.abs() >= 1e-12 {
+                offset += (0.5 * (yl - yr) / denominator).clamp(-0.5, 0.5);
+            }
+        }
+        worst = worst.max(offset.abs());
+        start += hop;
+    }
+    worst
+}
+
+/// The amplitude of one frequency by Goertzel's recurrence, over one second
+/// of the signal starting at the given sample.
+fn amplitude_at(samples: &[f64], rate: f64, frequency: f64) -> f64 {
+    let start = samples.len() / 4;
+    let count = rate as usize;
+    let omega = 2.0 * std::f64::consts::PI * frequency / rate;
+    let coefficient = 2.0 * omega.cos();
+    let (mut s1, mut s2) = (0.0, 0.0);
+    for value in samples[start..start + count].iter() {
+        let current = *value + coefficient * s1 - s2;
+        s2 = s1;
+        s1 = current;
+    }
+    let power = s1 * s1 + s2 * s2 - coefficient * s1 * s2;
+    (power.max(0.0) / (count * count) as f64).sqrt() * 2.0
+}
+
+/// The interleaved f32 audio of one DISCTAPE1 file, as one vector per channel.
+fn read_disctape_channels(path: &Path) -> (u32, Vec<Vec<f64>>) {
+    let bytes = fs::read(path).expect("read disctape");
+    assert!(bytes.len() >= 49 && bytes.starts_with(&CONTAINER_MAGIC));
+    let width = u32::from_le_bytes(bytes[13..17].try_into().unwrap()) as usize;
+    let height = u32::from_le_bytes(bytes[17..21].try_into().unwrap()) as usize;
+    let frame_count = u64::from_le_bytes(bytes[25..33].try_into().unwrap()) as usize;
+    let channels = u32::from_le_bytes(bytes[33..37].try_into().unwrap()) as usize;
+    let sample_rate = u32::from_le_bytes(bytes[37..41].try_into().unwrap());
+    let sound_frames = u64::from_le_bytes(bytes[41..49].try_into().unwrap()) as usize;
+    let video_bytes = frame_count * (width * height * 3 / 2);
+    let audio_start = 49 + video_bytes;
+    let audio_bytes = sound_frames * channels * 4;
+    assert_eq!(bytes.len(), audio_start + audio_bytes);
+    let mut out = vec![Vec::with_capacity(sound_frames); channels.max(1)];
+    for (index, chunk) in bytes[audio_start..].chunks_exact(4).enumerate() {
+        let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as f64;
+        out[index % channels.max(1)].push(sample);
+    }
+    (sample_rate, out)
+}
+
+/// A tape recorded at a wobbling speed must come back pitch-stabilized: the
+/// wired transport correction resamples the wobble around the programme
+/// tempo back to a steady rate, while the pitch centre of the tone survives.
+#[test]
+fn a_speed_drifted_tape_is_pitch_stabilized_by_the_wired_transport_correction() {
+    let scratch = Scratch::new("speed-drift");
+    let dir = scratch.path();
+    let rate = 48_000f64;
+    let count = (rate * 4.0) as usize;
+
+    // A 440 Hz tone whose playback speed wobbles by a four-sample delay
+    // swing at three Hz — the way a tape transport that wanders warps a
+    // steady pitch. The warp is applied through the same cubic resampler the
+    // correction runs, so the measurement below sees the real signal.
+    let base: Vec<f64> = (0..count)
+        .map(|m| 0.5 * (2.0 * std::f64::consts::PI * 440.0 * m as f64 / rate).sin())
+        .collect();
+    let drift = |m: f64| 4.0 * (2.0 * std::f64::consts::PI * 3.0 * m / rate).sin();
+    let warped: Vec<f64> = (0..count)
+        .map(|m| cubic_sample(&base, m as f64 - drift(m as f64)))
+        .collect();
+    let before = largest_offset(&base, &warped);
+    assert!(before > 2.0, "the tape must carry the wobble: {before}");
+
+    // The tape: two striped frames plus the warped tone on both channels.
+    let (tw, th) = (48usize, 24usize);
+    let mut tape = Vec::new();
+    tape.extend_from_slice(b"DISCTAPE1");
+    tape.extend_from_slice(&1u32.to_le_bytes());
+    tape.extend_from_slice(&(tw as u32).to_le_bytes());
+    tape.extend_from_slice(&(th as u32).to_le_bytes());
+    tape.extend_from_slice(&1u32.to_le_bytes());
+    tape.extend_from_slice(&2u64.to_le_bytes());
+    tape.extend_from_slice(&2u32.to_le_bytes());
+    tape.extend_from_slice(&48_000u32.to_le_bytes());
+    tape.extend_from_slice(&(count as u64).to_le_bytes());
+    for _ in 0..2 {
+        for _y in 0..th {
+            for x in 0..tw {
+                tape.push(if (x / 8) % 2 == 0 { 200 } else { 60 });
+            }
+        }
+        tape.extend_from_slice(&vec![128u8; (tw / 2) * (th / 2)]);
+        tape.extend_from_slice(&vec![128u8; (tw / 2) * (th / 2)]);
+    }
+    for m in 0..count {
+        let sample = warped[m].clamp(-1.0, 1.0) as f32;
+        tape.extend_from_slice(&sample.to_le_bytes());
+        tape.extend_from_slice(&sample.to_le_bytes());
+    }
+    let tape_in = dir.join("speed_drift.disctape");
+    fs::write(&tape_in, &tape).unwrap();
+    let (_rate_in, channels_in) = read_disctape_channels(&tape_in);
+    let input_before = largest_offset(&base, &channels_in[0]);
+    assert!(
+        input_before > 2.0,
+        "the written tape must carry the wobble: {input_before}"
+    );
+
+    // Only the transport correction runs: every other sound repair is off.
+    let tape_out = dir.join("speed_drift_out.disctape");
+    let report = cli(
+        dir,
+        &[
+            "--vhs-restore",
+            &json!({
+                "source": tape_in.to_str().unwrap(),
+                "output": tape_out.to_str().unwrap(),
+                "wow_flutter": 1.0,
+                "clicks": false,
+                "dc": false,
+                "hiss": 0.0,
+                "hum": "off",
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(report["format"], "disctape", "{report}");
+    assert!(report["error"].is_null(), "{report}");
+
+    let (rate_out, channels_out) = read_disctape_channels(&tape_out);
+    assert_eq!(rate_out, 48_000, "the repair must not change the rate");
+    assert_eq!(channels_out[0].len(), count, "the repair must not change the length");
+    let after = largest_offset(&base, &channels_out[0]);
+    assert!(
+        after < input_before * 0.5,
+        "the speed wobble must be cut by at least half: {input_before} -> {after}"
+    );
+    let pitch = amplitude_at(&channels_out[0], rate_out as f64, 440.0);
+    assert!(
+        (pitch - 0.5).abs() < 0.05,
+        "the pitch centre must survive the correction: {pitch}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P1-2 + P2-1: the wired sub-pixel TBC stage beats the integer-shift baseline
+// ---------------------------------------------------------------------------
+
+/// The wired sub-pixel time-base stage must reduce the measured jitter below
+/// the integer-shift baseline on the same tape, and its sub-modules must run
+/// in the production path, not only in the harness.
+#[test]
+fn the_wired_tbc_stage_reduces_measured_jitter_below_the_integer_shift_baseline() {
+    let scratch = Scratch::new("tbc-differential");
+    let dir = scratch.path();
+    let (jw, jh) = (128usize, 64usize);
+    // A six-line period edge sweep of plus or minus three pixels around a
+    // fractional mean. The edge rides at a sub-pixel position, encoded in a
+    // coverage boundary pixel, so the linear-resample integer baseline is
+    // left with a residual it cannot straighten away and the engine's cubic
+    // sub-pixel stage removes. An integer-edge tape would let both paths tie
+    // at zero and prove nothing.
+    let mut j_y = vec![40u8; jw * jh];
+    for y in 0..jh {
+        let edge = 64.2 + 3.0 * (2.0 * std::f64::consts::PI * y as f64 / 6.0).sin();
+        for x in 0..jw {
+            let coverage = ((x + 1) as f64 - edge).clamp(0.0, 1.0);
+            j_y[y * jw + x] = (40.0 + 170.0 * coverage).round() as u8;
+        }
+    }
+    let edge_std = |plane: &[u8]| -> f64 {
+        let cols: Vec<f64> = (2..jh - 2)
+            .map(|y| {
+                (0..jw)
+                    .find(|&x| plane[y * jw + x] >= 125)
+                    .unwrap_or(64) as f64
+            })
+            .collect();
+        let mean = cols.iter().sum::<f64>() / cols.len() as f64;
+        (cols.iter().map(|c| (c - mean).powi(2)).sum::<f64>() / cols.len() as f64).sqrt()
+    };
+    let before_std = edge_std(&j_y);
+    assert!(before_std > 1.5, "the tape must carry the jitter: {before_std}");
+
+    let mut j_tape = Vec::new();
+    j_tape.extend_from_slice(b"DISCTAPE1");
+    j_tape.extend_from_slice(&1u32.to_le_bytes());
+    j_tape.extend_from_slice(&(jw as u32).to_le_bytes());
+    j_tape.extend_from_slice(&(jh as u32).to_le_bytes());
+    j_tape.extend_from_slice(&1u32.to_le_bytes());
+    j_tape.extend_from_slice(&1u64.to_le_bytes());
+    j_tape.extend_from_slice(&0u32.to_le_bytes());
+    j_tape.extend_from_slice(&0u32.to_le_bytes());
+    j_tape.extend_from_slice(&0u64.to_le_bytes());
+    j_tape.extend_from_slice(&j_y);
+    j_tape.extend_from_slice(&vec![128u8; (jw / 2) * (jh / 2)]);
+    j_tape.extend_from_slice(&vec![128u8; (jw / 2) * (jh / 2)]);
+    let tape_in = dir.join("sine_jitter_tbc.disctape");
+    fs::write(&tape_in, &j_tape).unwrap();
+
+    let payload = |output: &Path, tbc: bool| {
+        json!({
+            "source": tape_in.to_str().unwrap(),
+            "output": output.to_str().unwrap(),
+            "deinterlace": "none",
+            "head_switch": "off",
+            "tracking": 1.0,
+            "jitter_limit": 8,
+            "luma": 0.0,
+            "chroma": 0.0,
+            "temporal": 0.0,
+            "tbc": tbc,
+        })
+        .to_string()
+    };
+
+    // The integer-shift baseline: the wired integer stage alone.
+    let base_out = dir.join("sine_jitter_tbc_base.disctape");
+    let base_report = cli(dir, &["--vhs-restore", &payload(&base_out, false)]);
+    assert!(base_report["error"].is_null(), "{base_report}");
+    assert_eq!(base_report["tbc"], json!(false), "{base_report}");
+    assert!(
+        base_report["tbc_report"].is_null(),
+        "the baseline carries no engine report: {base_report}"
+    );
+    let base_bytes = fs::read(&base_out).unwrap();
+    let base_std = edge_std(&base_bytes[49..49 + jw * jh]);
+    assert!(
+        base_std < before_std * 0.55,
+        "the integer stage must cut the jitter itself: {before_std:.2} -> {base_std:.2}"
+    );
+
+    // The wired sub-pixel stage: the engine runs first, then the integer stage.
+    let engine_out = dir.join("sine_jitter_tbc_engine.disctape");
+    let engine_report = cli(dir, &["--vhs-restore", &payload(&engine_out, true)]);
+    assert!(engine_report["error"].is_null(), "{engine_report}");
+    assert_eq!(engine_report["tbc"], json!(true), "{engine_report}");
+    let engine = &engine_report["tbc_report"];
+    assert!(
+        !engine.is_null(),
+        "the engine report must be carried by the operation: {engine_report}"
+    );
+    let strips = engine["after"]["refinement_strips"].as_u64().unwrap_or(0);
+    assert!(
+        strips > 0,
+        "the sub-line stage must run in the production path: {engine}"
+    );
+    let engine_before = engine["before"]["jitter"].as_f64().expect("engine jitter");
+    let engine_after = engine["after"]["jitter"].as_f64().expect("engine jitter");
+    assert!(
+        engine_before > 0.5,
+        "the engine must measure the tape's jitter: {engine}"
+    );
+    assert!(
+        engine_after < engine_before,
+        "the engine must cut its own residual: {engine}"
+    );
+    let engine_bytes = fs::read(&engine_out).unwrap();
+    let engine_std = edge_std(&engine_bytes[49..49 + jw * jh]);
+    assert!(
+        engine_std < base_std,
+        "the wired stage must reduce measured jitter below the integer-shift baseline: {base_std:.2} -> {engine_std:.2}"
+    );
+}
+
+#[test]
+fn artifact_free_execution_and_scoped_failure_isolation() {
+    let dir_guard = Scratch::new("artifact_free_closure");
+    let dir_abs = std::path::absolute(dir_guard.path()).unwrap();
+    let dir = dir_abs.as_path();
+    let cwd = dir.join("clean_cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    // Plant a deliberately stale non-safety declaration bookkeeping file in the
+    // working directory to confirm production CLI/MCP operations are never
+    // gated on declaration content digests or external closure artifacts.
+    let stale_widgets = cwd.join("design").join("widgets");
+    fs::create_dir_all(&stale_widgets).unwrap();
+    fs::write(
+        stale_widgets.join("widget.disc-library.capture-studio.decl.json"),
+        r#"{"content_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}"#,
+    )
+    .unwrap();
+    fs::write(
+        stale_widgets.join("widget.disc-library.vhs-restore.decl.json"),
+        r#"{"id":"widget.disc-library.vhs-restore"}"#,
+    )
+    .unwrap();
+
+    let (w, h) = (64usize, 64usize);
+    let mut luma = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            luma[y * w + x] = if x < 20 { 32 } else if x >= 44 { 216 } else { 128 };
+        }
+    }
+    let mut tape = Vec::new();
+    tape.extend_from_slice(b"DISCTAPE1");
+    tape.extend_from_slice(&1u32.to_le_bytes());
+    tape.extend_from_slice(&(w as u32).to_le_bytes());
+    tape.extend_from_slice(&(h as u32).to_le_bytes());
+    tape.extend_from_slice(&1u32.to_le_bytes());
+    tape.extend_from_slice(&1u64.to_le_bytes());
+    tape.extend_from_slice(&0u32.to_le_bytes());
+    tape.extend_from_slice(&0u32.to_le_bytes());
+    tape.extend_from_slice(&0u64.to_le_bytes());
+    tape.extend_from_slice(&luma);
+    tape.extend_from_slice(&vec![128u8; (w / 2) * (h / 2)]);
+    tape.extend_from_slice(&vec![128u8; (w / 2) * (h / 2)]);
+
+    let src = cwd.join("sample.disctape");
+    fs::write(&src, &tape).unwrap();
+    let cal_out = cwd.join("sample_cal.disctape");
+    let res_out = cwd.join("sample_res.disctape");
+
+    // 1. Ordinary positional & JSON CLI executions succeed from the isolated
+    // working directory with stale/missing bookkeeping digests present.
+    let cal_pos = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .current_dir(&cwd)
+        .env("DISC_LIBRARY_DATA", dir)
+        .args([
+            "--vhs-calibrate",
+            src.to_str().unwrap(),
+            cal_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cal_pos.status.success(),
+        "positional --vhs-calibrate must not be gated: {}",
+        String::from_utf8_lossy(&cal_pos.stderr)
+    );
+    assert!(cal_out.is_file());
+
+    let res_json = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .current_dir(&cwd)
+        .env("DISC_LIBRARY_DATA", dir)
+        .args([
+            "--vhs-restore",
+            &json!({
+                "source": src.to_str().unwrap(),
+                "output": res_out.to_str().unwrap(),
+                "tbc": true,
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res_json.status.success(),
+        "JSON --vhs-restore must not be gated: {}",
+        String::from_utf8_lossy(&res_json.stderr)
+    );
+    assert!(res_out.is_file());
+
+    // 2. Scoped failure over live MCP server fails locally without degrading
+    // backend readiness or blocking subsequent unrelated operations.
+    let data = dir.join("mcp_data");
+    fs::create_dir_all(&data).unwrap();
+    let (_server, addr, key) = {
+        let mut rows = [""; 11];
+        rows[9] = "true";
+        fs::write(data.join("settings"), rows.join("\n")).unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut server = Server(
+            Command::new(env!("CARGO_BIN_EXE_disc-library"))
+                .current_dir(&cwd)
+                .env("DISC_LIBRARY_DATA", &data)
+                .args(["--serve", &port.to_string()])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut endpoint = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut endpoint)
+            .unwrap();
+        let addr = format!("127.0.0.1:{port}");
+        assert_eq!(endpoint.trim(), format!("http://{addr}/mcp"));
+        let key = fs::read_to_string(data.join("server.key")).unwrap();
+        (server, addr, key)
+    };
+    let missing = cwd.join("does_not_exist.disctape");
+    let bad_out = cwd.join("never_written.disctape");
+    let failed = mcp_rpc(
+        &addr,
+        &key,
+        "tools/call",
+        json!({
+            "name": "vhs_restore",
+            "arguments": {
+                "source": missing.to_str().unwrap(),
+                "output": bad_out.to_str().unwrap(),
+            }
+        }),
+    );
+    let is_error = failed["isError"].as_bool().unwrap_or(false)
+        || failed["result"]["isError"].as_bool().unwrap_or(false)
+        || !failed["error"].is_null();
+    assert!(is_error, "missing source must fail locally: {failed}");
+    assert!(!bad_out.exists());
+
+    // Unrelated operation immediately succeeds on the same live server.
+    let healthy = mcp_rpc(
+        &addr,
+        &key,
+        "tools/call",
+        json!({
+            "name": "memory_budget",
+            "arguments": { "action": "status" }
+        }),
+    );
+    assert!(
+        healthy["error"].is_null() && healthy["isError"] != json!(true),
+        "scoped failure must not degrade server readiness: {healthy}"
+    );
+    let good_out = cwd.join("mcp_ok_cal.disctape");
+    let cal_ok = mcp_rpc(
+        &addr,
+        &key,
+        "tools/call",
+        json!({
+            "name": "vhs_calibration",
+            "arguments": {
+                "source": src.to_str().unwrap(),
+                "output": good_out.to_str().unwrap(),
+            }
+        }),
+    );
+    assert!(
+        cal_ok["error"].is_null() && cal_ok["isError"] != json!(true),
+        "vhs_calibration must succeed after scoped vhs_restore refusal: {cal_ok}"
+    );
+    assert!(good_out.is_file());
 }
