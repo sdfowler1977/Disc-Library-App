@@ -10,36 +10,12 @@
 //! it to H.264 and writes the result into an MP4 with playback-only metadata.
 //! AC-3 audio is carried through unchanged, so the soundtrack is bit exact.
 
-pub mod aac;
-pub mod aac_lc;
-pub mod ac3;
-pub mod analysis;
-pub mod cleanup;
-pub mod color;
-pub mod compute;
-pub mod containers;
-pub mod deinterlace;
-pub mod h264;
-mod h264_cabac;
-mod h264_deblock;
-pub mod legacy;
-pub mod metadata;
-pub mod mkv;
-pub mod mp2;
-pub mod mp4;
-pub mod mpeg2;
-pub mod mux;
-pub mod opus_celt;
-pub mod picture_clock;
-pub mod profile;
-pub mod ps;
-pub mod quality;
-pub mod scale;
-pub mod source;
-pub mod transport;
-pub mod types;
+// The codec, container and scaler modules live in the library crate so the
+// library and the three binaries in this package share one implementation.
+pub use disc_library::media_pipeline::*;
 
 #[cfg(test)]
+#[path = "media_pipeline/tests.rs"]
 mod tests;
 
 #[allow(unused_imports)]
@@ -83,9 +59,22 @@ pub fn active_memory_policy() -> MemoryPolicy {
     }
 }
 
-/// Discover the host compute topology under the active R16 resource mode.
+/// Discover the host compute topology under the active R16 resource mode,
+/// honoring measured host RAM and any explicit user-configured ceiling.
 pub fn active_topology(accelerators_enabled: bool) -> ComputeTopology {
-    ComputeTopology::discover(active_memory_policy(), accelerators_enabled)
+    let shared = crate::memory_budget::shared_policy();
+    let policy = active_memory_policy();
+    let ceiling_override = if policy == MemoryPolicy::Yolo {
+        None
+    } else {
+        Some(shared.system_ceiling())
+    };
+    ComputeTopology::discover_with_memory(
+        shared.capacity.system_total,
+        ceiling_override,
+        policy,
+        accelerators_enabled,
+    )
 }
 
 type R<T> = Result<T, String>;
@@ -213,11 +202,12 @@ fn padded_size(
 }
 
 /// The state the picture clean-up carries between pictures.
-struct PictureState<'a> {
+pub struct PictureState<'a> {
     temporal: cleanup::TemporalState,
     detail: crate::detail::Filter,
     detail_enabled: bool,
     grain: Option<grain_dither::Settings>,
+    preserve_source_color: bool,
     neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
     rescale: scale::Scratch,
     out_y: Vec<u8>,
@@ -226,18 +216,27 @@ struct PictureState<'a> {
 }
 
 impl<'a> PictureState<'a> {
-    fn new(detail: bool, grain: Option<grain_dither::Settings>, neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>) -> Self {
+    pub fn new(detail: bool, grain: Option<grain_dither::Settings>, neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>) -> Self {
         Self {
             temporal: cleanup::TemporalState::default(),
             detail: crate::detail::Filter::default(),
             detail_enabled: detail,
             grain,
+            preserve_source_color: false,
             neural,
             rescale: scale::Scratch::new(),
             out_y: Vec::new(),
             out_u: Vec::new(),
             out_v: Vec::new(),
         }
+    }
+
+    /// Preserve source colour matrix unchanged (for sources already tagged
+    /// BT.709 or BT.2020 even when below 720 lines) instead of running the
+    /// SD BT.601 -> BT.709 matrix transform.
+    pub fn with_preserve_source_color(mut self, preserve: bool) -> Self {
+        self.preserve_source_color = preserve;
+        self
     }
 }
 
@@ -349,7 +348,25 @@ fn apply_mixed_ntsc_field_clock(
         .sum();
     let field_ms = (total_fields * 1001 + 30) / 60;
     let cfr_ms = (frame_fields.len() as u64 * 1001 * 1000) / u64::from(rate_num);
-    if field_ms.abs_diff(cfr_ms) <= 1500 {
+    let mut needs_vfr = field_ms.abs_diff(cfr_ms) > 60;
+    if !needs_vfr {
+        // Also detect local mixed-cadence sections (e.g. a 29.97i studio intro
+        // followed by 23.976p film, or alternating segments whose total drift
+        // cancels out by the end of the film).
+        let mut cum_fields = 0u64;
+        for (idx, &f) in frame_fields.iter().enumerate() {
+            cum_fields += u64::from(f.clamp(2, 3));
+            if (idx + 1) % 120 == 0 {
+                let local_field_ms = (cum_fields * 1001 + 30) / 60;
+                let local_cfr_ms = ((idx as u64 + 1) * 1001 * 1000) / u64::from(rate_num);
+                if local_field_ms.abs_diff(local_cfr_ms) > 50 {
+                    needs_vfr = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !needs_vfr {
         return Ok(false);
     }
     let durations = build_mixed_ntsc_durations_120k(frame_fields);
@@ -364,7 +381,7 @@ fn apply_mixed_ntsc_field_clock(
 /// The clean-up runs at the size of the source, because that is where the
 /// blocking and the noise are. The picture is then scaled to the output
 /// size.
-fn prepare<'s>(
+pub fn prepare<'s>(
     luma_in: &[u8],
     cb_in: &[u8],
     cr_in: &[u8],
@@ -385,6 +402,12 @@ fn prepare<'s>(
     let mut effective_cleanup = *cleanup;
     if state.neural.is_some() || post_cas_active {
         effective_cleanup.sharpen = 0.0;
+    }
+    if state.neural.is_some() {
+        // Mirror the DVD neural pool cap on Blu-ray, MKV/MP4 file conversion,
+        // and single-worker neural SR so pre-SR temporal cleanup never smears
+        // native detail before the neural upscaler runs.
+        effective_cleanup.denoise_temporal = effective_cleanup.denoise_temporal.min(1.2);
     }
     let cleaned = cleanup::clean(
         &effective_cleanup,
@@ -457,12 +480,12 @@ fn prepare<'s>(
         return Ok((&state.out_y, &state.out_u, &state.out_v));
     }
     // Non-neural SD -> HD/4K path: convert BT.601 source planes to BT.709 at
-    // source resolution (<0.4 ms parallel) so output pixels match HD/4K SPS VUI.
-    if source_height < 720 && final_h >= 720 {
+    // source resolution (<0.4 ms parallel) so output pixels match HD/4K SPS VUI,
+    // unless the source already carries explicit BT.709/BT.2020 colourimetry.
+    if !state.preserve_source_color && source_height < 720 && final_h >= 720 {
         color::bt601_to_bt709_yuv420p(&mut luma, &mut cb, &mut cr, source_width, source_height);
     }
-    let grain_settings = state.grain.take();
-    if let Some(settings) = grain_settings {
+    if let Some(settings) = state.grain.clone() {
         // The precision-domain band breaker runs on the delivered picture
         // before it is fitted into its frame. This is not the path a film
         // without the setting takes, so it keeps the straightforward
@@ -1248,6 +1271,32 @@ fn encode_program_stream(
         (None, None)
     };
 
+    // For direct/Standard-mode MP4 encodes (`request.audio_out.is_none()`),
+    // synchronize AC-3 against the MPEG-2 90 kHz video PTS timeline upfront so
+    // initial A/V offsets and mid-movie VOBID/cell silent gaps never cause drift.
+    // (When `request.audio_out.is_some()`, `original.ac3` stays raw for disc
+    // SHA-256 verification and `planner::verify` applies PTS sync during mux.)
+    let mut pre_synced_ac3 = false;
+    if let Some(track) = audio_track {
+        if audio_info.has_ac3 && request.audio_out.is_none() {
+            if let Ok(synced) = ps::extract_synced_ac3_stream_opt(
+                request.source,
+                effective_audio_stream,
+                None,
+                false,
+            ) {
+                if synced.report.modified {
+                    let split = ac3::split_syncframes(&synced.bytes);
+                    for frame in &split.frames {
+                        writer.set_audio_frame_samples(track, 1536);
+                        writer.write_audio_sample(track, frame)?;
+                    }
+                    pre_synced_ac3 = true;
+                }
+            }
+        }
+    }
+
     let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
     let source_path = request.source.to_path_buf();
     let audio_stream = effective_audio_stream;
@@ -1293,6 +1342,9 @@ fn encode_program_stream(
                             }
                         }
                         EsKind::Audio => {
+                            if pre_synced_ac3 {
+                                continue;
+                            }
                             let data = chunk.data;
                             if source_tx.send(StreamItem::Audio { data, bytes }).is_err() {
                                 return Ok(());
@@ -1417,6 +1469,10 @@ fn encode_program_stream(
         let cleanup_cfg = request.cleanup;
         let mut effective_cleanup = cleanup_cfg;
         effective_cleanup.sharpen = 0.0;
+        // Keep pre-SR temporal cleanup conservative so the 34-layer neural SR
+        // engine receives crisp, un-smeared native DVD frames while its own
+        // occlusion-gated VSR handles multi-frame temporal coherence.
+        effective_cleanup.denoise_temporal = effective_cleanup.denoise_temporal.min(1.2);
 
         let pipeline_result: R<()> = std::thread::scope(|scope| {
             let enc_ref = &mut encoder;
@@ -1767,6 +1823,7 @@ fn encode_program_stream(
             let mut anchor_dims: (usize, usize) = (0, 0);
             let mut prev_flow: Option<crate::temporal_vsr::FlowField> = None;
             let mut frames_since_anchor: usize = 0;
+            let mut last_vsr_anchor_seq: Option<u64> = None;
             let mut vsr_stage1 = pool.open_vsr_session(false);
 
             while let Ok(item) = source_rx.recv() {
@@ -1917,6 +1974,13 @@ fn encode_program_stream(
                                     break;
                                 }
                             } else {
+                                // Never fold recurrent state across skipped
+                                // propagated frames (e.g. a 6-frame / 0.25s gap)
+                                // where fast motion far exceeds recurrent shift range.
+                                if last_vsr_anchor_seq.is_some_and(|prev| seq != prev + 1) {
+                                    vsr_stage1.reset();
+                                }
+                                last_vsr_anchor_seq = Some(seq);
                                 let (fused_rgb, diffusion_detail) = match vsr_stage1
                                     .prepare_stage1_input(&rgb, source_width, source_height)
                                 {

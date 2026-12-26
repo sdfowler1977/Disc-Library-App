@@ -218,7 +218,8 @@ impl Server {
             }
             panic!("the server did not serve on loopback: {address:?} {err}");
         }
-        let key = fs::read_to_string(data.join("harness-v2.key"))
+        let key = fs::read_to_string(data.join("server.key"))
+            .or_else(|_| fs::read_to_string(data.join("harness-v2.key")))
             .expect("the bearer key exists once the server starts");
         Server { port, key: key.trim().to_string(), child }
     }
@@ -768,7 +769,7 @@ fn operations_widget_carries_the_master_controls_plus_batch_queue() {
     assert_eq!(widget["declaration_kind"], json!("widget"));
     assert_eq!(widget["id"], json!("widget.disc-library.operations"));
     let controls = widget["controls"].as_object().expect("controls object");
-    assert_eq!(controls.len(), 46, "45 master controls plus batch_queue");
+    assert_eq!(controls.len(), 57, "master's 56 operations controls plus batch_queue");
     let control = &controls["batch_queue"];
     assert_eq!(control["label"], json!("Batch queue"));
     assert_eq!(

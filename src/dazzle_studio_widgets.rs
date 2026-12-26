@@ -1217,7 +1217,9 @@ fn part_of(role: ChannelRole) -> &'static str {
         ChannelRole::Left | ChannelRole::Right | ChannelRole::Center => "Front",
         ChannelRole::LowFrequency => "Low frequency",
         ChannelRole::LeftSurround | ChannelRole::RightSurround => "Surround",
-        ChannelRole::LeftSurroundBack | ChannelRole::RightSurroundBack => "Back",
+        ChannelRole::BackCenter
+        | ChannelRole::LeftSurroundBack
+        | ChannelRole::RightSurroundBack => "Back",
     }
 }
 

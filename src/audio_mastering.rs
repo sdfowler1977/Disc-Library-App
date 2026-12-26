@@ -54,14 +54,20 @@ const RUMBLE_RESONANCE: f64 = 0.5003270373253953;
 /// The loudness offset the recommendation applies to every measurement.
 const LOUDNESS_OFFSET: f64 = -0.691;
 
+/// How many oversampling phases the true-peak interpolation kernel uses (8x polyphase FIR).
+const OVERSAMPLE_PHASES: usize = 8;
+
 /// How many taps one interpolation phase carries on each side of centre.
-const OVERSAMPLE_HALF: usize = 14;
+const OVERSAMPLE_HALF: usize = 16;
 
 /// The window shape used to keep the interpolation taps well behaved.
-const OVERSAMPLE_WINDOW: f64 = 10.0;
+const OVERSAMPLE_WINDOW: f64 = 8.5;
 
 /// The radius the interpolation window tapers over.
-const OVERSAMPLE_RADIUS: f64 = 15.4;
+const OVERSAMPLE_RADIUS: f64 = 17.0;
+
+/// Guard factor (-0.13 dB) for the 8x polyphase true-peak limiter.
+const LIMITER_GUARD: f64 = 0.985;
 
 /// The length of one loudness block, in tenths of a second.
 const BLOCK_TENTHS: usize = 4;
@@ -75,6 +81,10 @@ const ABSOLUTE_GATE: f64 = -70.0;
 /// The relative gate sits this far below the gated average.
 const RELATIVE_GATE_STEP: f64 = 10.0;
 
+/// The EBU Tech 3342 loudness range relative gate sits 20 LU below the ungated
+/// short-term average above the absolute gate.
+const LRA_RELATIVE_GATE_STEP: f64 = 20.0;
+
 /// The look-ahead of the peak limiter, in milliseconds.
 const LIMITER_LOOKAHEAD_MS: f64 = 5.0;
 
@@ -83,9 +93,6 @@ const LIMITER_ATTACK_MS: f64 = 1.0;
 
 /// How fast the peak limiter lets go after a peak, in milliseconds.
 const LIMITER_RELEASE_MS: f64 = 60.0;
-
-/// The block of samples the peak limiter works on at a time.
-const LIMITER_BLOCK: usize = 4096;
 
 /// The part one channel plays in a speaker arrangement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +103,7 @@ pub enum ChannelRole {
     LowFrequency,
     LeftSurround,
     RightSurround,
+    BackCenter,
     LeftSurroundBack,
     RightSurroundBack,
 }
@@ -112,6 +120,7 @@ impl ChannelRole {
             Self::LowFrequency => 0.0,
             Self::LeftSurround
             | Self::RightSurround
+            | Self::BackCenter
             | Self::LeftSurroundBack
             | Self::RightSurroundBack => SURROUND_WEIGHT,
             Self::Left | Self::Right | Self::Center => 1.0,
@@ -127,6 +136,7 @@ impl ChannelRole {
             Self::LowFrequency => "Low frequency",
             Self::LeftSurround => "Left surround",
             Self::RightSurround => "Right surround",
+            Self::BackCenter => "Back centre",
             Self::LeftSurroundBack => "Left surround back",
             Self::RightSurroundBack => "Right surround back",
         }
@@ -170,21 +180,22 @@ impl ChannelLayout {
         (0..self.channels).map(|index| self.role(index)).collect()
     }
 
-    /// The part one channel plays.
+    /// The part one channel plays (WAVEFORMATEXTENSIBLE / FLAC / BS.1770 order).
     pub fn role(self, index: usize) -> ChannelRole {
         match (self.channels, index) {
             (1, _) => ChannelRole::Center,
             (_, 0) => ChannelRole::Left,
             (_, 1) => ChannelRole::Right,
-            (3, 2) | (5, 2) | (6, 2) | (8, 2) => ChannelRole::Center,
+            (3, 2) | (5, 2) | (6, 2) | (7, 2) | (8, 2) => ChannelRole::Center,
             (4, 2) => ChannelRole::LeftSurround,
             (4, 3) => ChannelRole::RightSurround,
-            (5, 3) | (5, 4) => ChannelRole::LeftSurround,
-            (6, 3) | (8, 3) => ChannelRole::LowFrequency,
+            (5, 3) => ChannelRole::LeftSurround,
+            (5, 4) => ChannelRole::RightSurround,
+            (6, 3) | (7, 3) | (8, 3) => ChannelRole::LowFrequency,
             (6, 4) | (8, 4) => ChannelRole::LeftSurround,
             (6, 5) | (8, 5) => ChannelRole::RightSurround,
-            (7, 3) => ChannelRole::LowFrequency,
-            (7, 4) | (7, 5) => ChannelRole::LeftSurround,
+            (7, 4) => ChannelRole::BackCenter,
+            (7, 5) => ChannelRole::LeftSurround,
             (7, 6) => ChannelRole::RightSurround,
             (8, 6) => ChannelRole::LeftSurroundBack,
             (8, 7) => ChannelRole::RightSurroundBack,
@@ -430,42 +441,40 @@ fn bessel_zero(x: f64) -> f64 {
     sum
 }
 
-/// The four interpolation phases of a windowed interpolation kernel.
-///
-/// Each phase holds one quarter-sample position between two samples, so the
-/// four together cover every position a codec can put a peak. The kernel is a
-/// sinc shaped by a window so the taps stay finite. Measured against the
-/// exact reconstruction of a unit sine, the worst case over the whole audible
-/// band is under five hundredths of a decibel.
+/// The eight interpolation phases of a windowed sinc interpolation kernel.
 fn interpolation_phases() -> Vec<Vec<f64>> {
     let scale = bessel_zero(OVERSAMPLE_WINDOW);
     let width = 2 * OVERSAMPLE_HALF + 1;
-    let mut phases = Vec::with_capacity(4);
-    for phase in 0..4 {
+    let mut phases = Vec::with_capacity(OVERSAMPLE_PHASES);
+    for phase in 0..OVERSAMPLE_PHASES {
         let mut row = Vec::with_capacity(width);
+        let mut sum = 0.0;
         for index in 0..width {
             let offset = OVERSAMPLE_HALF as f64 - index as f64;
-            let argument = offset + phase as f64 / 4.0;
+            let argument = offset + phase as f64 / OVERSAMPLE_PHASES as f64;
             let sinc = if argument == 0.0 {
                 1.0
             } else {
                 (PI * argument).sin() / (PI * argument)
             };
-            let edge = (offset / OVERSAMPLE_RADIUS).abs().min(1.0);
+            let edge = (argument / OVERSAMPLE_RADIUS).abs().min(1.0);
             let window =
                 bessel_zero(OVERSAMPLE_WINDOW * (1.0 - edge * edge).max(0.0).sqrt()) / scale;
-            row.push(sinc * window);
+            let tap = sinc * window;
+            sum += tap;
+            row.push(tap);
+        }
+        if sum != 0.0 {
+            for tap in row.iter_mut() {
+                *tap /= sum;
+            }
         }
         phases.push(row);
     }
     phases
 }
 
-/// A four-times oversampled peak measurement.
-///
-/// A sample peak only sees the samples themselves. Reconstructing the signal
-/// between them and taking the largest value finds the peaks a codec can push
-/// past full scale between two samples.
+/// An eight-times oversampled peak measurement.
 struct TruePeak {
     phases: Vec<Vec<f64>>,
     history: VecDeque<f64>,
@@ -488,9 +497,9 @@ impl TruePeak {
         self.history.pop_front();
         self.history.push_back(x);
         self.seen += 1;
-        // The first samples see a zero-padded history, which overshoots, so
-        // the measurement starts once the window has settled.
-        if self.seen <= OVERSAMPLE_HALF + 4 {
+        // Wait until the full FIR window is filled with real samples so
+        // zero-padded startup never injects false Gibbs overshoot.
+        if self.seen < self.history.len() {
             return 0.0;
         }
         let mut peak = 0.0;
@@ -592,7 +601,7 @@ fn measure_channel(
     ChannelTrace {
         windows,
         peak,
-        true_peak,
+        true_peak: true_peak.max(peak),
     }
 }
 
@@ -668,14 +677,26 @@ fn combine(traces: Vec<ChannelTrace>, layout: ChannelLayout, track: &Soundtrack)
     }
     let mean = kept.iter().sum::<f64>() / kept.len() as f64;
     report.integrated = Some(loudness_of(mean));
-    // The range comes from the short-term loudness of the whole programme,
-    // not only from the part the gate kept.
-    let distribution: Vec<f64> = short_moments
-        .iter()
-        .copied()
-        .filter(|value| *value >= ABSOLUTE_GATE)
+    // EBU Tech 3342 Loudness Range (LRA): two-stage gating on 3 s short-term
+    // blocks — absolute gate at -70 LUFS followed by a relative gate at -20 LU
+    // below the ungated short-term mean power — then P95 - P10 spread.
+    let short_abs_indices: Vec<usize> = (0..short_moments.len())
+        .filter(|&index| short_moments[index] >= ABSOLUTE_GATE)
         .collect();
-    report.range = spread(&distribution);
+    if !short_abs_indices.is_empty() {
+        let mean_short_energy = short_abs_indices
+            .iter()
+            .map(|&index| short_energies[index])
+            .sum::<f64>()
+            / short_abs_indices.len() as f64;
+        let lra_relative_gate = loudness_of(mean_short_energy) - LRA_RELATIVE_GATE_STEP;
+        let distribution: Vec<f64> = short_abs_indices
+            .into_iter()
+            .map(|index| short_moments[index])
+            .filter(|&value| value >= lra_relative_gate)
+            .collect();
+        report.range = spread(&distribution);
+    }
     report
 }
 
@@ -733,17 +754,14 @@ fn spread(values: &[f64]) -> Option<f64> {
     Some(high - low)
 }
 
-/// One percentile of a sorted series, with the value between two positions
-/// taken as the straight line between them.
+/// Empirical-CDF percentile of a sorted series (matching EBU Tech 3342 / libebur128:
+/// smallest entry at which cumulative count >= fraction * len).
 fn percentile(sorted: &[f64], fraction: f64) -> f64 {
-    let position = fraction * (sorted.len() - 1) as f64;
-    let low = position.floor() as usize;
-    let high = position.ceil() as usize;
-    if low == high {
-        sorted[low]
-    } else {
-        sorted[low] * (high as f64 - position) + sorted[high] * (position - low as f64)
-    }
+    let idx = (fraction * sorted.len() as f64)
+        .ceil()
+        .max(1.0) as usize
+        - 1;
+    sorted[idx.min(sorted.len() - 1)]
 }
 
 /// Turn a linear amplitude into decibels below full scale.
@@ -980,25 +998,80 @@ fn fold_matrix(
     destination: ChannelLayout,
     low_frequency: LowFrequencyRouting,
 ) -> Vec<Vec<(usize, f64)>> {
+    let dest_roles = destination.roles();
+    let dest_has_center = dest_roles.contains(&ChannelRole::Center);
+    let dest_has_surrounds = dest_roles.contains(&ChannelRole::LeftSurround)
+        && dest_roles.contains(&ChannelRole::RightSurround);
+    let dest_has_backs = dest_roles.contains(&ChannelRole::LeftSurroundBack)
+        && dest_roles.contains(&ChannelRole::RightSurroundBack);
+    let dest_has_back_center = dest_roles.contains(&ChannelRole::BackCenter);
+
     let mut matrix: Vec<Vec<(usize, f64)>> =
         (0..destination.channels).map(|_| Vec::new()).collect();
     for (index, role) in source.roles().into_iter().enumerate() {
-        for (channel, target) in destination.roles().into_iter().enumerate() {
+        for (channel, &target) in dest_roles.iter().enumerate() {
             let weight = match (target, role) {
                 (ChannelRole::Left, ChannelRole::Left) => 1.0,
-                (ChannelRole::Left, ChannelRole::Center) => HALF_POWER,
-                (ChannelRole::Left, ChannelRole::LeftSurround) => HALF_POWER,
-                (ChannelRole::Left, ChannelRole::LeftSurroundBack) => HALF_POWER,
+                (ChannelRole::Left, ChannelRole::Center) if !dest_has_center => HALF_POWER,
+                (ChannelRole::Left, ChannelRole::LeftSurround) if !dest_has_surrounds => HALF_POWER,
+                (ChannelRole::Left, ChannelRole::LeftSurroundBack)
+                    if !dest_has_backs && !dest_has_surrounds =>
+                {
+                    HALF_POWER
+                }
+                (ChannelRole::Left, ChannelRole::BackCenter)
+                    if !dest_has_back_center && !dest_has_backs && !dest_has_surrounds =>
+                {
+                    0.5
+                }
                 (ChannelRole::Right, ChannelRole::Right) => 1.0,
-                (ChannelRole::Right, ChannelRole::Center) => HALF_POWER,
-                (ChannelRole::Right, ChannelRole::RightSurround) => HALF_POWER,
-                (ChannelRole::Right, ChannelRole::RightSurroundBack) => HALF_POWER,
+                (ChannelRole::Right, ChannelRole::Center) if !dest_has_center => HALF_POWER,
+                (ChannelRole::Right, ChannelRole::RightSurround) if !dest_has_surrounds => {
+                    HALF_POWER
+                }
+                (ChannelRole::Right, ChannelRole::RightSurroundBack)
+                    if !dest_has_backs && !dest_has_surrounds =>
+                {
+                    HALF_POWER
+                }
+                (ChannelRole::Right, ChannelRole::BackCenter)
+                    if !dest_has_back_center && !dest_has_backs && !dest_has_surrounds =>
+                {
+                    0.5
+                }
                 (ChannelRole::Center, ChannelRole::Center) => 1.0,
                 (ChannelRole::LowFrequency, ChannelRole::LowFrequency) => 1.0,
                 (ChannelRole::LeftSurround, ChannelRole::LeftSurround) => 1.0,
-                (ChannelRole::LeftSurround, ChannelRole::LeftSurroundBack) => HALF_POWER,
+                (ChannelRole::LeftSurround, ChannelRole::LeftSurroundBack) if !dest_has_backs => {
+                    HALF_POWER
+                }
+                (ChannelRole::LeftSurround, ChannelRole::BackCenter)
+                    if !dest_has_back_center && !dest_has_backs =>
+                {
+                    HALF_POWER
+                }
                 (ChannelRole::RightSurround, ChannelRole::RightSurround) => 1.0,
-                (ChannelRole::RightSurround, ChannelRole::RightSurroundBack) => HALF_POWER,
+                (ChannelRole::RightSurround, ChannelRole::RightSurroundBack) if !dest_has_backs => {
+                    HALF_POWER
+                }
+                (ChannelRole::RightSurround, ChannelRole::BackCenter)
+                    if !dest_has_back_center && !dest_has_backs =>
+                {
+                    HALF_POWER
+                }
+                (ChannelRole::BackCenter, ChannelRole::BackCenter) => 1.0,
+                (ChannelRole::LeftSurroundBack, ChannelRole::LeftSurroundBack) => 1.0,
+                (ChannelRole::LeftSurroundBack, ChannelRole::BackCenter)
+                    if !dest_has_back_center =>
+                {
+                    HALF_POWER
+                }
+                (ChannelRole::RightSurroundBack, ChannelRole::RightSurroundBack) => 1.0,
+                (ChannelRole::RightSurroundBack, ChannelRole::BackCenter)
+                    if !dest_has_back_center =>
+                {
+                    HALF_POWER
+                }
                 _ => 0.0,
             };
             if weight != 0.0 {
@@ -1017,8 +1090,11 @@ fn fold_matrix(
                 let weight = match role {
                     ChannelRole::Left | ChannelRole::Right => 0.5,
                     ChannelRole::Center => 0.35355339059327373,
-                    ChannelRole::LeftSurround | ChannelRole::RightSurround => 0.25,
-                    ChannelRole::LeftSurroundBack | ChannelRole::RightSurroundBack => 0.25,
+                    ChannelRole::LeftSurround
+                    | ChannelRole::RightSurround
+                    | ChannelRole::BackCenter
+                    | ChannelRole::LeftSurroundBack
+                    | ChannelRole::RightSurroundBack => 0.25,
                     ChannelRole::LowFrequency => 0.0,
                 };
                 (weight != 0.0).then_some((index, weight))
@@ -1028,7 +1104,7 @@ fn fold_matrix(
     // A low-frequency channel with nowhere to go is handed over at minus ten
     // decibels when a routing was asked for.
     if low_frequency != LowFrequencyRouting::Drop {
-        let has_own = destination.roles().contains(&ChannelRole::LowFrequency);
+        let has_own = dest_roles.contains(&ChannelRole::LowFrequency);
         if !has_own {
             for (index, role) in source.roles().into_iter().enumerate() {
                 if role != ChannelRole::LowFrequency {
@@ -1040,6 +1116,7 @@ fn fold_matrix(
                             destination.role(channel),
                             ChannelRole::LeftSurround
                                 | ChannelRole::RightSurround
+                                | ChannelRole::BackCenter
                                 | ChannelRole::LeftSurroundBack
                                 | ChannelRole::RightSurroundBack
                         ),
@@ -1058,7 +1135,45 @@ fn fold_matrix(
     matrix
 }
 
-/// Apply a gain and, when asked, hold a peak ceiling.
+fn compute_linked_gains(
+    linked_peaks: &[f64],
+    guard_ceiling: f64,
+    lookahead: usize,
+    attack: f64,
+    release: f64,
+) -> Vec<f64> {
+    let frames = linked_peaks.len();
+    if frames == 0 {
+        return Vec::new();
+    }
+    let envelope = sliding_window_peak(linked_peaks, OVERSAMPLE_HALF, lookahead);
+    let sinc_env = sliding_window_peak(linked_peaks, OVERSAMPLE_HALF, OVERSAMPLE_HALF);
+    let mut applied = if envelope[0] > guard_ceiling {
+        guard_ceiling / envelope[0]
+    } else {
+        1.0
+    };
+    let mut gains = Vec::with_capacity(frames);
+    for position in 0..frames {
+        let future = envelope[position];
+        let target = if future > guard_ceiling {
+            guard_ceiling / future
+        } else {
+            1.0
+        };
+        let coefficient = if target < applied { attack } else { release };
+        applied += coefficient * (target - applied);
+        let local = sinc_env[position];
+        if local > guard_ceiling {
+            applied = applied.min(guard_ceiling / local);
+        }
+        gains.push(applied);
+    }
+    gains
+}
+
+/// Apply a gain and, when asked, hold a peak ceiling using a multichannel-
+/// linked look-ahead limiter so stereo/surround image balance is preserved.
 fn apply_gain(track: &Soundtrack, gain_db: f64, request: &MasteringRequest) -> (Vec<f32>, bool) {
     let linear = 10f64.powf(gain_db / 20.0);
     if !request.limit {
@@ -1071,86 +1186,179 @@ fn apply_gain(track: &Soundtrack, gain_db: f64, request: &MasteringRequest) -> (
             false,
         );
     }
+    let frames = track.frames();
+    if frames == 0 {
+        return (Vec::new(), false);
+    }
     let ceiling = 10f64.powf(request.peak_ceiling / 20.0);
+    let guard_ceiling = ceiling * LIMITER_GUARD;
     let channels: Vec<usize> = (0..track.channels).collect();
+    let phases = interpolation_phases();
     let topology = active_topology();
-    let (limited, _) = parallel_map(&topology, "audio-limit", &channels, |&index| {
-        limit_channel(track, index, track.sample_rate, linear, ceiling)
-    });
-    let mut samples = vec![0.0f32; track.samples.len()];
-    let mut engaged = false;
-    for (channel, (values, was)) in limited.into_iter().enumerate() {
-        engaged |= was;
-        for (frame, value) in values.iter().enumerate() {
-            samples[frame * track.channels + channel] = *value;
+
+    let (scaled_and_peaks, _) = parallel_map(
+        &topology,
+        "audio-limit-detect",
+        &channels,
+        |&index| {
+            let channel: Vec<f64> = (0..frames)
+                .map(|f| f64::from(track.samples[f * track.channels + index]) * linear)
+                .collect();
+            let peaks = channel_true_peaks(&channel, &phases);
+            (channel, peaks)
+        },
+    );
+
+    let mut linked_peaks = vec![0.0f64; frames];
+    let mut max_peak = 0.0f64;
+    for (_, peaks) in &scaled_and_peaks {
+        for (dst, &p) in linked_peaks.iter_mut().zip(peaks.iter()) {
+            if p > *dst {
+                *dst = p;
+            }
+            if p > max_peak {
+                max_peak = p;
+            }
         }
     }
-    (samples, engaged)
-}
 
-/// Hold a peak ceiling with a look-ahead limiter on one channel.
-fn limit_channel(
-    track: &Soundtrack,
-    index: usize,
-    sample_rate: u32,
-    linear: f64,
-    ceiling: f64,
-) -> (Vec<f32>, bool) {
-    let frames = track.frames();
-    let rate = f64::from(sample_rate);
-    let lookahead = ((rate * LIMITER_LOOKAHEAD_MS / 1000.0).round() as usize).max(1);
+    let raw_channels: Vec<Vec<f64>> = scaled_and_peaks.into_iter().map(|(c, _)| c).collect();
+    if max_peak <= guard_ceiling {
+        let mut samples = vec![0.0f32; track.samples.len()];
+        for (ch_idx, values) in raw_channels.into_iter().enumerate() {
+            for (frame, value) in values.into_iter().enumerate() {
+                samples[frame * track.channels + ch_idx] = value.clamp(-1.0, 1.0) as f32;
+            }
+        }
+        return (samples, false);
+    }
+
+    let rate = f64::from(track.sample_rate);
+    let lookahead = ((rate * LIMITER_LOOKAHEAD_MS / 1000.0).round() as usize).max(OVERSAMPLE_HALF);
     let attack = one_pole(LIMITER_ATTACK_MS, rate);
     let release = one_pole(LIMITER_RELEASE_MS, rate);
-    let mut applied = 1.0f64;
-    let mut out = Vec::with_capacity(frames);
-    let mut engaged = false;
-    let mut start = 0;
-    while start < frames {
-        let end = (start + LIMITER_BLOCK).min(frames);
-        // The loudest sample in the next few milliseconds of every position,
-        // worked out with a sliding window so a long block stays cheap.
-        let mut envelope = vec![0.0f64; end - start];
-        let mut window: VecDeque<usize> = VecDeque::new();
-        let mut filled = start;
-        for position in start..end {
-            let limit = (position + lookahead).min(frames);
-            while filled < limit {
-                let value = magnitude_at(track, index, filled);
-                while window
-                    .back()
-                    .is_some_and(|&back| magnitude_at(track, index, back) <= value)
-                {
-                    window.pop_back();
-                }
-                window.push_back(filled);
-                filled += 1;
+
+    let gains1 = compute_linked_gains(&linked_peaks, guard_ceiling, lookahead, attack, release);
+    let (pass1, _) = parallel_map(
+        &topology,
+        "audio-limit",
+        &channels,
+        |&index| {
+            let out: Vec<f64> = raw_channels[index]
+                .iter()
+                .zip(gains1.iter())
+                .map(|(&v, &g)| v * g)
+                .collect();
+            let peaks = channel_true_peaks(&out, &phases);
+            (out, peaks)
+        },
+    );
+
+    let mut post_linked = vec![0.0f64; frames];
+    let mut post_max = 0.0f64;
+    for (_, peaks) in &pass1 {
+        for (dst, &p) in post_linked.iter_mut().zip(peaks.iter()) {
+            if p > *dst {
+                *dst = p;
             }
-            while window.front().is_some_and(|&front| front < position) {
-                window.pop_front();
+            if p > post_max {
+                post_max = p;
             }
-            envelope[position - start] = window
-                .front()
-                .map_or(0.0, |&front| magnitude_at(track, index, front));
         }
-        for position in start..end {
-            let value = f64::from(track.samples[position * track.channels + index]);
-            let future = envelope[position - start];
-            let mut target = 1.0f64;
-            if future * linear > ceiling {
-                target = ceiling / (future * linear);
-                engaged = true;
-            }
-            let coefficient = if target < applied { attack } else { release };
-            applied += coefficient * (target - applied);
-            out.push((value * linear * applied).clamp(-1.0, 1.0) as f32);
-        }
-        start = end;
     }
-    (out, engaged)
+
+    let mut final_channels: Vec<Vec<f64>> = pass1.into_iter().map(|(c, _)| c).collect();
+
+    if post_max > ceiling * 0.995 {
+        let gains2 =
+            compute_linked_gains(&post_linked, guard_ceiling, lookahead, attack, release);
+        let (pass2, _) = parallel_map(
+            &topology,
+            "audio-limit-refine",
+            &channels,
+            |&index| {
+                let out: Vec<f64> = final_channels[index]
+                    .iter()
+                    .zip(gains2.iter())
+                    .map(|(&v, &g)| v * g)
+                    .collect();
+                let pk = channel_true_peaks(&out, &phases)
+                    .iter()
+                    .copied()
+                    .fold(0.0f64, f64::max);
+                (out, pk)
+            },
+        );
+        post_max = pass2.iter().map(|(_, pk)| *pk).fold(0.0f64, f64::max);
+        final_channels = pass2.into_iter().map(|(c, _)| c).collect();
+    }
+
+    let trim = if post_max > ceiling * 0.998 {
+        (ceiling * 0.995) / post_max
+    } else {
+        1.0
+    };
+    let mut samples = vec![0.0f32; track.samples.len()];
+    for (channel, values) in final_channels.into_iter().enumerate() {
+        for (frame, value) in values.into_iter().enumerate() {
+            samples[frame * track.channels + channel] = (value * trim).clamp(-1.0, 1.0) as f32;
+        }
+    }
+    (samples, true)
 }
 
-fn magnitude_at(track: &Soundtrack, index: usize, frame: usize) -> f64 {
-    f64::from(track.samples[frame * track.channels + index]).abs()
+fn channel_true_peaks(channel: &[f64], phases: &[Vec<f64>]) -> Vec<f64> {
+    let n = channel.len();
+    let mut out = vec![0.0f64; n];
+    for (position, slot) in out.iter_mut().enumerate() {
+        let mut peak = channel[position].abs();
+        for phase in phases {
+            let mut sum = 0.0f64;
+            for (tap_idx, &tap) in phase.iter().enumerate() {
+                let src = position as isize + tap_idx as isize - OVERSAMPLE_HALF as isize;
+                if src >= 0 && (src as usize) < n {
+                    sum += tap * channel[src as usize];
+                }
+            }
+            let mag = sum.abs();
+            if mag > peak {
+                peak = mag;
+            }
+        }
+        *slot = peak;
+    }
+    out
+}
+
+fn sliding_window_peak(values: &[f64], behind: usize, ahead: usize) -> Vec<f64> {
+    let n = values.len();
+    let mut out = vec![0.0f64; n];
+    if n == 0 {
+        return out;
+    }
+    let mut window: VecDeque<usize> = VecDeque::new();
+    let mut filled = 0usize;
+    for position in 0..n {
+        let limit = (position + ahead).min(n - 1);
+        while filled <= limit {
+            while window
+                .back()
+                .is_some_and(|&back| values[back] <= values[filled])
+            {
+                window.pop_back();
+            }
+            window.push_back(filled);
+            filled += 1;
+        }
+        let min_keep = position.saturating_sub(behind);
+        while window.front().is_some_and(|&front| front < min_keep) {
+            window.pop_front();
+        }
+        if let Some(&front) = window.front() {
+            out[position] = values[front];
+        }
+    }
+    out
 }
 
 /// The coefficient of a one-pole smoother that settles in the given time.
@@ -1215,24 +1423,39 @@ fn clean_channel(samples: &[f32], sample_rate: u32, settings: &SpeechCleanup) ->
     out
 }
 
-/// Replace a sample that jumps away from its neighbours.
+/// Replace a sample that jumps away from the line its predecessors draw.
 ///
-/// A click shows up as a sample that differs from the middle of the two
-/// samples before it by more than the threshold. The replacement is that
-/// middle, which leaves the waveform around it alone.
+/// A click is a sample that leaves the straight line through the two samples
+/// before it by more than the threshold. The threshold widens with the
+/// steepest step in the last four samples, so a loud passage with fast moves
+/// passes untouched while a genuine impulse is caught. Detection runs over
+/// the untouched signal and the replacement is the extrapolated line, so one
+/// repair never feeds the next.
 fn de_click(samples: &mut [f32], threshold: f64) {
-    let mut before = [0.0f64; 2];
-    for value in samples.iter_mut() {
-        let current = f64::from(*value);
-        let expected = (before[0] + before[1]) / 2.0;
-        let replacement = if (current - expected).abs() > threshold {
-            expected
-        } else {
-            current
-        };
-        *value = replacement as f32;
-        before[1] = before[0];
-        before[0] = replacement;
+    const SLOPE_WINDOW: usize = 4;
+    const SLOPE_GAIN: f64 = 3.0;
+    let source: Vec<f64> = samples.iter().map(|value| f64::from(*value)).collect();
+    let mut repaired = source.clone();
+    let mut steps: VecDeque<f64> = VecDeque::with_capacity(SLOPE_WINDOW);
+    for index in 1..source.len() {
+        let step = (source[index] - source[index - 1]).abs();
+        // The step into the sample being judged must not widen its own
+        // threshold, or an impulse on silence would never be caught.
+        if index >= 2 && steps.len() == SLOPE_WINDOW {
+            let extension = 2.0 * source[index - 1] - source[index - 2];
+            let deviation = (source[index] - extension).abs();
+            let steepest = steps.iter().copied().fold(0.0f64, f64::max);
+            if deviation > threshold + SLOPE_GAIN * steepest {
+                repaired[index] = extension;
+            }
+        }
+        steps.push_back(step);
+        if steps.len() > SLOPE_WINDOW {
+            steps.pop_front();
+        }
+    }
+    for (value, slot) in samples.iter_mut().zip(repaired) {
+        *value = slot as f32;
     }
 }
 
@@ -1532,7 +1755,11 @@ fn channel_mask(channels: usize) -> u32 {
     match channels {
         1 => 0x4,
         2 => 0x3,
+        3 => 0x7,
+        4 => 0x33,
+        5 => 0x37,
         6 => 0x3f,
+        7 => 0x70f,
         8 => 0x63f,
         _ => 0,
     }
@@ -1601,10 +1828,12 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
         return Err("The wave file carries no channels".into());
     }
     let stride = match (code, bits) {
+        (1, 8) => 1,
         (1, 16) => 2,
         (1, 24) => 3,
         (1, 32) => 4,
         (3, 32) => 4,
+        (3, 64) => 8,
         _ => {
             return Err(format!(
                 "The wave file holds an encoding this module does not read: {code}/{bits}"
@@ -1617,6 +1846,7 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
         for channel in 0..channels {
             let at = (frame * channels + channel) * stride;
             samples[frame * channels + channel] = match (code, bits) {
+                (1, 8) => (f32::from(body[at]) - 128.0) / 128.0,
                 (1, 16) => f32::from(i16::from_le_bytes([body[at], body[at + 1]])) / 32768.0,
                 (1, 24) => {
                     let raw = u32::from_le_bytes([body[at], body[at + 1], body[at + 2], 0]);
@@ -1635,6 +1865,16 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
                 ]) as f32
                     / 2147483648.0,
                 (3, 32) => f32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]),
+                (3, 64) => f64::from_le_bytes([
+                    body[at],
+                    body[at + 1],
+                    body[at + 2],
+                    body[at + 3],
+                    body[at + 4],
+                    body[at + 5],
+                    body[at + 6],
+                    body[at + 7],
+                ]) as f32,
                 _ => 0.0,
             };
         }
@@ -1644,7 +1884,10 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
 
 /// Write a wave file.
 pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> {
-    if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("wav")) {
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav") || ext.eq_ignore_ascii_case("wave"))
+    {
         return Err("Wave output requires a .wav destination".into());
     }
     let frames = track.frames();
@@ -1652,6 +1895,7 @@ pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> 
     let body_len = frames * track.channels * stride;
     let extended = track.channels > 2;
     let code = format_code(format, extended);
+    let inner_code = format_code(format, false);
     let format_len = if extended { 40 } else { 18 };
     let mut out = Vec::with_capacity(12 + 8 + format_len + 8 + body_len);
     out.extend_from_slice(b"RIFF");
@@ -1671,7 +1915,7 @@ pub fn write_wave(path: &Path, track: &Soundtrack, format: WaveFormat) -> R<()> 
         out.extend_from_slice(&format.bits().to_le_bytes());
         out.extend_from_slice(&channel_mask(track.channels).to_le_bytes());
         let mut subformat = [0u8; 16];
-        subformat[0..2].copy_from_slice(&code.to_le_bytes());
+        subformat[0..2].copy_from_slice(&inner_code.to_le_bytes());
         subformat[6] = 0x10;
         subformat[8] = 0x80;
         subformat[10] = 0xaa;
@@ -1786,6 +2030,30 @@ mod tests {
 
     #[test]
     fn an_arrangement_maps_every_channel_to_a_part() {
+        let five_zero = ChannelLayout::from_channels(5).unwrap();
+        assert_eq!(
+            five_zero.roles(),
+            vec![
+                ChannelRole::Left,
+                ChannelRole::Right,
+                ChannelRole::Center,
+                ChannelRole::LeftSurround,
+                ChannelRole::RightSurround,
+            ]
+        );
+        let six_one = ChannelLayout::from_channels(7).unwrap();
+        assert_eq!(
+            six_one.roles(),
+            vec![
+                ChannelRole::Left,
+                ChannelRole::Right,
+                ChannelRole::Center,
+                ChannelRole::LowFrequency,
+                ChannelRole::BackCenter,
+                ChannelRole::LeftSurround,
+                ChannelRole::RightSurround,
+            ]
+        );
         let five = ChannelLayout::surround_five();
         assert_eq!(
             five.roles(),
@@ -1878,7 +2146,13 @@ mod tests {
         let relative = report.relative_gate.expect("gated");
         assert!((relative - (-22.07489)).abs() < 1e-3);
         let range = report.range.expect("ranged");
-        assert!((range - 33.9794).abs() < 1e-3);
+        // Under EBU Tech 3342 (-70 LUFS absolute + -20 LU relative gate), the
+        // -43 LUFS passage falls below the -32.0 LUFS relative gate, leaving
+        // ~6.99 LU spread across the loud/transition blocks (matching ffmpeg's 7.0 LU).
+        assert!(
+            (range - 6.99).abs() < 0.15,
+            "EBU Tech 3342 loudness range measured {range}, expected ~6.99 LU"
+        );
         // The quiet passage alone sits far below the gate, and the loud
         // passage alone is what the gate kept.
         let quiet_alone = measure(&track(vec![quiet])).integrated.expect("measured");
@@ -1924,13 +2198,17 @@ mod tests {
             true_peak > sample + 0.05,
             "true peak {true_peak} against sample peak {sample}"
         );
-        assert!((true_peak - 1.817192).abs() < 0.02);
+        // 8x polyphase Kaiser-sinc resolves finer inter-sample peaks than 4x.
+        assert!(
+            (true_peak - 1.850369).abs() < 0.02,
+            "8x true peak measured {true_peak}"
+        );
     }
 
     #[test]
     fn every_interpolation_phase_covers_a_steady_signal() {
         let phases = interpolation_phases();
-        assert_eq!(phases.len(), 4);
+        assert_eq!(phases.len(), OVERSAMPLE_PHASES);
         assert_eq!(phases[0].len(), 2 * OVERSAMPLE_HALF + 1);
         // The centre phase adds up to one, so a steady signal comes back
         // unchanged, and the quarter phases sit close to it.
@@ -2058,6 +2336,109 @@ mod tests {
         // nowhere rather than into the fronts.
         let nowhere = downmix(&source, DownmixTarget::Stereo, LowFrequencyRouting::ToSurround);
         assert!(nowhere.samples.iter().all(|value| value.abs() < 1e-6));
+    }
+
+    #[test]
+    fn five_zero_and_six_one_surrounds_downmix_to_the_correct_sides() {
+        let sig = tone(0.1, 1000.0, 0.5);
+        let zero = vec![0.0f32; sig.len()];
+        // 5.0 with only RightSurround (ch4) active must fold strictly to Right.
+        let five_zero_rs = track(vec![
+            zero.clone(),
+            zero.clone(),
+            zero.clone(),
+            zero.clone(),
+            sig.clone(),
+        ]);
+        let folded_50 = downmix(&five_zero_rs, DownmixTarget::Stereo, LowFrequencyRouting::Drop);
+        let l_max = folded_50
+            .channel(0)
+            .iter()
+            .fold(0.0f32, |m, &v| m.max(v.abs()));
+        let r_max = folded_50
+            .channel(1)
+            .iter()
+            .fold(0.0f32, |m, &v| m.max(v.abs()));
+        assert!(l_max < 1e-6, "5.0 Rs leaked into Left: {l_max}");
+        assert!(
+            (f64::from(r_max) - 0.5 * HALF_POWER).abs() < 1e-4,
+            "5.0 Rs did not land in Right at -3 dB: {r_max}"
+        );
+
+        // 6.1 (7-ch) BackCenter (ch4) splits symmetrically into Left and Right.
+        let six_one_bc = track(vec![
+            zero.clone(),
+            zero.clone(),
+            zero.clone(),
+            zero.clone(),
+            sig.clone(),
+            zero.clone(),
+            zero.clone(),
+        ]);
+        let folded_bc = downmix(&six_one_bc, DownmixTarget::Stereo, LowFrequencyRouting::Drop);
+        for f in 0..folded_bc.frames() {
+            let l = folded_bc.samples[f * 2];
+            let r = folded_bc.samples[f * 2 + 1];
+            assert!((l - r).abs() < 1e-6, "6.1 BackCenter asymmetric at {f}: L={l}, R={r}");
+            assert!((f64::from(l) - 0.5 * f64::from(sig[f])).abs() < 1e-5);
+        }
+
+        // 6.1 (7-ch) RightSurround (ch6) folds strictly to Right.
+        let six_one_rs = track(vec![
+            zero.clone(),
+            zero.clone(),
+            zero.clone(),
+            zero.clone(),
+            zero.clone(),
+            zero.clone(),
+            sig.clone(),
+        ]);
+        let folded_rs = downmix(&six_one_rs, DownmixTarget::Stereo, LowFrequencyRouting::Drop);
+        assert!(folded_rs.channel(0).iter().all(|v| v.abs() < 1e-6));
+        let r_rs = folded_rs
+            .channel(1)
+            .iter()
+            .fold(0.0f32, |m, &v| m.max(v.abs()));
+        assert!((f64::from(r_rs) - 0.5 * HALF_POWER).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mastering_limiter_preserves_stereo_balance_on_asymmetric_transient() {
+        let frames = RATE as usize;
+        let transient_start = 12_000;
+        let transient_end = 14_400;
+        let mut left = Vec::with_capacity(frames);
+        let mut right = Vec::with_capacity(frames);
+        for f in 0..frames {
+            let phase = (TWO_PI * 1000.0 * f as f64 / f64::from(RATE)).sin();
+            let (la, ra) = if (transient_start..transient_end).contains(&f) {
+                (0.95, 0.20)
+            } else {
+                (0.20, 0.20)
+            };
+            left.push((la * phase) as f32);
+            right.push((ra * phase) as f32);
+        }
+        let source = track(vec![left, right]);
+        let request = MasteringRequest {
+            target_loudness: -8.0,
+            peak_ceiling: -6.0,
+            limit: true,
+            ..Default::default()
+        };
+        let (finished, report) = master(&source, &request).expect("mastered");
+        assert!(report.limited);
+        let mut l_peak = 0.0f64;
+        let mut r_peak = 0.0f64;
+        for f in transient_start..transient_end {
+            l_peak = l_peak.max(f64::from(finished.samples[f * 2]).abs());
+            r_peak = r_peak.max(f64::from(finished.samples[f * 2 + 1]).abs());
+        }
+        assert!(
+            ((l_peak / r_peak) - 4.75).abs() < 1e-4,
+            "mastering limiter shifted stereo image: L/R = {:.6}",
+            l_peak / r_peak
+        );
     }
 
     #[test]
@@ -2244,6 +2625,54 @@ mod tests {
         de_click(&mut copy, 0.9);
         for (before, after) in music.iter().zip(&copy) {
             assert!((f64::from(*before) - f64::from(*after)).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn the_click_replacement_spares_normal_programme_at_the_default_threshold() {
+        // The production default threshold against the material the old
+        // midpoint predictor flattened to silence: mid tones and a quarter
+        // rate sine with a phase that puts its first sample off zero.
+        for (frequency, amplitude, phase) in [
+            (1000.0, 0.5, 0.0),
+            (440.0, 0.5, 0.0),
+            (12_000.0, 0.999, std::f64::consts::FRAC_PI_4),
+            (8_000.0, 1.0, 0.0),
+        ] {
+            let signal: Vec<f32> = (0..RATE as usize)
+                .map(|i| {
+                    (amplitude
+                        * (TWO_PI * frequency * i as f64 / RATE as f64 + phase).sin()) as f32
+                })
+                .collect();
+            let mut copy = signal.clone();
+            de_click(&mut copy, 0.02);
+            for (index, (before, after)) in signal.iter().zip(&copy).enumerate() {
+                assert!(
+                    (f64::from(*before) - f64::from(*after)).abs() < 1e-6,
+                    "the {frequency} Hz programme was touched at {index}"
+                );
+            }
+        }
+        // A click dropped on that programme is still caught, and the
+        // rebuild sits on the clean signal.
+        let clean = tone(1.0, 1000.0, 0.5);
+        let mut damaged = clean.clone();
+        damaged[24_000] += 0.8;
+        let mut copy = damaged.clone();
+        de_click(&mut copy, 0.02);
+        assert!(
+            (f64::from(copy[24_000]) - f64::from(clean[24_000])).abs() < 0.01,
+            "the click survives the repair"
+        );
+        for (index, (after, before)) in copy.iter().zip(&clean).enumerate() {
+            if index == 24_000 {
+                continue;
+            }
+            assert!(
+                (f64::from(*after) - f64::from(*before)).abs() < 1e-6,
+                "the repair moved the clean sample at {index}"
+            );
         }
     }
 

@@ -237,6 +237,189 @@ pub fn remember(label: &str, title: &str) {
         }
     }
 }
+/// How a job should resolve a destination filename collision when the movie
+/// already exists in the destination library folder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DuplicateResolution {
+    /// Notify `"Duplicate"` with an existing-file quality/sync diagnostic so
+    /// the user can choose Replace original, Save side-by-side, or Resync.
+    #[default]
+    Prompt,
+    /// Save the new copy beside the original using a clean suffix such as
+    /// `<Title> (AI 1080p).mp4` or `<Title> (Copy 2).mp4` for side-by-side comparison.
+    SaveSideBySide,
+    /// Atomically replace the existing file ONLY after the new encode passes
+    /// 100% frame decode, audio verification, and byte-for-byte copy checks.
+    ReplaceExisting,
+}
+
+/// Fast pure-Rust inspection of an existing movie file in the destination folder
+/// used to guide automatic or one-click duplicate resolution.
+#[derive(Clone, Debug, Default)]
+pub struct ExistingCopyAudit {
+    #[allow(dead_code)]
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    pub height: u32,
+    pub video_kbps: u64,
+    pub audio_delta_ms: Option<i64>,
+    pub speed_drift: bool,
+    pub probe_ok: bool,
+    pub has_audio: bool,
+    /// Present when the existing copy has an objective defect (sync mismatch,
+    /// corrupt/missing audio) or is lower quality than the requested target.
+    pub upgrade_or_defect_reason: Option<String>,
+}
+
+impl ExistingCopyAudit {
+    pub fn duplicate_message(&self) -> String {
+        if self.is_dir {
+            return "Existing title or folder preserved. Rename or Save side-by-side to keep both.".into();
+        }
+        if let Some(reason) = &self.upgrade_or_defect_reason {
+            return format!(
+                "Existing copy ({reason}) — click to Replace original, Save side-by-side, or Resync audio."
+            );
+        }
+        let gb = self.size_bytes as f64 / 1e9;
+        if self.height > 0 {
+            format!(
+                "Existing copy ({}p, {gb:.1} GB, synced) — click to Replace original or Save side-by-side.",
+                self.height
+            )
+        } else {
+            "Existing title preserved — click to Replace original or Save side-by-side.".into()
+        }
+    }
+}
+
+/// Read the user's configured `disc.duplicate_policy` from `studio.json`.
+pub(crate) fn configured_duplicate_policy() -> String {
+    fs::read_to_string(home().join("studio.json"))
+        .ok()
+        .and_then(|raw| crate::settings_registry::SettingsRegistry::from_json(&raw).ok())
+        .and_then(|r| r.get_text("disc.duplicate_policy").ok())
+        .unwrap_or_else(|| "ask".to_owned())
+}
+
+/// Find the existing conflicting file or collection folder for `name` inside `root`.
+pub(crate) fn find_existing_copy(root: &Path, name: &str) -> R<Option<PathBuf>> {
+    if !root.is_dir() || name.is_empty() {
+        return Ok(None);
+    }
+    let want = name.to_lowercase();
+    for x in fs::read_dir(root).msg()? {
+        let entry = x.msg()?;
+        let p = entry.path();
+        let same = |s: &std::ffi::OsStr| s.to_string_lossy().to_lowercase() == want;
+        if entry.file_type().msg()?.is_dir() && crate::library::folder(&p) {
+            if crate::library::collection_conflict(&p, name)? {
+                return Ok(Some(p));
+            }
+            continue;
+        }
+        if p.file_name().is_some_and(same) || p.file_stem().is_some_and(same) {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
+}
+
+/// Fast pure-Rust quality & A/V sync audit of an existing destination copy.
+pub(crate) fn audit_existing_copy(path: &Path, cfg: &Config) -> ExistingCopyAudit {
+    let mut audit = ExistingCopyAudit {
+        path: path.to_path_buf(),
+        is_dir: path.is_dir(),
+        size_bytes: path.metadata().map(|m| m.len()).unwrap_or(0),
+        ..Default::default()
+    };
+    if audit.is_dir {
+        return audit;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mut duration_ms = 0u64;
+    if matches!(ext.as_str(), "mp4" | "m4v" | "mov") {
+        if let Ok(diag) = crate::media_pipeline::audio_sync::analyze_mp4_sync(path) {
+            audit.probe_ok = true;
+            duration_ms = diag.video_duration_ms;
+            audit.speed_drift = diag.suggested_speed_ratio.is_some();
+            if let Some(first_a) = diag.audio_tracks.first() {
+                audit.has_audio = true;
+                audit.audio_delta_ms = Some(first_a.delta_vs_video_ms);
+            }
+        }
+    }
+    if let Ok(info) = media::probe(path) {
+        audit.probe_ok = true;
+        audit.height = info.size.1;
+        if info.audio != 0 {
+            audit.has_audio = true;
+        }
+        if duration_ms == 0 && info.ticks > 0 {
+            duration_ms = info.ticks as u64 / 10_000;
+        }
+    }
+    if duration_ms > 1000 && audit.size_bytes > 0 {
+        audit.video_kbps = (audit.size_bytes.saturating_mul(8)) / duration_ms;
+    }
+    let target_h = cfg.height;
+    audit.upgrade_or_defect_reason = if !audit.probe_ok {
+        Some("unreadable or incomplete file".into())
+    } else if !audit.has_audio {
+        Some("missing audio track".into())
+    } else if audit.speed_drift {
+        Some("audio/video clock speed drift".into())
+    } else if let Some(delta) = audit.audio_delta_ms.filter(|d| d.abs() > 250) {
+        Some(format!("audio/video off by {:+} ms", delta))
+    } else if target_h >= 720 && audit.height > 0 && audit.height + 100 < target_h {
+        Some(format!("{}p vs {}p AI target", audit.height, target_h))
+    } else if cfg.queen && audit.height >= 720 && audit.video_kbps > 0 && audit.video_kbps < 4_500 {
+        Some(format!(
+            "low-bitrate {}p ({:.1} Mbps, likely pre-AI)",
+            audit.height,
+            audit.video_kbps as f64 / 1000.0
+        ))
+    } else {
+        None
+    };
+    audit
+}
+
+/// Choose a clean, non-colliding side-by-side title in `root` so both copies
+/// can be compared directly in the library.
+pub(crate) fn unique_side_by_side_title(root: &Path, base_name: &str, cfg: &Config) -> R<String> {
+    let base = clean(base_name);
+    if base.is_empty() {
+        return Err("Enter a valid movie title".into());
+    }
+    let preferred_tag = if cfg.queen || cfg.detail {
+        match cfg.height {
+            h if h >= 2160 => "AI 4K",
+            h if h >= 1440 => "AI 2K",
+            h if h >= 1080 => "AI 1080p",
+            _ => "AI",
+        }
+    } else {
+        "New"
+    };
+    let first = format!("{base} ({preferred_tag})");
+    if find_existing_copy(root, &first)?.is_none() {
+        return Ok(first);
+    }
+    for n in 2..=99 {
+        let candidate = format!("{base} (Copy {n})");
+        if find_existing_copy(root, &candidate)?.is_none() {
+            return Ok(candidate);
+        }
+    }
+    Err("Too many side-by-side copies of this title already exist".into())
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Job {
     pub id: String,
@@ -262,6 +445,7 @@ pub struct Job {
     pub remote_id: String,
     pub donor: Option<PathBuf>,
     pub program: Option<(usize,usize)>,
+    pub duplicate_resolution: DuplicateResolution,
 }
 impl Job {
     pub fn new(p: PathBuf, d: Option<Drive>) -> Self {
@@ -949,7 +1133,8 @@ impl Job {
             .filter(|e| e.eq_ignore_ascii_case("mkv") || e.eq_ignore_ascii_case("mp4"))
             .map(|e| e.to_ascii_lowercase())
             .unwrap_or_else(|| "mp4".to_owned());
-        let end = preflight_with_ext(cfg, &self.name, &ext)?;
+        let (end, replace_existing) =
+            preflight_for_job(cfg, &self.name, &ext, self.duplicate_resolution)?;
         let part = end.with_file_name(format!(".disc-{}.part", id()));
         let mut last = Instant::now();
         self.event(tx, "Saving", 0.0, "Copying to the movie folder");
@@ -965,13 +1150,38 @@ impl Job {
             }
             Ok(())
         })?;
-        // Both platforms publish without replacing a concurrent writer.
-        if let Err(e) = self.check().and_then(|_| publish(&part, &end)) {
+        // Replace an existing copy ONLY AFTER the new verified file has been
+        // transferred and byte-checked cleanly into `.part`. Stage the old
+        // copy into a temporary backup on the same volume so any publish error
+        // restores the original immediately with zero data loss.
+        let mut replaced_old = false;
+        if let Some(old_path) = replace_existing {
+            if let Err(e) = self.check() {
+                let _ = fs::remove_file(&part);
+                return Err(e);
+            }
+            let backup = old_path.with_file_name(format!(".disc-replaced-{}.bak", id()));
+            if let Err(e) = fs::rename(&old_path, &backup).msg() {
+                let _ = fs::remove_file(&part);
+                return Err(format!("Cannot stage previous copy for replacement: {e}"));
+            }
+            if let Err(e) = publish(&part, &end) {
+                let _ = fs::rename(&backup, &old_path);
+                let _ = fs::remove_file(&part);
+                return Err(e);
+            }
+            let _ = fs::remove_file(&backup);
+            replaced_old = true;
+        } else if let Err(e) = self.check().and_then(|_| publish(&part, &end)) {
             let _ = fs::remove_file(&part);
             return Err(e);
         }
         self.saved = end;
-        let mut note=msg.to_owned();
+        let mut note = if replaced_old {
+            format!("{msg} · Replaced previous copy")
+        } else {
+            msg.to_owned()
+        };
         if self.trigger!="episode" {
             match crate::library::on_save(Path::new(&cfg.dest),&self.saved){
                 Ok(Some(p))=>self.saved=p,
@@ -1364,6 +1574,14 @@ fn preflight(c: &Config, name: &str) -> R<PathBuf> {
     preflight_with_ext(c, name, "mp4")
 }
 fn preflight_with_ext(c: &Config, name: &str, ext: &str) -> R<PathBuf> {
+    preflight_for_job(c, name, ext, DuplicateResolution::Prompt).map(|(p, _)| p)
+}
+fn preflight_for_job(
+    c: &Config,
+    name: &str,
+    ext: &str,
+    mode: DuplicateResolution,
+) -> R<(PathBuf, Option<PathBuf>)> {
     let root = Path::new(&c.dest);
     if !root.is_dir() {
         return Err("Movie folder unavailable. Reconnect or change it in Settings.".into());
@@ -1371,20 +1589,25 @@ fn preflight_with_ext(c: &Config, name: &str, ext: &str) -> R<PathBuf> {
     if name.is_empty() || clean(name) != name {
         return Err("Enter a valid movie title".into());
     }
-    let want = name.to_lowercase();
-    for x in fs::read_dir(root).msg()? {
-        let entry=x.msg()?;
-        let p = entry.path();
-        let same = |x: &std::ffi::OsStr| x.to_string_lossy().to_lowercase() == want;
-        if entry.file_type().msg()?.is_dir() && crate::library::folder(&p) {
-            if crate::library::collection_conflict(&p,name)? {return Err("Existing title or folder preserved. Check the collection.".into())}
-            continue;
-        }
-        if p.file_name().is_some_and(same) || p.file_stem().is_some_and(same) {
-            return Err("Existing title preserved. Review before saving another copy.".into());
+    if let Some(existing) = find_existing_copy(root, name)? {
+        match mode {
+            DuplicateResolution::ReplaceExisting => {
+                if existing.is_dir() {
+                    return Err("Existing folder preserved. Rename or Save side-by-side to keep both.".into());
+                }
+                return Ok((root.join(format!("{name}.{ext}")), Some(existing)));
+            }
+            DuplicateResolution::SaveSideBySide => {
+                let alt = unique_side_by_side_title(root, name, c)?;
+                return Ok((root.join(format!("{alt}.{ext}")), None));
+            }
+            DuplicateResolution::Prompt => {
+                let audit = audit_existing_copy(&existing, c);
+                return Err(audit.duplicate_message());
+            }
         }
     }
-    Ok(root.join(format!("{name}.{ext}")))
+    Ok((root.join(format!("{name}.{ext}")), None))
 }
 fn transfer(src: &Path, dst: &Path, f: impl FnMut(f32) -> R<()>) -> R<()> {
     let a = File::open(src).msg()?;
@@ -1491,6 +1714,66 @@ mod movie_delivery_tests {
         assert_eq!(fs::read(&file).unwrap(), b"complete movie");
         fs::create_dir(root.join("Legacy")).unwrap();
         assert!(preflight(&cfg, "Legacy").is_err());
+    }
+
+    #[test]
+    fn duplicate_resolution_supports_audit_side_by_side_and_atomic_replace() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-dup-res-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let root = dir.join("Movies");
+        fs::create_dir_all(&root).unwrap();
+        let cfg = Config {
+            dest: root.display().to_string(),
+            height: 1080,
+            queen: true,
+            ..Config::load()
+        };
+
+        // Create an existing broken/unreadable copy on disk.
+        let existing = root.join("Book Of Life.mp4");
+        fs::write(&existing, b"old-broken-copy").unwrap();
+
+        // 1. Default Prompt rejects with "Existing ..." diagnostic noting the defect.
+        let err = preflight_for_job(&cfg, "Book Of Life", "mp4", DuplicateResolution::Prompt)
+            .unwrap_err();
+        assert!(err.starts_with("Existing"), "got: {err}");
+        assert!(
+            err.contains("Replace original") && err.contains("Save side-by-side"),
+            "diagnostic must guide resolution: {err}"
+        );
+
+        // 2. SaveSideBySide picks clean "(AI 1080p)" and then "(Copy 2)" without touching original.
+        let (s1, rep1) =
+            preflight_for_job(&cfg, "Book Of Life", "mp4", DuplicateResolution::SaveSideBySide)
+                .unwrap();
+        assert_eq!(rep1, None);
+        assert_eq!(s1, root.join("Book Of Life (AI 1080p).mp4"));
+        fs::write(&s1, b"ai-copy").unwrap();
+        let (s2, _) =
+            preflight_for_job(&cfg, "Book Of Life", "mp4", DuplicateResolution::SaveSideBySide)
+                .unwrap();
+        assert_eq!(s2, root.join("Book Of Life (Copy 2).mp4"));
+
+        // 3. ReplaceExisting returns the exact target + old file and delivers atomically.
+        let new_src = dir.join("verified.mp4");
+        fs::write(&new_src, b"new-verified-1080p-movie").unwrap();
+        let mut job = Job::new(new_src.clone(), None);
+        job.name = "Book Of Life".into();
+        job.duplicate_resolution = DuplicateResolution::ReplaceExisting;
+        let (tx, _rx) = std::sync::mpsc::channel();
+        job.deliver(&tx, &cfg, &new_src, "16:9 · 1080p · AI").unwrap();
+        assert_eq!(job.saved, existing);
+        assert_eq!(fs::read(&existing).unwrap(), b"new-verified-1080p-movie");
+        assert!(job.note.contains("Replaced previous copy"));
+        // Side-by-side file remained completely untouched.
+        assert_eq!(fs::read(&s1).unwrap(), b"ai-copy");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
