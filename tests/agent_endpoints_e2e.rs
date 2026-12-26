@@ -504,11 +504,11 @@ fn live_ai_provider_supports_vision_oauth_refresh_and_acp_cancel() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("mock AI listener binds");
     let ai_port = listener.local_addr().unwrap().port();
     let stop_ai = Arc::new(AtomicBool::new(false));
-    let slow_entered = Arc::new(AtomicBool::new(false));
-    let oauth_refreshed = Arc::new(AtomicBool::new(false));
+    let slow_entered = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let oauth_refresh_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let stop_flag = stop_ai.clone();
     let slow_flag = slow_entered.clone();
-    let refresh_flag = oauth_refreshed.clone();
+    let refresh_flag = oauth_refresh_count.clone();
 
     let ai_thread = thread::spawn(move || {
         let _ = listener.set_nonblocking(true);
@@ -570,21 +570,28 @@ fn live_ai_provider_supports_vision_oauth_refresh_and_acp_cancel() {
 
                 let (status, reply_body) = match path {
                     "/oauth/token" => {
-                        refresh_inner.store(true, Ordering::Relaxed);
-                        (
-                            "200 OK",
-                            json!({
-                                "access_token": "fresh-tok-42",
-                                "refresh_token": "r-2",
-                                "token_type": "Bearer",
-                                "expires_at": 4_102_444_800u64
-                            })
-                            .to_string(),
-                        )
+                        let count = refresh_inner.fetch_add(1, Ordering::Relaxed);
+                        if count == 0 && body.contains("refresh_token=r-1") {
+                            (
+                                "200 OK",
+                                json!({
+                                    "access_token": "fresh-tok-42",
+                                    "refresh_token": "r-2",
+                                    "token_type": "Bearer",
+                                    "expires_at": 4_102_444_800u64
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            (
+                                "400 Bad Request",
+                                json!({"error": "rotating_refresh_token_already_burned"}).to_string(),
+                            )
+                        }
                     }
                     "/v1/text" => {
                         if body.contains("SLOW_CANCEL_PROBE") {
-                            slow_inner.store(true, Ordering::Relaxed);
+                            slow_inner.fetch_add(1, Ordering::Relaxed);
                             let deadline = Instant::now() + Duration::from_secs(10);
                             while Instant::now() < deadline && !stop_inner.load(Ordering::Relaxed) {
                                 thread::sleep(Duration::from_millis(25));
@@ -625,7 +632,7 @@ fn live_ai_provider_supports_vision_oauth_refresh_and_acp_cancel() {
         }
     });
 
-    let (_reloc, _serve, port, key, _adv) = start_relocated_serve_with_setup(
+    let (reloc, _serve, port, key, _adv) = start_relocated_serve_with_setup(
         "live-ai-vision-oauth-cancel",
         [false, true, true],
         |data_dir| {
@@ -680,7 +687,37 @@ fn live_ai_provider_supports_vision_oauth_refresh_and_acp_cancel() {
         json!("OAUTH_TEXT_OK"),
         "{text_reply}"
     );
-    assert!(oauth_refreshed.load(Ordering::Relaxed), "expired OAuth token must refresh");
+    assert_eq!(
+        oauth_refresh_count.load(Ordering::Relaxed),
+        1,
+        "expired OAuth token must refresh once"
+    );
+    // Verify the rotated OAuth token was persisted back to providers.json on disk
+    // and that a second live prompt succeeds without reusing the burned r-1 token.
+    let persisted: Value = serde_json::from_str(
+        &std::fs::read_to_string(reloc.0.join("data").join("providers.json"))
+            .expect("providers.json readable"),
+    )
+    .expect("providers.json valid JSON");
+    assert_eq!(persisted["providers"][0]["token"]["access_token"], "fresh-tok-42");
+    assert_eq!(persisted["providers"][0]["token"]["refresh_token"], "r-2");
+    let text_reply_2 = call(
+        port,
+        &key,
+        "/acp",
+        "session/prompt",
+        json!({"sessionId": sid, "prompt": [{"type": "text", "text": "hello again"}]}),
+    );
+    assert_eq!(
+        text_reply_2["result"]["content"][0]["text"],
+        json!("OAUTH_TEXT_OK"),
+        "{text_reply_2}"
+    );
+    assert_eq!(
+        oauth_refresh_count.load(Ordering::Relaxed),
+        1,
+        "second prompt must reuse persisted refreshed token without burning refresh token again"
+    );
 
     // 2. ACP image prompt selects the vision-only provider and passes data:image/png;base64,...!
     let b64_img = B64.encode(b"\x89PNG\r\n\x1a\n");
@@ -727,25 +764,37 @@ fn live_ai_provider_supports_vision_oauth_refresh_and_acp_cancel() {
         "{a2a_vision}"
     );
 
-    // 4. Live ACP session/cancel JSON-RPC notification aborts an in-flight slow prompt!
-    let cancel_key = key.clone();
-    let cancel_sid = sid.clone();
-    let prompt_thread = thread::spawn(move || {
+    // 4. Two overlapping live ACP session/prompt calls on the SAME sessionId are
+    // BOTH aborted promptly by a single session/cancel notification.
+    let cancel_key_1 = key.clone();
+    let cancel_sid_1 = sid.clone();
+    let prompt_thread_1 = thread::spawn(move || {
         call(
             port,
-            &cancel_key,
+            &cancel_key_1,
             "/acp",
             "session/prompt",
-            json!({"sessionId": cancel_sid, "prompt": [{"type": "text", "text": "SLOW_CANCEL_PROBE"}]}),
+            json!({"sessionId": cancel_sid_1, "prompt": [{"type": "text", "text": "SLOW_CANCEL_PROBE 1"}]}),
+        )
+    });
+    let cancel_key_2 = key.clone();
+    let cancel_sid_2 = sid.clone();
+    let prompt_thread_2 = thread::spawn(move || {
+        call(
+            port,
+            &cancel_key_2,
+            "/acp",
+            "session/prompt",
+            json!({"sessionId": cancel_sid_2, "prompt": [{"type": "text", "text": "SLOW_CANCEL_PROBE 2"}]}),
         )
     });
     let wait_start = Instant::now();
-    while !slow_entered.load(Ordering::Relaxed) && wait_start.elapsed() < Duration::from_secs(5) {
+    while slow_entered.load(Ordering::Relaxed) < 2 && wait_start.elapsed() < Duration::from_secs(5) {
         thread::sleep(Duration::from_millis(15));
     }
     assert!(
-        slow_entered.load(Ordering::Relaxed),
-        "slow AI probe must have started before cancellation"
+        slow_entered.load(Ordering::Relaxed) >= 2,
+        "both overlapping slow AI probes must have started before cancellation"
     );
     let (notif_status, _, notif_body) = http_raw(
         port,
@@ -763,12 +812,97 @@ fn live_ai_provider_supports_vision_oauth_refresh_and_acp_cancel() {
     assert_eq!(notif_status, 202);
     assert!(notif_body.is_empty());
     let t_cancel = Instant::now();
-    let cancelled = prompt_thread.join().unwrap();
-    assert_eq!(cancelled["result"]["stopReason"], "cancelled", "{cancelled}");
+    let cancelled_1 = prompt_thread_1.join().unwrap();
+    let cancelled_2 = prompt_thread_2.join().unwrap();
+    assert_eq!(cancelled_1["result"]["stopReason"], "cancelled", "{cancelled_1}");
+    assert_eq!(cancelled_2["result"]["stopReason"], "cancelled", "{cancelled_2}");
     assert!(
         t_cancel.elapsed() < Duration::from_secs(3),
-        "cancellation must abort promptly instead of waiting for provider timeout"
+        "overlapping cancellation must abort both turns promptly"
     );
+
+    // 5. Live A2A message/stream slow task canceled mid-flight via tasks/cancel
+    // emits final `canceled` SSE status and stays strictly `canceled` on tasks/get.
+    let mut sse_stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect A2A SSE");
+    sse_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("SSE timeout");
+    let sse_payload = json!({
+        "jsonrpc": "2.0",
+        "id": 91,
+        "method": "message/stream",
+        "params": {
+            "message": {
+                "kind": "message",
+                "role": "user",
+                "messageId": "m-slow-sse",
+                "parts": [{"kind": "text", "text": "SLOW_CANCEL_PROBE SSE"}]
+            }
+        }
+    })
+    .to_string();
+    write!(
+        sse_stream,
+        "POST /a2a HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse_payload}",
+        sse_payload.len()
+    )
+    .expect("write A2A SSE request");
+    let mut reader = BufReader::new(sse_stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).expect("SSE HTTP status");
+    assert!(status_line.contains("200"), "SSE status: {status_line}");
+    loop {
+        let mut h = String::new();
+        reader.read_line(&mut h).expect("SSE header");
+        if h == "\r\n" || h.is_empty() {
+            break;
+        }
+    }
+    let mut first_evt_line = String::new();
+    while !first_evt_line.starts_with("data: ") {
+        first_evt_line.clear();
+        let n = reader.read_line(&mut first_evt_line).expect("first SSE data");
+        assert!(n > 0, "expected working status-update SSE event");
+    }
+    let working_evt: Value =
+        serde_json::from_str(first_evt_line.trim_start_matches("data: ").trim())
+            .expect("valid SSE working JSON");
+    assert_eq!(working_evt["result"]["status"]["state"], "working");
+    let sse_task_id = working_evt["result"]["taskId"]
+        .as_str()
+        .expect("taskId")
+        .to_owned();
+
+    let t_a2a_cancel = Instant::now();
+    let cancel_res = call(port, &key, "/a2a", "tasks/cancel", json!({"id": sse_task_id}));
+    assert_eq!(cancel_res["result"]["status"]["state"], "canceled", "{cancel_res}");
+
+    let mut rest_sse = String::new();
+    reader.read_to_string(&mut rest_sse).expect("read remaining SSE");
+    assert!(
+        t_a2a_cancel.elapsed() < Duration::from_secs(3),
+        "A2A tasks/cancel must abort live SSE stream promptly"
+    );
+    let final_events: Vec<Value> = rest_sse
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|j| serde_json::from_str::<Value>(j).ok())
+        .collect();
+    assert!(
+        final_events
+            .iter()
+            .any(|e| e["result"]["status"]["state"] == "canceled" && e["result"]["final"] == true),
+        "SSE must emit final canceled status-update, got: {final_events:?}"
+    );
+    assert!(
+        !final_events
+            .iter()
+            .any(|e| e["result"]["status"]["state"] == "completed"),
+        "canceled SSE task must never emit completed: {final_events:?}"
+    );
+    let after_get = call(port, &key, "/a2a", "tasks/get", json!({"id": sse_task_id}));
+    assert_eq!(after_get["result"]["status"]["state"], "canceled", "{after_get}");
+    assert_eq!(after_get["result"]["artifacts"].as_array().unwrap().len(), 0);
 
     stop_ai.store(true, Ordering::Relaxed);
     let _ = ai_thread.join();

@@ -4944,11 +4944,17 @@ fn enabled_endpoint_urls(host: std::net::Ipv4Addr, port: u16, on: [bool; 3]) -> 
 
 impl State {
     pub fn address(&self) -> String {
+        if self.server.is_none() {
+            return String::new();
+        }
         self.bind.split(' ').next().unwrap_or("").to_owned()
     }
     /// Every enabled endpoint URL currently served by this listener, in
     /// MCP, ACP and A2A order. Never claims a route whose endpoint is off.
     pub fn addresses(&self) -> Vec<String> {
+        if self.server.is_none() {
+            return Vec::new();
+        }
         let primary = self.address();
         if primary.is_empty() {
             return Vec::new();
@@ -4979,6 +4985,11 @@ impl State {
     }
     pub fn changed(&self) -> Option<Config> {
         self.shared.changed.lock().unwrap().take()
+    }
+    #[cfg(test)]
+    pub fn inject_remote_config_for_test(&self, cfg: Config) {
+        *self.shared.cfg.lock().unwrap() = Some(cfg.clone());
+        *self.shared.changed.lock().unwrap() = Some(cfg);
     }
     pub fn bind_channels(&mut self, cfg: &Config, tx: mpsc::Sender<Job>) {
         *self.shared.tx.lock().unwrap() = Some(tx);
@@ -5041,6 +5052,7 @@ impl State {
                 Some(i) => Some(i),
                 None => {
                     self.server = None;
+                    self.bind.clear();
                     return "Tailscale unavailable. Disable remote access and retry.".into();
                 }
             }
@@ -5065,6 +5077,7 @@ impl State {
             }
         }
         self.server = None;
+        self.bind.clear();
         if let Err(e) = fs::create_dir_all(home()) {
             return e.to_string();
         }
@@ -6152,9 +6165,9 @@ impl App for Desktop {
         image: Option<&str>,
         cancel: &AtomicBool,
     ) -> R<String> {
-        let home = crate::queue::home();
-        let registry = crate::ai_providers::Registry::read(&crate::ai_providers::config_path(&home))?;
-        crate::ai_providers::answer_cancellable(&registry, goal, context, image, cancel)
+        let path = crate::ai_providers::config_path(&crate::queue::home());
+        let registry = crate::ai_providers::Registry::read(&path)?;
+        crate::ai_providers::answer_cancellable(&registry, Some(&path), goal, context, image, cancel)
     }
     fn tools(&self) -> Vec<V> {
         self.build_tools(true)
@@ -6262,11 +6275,6 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if let Some(obj) = x.as_object() {
-                if obj.contains_key("input") && obj.len() != 1 {
-                    return Err("Use either input or direct operation arguments".into());
-                }
-            }
             if k == "audio_track_splitter" {
                 if let Some(obj) = x.as_object() {
                     if let Some(val) = obj.get("input") {
@@ -6278,6 +6286,10 @@ impl App for Desktop {
                             return Err("Use either input or direct operation arguments".into());
                         }
                     }
+                }
+            } else if let Some(obj) = x.as_object() {
+                if obj.contains_key("input") && obj.len() != 1 {
+                    return Err("Use either input or direct operation arguments".into());
                 }
             }
             let input = match x.get("input") {

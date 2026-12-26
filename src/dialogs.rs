@@ -222,31 +222,46 @@ impl App {
                 false,
                 SOFT,
             );
-            c.txt(
-                x,
-                t + 520,
-                lw,
-                &format!(
+            let bind_text = match self.serve_controls.binding {
+                crate::serve_controls::Binding::Loopback => format!(
                     "Bind address: {} (port {})",
                     self.serve_controls.binding.address(),
                     self.serve_controls.port
                 ),
-                12,
-                false,
-                MUTED,
-            );
+                crate::serve_controls::Binding::Overlay(_) => format!(
+                    "Bind address: 127.0.0.1, {} (port {})",
+                    self.serve_controls.binding.address(),
+                    self.serve_controls.port
+                ),
+                crate::serve_controls::Binding::Lan(_) => format!(
+                    "Bind address: 127.0.0.1 (port {}) · LAN {} discovery-only",
+                    self.serve_controls.port,
+                    self.serve_controls.binding.address()
+                ),
+            };
+            c.txt(x, t + 520, lw, &bind_text, 12, false, MUTED);
             c.line(x + lw + 18, t + 78, x + lw + 18, t + 566, 1., LINE);
             let rx = x + lw + 36;
             let rw = s - lw - 36;
             let serve_area = crate::preview_viewport::Rect::new(rx, t + 78, rw, 480);
-            let live_address = self.mcp.address();
-            let regions = self.serve_controls.draw(c, serve_area, &live_address);
+            let live_addresses = self.mcp.addresses();
+            let binding_options = self.serve_controls.binding_options();
+            let regions = self.serve_controls.draw(c, serve_area, &live_addresses);
             for (control, rect) in regions {
                 let key = match control {
                     crate::serve_controls::Control::Endpoint(crate::serve_controls::Endpoint::Mcp) => "mcp".to_owned(),
                     crate::serve_controls::Control::Endpoint(crate::serve_controls::Endpoint::Acp) => "acp".to_owned(),
                     crate::serve_controls::Control::Endpoint(crate::serve_controls::Endpoint::A2a) => "a2a".to_owned(),
-                    crate::serve_controls::Control::Binding(index) => format!("serve:binding:{index}"),
+                    crate::serve_controls::Control::Binding(index) => {
+                        if binding_options
+                            .get(index)
+                            .is_some_and(crate::serve_controls::Binding::bindable)
+                        {
+                            format!("serve:binding:{index}")
+                        } else {
+                            String::new()
+                        }
+                    }
                     crate::serve_controls::Control::Discovery => "announce".to_owned(),
                     crate::serve_controls::Control::PortDown => "serve:port_down".to_owned(),
                     crate::serve_controls::Control::PortUp => "serve:port_up".to_owned(),
@@ -1859,6 +1874,12 @@ impl App {
                     .map_err(|_| "Invalid binding selection")?;
                 let options = self.serve_controls.binding_options();
                 let choice = *options.get(index).ok_or("Binding option is unavailable")?;
+                if !choice.bindable() {
+                    return Err(
+                        "Local network address is discovery-only; bind This machine or Private network."
+                            .into(),
+                    );
+                }
                 self.serve_controls.set_binding(choice);
                 if choice.listen_address().is_none() {
                     let _ = self.serve_controls.set_discovery(false);

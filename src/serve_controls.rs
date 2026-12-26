@@ -21,7 +21,7 @@ use crate::design_widgets;
 use crate::net;
 use crate::native::Canvas;
 use crate::overrides;
-use crate::paint::{CYAN, GREEN, LINE, MUTED, SOFT, WHITE};
+use crate::paint::{AMBER, CYAN, GREEN, LINE, MUTED, SOFT, WHITE};
 use crate::preview_viewport::Rect;
 use crate::queue::{self, Config};
 use serde_json::Value as V;
@@ -283,6 +283,12 @@ impl Binding {
             Self::Overlay(ip) => Some(*ip),
         }
     }
+    /// Whether the listener can bind this choice (`Loopback` or `Overlay`).
+    /// `Lan` identifies the machine's local network address for discovery only
+    /// and is never bound by the listener.
+    pub fn bindable(&self) -> bool {
+        matches!(self, Self::Loopback | Self::Overlay(_))
+    }
     /// The address this machine is reached at.
     pub fn address(&self) -> Ipv4Addr {
         match self {
@@ -329,14 +335,25 @@ impl Binding {
 pub struct Peer {
     pub address: Ipv4Addr,
     pub port: u16,
+    pub path: String,
     pub role: String,
     pub trusted: bool,
 }
 
 impl Peer {
-    /// Address the peer answers on.
+    /// Address the peer answers on, preserving its advertised endpoint path
+    /// (such as `/mcp`, `/acp`, or `/a2a`).
     pub fn url(&self) -> String {
-        format!("http://{}:{}/mcp", self.address, self.port)
+        let path = if self.path.is_empty() {
+            "/mcp"
+        } else {
+            self.path.as_str()
+        };
+        if path.starts_with('/') {
+            format!("http://{}:{}{}", self.address, self.port, path)
+        } else {
+            format!("http://{}:{}/{}", self.address, self.port, path)
+        }
     }
     /// Read a peer from a discovery record.
     ///
@@ -344,14 +361,23 @@ impl Peer {
     pub fn from_value(value: &V) -> Option<Peer> {
         let url = value.get("url")?.as_str()?;
         let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-        let authority = rest.split('/').next().unwrap_or("");
+        let (authority, raw_path) = match rest.find('/') {
+            Some(pos) => (&rest[..pos], &rest[pos..]),
+            None => (rest, ""),
+        };
         let (host, port) = match authority.rsplit_once(':') {
             Some((host, port)) => (host, port.parse().ok()?),
             None => (authority, SERVE_PORT),
         };
+        let path = if raw_path.is_empty() || raw_path == "/" {
+            "/mcp".to_owned()
+        } else {
+            raw_path.to_owned()
+        };
         Some(Peer {
             address: host.parse().ok()?,
             port,
+            path,
             role: value
                 .get("role")
                 .and_then(|role| role.as_str())
@@ -518,25 +544,44 @@ impl ServeControls {
         }
     }
 
+    /// Find the live URL reported by the running listener for `endpoint`, if any.
+    fn live_url_for<'a>(endpoint: Endpoint, live_addresses: &'a [String]) -> Option<&'a str> {
+        let suffix = endpoint.path();
+        live_addresses
+            .iter()
+            .map(String::as_str)
+            .find(|url| url.trim_end_matches('/').ends_with(suffix))
+    }
+
+    /// A truthful status line and color for one endpoint.
+    ///
+    /// `live_addresses` holds the exact endpoint URLs reported by the running
+    /// listener (`bridge::State::addresses()`), empty when stopped. Never
+    /// paints an unapplied toggle as a live URL and never reports a still-live
+    /// endpoint as off before Apply.
+    pub fn status_detail(&self, endpoint: Endpoint, live_addresses: &[String]) -> (String, u32) {
+        let line = self.status(endpoint, live_addresses);
+        let pending_on = self.enabled[endpoint as usize];
+        let color = match (Self::live_url_for(endpoint, live_addresses).is_some(), pending_on) {
+            (true, true) => GREEN,
+            (true, false) | (false, true) => AMBER,
+            (false, false) => MUTED,
+        };
+        (line, color)
+    }
+
     /// A neutral status line for one endpoint.
     ///
-    /// `address` is the address the listener reports, empty while it is
-    /// stopped, so the line never claims an address the surface does not have.
-    pub fn status(&self, endpoint: Endpoint, address: &str) -> String {
-        let slot = self.enabled[endpoint as usize];
-        match (slot, address.is_empty()) {
-            (true, false) => {
-                let first = address.split_whitespace().next().unwrap_or(address);
-                let origin = first
-                    .strip_suffix("/mcp")
-                    .or_else(|| first.strip_suffix("/acp"))
-                    .or_else(|| first.strip_suffix("/a2a"))
-                    .unwrap_or(first)
-                    .trim_end_matches('/');
-                format!("{}  {}{}", endpoint.label(), origin, endpoint.path())
-            }
-            (true, true) => format!("{}  Starting", endpoint.label()),
-            (false, _) => format!("{}  Off", endpoint.label()),
+    /// `live_addresses` holds the exact endpoint URLs reported by the running
+    /// listener, empty while it is stopped, so the line never claims an
+    /// address the surface does not have.
+    pub fn status(&self, endpoint: Endpoint, live_addresses: &[String]) -> String {
+        let pending_on = self.enabled[endpoint as usize];
+        match (Self::live_url_for(endpoint, live_addresses), pending_on) {
+            (Some(url), true) => format!("{}  {}", endpoint.label(), url),
+            (Some(url), false) => format!("{}  {} (pending off)", endpoint.label(), url),
+            (None, true) => format!("{}  Pending apply", endpoint.label()),
+            (None, false) => format!("{}  Off", endpoint.label()),
         }
     }
 
@@ -582,7 +627,7 @@ impl ServeControls {
         &mut self,
         canvas: &mut Canvas,
         area: Rect,
-        address: &str,
+        live_addresses: &[String],
     ) -> Vec<(Control, Rect)> {
         let declaration = design_widgets::serve();
         let geometry = geometry();
@@ -679,16 +724,8 @@ impl ServeControls {
             }
         }
         for endpoint in Endpoint::ALL {
-            let on = self.enabled[endpoint as usize];
-            canvas.txt(
-                area.x,
-                y,
-                area.w,
-                &self.status(endpoint, address),
-                12,
-                false,
-                if on && !address.is_empty() { GREEN } else { MUTED },
-            );
+            let (line, color) = self.status_detail(endpoint, live_addresses);
+            canvas.txt(area.x, y, area.w, &line, 12, false, color);
             y += geometry.status_line;
         }
         regions
@@ -797,8 +834,20 @@ impl ServeControls {
                 cell - geometry.choice_gap,
                 geometry.choice_height,
             );
-            let chosen = *option == self.binding;
-            let (face, ink) = if chosen { (CYAN, WHITE) } else { (LINE, SOFT) };
+            let bindable = option.bindable();
+            let chosen = bindable && *option == self.binding;
+            let (face, ink) = if chosen {
+                (CYAN, WHITE)
+            } else if !bindable {
+                (LINE, MUTED)
+            } else {
+                (LINE, SOFT)
+            };
+            let caption = if bindable {
+                option.label()
+            } else {
+                "Local (discovery)"
+            };
             canvas.panel(
                 choice.x,
                 choice.y,
@@ -813,7 +862,7 @@ impl ServeControls {
                 choice.y,
                 choice.w,
                 choice.h,
-                option.label(),
+                caption,
                 10,
                 chosen,
                 ink,
@@ -1043,15 +1092,43 @@ mod tests {
         let peer = Peer::from_value(&record).unwrap();
         assert_eq!(peer.address, Ipv4Addr::new(100, 64, 0, 7));
         assert_eq!(peer.port, 18767);
+        assert_eq!(peer.path, "/mcp");
         assert_eq!(peer.role, "disc-library");
         assert!(peer.trusted);
         assert_eq!(peer.url(), "http://100.64.0.7:18767/mcp");
 
-        // A record without a port falls back to the serve port, and a record
-        // without an address is skipped rather than guessed at.
-        let no_port = serde_json::json!({"url": "http://100.64.0.8/mcp"});
+        // Non-MCP mDNS paths (/acp, /a2a) are preserved verbatim.
+        let acp_record = serde_json::json!({
+            "role": "disc-library",
+            "url": "http://100.64.0.7:18767/acp",
+            "trusted": false
+        });
+        let acp_peer = Peer::from_value(&acp_record).unwrap();
+        assert_eq!(acp_peer.path, "/acp");
+        assert_eq!(acp_peer.url(), "http://100.64.0.7:18767/acp");
+
+        let a2a_record = serde_json::json!({
+            "role": "disc-library",
+            "url": "http://100.64.0.9:19001/a2a",
+            "trusted": true
+        });
+        let a2a_peer = Peer::from_value(&a2a_record).unwrap();
+        assert_eq!(a2a_peer.port, 19001);
+        assert_eq!(a2a_peer.path, "/a2a");
+        assert_eq!(a2a_peer.url(), "http://100.64.0.9:19001/a2a");
+
+        // A record without a path defaults to /mcp; a record without a port
+        // falls back to the serve port; an invalid record is skipped.
+        let no_path = serde_json::json!({"url": "http://100.64.0.8:18767"});
+        let peer = Peer::from_value(&no_path).unwrap();
+        assert_eq!(peer.path, "/mcp");
+        assert_eq!(peer.url(), "http://100.64.0.8:18767/mcp");
+
+        let no_port = serde_json::json!({"url": "http://100.64.0.8/acp"});
         let peer = Peer::from_value(&no_port).unwrap();
         assert_eq!(peer.port, SERVE_PORT);
+        assert_eq!(peer.path, "/acp");
+        assert_eq!(peer.url(), format!("http://100.64.0.8:{SERVE_PORT}/acp"));
         assert_eq!(peer.role, "peer");
         assert!(!peer.trusted);
         assert!(Peer::from_value(&serde_json::json!({"role": "x"})).is_none());
@@ -1167,25 +1244,52 @@ mod tests {
     #[test]
     fn status_never_claims_an_address_the_surface_lacks() {
         let mut controls = ServeControls::load(&config());
-        assert_eq!(controls.status(Endpoint::Mcp, ""), "MCP  Off");
+        let stopped: Vec<String> = Vec::new();
+        let mcp_live = vec!["http://127.0.0.1:18767/mcp".to_owned()];
+        let acp_a2a_live = vec![
+            "http://127.0.0.1:18767/acp".to_owned(),
+            "http://127.0.0.1:18767/a2a".to_owned(),
+        ];
+
+        assert_eq!(controls.status_detail(Endpoint::Mcp, &stopped), ("MCP  Off".into(), MUTED));
         assert!(controls.toggle(Endpoint::Mcp));
-        assert_eq!(controls.status(Endpoint::Mcp, ""), "MCP  Starting");
+        // Unapplied toggle when stopped must report Pending apply in AMBER, never a live URL.
         assert_eq!(
-            controls.status(Endpoint::Mcp, "http://127.0.0.1:18767/mcp"),
-            "MCP  http://127.0.0.1:18767/mcp"
+            controls.status_detail(Endpoint::Mcp, &stopped),
+            ("MCP  Pending apply".into(), AMBER)
         );
-        assert_eq!(controls.status(Endpoint::Acp, "http://127.0.0.1:18767/mcp"), "ACP  Off");
+        // Once MCP is actually live, report its live URL in GREEN.
+        assert_eq!(
+            controls.status_detail(Endpoint::Mcp, &mcp_live),
+            ("MCP  http://127.0.0.1:18767/mcp".into(), GREEN)
+        );
+        // Toggling ACP on before Apply while only MCP is live must NEVER paint
+        // a green /acp URL.
+        assert_eq!(controls.status_detail(Endpoint::Acp, &mcp_live), ("ACP  Off".into(), MUTED));
         assert!(controls.toggle(Endpoint::Acp));
-        assert_eq!(
-            controls.status(Endpoint::Acp, "http://127.0.0.1:18767/mcp"),
-            "ACP  http://127.0.0.1:18767/acp"
-        );
+        let (acp_pending, acp_color) = controls.status_detail(Endpoint::Acp, &mcp_live);
+        assert_eq!(acp_pending, "ACP  Pending apply");
+        assert_eq!(acp_color, AMBER);
+        assert!(!acp_pending.contains("http"));
+
+        // Toggling MCP off before Apply while MCP is still live must NOT claim
+        // Off; it truthfully shows the live URL with (pending off) in AMBER.
+        assert!(!controls.toggle(Endpoint::Mcp));
+        let (mcp_stopping, mcp_color) = controls.status_detail(Endpoint::Mcp, &mcp_live);
+        assert_eq!(mcp_stopping, "MCP  http://127.0.0.1:18767/mcp (pending off)");
+        assert_eq!(mcp_color, AMBER);
+
+        // Once ACP and A2A are applied and live, both report their real URLs in GREEN.
         assert!(controls.toggle(Endpoint::A2a));
         assert_eq!(
-            controls.status(Endpoint::A2a, "http://127.0.0.1:18767/acp"),
-            "A2A  http://127.0.0.1:18767/a2a"
+            controls.status_detail(Endpoint::Acp, &acp_a2a_live),
+            ("ACP  http://127.0.0.1:18767/acp".into(), GREEN)
         );
-        assert!(!controls.status(Endpoint::A2a, "").contains("http"));
+        assert_eq!(
+            controls.status_detail(Endpoint::A2a, &acp_a2a_live),
+            ("A2A  http://127.0.0.1:18767/a2a".into(), GREEN)
+        );
+        assert!(!controls.status(Endpoint::A2a, &stopped).contains("http"));
     }
 
     #[test]
@@ -1194,7 +1298,8 @@ mod tests {
         let mut controls = ServeControls::load(&config());
         assert!(controls.toggle(Endpoint::Mcp));
         let area = Rect::new(60, 60, 420, 400);
-        let regions = controls.draw(&mut canvas, area, "http://127.0.0.1:18767/mcp");
+        let live = vec!["http://127.0.0.1:18767/mcp".to_owned()];
+        let regions = controls.draw(&mut canvas, area, &live);
         let names: Vec<Control> = regions.iter().map(|(c, _)| *c).collect();
         for endpoint in Endpoint::ALL {
             assert!(names.contains(&Control::Endpoint(endpoint)));

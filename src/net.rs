@@ -955,7 +955,21 @@ struct AcpSession {
     created: u128,
     last_used: u128,
     cancelled: bool,
-    active_turn: Option<Arc<AtomicBool>>,
+    active_turns: Vec<Arc<AtomicBool>>,
+}
+
+/// RAII guard guaranteeing an in-flight ACP turn's cancellation token is always
+/// unregistered from its session when the turn exits.
+struct AcpTurnGuard<'a> {
+    state: &'a ServerState,
+    session_id: String,
+    token: Arc<AtomicBool>,
+}
+
+impl Drop for AcpTurnGuard<'_> {
+    fn drop(&mut self) {
+        self.state.acp_finish_turn(&self.session_id, &self.token);
+    }
 }
 
 /// One bounded A2A task retained by this server instance.
@@ -1042,14 +1056,16 @@ impl ServerState {
             created: now,
             last_used: now,
             cancelled: false,
-            active_turn: None,
+            active_turns: Vec::new(),
         });
         id
     }
 
     /// Begin an in-flight ACP prompt turn on an existing session, returning its
-    /// live cancellation token. Returns `None` if the session does not exist
-    /// or has expired.
+    /// live cancellation token. Overlapping turns on the same session each
+    /// retain their own token so `session/cancel` cancels every in-flight turn
+    /// without clobbering earlier ones. Returns `None` if the session does not
+    /// exist or has expired.
     fn acp_begin_turn(&self, id: &str) -> Option<Arc<AtomicBool>> {
         let now = millis();
         let mut sessions = self.sessions.lock().unwrap();
@@ -1058,25 +1074,21 @@ impl ServerState {
         session.last_used = now;
         session.cancelled = false;
         let flag = Arc::new(AtomicBool::new(false));
-        session.active_turn = Some(flag.clone());
+        session.active_turns.push(flag.clone());
         Some(flag)
     }
 
-    /// Clear the active turn reference when a prompt finishes.
+    /// Clear one active turn reference when a prompt finishes.
     fn acp_finish_turn(&self, id: &str, token: &Arc<AtomicBool>) {
         let mut sessions = self.sessions.lock().unwrap();
         if let Some(session) = sessions.iter_mut().find(|session| session.id == id) {
-            if session
-                .active_turn
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(active, token))
-            {
-                session.active_turn = None;
-            }
+            session
+                .active_turns
+                .retain(|active| !Arc::ptr_eq(active, token));
         }
     }
 
-    /// Cancel a session and immediately signal any in-flight prompt turn.
+    /// Cancel a session and immediately signal every in-flight prompt turn.
     fn acp_cancel_session(&self, id: &str) -> bool {
         let now = millis();
         let mut sessions = self.sessions.lock().unwrap();
@@ -1084,7 +1096,7 @@ impl ServerState {
         if let Some(session) = sessions.iter_mut().find(|session| session.id == id) {
             session.cancelled = true;
             session.last_used = now;
-            if let Some(flag) = &session.active_turn {
+            for flag in &session.active_turns {
                 flag.store(true, Relaxed);
             }
             return true;
@@ -1142,7 +1154,10 @@ impl ServerState {
             .map(|t| t.context_id.clone())
     }
 
-    /// Complete, fail, or cancel a tracked A2A task and return its wire view.
+    /// Complete, fail, or cancel a tracked A2A task and return its authoritative
+    /// wire view. Enforces terminal-state immutability inside `self.tasks.lock()`
+    /// so a concurrent `tasks/cancel` can never be overwritten to `completed` or
+    /// `failed` (nor receive post-cancel artifacts).
     fn a2a_finish_task(
         &self,
         id: &str,
@@ -1152,6 +1167,25 @@ impl ServerState {
     ) -> Option<V> {
         let mut tasks = self.tasks.lock().unwrap();
         let task = tasks.iter_mut().find(|t| t.id == id)?;
+        if task.state == "canceled" || task.cancel.load(Relaxed) {
+            if task.state != "canceled" {
+                task.state = "canceled".to_owned();
+                let cancel_msg = json!({
+                    "kind": "message",
+                    "role": "agent",
+                    "messageId": random(),
+                    "taskId": task.id,
+                    "contextId": task.context_id,
+                    "parts": [{"kind": "text", "text": "Task canceled"}],
+                });
+                task.status_message = cancel_msg.clone();
+                task.history.push(cancel_msg);
+            }
+            return Some(task.to_json(None));
+        }
+        if matches!(task.state.as_str(), "completed" | "failed") {
+            return Some(task.to_json(None));
+        }
         task.state = state.to_owned();
         let agent_msg = json!({
             "kind": "message",
@@ -1194,7 +1228,7 @@ impl ServerState {
         }
         task.cancel.store(true, Relaxed);
         task.state = "canceled".to_owned();
-        task.status_message = json!({
+        let cancel_msg = json!({
             "kind": "message",
             "role": "agent",
             "messageId": random(),
@@ -1202,6 +1236,8 @@ impl ServerState {
             "contextId": task.context_id,
             "parts": [{"kind": "text", "text": "Task canceled"}],
         });
+        task.status_message = cancel_msg.clone();
+        task.history.push(cancel_msg);
         Ok(task.to_json(None))
     }
 }
@@ -1630,8 +1666,13 @@ fn acp_prompt(a: &dyn App, state: &ServerState, p: &V) -> Result<V, (i64, String
             format!("Unknown session {session}. Open one with session/new first"),
         ));
     };
+    let _turn_guard = AcpTurnGuard {
+        state,
+        session_id: session.clone(),
+        token: turn_cancel.clone(),
+    };
     let run = interop_run(a, &goal, &context.join("\n"), image.as_deref(), &turn_cancel);
-    state.acp_finish_turn(&session, &turn_cancel);
+    drop(_turn_guard);
     if turn_cancel.load(Relaxed) {
         return Ok(json!({
             "content": [],
@@ -1894,29 +1935,31 @@ fn a2a_message_send(a: &dyn App, state: &ServerState, p: &V) -> Result<V, (i64, 
     );
     match interop_run(a, &parsed.goal, &parsed.context, parsed.image.as_deref(), &cancel) {
         Ok(answer) => {
-            if cancel.load(Relaxed) {
-                let task = state
-                    .a2a_finish_task(&task_id, "canceled", "Task canceled", None)
-                    .unwrap_or_else(|| json!({"kind":"task","id":task_id,"contextId":parsed.context_id,"status":{"state":"canceled"},"artifacts":[]}));
-                return Ok(task);
-            }
             let artifact = json!({
                 "artifactId": random(),
                 "parts": [{"kind": "text", "text": answer}],
             });
             let task = state
                 .a2a_finish_task(&task_id, "completed", &answer, Some(artifact))
-                .unwrap_or_else(|| json!({"kind":"task","id":task_id,"contextId":parsed.context_id,"status":{"state":"completed"},"artifacts":[]}));
+                .unwrap_or_else(|| {
+                    let final_state = if cancel.load(Relaxed) {
+                        "canceled"
+                    } else {
+                        "completed"
+                    };
+                    json!({"kind":"task","id":task_id,"contextId":parsed.context_id,"status":{"state":final_state},"artifacts":[]})
+                });
             Ok(task)
         }
         Err((code, message)) => {
-            if cancel.load(Relaxed) {
-                let task = state
-                    .a2a_finish_task(&task_id, "canceled", "Task canceled", None)
-                    .unwrap_or_else(|| json!({"kind":"task","id":task_id,"contextId":parsed.context_id,"status":{"state":"canceled"},"artifacts":[]}));
-                return Ok(task);
+            let finalized = state.a2a_finish_task(&task_id, "failed", &message, None);
+            if let Some(task) = finalized {
+                if task["status"]["state"] == "canceled" {
+                    return Ok(task);
+                }
+            } else if cancel.load(Relaxed) {
+                return Ok(json!({"kind":"task","id":task_id,"contextId":parsed.context_id,"status":{"state":"canceled"},"artifacts":[]}));
             }
-            let _ = state.a2a_finish_task(&task_id, "failed", &message, None);
             Err((code, message))
         }
     }
@@ -2349,64 +2392,22 @@ fn serve(
                 write!(s, "data: {working_evt}\n\n").s()?;
                 let _ = s.flush();
                 match interop_run(a, &parsed.goal, &parsed.context, parsed.image.as_deref(), &cancel) {
-                    Ok(answer) if !cancel.load(Relaxed) => {
+                    Ok(answer) => {
                         let artifact = json!({
                             "artifactId": random(),
                             "parts": [{"kind": "text", "text": answer}],
                         });
-                        let _ = state.a2a_finish_task(&task_id, "completed", &answer, Some(artifact.clone()));
-                        let art_evt = json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "kind": "artifact-update",
-                                "taskId": task_id,
-                                "contextId": parsed.context_id,
-                                "artifact": artifact,
-                            }
-                        });
-                        write!(s, "data: {art_evt}\n\n").s()?;
-                        let done_evt = json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "kind": "status-update",
-                                "taskId": task_id,
-                                "contextId": parsed.context_id,
-                                "status": {
-                                    "state": "completed",
-                                    "message": {
-                                        "kind": "message",
-                                        "role": "agent",
-                                        "messageId": random(),
-                                        "taskId": task_id,
-                                        "contextId": parsed.context_id,
-                                        "parts": [{"kind": "text", "text": answer}],
-                                    }
-                                },
-                                "final": true,
-                            }
-                        });
-                        write!(s, "data: {done_evt}\n\n").s()?;
-                    }
-                    Ok(_) => {
-                        let _ = state.a2a_finish_task(&task_id, "canceled", "Task canceled", None);
-                        let cancel_evt = json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "kind": "status-update",
-                                "taskId": task_id,
-                                "contextId": parsed.context_id,
-                                "status": {"state": "canceled"},
-                                "final": true,
-                            }
-                        });
-                        write!(s, "data: {cancel_evt}\n\n").s()?;
-                    }
-                    Err((code, message)) => {
-                        if cancel.load(Relaxed) {
-                            let _ = state.a2a_finish_task(&task_id, "canceled", "Task canceled", None);
+                        let finalized = state.a2a_finish_task(
+                            &task_id,
+                            "completed",
+                            &answer,
+                            Some(artifact.clone()),
+                        );
+                        let was_canceled = finalized
+                            .as_ref()
+                            .is_some_and(|t| t["status"]["state"] == "canceled")
+                            || cancel.load(Relaxed);
+                        if was_canceled {
                             let cancel_evt = json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
@@ -2420,7 +2421,61 @@ fn serve(
                             });
                             write!(s, "data: {cancel_evt}\n\n").s()?;
                         } else {
-                            let _ = state.a2a_finish_task(&task_id, "failed", &message, None);
+                            let art_evt = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "kind": "artifact-update",
+                                    "taskId": task_id,
+                                    "contextId": parsed.context_id,
+                                    "artifact": artifact,
+                                }
+                            });
+                            write!(s, "data: {art_evt}\n\n").s()?;
+                            let done_evt = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "kind": "status-update",
+                                    "taskId": task_id,
+                                    "contextId": parsed.context_id,
+                                    "status": {
+                                        "state": "completed",
+                                        "message": {
+                                            "kind": "message",
+                                            "role": "agent",
+                                            "messageId": random(),
+                                            "taskId": task_id,
+                                            "contextId": parsed.context_id,
+                                            "parts": [{"kind": "text", "text": answer}],
+                                        }
+                                    },
+                                    "final": true,
+                                }
+                            });
+                            write!(s, "data: {done_evt}\n\n").s()?;
+                        }
+                    }
+                    Err((code, message)) => {
+                        let finalized = state.a2a_finish_task(&task_id, "failed", &message, None);
+                        let was_canceled = finalized
+                            .as_ref()
+                            .is_some_and(|t| t["status"]["state"] == "canceled")
+                            || cancel.load(Relaxed);
+                        if was_canceled {
+                            let cancel_evt = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "kind": "status-update",
+                                    "taskId": task_id,
+                                    "contextId": parsed.context_id,
+                                    "status": {"state": "canceled"},
+                                    "final": true,
+                                }
+                            });
+                            write!(s, "data: {cancel_evt}\n\n").s()?;
+                        } else {
                             let err_evt = json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
@@ -3824,5 +3879,68 @@ mod checks {
         );
         drop(server);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a2a_finish_task_never_overwrites_canceled_terminal_state() {
+        let state = ServerState::default();
+        let task_id = "task-toctou".to_owned();
+        let cancel_flag = state.a2a_insert_working(
+            task_id.clone(),
+            "ctx-1".to_owned(),
+            json!({"kind":"message","role":"user","messageId":"m1","parts":[{"kind":"text","text":"work"}]}),
+        );
+        assert!(!cancel_flag.load(Relaxed));
+
+        // Simulate tasks/cancel racing right before a2a_finish_task acquires the lock.
+        let canceled = state.a2a_cancel_task(&task_id).expect("cancel working task");
+        assert_eq!(canceled["status"]["state"], "canceled");
+        assert!(cancel_flag.load(Relaxed));
+
+        // Even if the worker finishes with an answer + artifact or an error right
+        // afterwards, terminal-state immutability inside the lock must keep the
+        // task strictly `canceled` with zero artifacts.
+        let after_complete = state
+            .a2a_finish_task(
+                &task_id,
+                "completed",
+                "late answer",
+                Some(json!({"artifactId":"a1","parts":[{"kind":"text","text":"late answer"}]})),
+            )
+            .expect("task retained");
+        assert_eq!(after_complete["status"]["state"], "canceled");
+        assert_eq!(after_complete["artifacts"].as_array().unwrap().len(), 0);
+
+        let after_fail = state
+            .a2a_finish_task(&task_id, "failed", "late error", None)
+            .expect("task retained");
+        assert_eq!(after_fail["status"]["state"], "canceled");
+
+        let fetched = state.a2a_get_task(&task_id, None).expect("get task");
+        assert_eq!(fetched["status"]["state"], "canceled");
+        assert_eq!(fetched["artifacts"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn acp_concurrent_turns_all_cancel_without_clobbering() {
+        let state = ServerState::default();
+        let sid = state.acp_open_session();
+        let turn1 = state.acp_begin_turn(&sid).expect("turn 1 starts");
+        let turn2 = state.acp_begin_turn(&sid).expect("turn 2 overlaps turn 1");
+        assert!(!turn1.load(Relaxed));
+        assert!(!turn2.load(Relaxed));
+
+        assert!(state.acp_cancel_session(&sid));
+        assert!(turn1.load(Relaxed), "first overlapping turn must not be clobbered");
+        assert!(turn2.load(Relaxed), "second overlapping turn must also cancel");
+
+        state.acp_finish_turn(&sid, &turn1);
+        state.acp_finish_turn(&sid, &turn2);
+        // Subsequent turn starts fresh and can still be cancelled independently.
+        let turn3 = state.acp_begin_turn(&sid).expect("turn 3 starts");
+        assert!(!turn3.load(Relaxed));
+        assert!(state.acp_cancel_session(&sid));
+        assert!(turn3.load(Relaxed));
+        state.acp_finish_turn(&sid, &turn3);
     }
 }
