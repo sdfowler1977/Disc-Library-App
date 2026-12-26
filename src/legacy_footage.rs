@@ -999,9 +999,9 @@ pub(crate) fn matroska_video_packets(path: &Path) -> Result<MatroskaVideoPackets
         let ns = ticks * scale as f64;
         (ns.is_finite() && ns >= 0.0 && ns <= i128::MAX as f64).then_some(ns.round() as i128)
     });
-    let duration_ns = known_end
-        .or(segment_end)
-        .and_then(|end| u64::try_from(end - origin).ok());
+    let rel_known = known_end.and_then(|end| u64::try_from(end - origin).ok());
+    let rel_segment = segment_end.and_then(|end| u64::try_from(end - origin).ok());
+    let duration_ns = rel_known.into_iter().chain(rel_segment).max();
     Ok(MatroskaVideoPackets {
         codec: track.codec.clone(),
         config: track.private.clone(),
@@ -1182,15 +1182,45 @@ fn mkv_aac_format(config: [u8; 2]) -> Result<(u32, u16), String> {
 fn mkv_avc_colour(
     decoder: &crate::media_pipeline::h264::BaselineH264Decoder,
     colour: MatroskaColour,
+    width: usize,
     height: usize,
 ) -> (u16, bool) {
-    let matrix = decoder.vui_matrix_coefficients().map(u16::from)
+    let primaries = decoder
+        .vui_primaries()
+        .map(u16::from)
+        .filter(|&code| code != 2)
+        .or_else(|| {
+            colour
+                .primaries
+                .and_then(|code| u16::try_from(code).ok())
+                .filter(|&code| code != 2)
+        });
+    let matrix = decoder
+        .vui_matrix_coefficients()
+        .map(u16::from)
         .filter(|&matrix| matrix != 2)
-        .or_else(|| colour.matrix.and_then(|matrix| u16::try_from(matrix).ok())
-            .filter(|&matrix| matrix != 2))
-        .unwrap_or(if height >= 720 { 1 } else { 6 });
-    let full_range = decoder.vui_full_range()
-        .or_else(|| match colour.range { Some(1) => Some(false), Some(2) => Some(true), _ => None })
+        .or_else(|| {
+            colour
+                .matrix
+                .and_then(|matrix| u16::try_from(matrix).ok())
+                .filter(|&matrix| matrix != 2)
+        })
+        .unwrap_or_else(|| {
+            if primaries == Some(9) {
+                9
+            } else if width >= 1280 || height >= 720 {
+                1
+            } else {
+                6
+            }
+        });
+    let full_range = decoder
+        .vui_full_range()
+        .or_else(|| match colour.range {
+            Some(1) => Some(false),
+            Some(2) => Some(true),
+            _ => None,
+        })
         .unwrap_or(false);
     (matrix, full_range)
 }
@@ -1229,7 +1259,7 @@ fn append_mkv_block(
                     return Err("Matroska picture dimensions change".into());
                 }
                 *shape = Some(dimensions);
-                let (matrix, full_range) = mkv_avc_colour(decoder, colour, frame.height);
+                let (matrix, full_range) = mkv_avc_colour(decoder, colour, frame.width, frame.height);
                 frames.push(crate::media_pipeline::color::yuv420p_matrix_to_rgb24(
                     &frame.y,
                     &frame.u,

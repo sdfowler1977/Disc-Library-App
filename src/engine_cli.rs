@@ -193,7 +193,7 @@ fn validate_disc_identify_input(input: &Value) -> R<(Option<PathBuf>, String)> {
 /// A machine with no optical drive, a non-optical path, an unreadable medium,
 /// or a zero-sector session reports a non-sound condition and fails honestly.
 pub fn drive_health_operation(input: &Value) -> R<Value> {
-    crate::dazzle_drive_widgets::validate_declarations()?;
+    crate::drive_widgets::validate_declarations()?;
     let params = validate_drive_health_input(input)?;
     let report_path = params.report_path;
     match &params.path {
@@ -413,7 +413,7 @@ pub fn disc_identify_operation(input: &Value) -> R<Value> {
 
 /// Measures one regular file as a drive read session and reports the drive health.
 fn drive_health_of_file(path: &Path) -> R<(Value, u64, Option<String>)> {
-    let mut surface = crate::dazzle_drive_widgets::DriveHealthSurface::new();
+    let mut surface = crate::drive_widgets::DriveHealthSurface::new();
     surface.run("clear", None)?;
     let (sectors, size) = scan_as_read_session(&mut surface, path)?;
     let fault = if sectors == 0 {
@@ -446,7 +446,7 @@ fn drive_health_scan_optical(root: &Path, attempts: u64) -> R<crate::drive_healt
 
 /// The measurement of one drive as a JSON document.
 fn scan_document(scan: &crate::drive_health::DriveScan) -> R<Value> {
-    let mut surface = crate::dazzle_drive_widgets::DriveHealthSurface::from_scan(scan);
+    let mut surface = crate::drive_widgets::DriveHealthSurface::from_scan(scan);
     let mut document = health_document(&mut surface)?;
     if let Some(object) = document.as_object_mut() {
         object.insert("name".into(), json!(scan.device.name));
@@ -472,7 +472,7 @@ fn scan_document(scan: &crate::drive_health::DriveScan) -> R<Value> {
 /// The document carries both the engine's raw figures and the drive widget
 /// view models derived from the same session, so the CLI, the RPC server and
 /// the GUI show the widget's own lines rather than restating a number.
-fn health_document(surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface) -> R<Value> {
+fn health_document(surface: &mut crate::drive_widgets::DriveHealthSurface) -> R<Value> {
     let report = surface.run("report", None)?;
     let status = surface.condition();
     let retry_rows = surface.retry_rows();
@@ -488,7 +488,7 @@ fn health_document(surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface
     let heatmap = health.region_heatmap();
     let gaps = health.splice_gap_audit();
     let advice = health.care_advice();
-    let declared = crate::dazzle_drive_widgets::declared_commands(surface.declaration());
+    let declared = crate::drive_widgets::declared_commands(surface.declaration());
     let mut widget_lines = status.lines();
     widget_lines.extend(rate_lines.iter().cloned());
     for row in &gap_rows {
@@ -575,8 +575,8 @@ fn health_document(surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface
         "report": report,
         "widget": {
             "id": surface.declaration().id,
-            "file": crate::dazzle_drive_widgets::DRIVE_HEALTH_WIDGET_FILE,
-            "contract": crate::dazzle_drive_widgets::DRIVE_HEALTH_DATA_CONTRACT,
+            "file": crate::drive_widgets::DRIVE_HEALTH_WIDGET_FILE,
+            "contract": crate::drive_widgets::DRIVE_HEALTH_DATA_CONTRACT,
             "commands": declared.iter().map(|(node, command)| json!({
                 "node": node,
                 "command": command,
@@ -625,7 +625,7 @@ fn health_document(surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface
 /// Read one file as a drive read session: every sector is one first-pass
 /// read and every group of sectors is one measured read window.
 fn scan_as_read_session(
-    surface: &mut crate::dazzle_drive_widgets::DriveHealthSurface,
+    surface: &mut crate::drive_widgets::DriveHealthSurface,
     path: &Path,
 ) -> R<(u64, u64)> {
     let mut file =
@@ -721,7 +721,7 @@ fn care_area_name(area: CareArea) -> &'static str {
 /// copy back and digests it, and answers with the receipt of the delivery.
 /// The file name defaults to the name of the source file.
 pub fn verify_delivery(a: &[String]) -> R<String> {
-    crate::dazzle_drive_widgets::validate_declarations()?;
+    crate::drive_widgets::validate_declarations()?;
     let usage = "usage: --verify-delivery SOURCE DESTINATION [FILE-NAME]";
     if a.len() > 3 {
         return Err(usage.into());
@@ -741,14 +741,14 @@ pub fn verify_delivery(a: &[String]) -> R<String> {
     // backoff and reserve, exactly as they do for --deliver-network.
     let resolved = operation_input("network_delivery", r#"{"action":"deliver"}"#, false)?;
     let options = delivery_options(&resolved)?;
-    let mut surface = crate::dazzle_drive_widgets::NetworkDeliverySurface::new();
+    let mut surface = crate::drive_widgets::NetworkDeliverySurface::new();
     let recover = json!({ "destination": destination.display().to_string() }).to_string();
     surface.run("recover", Some(&recover))?;
     let receipt = surface.deliver(source, destination, &file_name, Some(options))?;
     let rows = surface.delivery_rows();
     let recoveries = surface.recovery_rows();
     let geometry = surface.geometry()?;
-    let declared = crate::dazzle_drive_widgets::declared_commands(surface.declaration());
+    let declared = crate::drive_widgets::declared_commands(surface.declaration());
     let mut lines = surface.status_lines();
     for row in &rows {
         lines.extend(row.lines());
@@ -759,8 +759,8 @@ pub fn verify_delivery(a: &[String]) -> R<String> {
     let mut document = delivery_receipt_json(&receipt);
     document["widget"] = json!({
         "id": surface.declaration().id,
-        "file": crate::dazzle_drive_widgets::NETWORK_DELIVERY_WIDGET_FILE,
-        "contract": crate::dazzle_drive_widgets::NETWORK_DELIVERY_DATA_CONTRACT,
+        "file": crate::drive_widgets::NETWORK_DELIVERY_WIDGET_FILE,
+        "contract": crate::drive_widgets::NETWORK_DELIVERY_DATA_CONTRACT,
         "commands": declared.iter().map(|(node, command)| json!({
             "node": node,
             "command": command,
@@ -992,6 +992,13 @@ pub fn memory_budget_json(status: &crate::memory_budget::BudgetStatus) -> Value 
             crate::memory_budget::CeilingSource::Configured => "configured",
         },
         "ceiling_bytes": status.ceiling.bytes(),
+        "mode_clamped": !status.mode.is_yolo()
+            && status.measured_system_total != 0
+            && match status.ceiling {
+                crate::memory_budget::Ceiling::Bytes(bytes) => bytes > status.system_ceiling,
+                crate::memory_budget::Ceiling::Uncapped => true,
+                crate::memory_budget::Ceiling::Auto => false,
+            },
         "reserve_bytes": status.reserve,
         "effective_reserve_bytes": status.effective_reserve,
         "system_ceiling": status.system_ceiling,
@@ -2008,9 +2015,9 @@ pub(crate) fn effective_memory_budget_policy() -> R<crate::memory_budget::Budget
         }
     };
     if use_shared {
-        Ok(crate::memory_budget::shared_policy())
+        Ok(crate::memory_budget::shared_config().to_policy(crate::memory_budget::measure_cached()))
     } else {
-        Ok(parsed.to_config().to_policy(crate::memory_budget::measure()))
+        Ok(parsed.to_config().to_policy(crate::memory_budget::measure_cached()))
     }
 }
 
@@ -2219,6 +2226,13 @@ pub fn memory_budget_policy_json(policy: &crate::memory_budget::BudgetPolicy) ->
         "mode": policy.mode.label(),
         "ceiling": policy.ceiling.label(),
         "ceiling_bytes": policy.ceiling.bytes(),
+        "mode_clamped": !policy.mode.is_yolo()
+            && policy.capacity.system_total != 0
+            && match policy.ceiling {
+                crate::memory_budget::Ceiling::Bytes(bytes) => bytes > policy.system_ceiling(),
+                crate::memory_budget::Ceiling::Uncapped => true,
+                crate::memory_budget::Ceiling::Auto => false,
+            },
         "ceiling_source": match policy.ceiling_source() {
             crate::memory_budget::CeilingSource::Auto => "auto",
             crate::memory_budget::CeilingSource::Configured => "configured",
@@ -2664,7 +2678,7 @@ pub fn batch_queue_status(a: &[String]) -> R<String> {
         Some(path) => PathBuf::from(path),
         None => crate::batch_queue::BatchQueue::default_path(),
     };
-    let surface = crate::dazzle_queue_widgets::BatchQueueSurface::bind(
+    let surface = crate::queue_widgets::BatchQueueSurface::bind(
         crate::batch_queue::BatchQueue::open(&path)?);
     let queue = surface.queue();
     let counts = queue.counts();
@@ -2707,7 +2721,7 @@ pub fn batch_queue_status(a: &[String]) -> R<String> {
 
 /// The answer of one item of the batch queue.
 fn item_json(item: &crate::batch_queue::Item) -> Value {
-    let row = crate::dazzle_queue_widgets::queue_row(item);
+    let row = crate::queue_widgets::queue_row(item);
     let origin = match &item.origin {
         crate::batch_queue::Origin::Disc { drive, volume } => json!({
             "kind": "disc",
@@ -2772,7 +2786,7 @@ pub fn scene_qc_summary(a: &[String]) -> R<String> {
         "size": [facts.width, facts.height],
         "frames": facts.frames,
         "receipt": receipt,
-        "flags": crate::dazzle_queue_widgets::qc_flags(&facts).into_iter().map(|flag| json!({
+        "flags": crate::queue_widgets::qc_flags(&facts).into_iter().map(|flag| json!({
             "defect": flag.defect, "receipt": flag.receipt,
             "first": flag.run.map(|run| run.first), "frames": flag.run.map(|run| run.frames),
         })).collect::<Vec<_>>(),
@@ -4866,12 +4880,14 @@ pub fn help() -> String {
          --playbook-list | --playbook-run NAME [--var KEY=VALUE]    List or execute capture playbooks\n\
          --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
+         --photo-slideshow FOLDER OUTPUT [--soundtrack FILE]       Make a photo movie\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
          --vhs-calibrate INPUT OUTPUT [options]                     Calibrate tape levels, border, and chroma\n\
          --vhs-restore INPUT OUTPUT [options]                       Restore interlaced tape video and audio\n\
          --legacy-intake FILE [FILE ...]                            Survey and demux legacy tape/disc files\n\
          --presets [PRESET_ID WIDTH HEIGHT [TARGET_HEIGHT]]         Catalog or plan restoration presets\n\
+         --guided digitize|record [--source PATH] [--directory DIR] [--duration-ms N] (Enter stops live recording)\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
     );
@@ -4917,6 +4933,15 @@ Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio
 }
 
 pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
+    if name == "photo_slideshow" {
+        return match args {
+            [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
+            [folder, output] => Ok(json!({"folder":folder, "output":output}).to_string()),
+            [folder, output, flag, track] if flag == "--soundtrack" =>
+                Ok(json!({"folder":folder, "output":output, "soundtrack":track}).to_string()),
+            _ => Err("Use --photo-slideshow FOLDER OUTPUT [--soundtrack FILE] or a JSON object".into()),
+        };
+    }
     // The drive, disc and crash recovery operations work on one path, so a
     // single path argument is taken as the path the operation works on.
     if matches!(name, "drive_health" | "disc_identify" | "crash_safe_recover") {
@@ -4942,6 +4967,9 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "memory_budget"
             | "output_projector"
             | "audio_track_splitter"
+            | "radio_hub"
+            | "podcast_hub"
+            | "audiobook_hub"
             | "restore_presets"
             | "recording_pause"
             | "color_scopes"
@@ -5368,7 +5396,7 @@ fn operation_defaults_inner(
         }
     }
     if name == "capture_studio_widgets" {
-        crate::dazzle_capture_studio_widgets::validate_persisted_document(&Value::Object(
+        crate::capture_studio_widgets::validate_persisted_document(&Value::Object(
             values.clone(),
         ))?;
     }
@@ -5432,8 +5460,11 @@ fn operation_defaults_inner(
     if name == "output_projector" {
         crate::output_projector::validate_persisted_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "photo_slideshow" {
+        crate::photo_slideshow::validate_options(&values)?;
+    }
     if name == "layout_scaling" {
-        crate::dazzle_scaling_widgets::validate_layout_scaling_input(
+        crate::scaling_widgets::validate_layout_scaling_input(
             &Value::Object(values.clone()),
             false,
         )?;
@@ -5607,11 +5638,15 @@ fn remote_recording_pause(
 }
 
 pub fn operation(name: &str, input: &str) -> R<Value> {
-    execute_operation(name, input, false)
+    execute_operation(name, input, false, None)
 }
 
 pub fn gui_operation(name: &str, input: &str) -> R<Value> {
-    execute_operation(name, input, true)
+    execute_operation(name, input, true, None)
+}
+
+pub fn gui_photo_slideshow(input: &str, progress: &crate::photo_slideshow::Progress) -> R<Value> {
+    execute_operation("photo_slideshow", input, true, Some(progress))
 }
 
 pub fn gui_disc_mastering(
@@ -5635,7 +5670,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route"
+        "audio_loudness" | "audio_mastering" | "audio_route" | "photo_slideshow"
     ) {
         reject_duplicate_json_keys(input)?;
     }
@@ -5648,6 +5683,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "library_catalog"
             | "output_projector"
             | "audio_track_splitter"
+            | "radio_hub"
+            | "podcast_hub"
+            | "audiobook_hub"
             | "restore_presets"
             | "recording_pause"
             | "color_scopes"
@@ -5663,7 +5701,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         validate_strict_operation_fields(name, &explicit)?;
     }
     if name == "layout_scaling" {
-        crate::dazzle_scaling_widgets::validate_explicit_layout_request(&Value::Object(
+        crate::scaling_widgets::validate_explicit_layout_request(&Value::Object(
             explicit.clone(),
         ))?;
     }
@@ -5724,7 +5762,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "color_scopes" | "disc_mastering") {
+    if gui && !matches!(name, "dvd_nav" | "color_scopes" | "disc_mastering" | "photo_slideshow") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -5822,6 +5860,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     }
     if let Some(prefix) = match name {
         "render_queue" => Some("render."),
+        "photo_slideshow" => Some("slideshow."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "audio_track_splitter" => Some("audio_track_splitter."),
@@ -6175,8 +6214,8 @@ pub(crate) fn gui_layout_target() -> R<crate::layout_scaling::GuiLayoutTarget> {
 fn live_layout_context(
     request: &Value,
     raw_input: &str,
-) -> R<(Value, Vec<crate::dazzle_scaling_widgets::LiveMonitor>)> {
-    use crate::dazzle_scaling_widgets::LiveMonitor;
+) -> R<(Value, Vec<crate::scaling_widgets::LiveMonitor>)> {
+    use crate::scaling_widgets::LiveMonitor;
     use crate::layout_scaling::{
         DisplayScale, DPI_BASELINE, MAX_DISPLAY_DPI, MAX_WINDOW_DIM, MIN_DISPLAY_DPI,
         MIN_WINDOW_HEIGHT, MIN_WINDOW_WIDTH,
@@ -6274,13 +6313,14 @@ fn live_layout_context(
     Ok((request.clone(), monitors))
 }
 
-fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
+fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::photo_slideshow::Progress>) -> R<Value> {
     use crate::*;
     let x = operation_input(name, input, gui)?;
     sync_memory_budget_settings()?;
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
         "render_queue" => render::operation(&x),
+        "photo_slideshow" => photo_slideshow::operation(&x, movie.unwrap_or(&Default::default())),
         "disc_mastering" => disc_mastering::operation(&x),
         "transport_srt" => stream::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
@@ -6301,13 +6341,13 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
-        "capture_studio_widgets" => dazzle_capture_studio_widgets::operation(&x),
+        "capture_studio_widgets" => capture_studio_widgets::operation(&x),
         "layout_scaling" => {
             let (resolved, monitors) = live_layout_context(&x, input)?;
             if monitors.is_empty() {
-                dazzle_scaling_widgets::operation(&resolved)
+                scaling_widgets::operation(&resolved)
             } else {
-                dazzle_scaling_widgets::operation_with_monitors(&resolved, &monitors)
+                scaling_widgets::operation_with_monitors(&resolved, &monitors)
             }
         }
         "drive_health" => drive_health_operation(&x),
@@ -6320,6 +6360,9 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
         }
+        "radio_hub" => crate::media_hub::radio_operation(&x),
+        "podcast_hub" => crate::media_hub::podcast_operation(&x),
+        "audiobook_hub" => crate::media_hub::audiobook_operation(&x),
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
@@ -6327,7 +6370,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }
         "codec_widgets" => {
-            crate::dazzle_codec_widgets::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
+            crate::codec_widgets::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }
         "streaming_outputs" => streaming_outputs_operation(&x),
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
@@ -7916,7 +7959,7 @@ fn persist_widget_state(
         .get("state")
         .ok_or_else(|| "the widget operation returned no state".to_owned())?;
     let wrapped = serde_json::json!({"state": state});
-    crate::dazzle_capture_studio_widgets::validate_persisted_document(&wrapped)?;
+    crate::capture_studio_widgets::validate_persisted_document(&wrapped)?;
     // If the widget operation explicitly executed a `mode_set` command,
     // propagate the new product mode to `capture.mode` in `studio.json` and
     // `adv.capture_mode` in `settings` so CLI, `--serve`, and GUI stay unified.
@@ -7964,8 +8007,8 @@ pub(crate) fn persist_capture_studio_result(result: &Value) -> R<()> {
 /// returning built-in defaults only when no override has been saved, and
 /// failing explicitly if saved state is corrupt.
 pub(crate) fn load_capture_studio_widgets() -> R<(
-    crate::dazzle_capture_studio_widgets::CaptureStudioState,
-    crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+    crate::capture_studio_widgets::CaptureStudioState,
+    crate::capture_studio_widgets::StreamDeckPadState,
 )> {
     use crate::settings_registry::Origin;
     let settings = runtime_settings()?;
@@ -7978,19 +8021,19 @@ pub(crate) fn load_capture_studio_widgets() -> R<(
     let document: Value = serde_json::from_str(raw)
         .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
     if origin == Origin::BuiltInDefault {
-        crate::dazzle_capture_studio_widgets::states_from_document(&document)
+        crate::capture_studio_widgets::states_from_document(&document)
     } else {
-        crate::dazzle_capture_studio_widgets::validate_persisted_document(&document)
+        crate::capture_studio_widgets::validate_persisted_document(&document)
             .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))
     }
 }
 
 /// Save Capture Studio and Macro Pad states from the GUI into `studio.json`.
 pub(crate) fn save_capture_studio_widgets(
-    studio: &crate::dazzle_capture_studio_widgets::CaptureStudioState,
-    pad: &crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+    studio: &crate::capture_studio_widgets::CaptureStudioState,
+    pad: &crate::capture_studio_widgets::StreamDeckPadState,
 ) -> R<()> {
-    use crate::dazzle_capture_studio_widgets::{CAPTURE_STUDIO_WIDGET, STREAM_DECK_PAD_WIDGET};
+    use crate::capture_studio_widgets::{CAPTURE_STUDIO_WIDGET, STREAM_DECK_PAD_WIDGET};
     let result = serde_json::json!({
         "state": {
             CAPTURE_STUDIO_WIDGET: studio.to_state(),

@@ -726,10 +726,11 @@ pub(super) fn write_bi_pred(
                 p1.offset,
             )
         };
-        let internal_shift = usize::from((14 - SAMPLE_DEPTH.with(|c| c.get())).max(2));
+        let depth = SAMPLE_DEPTH.with(|c| c.get());
+        let internal_shift = usize::from((14 - depth).max(2));
+        let bd_shift = usize::from(depth - 8);
         let shift = denom + internal_shift + 1;
-        let off_term = (o0 + o1 + 1)
-            << (denom + internal_shift + usize::from(SAMPLE_DEPTH.with(|c| c.get()) - 8));
+        let off_term = ((o0 << bd_shift) + (o1 << bd_shift) + 1) << (denom + internal_shift);
         for y in 0..bh {
             let row = &mut dst[(y0 + y) * stride + x0..(y0 + y) * stride + x0 + bw];
             for x in 0..bw {
@@ -1325,5 +1326,43 @@ pub(super) fn apply_sao_picture(
                 false,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::syntax::WeightParam;
+
+    #[test]
+    fn hevc_main10_weighted_bi_pred_matches_h265_rounding_without_offset_bias() {
+        set_sample_depth(10);
+        let mut wt = PredWeightTable::default();
+        wt.luma_log2_denom = 6;
+        wt.luma[0][0] = WeightParam {
+            weighted: true,
+            weight: 64,
+            offset: 0,
+        };
+        wt.luma[1][0] = WeightParam {
+            weighted: true,
+            weight: 64,
+            offset: 0,
+        };
+        // Internal 14-bit prediction for 10-bit sample 512 is 512 << 4 = 8192.
+        // With w0 = w1 = 64, denom = 6, o0 = o1 = 0, H.265 Eq (8-219) yields:
+        //   (8192*64 + 8192*64 + (1 << 10)) >> 11 = 512 (not 514).
+        let pred = [512i32 << 4; 4];
+        let mut dst = [0u16; 4];
+        write_bi_pred(&mut dst, 2, 0, 0, 2, 2, &pred, &pred, true, &wt, 0, 0, 0);
+        assert_eq!(dst, [512, 512, 512, 512]);
+
+        // With non-zero offsets o0 = 1, o1 = 3:
+        //   o0_scaled = 4, o1_scaled = 12, average offset = (4 + 12) / 2 = 8 -> 512 + 8 = 520.
+        wt.luma[0][0].offset = 1;
+        wt.luma[1][0].offset = 3;
+        write_bi_pred(&mut dst, 2, 0, 0, 2, 2, &pred, &pred, true, &wt, 0, 0, 0);
+        assert_eq!(dst, [520, 520, 520, 520]);
+        set_sample_depth(8);
     }
 }

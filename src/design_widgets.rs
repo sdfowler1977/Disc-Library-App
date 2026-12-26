@@ -300,7 +300,7 @@ impl Declaration {
 pub fn viewport() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(VIEWPORT_SOURCE, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
+        parse_runtime(VIEWPORT_SOURCE, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
             .unwrap_or_else(|error| {
                 panic!("the preview viewport declaration is unreadable: {error}")
             })
@@ -311,18 +311,44 @@ pub fn viewport() -> &'static Declaration {
 pub fn serve() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(SERVE_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+        parse_runtime(SERVE_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
             .unwrap_or_else(|error| panic!("the serve declaration is unreadable: {error}"))
     })
 }
 
-/// Read one declaration and check it against the catalog it claims.
+/// Read one declaration and check it against the catalog it claims,
+/// including its authoring `content_digest` bookkeeping hash.
 pub fn parse(
     source: &str,
     catalog: &[CatalogSlot],
     catalog_name: &str,
     surface_class: &str,
 ) -> Result<Declaration, String> {
+    let (declaration, object) =
+        parse_structural(source, catalog, catalog_name, surface_class)?;
+    check_digest(&object)?;
+    Ok(declaration)
+}
+
+/// Read one declaration for runtime surface construction without blocking
+/// production execution on a non-safety `content_digest` bookkeeping hash.
+pub fn parse_runtime(
+    source: &str,
+    catalog: &[CatalogSlot],
+    catalog_name: &str,
+    surface_class: &str,
+) -> Result<Declaration, String> {
+    let (declaration, _object) =
+        parse_structural(source, catalog, catalog_name, surface_class)?;
+    Ok(declaration)
+}
+
+fn parse_structural(
+    source: &str,
+    catalog: &[CatalogSlot],
+    catalog_name: &str,
+    surface_class: &str,
+) -> Result<(Declaration, Value), String> {
     let value: Value = serde_json::from_str(source)
         .map_err(|error| format!("the declaration is not JSON: {error}"))?;
     if !value.is_object() {
@@ -393,8 +419,7 @@ pub fn parse(
         labels,
     };
     check_bounds(&declaration)?;
-    check_digest(object)?;
-    Ok(declaration)
+    Ok((declaration, value))
 }
 
 /// Read the slots a declaration declares and compare them with the catalog.

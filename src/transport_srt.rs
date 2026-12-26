@@ -3561,7 +3561,13 @@ impl SocketLink {
                         Err(_) => self.discarded += 1,
                     }
                 }
-                Err(error) if wait_expired(&error) || error.kind() == ErrorKind::ConnectionRefused => {
+                Err(error)
+                    if wait_expired(&error)
+                        || matches!(
+                            error.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                        ) =>
+                {
                     if self.peer.is_some() {
                         action = self.handshake.on_timer(now_us());
                         if matches!(action, HandshakeAction::Wait) {
@@ -3629,7 +3635,13 @@ impl SocketLink {
                         Err(_) => self.discarded += 1,
                     }
                 }
-                Err(error) if wait_expired(&error) || error.kind() == ErrorKind::ConnectionRefused => {
+                Err(error)
+                    if wait_expired(&error)
+                        || matches!(
+                            error.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                        ) =>
+                {
                     action = self.handshake.on_timer(now_us());
                     if matches!(action, HandshakeAction::Wait) {
                         if let Some(bytes) = &pending {
@@ -3695,7 +3707,12 @@ impl SocketLink {
                         Err(_) => self.discarded += 1,
                     }
                 }
-                Err(error) if wait_expired(&error) => {}
+                Err(error)
+                    if wait_expired(&error)
+                        || matches!(
+                            error.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                        ) => {}
                 Err(error) => return Err(format!("read from the socket: {error}")),
             }
         }

@@ -352,9 +352,21 @@ impl Frame {
             Vec::with_capacity(self.red.len()),
             Vec::with_capacity(self.red.len()),
         );
+        let weights = self.weights();
         for i in 0..self.red.len() {
-            let [r, g, b] =
-                [self.red[i], self.green[i], self.blue[i]].map(|v| display_nits(unit(v), transfer));
+            let [r, g, b] = if transfer == 18 {
+                // ITU-R BT.2100 Table 5: HLG OOTF scales scene-linear RGB by
+                // scene luminance Y_s^(gamma - 1) so saturated hues stay stable.
+                let scene = [self.red[i], self.green[i], self.blue[i]]
+                    .map(|v| hlg_oetf_inv(unit(v)));
+                let ys = (weights[0] * scene[0] + weights[1] * scene[1] + weights[2] * scene[2])
+                    .max(0.0);
+                let ootf = if ys > 0.0 { 1000.0 * ys.powf(0.2) } else { 0.0 };
+                scene.map(|v| v * ootf)
+            } else {
+                [self.red[i], self.green[i], self.blue[i]]
+                    .map(|v| display_nits(unit(v), transfer))
+            };
             let display = if self.primaries == Some(9) {
                 [
                     1.66049 * r - 0.58764 * g - 0.07285 * b,
@@ -484,24 +496,27 @@ impl Frame {
     }
 }
 
+fn hlg_oetf_inv(signal: f64) -> f64 {
+    let e = signal.clamp(0.0, 1.0);
+    if e <= 0.5 {
+        e * e / 3.0
+    } else {
+        (((e - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0
+    }
+}
+
 /// PQ absolute display luminance, or HLG on a 1000 cd/m² reference display.
 fn display_nits(signal: f64, transfer: u16) -> f64 {
     let e = signal.clamp(0.0, 1.0);
     match transfer {
         16 => {
             let p = e.powf(32.0 / 2523.0);
+            let denom = (2413.0 / 128.0 - 2392.0 / 128.0 * p).max(1e-12);
             10000.0
-                * ((p - 3424.0 / 4096.0).max(0.0) / (2413.0 / 128.0 - 2392.0 / 128.0 * p))
+                * ((p - 3424.0 / 4096.0).max(0.0) / denom)
                     .powf(16384.0 / 2610.0)
         }
-        18 => {
-            let linear = if e <= 0.5 {
-                e * e / 3.0
-            } else {
-                (((e - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0
-            };
-            1000.0 * linear.powf(1.2)
-        }
+        18 => 1000.0 * hlg_oetf_inv(e).powf(1.2),
         _ => 100.0 * e.powf(2.4),
     }
 }

@@ -30,6 +30,7 @@ pub(crate) struct SignalPicture {
     pub u: Vec<u16>,
     pub v: Vec<u16>,
     pub depth: u8,
+    #[allow(dead_code)]
     pub color: (Option<u16>, Option<u16>, Option<u16>, Option<bool>),
 }
 

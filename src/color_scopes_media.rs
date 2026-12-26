@@ -2141,6 +2141,9 @@ pub(super) fn decode_jpeg(path: &Path, bytes: &[u8]) -> R<Frame> {
                                         .as_ref()
                                         .ok_or("Missing JPEG DC Huffman table")?;
                                     let s = reader.decode_huff(dc_t)?;
+                                    if s > 11 {
+                                        return Err("Invalid JPEG DC category".into());
+                                    }
                                     let diff = reader.receive_extend(s)?;
                                     prev_dc[c_idx] += diff;
                                     block[0] = prev_dc[c_idx] << al;
@@ -2174,6 +2177,9 @@ pub(super) fn decode_jpeg(path: &Path, bytes: &[u8]) -> R<Frame> {
                                         k += r;
                                         if k > se {
                                             return Err("JPEG progressive AC run exceeds band".into());
+                                        }
+                                        if s > 10 {
+                                            return Err("Invalid JPEG AC category".into());
                                         }
                                         block[JPEG_ZIGZAG[k]] = reader.receive_extend(s)? << al;
                                         k += 1;
@@ -2234,6 +2240,9 @@ pub(super) fn decode_jpeg(path: &Path, bytes: &[u8]) -> R<Frame> {
                                                 .as_ref()
                                                 .ok_or("Missing JPEG DC Huffman table")?;
                                             let s = reader.decode_huff(dc_t)?;
+                                            if s > 11 {
+                                                return Err("Invalid JPEG DC category".into());
+                                            }
                                             let diff = reader.receive_extend(s)?;
                                             prev_dc[c_idx] += diff;
                                             block[0] = prev_dc[c_idx] << al;
@@ -2764,22 +2773,33 @@ fn glyph_5x7(ch: char) -> Option<[u8; 7]> {
         'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
         'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
         'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
         'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
         'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
         'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
         'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
         'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
         'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
         'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
         'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
         'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
         'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
         'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
         '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
         '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
         '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
         '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x0E, 0x10, 0x10, 0x1E, 0x11, 0x11, 0x0E],
         '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x01, 0x0E],
         _ => return None,
     })
 }
@@ -2810,6 +2830,7 @@ fn render_plane_density_into(
     highlight_excursions: bool,
 ) -> R<()> {
     let cells = plot.w * plot.h;
+    let _density_lease = reserve_budget((cells as u64).saturating_mul(4))?;
     let mut density = try_zeroed_vec(cells, 0u32, "scope trace density")?;
 
     for sy in 0..src_h {
@@ -2947,23 +2968,37 @@ fn draw_waveform_panel(
     canvas.fill_rect(tile, PANEL_BG);
     canvas.stroke_rect(tile, BORDER_COLOR);
     canvas.draw_text(tile.x + 12, tile.y + 8, "LUMA WAVEFORM", LABEL_COLOR);
-    if let Some(transfer @ (16 | 18)) = frame.transfer {
-        canvas.draw_text(tile.x + 12, tile.y + 22, &format!("{:.0}", super::display_nits(1.0, transfer)), LABEL_COLOR);
-        canvas.draw_text(tile.x + 12, tile.y + tile.h / 2, &format!("{:.0}", super::display_nits(0.5, transfer)), LABEL_COLOR);
-        canvas.draw_text(tile.x + 20, tile.y + tile.h - 18, "0", LABEL_COLOR);
-        canvas.draw_text(tile.x + tile.w.saturating_sub(42), tile.y + 8, "NITS", LABEL_COLOR);
-    } else {
-        canvas.draw_text(tile.x + 8, tile.y + 22, "100", LABEL_COLOR);
-        canvas.draw_text(tile.x + 14, tile.y + tile.h / 2, "50", LABEL_COLOR);
-        canvas.draw_text(tile.x + 20, tile.y + tile.h - 18, "0", LABEL_COLOR);
-    }
-
     let plot = ScopeRect {
         x: tile.x + 34,
         y: tile.y + 22,
         w: tile.w.saturating_sub(46).max(16),
         h: tile.h.saturating_sub(34).max(16),
     };
+    if let Some(transfer @ (16 | 18)) = frame.transfer {
+        let format_nits = |nits: f64| -> String {
+            let rounded = nits.round() as u64;
+            if rounded >= 1000 && rounded % 1000 == 0 {
+                format!("{}K", rounded / 1000)
+            } else {
+                format!("{rounded}")
+            }
+        };
+        let high = format_nits(super::display_nits(1.0, transfer));
+        let mid = format_nits(super::display_nits(0.5, transfer));
+        let draw_right = |canvas: &mut ScopeCanvas, y: usize, label: &str| {
+            let width = label.len().saturating_mul(6).saturating_sub(1);
+            let x = plot.x.saturating_sub(4 + width).max(tile.x + 4);
+            canvas.draw_text(x, y, label, LABEL_COLOR);
+        };
+        draw_right(canvas, tile.y + 22, &high);
+        draw_right(canvas, tile.y + tile.h / 2, &mid);
+        draw_right(canvas, tile.y + tile.h - 18, "0");
+        canvas.draw_text(tile.x + tile.w.saturating_sub(34), tile.y + 8, "NITS", LABEL_COLOR);
+    } else {
+        canvas.draw_text(tile.x + 8, tile.y + 22, "100", LABEL_COLOR);
+        canvas.draw_text(tile.x + 14, tile.y + tile.h / 2, "50", LABEL_COLOR);
+        canvas.draw_text(tile.x + 20, tile.y + tile.h - 18, "0", LABEL_COLOR);
+    }
     canvas.stroke_rect(plot, GRID_COLOR);
     draw_vertical_scale_graticule(canvas, plot);
     let luma = frame.luma();
@@ -3060,6 +3095,7 @@ fn draw_vectorscope_panel(
         );
     }
 
+    let _density_lease = reserve_budget(((side * side) as u64).saturating_mul(4))?;
     let mut density = try_zeroed_vec(side * side, 0u32, "vectorscope plot density")?;
 
     // Map measured vectorscope grid cells onto the canvas so vectorscope_cells is directly rendered.

@@ -3621,8 +3621,15 @@ impl HvccStreamDecoder {
 }
 
 fn signal_to_legacy(frame: SignalPicture) -> DecodedHevcFrame {
-    let maximum = (1u32 << frame.depth) - 1;
-    let to_byte = |v: u16| ((u32::from(v) * 255 + maximum / 2) / maximum).min(255) as u8;
+    let shift = frame.depth.saturating_sub(8);
+    let to_byte = |v: u16| -> u8 {
+        if shift == 0 {
+            v.min(255) as u8
+        } else {
+            let round = 1u32 << (shift - 1);
+            ((u32::from(v) + round) >> shift).min(255) as u8
+        }
+    };
     DecodedHevcFrame {
         width: frame.width,
         height: frame.height,
@@ -3672,4 +3679,26 @@ pub fn decode_annexb_yuv420p(
         .first()
         .ok_or_else(|| "HEVC Annex-B stream decoded zero pictures".to_owned())?;
     Ok((first.width, first.height, fr, frames))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signal_to_legacy_preserves_ten_bit_limited_range_endpoints() {
+        let frame = SignalPicture {
+            width: 4,
+            height: 2,
+            y: vec![0, 64, 512, 940, 960, 1020, 1022, 1023],
+            u: vec![64, 512],
+            v: vec![960, 1023],
+            depth: 10,
+            color: (Some(9), Some(16), Some(9), Some(false)),
+        };
+        let legacy = signal_to_legacy(frame);
+        assert_eq!(legacy.y, vec![0, 16, 128, 235, 240, 255, 255, 255]);
+        assert_eq!(legacy.u, vec![16, 128]);
+        assert_eq!(legacy.v, vec![240, 255]);
+    }
 }

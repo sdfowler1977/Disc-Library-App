@@ -2249,3 +2249,146 @@ fn output_extension_mismatches_are_refused_with_zero_bytes_written() {
         assert_eq!(parsed.samples.len(), 8);
     }
 }
+
+#[test]
+fn hdr_hlg_display_rgb_preserves_bt2100_ootf_and_waveform_renders_complete_nits_labels() {
+    // 1. BT.2100 HLG OOTF scales scene-linear RGB by Y_s^0.2 so chromatic ratios stay faithful.
+    let mut hlg = Frame::new(2, 1).expect("frame");
+    hlg.primaries = Some(1);
+    hlg.transfer = Some(18);
+    hlg.matrix = Some(0);
+    // Pixel 0: neutral mid-HLG (0.5 -> 1/12 scene-linear -> ~50.76 nits -> gain 50.76/150.76 = 0.3367 -> sRGB ~157).
+    // Pixel 1: chromatic HLG with R=0.75, G=0.5, B=0.25. Under luminance-coupled OOTF,
+    // R/G linear ratio stays exactly scene_R / scene_G rather than distorting by power 1.2.
+    hlg.set(0, 0, [32768, 32768, 32768]);
+    hlg.set(1, 0, [49152, 32768, 16384]);
+    let (dr, dg, db) = hlg.display_rgb();
+    assert_eq!(dr[0], dg[0]);
+    assert_eq!(dg[0], db[0]);
+    assert!((i32::from(dr[0]) - 157).abs() <= 2, "neutral HLG display: {}", dr[0]);
+    // Compute exact ITU-R BT.2100 Table 5 HLG OOTF reference independently and verify
+    // luminance-coupled OOTF matches (rather than per-channel power 1.2, which darkens B to ~49).
+    let inv_hlg = |e: f64| -> f64 {
+        if e <= 0.5 {
+            e * e / 3.0
+        } else {
+            (((e - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0
+        }
+    };
+    let srgb = |linear: f64| -> u8 {
+        let enc = if linear <= 0.0031308 {
+            12.92 * linear
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        (255.0 * enc.clamp(0.0, 1.0)).round() as u8
+    };
+    let scene = [49152.0 / 65535.0, 32768.0 / 65535.0, 16384.0 / 65535.0].map(inv_hlg);
+    let ys = LUMA_WEIGHTS[0] * scene[0] + LUMA_WEIGHTS[1] * scene[1] + LUMA_WEIGHTS[2] * scene[2];
+    let disp = scene.map(|v| v * 1000.0 * ys.powf(0.2));
+    let gain = 1.0 / (100.0 + disp[0].max(disp[1]).max(disp[2]));
+    let expected = disp.map(|v| srgb(v * gain));
+    assert_eq!(
+        [dr[1], dg[1], db[1]],
+        expected,
+        "HLG BT.2100 OOTF display RGB mismatch"
+    );
+    // Verify chromatic B differs materially from independent per-channel power 1.2 (~49 vs 63).
+    assert!(
+        db[1] >= 60,
+        "HLG display B should follow luminance-coupled OOTF (~63), got {}",
+        db[1]
+    );
+
+    // 2. Render PQ (transfer=16) and HLG (transfer=18) waveform scopes and verify:
+    //    - 'N' in "NITS" and '9' in "92" (PQ mid) render actual label pixels (not blank glyphs)
+    //    - Plot left border at tile.x + 34 = 42 is never overwritten by LABEL_COLOR [138, 154, 178].
+    let dir = ScratchDir::new("hdr-waveform-labels");
+    for (name, transfer) in [("pq", 16u16), ("hlg", 18u16)] {
+        let mut src_frame = Frame::solid(8, 4, 32768).expect("hdr frame");
+        src_frame.primaries = Some(9);
+        src_frame.transfer = Some(transfer);
+        src_frame.matrix = Some(0);
+        let src_png = dir.path().join(format!("{name}.png"));
+        color_scopes::write_picture(&src_png, &src_frame).expect("write hdr png");
+
+        let scope_png = dir.path().join(format!("{name}-waveform.png"));
+        color_scopes::operation(&json!({
+            "action": "measure",
+            "source": src_png,
+            "output": scope_png,
+            "scopes": "waveform",
+            "workers": 1,
+        }))
+        .expect("measure hdr waveform");
+
+        let bytes = std::fs::read(&scope_png).expect("read scope png");
+        let (decoded, _) =
+            color_scopes::decode_still_picture(&scope_png, &bytes, false).expect("decode scope png");
+        assert_eq!((decoded.width, decoded.height), (768, 320));
+        let is_label = |x: usize, y: usize| -> bool {
+            let [r, g, b] = decoded.sample(x, y);
+            ((r as u32 + 128) / 257) == 138
+                && ((g as u32 + 128) / 257) == 154
+                && ((b as u32 + 128) / 257) == 178
+        };
+        // tile = (8, 8, 752, 304) -> "NITS" starts at x = 8 + 752 - 34 = 726, y = 16.
+        let n_pixels: usize = (726..731)
+            .flat_map(|x| (16..23).map(move |y| (x, y)))
+            .filter(|&(x, y)| is_label(x, y))
+            .count();
+        assert!(
+            n_pixels >= 10,
+            "{name} waveform 'N' glyph in NITS was not rendered ({n_pixels} pixels)"
+        );
+        // Plot left border is at x = 8 + 34 = 42, y = 30..300; no label pixel may collide with it.
+        let border_collisions = (30..300).filter(|&y| is_label(42, y)).count();
+        assert_eq!(
+            border_collisions, 0,
+            "{name} waveform nit labels collided with plot border at x=42"
+        );
+        if transfer == 16 {
+            // PQ mid label "92" is right-aligned at plot.x - 4 - 11 = 27, y = 8 + 152 = 160.
+            let nine_pixels: usize = (27..32)
+                .flat_map(|x| (160..167).map(move |y| (x, y)))
+                .filter(|&(x, y)| is_label(x, y))
+                .count();
+            assert!(
+                nine_pixels >= 10,
+                "PQ waveform '9' glyph in 92 was not rendered ({nine_pixels} pixels)"
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_progressive_jpeg_with_invalid_dc_category_is_refused_without_panic() {
+    // Minimal SOF2 (progressive) JPEG whose DC Huffman table maps 1-bit code `0` to symbol 12 (> 11).
+    let mut jpg = Vec::new();
+    jpg.extend_from_slice(&[0xFF, 0xD8]); // SOI
+    // DQT table 0 (all 1s)
+    jpg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+    jpg.extend_from_slice(&[1u8; 64]);
+    // SOF2: 8-bit, 8x8, 1 component (id=1, hv=0x11, q=0)
+    jpg.extend_from_slice(&[0xFF, 0xC2, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00]);
+    // DHT DC table 0: one 1-bit code -> symbol 12 (illegal 8-bit JPEG DC category)
+    jpg.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12]);
+    // SOS: 1 component (id=1, td=0, ta=0), Ss=0, Se=0, Ah=0, Al=0
+    jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00]);
+    // Entropy data: leading 0 bit decodes symbol 12
+    jpg.extend_from_slice(&[0x00, 0x00, 0xFF, 0xD9]);
+
+    let dir = ScratchDir::new("bad-prog-jpeg");
+    let bad = dir.path().join("bad-dc.jpg");
+    std::fs::write(&bad, jpg).expect("write malformed jpeg");
+    let err = color_scopes::operation(&json!({
+        "action": "measure",
+        "source": bad,
+        "scopes": "parade",
+    }))
+    .expect_err("invalid progressive DC category must be refused");
+    assert!(
+        err.contains("DC category"),
+        "expected DC category error, got: {err}"
+    );
+}

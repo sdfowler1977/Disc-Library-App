@@ -3,13 +3,13 @@
 type R<T> = Result<T, String>;
 
 fn transfer_decode(value: f64, transfer: u16) -> f64 {
-    let x = value.max(0.0);
+    let x = value.clamp(0.0, 1.0);
     match transfer {
         // SMPTE ST 2084, normalized to the 10,000-nit reference.
         16 => {
             let p = x.powf(1.0 / (2523.0 / 32.0));
-            ((p - 3424.0 / 4096.0).max(0.0) / ((2413.0 / 128.0) - (2392.0 / 128.0) * p))
-                .powf(1.0 / (2610.0 / 16384.0))
+            let denom = ((2413.0 / 128.0) - (2392.0 / 128.0) * p).max(1e-12);
+            ((p - 3424.0 / 4096.0).max(0.0) / denom).powf(1.0 / (2610.0 / 16384.0))
         }
         // ARIB STD-B67 system gamma is intentionally not applied here:
         // constant-luminance conversion uses the scene-linear transfer.
@@ -31,7 +31,7 @@ fn transfer_decode(value: f64, transfer: u16) -> f64 {
 }
 
 fn transfer_encode(value: f64, transfer: u16) -> f64 {
-    let x = value.max(0.0);
+    let x = value.clamp(0.0, 1.0);
     match transfer {
         16 => {
             let p = x.powf(2610.0 / 16384.0);
@@ -712,5 +712,32 @@ mod tests {
         let white_2020 =
             yuv420p_matrix_to_rgb24(&[235; 4], &[128], &[128], 2, 2, 9, false).unwrap();
         assert_eq!(white_2020, [255u8, 255, 255].repeat(4));
+    }
+
+    #[test]
+    fn bt2020_constant_luminance_pq_superwhite_never_corrupts_green_to_black() {
+        // Super-white limited-range 10-bit PQ Y=980 with high Cr=960 pushes R' above 1.0
+        // before clamping; transfer_decode must clamp safely instead of yielding NaN -> 0.
+        let (r, g, b) = yuv420p_matrix_to_rgb16(
+            &[980u16; 4],
+            &[512u16],
+            &[960u16],
+            2,
+            2,
+            10,
+            10,
+            false,
+            Some(16),
+        )
+        .unwrap();
+        assert_eq!(r, vec![65535; 4]);
+        assert!(
+            g.iter().all(|&v| v > 60_000),
+            "expected bright green on super-white PQ CL pixel, got {g:?}"
+        );
+        assert!(
+            b.iter().all(|&v| v > 60_000),
+            "expected bright blue on super-white PQ CL pixel, got {b:?}"
+        );
     }
 }

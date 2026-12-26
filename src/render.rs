@@ -120,7 +120,7 @@ fn resize_clip(
     if target_width < 16 {
         return Err("render width would be below 16".into());
     }
-    let mem_policy = match crate::memory_budget::shared_policy().mode {
+    let mem_policy = match crate::memory_budget::shared_config().mode {
         crate::memory_budget::ResourceMode::Standard => {
             crate::media_pipeline::types::MemoryPolicy::Standard
         }
@@ -207,7 +207,7 @@ impl JobHandler for MediaRender {
                 manifest: manifest_path,
                 bytes: result["output_bytes"]
                     .as_u64()
-                    .expect("published grade size"),
+                    .ok_or("missing published grade size")?,
             });
         }
         if let Some(steps) = job.preset.settings.get("steps") {
@@ -637,7 +637,7 @@ fn watch_start(input: &Value) -> Result<Value, String> {
     if workers == 0 {
         return Err("workers must be positive".into());
     }
-    if crate::memory_budget::shared_policy().mode.is_yolo() {
+    if crate::memory_budget::shared_config().mode.is_yolo() {
         workers = workers.max(host_cores);
     }
     for key in ["max_attempts", "factor"] {
@@ -959,7 +959,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
     if workers == 0 {
         return Err("workers must be positive".into());
     }
-    if crate::memory_budget::shared_policy().mode.is_yolo() {
+    if crate::memory_budget::shared_config().mode.is_yolo() {
         workers = workers.max(host_cores);
     }
     let policy = RenderPolicy {
@@ -1239,7 +1239,7 @@ pub fn operation(input: &Value) -> Result<Value, String> {
                     .map_err(|e| e.to_string())?
                     .join(output)
             };
-            if output.exists() {
+            if std::fs::symlink_metadata(&output).is_ok() {
                 return Err("render output already exists".into());
             }
             let source = fs::canonicalize(source).map_err(|e| format!("source: {e}"))?;
