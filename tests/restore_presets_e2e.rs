@@ -215,7 +215,7 @@ impl Server {
             }
             panic!("the server did not serve on loopback: {address:?} {err}");
         }
-        let key = fs::read_to_string(data.join("harness-v2.key"))
+        let key = fs::read_to_string(data.join("server.key"))
             .expect("the bearer key exists once the server starts");
         Server {
             port,

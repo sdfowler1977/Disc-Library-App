@@ -20,7 +20,13 @@ impl App {
             *p = (*p >> 2) & 0x3f3f3f
         }
         if matches!(self.page,Page::Library|Page::Batch){self.library_panel(c,w,h);return}
-        let width = if self.page == Page::Preview { 696 } else { 632 };
+        let width = if self.page == Page::Connections {
+            1020
+        } else if self.page == Page::Preview {
+            696
+        } else {
+            632
+        };
         let ht = if self.page == Page::Connections {
             654
         } else if self.page == Page::Preview {
@@ -94,15 +100,16 @@ impl App {
             self.btn(c, x + s - 226, t + 18, 138, 32, "adv:open", "Professional Mode", if self.adv_open { 2 } else { 0 });
         }
         if self.page == Page::Connections {
-            let paired = home().join("worker.peer").is_file();
+            let paired = self.serve_controls.paired();
             let watched = self.edit.watch.clone();
             let path = self.edit.ai.clone();
-            c.txt(x, t + 78, s, "Recording intake", 16, true, WHITE);
+            let lw = 516;
+            c.txt(x, t + 78, lw, "Recording intake", 16, true, WHITE);
             self.btn(
                 c,
                 x,
                 t + 108,
-                s - 92,
+                lw - 92,
                 36,
                 "watch",
                 if self.edit.watch.is_empty() {
@@ -112,13 +119,13 @@ impl App {
                 },
                 2,
             );
-            self.btn(c, x + s - 82, t + 108, 82, 36, "unwatch", "Clear", 0);
-            c.line(x, t + 158, x + s, t + 158, 1., LINE);
-            c.txt(x, t + 169, 220, "AI processing", 17, true, WHITE);
-            self.btn(c, x + 236, t + 166, 96, 32, "loadpeer", "Pair file", 0);
+            self.btn(c, x + lw - 82, t + 108, 82, 36, "unwatch", "Clear", 0);
+            c.line(x, t + 158, x + lw, t + 158, 1., LINE);
+            c.txt(x, t + 169, 176, "AI processing", 17, true, WHITE);
+            self.btn(c, x + 182, t + 166, 98, 32, "loadpeer", "Pair file", 0);
             self.btn(
                 c,
-                x + 342,
+                x + 288,
                 t + 166,
                 104,
                 32,
@@ -126,13 +133,13 @@ impl App {
                 "Test link",
                 0,
             );
-            self.btn(c, x + 456, t + 166, 120, 32, "unai", "Use local", 0);
+            self.btn(c, x + 400, t + 166, 116, 32, "unai", "Use local", 0);
             let selected = self.edit.ai == "@paired";
             self.btn(
                 c,
                 x,
                 t + 212,
-                272,
+                248,
                 36,
                 if paired { "usepeer" } else { "" },
                 if paired {
@@ -144,9 +151,9 @@ impl App {
             );
             self.btn(
                 c,
-                x + 282,
+                x + 258,
                 t + 212,
-                s - 282,
+                lw - 258,
                 36,
                 "ai",
                 if !selected && !self.edit.ai.is_empty() {
@@ -165,46 +172,29 @@ impl App {
             let (id, name) = position.and_then(|index| self.peer_devices.get(index))
                 .map(|(id, name)| (id.as_str(), name.as_str()))
                 .unwrap_or((self.edit.device.as_str(), "Unavailable on peer"));
-            c.txt(x + 52, t + 264, 230, &format!("{id}  {name}"), 13, true, SOFT);
-            self.btn(c, x + 288, t + 259, 44, 34, if selected { "peer:next" } else { "" }, "›", 0);
+            c.txt(x + 52, t + 264, 196, &format!("{id}  {name}"), 13, true, SOFT);
+            self.btn(c, x + 254, t + 259, 44, 34, if selected { "peer:next" } else { "" }, "›", 0);
             c.txt(
-                x + 332,
+                x + 308,
                 t + 265,
-                s - 332,
+                lw - 308,
                 "Real-ESRGAN   /   4× model",
                 14,
                 false,
                 SOFT,
             );
-            c.txt(x, t + 300, s, &self.peer_status, 14, false, CYAN);
-            c.line(x, t + 338, x + s, t + 338, 1., LINE);
-            c.txt(x, t + 350, s, "Harness access", 17, true, WHITE);
-            self.toggle(c, x, t + 385, 258, "mcp", "MCP server", self.edit.mcp);
-            self.toggle(
-                c,
-                x + 295,
-                t + 385,
-                s - 295,
-                "share",
-                "Allow Tailscale",
-                self.edit.share,
-            );
-            self.toggle(
-                c,
-                x,
-                t + 431,
-                258,
-                "announce",
-                "Advertise via mDNS",
-                self.edit.advertise,
-            );
+            c.txt(x, t + 300, lw, &self.peer_status, 14, false, CYAN);
+            c.line(x, t + 338, x + lw, t + 338, 1., LINE);
+            c.txt(x, t + 350, lw, "Server token & pairing", 17, true, WHITE);
+            let any_endpoint_active =
+                self.cfg.mcp || self.cfg.extra.serve_acp || self.cfg.extra.serve_a2a;
             self.btn(
                 c,
-                x + 295,
-                t + 431,
-                137,
+                x,
+                t + 385,
+                160,
                 37,
-                if self.cfg.mcp && !self.mcp.key.is_empty() {
+                if any_endpoint_active && !self.mcp.key.is_empty() {
                     "token"
                 } else {
                     ""
@@ -212,26 +202,73 @@ impl App {
                 "Copy token",
                 0,
             );
-            self.btn(c, x + 442, t + 431, 134, 37, "browse", "Discover", 0);
-            c.txt(x, t + 478, s, &self.network, 15, true, CYAN);
+            self.btn(c, x + 172, t + 385, 150, 37, "browse", "Discover", 0);
+            c.txt(x, t + 434, lw, &self.network, 14, true, CYAN);
             c.txt(
                 x,
-                t + 510,
-                s,
+                t + 468,
+                lw,
                 "Paired clients can read job data, submit media and download results.",
-                14,
+                13,
                 false,
                 SOFT,
             );
             c.txt(
                 x,
-                t + 536,
-                s,
+                t + 494,
+                lw,
                 "Keep the token private. Discovery announces addresses only.",
-                14,
+                13,
                 false,
                 SOFT,
             );
+            let bind_text = match self.serve_controls.binding {
+                crate::serve_controls::Binding::Loopback => format!(
+                    "Bind address: {} (port {})",
+                    self.serve_controls.binding.address(),
+                    self.serve_controls.port
+                ),
+                crate::serve_controls::Binding::Overlay(_) => format!(
+                    "Bind address: 127.0.0.1, {} (port {})",
+                    self.serve_controls.binding.address(),
+                    self.serve_controls.port
+                ),
+                crate::serve_controls::Binding::Lan(_) => format!(
+                    "Bind address: 127.0.0.1 (port {}) · LAN {} discovery-only",
+                    self.serve_controls.port,
+                    self.serve_controls.binding.address()
+                ),
+            };
+            c.txt(x, t + 520, lw, &bind_text, 12, false, MUTED);
+            c.line(x + lw + 18, t + 78, x + lw + 18, t + 566, 1., LINE);
+            let rx = x + lw + 36;
+            let rw = s - lw - 36;
+            let serve_area = crate::preview_viewport::Rect::new(rx, t + 78, rw, 480);
+            let live_addresses = self.mcp.addresses();
+            let binding_options = self.serve_controls.binding_options();
+            let regions = self.serve_controls.draw(c, serve_area, &live_addresses);
+            for (control, rect) in regions {
+                let key = match control {
+                    crate::serve_controls::Control::Endpoint(crate::serve_controls::Endpoint::Mcp) => "mcp".to_owned(),
+                    crate::serve_controls::Control::Endpoint(crate::serve_controls::Endpoint::Acp) => "acp".to_owned(),
+                    crate::serve_controls::Control::Endpoint(crate::serve_controls::Endpoint::A2a) => "a2a".to_owned(),
+                    crate::serve_controls::Control::Binding(index) => {
+                        if binding_options
+                            .get(index)
+                            .is_some_and(crate::serve_controls::Binding::bindable)
+                        {
+                            format!("serve:binding:{index}")
+                        } else {
+                            String::new()
+                        }
+                    }
+                    crate::serve_controls::Control::Discovery => "announce".to_owned(),
+                    crate::serve_controls::Control::PortDown => "serve:port_down".to_owned(),
+                    crate::serve_controls::Control::PortUp => "serve:port_up".to_owned(),
+                    crate::serve_controls::Control::Scan => "serve:scan".to_owned(),
+                };
+                self.hit(c, rect.x, rect.y, rect.w, rect.h, &key);
+            }
             self.btn(c, x, t + 586, 132, 42, "rekey", "Rotate key", 0);
             self.btn(c, x + s - 232, t + 586, 102, 42, "close", "Back", 0);
             self.btn(c, x + s - 120, t + 586, 120, 42, "apply", "Apply", 1);
@@ -1590,6 +1627,10 @@ impl App {
         if !accelerator_only_without_folder && (!self.edit.dest.is_empty() || self.page != Page::Connections) {
             self.edit.validate()?;
         }
+        if self.page == Page::Connections {
+            self.serve_controls.validate()?;
+            self.serve_controls.store(&mut self.edit);
+        }
         let accelerator = &self.edit.extra;
         if let Some((key, value)) = accelerator.invalid_policy_rows.first() {
             return Err(format!("Invalid saved {key} value {value:?}. Enter a replacement in Settings."));
@@ -1604,6 +1645,33 @@ impl App {
         }
         fs::create_dir_all(home()).msg()?;
         save(&home().join("settings"), &self.edit.data())?;
+        let _ = self.studio_settings.set_user(
+            "daemon.mcp",
+            crate::settings_registry::SettingValue::Bool(self.edit.mcp),
+        );
+        let _ = self.studio_settings.set_user(
+            "daemon.acp",
+            crate::settings_registry::SettingValue::Bool(self.edit.extra.serve_acp),
+        );
+        let _ = self.studio_settings.set_user(
+            "daemon.a2a",
+            crate::settings_registry::SettingValue::Bool(self.edit.extra.serve_a2a),
+        );
+        let _ = self.studio_settings.set_user(
+            "daemon.share",
+            crate::settings_registry::SettingValue::Bool(self.edit.share),
+        );
+        let _ = self.studio_settings.set_user(
+            "daemon.advertise",
+            crate::settings_registry::SettingValue::Bool(self.edit.advertise),
+        );
+        let effective_port = crate::overrides::resolve_serve_port(&self.edit.extra)
+            .value
+            .unwrap_or(crate::serve_controls::SERVE_PORT);
+        let _ = self.studio_settings.set_user(
+            "daemon.serve_port",
+            crate::settings_registry::SettingValue::Int(i64::from(effective_port)),
+        );
         crate::engine_cli::save_runtime_settings(&self.studio_settings)?;
         crate::accelerator::configure(
             &accelerator.accelerator,
@@ -1614,7 +1682,11 @@ impl App {
         self.cfg = self.edit.clone();
         self.connect();
         self.page = Page::Main;
-        if self.cfg.mcp && !self.network.starts_with("http") {
+        let any_endpoint = self.cfg.mcp
+            || self.cfg.extra.serve_acp
+            || self.cfg.extra.serve_a2a
+            || self.serve_controls.enabled.iter().any(|on| *on);
+        if any_endpoint && !self.network.starts_with("http") {
             self.status = self.network.clone();
             return Ok(());
         }
@@ -1711,9 +1783,112 @@ impl App {
             "auto" => self.edit.auto = !self.edit.auto,
             "eject" => self.edit.eject = !self.edit.eject,
             "hw" => self.edit.hw = !self.edit.hw,
-            "mcp" => {self.edit.mcp=!self.edit.mcp;if !self.edit.mcp{self.edit.share=false;self.edit.advertise=false}},
- "share"=>{self.edit.share=!self.edit.share;if self.edit.share{self.edit.mcp=true}else{self.edit.advertise=false}},
- "announce"=>{self.edit.advertise=!self.edit.advertise;if self.edit.advertise{self.edit.share=true;self.edit.mcp=true}},
+            "mcp" => {
+                self.serve_controls.toggle(crate::serve_controls::Endpoint::Mcp);
+                if !self.serve_controls.enabled.iter().any(|on| *on) {
+                    self.serve_controls.set_binding(crate::serve_controls::Binding::Loopback);
+                    let _ = self.serve_controls.set_discovery(false);
+                }
+                self.serve_controls.store(&mut self.edit);
+            }
+            "acp" => {
+                self.serve_controls.toggle(crate::serve_controls::Endpoint::Acp);
+                if !self.serve_controls.enabled.iter().any(|on| *on) {
+                    self.serve_controls.set_binding(crate::serve_controls::Binding::Loopback);
+                    let _ = self.serve_controls.set_discovery(false);
+                }
+                self.serve_controls.store(&mut self.edit);
+            }
+            "a2a" => {
+                self.serve_controls.toggle(crate::serve_controls::Endpoint::A2a);
+                if !self.serve_controls.enabled.iter().any(|on| *on) {
+                    self.serve_controls.set_binding(crate::serve_controls::Binding::Loopback);
+                    let _ = self.serve_controls.set_discovery(false);
+                }
+                self.serve_controls.store(&mut self.edit);
+            }
+            "share" => {
+                self.edit.share = !self.edit.share;
+                if self.edit.share {
+                    if !(self.edit.mcp || self.edit.extra.serve_acp || self.edit.extra.serve_a2a) {
+                        self.edit.mcp = true;
+                    }
+                    self.serve_controls.set_binding(crate::serve_controls::Binding::detect());
+                } else {
+                    self.edit.advertise = false;
+                    self.serve_controls.set_binding(crate::serve_controls::Binding::Loopback);
+                    let _ = self.serve_controls.set_discovery(false);
+                }
+                self.serve_controls.enabled = [
+                    self.edit.mcp,
+                    self.edit.extra.serve_acp,
+                    self.edit.extra.serve_a2a,
+                ];
+                self.serve_controls.store(&mut self.edit);
+            }
+            "announce" => {
+                let next = !self.serve_controls.discovery.advertise;
+                if next && self.serve_controls.binding.listen_address().is_none() {
+                    if let Some(ip) = crate::serve_controls::Binding::overlay() {
+                        self.serve_controls.set_binding(crate::serve_controls::Binding::Overlay(ip));
+                    }
+                }
+                if let Err(err) = self.serve_controls.set_discovery(next) {
+                    return Err(err);
+                }
+                if next && !self.serve_controls.enabled.iter().any(|on| *on) {
+                    self.serve_controls.enabled[crate::serve_controls::Endpoint::Mcp as usize] = true;
+                }
+                self.serve_controls.store(&mut self.edit);
+            }
+            "serve:port_down" => {
+                self.serve_controls.step_port(-1)?;
+                self.serve_controls.store(&mut self.edit);
+            }
+            "serve:port_up" => {
+                self.serve_controls.step_port(1)?;
+                self.serve_controls.store(&mut self.edit);
+            }
+            "serve:scan" => {
+                let tx = self.notice_tx.clone();
+                let mut controls = self.serve_controls.clone();
+                self.peer_status = "Scanning local network for serving peers…".into();
+                thread::spawn(move || {
+                    let result = match controls.scan() {
+                        Ok(peers) if peers.is_empty() => {
+                            ("No serving peers found on this network.".to_owned(), None)
+                        }
+                        Ok(peers) => (
+                            peers
+                                .iter()
+                                .map(crate::serve_controls::Peer::url)
+                                .collect::<Vec<_>>()
+                                .join("   "),
+                            None,
+                        ),
+                        Err(err) => (err, None),
+                    };
+                    let _ = tx.send(result);
+                });
+            }
+            _ if key.starts_with("serve:binding:") => {
+                let index = key["serve:binding:".len()..]
+                    .parse::<usize>()
+                    .map_err(|_| "Invalid binding selection")?;
+                let options = self.serve_controls.binding_options();
+                let choice = *options.get(index).ok_or("Binding option is unavailable")?;
+                if !choice.bindable() {
+                    return Err(
+                        "Local network address is discovery-only; bind This machine or Private network."
+                            .into(),
+                    );
+                }
+                self.serve_controls.set_binding(choice);
+                if choice.listen_address().is_none() {
+                    let _ = self.serve_controls.set_discovery(false);
+                }
+                self.serve_controls.store(&mut self.edit);
+            }
  "usepeer"=>{self.edit.ai="@paired".into();self.edit.remote=true;self.edit.detail=false;self.edit.queen=false;if self.edit.height==0{self.edit.height=1080}},
  "loadpeer"=>if let Some(p)=pick(self.win,false,"Choose a private Disc Library .peer file"){
  let cl=crate::net::Client::load(&p)?;fs::create_dir_all(home()).msg()?;
@@ -1762,7 +1937,7 @@ impl App {
          self.edit.device = self.peer_devices[next].0.clone();
      }
  },
- "rekey"=>{if confirm(self.win,"Replace this server's token? All previously paired harnesses will need the new token."){self.mcp.set(false);fs::create_dir_all(home()).msg()?;save(&home().join("harness-v2.key"),&crate::net::random())?;self.connect()}},
+ "rekey"=>{if confirm(self.win,"Replace this server's token? All previously paired harnesses will need the new token."){self.mcp.set_endpoints([false; 3]);crate::bridge::rotate_server_key(&home())?;self.connect()}},
  "pause_job"=>{let j=&self.jobs[ii];if j.active(){j.control(false,!j.paused.load(Ordering::Relaxed))?;}},
             "unwatch" => self.edit.watch.clear(),
             "unai" => {
@@ -2966,6 +3141,7 @@ impl App {
             }
             "reset" => {
                 self.edit = self.cfg.clone();
+                self.serve_controls = crate::serve_controls::ServeControls::load(&self.edit);
                 self.status = "Reverted pending changes.".into()
             }
             "nextdrive" => self.di = (self.di + 1) % self.drives.len().max(1),
@@ -3024,7 +3200,10 @@ impl App {
                     self.pair(ii, p)
                 }
             }
-            "connections" | "listen" => self.page = Page::Connections,
+            "connections" | "listen" => {
+                self.serve_controls = crate::serve_controls::ServeControls::load(&self.edit);
+                self.page = Page::Connections;
+            }
             "close" => self.close(),
             "scene_search"=>{
                 let url=self.jobs[ii].scene_search()?;

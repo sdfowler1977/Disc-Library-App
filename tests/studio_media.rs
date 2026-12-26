@@ -234,7 +234,7 @@ impl Server {
             .unwrap();
         let addr = format!("127.0.0.1:{port}");
         assert_eq!(line.trim(), format!("http://{addr}/mcp"));
-        let key = fs::read_to_string(work.file("harness-v2.key")).unwrap();
+        let key = fs::read_to_string(work.file("server.key")).unwrap();
         Self { child, addr, key }
     }
     fn tool(&self, name: &str, input: Value) -> Value {
