@@ -798,7 +798,7 @@ impl StingerSettings {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TrackMatteMode {
     /// Matte luma drives the transition: black keeps the outgoing scene and
-    /// white reveals the incoming scene (standard OBS track-matte luma mode).
+    /// white reveals the incoming scene (standard track-matte luma mode).
     #[default]
     Luma,
     /// Matte alpha channel drives the transition: transparent keeps the
@@ -850,9 +850,9 @@ pub enum LumaMatte {
     Animated(StingerClip),
 }
 
-/// The track matte a stinger clip is revealed through, or an OBS-compatible
-/// animated track-matte mask that drives the pixel-by-pixel transition
-/// between the outgoing and incoming scenes under the stinger overlay.
+/// The track matte a stinger clip is revealed through, or an animated
+/// track-matte mask that drives the pixel-by-pixel transition between the
+/// outgoing and incoming scenes under the stinger overlay.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TrackMatte {
     /// A ramp of reveal that travels across the canvas along the given
@@ -887,7 +887,7 @@ pub enum TrackMatte {
         /// Invert the matte mask (`1 - matte`).
         invert: bool,
     },
-    /// OBS same-file side-by-side track-matte stinger: the left half of each
+    /// Same-file side-by-side track-matte stinger: the left half of each
     /// stinger frame carries the stinger video and the right half carries the
     /// animated track matte mask driving the A -> B scene blend.
     SameFileSideBySide {
@@ -896,7 +896,7 @@ pub enum TrackMatte {
         /// Invert the matte mask (`1 - matte`).
         invert: bool,
     },
-    /// OBS same-file stacked track-matte stinger: the top half of each
+    /// Same-file stacked track-matte stinger: the top half of each
     /// stinger frame carries the stinger video and the bottom half carries the
     /// animated track matte mask driving the A -> B scene blend.
     SameFileStacked {
@@ -2083,9 +2083,8 @@ fn build_stinger_blend_stages(
 
 /// The stinger: the clip is played over the change, and the scene under the
 /// clip changes from the first scene to the second either at the transition
-/// point (classic stinger / static matte) or pixel-by-pixel via an OBS
-/// animated track-matte mask (`Animated`, `SameFileSideBySide`, or
-/// `SameFileStacked`). The clip is composited by its own alpha under the
+/// point (classic stinger / static matte) or pixel-by-pixel via an animated
+/// track-matte mask (`Animated`, `SameFileSideBySide`, or `SameFileStacked`). The clip is composited by its own alpha under the
 /// coverage of its envelope.
 fn render_stinger(
     from: &Picture,

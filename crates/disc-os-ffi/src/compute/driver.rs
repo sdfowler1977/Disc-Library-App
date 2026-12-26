@@ -1600,7 +1600,7 @@ pub(super) fn blend_rgba16(
     weights: &[f32],
 ) -> Result<(Vec<u16>, String), String> {
     if a.len() != b.len() || a.is_empty() || a.len() % 4 != 0 || weights.len() != a.len() / 4 {
-        return Err("CUDA blend buffer lengths do not match".into());
+        return Err("GPU blend buffer lengths do not match".into());
     }
     let api = Api::open()?;
     let devices = verified_devices(&api)?;
@@ -1610,9 +1610,9 @@ pub(super) fn blend_rgba16(
     let device_id = device_info(&api, device)
         .map(|info| format!("gpu:{}", info.id))
         .unwrap_or_else(|_| format!("gpu:{device}"));
-    let mut elems = u32::try_from(a_f32.len()).map_err(|_| "CUDA blend elements overflow")?;
-    let rgba_bytes = a_f32.len().checked_mul(4).ok_or("CUDA blend bytes overflow")?;
-    let w_bytes = weights.len().checked_mul(4).ok_or("CUDA blend weight bytes overflow")?;
+    let mut elems = u32::try_from(a_f32.len()).map_err(|_| "GPU blend elements overflow")?;
+    let rgba_bytes = a_f32.len().checked_mul(4).ok_or("GPU blend bytes overflow")?;
+    let w_bytes = weights.len().checked_mul(4).ok_or("GPU blend weight bytes overflow")?;
 
     let mut context = null_mut();
     let mut module = null_mut();
@@ -1620,10 +1620,10 @@ pub(super) fn blend_rgba16(
     let mut d_b = 0;
     let mut d_w = 0;
     let mut d_out = 0;
-    let res = (|| {
+    let res: Result<Vec<f32>, String> = (|| -> Result<Vec<f32>, String> {
         unsafe {
             Api::check((api.context_create)(&mut context, 0, device), "blend ctx")?;
-            let prog = CString::new(BLEND_RGBA_F32_PTX).map_err(|_| "invalid blend PTX")?;
+            let prog = CString::new(BLEND_RGBA_F32_PTX).map_err(|_| "invalid blend kernel")?;
             Api::check((api.module_load)(&mut module, prog.as_ptr().cast()), "blend load")?;
             let mut func = null_mut();
             Api::check((api.function)(&mut func, module, c"blend_rgba_f32".as_ptr()), "blend fn")?;

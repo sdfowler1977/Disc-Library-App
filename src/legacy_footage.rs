@@ -1182,16 +1182,26 @@ fn read_matroska_inner(
     let (width, height, fps) = if let Some(video) = video {
         if decoder.is_none() {
             if video.codec == "V_VP8" {
-                for pkt in &video_samples {
-                    let dec = crate::media_pipeline::vp8::decode_vp8_keyframe(pkt)?;
+                let mut vp8_decoder = crate::media_pipeline::vp8::Vp8Decoder::new();
+                let mut kept_ticks = Vec::with_capacity(video_samples.len());
+                for (pkt_idx, pkt) in video_samples.iter().enumerate() {
+                    let dec = vp8_decoder.decode_frame(pkt)?;
                     let dims = (dec.width, dec.height);
                     if shape.is_some_and(|prev| prev != dims) {
                         return Err("WebM VP8 picture dimensions change".into());
                     }
                     shape = Some(dims);
-                    frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
-                        &dec.y, &dec.u, &dec.v, dec.width, dec.height,
-                    )?);
+                    if dec.show_frame {
+                        frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
+                            &dec.y, &dec.u, &dec.v, dec.width, dec.height,
+                        )?);
+                        if let Some(&t) = ticks.get(pkt_idx) {
+                            kept_ticks.push(t);
+                        }
+                    }
+                }
+                if kept_ticks.len() == frames.len() {
+                    ticks = kept_ticks;
                 }
             } else {
                 let (w, h, decoded) = hevc::decode_hvcc_samples(&video.private, &video_samples)?;

@@ -172,7 +172,20 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
     let video = tracks.iter().find(|t| t.is_video());
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let (width, height, fps, frames) = if let Some(video) = video {
-        if !matches!(video.codec.as_str(), "avc1" | "avc3" | "hvc1" | "hev1") {
+        if !matches!(
+            video.codec.as_str(),
+            "avc1"
+                | "avc3"
+                | "hvc1"
+                | "hev1"
+                | "apcn"
+                | "apch"
+                | "apcs"
+                | "apco"
+                | "ap4h"
+                | "AVdh"
+                | "AVdn"
+        ) {
             return Err(format!("Video codec {} is not decodable", video.codec));
         }
         if video.timescale == 0
@@ -191,6 +204,34 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
             let (width, height, pictures) = crate::legacy_footage::hevc::decode_hvcc_samples(&video.avcc_record, &samples)?;
             if width != video.width as usize || height != video.height as usize {
                 return Err("HEVC picture dimensions differ from the track".into());
+            }
+            pictures
+        } else if matches!(video.codec.as_str(), "apcn" | "apch" | "apcs" | "apco" | "ap4h") {
+            let mut pictures = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let frame = disc_library::media_pipeline::mezzanine::decode_prores422_frame(&sample)?;
+                pictures.push(color::yuv420p_to_rgb24(
+                    &frame.y,
+                    &frame.u,
+                    &frame.v,
+                    frame.width,
+                    frame.height,
+                )?);
+            }
+            pictures
+        } else if matches!(video.codec.as_str(), "AVdh" | "AVdn") {
+            let mut pictures = Vec::with_capacity(video.sizes.len());
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let frame = disc_library::media_pipeline::mezzanine::decode_dnxhr_frame(&sample)?;
+                pictures.push(color::yuv420p_to_rgb24(
+                    &frame.y,
+                    &frame.u,
+                    &frame.v,
+                    frame.width,
+                    frame.height,
+                )?);
             }
             pictures
         } else {

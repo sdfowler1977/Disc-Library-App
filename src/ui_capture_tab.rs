@@ -1035,72 +1035,99 @@ impl App {
         let codec_sel = cap_settings.basic.video_codec.trim().to_lowercase();
         let timing_sel = cap_settings.basic.timing.trim().to_lowercase();
 
-        // Row 1: Bitrate, FPS, Timing, Container
-        c.txt(rix, rbody_y + 6, 108, "Bitrate (kbps)", 11, true, SOFT);
-        c.txt(rix + 116, rbody_y + 6, 70, "FPS", 11, true, SOFT);
-        c.txt(rix + 194, rbody_y + 6, 128, "Timing", 11, true, SOFT);
-        c.txt(rix + 332, rbody_y + 6, 120, "Container", 11, true, SOFT);
+        // Row 1: Target Bitrate, Max Bitrate, QP/CRF, FPS, Timing, Container
+        let bw_t = 74;
+        let bw_m = 74;
+        let bw_q = 46;
+        let bw_f = 46;
+        let bw_tm = 82;
+        let x_m = rix + bw_t + 6;
+        let x_q = x_m + bw_m + 6;
+        let x_f = x_q + bw_q + 6;
+        let x_tm = x_f + bw_f + 6;
+        let x_ct = x_tm + bw_tm + 6;
+        let bw_ct = (rix + riw - x_ct).max(66);
+        c.txt(rix, rbody_y + 2, bw_t, "Target kbps", 11, true, SOFT);
+        c.txt(x_m, rbody_y + 2, bw_m, "Max kbps", 11, true, SOFT);
+        c.txt(x_q, rbody_y + 2, bw_q, "QP/CRF", 11, true, SOFT);
+        c.txt(x_f, rbody_y + 2, bw_f, "FPS", 11, true, SOFT);
+        c.txt(x_tm, rbody_y + 2, bw_tm, "Timing", 11, true, SOFT);
+        c.txt(x_ct, rbody_y + 2, bw_ct, "Container", 11, true, SOFT);
         let bitrate = self.edit.extra.capture_video_bitrate_kbps.clone();
-        self.cap_field(c, rix, rbody_y + 22, 108, 26, "capedit:bitrate", &bitrate, "8000");
+        self.cap_field(c, rix, rbody_y + 16, bw_t, 24, "capedit:bitrate", &bitrate, "8000");
+        let max_bitrate = self.edit.extra.capture_max_video_bitrate_kbps.clone();
+        self.cap_field(c, x_m, rbody_y + 16, bw_m, 24, "capedit:max_bitrate", &max_bitrate, "Auto");
+        let qp_crf = self.edit.extra.capture_qp_crf.clone();
+        self.cap_field(c, x_q, rbody_y + 16, bw_q, 24, "capedit:qp_crf", &qp_crf, "18");
         let fps = self.edit.extra.capture_fps.clone();
-        self.cap_field(c, rix + 116, rbody_y + 22, 70, 26, "capedit:fps", &fps, "30");
+        self.cap_field(c, x_f, rbody_y + 16, bw_f, 24, "capedit:fps", &fps, "30");
         self.seg_row(
             c,
-            rix + 194,
-            rbody_y + 22,
-            128,
-            26,
+            x_tm,
+            rbody_y + 16,
+            bw_tm,
+            24,
             &[
                 ("captiming:cfr", "CFR", timing_sel == "cfr"),
                 ("captiming:vfr", "VFR", timing_sel == "vfr"),
             ],
         );
         let btn_container_lbl = active_basic_container.replace('_', " ").to_uppercase();
-        self.btn(c, rix + 332, rbody_y + 22, (riw - 332).max(66), 26, "capcontainer:mp4", &btn_container_lbl, 2);
+        self.btn(c, x_ct, rbody_y + 16, bw_ct, 24, "capcontainer:mp4", &btn_container_lbl, 2);
 
-        // Row 2: Rate control + Codec (unified segmented tracks)
-        let r2 = rbody_y + 56;
-        let rc_w = (riw * 56) / 100;
-        let cd_x = rix + rc_w + 10;
-        let cd_w = riw - rc_w - 10;
-        c.txt(rix, r2, rc_w, "Rate control", 11, true, SOFT);
-        c.txt(cd_x, r2, cd_w, "Codec", 11, true, SOFT);
+        // Row 2: Rate control (CBR, VBR 1-Pass, VBR 2-Pass, CRF, CQP, Lossless)
+        let r2 = rbody_y + 44;
+        c.txt(rix, r2, riw, "Rate control", 11, true, SOFT);
         self.seg_row(
             c,
             rix,
-            r2 + 16,
-            rc_w,
-            26,
+            r2 + 14,
+            riw,
+            24,
             &[
                 ("caprc:cbr", "CBR", rc_sel == "cbr"),
-                ("caprc:vbr", "VBR", rc_sel == "vbr"),
+                ("caprc:vbr_1pass", "VBR 1P", rc_sel == "vbr" || rc_sel == "vbr_1pass"),
+                ("caprc:vbr_2pass", "VBR 2P", rc_sel == "vbr_2pass"),
+                ("caprc:crf", "CRF", rc_sel == "crf"),
                 ("caprc:cqp", "CQP", rc_sel == "cqp"),
                 ("caprc:lossless", "Lossless", rc_sel == "lossless"),
             ],
         );
+
+        // Row 3: Codec (H.264, HEVC, AV1, ProRes 422, DNxHR, H.264 Intra)
+        let r3 = rbody_y + 86;
+        c.txt(rix, r3, riw, "Codec", 11, true, SOFT);
         self.seg_row(
             c,
-            cd_x,
-            r2 + 16,
-            cd_w,
-            26,
+            rix,
+            r3 + 14,
+            riw,
+            24,
             &[
                 ("capcodec:h264", "H.264", codec_sel == "h264"),
                 ("capcodec:hevc", "HEVC", codec_sel == "hevc"),
                 ("capcodec:av1", "AV1", codec_sel == "av1"),
+                ("capcodec:prores", "ProRes", codec_sel == "prores"),
+                ("capcodec:dnxhr", "DNxHR", codec_sel == "dnxhr"),
+                ("capcodec:h264_intra", "Intra", codec_sel == "h264_intra"),
             ],
         );
 
-        // Row 3: Audio tracks + Quick Pro Workspace hint
-        let r3 = rbody_y + 106;
-        c.txt(rix, r3, riw, "Audio tracks", 11, true, SOFT);
+        // Row 4: Audio tracks + Audio Resync offset (ms)
+        let r4 = rbody_y + 128;
+        let sync_w = 104;
+        let trk_w = (riw - sync_w - 8).max(120);
+        c.txt(rix, r4, trk_w, "Audio tracks", 11, true, SOFT);
+        c.txt(rix + trk_w + 8, r4, sync_w, "Audio sync (ms)", 11, true, SOFT);
         let tracks = self.edit.extra.capture_audio_tracks.clone();
-        self.cap_field(c, rix, r3 + 16, riw, 26, "capedit:audio_tracks", &tracks, "aac:48000:2:16:192");
+        self.cap_field(c, rix, r4 + 14, trk_w, 24, "capedit:audio_tracks", &tracks, "aac:48000:2:16:192");
+        let audio_sync = self.edit.extra.capture_audio_sync_offset_ms.clone();
+        self.cap_field(c, rix + trk_w + 8, r4 + 14, sync_w, 24, "capedit:audio_sync_ms", &audio_sync, "0");
         c.txt(
             rix,
-            r3 + 50,
+            r4 + 42,
             riw,
-            "Hands-free MP4 capture. Switch to Professional Mode in the top bar for multi-pane studio controls.",
+            "Edit-ready CFR capture with VBR 1P/2P, CRF/CQP/CBR, mezzanine codecs & audio resync.",
             11,
             false,
             MUTED,

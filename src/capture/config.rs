@@ -269,12 +269,20 @@ pub struct BasicSettings {
     pub max_minutes: u32,
     /// Upscale target height in pixels; None keeps the captured resolution.
     pub upscale_target: Option<u32>,
-    /// The average video rate in kilobits a second. Any positive rate works.
+    /// The target average video rate in kilobits a second. Any positive rate works.
     pub video_bitrate_kbps: u32,
-    /// The compressed picture codec: "h264", "hevc" or "av1".
+    /// Optional peak VBV video rate in kilobits a second (`0` = automatic).
+    pub max_video_bitrate_kbps: u32,
+    /// The compressed picture codec: "h264", "hevc", "av1", "prores", "dnxhr" or "h264_intra".
     pub video_codec: String,
-    /// How the encoder holds the rate: "cbr", "vbr", "cqp" or "lossless".
+    /// How the encoder holds the rate: "cbr", "vbr", "vbr_1pass", "vbr_2pass", "crf", "cqp" or "lossless".
     pub rate_control: String,
+    /// Number of VBR encoding passes (`1` or `2`).
+    pub vbr_passes: u8,
+    /// Constant quality quantizer/CRF level (`0..=51`).
+    pub qp_crf: u8,
+    /// Signed audio resync offset in milliseconds (positive delays audio, negative advances it).
+    pub audio_sync_offset_ms: i64,
     /// Pictures the encoder may look ahead before it spends the rate.
     pub lookahead_frames: u32,
     /// Bidirectional pictures the encoder may hold.
@@ -319,8 +327,12 @@ impl Default for BasicSettings {
             max_minutes: 0,
             upscale_target: None,
             video_bitrate_kbps: 8_000,
+            max_video_bitrate_kbps: 0,
             video_codec: "h264".to_owned(),
             rate_control: "vbr".to_owned(),
+            vbr_passes: 1,
+            qp_crf: 18,
+            audio_sync_offset_ms: 0,
             lookahead_frames: 4,
             bframes: 3,
             keyframe_interval_frames: 0,
@@ -343,14 +355,22 @@ pub struct StudioSettings {
     pub record: bool,
     pub stream_endpoint: String,
     pub encoder: EncoderPreference,
-    /// The average video rate in kilobits a second. Any positive rate works.
+    /// The target average video rate in kilobits a second. Any positive rate works.
     pub video_bitrate_kbps: u32,
+    /// Optional peak VBV video rate in kilobits a second (`0` = automatic).
+    pub max_video_bitrate_kbps: u32,
     /// The average rate of the default audio track in kilobits a second.
     pub audio_bitrate_kbps: u32,
-    /// The compressed picture codec: "h264", "hevc" or "av1".
+    /// The compressed picture codec: "h264", "hevc", "av1", "prores", "dnxhr" or "h264_intra".
     pub video_codec: String,
-    /// How the encoder holds the rate: "cbr", "vbr", "cqp" or "lossless".
+    /// How the encoder holds the rate: "cbr", "vbr", "vbr_1pass", "vbr_2pass", "crf", "cqp" or "lossless".
     pub rate_control: String,
+    /// Number of VBR encoding passes (`1` or `2`).
+    pub vbr_passes: u8,
+    /// Constant quality quantizer/CRF level (`0..=51`).
+    pub qp_crf: u8,
+    /// Signed audio resync offset in milliseconds (positive delays audio, negative advances it).
+    pub audio_sync_offset_ms: i64,
     /// Pictures the encoder may look ahead before it spends the rate.
     pub lookahead_frames: u32,
     /// Bidirectional pictures the encoder may hold.
@@ -387,9 +407,13 @@ impl Default for StudioSettings {
             stream_endpoint: String::new(),
             encoder: EncoderPreference::default(),
             video_bitrate_kbps: 8_000,
+            max_video_bitrate_kbps: 0,
             audio_bitrate_kbps: 192,
             video_codec: "h264".to_owned(),
             rate_control: "vbr".to_owned(),
+            vbr_passes: 1,
+            qp_crf: 18,
+            audio_sync_offset_ms: 0,
             lookahead_frames: 4,
             bframes: 3,
             keyframe_interval_frames: 0,
@@ -467,8 +491,20 @@ impl EngineSettings {
             out.push_str(&format!("cap.basic.upscale={target}\n"));
         }
         out.push_str(&format!("cap.basic.video_kbps={}\n", b.video_bitrate_kbps));
+        if b.max_video_bitrate_kbps > 0 {
+            out.push_str(&format!("cap.basic.max_video_kbps={}\n", b.max_video_bitrate_kbps));
+        }
         out.push_str(&format!("cap.basic.video_codec={}\n", b.video_codec));
         out.push_str(&format!("cap.basic.rate_control={}\n", b.rate_control));
+        if b.vbr_passes != 1 {
+            out.push_str(&format!("cap.basic.vbr_passes={}\n", b.vbr_passes));
+        }
+        if b.qp_crf != 18 {
+            out.push_str(&format!("cap.basic.qp_crf={}\n", b.qp_crf));
+        }
+        if b.audio_sync_offset_ms != 0 {
+            out.push_str(&format!("cap.basic.audio_sync_ms={}\n", b.audio_sync_offset_ms));
+        }
         out.push_str(&format!("cap.basic.lookahead={}\n", b.lookahead_frames));
         out.push_str(&format!("cap.basic.bframes={}\n", b.bframes));
         out.push_str(&format!("cap.basic.keyframes={}\n", b.keyframe_interval_frames));
@@ -495,6 +531,9 @@ impl EngineSettings {
         }
         out.push_str(&format!("cap.adv.encoder={}\n", a.encoder.serialize()));
         out.push_str(&format!("cap.adv.video_kbps={}\n", a.video_bitrate_kbps));
+        if a.max_video_bitrate_kbps > 0 {
+            out.push_str(&format!("cap.adv.max_video_kbps={}\n", a.max_video_bitrate_kbps));
+        }
         out.push_str(&format!("cap.adv.audio_kbps={}\n", a.audio_bitrate_kbps));
         out.push_str(&format!("cap.adv.output_height={}\n", a.output_height));
         if let Some(target) = a.upscale_target {
@@ -502,6 +541,15 @@ impl EngineSettings {
         }
         out.push_str(&format!("cap.adv.video_codec={}\n", a.video_codec));
         out.push_str(&format!("cap.adv.rate_control={}\n", a.rate_control));
+        if a.vbr_passes != 1 {
+            out.push_str(&format!("cap.adv.vbr_passes={}\n", a.vbr_passes));
+        }
+        if a.qp_crf != 18 {
+            out.push_str(&format!("cap.adv.qp_crf={}\n", a.qp_crf));
+        }
+        if a.audio_sync_offset_ms != 0 {
+            out.push_str(&format!("cap.adv.audio_sync_ms={}\n", a.audio_sync_offset_ms));
+        }
         out.push_str(&format!("cap.adv.lookahead={}\n", a.lookahead_frames));
         out.push_str(&format!("cap.adv.bframes={}\n", a.bframes));
         out.push_str(&format!("cap.adv.keyframes={}\n", a.keyframe_interval_frames));
@@ -559,8 +607,20 @@ impl EngineSettings {
                     self.basic.video_bitrate_kbps =
                         v.parse().unwrap_or(self.basic.video_bitrate_kbps)
                 }
+                "cap.basic.max_video_kbps" => {
+                    self.basic.max_video_bitrate_kbps =
+                        v.parse().unwrap_or(self.basic.max_video_bitrate_kbps)
+                }
                 "cap.basic.video_codec" => self.basic.video_codec = v.to_owned(),
                 "cap.basic.rate_control" => self.basic.rate_control = v.to_owned(),
+                "cap.basic.vbr_passes" => {
+                    self.basic.vbr_passes = v.parse().unwrap_or(self.basic.vbr_passes)
+                }
+                "cap.basic.qp_crf" => self.basic.qp_crf = v.parse().unwrap_or(self.basic.qp_crf),
+                "cap.basic.audio_sync_ms" => {
+                    self.basic.audio_sync_offset_ms =
+                        v.parse().unwrap_or(self.basic.audio_sync_offset_ms)
+                }
                 "cap.basic.lookahead" => {
                     self.basic.lookahead_frames = v.parse().unwrap_or(self.basic.lookahead_frames)
                 }
@@ -593,6 +653,10 @@ impl EngineSettings {
                     self.studio.video_bitrate_kbps =
                         v.parse().unwrap_or(self.studio.video_bitrate_kbps)
                 }
+                "cap.adv.max_video_kbps" => {
+                    self.studio.max_video_bitrate_kbps =
+                        v.parse().unwrap_or(self.studio.max_video_bitrate_kbps)
+                }
                 "cap.adv.audio_kbps" => {
                     self.studio.audio_bitrate_kbps =
                         v.parse().unwrap_or(self.studio.audio_bitrate_kbps)
@@ -603,6 +667,14 @@ impl EngineSettings {
                 "cap.adv.upscale" => self.studio.upscale_target = v.parse().ok(),
                 "cap.adv.video_codec" => self.studio.video_codec = v.to_owned(),
                 "cap.adv.rate_control" => self.studio.rate_control = v.to_owned(),
+                "cap.adv.vbr_passes" => {
+                    self.studio.vbr_passes = v.parse().unwrap_or(self.studio.vbr_passes)
+                }
+                "cap.adv.qp_crf" => self.studio.qp_crf = v.parse().unwrap_or(self.studio.qp_crf),
+                "cap.adv.audio_sync_ms" => {
+                    self.studio.audio_sync_offset_ms =
+                        v.parse().unwrap_or(self.studio.audio_sync_offset_ms)
+                }
                 "cap.adv.lookahead" => {
                     self.studio.lookahead_frames = v.parse().unwrap_or(self.studio.lookahead_frames)
                 }
@@ -659,8 +731,36 @@ impl EngineSettings {
         if self.basic.video_bitrate_kbps == 0 {
             return Err("The basic video bitrate must be positive".into());
         }
+        if self.basic.max_video_bitrate_kbps > 0
+            && self.basic.max_video_bitrate_kbps < self.basic.video_bitrate_kbps
+        {
+            return Err("The basic max video bitrate must be at least the target bitrate".into());
+        }
+        if !matches!(self.basic.vbr_passes, 1 | 2) {
+            return Err("The basic VBR pass count must be 1 or 2".into());
+        }
+        if self.basic.qp_crf > 51 {
+            return Err("The basic QP/CRF level must be between 0 and 51".into());
+        }
+        if !(-10_000..=10_000).contains(&self.basic.audio_sync_offset_ms) {
+            return Err("The basic audio sync offset must be within -10000..=10000 ms".into());
+        }
         if self.studio.video_bitrate_kbps == 0 {
             return Err("The video bitrate must be positive".into());
+        }
+        if self.studio.max_video_bitrate_kbps > 0
+            && self.studio.max_video_bitrate_kbps < self.studio.video_bitrate_kbps
+        {
+            return Err("The studio max video bitrate must be at least the target bitrate".into());
+        }
+        if !matches!(self.studio.vbr_passes, 1 | 2) {
+            return Err("The studio VBR pass count must be 1 or 2".into());
+        }
+        if self.studio.qp_crf > 51 {
+            return Err("The studio QP/CRF level must be between 0 and 51".into());
+        }
+        if !(-10_000..=10_000).contains(&self.studio.audio_sync_offset_ms) {
+            return Err("The studio audio sync offset must be within -10000..=10000 ms".into());
         }
         if self.studio.audio_bitrate_kbps == 0 {
             return Err("The audio bitrate must be positive".into());
@@ -730,12 +830,12 @@ fn validate_encode_choices(
     use disc_os_ffi::encode_settings::{EncodeRateControl, EncodeVideoCodec};
     if EncodeVideoCodec::parse(codec).is_none() {
         return Err(format!(
-            "The {mode} video codec must be h264, hevc or av1, not {codec:?}"
+            "The {mode} video codec must be h264, hevc, av1, prores, dnxhr or h264_intra, not {codec:?}"
         ));
     }
     if EncodeRateControl::parse(rate_control).is_none() {
         return Err(format!(
-            "The {mode} rate control must be cbr, vbr, cqp or lossless, not {rate_control:?}"
+            "The {mode} rate control must be cbr, vbr, vbr_1pass, vbr_2pass, crf, cqp or lossless, not {rate_control:?}"
         ));
     }
     if timing != "cfr" && timing != "vfr" {

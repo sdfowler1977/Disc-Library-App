@@ -7,8 +7,12 @@
 //! skipped, never fatal; a resolver error propagates so the engine can
 //! decide whether the session survives it.
 
-use super::super::frame::{blend_over, Frame, R};
-use super::filters::{apply_chroma_key, apply_color_correction, fit_frame};
+use super::super::frame::{Frame, R};
+use super::filters::{
+    apply_blur, apply_chroma_key, apply_color_correction, apply_color_key, apply_crop_pad,
+    apply_flip, apply_luma_key, apply_opacity, apply_scroll, apply_sharpen, blend_over_with_mode,
+    fit_frame,
+};
 use super::scene::{Layer, Scene};
 use super::sources::SourceSpec;
 
@@ -17,20 +21,20 @@ use super::sources::SourceSpec;
 pub type Resolver<'a> = &'a mut dyn FnMut(&SourceSpec) -> R<Option<Frame>>;
 
 /// Render the active scene at `pts_ms`. Layers are drawn in order - the first
-/// is the backdrop, the last is on top - each one keyed, colour-corrected,
-/// fitted into its transform box and blended over what is already there.
+/// is the backdrop, the last is on top - each one filtered, fitted into its
+/// transform box and blended over what is already there.
 pub fn render_scene(scene: &Scene, pts_ms: u64, resolve: Resolver) -> R<Frame> {
     // The canvas is opaque black: it is the finished picture, and a gap
     // between layers is a black gap, never a transparent hole.
     let mut canvas = Frame::solid([0, 0, 0, 255], scene.width, scene.height, pts_ms);
     for layer in &scene.layers {
-        render_layer(&mut canvas, layer, resolve)?;
+        render_layer(&mut canvas, layer, pts_ms, resolve)?;
     }
     Ok(canvas)
 }
 
 /// Draw one layer onto the canvas. Returns whether the layer contributed.
-fn render_layer(canvas: &mut Frame, layer: &Layer, resolve: Resolver) -> R<bool> {
+fn render_layer(canvas: &mut Frame, layer: &Layer, pts_ms: u64, resolve: Resolver) -> R<bool> {
     if !layer.visible {
         return Ok(false);
     }
@@ -40,14 +44,34 @@ fn render_layer(canvas: &mut Frame, layer: &Layer, resolve: Resolver) -> R<bool>
     if frame.width == 0 || frame.height == 0 {
         return Ok(false);
     }
+    if let Some(crop) = &layer.crop_pad {
+        frame = apply_crop_pad(&frame, crop)?;
+    }
     if let Some(key) = &layer.chroma_key {
         apply_chroma_key(&mut frame, key);
+    }
+    if let Some(ck) = &layer.color_key {
+        apply_color_key(&mut frame, ck);
+    }
+    if let Some(lk) = &layer.luma_key {
+        apply_luma_key(&mut frame, lk);
     }
     if let Some(color) = &layer.color {
         apply_color_correction(&mut frame, color);
     }
+    if let Some(sharpen) = &layer.sharpen {
+        apply_sharpen(&mut frame, sharpen);
+    }
+    if let Some(blur) = &layer.blur {
+        apply_blur(&mut frame, blur);
+    }
+    if let Some(scroll) = &layer.scroll {
+        apply_scroll(&mut frame, scroll, pts_ms);
+    }
+    apply_flip(&mut frame, layer.flip_h, layer.flip_v);
     frame = fit_frame(&frame, (layer.transform.width, layer.transform.height), layer.fit)?;
-    blend_over(canvas, &frame, layer.transform.x, layer.transform.y);
+    apply_opacity(&mut frame, layer.opacity);
+    blend_over_with_mode(canvas, &frame, layer.transform.x, layer.transform.y, layer.blend_mode);
     Ok(true)
 }
 

@@ -1038,7 +1038,11 @@ impl Mp4Writer {
         let vmhd = full_box(b"vmhd", 0, 1, &[0u8; 8]);
         let dinf = write_dinf();
 
-        let cfg_box = box_wrap(&self.video_config_fourcc, &self.avcc_record);
+        let cfg_box = if self.avcc_record.is_empty() {
+            Vec::new()
+        } else {
+            box_wrap(&self.video_config_fourcc, &self.avcc_record)
+        };
         let mut vis_body = Vec::with_capacity(78 + cfg_box.len());
         vis_body.extend_from_slice(&[0u8; 6]);
         vis_body.extend_from_slice(&1u16.to_be_bytes());
@@ -3171,7 +3175,23 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut is_ac3 = false;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
-    if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"mp4v" | b"m2v1" | b"mp2v") {
+    if matches!(
+        &code,
+        b"avc1"
+            | b"avc3"
+            | b"hvc1"
+            | b"hev1"
+            | b"mp4v"
+            | b"m2v1"
+            | b"mp2v"
+            | b"apcn"
+            | b"apch"
+            | b"apcs"
+            | b"apco"
+            | b"ap4h"
+            | b"AVdh"
+            | b"AVdn"
+    ) {
         body.get(..28)?;
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));

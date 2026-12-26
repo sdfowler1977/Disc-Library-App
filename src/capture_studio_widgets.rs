@@ -1276,7 +1276,7 @@ pub enum SceneTransition {
     DipToWhite,
     /// A morph dissolve between the two scenes.
     Morph,
-    /// An OBS-compatible stinger video / animated track-matte transition.
+    /// A stinger video / animated track-matte transition.
     Stinger,
 }
 

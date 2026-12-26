@@ -2306,13 +2306,13 @@ fn execute_blend_once(
         let removed: unsafe extern "system" fn(Raw) -> i32 = transmute(method(d3d.0, 37));
         status(removed(d3d.0), "compute device status")?;
         if out.iter().any(|v| !v.is_finite()) {
-            return Err("DirectML blend returned non-finite samples".into());
+            return Err("GPU compute blend returned non-finite samples".into());
         }
         Ok(out)
     }
 }
 
-/// Blend two 16-bit RGBA images on a DirectML GPU at full float32 precision:
+/// Blend two 16-bit RGBA images on a GPU compute device at full float32 precision:
 /// `out[i] = round(clamp(a[i] + (b[i] - a[i]) * weights[i / 4], 0, 65535))`.
 /// Returns `(blended_rgba16, device_id)`.
 pub(super) fn blend_rgba16(
@@ -2321,7 +2321,7 @@ pub(super) fn blend_rgba16(
     weights: &[f32],
 ) -> Result<(Vec<u16>, String), String> {
     if a.len() != b.len() || a.is_empty() || a.len() % 4 != 0 || weights.len() != a.len() / 4 {
-        return Err("DirectML blend buffer lengths do not match".into());
+        return Err("GPU compute blend buffer lengths do not match".into());
     }
     let pixels = u32::try_from(weights.len()).map_err(|_| "blend pixel count overflow")?;
     let device_key = super::JOB_DEVICE
@@ -2331,10 +2331,10 @@ pub(super) fn blend_rgba16(
     let (cached, op_res) = {
         let mut bcache = blend_graphs()
             .lock()
-            .map_err(|_| "DirectML blend cache lock poisoned")?;
+            .map_err(|_| "GPU compute blend cache lock poisoned")?;
         let mut gcache = graphs()
             .lock()
-            .map_err(|_| "DirectML compute cache lock poisoned")?;
+            .map_err(|_| "GPU compute cache lock poisoned")?;
         bcache.clock = bcache.clock.wrapping_add(1);
         let now = bcache.clock;
         if !bcache.entries.contains_key(&key) {
@@ -2354,7 +2354,7 @@ pub(super) fn blend_rgba16(
             }
             let projected = u64::from(pixels)
                 .checked_mul(4 * 4 * 3 + 4)
-                .ok_or("DirectML blend projection overflow")?;
+                .ok_or("GPU compute blend projection overflow")?;
             let reservation = reserve(&mut gcache, projected)?;
             let device = adapters::select(false)?;
             let reported_id = if !device_key.is_empty() {
@@ -2375,7 +2375,7 @@ pub(super) fn blend_rgba16(
             bcache
                 .entries
                 .get(&key)
-                .ok_or("DirectML cached blend graph vanished")?,
+                .ok_or("GPU compute cached blend graph vanished")?,
         );
         cached.last_used.store(now, Ordering::Relaxed);
         let props = unsafe { binding_properties(cached.graph.compiled) };

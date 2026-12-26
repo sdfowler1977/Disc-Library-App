@@ -587,12 +587,12 @@ pub(super) fn compile_model(
     let name: Vec<u16> = "DirectML.dll\0".encode_utf16().collect();
     let library = unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), 0x800) };
     if library.is_null() {
-        return Err("DirectML system library unavailable".into());
+        return Err("GPU compute system library unavailable".into());
     }
     let create = unsafe { GetProcAddress(library, b"DMLCreateDevice1\0".as_ptr()) };
     if create.is_null() {
         unsafe { FreeLibrary(library) };
-        return Err("DirectML device entry unavailable".into());
+        return Err("GPU compute device entry unavailable".into());
     }
     let create: unsafe extern "system" fn(Raw, u32, u32, *const Guid, *mut Raw) -> i32 =
         unsafe { core::mem::transmute(create) };
@@ -608,7 +608,7 @@ pub(super) fn compile_model(
             release(dml_device);
             FreeLibrary(library);
         }
-        return Err(format!("DirectML device creation failed: {hr:#x}"));
+        return Err(format!("GPU compute device creation failed: {hr:#x}"));
     }
     let base = dml_device;
     let query: unsafe extern "system" fn(Raw, *const Guid, *mut Raw) -> i32 =
@@ -621,7 +621,7 @@ pub(super) fn compile_model(
             release(dml_device);
             FreeLibrary(library);
         }
-        return Err(format!("DirectML graph interface unavailable: {hr:#x}"));
+        return Err(format!("GPU compute graph interface unavailable: {hr:#x}"));
     }
 
     let create_op: unsafe extern "system" fn(Raw, *const Operator, *const Guid, *mut Raw) -> i32 =
@@ -897,7 +897,7 @@ struct ElementWiseBinary {
     output: *const Tensor,
 }
 
-/// Compiled DirectML float32 per-pixel blend graph: `out = A + (B - A) * W`.
+/// Compiled GPU float32 per-pixel blend graph: `out = A + (B - A) * W`.
 /// Runs at full 24-bit mantissa float32 precision so 16-bit RGBA samples suffer
 /// zero half-precision quantization loss.
 pub(super) struct CompiledBlendGraph {
@@ -938,11 +938,11 @@ fn tensor_f32(sizes: &[u32; 4], strides: Option<&[u32; 4]>) -> Result<BufferTens
     })
 }
 
-/// Compile a 3-node DirectML float32 graph computing `out = A + (B - A) * W`
+/// Compile a 3-node GPU compute float32 graph computing `out = A + (B - A) * W`
 /// over `pixels` RGBA16 pixels with per-pixel weights `W` broadcast across RGBA.
 pub(super) fn compile_blend(d3d_device: Raw, pixels: u32) -> Result<CompiledBlendGraph, String> {
     if d3d_device.is_null() || pixels == 0 {
-        return Err("invalid DirectML blend graph inputs".into());
+        return Err("invalid GPU compute blend graph inputs".into());
     }
     let rgba_shape = [1u32, 1, pixels, 4];
     let weight_strides = [0u32, 0, 1, 0];
@@ -988,12 +988,12 @@ pub(super) fn compile_blend(d3d_device: Raw, pixels: u32) -> Result<CompiledBlen
     let name: Vec<u16> = "DirectML.dll\0".encode_utf16().collect();
     let library = unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), 0x800) };
     if library.is_null() {
-        return Err("DirectML system library unavailable".into());
+        return Err("GPU compute system library unavailable".into());
     }
     let create = unsafe { GetProcAddress(library, b"DMLCreateDevice1\0".as_ptr()) };
     if create.is_null() {
         unsafe { FreeLibrary(library) };
-        return Err("DirectML device entry unavailable".into());
+        return Err("GPU compute device entry unavailable".into());
     }
     let create: unsafe extern "system" fn(Raw, u32, u32, *const Guid, *mut Raw) -> i32 =
         unsafe { core::mem::transmute(create) };
@@ -1009,7 +1009,7 @@ pub(super) fn compile_blend(d3d_device: Raw, pixels: u32) -> Result<CompiledBlen
             release(dml_device);
             FreeLibrary(library);
         }
-        return Err(format!("DirectML device creation failed: {hr:#x}"));
+        return Err(format!("GPU compute device creation failed: {hr:#x}"));
     }
     let base = dml_device;
     let query: unsafe extern "system" fn(Raw, *const Guid, *mut Raw) -> i32 =
@@ -1022,7 +1022,7 @@ pub(super) fn compile_blend(d3d_device: Raw, pixels: u32) -> Result<CompiledBlen
             release(dml_device);
             FreeLibrary(library);
         }
-        return Err(format!("DirectML graph interface unavailable: {hr:#x}"));
+        return Err(format!("GPU compute graph interface unavailable: {hr:#x}"));
     }
     let create_op: unsafe extern "system" fn(Raw, *const Operator, *const Guid, *mut Raw) -> i32 =
         unsafe { method(dml_device, 8) };
@@ -1048,7 +1048,7 @@ pub(super) fn compile_blend(d3d_device: Raw, pixels: u32) -> Result<CompiledBlen
             release(dml_device);
             FreeLibrary(library);
         }
-        return Err(format!("DirectML blend operator creation failed: {hr_add:#x}"));
+        return Err(format!("GPU compute blend operator creation failed: {hr_add:#x}"));
     }
 
     let node_desc = [
@@ -1122,7 +1122,7 @@ pub(super) fn compile_blend(d3d_device: Raw, pixels: u32) -> Result<CompiledBlen
             release(dml_device);
             FreeLibrary(library);
         }
-        return Err(format!("DirectML blend graph compilation failed: {hr:#x}"));
+        return Err(format!("GPU compute blend graph compilation failed: {hr:#x}"));
     }
     Ok(CompiledBlendGraph {
         dml_device,

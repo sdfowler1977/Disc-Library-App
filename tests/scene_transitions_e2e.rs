@@ -460,10 +460,14 @@ fn decode_ebml_luma_planes(path: &Path) -> (usize, usize, Vec<Vec<u8>>) {
     assert!(!packets.is_empty(), "EBML container {} carries no video blocks", path.display());
     let mut timed = Vec::with_capacity(packets.len());
     if video_codec == "V_VP8" {
+        let mut decoder = disc_library::media_pipeline::vp8::Vp8Decoder::new();
         for (ts, idx, pkt) in packets {
-            let frame = disc_library::media_pipeline::vp8::decode_vp8_keyframe(&pkt)
+            let frame = decoder
+                .decode_frame(&pkt)
                 .unwrap_or_else(|e| panic!("VP8 decode failed on {}: {e}", path.display()));
-            timed.push((ts, idx, frame.width, frame.height, frame.y));
+            if frame.show_frame {
+                timed.push((ts, idx, frame.width, frame.height, frame.y));
+            }
         }
     } else {
         assert_eq!(video_codec, "V_MPEG4/ISO/AVC", "unexpected MKV video codec");
@@ -1832,7 +1836,7 @@ fn the_settings_registry_seeds_the_operation_from_the_cli() {
     );
 }
 
-/// Stinger easing, OBS-style animated track mattes (separate matte clip,
+/// Stinger easing, animated track mattes (separate matte clip,
 /// side-by-side, stacked), and live RPC stinger transitions work end-to-end.
 #[test]
 fn stinger_easing_and_animated_track_mattes_work_end_to_end() {
@@ -1969,10 +1973,10 @@ fn stinger_easing_and_animated_track_mattes_work_end_to_end() {
     );
 }
 
-/// Premiere-ready rate control: real VBR 2-pass with target + max bitrate,
+/// NLE ingest-ready rate control: real VBR 2-pass with target + hard max bitrate,
 /// distinct CRF vs CQP, 16-bit streaming pipeline, and truthful compute receipt.
 #[test]
-fn premiere_rate_control_two_pass_vbr_and_distinct_crf_vs_cqp() {
+fn ingest_rate_control_two_pass_vbr_and_distinct_crf_vs_cqp() {
     let work = Work::new("rate-control");
     let (first, second) = work.pair();
 
@@ -2000,9 +2004,10 @@ fn premiere_rate_control_two_pass_vbr_and_distinct_crf_vs_cqp() {
         vbr2["average_bitrate_kbps"].as_u64().unwrap_or(0) > 0,
         "average_bitrate_kbps must be measured: {vbr2}"
     );
+    let peak_kbps = vbr2["peak_bitrate_kbps"].as_u64().unwrap_or(0);
     assert!(
-        vbr2["peak_bitrate_kbps"].as_u64().unwrap_or(0) > 0,
-        "peak_bitrate_kbps must be measured: {vbr2}"
+        peak_kbps > 0 && peak_kbps <= 650,
+        "peak_bitrate_kbps ({peak_kbps}) must be measured and strictly obey configured max_bitrate_kbps (650): {vbr2}"
     );
     assert!(
         vbr2["compute_receipt"]["device"].as_str().is_some_and(|s| !s.is_empty()),
@@ -2011,6 +2016,28 @@ fn premiere_rate_control_two_pass_vbr_and_distinct_crf_vs_cqp() {
     let (w, h, planes) = decode_luma_planes(&vbr2_out);
     assert_eq!((w, h), (64, 32));
     assert_eq!(planes.len(), 14);
+
+    // High-complexity stress test: verify a tight max_bitrate_kbps genuinely
+    // clamps sliding-window peak_bitrate_kbps below the configured ceiling
+    // compared to an uncapped encode on the same clip.
+    let capped_out = work.path("vbr2-tight-cap.mp4");
+    let capped = work.scene(&json!({
+        "source": first,
+        "second": second,
+        "output": capped_out,
+        "style": "morph",
+        "duration_seconds": 0.16,
+        "rate_control": "vbr_2pass",
+        "multipass": "full_res",
+        "bitrate_kbps": 120,
+        "max_bitrate_kbps": 180,
+    }));
+    let tight_peak = capped["peak_bitrate_kbps"].as_u64().unwrap_or(u64::MAX);
+    assert!(
+        tight_peak > 0 && tight_peak <= 180,
+        "tight VBV cap must enforce peak_bitrate_kbps ({tight_peak}) <= 180: {capped}"
+    );
+    assert_eq!(decode_luma_planes(&capped_out).2.len(), 11);
 
     // Distinct CRF vs CQP at identical numeric parameter (`qp_crf: 22`) on a
     // morph transition whose spatial complexity changes frame-by-frame.
@@ -2097,4 +2124,102 @@ fn memory_budget_standard_and_yolo_modes_govern_streaming_transitions() {
     assert_eq!(receipt["resource_mode"], "yolo", "{receipt}");
     assert_eq!(receipt["video_frames"], 14);
     assert_eq!(decode_luma_planes(&yolo_out).2.len(), 14);
+}
+
+/// WebM / VP8 multi-frame keyframe + interframe encode and stateful RFC 6386
+/// decode round-trip across a real scene transition.
+#[test]
+fn webm_vp8_multiframe_interframe_transition_round_trips_cleanly() {
+    let work = Work::new("vp8-interframe");
+    let (first, second) = work.pair();
+    let out = work.path("transition-vp8.webm");
+    let receipt = work.scene(&json!({
+        "source": first,
+        "second": second,
+        "output": out,
+        "style": "cross_fade",
+        "duration_seconds": 0.16,
+        "bitrate_kbps": 500,
+    }));
+    assert_eq!(receipt["video_frames"], 11, "{receipt}");
+    let (w, h, planes) = decode_ebml_luma_planes(&out);
+    assert_eq!((w, h), (64, 32));
+    assert_eq!(planes.len(), 11, "stateful VP8 decoder must decode every keyframe and interframe");
+    let mean = |p: &[u8]| p.iter().map(|&v| f64::from(v)).sum::<f64>() / (p.len() as f64);
+    let m_first = mean(&planes[0]);
+    let m_last = mean(&planes[planes.len() - 1]);
+    assert!(
+        (m_first - FIRST_LUMA).abs() <= LUMA_SLACK,
+        "VP8 keyframe luma ({m_first:.1}) must match FIRST_LUMA ({FIRST_LUMA})"
+    );
+    assert!(
+        (m_last - SECOND_LUMA).abs() <= LUMA_SLACK,
+        "VP8 interframe end luma ({m_last:.1}) must match SECOND_LUMA ({SECOND_LUMA})"
+    );
+    assert!(
+        m_last - m_first > 18.0,
+        "VP8 interframe sequence must transition cleanly from first ({m_first:.1}) to second ({m_last:.1})"
+    );
+}
+
+/// Artifact-free ordinary execution and scoped-failure isolation across
+/// connected live RPC operations on the same server instance.
+#[test]
+fn scene_transitions_rpc_isolates_failures_and_leaves_no_stray_artifacts() {
+    let work = Work::new("rpc-isolation");
+    let (first, second) = work.pair();
+    let server = RpcServer::spawn(&work);
+
+    // 1. Failing transition request (non-existent second clip) must fail truthfully
+    //    and leave zero partial output or temporary files behind.
+    let bad_out = work.path("failed-render.mp4");
+    let bad = server.call(
+        "scene_transitions",
+        json!({"input": {
+            "source": first,
+            "second": work.path("does-not-exist.m2v"),
+            "output": bad_out,
+            "style": "cross_fade",
+            "duration_seconds": 0.08,
+        }}),
+    );
+    assert_eq!(bad["result"]["isError"], true, "missing input must fail: {bad}");
+    assert!(!bad_out.exists(), "failed render must not leave an output file");
+
+    // 2. Immediately subsequent valid render on the SAME server succeeds cleanly.
+    let good_out = work.path("recovered-render.mp4");
+    let good = server.call(
+        "scene_transitions",
+        json!({"input": {
+            "source": first,
+            "second": second,
+            "output": good_out,
+            "style": "wipe",
+            "direction": "left",
+            "duration_seconds": 0.08,
+            "rate_control": "vbr_2pass",
+            "bitrate_kbps": 350,
+            "max_bitrate_kbps": 550,
+        }}),
+    );
+    assert_eq!(
+        good["result"]["isError"], false,
+        "valid render immediately after scoped failure must succeed: {good}"
+    );
+    assert!(good_out.exists());
+    assert_eq!(decode_luma_planes(&good_out).2.len(), 14);
+
+    // 3. Artifact-free check: no leftover .tmp / .pass2 / .spool files in work dir.
+    let stray: Vec<_> = fs::read_dir(&work.dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            name.contains(".tmp") || name.contains("pass2") || name.contains("spool")
+        })
+        .collect();
+    assert!(
+        stray.is_empty(),
+        "ordinary execution must leave zero stray temp artifacts: {stray:?}"
+    );
 }

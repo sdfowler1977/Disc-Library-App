@@ -2194,6 +2194,26 @@ fn register_scene_sources(
                     );
                 }
             }
+            SourceKind::Game => {
+                if !session.registry_mut().contains(&id) {
+                    session.registry_mut().register_game(&id, &id);
+                }
+            }
+            SourceKind::Image => {
+                if !session.registry_mut().contains(&id) {
+                    session.registry_mut().register_image(&id, Path::new(&id))?;
+                }
+            }
+            SourceKind::Text => {
+                if !session.registry_mut().contains(&id) {
+                    session.registry_mut().register_text(&id, &id, width, height);
+                }
+            }
+            SourceKind::Browser => {
+                if !session.registry_mut().contains(&id) {
+                    session.registry_mut().register_browser(&id, &id, width, height);
+                }
+            }
             SourceKind::Srt if is_active => {
                 // A scene refresh can reference the same running listener.
                 // Keep its socket and decoder state across layer changes.
@@ -3667,12 +3687,25 @@ fn open_recording(
     );
     let needs_split = !live_settings.split_mode.trim().is_empty()
         && !live_settings.split_mode.eq_ignore_ascii_case("none");
-    // Media Foundation may reject small scene canvases or encode them with
-    // device-specific padding. Keep their exact geometry in the Rust sink.
+    // Media Foundation may reject small scene canvases, mezzanine codecs,
+    // strict VBV max-bitrate caps, 2-pass VBR, CRF, or signed audio resync
+    // offsets. Route those through the owned Rust container sink so every
+    // configured encoder parameter takes genuine effect.
     let software = config.preference == super::super::config::EncoderPreference::Software;
     let small_canvas = config.width < 128 || config.height < 96;
+    let needs_owned_rate_or_codec = settings.studio.max_video_bitrate_kbps > 0
+        || settings.studio.vbr_passes == 2
+        || matches!(
+            settings.studio.rate_control.trim().to_ascii_lowercase().as_str(),
+            "crf" | "vbr_2pass"
+        )
+        || settings.studio.audio_sync_offset_ms != 0
+        || matches!(
+            settings.studio.video_codec.trim().to_ascii_lowercase().as_str(),
+            "prores" | "prores422" | "prores_422" | "apcn" | "dnxhr" | "dnxhd" | "avdh" | "h264_intra" | "avc_intra" | "intra"
+        );
     if parsed_container != crate::container_recording::RecordingContainer::Mp4
-        || needs_split || software || small_canvas
+        || needs_split || software || small_canvas || needs_owned_rate_or_codec
     {
         let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
             parsed_container,
@@ -3686,7 +3719,20 @@ fn open_recording(
             opts.apply_registry(reg)?;
         }
         opts.container = parsed_container;
+        opts.cfr = !settings.studio.timing.trim().eq_ignore_ascii_case("vfr");
         opts.rate_control = settings.studio.rate_control.clone();
+        opts.qp_crf = settings.studio.qp_crf.min(51);
+        if settings.studio.max_video_bitrate_kbps > 0 {
+            opts.max_bitrate_kbps = Some(settings.studio.max_video_bitrate_kbps);
+        }
+        if settings.studio.vbr_passes == 2
+            || settings.studio.rate_control.eq_ignore_ascii_case("vbr_2pass")
+        {
+            opts.multipass = "two_pass".to_owned();
+        }
+        if settings.studio.audio_sync_offset_ms != 0 {
+            opts.audio_sync_offset_ms = settings.studio.audio_sync_offset_ms;
+        }
         if settings.studio.keyframe_interval_frames > 0 {
             opts.keyframe_interval_frames = settings.studio.keyframe_interval_frames;
         }
@@ -3849,7 +3895,20 @@ fn open_recording(
         opts.apply_registry(&reg)?;
     }
     opts.container = container;
+    opts.cfr = !settings.studio.timing.trim().eq_ignore_ascii_case("vfr");
     opts.rate_control = settings.studio.rate_control.clone();
+    opts.qp_crf = settings.studio.qp_crf.min(51);
+    if settings.studio.max_video_bitrate_kbps > 0 {
+        opts.max_bitrate_kbps = Some(settings.studio.max_video_bitrate_kbps);
+    }
+    if settings.studio.vbr_passes == 2
+        || settings.studio.rate_control.eq_ignore_ascii_case("vbr_2pass")
+    {
+        opts.multipass = "two_pass".to_owned();
+    }
+    if settings.studio.audio_sync_offset_ms != 0 {
+        opts.audio_sync_offset_ms = settings.studio.audio_sync_offset_ms;
+    }
     opts.video_codec =
         crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
     if settings.studio.keyframe_interval_frames > 0 {

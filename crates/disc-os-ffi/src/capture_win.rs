@@ -83,8 +83,8 @@ const KEYFRAME: G = g(0xc16eb52b73a1476f8d62839d6a020652);
 const RC_MODES: G = g(0x705177d845cb11e0ac7db91ce0d72085);
 const RC_VARIABLE: u32 = 0x01;
 const RC_CONSTANT: u32 = 0x02;
-// H.264 High profile (profile_idc 100): the profile an editor takes without
-// a transcode, so a capture records into a Premiere-safe stream.
+// H.264 High profile (profile_idc 100): edit-ready profile accepted by standard
+// NLEs without transcode.
 const H264_PROFILE_HIGH: u32 = 100;
 
 // DXGI / D3D11 / WASAPI / WinRT GUIDs
@@ -1778,6 +1778,8 @@ impl Mp4SinkWriter {
         let modes = match settings.rate_control {
             EncodeRateControl::ConstantBitrate => RC_CONSTANT,
             EncodeRateControl::VariableBitrate
+            | EncodeRateControl::VariableBitrateTwoPass
+            | EncodeRateControl::ConstantRateFactor
             | EncodeRateControl::ConstantQuantizer
             | EncodeRateControl::Lossless => RC_VARIABLE,
         };
@@ -1790,7 +1792,10 @@ impl Mp4SinkWriter {
         // An H.264 stream is held at the High profile, the profile an editor
         // takes without a transcode. The other codecs carry their own profile
         // signalling and are left to the encoder.
-        if settings.codec == EncodeVideoCodec::H264 {
+        if matches!(
+            settings.codec,
+            EncodeVideoCodec::H264 | EncodeVideoCodec::H264Intra
+        ) {
             set_u32(&v_out, PROFILE, H264_PROFILE_HIGH)?;
         }
         let mut v_stream = 0u32;

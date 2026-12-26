@@ -3809,7 +3809,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
 ];
 
 /// Live transitions supported by Studio Mode, Capture Studio, and live RPC switching,
-/// including OBS-compatible video stingers and animated track-matte stingers.
+/// including video stingers and animated track-matte stingers.
 pub const LIVE_TRANSITIONS: &[&str] = &[
     "cut", "cross_fade", "fade", "dissolve", "swipe", "wipe", "slide", "luma_wipe",
     "fade_to_color", "dip_to_black", "dip_to_white", "morph", "stinger",
@@ -4518,7 +4518,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.video_encoder",
             "Video encoder codec",
             "h264",
-            &["auto", "h264", "hevc", "av1"],
+            &["auto", "h264", "hevc", "av1", "prores", "dnxhr", "h264_intra"],
         ),
         (
             "output.rate_control",

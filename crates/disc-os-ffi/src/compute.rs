@@ -937,9 +937,7 @@ pub fn convolve_model(
 }
 
 /// Execute an entire 3×3 convolution + bias + PReLU neural SR model as one
-/// fused GPU graph:
-/// - Windows (x64 & ARM64): DirectML fused graph (RTX 3090/4090/5090, AMD, Intel, Adreno)
-/// - Linux (x86_64): Persistent VRAM-resident CUDA PTX graph (RTX 3090/4090/5090+)
+/// fused GPU graph across supported desktop and integrated GPU drivers.
 pub fn convolve_model_gpu(
     pixels: &[f32],
     width: usize,
@@ -993,8 +991,7 @@ pub fn convolve_model_gpu(
 }
 
 /// Execute a dense matrix multiplication `C[m x n] = A[m x k] * B[k x n]` on a
-/// verified GPU (Linux CUDA tiled shared-memory PTX kernel on RTX 3090/4090/5090
-/// and DGX Spark GB10), used by pure-Rust DiT / Mamba / Attention VSR blocks.
+/// verified GPU compute device using a tiled shared-memory kernel.
 pub fn matmul_gpu(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<Vec<f32>, String> {
     if m == 0 || k == 0 || n == 0 || a.len() != m * k || b.len() != k * n {
         return Err("GPU matmul dimensions do not match input buffers".into());
@@ -1006,13 +1003,13 @@ pub fn matmul_gpu(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Result<
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (a, b, m, k, n);
-        Err("GPU matmul PTX kernel is Linux CUDA only; use CPU SIMD path".into())
+        Err("GPU matmul kernel unavailable on this target; use CPU SIMD path".into())
     }
 }
 
 /// Execute 9-tap bilinear deformable alignment over CHW features `[c][h][w]`
 /// using learned offsets `[18][h][w]` (`dy0, dx0, ..., dy8, dx8`) and modulation
-/// masks `[9][h][w]` on a verified Linux CUDA GPU.
+/// masks `[9][h][w]` on a verified GPU compute device.
 pub fn deformable_align_gpu(
     features: &[f32],
     offsets: &[f32],
@@ -1037,15 +1034,15 @@ pub fn deformable_align_gpu(
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (features, offsets, masks, channels, height, width);
-        Err("GPU deformable alignment PTX kernel is Linux CUDA only; use CPU SIMD path".into())
+        Err("GPU deformable alignment kernel unavailable on this target; use CPU SIMD path".into())
     }
 }
 
 /// Blend two 16-bit RGBA images on a verified GPU at full float32 precision
 /// (`out[i] = round(clamp(a[i] + (b[i] - a[i]) * weights[i / 4], 0, 65535))`).
 ///
-/// - Windows (x64 & ARM64): DirectML float32 graph (NVIDIA, AMD, Intel, Adreno)
-/// - Linux (x86_64/ARM64): CUDA PTX float32 FMA kernel
+/// Uses the platform's GPU compute graph or compute kernel across discrete and
+/// integrated GPUs on both x86-64 and Arm64.
 ///
 /// Returns `(blended_rgba16, device_id)` on actual verified GPU execution.
 pub fn blend_rgba16_gpu(

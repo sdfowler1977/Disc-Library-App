@@ -923,7 +923,10 @@ impl App {
 
         // Scene layer visibility list
         let lay_y = src_y + 60;
-        let max_layers = ((y + h - 34 - lay_y) / 28).max(1) as usize;
+        let add_row_h = 26;
+        let fy = y + h - 30;
+        let add_y = fy - add_row_h - 4;
+        let max_layers = ((add_y - 4 - lay_y) / 28).max(1) as usize;
         for (slot, (name, kind, visible)) in layers.iter().take(max_layers).enumerate() {
             let ry = lay_y + slot as i32 * 28;
             let eye = if *visible { "ON" } else { "OFF" };
@@ -932,8 +935,17 @@ impl App {
             self.btn(c, ix + iw - 48, ry, 48, 24, &format!("pro:layer_vis:{slot}"), eye, if *visible { 2 } else { 0 });
         }
 
+        // Quick-add studio source kinds (Game, Image, Text, Browser)
+        if add_y >= lay_y + 26 {
+            let q4 = (iw - 12) / 4;
+            let q4_last = iw - q4 * 3 - 12;
+            self.btn(c, ix, add_y, q4, 24, "pro:add_source:game", "+Game", 0);
+            self.btn(c, ix + q4 + 4, add_y, q4, 24, "pro:add_source:image", "+Img", 0);
+            self.btn(c, ix + (q4 + 4) * 2, add_y, q4, 24, "pro:add_source:text", "+Text", 0);
+            self.btn(c, ix + (q4 + 4) * 3, add_y, q4_last, 24, "pro:add_source:browser", "+Web", 0);
+        }
+
         // Footer controls: Rescan, Refresh, Pagination
-        let fy = y + h - 30;
         self.btn(c, ix, fy, 74, 24, "capture_refresh", "Refresh", 0);
         self.btn(c, ix + 80, fy, 68, 24, "cs_rescan", "Rescan", 0);
         self.btn(c, ix + iw - 56, fy, 26, 24, if self.cap_src_page > 0 { "cap_src_prev" } else { "" }, "<", 0);
@@ -1361,9 +1373,17 @@ impl App {
             ],
         );
 
-        // Row 4: Proxies, Atoms, Chapters + Direct jump to Settings NLE & Color
+        // Row 4: Encoder Rate Control & Edit-Ready Mezzanine Codecs
         let r4 = body + 178;
-        c.txt(ix, r4, half, "Proxy media codec", 12, true, WHITE);
+        let out_rc = self
+            .studio_settings
+            .get_text("output.rate_control")
+            .unwrap_or_else(|_| "vbr".into());
+        let out_enc = self
+            .studio_settings
+            .get_text("output.video_encoder")
+            .unwrap_or_else(|_| "h264".into());
+        c.txt(ix, r4, half, "Encoder rate control (VBR 1P/2P, CRF, CQP, CBR)", 12, true, WHITE);
         self.seg_row(
             c,
             ix,
@@ -1371,40 +1391,27 @@ impl App {
             half,
             26,
             &[
-                ("pro:set:nle.proxy_codec:h264_intra", "H.264 Intra", proxy_codec == "h264_intra"),
-                ("pro:set:nle.proxy_codec:hevc_intra", "HEVC Intra", proxy_codec == "hevc_intra"),
+                ("pro:set:output.rate_control:cbr", "CBR", out_rc == "cbr"),
+                ("pro:set:output.rate_control:vbr_1pass", "VBR 1P", out_rc == "vbr" || out_rc == "vbr_1pass"),
+                ("pro:set:output.rate_control:vbr_2pass", "VBR 2P", out_rc == "vbr_2pass"),
+                ("pro:set:output.rate_control:crf", "CRF", out_rc == "crf"),
+                ("pro:set:output.rate_control:cqp", "CQP", out_rc == "cqp"),
             ],
         );
-        let b3 = (half - 8) / 3;
-        self.btn(
+        c.txt(ix + half + 12, r4, half, "Capture / mezzanine video codec", 12, true, WHITE);
+        self.seg_row(
             c,
             ix + half + 12,
             r4 + 18,
-            b3,
+            half,
             26,
-            if proxy_on { "pro:set:nle.proxy_enabled:false" } else { "pro:set:nle.proxy_enabled:true" },
-            if proxy_on { "Proxies: On" } else { "Proxies: Off" },
-            if proxy_on { 2 } else { 0 },
-        );
-        self.btn(
-            c,
-            ix + half + 12 + b3 + 4,
-            r4 + 18,
-            b3,
-            26,
-            if colr_atom { "pro:set:nle.write_nclx_colr_atom:false" } else { "pro:set:nle.write_nclx_colr_atom:true" },
-            if colr_atom { "NCLX: On" } else { "NCLX: Off" },
-            if colr_atom { 2 } else { 0 },
-        );
-        self.btn(
-            c,
-            ix + half + 12 + (b3 + 4) * 2,
-            r4 + 18,
-            half - (b3 + 4) * 2,
-            26,
-            if chapters { "pro:set:nle.chapter_markers:false" } else { "pro:set:nle.chapter_markers:true" },
-            if chapters { "Chapters: On" } else { "Chapters: Off" },
-            if chapters { 2 } else { 0 },
+            &[
+                ("pro:set:output.video_encoder:h264", "H.264", out_enc == "h264" || out_enc == "auto"),
+                ("pro:set:output.video_encoder:hevc", "HEVC", out_enc == "hevc"),
+                ("pro:set:output.video_encoder:prores", "ProRes", out_enc == "prores"),
+                ("pro:set:output.video_encoder:dnxhr", "DNxHR", out_enc == "dnxhr"),
+                ("pro:set:output.video_encoder:h264_intra", "Intra", out_enc == "h264_intra"),
+            ],
         );
 
         let filter_preset = self
@@ -1427,10 +1434,10 @@ impl App {
             .unwrap_or(true);
 
         let r5 = y + h - 38;
-        // Row 5 (when vertical space permits): Live 16-bit Video Filter Grade + Motion-Graphics Lower-Third + Ad Skip + Live VSR
+        // Row 5 (when vertical space permits): Proxies, Atoms, Chapters, Live Video Grade & Overlays
         let r5_fx = body + 228;
         if r5_fx + 44 <= r5 {
-            c.txt(ix, r5_fx, half, "Live 16-bit video filter grade", 12, true, WHITE);
+            c.txt(ix, r5_fx, half, "Proxy media & 16-bit live video filter grade", 12, true, WHITE);
             self.seg_row(
                 c,
                 ix,
@@ -1441,49 +1448,88 @@ impl App {
                     ("pro:set:video.filter_preset:none", "None", filter_preset == "none"),
                     ("pro:set:video.filter_preset:cinema_warm", "Warm", filter_preset == "cinema_warm"),
                     ("pro:set:video.filter_preset:broadcast_crisp", "Crisp", filter_preset == "broadcast_crisp"),
-                    ("pro:set:video.filter_preset:noir", "Noir", filter_preset == "noir"),
-                    ("pro:set:video.filter_preset:hdr_punch", "HDR+", filter_preset == "hdr_punch"),
+                    ("pro:set:nle.proxy_codec:h264_intra", "Proxy H264", proxy_codec == "h264_intra" && proxy_on),
+                    ("pro:set:nle.proxy_codec:hevc_intra", "Proxy HEVC", proxy_codec == "hevc_intra" && proxy_on),
                 ],
             );
-            c.txt(ix + half + 12, r5_fx, half, "Live overlays, Ad Auto-Skip & VSR", 12, true, WHITE);
-            let tb3 = (half - 8) / 3;
+            c.txt(ix + half + 12, r5_fx, half, "Proxies, NCLX, Chapters & Overlays", 12, true, WHITE);
+            let tb5 = (half - 16) / 5;
             self.btn(
                 c,
                 ix + half + 12,
                 r5_fx + 18,
-                tb3,
+                tb5,
+                24,
+                if proxy_on { "pro:set:nle.proxy_enabled:false" } else { "pro:set:nle.proxy_enabled:true" },
+                if proxy_on { "Proxy+" } else { "Proxy-" },
+                if proxy_on { 2 } else { 0 },
+            );
+            self.btn(
+                c,
+                ix + half + 12 + tb5 + 4,
+                r5_fx + 18,
+                tb5,
+                24,
+                if colr_atom { "pro:set:nle.write_nclx_colr_atom:false" } else { "pro:set:nle.write_nclx_colr_atom:true" },
+                if colr_atom { "NCLX+" } else { "NCLX-" },
+                if colr_atom { 2 } else { 0 },
+            );
+            self.btn(
+                c,
+                ix + half + 12 + (tb5 + 4) * 2,
+                r5_fx + 18,
+                tb5,
+                24,
+                if chapters { "pro:set:nle.chapter_markers:false" } else { "pro:set:nle.chapter_markers:true" },
+                if chapters { "Chap+" } else { "Chap-" },
+                if chapters { 2 } else { 0 },
+            );
+            self.btn(
+                c,
+                ix + half + 12 + (tb5 + 4) * 3,
+                r5_fx + 18,
+                tb5,
                 24,
                 "pro:toggle_lower_third",
-                if lower_third_on { "Lower-3rd: On" } else { "Lower-3rd: Off" },
+                if lower_third_on { "L3rd+" } else { "L3rd-" },
                 if lower_third_on { 2 } else { 0 },
             );
             self.btn(
                 c,
-                ix + half + 12 + tb3 + 4,
+                ix + half + 12 + (tb5 + 4) * 4,
                 r5_fx + 18,
-                tb3,
-                24,
-                if ad_skip { "pro:set:capture.auto_skip_ads:false" } else { "pro:set:capture.auto_skip_ads:true" },
-                if ad_skip { "Ad Skip: On" } else { "Ad Skip: Off" },
-                if ad_skip { 2 } else { 0 },
-            );
-            self.btn(
-                c,
-                ix + half + 12 + (tb3 + 4) * 2,
-                r5_fx + 18,
-                half - (tb3 + 4) * 2,
+                half - (tb5 + 4) * 4,
                 24,
                 if live_vsr { "pro:set:upscale.capture_live_vsr:false" } else { "pro:set:upscale.capture_live_vsr:true" },
-                if live_vsr { "Live VSR: On" } else { "Live VSR: Off" },
+                if live_vsr { "VSR+" } else { "VSR-" },
                 if live_vsr { 2 } else { 0 },
             );
         }
+        let _ = ad_skip;
 
         self.btn(c, ix, r5, 210, 28, "cfg:open_nle", "All NLE & Color Settings", 1);
         self.btn(c, ix + 218, r5, 190, 28, "operations_page", "Open Timeline / Operations", 0);
     }
 
     fn handle_pro_studio_action(&mut self, key: &str) -> Option<R<()>> {
+        if let Some(kind) = key.strip_prefix("pro:add_source:") {
+            let label = match kind {
+                "game" => "Game Capture",
+                "image" => "Image Overlay",
+                "text" => "Text Overlay",
+                "browser" => "Browser Overlay",
+                _ => return Some(Err(format!("Unsupported source kind '{kind}'"))),
+            };
+            let existing = self.edit.extra.capture_layers.trim();
+            let entry = format!("{kind}:{label}");
+            if existing.is_empty() {
+                self.edit.extra.capture_layers = entry;
+            } else {
+                self.edit.extra.capture_layers = format!("{existing};{entry}");
+            }
+            self.status = format!("Added {label} source layer ({kind}).");
+            return Some(Ok(()));
+        }
         if key == "pro:chapter_marker" {
             return Some(self.mcp.studio_add_chapter_marker(None).map(|value| {
                 let marker = value.get("marker").unwrap_or(&value);

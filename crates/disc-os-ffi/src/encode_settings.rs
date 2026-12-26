@@ -22,9 +22,13 @@
 pub enum EncodeRateControl {
     /// The encoder holds a constant rate.
     ConstantBitrate,
-    /// The encoder may spend freely between picture groups up to the rate.
+    /// Single-pass variable bitrate with target and optional peak bitrate.
     VariableBitrate,
-    /// The encoder is given a quantizer target and spends what the picture
+    /// Two-pass variable bitrate with first-pass complexity analysis and peak bitrate cap.
+    VariableBitrateTwoPass,
+    /// Perceptual constant rate factor (content-adaptive quantization).
+    ConstantRateFactor,
+    /// The encoder is given a fixed quantizer target and spends what the picture
     /// needs.
     ConstantQuantizer,
     /// The encoder spends what the picture needs with no rate held.
@@ -37,6 +41,8 @@ impl EncodeRateControl {
         match self {
             Self::ConstantBitrate => "cbr",
             Self::VariableBitrate => "vbr",
+            Self::VariableBitrateTwoPass => "vbr_2pass",
+            Self::ConstantRateFactor => "crf",
             Self::ConstantQuantizer => "cqp",
             Self::Lossless => "lossless",
         }
@@ -46,7 +52,9 @@ impl EncodeRateControl {
     pub const fn label(self) -> &'static str {
         match self {
             Self::ConstantBitrate => "CBR",
-            Self::VariableBitrate => "VBR",
+            Self::VariableBitrate => "VBR 1-Pass",
+            Self::VariableBitrateTwoPass => "VBR 2-Pass",
+            Self::ConstantRateFactor => "CRF",
             Self::ConstantQuantizer => "CQP",
             Self::Lossless => "Lossless",
         }
@@ -56,7 +64,11 @@ impl EncodeRateControl {
     pub fn parse(v: &str) -> Option<Self> {
         match v.trim().to_ascii_lowercase().as_str() {
             "cbr" | "constant" | "constantbitrate" => Some(Self::ConstantBitrate),
-            "vbr" | "variable" | "variablebitrate" => Some(Self::VariableBitrate),
+            "vbr" | "vbr_1pass" | "vbr1" | "variable" | "variablebitrate" => {
+                Some(Self::VariableBitrate)
+            }
+            "vbr_2pass" | "vbr2" | "2pass" | "two_pass" => Some(Self::VariableBitrateTwoPass),
+            "crf" | "constantratefactor" => Some(Self::ConstantRateFactor),
             "cqp" | "constantquantizer" | "cq" => Some(Self::ConstantQuantizer),
             "lossless" => Some(Self::Lossless),
             _ => None,
@@ -64,9 +76,11 @@ impl EncodeRateControl {
     }
 
     /// Every mode, in the order the product offers them.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::ConstantBitrate,
         Self::VariableBitrate,
+        Self::VariableBitrateTwoPass,
+        Self::ConstantRateFactor,
         Self::ConstantQuantizer,
         Self::Lossless,
     ];
@@ -75,21 +89,29 @@ impl EncodeRateControl {
 /// The compressed picture codec the writer is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EncodeVideoCodec {
-    /// The baseline codec, the one Premiere edits without transcode.
+    /// The baseline codec, edit-ready in standard NLE workflows without transcode.
     H264,
     /// The high efficiency codec.
     Hevc,
     /// The newest codec.
     Av1,
+    /// Edit-ready 10-bit 4:2:2 intraframe ProRes 422 mezzanine codec (SMPTE RDD 36).
+    ProRes,
+    /// Edit-ready intraframe DNxHR mezzanine codec (SMPTE ST 2019).
+    DnxHr,
+    /// All-intraframe H.264 edit-ready codec (GOP length 1, zero B-frames).
+    H264Intra,
 }
 
 impl EncodeVideoCodec {
     /// The four character code the platform names the codec by.
     pub const fn fourcc(self) -> u32 {
         match self {
-            Self::H264 => u32::from_le_bytes(*b"H264"),
+            Self::H264 | Self::H264Intra => u32::from_le_bytes(*b"H264"),
             Self::Hevc => u32::from_le_bytes(*b"H265"),
             Self::Av1 => u32::from_le_bytes(*b"AV01"),
+            Self::ProRes => u32::from_le_bytes(*b"apcn"),
+            Self::DnxHr => u32::from_le_bytes(*b"AVdh"),
         }
     }
 
@@ -99,6 +121,9 @@ impl EncodeVideoCodec {
             Self::H264 => "H.264",
             Self::Hevc => "HEVC",
             Self::Av1 => "AV1",
+            Self::ProRes => "ProRes 422",
+            Self::DnxHr => "DNxHR",
+            Self::H264Intra => "H.264 Intra",
         }
     }
 
@@ -108,6 +133,9 @@ impl EncodeVideoCodec {
             Self::H264 => "h264",
             Self::Hevc => "hevc",
             Self::Av1 => "av1",
+            Self::ProRes => "prores",
+            Self::DnxHr => "dnxhr",
+            Self::H264Intra => "h264_intra",
         }
     }
 
@@ -117,12 +145,27 @@ impl EncodeVideoCodec {
             "h264" | "h.264" | "avc" => Some(Self::H264),
             "hevc" | "h265" | "h.265" => Some(Self::Hevc),
             "av1" | "av01" => Some(Self::Av1),
+            "prores" | "prores422" | "prores_422" | "apcn" => Some(Self::ProRes),
+            "dnxhr" | "dnxhd" | "avdh" => Some(Self::DnxHr),
+            "h264_intra" | "avc_intra" | "intra" => Some(Self::H264Intra),
             _ => None,
         }
     }
 
-    /// Every codec, in the order the product prefers them.
-    pub const ALL: [Self; 3] = [Self::Hevc, Self::Av1, Self::H264];
+    /// Whether this codec is an all-intraframe mezzanine codec for NLE ingest.
+    pub const fn is_mezzanine_intra(self) -> bool {
+        matches!(self, Self::ProRes | Self::DnxHr | Self::H264Intra)
+    }
+
+    /// Every codec, in the order the product offers them.
+    pub const ALL: [Self; 6] = [
+        Self::Hevc,
+        Self::Av1,
+        Self::H264,
+        Self::ProRes,
+        Self::DnxHr,
+        Self::H264Intra,
+    ];
 }
 
 /// The picture format an encoder is fed.
@@ -236,10 +279,18 @@ pub struct VideoEncodeSettings {
     pub height: u32,
     /// Frames per second of a constant frame rate recording.
     pub fps: u32,
-    /// The average picture rate in bits a second.
+    /// The target average picture rate in bits a second.
     pub bitrate_bps: u64,
+    /// Optional VBV peak picture rate in bits a second; zero leaves peak rate automatic.
+    pub max_bitrate_bps: u64,
     /// How the encoder holds the rate.
     pub rate_control: EncodeRateControl,
+    /// Number of VBR passes (`1` or `2`).
+    pub vbr_passes: u8,
+    /// Constant quality level for CQP / CRF (`0..=51`).
+    pub qp_crf: u8,
+    /// Signed audio resync offset in milliseconds (positive delays audio, negative advances audio).
+    pub audio_sync_offset_ms: i64,
     /// Pictures the encoder may look ahead before it spends the rate.
     pub lookahead_frames: u32,
     /// Bidirectional pictures the encoder may hold.
@@ -263,6 +314,11 @@ impl VideoEncodeSettings {
     /// rather than refused or silently wrapped.
     pub fn bitrate_attr(&self) -> u32 {
         u32::try_from(self.bitrate_bps).unwrap_or(u32::MAX)
+    }
+
+    /// The peak VBV rate as a 32-bit attribute field, or zero when automatic.
+    pub fn max_bitrate_attr(&self) -> u32 {
+        u32::try_from(self.max_bitrate_bps).unwrap_or(u32::MAX)
     }
 
     /// The duration of one picture of a constant frame rate recording, in
@@ -316,6 +372,9 @@ mod tests {
         assert_eq!(EncodeVideoCodec::H264.fourcc(), u32::from_le_bytes(*b"H264"));
         assert_eq!(EncodeVideoCodec::Hevc.fourcc(), u32::from_le_bytes(*b"H265"));
         assert_eq!(EncodeVideoCodec::Av1.fourcc(), u32::from_le_bytes(*b"AV01"));
+        assert_eq!(EncodeVideoCodec::ProRes.fourcc(), u32::from_le_bytes(*b"apcn"));
+        assert_eq!(EncodeVideoCodec::DnxHr.fourcc(), u32::from_le_bytes(*b"AVdh"));
+        assert_eq!(EncodeVideoCodec::H264Intra.fourcc(), u32::from_le_bytes(*b"H264"));
         assert_eq!(EncodePixelFormat::Nv12.fourcc(), u32::from_le_bytes(*b"NV12"));
         assert_eq!(EncodePixelFormat::P010.fourcc(), u32::from_le_bytes(*b"P010"));
         assert_eq!(EncodeAudioCodec::Aac.fourcc(), 0x1610);
@@ -331,7 +390,13 @@ mod tests {
             assert_eq!(EncodeVideoCodec::parse(codec.as_str()), Some(codec));
         }
         assert_eq!(EncodeRateControl::parse(" CBR "), Some(EncodeRateControl::ConstantBitrate));
+        assert_eq!(EncodeRateControl::parse("vbr_1pass"), Some(EncodeRateControl::VariableBitrate));
+        assert_eq!(EncodeRateControl::parse("vbr_2pass"), Some(EncodeRateControl::VariableBitrateTwoPass));
+        assert_eq!(EncodeRateControl::parse("crf"), Some(EncodeRateControl::ConstantRateFactor));
         assert_eq!(EncodeVideoCodec::parse("H.265"), Some(EncodeVideoCodec::Hevc));
+        assert_eq!(EncodeVideoCodec::parse("prores"), Some(EncodeVideoCodec::ProRes));
+        assert_eq!(EncodeVideoCodec::parse("dnxhr"), Some(EncodeVideoCodec::DnxHr));
+        assert_eq!(EncodeVideoCodec::parse("h264_intra"), Some(EncodeVideoCodec::H264Intra));
         assert_eq!(EncodeAudioCodec::parse("AAC"), Some(EncodeAudioCodec::Aac));
         assert_eq!(EncodeRateControl::parse("nonsense"), None);
     }
@@ -343,7 +408,11 @@ mod tests {
             height: 1080,
             fps: 30,
             bitrate_bps: 8_000_000,
+            max_bitrate_bps: 12_000_000,
             rate_control: EncodeRateControl::VariableBitrate,
+            vbr_passes: 1,
+            qp_crf: 18,
+            audio_sync_offset_ms: 0,
             lookahead_frames: 4,
             bframes: 3,
             keyframe_interval_frames: 60,
@@ -351,6 +420,7 @@ mod tests {
             pixel_format: EncodePixelFormat::Nv12,
         };
         assert_eq!(settings.bitrate_attr(), 8_000_000);
+        assert_eq!(settings.max_bitrate_attr(), 12_000_000);
         // A rate beyond the 32-bit attribute field is carried at the maximum,
         // never refused and never wrapped.
         settings.bitrate_bps = u64::from(u32::MAX) + 1;

@@ -272,15 +272,23 @@ pub struct ExtraSettings {
     // original line verbatim, so every capture setting round-trips through the one
     // persistence file and an unknown cap.* row is carried, not dropped.
     pub capture_rows: Vec<(String, String)>,
-    // Row 81: Runtime capture - video bitrate in kbps, uncapped
+    // Row 81: Runtime capture - target video bitrate in kbps, uncapped
     // (DISC_CAPTURE_BITRATE / --capture-bitrate)
     pub capture_video_bitrate_kbps: String,
+    // Row 81b: Runtime capture - peak VBV max video bitrate in kbps (empty/0 = auto)
+    pub capture_max_video_bitrate_kbps: String,
     // Row 82: Runtime capture - frames per second, uncapped
     // (DISC_CAPTURE_FPS / --capture-fps)
     pub capture_fps: String,
-    // Row 83: Runtime capture - rate control mode: cbr, vbr, cqp or lossless
+    // Row 83: Runtime capture - rate control mode: cbr, vbr, vbr_1pass, vbr_2pass, crf, cqp or lossless
     pub capture_rate_control: String,
-    // Row 84: Runtime capture - video codec: h264, hevc or av1
+    // Row 83b: Runtime capture - VBR pass count (1 or 2)
+    pub capture_vbr_passes: String,
+    // Row 83c: Runtime capture - constant quality QP/CRF level (0..=51)
+    pub capture_qp_crf: String,
+    // Row 83d: Runtime capture - signed audio resync offset in milliseconds
+    pub capture_audio_sync_offset_ms: String,
+    // Row 84: Runtime capture - video codec: h264, hevc, av1, prores, dnxhr or h264_intra
     pub capture_codec: String,
     // Row 85: Runtime capture - keyframe interval in frames (0 = encoder default)
     pub capture_keyframes: String,
@@ -354,8 +362,12 @@ impl Default for ExtraSettings {
             threads: None,
             capture_rows: Vec::new(),
             capture_video_bitrate_kbps: String::new(),
+            capture_max_video_bitrate_kbps: String::new(),
             capture_fps: String::new(),
             capture_rate_control: String::new(),
+            capture_vbr_passes: String::new(),
+            capture_qp_crf: String::new(),
+            capture_audio_sync_offset_ms: String::new(),
             capture_codec: String::new(),
             capture_keyframes: String::new(),
             capture_bframes: String::new(),
@@ -467,8 +479,16 @@ impl ExtraSettings {
                 "adv.ai_assist" => self.ai_assist = parse_truthy(v),
                 "adv.capture_auto_record" => self.capture_auto_record = parse_truthy(v),
                 "adv.capture_video_bitrate_kbps" => self.capture_video_bitrate_kbps = v.to_owned(),
+                "adv.capture_max_video_bitrate_kbps" => {
+                    self.capture_max_video_bitrate_kbps = v.to_owned()
+                }
                 "adv.capture_fps" => self.capture_fps = v.to_owned(),
                 "adv.capture_rate_control" => self.capture_rate_control = v.to_owned(),
+                "adv.capture_vbr_passes" => self.capture_vbr_passes = v.to_owned(),
+                "adv.capture_qp_crf" => self.capture_qp_crf = v.to_owned(),
+                "adv.capture_audio_sync_offset_ms" => {
+                    self.capture_audio_sync_offset_ms = v.to_owned()
+                }
                 "adv.capture_codec" => self.capture_codec = v.to_owned(),
                 "adv.capture_keyframes" => self.capture_keyframes = v.to_owned(),
                 "adv.capture_bframes" => self.capture_bframes = v.to_owned(),
@@ -593,8 +613,20 @@ impl ExtraSettings {
             out.push('\n');
         }
         push_str(&mut out, "adv.capture_video_bitrate_kbps", &self.capture_video_bitrate_kbps);
+        push_str(
+            &mut out,
+            "adv.capture_max_video_bitrate_kbps",
+            &self.capture_max_video_bitrate_kbps,
+        );
         push_str(&mut out, "adv.capture_fps", &self.capture_fps);
         push_str(&mut out, "adv.capture_rate_control", &self.capture_rate_control);
+        push_str(&mut out, "adv.capture_vbr_passes", &self.capture_vbr_passes);
+        push_str(&mut out, "adv.capture_qp_crf", &self.capture_qp_crf);
+        push_str(
+            &mut out,
+            "adv.capture_audio_sync_offset_ms",
+            &self.capture_audio_sync_offset_ms,
+        );
         push_str(&mut out, "adv.capture_codec", &self.capture_codec);
         push_str(&mut out, "adv.capture_keyframes", &self.capture_keyframes);
         push_str(&mut out, "adv.capture_bframes", &self.capture_bframes);
@@ -1852,8 +1884,12 @@ mod tests {
                 ("cap.adv.record".to_owned(), "true".to_owned()),
             ],
             capture_video_bitrate_kbps: "60000".into(),
+            capture_max_video_bitrate_kbps: "90000".into(),
             capture_fps: "120".into(),
             capture_rate_control: "cbr".into(),
+            capture_vbr_passes: "2".into(),
+            capture_qp_crf: "16".into(),
+            capture_audio_sync_offset_ms: "-25".into(),
             capture_codec: "hevc".into(),
             capture_keyframes: "120".into(),
             capture_bframes: "4".into(),
@@ -2060,8 +2096,12 @@ mod tests {
             threads: Some(3),
             capture_rows: vec![],
             capture_video_bitrate_kbps: "60000".into(),
+            capture_max_video_bitrate_kbps: "90000".into(),
             capture_fps: "120".into(),
             capture_rate_control: "cbr".into(),
+            capture_vbr_passes: "2".into(),
+            capture_qp_crf: "16".into(),
+            capture_audio_sync_offset_ms: "-25".into(),
             capture_codec: "hevc".into(),
             capture_keyframes: "120".into(),
             capture_bframes: "4".into(),

@@ -100,7 +100,7 @@ fn capture_test_duration(value: Option<&str>) -> R<u64> {
 pub fn cli(a: &[String]) -> R<String> {
     crate::capture_studio_widgets::validate_shipped_declarations()
         .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-    crate::dazzle_studio_shell::validate_shipped_studio_shell()
+    crate::studio_shell::validate_shipped_studio_shell()
         .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
     crate::dazzle_hdr_replay_widgets::validate_shipped_declarations()
         .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;

@@ -87,7 +87,7 @@ pub struct StudioStepResult {
     pub packets_sent: usize,
 }
 
-/// Configuration for a live studio scene transition, including OBS stingers
+/// Configuration for a live studio scene transition, including video stingers
 /// and animated track-matte stingers (separate clip, side-by-side, or stacked).
 #[derive(Clone, Debug)]
 pub struct LiveTransitionSpec {
@@ -698,7 +698,7 @@ pub fn blend_transition_frames(
 }
 
 /// Blend `outgoing` and `incoming` BGRA frames using a full [`LiveTransitionSpec`]
-/// (including OBS video stingers, animated track-matte stingers, easing curves,
+/// (including video stingers, animated track-matte stingers, easing curves,
 /// and GPU/SIMD 16-bit accelerated compositing), returning `(frame, (out_gain, in_gain))`.
 pub fn blend_transition_spec_with_audio(
     outgoing: &Frame,

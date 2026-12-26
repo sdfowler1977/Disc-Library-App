@@ -7064,13 +7064,18 @@ fn push_collection_item_layers(
     let kind = match item.kind.as_str() {
         "screen" => "screen",
         "window" => "window",
+        "game" | "game_capture" => "game",
         "camera" => "camera",
         "microphone" => "microphone",
         "media" => "media",
+        "image" | "image_source" => "image",
+        "text" | "text_source" | "text_gdiplus" | "text_ft2_source" => "text",
+        "browser" | "browser_source" => "browser",
         "sdi" => "sdi",
         "color" => "color",
         "srt" => "srt",
         "network_stream" => "network_stream",
+        "whep_stream" => "whep_stream",
         _ => return Ok(()),
     };
     let setting_str = |keys: &[&str]| -> Option<String> {

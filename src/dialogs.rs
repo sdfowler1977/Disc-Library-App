@@ -1566,8 +1566,11 @@ impl App {
                 "stream" => &mut self.edit.extra.capture_stream,
                 "card" => &mut self.edit.extra.capture_card,
                 "bitrate" => &mut self.edit.extra.capture_video_bitrate_kbps,
+                "max_bitrate" => &mut self.edit.extra.capture_max_video_bitrate_kbps,
+                "qp_crf" => &mut self.edit.extra.capture_qp_crf,
                 "fps" => &mut self.edit.extra.capture_fps,
                 "audio_tracks" => &mut self.edit.extra.capture_audio_tracks,
+                "audio_sync_ms" => &mut self.edit.extra.capture_audio_sync_offset_ms,
                 _ => &mut self.cap_title,
             };
             for ch in s.chars() {
@@ -2099,13 +2102,59 @@ impl App {
             "cap_micfx" => self.edit.extra.capture_mic_fx = !self.edit.extra.capture_mic_fx,
             // The recording settings the capture runs with: every choice is a
             // runtime value, carried through uncapped and persisted.
-            "caprc:cbr" => self.edit.extra.capture_rate_control = "cbr".into(),
-            "caprc:vbr" => self.edit.extra.capture_rate_control = "vbr".into(),
-            "caprc:cqp" => self.edit.extra.capture_rate_control = "cqp".into(),
-            "caprc:lossless" => self.edit.extra.capture_rate_control = "lossless".into(),
-            "capcodec:h264" => self.edit.extra.capture_codec = "h264".into(),
-            "capcodec:hevc" => self.edit.extra.capture_codec = "hevc".into(),
-            "capcodec:av1" => self.edit.extra.capture_codec = "av1".into(),
+            "caprc:cbr" => {
+                self.edit.extra.capture_rate_control = "cbr".into();
+                self.edit.extra.capture_vbr_passes = "1".into();
+                let _ = self.apply_studio_json_setting("output.rate_control", "cbr");
+            }
+            "caprc:vbr" | "caprc:vbr_1pass" => {
+                self.edit.extra.capture_rate_control = "vbr_1pass".into();
+                self.edit.extra.capture_vbr_passes = "1".into();
+                let _ = self.apply_studio_json_setting("output.rate_control", "vbr_1pass");
+                let _ = self.apply_studio_json_setting("output.multipass", "single");
+            }
+            "caprc:vbr_2pass" => {
+                self.edit.extra.capture_rate_control = "vbr_2pass".into();
+                self.edit.extra.capture_vbr_passes = "2".into();
+                let _ = self.apply_studio_json_setting("output.rate_control", "vbr_2pass");
+                let _ = self.apply_studio_json_setting("output.multipass", "two_pass");
+            }
+            "caprc:crf" => {
+                self.edit.extra.capture_rate_control = "crf".into();
+                let _ = self.apply_studio_json_setting("output.rate_control", "crf");
+            }
+            "caprc:cqp" => {
+                self.edit.extra.capture_rate_control = "cqp".into();
+                let _ = self.apply_studio_json_setting("output.rate_control", "cqp");
+            }
+            "caprc:lossless" => {
+                self.edit.extra.capture_rate_control = "lossless".into();
+                let _ = self.apply_studio_json_setting("output.rate_control", "lossless");
+            }
+            "capcodec:h264" => {
+                self.edit.extra.capture_codec = "h264".into();
+                let _ = self.apply_studio_json_setting("output.video_encoder", "h264");
+            }
+            "capcodec:hevc" => {
+                self.edit.extra.capture_codec = "hevc".into();
+                let _ = self.apply_studio_json_setting("output.video_encoder", "hevc");
+            }
+            "capcodec:av1" => {
+                self.edit.extra.capture_codec = "av1".into();
+                let _ = self.apply_studio_json_setting("output.video_encoder", "av1");
+            }
+            "capcodec:prores" => {
+                self.edit.extra.capture_codec = "prores".into();
+                let _ = self.apply_studio_json_setting("output.video_encoder", "prores");
+            }
+            "capcodec:dnxhr" => {
+                self.edit.extra.capture_codec = "dnxhr".into();
+                let _ = self.apply_studio_json_setting("output.video_encoder", "dnxhr");
+            }
+            "capcodec:h264_intra" => {
+                self.edit.extra.capture_codec = "h264_intra".into();
+                let _ = self.apply_studio_json_setting("output.video_encoder", "h264_intra");
+            }
             "captiming:cfr" => self.edit.extra.capture_timing = "cfr".into(),
             "captiming:vfr" => self.edit.extra.capture_timing = "vfr".into(),
             "capcontainer:mp4" => {

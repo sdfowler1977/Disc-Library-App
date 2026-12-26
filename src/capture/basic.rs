@@ -1907,8 +1907,18 @@ fn open_basic_recorder(
     );
     let needs_split = !live_settings.split_mode.trim().is_empty()
         && !live_settings.split_mode.eq_ignore_ascii_case("none");
+    let needs_owned_sink = video.max_bitrate_bps > 0
+        || video.vbr_passes == 2
+        || matches!(
+            video.rate_control,
+            disc_os_ffi::encode_settings::EncodeRateControl::ConstantRateFactor
+                | disc_os_ffi::encode_settings::EncodeRateControl::VariableBitrateTwoPass
+        )
+        || video.audio_sync_offset_ms != 0
+        || video.codec.is_mezzanine_intra();
     let (writer, markers) = if parsed_container == crate::container_recording::RecordingContainer::Mp4
         && !needs_split
+        && !needs_owned_sink
     {
         let mut mf = win::Mp4SinkWriter::create()?;
         match encoder {
@@ -1954,6 +1964,26 @@ fn open_basic_recorder(
             let _ = opts.apply_registry(reg);
         }
         opts.container = parsed_container;
+        opts.cfr = cfr;
+        opts.rate_control = video.rate_control.as_str().to_owned();
+        opts.qp_crf = video.qp_crf.min(51);
+        if video.max_bitrate_bps > 0 {
+            opts.max_bitrate_kbps = Some(((video.max_bitrate_bps / 1_000).max(64)) as u32);
+        }
+        if video.vbr_passes == 2
+            || video.rate_control
+                == disc_os_ffi::encode_settings::EncodeRateControl::VariableBitrateTwoPass
+        {
+            opts.multipass = "two_pass".to_owned();
+        }
+        if video.audio_sync_offset_ms != 0 {
+            opts.audio_sync_offset_ms = video.audio_sync_offset_ms;
+        }
+        if video.keyframe_interval_frames > 0 {
+            opts.keyframe_interval_frames = video.keyframe_interval_frames;
+        }
+        opts.video_codec =
+            crate::container_recording::RecordingVideoCodec::parse(video.codec.as_str())?;
         let mut sink = crate::container_recording::ContainerMediaSink::create(&out, opts)?;
         let markers = live_chapter_markers::LiveMarkerSession::start(
             out.clone(),
@@ -2285,6 +2315,21 @@ pub fn start_basic_capture_with_pause(
                 opts.container = container;
                 opts.cfr = cfr;
                 opts.rate_control = settings.basic.rate_control.clone();
+                opts.qp_crf = settings.basic.qp_crf.min(51);
+                if settings.basic.max_video_bitrate_kbps > 0 {
+                    opts.max_bitrate_kbps = Some(settings.basic.max_video_bitrate_kbps);
+                }
+                if settings.basic.vbr_passes == 2
+                    || settings.basic.rate_control.eq_ignore_ascii_case("vbr_2pass")
+                {
+                    opts.multipass = "two_pass".to_owned();
+                }
+                if settings.basic.audio_sync_offset_ms != 0 {
+                    opts.audio_sync_offset_ms = settings.basic.audio_sync_offset_ms;
+                }
+                if settings.basic.keyframe_interval_frames > 0 {
+                    opts.keyframe_interval_frames = settings.basic.keyframe_interval_frames;
+                }
                 opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(
                     &settings.basic.video_codec,
                 )?;

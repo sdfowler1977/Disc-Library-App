@@ -16,7 +16,7 @@ pub mod dazzle_hdr_replay_widgets;
 pub mod dazzle_monitor_picker;
 pub mod dazzle_scaling_widgets;
 pub mod dazzle_studio_mixer_widgets;
-pub mod dazzle_studio_shell;
+pub mod studio_shell;
 pub mod scene_transitions;
 pub mod transition_compute;
 pub mod timeline_edl;
@@ -75,6 +75,8 @@ pub mod media_pipeline {
     pub use crate::hevc_root::hevc;
     #[path = "legacy.rs"]
     pub mod legacy;
+    #[path = "mezzanine.rs"]
+    pub mod mezzanine;
     #[path = "metadata.rs"]
     pub mod metadata;
     #[path = "mkv.rs"]

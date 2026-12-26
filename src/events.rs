@@ -1,7 +1,7 @@
 pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) -> R<()> {
     crate::capture_studio_widgets::validate_shipped_declarations()
         .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-    crate::dazzle_studio_shell::validate_shipped_studio_shell()
+    crate::studio_shell::validate_shipped_studio_shell()
         .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
     crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
         .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;

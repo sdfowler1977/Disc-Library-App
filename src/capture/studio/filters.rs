@@ -239,6 +239,388 @@ pub fn fit_frame(frame: &Frame, target: (u32, u32), mode: FitMode) -> R<Frame> {
     }
 }
 
+/// Crop/Pad filter trimming edges before scaling onto the canvas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CropPad {
+    pub left: u32,
+    pub right: u32,
+    pub top: u32,
+    pub bottom: u32,
+}
+
+impl CropPad {
+    pub fn is_empty(&self) -> bool {
+        self.left == 0 && self.right == 0 && self.top == 0 && self.bottom == 0
+    }
+}
+
+pub fn apply_crop_pad(frame: &Frame, crop: &CropPad) -> R<Frame> {
+    if crop.is_empty() {
+        return Ok(frame.clone());
+    }
+    let keep_w = frame.width.saturating_sub(crop.left.saturating_add(crop.right));
+    let keep_h = frame.height.saturating_sub(crop.top.saturating_add(crop.bottom));
+    if keep_w == 0 || keep_h == 0 {
+        return Err("Crop/Pad filter trims the entire frame away".into());
+    }
+    frame.crop(Rect::new(crop.left as i32, crop.top as i32, keep_w, keep_h))
+}
+
+/// Color key filter: keys out pixels near a target BGRA colour by Euclidean RGB distance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorKey {
+    pub color: [u8; 4],
+    pub similarity: f32,
+    pub smoothness: f32,
+}
+
+impl Default for ColorKey {
+    fn default() -> Self {
+        Self {
+            color: [0, 255, 0, 255],
+            similarity: 0.15,
+            smoothness: 0.08,
+        }
+    }
+}
+
+impl ColorKey {
+    pub fn validate(&self) -> R<()> {
+        if !(0.0..=1.0).contains(&self.similarity) || !(0.0..=1.0).contains(&self.smoothness) {
+            return Err("Color key similarity and smoothness must be between 0 and 1".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn apply_color_key(frame: &mut Frame, key: &ColorKey) {
+    let sim = key.similarity.clamp(0.0, 1.0) * 441.673;
+    let smooth = key.smoothness.clamp(0.0, 1.0) * 441.673;
+    let kb = f32::from(key.color[0]);
+    let kg = f32::from(key.color[1]);
+    let kr = f32::from(key.color[2]);
+    for px in frame.bgra.chunks_exact_mut(4) {
+        let db = f32::from(px[0]) - kb;
+        let dg = f32::from(px[1]) - kg;
+        let dr = f32::from(px[2]) - kr;
+        let dist = (db * db + dg * dg + dr * dr).sqrt();
+        let alpha_factor = if dist <= sim {
+            0.0
+        } else if smooth <= 1e-4 || dist >= sim + smooth {
+            1.0
+        } else {
+            (dist - sim) / smooth
+        };
+        px[3] = (f32::from(px[3]) * alpha_factor).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Luma key filter: keys out pixels outside `[luma_min, luma_max]` with feathered edges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LumaKey {
+    pub luma_min: f32,
+    pub luma_max: f32,
+    pub smooth_min: f32,
+    pub smooth_max: f32,
+}
+
+impl Default for LumaKey {
+    fn default() -> Self {
+        Self {
+            luma_min: 0.0,
+            luma_max: 1.0,
+            smooth_min: 0.0,
+            smooth_max: 0.0,
+        }
+    }
+}
+
+impl LumaKey {
+    pub fn validate(&self) -> R<()> {
+        if !(0.0..=1.0).contains(&self.luma_min)
+            || !(0.0..=1.0).contains(&self.luma_max)
+            || self.luma_min > self.luma_max
+            || !(0.0..=1.0).contains(&self.smooth_min)
+            || !(0.0..=1.0).contains(&self.smooth_max)
+        {
+            return Err("Luma key thresholds and smoothing must lie in 0..=1 with min <= max".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn apply_luma_key(frame: &mut Frame, key: &LumaKey) {
+    for px in frame.bgra.chunks_exact_mut(4) {
+        let luma = (0.114 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.299 * f32::from(px[2])) / 255.0;
+        let lo_a = if luma < key.luma_min {
+            0.0
+        } else if key.smooth_min > 1e-4 && luma < key.luma_min + key.smooth_min {
+            (luma - key.luma_min) / key.smooth_min
+        } else {
+            1.0
+        };
+        let hi_a = if luma > key.luma_max {
+            0.0
+        } else if key.smooth_max > 1e-4 && luma > key.luma_max - key.smooth_max {
+            (key.luma_max - luma) / key.smooth_max
+        } else {
+            1.0
+        };
+        let keep = lo_a.min(hi_a).clamp(0.0, 1.0);
+        px[3] = (f32::from(px[3]) * keep).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// 3x3 unsharp-mask sharpen filter (`strength` in `0.0..=1.0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sharpen {
+    pub strength: f32,
+}
+
+impl Sharpen {
+    pub fn validate(&self) -> R<()> {
+        if !(0.0..=1.0).contains(&self.strength) {
+            return Err("Sharpen strength must be between 0 and 1".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn apply_sharpen(frame: &mut Frame, sharpen: &Sharpen) {
+    let s = sharpen.strength.clamp(0.0, 1.0);
+    if s <= 1e-4 || frame.width < 3 || frame.height < 3 {
+        return;
+    }
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let src = frame.bgra.clone();
+    for y in 1..(h - 1) {
+        for x in 1..(w - 1) {
+            let idx = (y * w + x) * 4;
+            for c in 0..3 {
+                let center = f32::from(src[idx + c]);
+                let avg = (f32::from(src[((y - 1) * w + x) * 4 + c])
+                    + f32::from(src[((y + 1) * w + x) * 4 + c])
+                    + f32::from(src[(y * w + (x - 1)) * 4 + c])
+                    + f32::from(src[(y * w + (x + 1)) * 4 + c]))
+                    * 0.25;
+                let sharp = center + (center - avg) * (s * 2.0);
+                frame.bgra[idx + c] = sharp.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Separable box blur filter (`radius` in `0..=32`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blur {
+    pub radius: u32,
+}
+
+impl Blur {
+    pub fn validate(&self) -> R<()> {
+        if self.radius > 32 {
+            return Err("Blur radius must be at most 32".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn apply_blur(frame: &mut Frame, blur: &Blur) {
+    let r = blur.radius.min(32) as isize;
+    if r == 0 || frame.width == 0 || frame.height == 0 {
+        return;
+    }
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let mut tmp = vec![0u8; frame.bgra.len()];
+    let denom = (2 * r + 1) as u32;
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0u32; 4];
+            for dx in -r..=r {
+                let sx = (x as isize + dx).clamp(0, (w - 1) as isize) as usize;
+                let p = (y * w + sx) * 4;
+                for c in 0..4 {
+                    sum[c] += u32::from(frame.bgra[p + c]);
+                }
+            }
+            let d = (y * w + x) * 4;
+            for c in 0..4 {
+                tmp[d + c] = (sum[c] / denom) as u8;
+            }
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0u32; 4];
+            for dy in -r..=r {
+                let sy = (y as isize + dy).clamp(0, (h - 1) as isize) as usize;
+                let p = (sy * w + x) * 4;
+                for c in 0..4 {
+                    sum[c] += u32::from(tmp[p + c]);
+                }
+            }
+            let d = (y * w + x) * 4;
+            for c in 0..4 {
+                frame.bgra[d + c] = (sum[c] / denom) as u8;
+            }
+        }
+    }
+}
+
+/// Looping scroll filter (pixels per second) for tickers and banners.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Scroll {
+    pub speed_x: f32,
+    pub speed_y: f32,
+}
+
+impl Scroll {
+    pub fn validate(&self) -> R<()> {
+        if !self.speed_x.is_finite() || !self.speed_y.is_finite() {
+            return Err("Scroll speeds must be finite".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn apply_scroll(frame: &mut Frame, scroll: &Scroll, pts_ms: u64) {
+    if scroll.speed_x.abs() < 1e-4 && scroll.speed_y.abs() < 1e-4 {
+        return;
+    }
+    let w = frame.width as i64;
+    let h = frame.height as i64;
+    if w == 0 || h == 0 {
+        return;
+    }
+    let sec = (pts_ms as f64) / 1000.0;
+    let ox = ((scroll.speed_x as f64 * sec).round() as i64).rem_euclid(w) as usize;
+    let oy = ((scroll.speed_y as f64 * sec).round() as i64).rem_euclid(h) as usize;
+    if ox == 0 && oy == 0 {
+        return;
+    }
+    let src = frame.bgra.clone();
+    let wu = w as usize;
+    let hu = h as usize;
+    for y in 0..hu {
+        let sy = (y + oy) % hu;
+        for x in 0..wu {
+            let sx = (x + ox) % wu;
+            let s = (sy * wu + sx) * 4;
+            let d = (y * wu + x) * 4;
+            frame.bgra[d..d + 4].copy_from_slice(&src[s..s + 4]);
+        }
+    }
+}
+
+/// Layer compositing blend mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Additive,
+    Multiply,
+    Screen,
+}
+
+impl BlendMode {
+    pub fn name(&self) -> &'static str {
+        match self {
+            BlendMode::Normal => "normal",
+            BlendMode::Additive => "additive",
+            BlendMode::Multiply => "multiply",
+            BlendMode::Screen => "screen",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
+            "normal" => BlendMode::Normal,
+            "additive" | "add" => BlendMode::Additive,
+            "multiply" => BlendMode::Multiply,
+            "screen" => BlendMode::Screen,
+            _ => return None,
+        })
+    }
+}
+
+pub fn apply_opacity(frame: &mut Frame, opacity: f32) {
+    let op = opacity.clamp(0.0, 1.0);
+    if (op - 1.0).abs() <= 1e-4 {
+        return;
+    }
+    for px in frame.bgra.chunks_exact_mut(4) {
+        px[3] = (f32::from(px[3]) * op).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+pub fn apply_flip(frame: &mut Frame, flip_h: bool, flip_v: bool) {
+    if !flip_h && !flip_v {
+        return;
+    }
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let src = frame.bgra.clone();
+    for y in 0..h {
+        let sy = if flip_v { h - 1 - y } else { y };
+        for x in 0..w {
+            let sx = if flip_h { w - 1 - x } else { x };
+            let s = (sy * w + sx) * 4;
+            let d = (y * w + x) * 4;
+            frame.bgra[d..d + 4].copy_from_slice(&src[s..s + 4]);
+        }
+    }
+}
+
+pub fn blend_over_with_mode(
+    canvas: &mut Frame,
+    overlay: &Frame,
+    ox: i32,
+    oy: i32,
+    mode: BlendMode,
+) {
+    if mode == BlendMode::Normal {
+        blend_over(canvas, overlay, ox, oy);
+        return;
+    }
+    let cw = canvas.width as i32;
+    let ch = canvas.height as i32;
+    for y in 0..overlay.height as i32 {
+        let dy = oy + y;
+        if dy < 0 || dy >= ch {
+            continue;
+        }
+        for x in 0..overlay.width as i32 {
+            let dx = ox + x;
+            if dx < 0 || dx >= cw {
+                continue;
+            }
+            let src = overlay.pixel(x as u32, y as u32);
+            let a = f32::from(src[3]) / 255.0;
+            if a <= 0.0 {
+                continue;
+            }
+            let dst = canvas.pixel(dx as u32, dy as u32);
+            let mut out = [0u8; 4];
+            for c in 0..3 {
+                let s = f32::from(src[c]) / 255.0;
+                let d = f32::from(dst[c]) / 255.0;
+                let blended = match mode {
+                    BlendMode::Normal => s,
+                    BlendMode::Additive => (d + s).min(1.0),
+                    BlendMode::Multiply => d * s,
+                    BlendMode::Screen => 1.0 - (1.0 - d) * (1.0 - s),
+                };
+                let mixed = d * (1.0 - a) + blended * a;
+                out[c] = (mixed * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+            out[3] = 255;
+            canvas.set_pixel(dx as u32, dy as u32, out);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

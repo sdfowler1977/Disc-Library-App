@@ -2696,7 +2696,7 @@ impl Studio {
     ) -> R<V> {
         let kind = SourceKind::parse(kind).ok_or_else(|| {
             format!(
-                "The source kind '{kind}' is not one of screen, window, camera, microphone, media, srt, sdi or color"
+                "The source kind '{kind}' is not one of screen, window, game, camera, microphone, media, image, text, browser, srt, sdi, network_stream, whep_stream or color"
             )
         })?;
         let (result, event) = {
@@ -2709,6 +2709,15 @@ impl Studio {
             let id = match (kind, id) {
                 (SourceKind::MediaFile, Some(path)) if Path::new(path).is_file() => path.to_string(),
                 (SourceKind::MediaFile, Some(_)) => return Err("Media source needs an existing file path".into()),
+                (SourceKind::Image, Some(path)) if Path::new(path).is_file() => path.to_string(),
+                (SourceKind::Image, Some(_)) => return Err("Image source needs an existing file path".into()),
+                (SourceKind::Text | SourceKind::Browser, Some(spec)) => {
+                    let trimmed = spec.trim();
+                    if trimmed.is_empty() {
+                        return Err("Text/browser source needs non-empty content or file path".into());
+                    }
+                    trimmed.to_string()
+                }
                 (SourceKind::Srt, Some(endpoint)) => {
                     if !matches!(crate::screen_capture::studio::stream::Endpoint::parse(endpoint)?, crate::screen_capture::studio::stream::Endpoint::Srt { .. }) {
                         return Err("SRT source needs an srt endpoint".into());
@@ -4980,7 +4989,7 @@ impl State {
         // the server takes a single command.
         crate::capture_studio_widgets::validate_shipped_declarations()
             .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-        crate::dazzle_studio_shell::validate_shipped_studio_shell()
+        crate::studio_shell::validate_shipped_studio_shell()
             .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
         crate::dazzle_hdr_replay_widgets::validate_shipped_declarations()
             .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
@@ -6019,36 +6028,75 @@ impl Desktop {
                 });
             } else if name == "radio_podcast" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
-                entry["inputSchema"]["properties"] = json!({
-                    "input": {"type": ["object", "string"]},
-                    "action": {"type": "string", "enum": crate::radio_podcast::ACTIONS},
-                    "url": {"type": "string"},
-                    "stations": {"type": "array", "items": {"type": "string"}},
-                    "station_name": {"type": "string"},
-                    "output_dir": {"type": "string"},
-                    "output_format": {"type": "string", "enum": crate::radio_podcast::OUTPUT_FORMAT_CHOICES},
-                    "bitrate_kbps": {"type": "integer", "minimum": 32, "maximum": 510},
-                    "write_tags": {"type": "boolean"},
-                    "skip_duplicates": {"type": "boolean"},
-                    "artist_filter": {"type": "string"},
-                    "title_filter": {"type": "string"},
-                    "genre_filter": {"type": "string"},
-                    "max_tracks": {"type": "integer", "minimum": 1},
-                    "max_bytes": {"type": "integer", "minimum": 1024},
-                    "max_duration_seconds": {"type": "integer", "minimum": 1},
-                    "timeout_ms": {"type": "integer", "minimum": 500},
-                    "plan_id": {"type": "string"},
-                    "name": {"type": "string"},
-                    "feed_url": {"type": "string"},
-                    "subscription_id": {"type": "string"},
-                    "guid": {"type": "string"},
-                    "episode_index": {"type": "integer", "minimum": 0},
-                    "enclosure_url": {"type": "string"},
-                    "max_episodes": {"type": "integer", "minimum": 1},
-                    "sync_all": {"type": "boolean"},
-                    "overwrite": {"type": "boolean"},
-                    "catalog_path": {"type": "string"}
-                });
+                let mut props = serde_json::Map::new();
+                for block in [
+                    json!({
+                        "input": {"type": ["object", "string"]},
+                        "action": {"type": "string", "enum": crate::radio_podcast::ACTIONS},
+                        "url": {"type": "string"},
+                        "stations": {"type": "array", "items": {"type": "string"}},
+                        "station_ids": {"type": "array", "items": {"type": "string"}},
+                        "station_name": {"type": "string"},
+                        "station_id": {"type": "string"},
+                        "output_dir": {"type": "string"},
+                        "output_format": {"type": "string", "enum": crate::radio_podcast::OUTPUT_FORMAT_CHOICES},
+                        "bitrate_kbps": {"type": "integer", "minimum": 32, "maximum": 510},
+                        "write_tags": {"type": "boolean"},
+                        "skip_duplicates": {"type": "boolean"},
+                        "artist_filter": {"type": "string"},
+                        "title_filter": {"type": "string"},
+                        "genre_filter": {"type": "string"},
+                        "artist_filters": {"type": "array", "items": {"type": "string"}},
+                        "title_filters": {"type": "array", "items": {"type": "string"}},
+                        "genre_filters": {"type": "array", "items": {"type": "string"}},
+                        "max_tracks": {"type": "integer", "minimum": 1},
+                        "max_bytes": {"type": "integer", "minimum": 1024},
+                        "max_duration_seconds": {"type": "integer", "minimum": 1},
+                        "max_stations": {"type": "integer", "minimum": 1, "maximum": 100},
+                        "timeout_ms": {"type": "integer", "minimum": 500},
+                        "plan_id": {"type": "string"},
+                        "wishlist_id": {"type": "string"},
+                        "name": {"type": "string"},
+                        "enabled": {"type": "boolean"}
+                    }),
+                    json!({
+                        "cadence_seconds": {"type": "integer", "minimum": 0},
+                        "start_at_unix": {"type": "integer", "minimum": 0},
+                        "stop_at_unix": {"type": "integer", "minimum": 0},
+                        "now_unix": {"type": "integer", "minimum": 0},
+                        "run_for_seconds": {"type": "integer", "minimum": 1, "maximum": 3600},
+                        "max_ticks": {"type": "integer", "minimum": 1, "maximum": 1000},
+                        "poll_interval_ms": {"type": "integer", "minimum": 25, "maximum": 60000},
+                        "query": {"type": "string"},
+                        "genre": {"type": "string"},
+                        "country": {"type": "string"},
+                        "language": {"type": "string"},
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                        "min_bitrate_kbps": {"type": "integer", "minimum": 0},
+                        "offset": {"type": "integer", "minimum": 0},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 500},
+                        "import_source": {"type": "string"},
+                        "import_format": {"type": "string"},
+                        "feed_url": {"type": "string"},
+                        "subscription_id": {"type": "string"},
+                        "auto_refresh": {"type": "boolean"},
+                        "refresh_interval_seconds": {"type": "integer", "minimum": 0},
+                        "auto_download": {"type": "boolean"},
+                        "max_auto_episodes": {"type": "integer", "minimum": 1},
+                        "guid": {"type": "string"},
+                        "episode_index": {"type": "integer", "minimum": 0},
+                        "enclosure_url": {"type": "string"},
+                        "max_episodes": {"type": "integer", "minimum": 1},
+                        "sync_all": {"type": "boolean"},
+                        "overwrite": {"type": "boolean"},
+                        "catalog_path": {"type": "string"}
+                    }),
+                ] {
+                    if let serde_json::Value::Object(map) = block {
+                        props.extend(map);
+                    }
+                }
+                entry["inputSchema"]["properties"] = serde_json::Value::Object(props);
             } else if name == "audio_track_splitter" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({

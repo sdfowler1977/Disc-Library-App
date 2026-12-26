@@ -425,3 +425,226 @@ fn subscribes_refreshes_and_downloads_rss_podcast_episodes_via_cli_and_rpc() {
     let unsub = work.cli(&json!({"action": "podcast_unsubscribe", "subscription_id": sub_id}));
     assert_eq!(unsub["removed"], true);
 }
+
+#[test]
+fn directory_wishlist_and_durable_scheduler_automate_radio_and_podcasts() {
+    let work = Work::new("dir-wish-sched");
+
+    // 1. Built-in curated directory search + genre listing + custom import (M3U + PLS).
+    let genres = work.cli(&json!({"action": "directory_genres"}));
+    assert!(
+        genres["genres"].as_array().is_some_and(|g| g.len() >= 10),
+        "built-in directory must offer broad genres: {genres}"
+    );
+    let search = work.cli(&json!({"action": "directory_search", "genre": "Jazz", "limit": 20}));
+    assert!(
+        search["total_matches"].as_u64().unwrap_or(0) >= 1,
+        "built-in directory search must find Jazz stations: {search}"
+    );
+
+    let song1 = synth_mp3(440.0, 22_050);
+    let song2 = synth_mp3(587.33, 22_050);
+    let metaint = 2048usize;
+    let payload = build_icy_payload(
+        metaint,
+        &[
+            ("Nocturne Trio - Blue Velvet", &song1),
+            ("Other Group - Skip", &song2),
+        ],
+    );
+    let (station_url, h_wish) = spawn_icy_station("Midnight Jazz Lab", "Jazz", metaint, payload.clone());
+
+    let m3u_file = work.path("stations.m3u");
+    fs::write(
+        &m3u_file,
+        format!("#EXTM3U\n#EXTINF:-1 group-title=\"Jazz\",Midnight Jazz Lab\n{station_url}\n"),
+    )
+    .unwrap();
+    let imported = work.cli(&json!({
+        "action": "directory_import",
+        "import_source": m3u_file,
+    }));
+    assert_eq!(imported["imported_count"], 1, "{imported}");
+    let found = work.cli(&json!({"action": "directory_search", "query": "Midnight Jazz Lab"}));
+    let station_id = found["stations"][0]["id"].as_str().unwrap().to_owned();
+
+    // 2. Multi-rule wishlist matching via station_ids resolved from the directory.
+    let wish_out = work.path("wishlist-matched");
+    let wish = work.cli(&json!({
+        "action": "wishlist_add",
+        "name": "Nocturne Jazz Hunt",
+        "artist_filters": ["Nocturne Trio"],
+        "genre_filters": ["Jazz"],
+        "station_ids": [station_id],
+        "output_dir": wish_out,
+        "output_format": "source",
+        "max_tracks": 2,
+        "max_duration_seconds": 5,
+    }));
+    let wishlist_id = wish["wishlist"]["id"].as_str().unwrap().to_owned();
+    let wish_run = work.cli(&json!({"action": "wishlist_run", "wishlist_id": wishlist_id}));
+    h_wish.join().unwrap();
+    assert_eq!(wish_run["tracks_written"], 1, "{wish_run}");
+
+    // 3. Durable timed radio plan + auto-refresh/auto-download podcast driven by scheduler_tick.
+    let (sched_station_url, h_sched) =
+        spawn_icy_station("Scheduled FM", "Ambient", metaint, payload);
+    let sched_out = work.path("sched-radio");
+    let now_unix = 1_800_000_000u64;
+    let plan = work.cli(&json!({
+        "action": "plan_add",
+        "name": "Hourly Ambient Show",
+        "stations": [sched_station_url],
+        "output_dir": sched_out,
+        "output_format": "source",
+        "max_tracks": 2,
+        "max_duration_seconds": 5,
+        "cadence_seconds": 3600,
+        "start_at_unix": now_unix - 10,
+    }));
+    assert_eq!(plan["plan"]["cadence_seconds"], 3600, "{plan}");
+
+    // Local RSS + MP3 enclosure server for scheduled auto-refresh + auto-download.
+    let ep_mp3 = synth_mp3(523.25, 22_050);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let ep_clone = ep_mp3.clone();
+    let pod_server = thread::spawn(move || {
+        for _ in 0..3 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut req_buf = [0u8; 4096];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (ct, body): (&str, Vec<u8>) = if path == "/auto-feed.xml" {
+                let xml = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+                    <rss version="2.0"><channel>
+                      <title>Scheduled Audio Journal</title>
+                      <item>
+                        <title>Issue 10</title>
+                        <guid>journal-10</guid>
+                        <enclosure url="http://127.0.0.1:{port}/issue10.mp3" length="{}" type="audio/mpeg" />
+                      </item>
+                    </channel></rss>"#,
+                    ep_clone.len()
+                );
+                ("application/rss+xml", xml.into_bytes())
+            } else {
+                ("audio/mpeg", ep_clone.clone())
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+        }
+    });
+
+    let pod_dir = work.path("auto-podcasts");
+    let sub = work.cli(&json!({
+        "action": "podcast_subscribe",
+        "feed_url": format!("http://127.0.0.1:{port}/auto-feed.xml"),
+        "output_dir": pod_dir,
+        "auto_refresh": true,
+        "refresh_interval_seconds": 60,
+        "auto_download": true,
+        "max_auto_episodes": 2,
+    }));
+    assert_eq!(sub["subscription"]["auto_refresh"], true, "{sub}");
+    assert_eq!(sub["subscription"]["auto_download"], true, "{sub}");
+
+    let tick = work.cli(&json!({
+        "action": "scheduler_tick",
+        "now_unix": now_unix + 120,
+    }));
+    h_sched.join().unwrap();
+    pod_server.join().unwrap();
+    assert_eq!(
+        tick["plans_executed"].as_array().map(|a| a.len()),
+        Some(1),
+        "timed radio plan must execute on tick: {tick}"
+    );
+    assert_eq!(
+        tick["podcasts_refreshed"].as_array().map(|a| a.len()),
+        Some(1),
+        "auto-refresh podcast must refresh on tick: {tick}"
+    );
+    assert_eq!(
+        tick["podcast_downloads"].as_array().map(|a| a.len()),
+        Some(1),
+        "auto-download podcast must fetch new episode on tick: {tick}"
+    );
+
+    let status = work.cli(&json!({"action": "scheduler_status", "now_unix": now_unix + 121}));
+    assert_eq!(
+        status["plans"][0]["due_now"], false,
+        "executed plan must advance next_run_unix: {status}"
+    );
+    assert_eq!(
+        status["podcasts"][0]["due_now"], false,
+        "refreshed podcast must advance next_refresh_unix: {status}"
+    );
+}
+
+#[test]
+fn bare_local_path_limit_scoped_failure_isolation_and_artifact_free_execution() {
+    let work = Work::new("limits-isolation");
+
+    // 1. Seed a valid directory entry first to prove later failures never corrupt state.
+    let added = work.cli(&json!({
+        "action": "directory_add",
+        "name": "Clean Preservation FM",
+        "url": "http://127.0.0.1:9/stream",
+        "genre": "Classical",
+    }));
+    assert!(added["station"]["id"].as_str().is_some(), "{added}");
+
+    // 2. Oversized bare local file passed as podcast feed must fail cleanly without OOM or state corruption.
+    let oversized_feed = work.path("huge-feed.xml");
+    let big_bytes = vec![b'x'; 256 * 1024];
+    fs::write(&oversized_feed, &big_bytes).unwrap();
+    let bad = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &work.dir)
+        .args([
+            "--radio-podcast",
+            &json!({
+                "action": "podcast_subscribe",
+                "feed_url": oversized_feed,
+                "max_bytes": 4096,
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run oversized bare path");
+    assert!(
+        !bad.status.success(),
+        "oversized bare local feed exceeding max_bytes must fail cleanly"
+    );
+
+    // 3. Scoped-failure isolation: immediately subsequent valid operation succeeds and state is intact.
+    let check = work.cli(&json!({"action": "directory_search", "query": "Clean Preservation"}));
+    assert_eq!(
+        check["total_matches"], 1,
+        "failed request must not corrupt existing persisted directory state: {check}"
+    );
+
+    // 4. Artifact-free ordinary execution: no leftover .tmp files in data dir.
+    let stray: Vec<_> = fs::read_dir(&work.dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.ends_with(".tmp") || n.contains(".part")
+        })
+        .collect();
+    assert!(stray.is_empty(), "ordinary execution must leave zero stray temp files: {stray:?}");
+}

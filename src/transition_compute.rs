@@ -1,5 +1,5 @@
-//! Hardware-accelerated 16-bit scene transition execution with DirectML/CUDA
-//! GPU dispatch, runtime-dispatched Arm NEON / x86_64 AVX2 / SSE2 CPU vector
+//! Hardware-accelerated 16-bit scene transition execution with GPU compute
+//! dispatch, runtime-dispatched Arm NEON / x86_64 AVX2 / SSE2 CPU vector
 //! kernels, and deterministic multicore CPU fallback (R4 + R20).
 
 use std::time::Instant;
@@ -367,22 +367,11 @@ unsafe fn blend_per_pixel_sse2(a: &[u16], b: &[u16], weights: &[f32], dst: &mut 
 }
 
 fn gpu_engine_name() -> &'static str {
-    #[cfg(windows)]
-    {
-        "directml-gpu"
-    }
-    #[cfg(target_os = "linux")]
-    {
-        "cuda-gpu"
-    }
-    #[cfg(not(any(windows, target_os = "linux")))]
-    {
-        "gpu-compute"
-    }
+    "gpu-compute"
 }
 
 /// Execute one 16-bit RGBA blend stage on the best available accelerator
-/// (DirectML/CUDA GPU when `use_gpu` is true and the device succeeds within the
+/// (GPU compute device when `use_gpu` is true and the device succeeds within the
 /// active memory budget; otherwise runtime-dispatched NEON/AVX2/SSE2 multicore CPU).
 fn execute_stage(
     stage: &BlendStage,
@@ -445,7 +434,7 @@ fn execute_stage(
 }
 
 /// Render one `SceneChange` moment through the heterogeneous compute path:
-/// DirectML / CUDA GPU by default when `topology.accelerators_enabled` is true
+/// GPU compute by default when `topology.accelerators_enabled` is true
 /// and a compatible GPU is available within R16 memory budgets, with truthful
 /// deterministic Arm NEON / x86_64 AVX2/SSE2 multicore CPU fallback.
 pub fn render_transition_frame(

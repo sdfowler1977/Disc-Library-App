@@ -1334,7 +1334,7 @@ fn the_stinger_easing_moves_coverage_transition_point_and_audio_gains() {
     assert_eq!(ease_out.render(1200), second_scene());
 }
 
-/// OBS-style animated track-matte stingers (separate matte clip, side-by-side,
+/// Animated track-matte stingers (separate matte clip, side-by-side,
 /// and stacked layouts, both luma and alpha modes, plus inversion) drive the
 /// pixel-by-pixel reveal from scene A to scene B while compositing the overlay.
 #[test]

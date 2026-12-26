@@ -9,7 +9,10 @@
 
 use serde_json::{json, Value};
 
-use super::filters::{ChromaKey, ColorCorrection, FitMode};
+use super::filters::{
+    BlendMode, Blur, ChromaKey, ColorCorrection, ColorKey, CropPad, FitMode, LumaKey, Scroll,
+    Sharpen,
+};
 use super::super::frame::R;
 use super::sources::SourceKind;
 use crate::queue;
@@ -31,7 +34,10 @@ pub struct SourceSpec {
     pub id: String,
 }
 
-/// One layer of a scene: a source, where it sits, and its filters.
+/// Default multi-track audio routing mask (Tracks 1–6 enabled).
+pub const ALL_AUDIO_TRACKS_MASK: u8 = 0b0011_1111;
+
+/// One layer of a scene: a source, where it sits, its filter chain, and multi-track audio routing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
     pub name: String,
@@ -41,6 +47,18 @@ pub struct Layer {
     pub fit: FitMode,
     pub chroma_key: Option<ChromaKey>,
     pub color: Option<ColorCorrection>,
+    pub crop_pad: Option<CropPad>,
+    pub color_key: Option<ColorKey>,
+    pub luma_key: Option<LumaKey>,
+    pub sharpen: Option<Sharpen>,
+    pub blur: Option<Blur>,
+    pub scroll: Option<Scroll>,
+    pub opacity: f32,
+    pub blend_mode: BlendMode,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    /// Bitmask of recording audio tracks (bits 0..5 -> Tracks 1..6) this layer routes into.
+    pub audio_tracks: u8,
 }
 
 impl Layer {
@@ -59,6 +77,17 @@ impl Layer {
             fit: FitMode::Fit,
             chroma_key: None,
             color: None,
+            crop_pad: None,
+            color_key: None,
+            luma_key: None,
+            sharpen: None,
+            blur: None,
+            scroll: None,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            flip_h: false,
+            flip_v: false,
+            audio_tracks: ALL_AUDIO_TRACKS_MASK,
         }
     }
 
@@ -71,6 +100,24 @@ impl Layer {
         }
         if let Some(color) = &self.color {
             color.validate()?;
+        }
+        if let Some(ck) = &self.color_key {
+            ck.validate()?;
+        }
+        if let Some(lk) = &self.luma_key {
+            lk.validate()?;
+        }
+        if let Some(sh) = &self.sharpen {
+            sh.validate()?;
+        }
+        if let Some(bl) = &self.blur {
+            bl.validate()?;
+        }
+        if let Some(sc) = &self.scroll {
+            sc.validate()?;
+        }
+        if !(0.0..=1.0).contains(&self.opacity) {
+            return Err(format!("The layer '{}' opacity must be between 0 and 1", self.name));
         }
         Ok(())
     }
@@ -282,7 +329,7 @@ impl Layer {
                 "saturation": cc.saturation,
             })
         });
-        json!({
+        let mut obj = json!({
             "name": self.name,
             "source": {
                 "kind": self.source.kind.name(),
@@ -296,7 +343,43 @@ impl Layer {
             "fit": self.fit.name(),
             "chroma_key": chroma_key,
             "color": color,
-        })
+        });
+        if let Some(map) = obj.as_object_mut() {
+            if let Some(cp) = self.crop_pad {
+                map.insert("crop_pad".into(), json!({"left": cp.left, "right": cp.right, "top": cp.top, "bottom": cp.bottom}));
+            }
+            if let Some(ck) = self.color_key {
+                map.insert("color_key".into(), json!({"color": ck.color, "similarity": ck.similarity, "smoothness": ck.smoothness}));
+            }
+            if let Some(lk) = self.luma_key {
+                map.insert("luma_key".into(), json!({"luma_min": lk.luma_min, "luma_max": lk.luma_max, "smooth_min": lk.smooth_min, "smooth_max": lk.smooth_max}));
+            }
+            if let Some(sh) = self.sharpen {
+                map.insert("sharpen".into(), json!({"strength": sh.strength}));
+            }
+            if let Some(bl) = self.blur {
+                map.insert("blur".into(), json!({"radius": bl.radius}));
+            }
+            if let Some(sc) = self.scroll {
+                map.insert("scroll".into(), json!({"speed_x": sc.speed_x, "speed_y": sc.speed_y}));
+            }
+            if (self.opacity - 1.0).abs() > 1e-6 {
+                map.insert("opacity".into(), json!(self.opacity));
+            }
+            if self.blend_mode != BlendMode::Normal {
+                map.insert("blend_mode".into(), json!(self.blend_mode.name()));
+            }
+            if self.flip_h {
+                map.insert("flip_h".into(), json!(true));
+            }
+            if self.flip_v {
+                map.insert("flip_v".into(), json!(true));
+            }
+            if self.audio_tracks != ALL_AUDIO_TRACKS_MASK {
+                map.insert("audio_tracks".into(), json!(self.audio_tracks));
+            }
+        }
+        obj
     }
 
     pub fn from_json(value: &Value, canvas_width: u32, canvas_height: u32) -> R<Self> {
@@ -384,6 +467,74 @@ impl Layer {
                 })
             }
         };
+        let crop_pad = match value.get("crop_pad") {
+            Some(Value::Null) | None => None,
+            Some(v) => Some(CropPad {
+                left: v.get("left").and_then(Value::as_u64).unwrap_or(0) as u32,
+                right: v.get("right").and_then(Value::as_u64).unwrap_or(0) as u32,
+                top: v.get("top").and_then(Value::as_u64).unwrap_or(0) as u32,
+                bottom: v.get("bottom").and_then(Value::as_u64).unwrap_or(0) as u32,
+            }),
+        };
+        let color_key = match value.get("color_key") {
+            Some(Value::Null) | None => None,
+            Some(v) => {
+                let mut col = [0u8, 255, 0, 255];
+                if let Some(arr) = v.get("color").and_then(Value::as_array) {
+                    if arr.len() == 4 {
+                        for (slot, ch) in col.iter_mut().zip(arr.iter()) {
+                            *slot = ch.as_u64().unwrap_or(0) as u8;
+                        }
+                    }
+                }
+                Some(ColorKey {
+                    color: col,
+                    similarity: v.get("similarity").and_then(Value::as_f64).unwrap_or(0.15) as f32,
+                    smoothness: v.get("smoothness").and_then(Value::as_f64).unwrap_or(0.08) as f32,
+                })
+            }
+        };
+        let luma_key = match value.get("luma_key") {
+            Some(Value::Null) | None => None,
+            Some(v) => Some(LumaKey {
+                luma_min: v.get("luma_min").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                luma_max: v.get("luma_max").and_then(Value::as_f64).unwrap_or(1.0) as f32,
+                smooth_min: v.get("smooth_min").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                smooth_max: v.get("smooth_max").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+            }),
+        };
+        let sharpen = match value.get("sharpen") {
+            Some(Value::Null) | None => None,
+            Some(v) => Some(Sharpen {
+                strength: v.get("strength").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+            }),
+        };
+        let blur = match value.get("blur") {
+            Some(Value::Null) | None => None,
+            Some(v) => Some(Blur {
+                radius: v.get("radius").and_then(Value::as_u64).unwrap_or(0) as u32,
+            }),
+        };
+        let scroll = match value.get("scroll") {
+            Some(Value::Null) | None => None,
+            Some(v) => Some(Scroll {
+                speed_x: v.get("speed_x").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+                speed_y: v.get("speed_y").and_then(Value::as_f64).unwrap_or(0.0) as f32,
+            }),
+        };
+        let opacity = value.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+        let blend_mode = match value.get("blend_mode").and_then(Value::as_str) {
+            Some(b) => BlendMode::parse(b)
+                .ok_or_else(|| format!("The layer '{name}' names an unknown blend mode: {b}"))?,
+            None => BlendMode::Normal,
+        };
+        let flip_h = value.get("flip_h").and_then(Value::as_bool).unwrap_or(false);
+        let flip_v = value.get("flip_v").and_then(Value::as_bool).unwrap_or(false);
+        let audio_tracks = value
+            .get("audio_tracks")
+            .and_then(Value::as_u64)
+            .map(|v| (v as u8) & ALL_AUDIO_TRACKS_MASK)
+            .unwrap_or(ALL_AUDIO_TRACKS_MASK);
         let layer = Self {
             name,
             source: SourceSpec { kind, id },
@@ -392,6 +543,17 @@ impl Layer {
             fit,
             chroma_key,
             color,
+            crop_pad,
+            color_key,
+            luma_key,
+            sharpen,
+            blur,
+            scroll,
+            opacity,
+            blend_mode,
+            flip_h,
+            flip_v,
+            audio_tracks,
         };
         layer.validate()?;
         Ok(layer)

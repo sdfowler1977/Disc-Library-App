@@ -64,6 +64,20 @@ fn promote_u32(field: &mut u32, default: u32, gui: &str) {
     }
 }
 
+fn promote_u8(field: &mut u8, default: u8, gui: &str) {
+    let resolved = resolve_config_gui(&field.to_string(), &default.to_string(), gui);
+    if let Ok(n) = resolved.parse::<u8>() {
+        *field = n;
+    }
+}
+
+fn promote_i64(field: &mut i64, default: i64, gui: &str) {
+    let resolved = resolve_config_gui(&field.to_string(), &default.to_string(), gui);
+    if let Ok(n) = resolved.parse::<i64>() {
+        *field = n;
+    }
+}
+
 fn promote_str(field: &mut String, default: &str, gui: &str) {
     *field = resolve_config_gui(field, default, gui);
 }
@@ -79,10 +93,28 @@ pub fn promote_extra(engine: &mut EngineSettings, extra: &ExtraSettings) {
     promote_str(&mut s.stream_endpoint, "", &extra.capture_stream);
     promote_u32(&mut b.video_bitrate_kbps, 8_000, &extra.capture_video_bitrate_kbps);
     promote_u32(&mut s.video_bitrate_kbps, 8_000, &extra.capture_video_bitrate_kbps);
+    promote_u32(&mut b.max_video_bitrate_kbps, 0, &extra.capture_max_video_bitrate_kbps);
+    promote_u32(&mut s.max_video_bitrate_kbps, 0, &extra.capture_max_video_bitrate_kbps);
     promote_u32(&mut b.fps, 30, &extra.capture_fps);
     promote_u32(&mut s.fps, 30, &extra.capture_fps);
     promote_str(&mut b.rate_control, "vbr", &extra.capture_rate_control);
     promote_str(&mut s.rate_control, "vbr", &extra.capture_rate_control);
+    let inferred_passes = if b.rate_control.eq_ignore_ascii_case("vbr_2pass") {
+        "2"
+    } else {
+        ""
+    };
+    let gui_passes = if extra.capture_vbr_passes.trim().is_empty() {
+        inferred_passes
+    } else {
+        extra.capture_vbr_passes.trim()
+    };
+    promote_u8(&mut b.vbr_passes, 1, gui_passes);
+    promote_u8(&mut s.vbr_passes, 1, gui_passes);
+    promote_u8(&mut b.qp_crf, 18, &extra.capture_qp_crf);
+    promote_u8(&mut s.qp_crf, 18, &extra.capture_qp_crf);
+    promote_i64(&mut b.audio_sync_offset_ms, 0, &extra.capture_audio_sync_offset_ms);
+    promote_i64(&mut s.audio_sync_offset_ms, 0, &extra.capture_audio_sync_offset_ms);
     promote_str(&mut b.video_codec, "h264", &extra.capture_codec);
     promote_str(&mut s.video_codec, "h264", &extra.capture_codec);
     promote_u32(&mut b.keyframe_interval_frames, 0, &extra.capture_keyframes);
@@ -229,20 +261,49 @@ pub fn apply_studio(
         }
     }
     if let Some(SettingValue::Text(v)) = is_explicit("output.rate_control") {
-        let mapped = match v.as_str() {
-            "crf" => "cqp",
-            "abr" => "vbr",
-            other => other,
+        let mapped = match v.trim().to_ascii_lowercase().as_str() {
+            "abr" => "vbr".to_owned(),
+            other => other.to_owned(),
         };
-        if disc_os_ffi::encode_settings::EncodeRateControl::parse(mapped).is_some() {
-            engine.basic.rate_control = mapped.to_owned();
-            engine.studio.rate_control = mapped.to_owned();
+        if disc_os_ffi::encode_settings::EncodeRateControl::parse(&mapped).is_some() {
+            engine.basic.rate_control = mapped.clone();
+            engine.studio.rate_control = mapped.clone();
+            if mapped == "vbr_2pass" {
+                engine.basic.vbr_passes = 2;
+                engine.studio.vbr_passes = 2;
+            } else if mapped == "vbr_1pass" {
+                engine.basic.vbr_passes = 1;
+                engine.studio.vbr_passes = 1;
+            }
         }
     }
     if let Some(SettingValue::Int(v)) = is_explicit("output.video_bitrate_kbps") {
         let kbps = pixels_or_rate("output.video_bitrate_kbps", v)?;
         engine.basic.video_bitrate_kbps = kbps;
         engine.studio.video_bitrate_kbps = kbps;
+    }
+    if let Some(SettingValue::Int(v)) = is_explicit("output.video_max_bitrate_kbps") {
+        let max_kbps = pixels_or_rate("output.video_max_bitrate_kbps", v)?;
+        engine.basic.max_video_bitrate_kbps = max_kbps;
+        engine.studio.max_video_bitrate_kbps = max_kbps;
+    }
+    if let Some(SettingValue::Text(v)) = is_explicit("output.multipass") {
+        let passes = if matches!(v.trim().to_ascii_lowercase().as_str(), "two_pass" | "2pass") {
+            2u8
+        } else {
+            1u8
+        };
+        engine.basic.vbr_passes = passes;
+        engine.studio.vbr_passes = passes;
+    }
+    if let Some(SettingValue::Int(v)) = is_explicit("output.qp_crf") {
+        let qp = u8::try_from(v.clamp(0, 51)).unwrap_or(18);
+        engine.basic.qp_crf = qp;
+        engine.studio.qp_crf = qp;
+    }
+    if let Some(SettingValue::Int(v)) = is_explicit("audio.sync_offset_ms") {
+        engine.basic.audio_sync_offset_ms = v;
+        engine.studio.audio_sync_offset_ms = v;
     }
     if let Some(SettingValue::Int(v)) = is_explicit("output.audio_bitrate_kbps") {
         let kbps = pixels_or_rate("output.audio_bitrate_kbps", v)?;
@@ -455,6 +516,12 @@ pub fn apply_overrides(engine: &mut EngineSettings) {
             s.video_bitrate_kbps = n;
         }
     }
+    if let Some(v) = top_layer("capture_max_video_bitrate_kbps", "DISC_CAPTURE_MAX_BITRATE") {
+        if let Ok(n) = v.parse::<u32>() {
+            b.max_video_bitrate_kbps = n;
+            s.max_video_bitrate_kbps = n;
+        }
+    }
     if let Some(v) = top_layer("capture_fps", "DISC_CAPTURE_FPS") {
         if let Ok(n) = v.parse::<u32>() {
             b.fps = n;
@@ -462,8 +529,33 @@ pub fn apply_overrides(engine: &mut EngineSettings) {
         }
     }
     if let Some(v) = top_layer("capture_rate_control", "DISC_CAPTURE_RATE_CONTROL") {
+        if v.eq_ignore_ascii_case("vbr_2pass") {
+            b.vbr_passes = 2;
+            s.vbr_passes = 2;
+        } else if v.eq_ignore_ascii_case("vbr_1pass") {
+            b.vbr_passes = 1;
+            s.vbr_passes = 1;
+        }
         b.rate_control = v.clone();
         s.rate_control = v;
+    }
+    if let Some(v) = top_layer("capture_vbr_passes", "DISC_CAPTURE_VBR_PASSES") {
+        if let Ok(n) = v.parse::<u8>() {
+            b.vbr_passes = n;
+            s.vbr_passes = n;
+        }
+    }
+    if let Some(v) = top_layer("capture_qp_crf", "DISC_CAPTURE_QP_CRF") {
+        if let Ok(n) = v.parse::<u8>() {
+            b.qp_crf = n;
+            s.qp_crf = n;
+        }
+    }
+    if let Some(v) = top_layer("capture_audio_sync_offset_ms", "DISC_CAPTURE_AUDIO_SYNC_MS") {
+        if let Ok(n) = v.parse::<i64>() {
+            b.audio_sync_offset_ms = n;
+            s.audio_sync_offset_ms = n;
+        }
     }
     if let Some(v) = top_layer("capture_codec", "DISC_CAPTURE_CODEC") {
         b.video_codec = v.clone();
@@ -555,11 +647,27 @@ pub fn video_settings(
     height: u32,
     pixel_format: EncodePixelFormat,
 ) -> VideoEncodeSettings {
-    let (bitrate_kbps, fps, rate_control, codec, keyframes, bframes, lookahead) = match mode {
+    let (
+        bitrate_kbps,
+        max_bitrate_kbps,
+        fps,
+        rate_control,
+        vbr_passes,
+        qp_crf,
+        audio_sync_offset_ms,
+        codec,
+        keyframes,
+        bframes,
+        lookahead,
+    ) = match mode {
         EngineMode::Basic => (
             engine.basic.video_bitrate_kbps,
+            engine.basic.max_video_bitrate_kbps,
             engine.basic.fps,
             engine.basic.rate_control.as_str(),
+            engine.basic.vbr_passes,
+            engine.basic.qp_crf,
+            engine.basic.audio_sync_offset_ms,
             engine.basic.video_codec.as_str(),
             engine.basic.keyframe_interval_frames,
             engine.basic.bframes,
@@ -567,21 +675,35 @@ pub fn video_settings(
         ),
         EngineMode::Studio => (
             engine.studio.video_bitrate_kbps,
+            engine.studio.max_video_bitrate_kbps,
             engine.studio.fps,
             engine.studio.rate_control.as_str(),
+            engine.studio.vbr_passes,
+            engine.studio.qp_crf,
+            engine.studio.audio_sync_offset_ms,
             engine.studio.video_codec.as_str(),
             engine.studio.keyframe_interval_frames,
             engine.studio.bframes,
             engine.studio.lookahead_frames,
         ),
     };
+    let parsed_rc = EncodeRateControl::parse(rate_control)
+        .unwrap_or(EncodeRateControl::VariableBitrate);
+    let effective_passes = if parsed_rc == EncodeRateControl::VariableBitrateTwoPass {
+        2
+    } else {
+        vbr_passes.clamp(1, 2)
+    };
     VideoEncodeSettings {
         width,
         height,
         fps,
         bitrate_bps: u64::from(bitrate_kbps) * 1_000,
-        rate_control: EncodeRateControl::parse(rate_control)
-            .unwrap_or(EncodeRateControl::VariableBitrate),
+        max_bitrate_bps: u64::from(max_bitrate_kbps) * 1_000,
+        rate_control: parsed_rc,
+        vbr_passes: effective_passes,
+        qp_crf: qp_crf.min(51),
+        audio_sync_offset_ms,
         lookahead_frames: lookahead,
         bframes,
         keyframe_interval_frames: keyframes,
@@ -833,7 +955,11 @@ mod tests {
                 height: 1080,
                 fps,
                 bitrate_bps: 8_000_000,
+                max_bitrate_bps: 0,
                 rate_control: EncodeRateControl::VariableBitrate,
+                vbr_passes: 1,
+                qp_crf: 18,
+                audio_sync_offset_ms: 0,
                 lookahead_frames: 4,
                 bframes: 3,
                 keyframe_interval_frames: 0,
