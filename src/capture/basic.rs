@@ -40,7 +40,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use disc_os_ffi::capture_devices::{CaptureRect, MonitorInfo};
+use disc_os_ffi::capture_devices::{CaptureRect, MonitorInfo, WindowInfo};
 
 use super::analysis::{analyze_frame, find_playing_content, AudioChunk, FrameAnalysis, VisualKind};
 use super::automation::{
@@ -60,6 +60,8 @@ use disc_os_ffi::encode_settings::{
 };
 use super::frame::{self, channel_delta, Frame, Rect, R};
 use super::upscale;
+use crate::live_chapter_markers;
+use crate::recording_pause::{PauseController, PauseStatus};
 use crate::sr_engine::SrModel;
 
 /// Smallest stationary block that counts as an overlay. A few pixels are
@@ -70,20 +72,21 @@ pub const MIN_OVERLAY_PIXELS: u64 = 16;
 /// "overlay" is a frozen scene and reconstruction would erase real content.
 pub const MAX_OVERLAY_FRACTION: f32 = 0.5;
 
-/// Resolve the monitor focus choice to a monitor index. AutoDetect returns
-/// None: the engine then captures the union of all monitors and the motion
-/// detector decides which display carries the playback.
+/// Resolve the monitor focus choice to a monitor index. AutoDetect and All
+/// return None: the engine then captures the union of the monitors in scope
+/// and the motion detector decides which display carries the playback. A
+/// multi-monitor set returns None as well; `resolve_capture_region` takes the
+/// union of the chosen monitors itself. A window resolves to the display that
+/// owns it.
 pub fn resolve_focus(focus: &MonitorFocus, monitors: &[MonitorInfo]) -> R<Option<usize>> {
     if monitors.is_empty() {
         return Err("No monitors were enumerated".into());
     }
     match focus {
-        MonitorFocus::AutoDetect => Ok(None),
-        MonitorFocus::Primary => monitors
-            .iter()
-            .position(|m| m.primary)
-            .map(Some)
-            .ok_or_else(|| "The desktop reports no primary monitor".to_string()),
+        MonitorFocus::AutoDetect | MonitorFocus::All => Ok(None),
+        MonitorFocus::Primary => Ok(Some(
+            monitors.iter().position(|m| m.primary).unwrap_or(0),
+        )),
         MonitorFocus::Index(index) => {
             let i = *index as usize;
             if i < monitors.len() {
@@ -95,41 +98,433 @@ pub fn resolve_focus(focus: &MonitorFocus, monitors: &[MonitorInfo]) -> R<Option
                 ))
             }
         }
+        MonitorFocus::Set(indices) => {
+            if indices.is_empty() {
+                return Err("The monitor set carries no monitor".into());
+            }
+            if indices.len() == 1 {
+                let i = indices[0] as usize;
+                if i < monitors.len() {
+                    return Ok(Some(i));
+                }
+                return Err(format!(
+                    "Monitor {} is not among the {} enumerated",
+                    indices[0],
+                    monitors.len()
+                ));
+            }
+            Ok(None)
+        }
+        MonitorFocus::DisplayId(id) => monitors
+            .iter()
+            .position(|m| monitor_matches_id(m, id))
+            .map(Some)
+            .ok_or_else(|| {
+                format!(
+                    "Display '{id}' is not among the {} enumerated",
+                    monitors.len()
+                )
+            }),
+        MonitorFocus::DisplayIds(ids) => {
+            if ids.is_empty() {
+                return Err("The monitor set carries no monitor".into());
+            }
+            if ids.len() == 1 {
+                return monitors
+                    .iter()
+                    .position(|m| monitor_matches_id(m, &ids[0]))
+                    .map(Some)
+                    .ok_or_else(|| {
+                        format!(
+                            "Display '{}' is not among the {} enumerated",
+                            ids[0],
+                            monitors.len()
+                        )
+                    });
+            }
+            for id in ids {
+                if !monitors.iter().any(|m| monitor_matches_id(m, id)) {
+                    return Err(format!(
+                        "Display '{id}' is not among the {} enumerated",
+                        monitors.len()
+                    ));
+                }
+            }
+            Ok(None)
+        }
+        MonitorFocus::Window(id) => {
+            let windows = disc_os_ffi::capture_devices::enumerate_windows();
+            let index = windows
+                .iter()
+                .find(|window| window.id == *id)
+                .and_then(|window| window.monitor_index)
+                .ok_or_else(|| format!("Window {id} is not among the enumerated windows"))?;
+            Ok(Some(index))
+        }
     }
 }
 
+/// Strip an optional `monitor:` or `display:` prefix to compare stable tokens.
+fn strip_monitor_prefix(s: &str) -> &str {
+    let trimmed = s.trim();
+    trimmed
+        .strip_prefix("monitor:")
+        .or_else(|| trimmed.strip_prefix("display:"))
+        .unwrap_or(trimmed)
+}
+
+/// Whether `monitor` matches a stable display identifier (exact or stripped of `monitor:`/`display:`).
+fn monitor_matches_id(monitor: &MonitorInfo, target: &str) -> bool {
+    monitor.id == target || strip_monitor_prefix(&monitor.id) == strip_monitor_prefix(target)
+}
+
 /// The virtual-screen rectangle the Basic mode grabs for one focus choice.
-/// A pinned focus resolves to that monitor's bounds; AutoDetect takes the
-/// union of every monitor so the detector can follow playback anywhere.
+/// A pinned focus resolves to that monitor's bounds; a set resolves to the
+/// union of the chosen monitors; a window resolves to the window's own
+/// bounds; AutoDetect and All take the union of every monitor so the detector
+/// can follow playback anywhere.
 pub fn resolve_capture_region(
     focus: &MonitorFocus,
     monitors: &[MonitorInfo],
 ) -> R<CaptureRect> {
-    match resolve_focus(focus, monitors)? {
-        Some(index) => {
-            let b = &monitors[index].bounds;
-            Ok(CaptureRect::new(b.x, b.y, b.width, b.height))
-        }
-        None => {
-            let mut min_x = i32::MAX;
-            let mut min_y = i32::MAX;
-            let mut max_x = i32::MIN;
-            let mut max_y = i32::MIN;
-            for monitor in monitors {
-                let b = &monitor.bounds;
-                min_x = min_x.min(b.x);
-                min_y = min_y.min(b.y);
-                max_x = max_x.max(b.x + b.width as i32);
-                max_y = max_y.max(b.y + b.height as i32);
+    match focus {
+        MonitorFocus::Set(indices) if indices.len() > 1 => {
+            let chosen: Vec<&MonitorInfo> = monitors
+                .iter()
+                .filter(|monitor| indices.contains(&(monitor.index as u16)))
+                .collect();
+            if chosen.is_empty() {
+                return Err(
+                    "None of the chosen monitors is among the enumerated".to_string()
+                );
             }
-            Ok(CaptureRect::new(
-                min_x,
-                min_y,
-                (max_x - min_x) as u32,
-                (max_y - min_y) as u32,
-            ))
+            Ok(union_bounds(chosen.iter().map(|monitor| &monitor.bounds)))
+        }
+        MonitorFocus::DisplayIds(ids) if ids.len() > 1 => {
+            let mut chosen: Vec<&MonitorInfo> = Vec::with_capacity(ids.len());
+            for id in ids {
+                let monitor = monitors
+                    .iter()
+                    .find(|monitor| monitor_matches_id(monitor, id))
+                    .ok_or_else(|| {
+                        format!(
+                            "Display '{id}' is not among the {} enumerated",
+                            monitors.len()
+                        )
+                    })?;
+                chosen.push(monitor);
+            }
+            Ok(union_bounds(chosen.iter().map(|monitor| &monitor.bounds)))
+        }
+        MonitorFocus::Window(id) => {
+            let windows = disc_os_ffi::capture_devices::enumerate_windows();
+            let window = windows
+                .iter()
+                .find(|window| window.id == *id)
+                .ok_or_else(|| {
+                    format!("Window {id} is not among the enumerated windows")
+                })?;
+            Ok(window.bounds)
+        }
+        _ => match resolve_focus(focus, monitors)? {
+            Some(index) => {
+                let b = &monitors[index].bounds;
+                Ok(CaptureRect::new(b.x, b.y, b.width, b.height))
+            }
+            None => Ok(union_bounds(
+                monitors.iter().map(|monitor| &monitor.bounds),
+            )),
+        },
+    }
+}
+
+/// Resolve the full Basic capture rectangle using the saved `capture.source`
+/// (via `settings.focus`), `capture.region` (via `settings.capture_region`),
+/// and `capture.dpi_framing` (via `settings.dpi_framing`).
+pub fn resolve_basic_capture_rect(
+    settings: &BasicSettings,
+    monitors: &[MonitorInfo],
+    windows: &[WindowInfo],
+    dpi_aware: bool,
+) -> R<CaptureRect> {
+    use disc_library::dazzle_monitor_picker as picker;
+
+    if monitors.is_empty() {
+        return Err("No monitors were enumerated".into());
+    }
+    let picker_displays: Vec<picker::Display> = monitors
+        .iter()
+        .map(|monitor| {
+            let scale = if settings.dpi_framing && !dpi_aware {
+                monitor.scale_percent.max(1)
+            } else {
+                100
+            };
+            picker::Display {
+                x: monitor.bounds.x,
+                y: monitor.bounds.y,
+                width: monitor.bounds.width,
+                height: monitor.bounds.height,
+                scale_percent: scale,
+            }
+        })
+        .collect();
+    let layout = picker::MonitorLayout::measure(&picker_displays);
+    let scope = match &settings.focus {
+        MonitorFocus::Window(id) => {
+            let window = windows
+                .iter()
+                .find(|w| w.id == *id)
+                .ok_or_else(|| format!("Window {id} is not among the enumerated windows"))?;
+            let owner = window
+                .monitor_index
+                .and_then(|idx| monitors.get(idx))
+                .or_else(|| {
+                    disc_os_ffi::capture_devices::owning_monitor(monitors, &window.bounds)
+                        .and_then(|idx| monitors.get(idx))
+                });
+            if settings.dpi_framing && !dpi_aware {
+                if let Some(mon) = owner {
+                    let s = i64::from(mon.scale_percent.max(1));
+                    if s != 100 {
+                        let rel_x = i64::from(window.bounds.x) - i64::from(mon.bounds.x);
+                        let rel_y = i64::from(window.bounds.y) - i64::from(mon.bounds.y);
+                        let wx = i64::from(mon.bounds.x) + (rel_x * s) / 100;
+                        let wy = i64::from(mon.bounds.y) + (rel_y * s) / 100;
+                        let ww = ((i64::from(window.bounds.width) * s) / 100).max(2) as u32;
+                        let wh = ((i64::from(window.bounds.height) * s) / 100).max(2) as u32;
+                        picker::Bounds {
+                            x: wx as i32,
+                            y: wy as i32,
+                            width: ww,
+                            height: wh,
+                        }
+                    } else {
+                        picker::Bounds {
+                            x: window.bounds.x,
+                            y: window.bounds.y,
+                            width: window.bounds.width,
+                            height: window.bounds.height,
+                        }
+                    }
+                } else {
+                    picker::Bounds {
+                        x: window.bounds.x,
+                        y: window.bounds.y,
+                        width: window.bounds.width,
+                        height: window.bounds.height,
+                    }
+                }
+            } else {
+                picker::Bounds {
+                    x: window.bounds.x,
+                    y: window.bounds.y,
+                    width: window.bounds.width,
+                    height: window.bounds.height,
+                }
+            }
+        }
+        MonitorFocus::AutoDetect | MonitorFocus::All => layout.focus_scope(picker::Focus::Both)?,
+        MonitorFocus::Primary => {
+            let idx = monitors.iter().position(|m| m.primary).unwrap_or(0);
+            layout.focus_scope(picker::Focus::Single(idx))?
+        }
+        MonitorFocus::Index(index) => layout.focus_scope(picker::Focus::Single(*index as usize))?,
+        MonitorFocus::Set(indices) => {
+            if indices.is_empty() {
+                return Err("The monitor set carries no monitor".into());
+            }
+            let mut rects = Vec::with_capacity(indices.len());
+            for &idx in indices {
+                rects.push(layout.focus_scope(picker::Focus::Single(idx as usize))?);
+            }
+            union_picker_bounds(&rects)?
+        }
+        MonitorFocus::DisplayId(id) => {
+            let idx = monitors
+                .iter()
+                .position(|m| monitor_matches_id(m, id))
+                .ok_or_else(|| {
+                    format!(
+                        "Display '{id}' is not among the {} enumerated",
+                        monitors.len()
+                    )
+                })?;
+            layout.focus_scope(picker::Focus::Single(idx))?
+        }
+        MonitorFocus::DisplayIds(ids) => {
+            if ids.is_empty() {
+                return Err("The monitor set carries no monitor".into());
+            }
+            let mut rects = Vec::with_capacity(ids.len());
+            for id in ids {
+                let idx = monitors
+                    .iter()
+                    .position(|m| monitor_matches_id(m, id))
+                    .ok_or_else(|| {
+                        format!(
+                            "Display '{id}' is not among the {} enumerated",
+                            monitors.len()
+                        )
+                    })?;
+                rects.push(layout.focus_scope(picker::Focus::Single(idx))?);
+            }
+            union_picker_bounds(&rects)?
+        }
+    };
+    let grab = match settings.capture_region {
+        Some((rx, ry, rw, rh)) => {
+            let max_w = i64::from(scope.width);
+            let max_h = i64::from(scope.height);
+            let left = (i64::from(rx).clamp(0, max_w) + 1) & !1;
+            let top = (i64::from(ry).clamp(0, max_h) + 1) & !1;
+            let right = (i64::from(rx) + i64::from(rw)).clamp(0, max_w) & !1;
+            let bottom = (i64::from(ry) + i64::from(rh)).clamp(0, max_h) & !1;
+            if right <= left || bottom <= top {
+                return Err("The region carries no picture".into());
+            }
+            CaptureRect::new(
+                scope.x + left as i32,
+                scope.y + top as i32,
+                (right - left) as u32,
+                (bottom - top) as u32,
+            )
+        }
+        None => CaptureRect::new(scope.x, scope.y, scope.width, scope.height),
+    };
+    Ok(grab)
+}
+
+/// Resolved capture and output dimensions for a Basic mode recording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BasicRecordingPlan {
+    pub grab: CaptureRect,
+    pub output_width: u32,
+    pub output_height: u32,
+}
+
+/// Refine a base capture rectangle with AI/measured content bounds on a probe
+/// BGRA frame, snapping the resulting rectangle onto the even pixel grid.
+pub fn refine_ai_capture_rect(base: CaptureRect, fw: u32, fh: u32, bgra: &[u8]) -> CaptureRect {
+    use disc_library::dazzle_monitor_picker as picker;
+    if fw < 2 || fh < 2 || bgra.len() != (fw as usize) * (fh as usize) * 4 {
+        return base.even();
+    }
+    let luma: Vec<u8> = bgra
+        .chunks_exact(4)
+        .map(|px| {
+            (((77 * i32::from(px[2]) + 150 * i32::from(px[1]) + 29 * i32::from(px[0])) >> 8)
+                .clamp(0, 255)) as u8
+        })
+        .collect();
+    let advisor = picker::ContentAdvisor::new(&luma, fw as usize);
+    let detect_state = picker::PickerState {
+        crop: None,
+        assist: true,
+        ..picker::PickerState::default()
+    };
+    if let Ok(verified) = picker::apply_crop(&detect_state, &luma, fw, fh, Some(&advisor)) {
+        let candidate = CaptureRect::new(
+            base.x + verified.bounds.left,
+            base.y + verified.bounds.top,
+            verified.bounds.width(),
+            verified.bounds.height(),
+        )
+        .even();
+        if candidate.width >= 2 && candidate.height >= 2 {
+            return candidate;
         }
     }
+    base.even()
+}
+
+/// Resolve the Basic mode grab rectangle (including manual crop, AI region
+/// measurement via `probe`, and DPI framing) and final encoder output size.
+pub fn plan_basic_recording_with_probe<F>(
+    settings: &BasicSettings,
+    monitors: &[MonitorInfo],
+    windows: &[WindowInfo],
+    dpi_aware: bool,
+    mut probe: F,
+) -> R<BasicRecordingPlan>
+where
+    F: FnMut(CaptureRect) -> R<(usize, usize, Vec<u8>)>,
+{
+    let mut grab = resolve_basic_capture_rect(settings, monitors, windows, dpi_aware)?.even();
+    let allow_partial_clip = matches!(settings.focus, MonitorFocus::Window(_));
+    if settings.capture_region.is_none() && settings.region_mode.eq_ignore_ascii_case("ai") {
+        let (fw, fh, bgra) = probe(grab)?;
+        disc_os_ffi::capture_devices::validate_framebuffer_coverage(grab, fw, fh, allow_partial_clip)?;
+        grab = refine_ai_capture_rect(grab, fw as u32, fh as u32, &bgra);
+    }
+    if grab.width < 2 || grab.height < 2 {
+        return Err("The display region is too small to record".into());
+    }
+    let (output_width, output_height) =
+        match upscale::plan_dimensions(grab.width, grab.height, settings.upscale_target)? {
+            Some((uw, uh)) => (uw, uh),
+            None => (grab.width, grab.height),
+        };
+    Ok(BasicRecordingPlan {
+        grab,
+        output_width,
+        output_height,
+    })
+}
+
+fn union_picker_bounds(
+    bounds: &[disc_library::dazzle_monitor_picker::Bounds],
+) -> R<disc_library::dazzle_monitor_picker::Bounds> {
+    if bounds.is_empty() {
+        return Err("The selection carries no picture".into());
+    }
+    let left = bounds.iter().map(|b| i64::from(b.x)).min().unwrap_or(0);
+    let top = bounds.iter().map(|b| i64::from(b.y)).min().unwrap_or(0);
+    let right = bounds
+        .iter()
+        .map(|b| i64::from(b.x) + i64::from(b.width))
+        .max()
+        .unwrap_or(0);
+    let bottom = bounds
+        .iter()
+        .map(|b| i64::from(b.y) + i64::from(b.height))
+        .max()
+        .unwrap_or(0);
+    if right <= left || bottom <= top {
+        return Err("The selection carries no picture".into());
+    }
+    Ok(disc_library::dazzle_monitor_picker::Bounds {
+        x: left as i32,
+        y: top as i32,
+        width: (right - left) as u32,
+        height: (bottom - top) as u32,
+    })
+}
+
+/// The smallest virtual-screen rectangle that covers every rectangle it is
+/// given. An empty iterator is refused; a caller never unions nothing.
+fn union_bounds<'a>(bounds: impl Iterator<Item = &'a CaptureRect>) -> CaptureRect {
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    let mut count = 0usize;
+    for b in bounds {
+        min_x = min_x.min(b.x);
+        min_y = min_y.min(b.y);
+        max_x = max_x.max(b.x + b.width as i32);
+        max_y = max_y.max(b.y + b.height as i32);
+        count += 1;
+    }
+    if count == 0 {
+        return CaptureRect::new(0, 0, 0, 0);
+    }
+    CaptureRect::new(
+        min_x,
+        min_y,
+        (max_x - min_x) as u32,
+        (max_y - min_y) as u32,
+    )
 }
 
 /// Whether the bounds the desktop reports are the pixels of the display
@@ -561,7 +956,7 @@ pub struct BasicSession {
     policy: AutomationPolicy,
     controller: AutomationController,
     pending_settings: Option<BasicSettings>,
-    model: Option<SrModel>,
+    live_vsr: upscale::LiveVsrUpscaler,
     prev: Option<Frame>,
     crop: Option<Rect>,
     overlay: Option<Rect>,
@@ -576,7 +971,7 @@ impl BasicSession {
             policy,
             controller,
             pending_settings: None,
-            model: None,
+            live_vsr: upscale::LiveVsrUpscaler::from_runtime(None),
             prev: None,
             crop: None,
             overlay: None,
@@ -610,9 +1005,9 @@ impl BasicSession {
         self.controller.state().last_episode_title.as_deref()
     }
 
-    /// Install the super-resolution model the shared upscaling hook uses.
+    /// Install the super-resolution model the shared live VSR hook uses.
     pub fn set_model(&mut self, model: Option<SrModel>) {
-        self.model = model;
+        self.live_vsr.set_model(model);
     }
 
     /// Apply new settings. Detection parameters (thresholds, crop, overlays,
@@ -695,6 +1090,9 @@ impl BasicSession {
         );
         let mut output = None;
         if recording {
+            let allow_auto_crop = self.settings.auto_crop
+                && self.settings.capture_region.is_none()
+                && !self.settings.region_mode.eq_ignore_ascii_case("ai");
             // The sticky crop only follows real picture: a black or frozen
             // frame must not drag the recording area around.
             if matches!(
@@ -702,7 +1100,7 @@ impl BasicSession {
                 VisualKind::ActiveVideo | VisualKind::ScrollingCredits
             ) {
                 if let Some((_, refined)) = &content {
-                    if self.settings.auto_crop {
+                    if allow_auto_crop {
                         if let Some(clamped) = refined.clamp_to(&frame_rect) {
                             self.crop = Some(clamped);
                         }
@@ -714,7 +1112,7 @@ impl BasicSession {
             // history and only the crop region is copied.
             let crop = self.crop.and_then(|c| c.clamp_to(&frame_rect));
             let mut out = match crop {
-                Some(crop) if self.settings.auto_crop => frame.crop(crop)?,
+                Some(crop) if allow_auto_crop => frame.crop(crop)?,
                 _ => frame.clone(),
             };
             if self.settings.inpaint_overlays {
@@ -757,17 +1155,16 @@ impl BasicSession {
             // it is handed on as it stands instead of being copied.
             output = Some(
                 match upscale::plan_dimensions(out.width, out.height, self.settings.upscale_target)? {
-                    Some(_) => upscale::upscale_frame(
-                        &out,
-                        self.settings.upscale_target,
-                        self.model.as_ref(),
-                    )?,
+                    Some(_) => self
+                        .live_vsr
+                        .upscale_frame(&out, self.settings.upscale_target)?,
                     None => out,
                 },
             );
         } else {
             self.crop = None;
             self.overlay = None;
+            self.live_vsr.reset();
         }
         // The raw picture becomes the history of the next step; it travels
         // by ownership, so nothing copies it on the way.
@@ -805,9 +1202,11 @@ pub fn plan_output_path(
     directory: &Path,
     episode_title: Option<&str>,
     started: SystemTime,
-    _container: &str,
+    container: &str,
 ) -> PathBuf {
-    let ext = "mp4";
+    let ext = crate::container_recording::RecordingContainer::parse(container)
+        .unwrap_or(crate::container_recording::RecordingContainer::Mp4)
+        .extension();
     let slug = sanitize_title(episode_title.unwrap_or("capture"));
     let secs = started
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -924,7 +1323,11 @@ pub fn load_sr_model() -> Option<SrModel> {
 /// entry point uses this to report an honest capability instead of failing
 /// mid-session.
 pub fn recording_supported() -> bool {
-    cfg!(windows)
+    if cfg!(windows) {
+        true
+    } else {
+        !disc_os_ffi::capture_devices::enumerate_monitors().is_empty()
+    }
 }
 
 /// A running Basic mode recording.
@@ -933,6 +1336,7 @@ pub struct BasicHandle {
     stop: Arc<AtomicBool>,
     started: Instant,
     frames: Arc<AtomicU64>,
+    pause: Arc<Mutex<PauseController>>,
     worker: Option<JoinHandle<R<BasicSummary>>>,
 }
 
@@ -943,6 +1347,19 @@ impl BasicHandle {
 
     pub fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
+    }
+
+    /// The pause controller shared with the recording loop.
+    pub fn pause_controller(&self) -> Arc<Mutex<PauseController>> {
+        self.pause.clone()
+    }
+
+    /// The current pause state and timing.
+    pub fn pause_status(&self) -> R<PauseStatus> {
+        self.pause
+            .lock()
+            .map_err(|_| "The recording pause lock failed".to_string())
+            .map(|controller| controller.status())
     }
 
     pub fn stop(mut self) -> R<BasicSummary> {
@@ -965,8 +1382,14 @@ pub struct BasicSummary {
 }
 
 #[cfg(windows)]
+enum BasicWriterBackend {
+    Mf(disc_os_ffi::capture_win::Mp4SinkWriter),
+    Container(crate::container_recording::ContainerMediaSink),
+}
+
+#[cfg(windows)]
 struct BasicRecorder {
-    writer: disc_os_ffi::capture_win::Mp4SinkWriter,
+    writer: BasicWriterBackend,
     output: PathBuf,
     width: usize,
     height: usize,
@@ -980,6 +1403,11 @@ struct BasicRecorder {
     audio_samples_written: u64,
     last_v_ts: i64,
     nv12: Vec<u8>,
+    /// RAII guard for the chapter markers dropped on this recording. The Media
+    /// Foundation writer carries no marker session of its own, so dropping
+    /// `BasicRecorder` on any write/finalize error stops and clears global
+    /// `CURRENT`; the product container writer owns and drops its own session.
+    markers: Option<crate::live_chapter_markers::LiveSessionGuard>,
 }
 
 /// How many times the capture device is opened again before the recording
@@ -1034,40 +1462,77 @@ impl Drop for StopOnDrop {
 }
 
 /// The capture device the Basic mode grabs from: the part of the desktop
-/// the recording follows, and the way back to it when the device is lost.
+/// the recording follows, framed by `capture.source`, `capture.region`,
+/// `capture.region_mode`, and `capture.dpi_framing`.
 #[cfg(windows)]
 struct CaptureDevice {
-    focus: MonitorFocus,
+    settings: BasicSettings,
+    dpi_aware: bool,
     region: CaptureRect,
 }
 
 #[cfg(windows)]
 impl CaptureDevice {
-    /// Open the device: enumerate the desktop and resolve the focus into the
-    /// region to grab.
-    fn open(focus: &MonitorFocus) -> R<Self> {
+    /// Open the device: enumerate the desktop and resolve the saved source,
+    /// region, region mode, and DPI framing into the physical rectangle to grab.
+    fn open(settings: &BasicSettings, dpi_aware: bool) -> R<Self> {
         use disc_os_ffi::capture_devices as cd;
         let monitors = cd::enumerate_monitors();
-        let region = resolve_capture_region(focus, &monitors)?;
+        let windows = if matches!(settings.focus, MonitorFocus::Window(_)) {
+            cd::enumerate_windows()
+        } else {
+            Vec::new()
+        };
+        let planned = plan_basic_recording_with_probe(
+            settings,
+            &monitors,
+            &windows,
+            dpi_aware,
+            cd::capture_region_bgra,
+        )?;
+        let allow_partial_clip = matches!(settings.focus, MonitorFocus::Window(_));
+        let (gw, gh, _) = cd::capture_region_bgra(planned.grab)?;
+        disc_os_ffi::capture_devices::validate_framebuffer_coverage(
+            planned.grab,
+            gw,
+            gh,
+            allow_partial_clip,
+        )?;
         Ok(Self {
-            focus: *focus,
-            region,
+            settings: settings.clone(),
+            dpi_aware,
+            region: planned.grab,
         })
     }
 
     /// Open the device again after it was lost.
-    ///
-    /// A desktop that lost a monitor reports a different layout, so the
-    /// region is resolved again from the fresh enumeration. False means the
-    /// desktop reports no monitor at all: the device is gone.
     fn reopen(&mut self) -> R<bool> {
         use disc_os_ffi::capture_devices as cd;
         let monitors = cd::enumerate_monitors();
         if monitors.is_empty() {
             return Ok(false);
         }
-        let region = resolve_capture_region(&self.focus, &monitors)?;
-        self.region = region;
+        let windows = if matches!(self.settings.focus, MonitorFocus::Window(_)) {
+            cd::enumerate_windows()
+        } else {
+            Vec::new()
+        };
+        let planned = plan_basic_recording_with_probe(
+            &self.settings,
+            &monitors,
+            &windows,
+            self.dpi_aware,
+            cd::capture_region_bgra,
+        )?;
+        let allow_partial_clip = matches!(self.settings.focus, MonitorFocus::Window(_));
+        let (gw, gh, _) = cd::capture_region_bgra(planned.grab)?;
+        disc_os_ffi::capture_devices::validate_framebuffer_coverage(
+            planned.grab,
+            gw,
+            gh,
+            allow_partial_clip,
+        )?;
+        self.region = planned.grab;
         Ok(true)
     }
 
@@ -1079,21 +1544,50 @@ impl CaptureDevice {
 }
 
 /// Start a Basic mode recording session. The settings are validated first,
-/// the focused capture area resolved and its physical size computed once;
-/// from then on the worker thread owns the whole loop.
+/// the focused capture area resolved with saved source/region/region_mode/DPI
+/// framing, and its physical size computed once; from then on the worker thread
+/// owns the whole loop.
 #[cfg(windows)]
 pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<BasicHandle> {
+    start_basic_capture_with_pause(settings, out_dir, None)
+}
+
+#[cfg(windows)]
+pub fn start_basic_capture_with_pause(
+    settings: &EngineSettings,
+    out_dir: PathBuf,
+    pause: Option<Arc<Mutex<PauseController>>>,
+) -> R<BasicHandle> {
     settings.validate()?;
     use disc_os_ffi::capture_devices as cd;
     // Per-monitor DPI awareness turns the enumerated monitor bounds into
     // physical pixels, which is what removes the black box a scaled desktop
     // would letterbox the capture with. On systems without either awareness
-    // API the scale conversion in physical_region_dimensions compensates.
+    // API the scale conversion in resolve_basic_capture_rect compensates.
     let dpi_aware = cd::set_dpi_awareness();
     let monitors = cd::enumerate_monitors();
-    let region = resolve_capture_region(&settings.basic.focus, &monitors)?;
-    let (w, h) = physical_region_dimensions(&region, &monitors, dpi_aware);
-    if w < 64 || h < 64 {
+    let windows = if matches!(settings.basic.focus, MonitorFocus::Window(_)) {
+        cd::enumerate_windows()
+    } else {
+        Vec::new()
+    };
+    let planned = plan_basic_recording_with_probe(
+        &settings.basic,
+        &monitors,
+        &windows,
+        dpi_aware,
+        cd::capture_region_bgra,
+    )?;
+    let allow_partial_clip = matches!(settings.basic.focus, MonitorFocus::Window(_));
+    let (gw, gh, _) = cd::capture_region_bgra(planned.grab)?;
+    disc_os_ffi::capture_devices::validate_framebuffer_coverage(
+        planned.grab,
+        gw,
+        gh,
+        allow_partial_clip,
+    )?;
+    let (w, h) = (planned.output_width, planned.output_height);
+    if w < 16 || h < 16 {
         return Err(format!(
             "The focused capture area is {w}x{h}, too small to record"
         ));
@@ -1106,8 +1600,10 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
     let encoder = settings.studio.encoder;
     let stop = Arc::new(AtomicBool::new(false));
     let frames = Arc::new(AtomicU64::new(0));
+    let pause = pause.unwrap_or_else(|| Arc::new(Mutex::new(PauseController::new())));
     let stop_c = stop.clone();
     let frames_c = frames.clone();
+    let pause_c = pause.clone();
     // The worker thread owns its settings: a borrowed reference would not be
     // 'static, and the caller may drop the settings as soon as this returns.
     let settings = settings.clone();
@@ -1125,8 +1621,6 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
         let mut last_output: Option<PathBuf> = None;
         let mut last_stop_reason = None;
         let session_started = Arc::new(Instant::now());
-        let freq = win::qpc_freq();
-        let qpc_start = win::qpc_now();
         let frame_interval = Duration::from_nanos(1_000_000_000 / fps as u64);
 
         // The grab runs on its own thread and hands its pictures to the
@@ -1137,12 +1631,12 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
         let (fault_tx, fault_rx) = std::sync::mpsc::channel::<String>();
         let grab_stop = stop_c.clone();
         let grab_clock = session_started.clone();
-        let grab_focus = settings.basic.focus.clone();
+        let grab_settings = settings.basic.clone();
         let grab_ring = ring.clone();
         let grabber = std::thread::spawn(move || {
             // Every fault the grab meets travels to the worker as the
             // reason the recording ends, so nothing fails silently.
-            let mut device = match CaptureDevice::open(&grab_focus) {
+            let mut device = match CaptureDevice::open(&grab_settings, dpi_aware) {
                 Ok(device) => device,
                 Err(fault) => {
                     let _ = fault_tx.send(fault);
@@ -1299,31 +1793,57 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
                     cfr,
                     encoder,
                     &settings.basic.container,
+                    &pause_c,
                 )?);
             }
 
+            let (paused, resume_key, recorded_hns) = {
+                let mut controller = pause_c
+                    .lock()
+                    .map_err(|_| "The recording pause lock failed".to_string())?;
+                let paused = controller.is_paused();
+                let resume_key = if paused { false } else { controller.take_resume_keyframe() };
+                (
+                    paused,
+                    resume_key,
+                    (controller.recorded_duration().as_nanos() / 100) as i64,
+                )
+            };
             if let (Some(rec), Some(out)) = (recorder.as_mut(), result.output.as_ref()) {
-                write_basic_video(rec, out, qpc_start, freq)?;
-                // Keep the audio track locked to the QPC wall clock exactly
-                // like the window capture path does.
-                let now_hns = crate::capture::qpc_delta_to_hns(win::qpc_now() - qpc_start, freq);
-                let frame_dur_hns = 10_000_000 / fps as i64;
-                let target_samples =
-                    ((now_hns.max(0) as u64 + frame_dur_hns as u64) * 48000) / 10_000_000;
-                if pcm.is_empty() && rec.audio_samples_written < target_samples {
-                    let missing = (target_samples - rec.audio_samples_written).min(24_000) as usize;
-                    if missing > 0 {
-                        pcm = vec![0u8; missing * 4];
+                if !paused {
+                    if resume_key {
+                        if let BasicWriterBackend::Container(sink) = &mut rec.writer {
+                            sink.request_keyframe();
+                        }
                     }
+                    write_basic_video(rec, out, recorded_hns)?;
+                    let now_hns = recorded_hns;
+                    let frame_dur_hns = 10_000_000 / fps as i64;
+                    let target_samples =
+                        ((now_hns.max(0) as u64 + frame_dur_hns as u64) * 48000) / 10_000_000;
+                    if pcm.is_empty() && rec.audio_samples_written < target_samples {
+                        let missing =
+                            (target_samples - rec.audio_samples_written).min(24_000) as usize;
+                        if missing > 0 {
+                            pcm = vec![0u8; missing * 4];
+                        }
+                    }
+                    if !pcm.is_empty() {
+                        let sample_frames = (pcm.len() / 4) as u64;
+                        match &mut rec.writer {
+                            BasicWriterBackend::Mf(mf) => {
+                                let a_ts = (rec.audio_samples_written * 10_000_000 / 48000) as i64;
+                                let a_dur = (sample_frames * 10_000_000 / 48000) as i64;
+                                mf.write_audio(&pcm, a_ts, a_dur)?;
+                            }
+                            BasicWriterBackend::Container(sink) => {
+                                sink.push_audio_i16_le(&pcm)?;
+                            }
+                        }
+                        rec.audio_samples_written += sample_frames;
+                    }
+                    frames_c.store(rec.v_idx, Ordering::Relaxed);
                 }
-                if !pcm.is_empty() {
-                    let sample_frames = (pcm.len() / 4) as u64;
-                    let a_ts = (rec.audio_samples_written * 10_000_000 / 48000) as i64;
-                    let a_dur = (sample_frames * 10_000_000 / 48000) as i64;
-                    rec.writer.write_audio(&pcm, a_ts, a_dur)?;
-                    rec.audio_samples_written += sample_frames;
-                }
-                frames_c.store(rec.v_idx, Ordering::Relaxed);
             }
 
         }
@@ -1336,10 +1856,14 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
         if keep_awake {
             cd::set_keep_awake(false);
         }
+        let duration_ms = pause_c
+            .lock()
+            .map(|controller| controller.recorded_duration().as_millis() as u64)
+            .unwrap_or_else(|_| session_started.elapsed().as_millis() as u64);
         Ok(BasicSummary {
             output: last_output.unwrap_or_else(|| out_dir.clone()),
             frames: frames_c.load(Ordering::Relaxed),
-            duration_ms: session_started.elapsed().as_millis() as u64,
+            duration_ms,
             backend: "Monitor region capture (GDI) + WASAPI loopback + Media Foundation H.264/AAC"
                 .into(),
             last_stop_reason,
@@ -1350,6 +1874,7 @@ pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<Bas
         stop,
         started: Instant::now(),
         frames,
+        pause,
         worker: Some(inner),
     })
 }
@@ -1366,30 +1891,78 @@ fn open_basic_recorder(
     cfr: bool,
     encoder: EncoderPreference,
     container: &str,
+    pause: &Arc<Mutex<PauseController>>,
 ) -> R<BasicRecorder> {
     use disc_os_ffi::capture_win as win;
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("Cannot create the capture folder {}: {e}", out_dir.display()))?;
-    let mut writer = win::Mp4SinkWriter::create()?;
-    match encoder {
-        EncoderPreference::Hardware => writer.enable_hardware_transforms()?,
-        // Auto prefers the hardware encoder and falls back to software on
-        // its own; Software simply never requests the hardware transform.
-        EncoderPreference::Auto | EncoderPreference::Software => {
-            let _ = writer.enable_hardware_transforms();
-        }
-    }
-    let out = plan_output_path(out_dir, episode_title, SystemTime::now(), container);
-    writer.open_url(&out)?;
-    // The encoder is configured from the runtime settings: the rate, the
-    // frame rate, the rate control, the codec, the keyframe interval and the
-    // audio tracks are all values the user, the environment or the command
-    // line chose, carried through uncapped.
-    writer.configure_video(video)?;
-    writer.configure_audio_tracks(audio)?;
-    writer.begin_writing()?;
+    let parsed_container = crate::container_recording::RecordingContainer::parse(container)
+        .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
+    let out = plan_output_path(out_dir, episode_title, SystemTime::now(), parsed_container.key());
     let width = video.width as usize;
     let height = video.height as usize;
+    let registry = crate::engine_cli::runtime_settings().ok();
+    let live_settings = live_chapter_markers::LiveSettings::from_registry(
+        registry.as_ref().unwrap_or(&crate::settings_registry::SettingsRegistry::default()),
+    );
+    let needs_split = !live_settings.split_mode.trim().is_empty()
+        && !live_settings.split_mode.eq_ignore_ascii_case("none");
+    let (writer, markers) = if parsed_container == crate::container_recording::RecordingContainer::Mp4
+        && !needs_split
+    {
+        let mut mf = win::Mp4SinkWriter::create()?;
+        match encoder {
+            EncoderPreference::Hardware => mf.enable_hardware_transforms()?,
+            EncoderPreference::Auto | EncoderPreference::Software => {
+                let _ = mf.enable_hardware_transforms();
+            }
+        }
+        mf.open_url(&out)?;
+        mf.configure_video(video)?;
+        mf.configure_audio_tracks(audio)?;
+        mf.begin_writing()?;
+        // Register the live marker session only after the writer succeeds so a
+        // failed open cannot leave global CURRENT populated.
+        let markers = live_chapter_markers::LiveMarkerSession::start(
+            out.clone(),
+            live_settings,
+        )?;
+        live_chapter_markers::attach_pause_controller(&markers, pause);
+        {
+            let mut held = markers
+                .lock()
+                .map_err(|_| "The marker session is busy".to_owned())?;
+            held.set_split_supported(false);
+            held.begin_segment(out.clone(), 0);
+        }
+        live_chapter_markers::register(markers.clone());
+        (
+            BasicWriterBackend::Mf(mf),
+            Some(live_chapter_markers::LiveSessionGuard::new(markers)),
+        )
+    } else {
+        let a_fmt = audio.first().map(|a| (a.sample_rate, a.channels as usize));
+        let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+            parsed_container,
+            width,
+            height,
+            (video.fps.max(1), 1),
+            (video.bitrate_bps / 1_000).max(64) as u32,
+            a_fmt,
+        );
+        if let Some(reg) = registry.as_ref() {
+            let _ = opts.apply_registry(reg);
+        }
+        opts.container = parsed_container;
+        let mut sink = crate::container_recording::ContainerMediaSink::create(&out, opts)?;
+        let markers = live_chapter_markers::LiveMarkerSession::start(
+            out.clone(),
+            live_settings,
+        )?;
+        live_chapter_markers::attach_pause_controller(&markers, pause);
+        sink.attach_markers(markers)?;
+        (BasicWriterBackend::Container(sink), None)
+    };
     Ok(BasicRecorder {
         writer,
         output: out,
@@ -1402,6 +1975,7 @@ fn open_basic_recorder(
         audio_samples_written: 0,
         last_v_ts: -1,
         nv12: vec![0u8; width * height * 3 / 2],
+        markers,
     })
 }
 
@@ -1420,9 +1994,28 @@ fn keep_last_output(last: &mut Option<PathBuf>, recorder: Option<BasicRecorder>)
 fn finish_basic_recorder(recorder: Option<BasicRecorder>) -> R<Option<PathBuf>> {
     match recorder {
         Some(rec) => {
-            rec.writer.finalize()?;
-            tag_captured_mp4(&rec.output);
-            Ok(Some(rec.output))
+            let BasicRecorder {
+                writer,
+                output,
+                markers,
+                ..
+            } = rec;
+            match writer {
+                BasicWriterBackend::Mf(mf) => {
+                    // If `mf.finalize()` fails, `markers` (`LiveSessionGuard`)
+                    // drops automatically, marking the session stopped and
+                    // clearing global `CURRENT`.
+                    mf.finalize()?;
+                    tag_captured_mp4(&output);
+                    if let Some(guard) = markers {
+                        guard.finalize(&output)?;
+                    }
+                }
+                BasicWriterBackend::Container(sink) => {
+                    sink.finish()?;
+                }
+            }
+            Ok(Some(output))
         }
         None => Ok(None),
     }
@@ -1445,50 +2038,358 @@ fn tag_captured_mp4(path: &Path) {
 /// stamps it from its index and the frame rate; a variable frame rate
 /// recording stamps it from the wall clock.
 #[cfg(windows)]
-fn write_basic_video(rec: &mut BasicRecorder, frame: &Frame, qpc_start: i64, freq: i64) -> R<()> {
-    use disc_os_ffi::capture_win as win;
-    // A picture that already carries the encoder geometry is converted where
-    // it stands; only a picture that has to be fitted to the geometry is
-    // copied.
-    if frame.width == rec.width as u32 && frame.height == rec.height as u32 {
-        crate::capture::bgra_to_nv12(&frame.bgra, rec.width, rec.height, &mut rec.nv12);
+fn write_basic_video(rec: &mut BasicRecorder, frame: &Frame, now_hns: i64) -> R<()> {
+    let fitted_opt = if frame.width == rec.width as u32 && frame.height == rec.height as u32 {
+        None
     } else {
-        let fitted = fit_to_encoder(frame, rec.width as u32, rec.height as u32)?;
-        crate::capture::bgra_to_nv12(&fitted.bgra, rec.width, rec.height, &mut rec.nv12);
-    }
-    // A constant frame rate recording stamps each picture from its index and
-    // the frame rate, so the timeline is deterministic and a reader can
-    // reconstruct the whole recording from the frame rate alone; a variable
-    // frame rate recording stamps each picture as it arrives instead.
-    let (v_ts, v_dur) = if rec.cfr {
-        (
-            cfr_frame_timestamp_hns(rec.v_idx, rec.fps),
-            cfr_frame_duration_hns(rec.v_idx, rec.fps),
-        )
-    } else {
-        let now_hns = crate::capture::qpc_delta_to_hns(win::qpc_now() - qpc_start, freq);
-        let ts = if rec.v_idx == 0 {
-            0
-        } else {
-            now_hns.max(rec.last_v_ts + 1)
-        };
-        rec.last_v_ts = ts;
-        (ts, rec.frame_dur_hns)
+        Some(fit_to_encoder(frame, rec.width as u32, rec.height as u32)?)
     };
-    rec.writer.write_video(&rec.nv12, v_ts, v_dur)?;
+    let active_frame = fitted_opt.as_ref().unwrap_or(frame);
+    match &mut rec.writer {
+        BasicWriterBackend::Mf(mf) => {
+            crate::capture::bgra_to_nv12(&active_frame.bgra, rec.width, rec.height, &mut rec.nv12);
+            let (v_ts, v_dur) = if rec.cfr {
+                (
+                    cfr_frame_timestamp_hns(rec.v_idx, rec.fps),
+                    cfr_frame_duration_hns(rec.v_idx, rec.fps),
+                )
+            } else {
+                let ts = if rec.v_idx == 0 {
+                    0
+                } else {
+                    now_hns.max(rec.last_v_ts + 1)
+                };
+                rec.last_v_ts = ts;
+                (ts, rec.frame_dur_hns)
+            };
+            mf.write_video(&rec.nv12, v_ts, v_dur)?;
+        }
+        BasicWriterBackend::Container(sink) => {
+            sink.push_bgra(&active_frame.bgra)?;
+        }
+    }
     rec.v_idx += 1;
     Ok(())
 }
 
-/// Off Windows there is no MP4 sink writer yet, so the Basic mode says so
-/// instead of pretending to record.
+/// On Linux / X11, Basic capture grabs the focused display region directly via
+/// `disc_os_ffi::capture_devices` and encodes into the selected container
+/// (`mp4`, `hybrid_mp4`, `fmp4`, `mkv`, `mov`, `ts`, or `flv`).
 #[cfg(not(windows))]
-pub fn start_basic_capture(_settings: &EngineSettings, _out_dir: PathBuf) -> R<BasicHandle> {
-    Err(
-        "Basic capture recording needs the Windows capture path (monitor region grab, WASAPI \
-         loopback and the Media Foundation MP4 writer); this platform has no video encoder yet"
-            .into(),
-    )
+pub fn start_basic_capture(settings: &EngineSettings, out_dir: PathBuf) -> R<BasicHandle> {
+    start_basic_capture_with_pause(settings, out_dir, None)
+}
+
+#[cfg(not(windows))]
+pub fn start_basic_capture_with_pause(
+    settings: &EngineSettings,
+    out_dir: PathBuf,
+    pause: Option<Arc<Mutex<PauseController>>>,
+) -> R<BasicHandle> {
+    settings.validate()?;
+    use disc_os_ffi::capture_devices as cd;
+    #[cfg(target_os = "linux")]
+    let mut x11_session = cd::LinuxDisplaySession::open()?;
+    let mut monitors = cd::enumerate_monitors();
+    #[cfg(target_os = "linux")]
+    if monitors.is_empty() {
+        monitors.push(cd::MonitorInfo {
+            id: "monitor:linux-screen-0".to_string(),
+            index: 0,
+            name: format!(
+                "{} display ({}x{})",
+                x11_session.backend_label(),
+                x11_session.bounds().width,
+                x11_session.bounds().height
+            ),
+            bounds: x11_session.bounds(),
+            primary: true,
+            scale_percent: 100,
+            dpi_x1000: 96_000,
+        });
+    }
+    if monitors.is_empty() {
+        return Err(
+            "No X11 display is available for Basic screen capture on Linux (set DISPLAY or run under Xvfb)"
+                .into(),
+        );
+    }
+    let windows = if matches!(settings.basic.focus, MonitorFocus::Window(_)) {
+        cd::enumerate_windows()
+    } else {
+        Vec::new()
+    };
+    #[cfg(target_os = "linux")]
+    let planned = plan_basic_recording_with_probe(
+        &settings.basic,
+        &monitors,
+        &windows,
+        true,
+        |r| x11_session.capture_region_bgra(r),
+    )?;
+    #[cfg(not(target_os = "linux"))]
+    let planned = plan_basic_recording_with_probe(
+        &settings.basic,
+        &monitors,
+        &windows,
+        cd::set_dpi_awareness(),
+        cd::capture_region_bgra,
+    )?;
+    let region = planned.grab;
+    let allow_partial_clip = matches!(settings.basic.focus, MonitorFocus::Window(_));
+    #[cfg(target_os = "linux")]
+    let (gw, gh, _) = x11_session.capture_region_bgra(region)?;
+    #[cfg(not(target_os = "linux"))]
+    let (gw, gh, _) = cd::capture_region_bgra(region)?;
+    disc_os_ffi::capture_devices::validate_framebuffer_coverage(region, gw, gh, allow_partial_clip)?;
+    if region.width < 16 || region.height < 16 {
+        return Err(format!(
+            "The focused capture area is {}x{}, too small to record",
+            region.width, region.height
+        ));
+    }
+    std::fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("Cannot create the capture folder {}: {e}", out_dir.display()))?;
+
+    let container = crate::container_recording::RecordingContainer::parse(&settings.basic.container)
+        .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
+    let fps = settings.basic.fps.max(1);
+    let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
+    let stop = Arc::new(AtomicBool::new(false));
+    let frames = Arc::new(AtomicU64::new(0));
+    let pause = pause.unwrap_or_else(|| Arc::new(Mutex::new(PauseController::new())));
+    let stop_c = stop.clone();
+    let frames_c = frames.clone();
+    let pause_finish = pause.clone();
+    let pause_c = pause.clone();
+    let settings = settings.clone();
+
+    struct ActiveBasicSink {
+        sink: crate::container_recording::ContainerMediaSink,
+        path: PathBuf,
+        target_w: usize,
+        target_h: usize,
+        fps_num: u128,
+        fps_den: u128,
+        active_base: Duration,
+        sink_frames: u64,
+        vfr_pending: Option<(Vec<u8>, u64)>,
+    }
+
+    let finish_active_sink = move |mut active: ActiveBasicSink,
+                                   cfr: bool,
+                                   recorded_frames: &mut u64,
+                                   frames_c: &AtomicU64|
+          -> R<Option<PathBuf>> {
+        let recorded_now = pause_finish
+            .lock()
+            .map(|controller| controller.recorded_duration())
+            .unwrap_or_default();
+        let elapsed = recorded_now.saturating_sub(active.active_base);
+        if cfr {
+            if active.sink_frames > 0 {
+                let denom = 1_000_000_000 * active.fps_den;
+                let final_target = ((elapsed.as_nanos() * active.fps_num + denom / 2)
+                    / denom)
+                    .max(1) as u64;
+                while active.sink_frames < final_target {
+                    active.sink.push_duplicate_frame()?;
+                    active.sink_frames += 1;
+                    *recorded_frames += 1;
+                    frames_c.store(*recorded_frames, Ordering::Relaxed);
+                }
+                active.sink.finish()?;
+                return Ok(Some(active.path));
+            }
+        } else if let Some((last_bgra, last_pts_us)) = active.vfr_pending.take() {
+            let min_frame_us = ((1_000_000 * active.fps_den) / active.fps_num).max(1_000) as u64;
+            let end_us = elapsed.as_micros() as u64;
+            let dur_us = end_us.saturating_sub(last_pts_us).max(min_frame_us);
+            active.sink.push_bgra_vfr(&last_bgra, last_pts_us, dur_us)?;
+            active.sink_frames += 1;
+            *recorded_frames += 1;
+            frames_c.store(*recorded_frames, Ordering::Relaxed);
+            active.sink.finish()?;
+            return Ok(Some(active.path));
+        }
+        active.sink.abort_marker_session();
+        Ok(None)
+    };
+
+    let inner = std::thread::spawn(move || -> R<BasicSummary> {
+        let started = Instant::now();
+        let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+        let mut session = BasicSession::new(&settings.basic);
+        session.set_model(load_sr_model());
+        let mut sink_opt: Option<ActiveBasicSink> = None;
+        let mut last_output: Option<PathBuf> = None;
+        let mut last_stop_reason = None;
+        let mut recorded_frames = 0u64;
+
+        while !stop_c.load(Ordering::Relaxed) {
+            let tick = Instant::now();
+            let pts_ms = started.elapsed().as_millis() as u64;
+            #[cfg(target_os = "linux")]
+            let (gw, gh, bgra) = x11_session.capture_region_bgra(region)?;
+            #[cfg(not(target_os = "linux"))]
+            let (gw, gh, bgra) = cd::capture_region_bgra(region)?;
+            let frame = Frame::from_bgra(gw as u32, gh as u32, pts_ms, bgra)?;
+
+            // When auto_start is off (or once recording starts), feed real screen frames directly;
+            // when auto_start is on, run BasicSession's hands-free classifier AND ensure direct
+            // manual Basic recording also writes frames even on a static desktop.
+            let step = session.step_owned(frame.clone(), None, None)?;
+            match step.action {
+                AutomationEvent::EpisodeChanged(_) | AutomationEvent::Stop(_) => {
+                    if let AutomationEvent::Stop(reason) = step.action {
+                        last_stop_reason = Some(reason);
+                    }
+                    if let Some(active) = sink_opt.take() {
+                        if let Some(path) = finish_active_sink(active, cfr, &mut recorded_frames, &frames_c)? {
+                            last_output = Some(path);
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            let out_frame = step.output.unwrap_or(frame);
+            let (paused, resume_key, recorded_now) = {
+                let mut controller = pause_c
+                    .lock()
+                    .map_err(|_| "The recording pause lock failed".to_string())?;
+                let paused = controller.is_paused();
+                let resume_key = if paused { false } else { controller.take_resume_keyframe() };
+                (paused, resume_key, controller.recorded_duration())
+            };
+            if sink_opt.is_none() {
+                let w = (out_frame.width as usize) & !1;
+                let h = (out_frame.height as usize) & !1;
+                let out_path = plan_output_path(
+                    &out_dir,
+                    session.episode_title(),
+                    SystemTime::now(),
+                    container.key(),
+                );
+                let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+                    container,
+                    w,
+                    h,
+                    (fps, 1),
+                    settings.basic.video_bitrate_kbps.max(64),
+                    None,
+                );
+                if let Ok(reg) = crate::engine_cli::runtime_settings() {
+                    let _ = opts.apply_registry(&reg);
+                }
+                opts.container = container;
+                opts.cfr = cfr;
+                opts.rate_control = settings.basic.rate_control.clone();
+                opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(
+                    &settings.basic.video_codec,
+                )?;
+                let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
+                let mut created =
+                    crate::container_recording::ContainerMediaSink::create(&out_path, opts)?;
+                let markers = live_chapter_markers::LiveMarkerSession::start(
+                    out_path.clone(),
+                    live_chapter_markers::LiveSettings::from_registry(
+                        &crate::engine_cli::runtime_settings().unwrap_or_default(),
+                    ),
+                )?;
+                live_chapter_markers::attach_pause_controller(&markers, &pause_c);
+                created.attach_markers(markers)?;
+                sink_opt = Some(ActiveBasicSink {
+                    sink: created,
+                    path: out_path,
+                    target_w: w,
+                    target_h: h,
+                    fps_num,
+                    fps_den,
+                    active_base: recorded_now,
+                    sink_frames: 0,
+                    vfr_pending: None,
+                });
+            }
+
+            if !paused {
+                if let Some(active) = sink_opt.as_mut() {
+                    if resume_key {
+                        active.sink.request_keyframe();
+                    }
+                    let elapsed = recorded_now.saturating_sub(active.active_base);
+                    let fitted = fit_to_encoder(&out_frame, active.target_w as u32, active.target_h as u32)?;
+                    if cfr {
+                        if active.sink_frames > 0 {
+                            let slots_before = ((elapsed.as_nanos() * active.fps_num)
+                                / (1_000_000_000 * active.fps_den)) as u64;
+                            while active.sink_frames < slots_before {
+                                active.sink.push_duplicate_frame()?;
+                                active.sink_frames += 1;
+                                recorded_frames += 1;
+                                frames_c.store(recorded_frames, Ordering::Relaxed);
+                            }
+                        }
+                        active.sink.push_bgra(&fitted.bgra)?;
+                        active.sink_frames += 1;
+                        recorded_frames += 1;
+                        frames_c.store(recorded_frames, Ordering::Relaxed);
+                    } else {
+                        let capture_pts_us = if active.vfr_pending.is_none() {
+                            0
+                        } else {
+                            elapsed.as_micros() as u64
+                        };
+                        if let Some((prev_bgra, prev_pts_us)) =
+                            active.vfr_pending.replace((fitted.bgra, capture_pts_us))
+                        {
+                            let dur_us = capture_pts_us.saturating_sub(prev_pts_us).max(1_000);
+                            active.sink.push_bgra_vfr(&prev_bgra, prev_pts_us, dur_us)?;
+                            active.sink_frames += 1;
+                            recorded_frames += 1;
+                            frames_c.store(recorded_frames, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+
+            let spent = tick.elapsed();
+            if spent < interval {
+                let mut remain = interval - spent;
+                while !remain.is_zero() && !stop_c.load(Ordering::Relaxed) {
+                    let step_sleep = remain.min(Duration::from_millis(10));
+                    std::thread::sleep(step_sleep);
+                    remain = remain.saturating_sub(step_sleep);
+                }
+            }
+        }
+
+        if let Some(active) = sink_opt.take() {
+            if let Some(path) = finish_active_sink(active, cfr, &mut recorded_frames, &frames_c)? {
+                last_output = Some(path);
+            }
+        }
+        let backend_label = format!("X11 display capture + owned Rust {}", container.label());
+        let duration_ms = pause_c
+            .lock()
+            .map(|controller| controller.recorded_duration().as_millis() as u64)
+            .unwrap_or_else(|_| started.elapsed().as_millis() as u64);
+        Ok(BasicSummary {
+            output: last_output.unwrap_or(out_dir),
+            frames: recorded_frames,
+            duration_ms,
+            backend: backend_label,
+            last_stop_reason,
+        })
+    });
+
+    Ok(BasicHandle {
+        stop,
+        started: Instant::now(),
+        frames,
+        pause,
+        worker: Some(inner),
+    })
 }
 
 #[cfg(test)]
@@ -1615,6 +2516,7 @@ mod tests {
             bounds: CaptureRect::new(x, y, w, h),
             primary,
             scale_percent: scale,
+            dpi_x1000: scale * 960,
         }
     }
 
@@ -1997,8 +2899,17 @@ mod tests {
         // Legacy selections do not change the new output format.
         let wmv = plan_output_path(&dir, Some("Show S01E02"), started, "wmv");
         assert_eq!(wmv.extension().unwrap(), "mp4");
+        // Supported containers produce their real container extension.
+        let mkv = plan_output_path(&dir, Some("Show S01E02"), started, "mkv");
+        assert_eq!(mkv.extension().unwrap(), "mkv");
+        let mov = plan_output_path(&dir, Some("Show S01E02"), started, "mov");
+        assert_eq!(mov.extension().unwrap(), "mov");
+        let ts = plan_output_path(&dir, Some("Show S01E02"), started, "ts");
+        assert_eq!(ts.extension().unwrap(), "ts");
+        let hybrid = plan_output_path(&dir, Some("Show S01E02"), started, "hybrid_mp4");
+        assert_eq!(hybrid.extension().unwrap(), "mp4");
         // An unknown container falls back to the product's own.
-        let odd = plan_output_path(&dir, Some("Show S01E02"), started, "mkv");
+        let odd = plan_output_path(&dir, Some("Show S01E02"), started, "unknown_box");
         assert_eq!(odd.extension().unwrap(), "mp4");
 
         fs::remove_dir_all(&dir).unwrap();
@@ -2036,19 +2947,200 @@ mod tests {
     }
 
     #[test]
+    fn resolve_basic_capture_rect_honors_stable_id_region_and_dpi_framing() {
+        let monitors = vec![
+            MonitorInfo {
+                id: "monitor:DP-1".to_string(),
+                index: 0,
+                name: "DP-1".to_string(),
+                bounds: CaptureRect::new(0, 0, 1920, 1080),
+                primary: true,
+                scale_percent: 100,
+                dpi_x1000: 96_000,
+            },
+            MonitorInfo {
+                id: "monitor:HDMI-2".to_string(),
+                index: 1,
+                name: "HDMI-2".to_string(),
+                bounds: CaptureRect::new(1920, 0, 1280, 720),
+                primary: false,
+                scale_percent: 150,
+                dpi_x1000: 144_000,
+            },
+        ];
+        // Saved selection by stable ID + region + dpi_framing=true (logical bounds)
+        let mut settings = BasicSettings::default();
+        settings.focus = MonitorFocus::DisplayId("monitor:HDMI-2".to_string());
+        settings.capture_region = Some((20, 10, 640, 360));
+        settings.dpi_framing = true;
+        let rect = resolve_basic_capture_rect(&settings, &monitors, &[], false).unwrap();
+        assert_eq!(rect, CaptureRect::new(1940, 10, 640, 360));
+
+        // Same stable ID with full monitor (no region): dpi_framing scales 1280x720@150% -> 1920x1080 at x=1920
+        settings.capture_region = None;
+        let physical = resolve_basic_capture_rect(&settings, &monitors, &[], false).unwrap();
+        assert_eq!(physical, CaptureRect::new(1920, 0, 1920, 1080));
+
+        // With dpi_framing=false, bounds remain unscaled 1280x720 at x=1920
+        settings.dpi_framing = false;
+        let logical = resolve_basic_capture_rect(&settings, &monitors, &[], false).unwrap();
+        assert_eq!(logical, CaptureRect::new(1920, 0, 1280, 720));
+
+        // Re-order monitors: stable display ID still selects HDMI-2 even at index 0!
+        let swapped = vec![
+            MonitorInfo { index: 0, ..monitors[1].clone() },
+            MonitorInfo { index: 1, ..monitors[0].clone() },
+        ];
+        settings.dpi_framing = true;
+        let after_swap = resolve_basic_capture_rect(&settings, &swapped, &[], false).unwrap();
+        assert_eq!(after_swap, CaptureRect::new(1920, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn basic_recording_plan_and_session_preserve_exact_crop_and_ai_dimensions_without_black_bars() {
+        let monitors = vec![MonitorInfo {
+            id: "monitor:HDMI-0".to_string(),
+            index: 0,
+            name: "HDMI-0".to_string(),
+            bounds: CaptureRect::new(0, 0, 1920, 1080),
+            primary: true,
+            scale_percent: 100,
+            dpi_x1000: 96_000,
+        }];
+
+        // Manual crops (640x360, 400x400, 960x1080): BasicRecordingPlan and BasicSession
+        // output exact crop dimensions without stretching to 1920x1080 or adding black bars.
+        for (rx, ry, rw, rh) in [(10, 10, 640u32, 360u32), (100, 100, 400, 400), (0, 0, 960, 1080)] {
+            let mut settings = BasicSettings::default();
+            settings.auto_start = false;
+            settings.auto_stop = false;
+            settings.auto_crop = true;
+            settings.inpaint_overlays = false;
+            settings.upscale_target = None;
+            settings.focus = MonitorFocus::DisplayId("monitor:HDMI-0".to_string());
+            settings.capture_region = Some((rx, ry, rw, rh));
+            settings.region_mode = "manual".to_string();
+            let plan = plan_basic_recording_with_probe(&settings, &monitors, &[], true, |_| {
+                Err("manual crop needs no AI probe".to_string())
+            })
+            .unwrap();
+            assert_eq!((plan.output_width, plan.output_height), (rw, rh));
+            assert_eq!(plan.grab, CaptureRect::new(rx, ry, rw, rh));
+
+            let mut session = BasicSession::new(&settings);
+            session.start_manual();
+            let raw = Frame::solid([40, 120, 210, 255], rw, rh, 33);
+            let step = session.step_owned(raw, None, None).expect("session steps cropped frame");
+            let out = step.output.expect("session outputs recorded frame");
+            assert_eq!((out.width, out.height), (rw, rh));
+            for px in out.bgra.chunks_exact(4) {
+                assert_ne!(&px[..3], &[0, 0, 0], "zero black-bar pixels on {rw}x{rh} crop");
+                assert_eq!(px[3], 255);
+            }
+        }
+
+        // AI region mode: letterboxed 1920x1080 frame with 140px side bars & 100px top/bottom bars -> 1640x880!
+        let mut ai_settings = BasicSettings::default();
+        ai_settings.auto_start = false;
+        ai_settings.auto_stop = false;
+        ai_settings.auto_crop = true;
+        ai_settings.inpaint_overlays = false;
+        ai_settings.upscale_target = None;
+        ai_settings.focus = MonitorFocus::DisplayId("monitor:HDMI-0".to_string());
+        ai_settings.capture_region = None;
+        ai_settings.region_mode = "ai".to_string();
+        let ai_plan = plan_basic_recording_with_probe(&ai_settings, &monitors, &[], true, |rect| {
+            let mut bgra = vec![0u8; (rect.width * rect.height * 4) as usize];
+            for y in 100..(rect.height - 100) {
+                for x in 140..(rect.width - 140) {
+                    let p = ((y * rect.width + x) * 4) as usize;
+                    bgra[p] = 90;
+                    bgra[p + 1] = 150;
+                    bgra[p + 2] = 220;
+                    bgra[p + 3] = 255;
+                }
+            }
+            Ok((rect.width as usize, rect.height as usize, bgra))
+        })
+        .unwrap();
+        assert_eq!((ai_plan.output_width, ai_plan.output_height), (1640, 880));
+        assert_eq!(ai_plan.grab, CaptureRect::new(140, 100, 1640, 880));
+    }
+
+    #[test]
+    fn negative_origin_all_monitor_clip_is_refused_in_basic_recording_and_coverage_check() {
+        let monitors = vec![
+            MonitorInfo {
+                id: "monitor:gapleft".to_string(),
+                index: 0,
+                name: "gapleft".to_string(),
+                bounds: CaptureRect::new(-1920, 0, 1920, 1080),
+                primary: false,
+                scale_percent: 100,
+                dpi_x1000: 96_000,
+            },
+            MonitorInfo {
+                id: "monitor:screen-0".to_string(),
+                index: 1,
+                name: "screen-0".to_string(),
+                bounds: CaptureRect::new(0, 0, 1920, 1080),
+                primary: true,
+                scale_percent: 100,
+                dpi_x1000: 96_000,
+            },
+        ];
+
+        let mut settings = BasicSettings::default();
+        settings.focus = MonitorFocus::All;
+        settings.capture_region = None;
+        settings.region_mode = "manual".to_string();
+        let rect = resolve_basic_capture_rect(&settings, &monitors, &[], true).unwrap();
+        assert_eq!(rect, CaptureRect::new(-1920, 0, 3840, 1080));
+
+        // Clipped 1920x1080 grab for requested 3840x1080 "all" span must refuse honestly.
+        let err = disc_os_ffi::capture_devices::validate_framebuffer_coverage(rect, 1920, 1080, false)
+            .unwrap_err();
+        assert!(
+            err.contains("outside the live framebuffer") && err.contains("3840x1080"),
+            "unexpected error: {err}"
+        );
+
+        // AI-mode planning must also refuse when the probe returns clipped 1920x1080 pixels.
+        settings.region_mode = "ai".to_string();
+        let ai_err = plan_basic_recording_with_probe(&settings, &monitors, &[], true, |_| {
+            Ok((1920, 1080, vec![0u8; 1920 * 1080 * 4]))
+        })
+        .unwrap_err();
+        assert!(
+            ai_err.contains("outside the live framebuffer"),
+            "unexpected AI refusal: {ai_err}"
+        );
+
+        // Real (0,0,1920x1080) monitor passes coverage validation cleanly.
+        settings.focus = MonitorFocus::DisplayId("monitor:screen-0".to_string());
+        settings.region_mode = "manual".to_string();
+        let real_rect = resolve_basic_capture_rect(&settings, &monitors, &[], true).unwrap();
+        assert_eq!(real_rect, CaptureRect::new(0, 0, 1920, 1080));
+        assert!(
+            disc_os_ffi::capture_devices::validate_framebuffer_coverage(real_rect, 1920, 1080, false)
+                .is_ok()
+        );
+    }
+
+    #[test]
     fn recording_reports_an_honest_capability_error_off_windows() {
-        assert_eq!(recording_supported(), cfg!(windows));
         #[cfg(not(windows))]
         {
-            let err = start_basic_capture(&EngineSettings::default(), std::env::temp_dir())
-                .unwrap_err();
-            assert!(err.contains("Windows"), "the error must name the requirement: {err}");
-            assert!(err.contains("encoder"), "the error must name the missing piece: {err}");
+            let has_display = !disc_os_ffi::capture_devices::enumerate_monitors().is_empty();
+            assert_eq!(recording_supported(), has_display);
+            if !has_display {
+                let err = start_basic_capture(&EngineSettings::default(), std::env::temp_dir())
+                    .unwrap_err();
+                assert!(err.contains("display"), "the error must name the requirement: {err}");
+            }
         }
         #[cfg(windows)]
         {
-            // On Windows the real path runs; a headless check cannot start a
-            // recorder, but the capability must report true.
             assert!(recording_supported());
         }
     }

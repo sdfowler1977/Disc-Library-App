@@ -911,11 +911,19 @@ fn the_pool_runs_a_failed_job_again() {
         let job = call("submit", json!({"source":source,"output":output}));
         let query = json!({"id":job["id"]});
         fs::rename(&source, &hidden).unwrap();
-        let run = command("run", json!({"workers":1,"base_ms":1000,"max_attempts":2}))
+        let mut run = command("run", json!({"workers":1,"base_ms":1000,"max_attempts":2}))
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        let run_stderr = run.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut drained = Vec::new();
+                let _ = pipe.read_to_end(&mut drained);
+                drained
+            })
+        });
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             let status = call("status", query.clone());
@@ -933,10 +941,13 @@ fn the_pool_runs_a_failed_job_again() {
         }
         fs::rename(&hidden, &source).unwrap();
         let result = run.wait_with_output().unwrap();
+        let stderr = run_stderr
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
         assert!(
             result.status.success(),
             "{}",
-            String::from_utf8_lossy(&result.stderr)
+            String::from_utf8_lossy(&stderr)
         );
         let status = call("status", query);
         assert_eq!(status["attempts"], 1);

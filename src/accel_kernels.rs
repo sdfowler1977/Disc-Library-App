@@ -26,7 +26,6 @@ use std::collections::VecDeque;
 use crate::memory_budget::BudgetPolicy;
 use crate::net::R;
 use crate::npu_scheduler::{Engine, MemoryPool, TileShape};
-use crate::upscale_rust::MAX_DIM;
 use disc_os_ffi::accel::{Device as OsDevice, Kind as OsKind};
 
 // ---------------------------------------------------------------------------
@@ -177,22 +176,27 @@ pub struct FrameSpec {
 }
 
 impl FrameSpec {
-    /// A spec from a format and a geometry. Extents run from one pixel to
-    /// the pipeline's dimension limit.
+    /// A spec from a format and a geometry. Extents must be positive and
+    /// carry no artificial pixel ceiling beyond 64-bit byte accounting.
     pub fn new(format: FrameFormat, width: u32, height: u32) -> R<Self> {
         if width == 0 || height == 0 {
             return Err("a frame needs at least one pixel in both extents".to_string());
         }
-        if u64::from(width) > MAX_DIM as u64 || u64::from(height) > MAX_DIM as u64 {
-            return Err(format!(
-                "a frame extent exceeds the {MAX_DIM}-pixel limit"
-            ));
-        }
+        let planes = format.layouts(width, height);
+        planes
+            .iter()
+            .try_fold(0u64, |acc, plane| {
+                plane
+                    .pixels()
+                    .checked_mul(plane.channels as u64)
+                    .and_then(|bytes| acc.checked_add(bytes))
+            })
+            .ok_or_else(|| "frame byte footprint overflows 64 bits".to_string())?;
         Ok(Self {
             format,
             width,
             height,
-            planes: format.layouts(width, height),
+            planes,
         })
     }
 
@@ -311,6 +315,33 @@ impl Frame {
             })
             .collect();
         Frame { spec, planes }
+    }
+
+    /// Fallibly allocate an owned frame of zeroed samples at the spec's
+    /// geometry so allocation exhaustion returns an error instead of aborting.
+    pub fn try_blank(spec: FrameSpec) -> R<Frame> {
+        let mut planes = Vec::with_capacity(spec.planes().len());
+        for layout in spec.planes() {
+            let len = usize::try_from(layout.bytes()).map_err(|_| {
+                format!(
+                    "frame allocation failed: {} bytes exceeds host address space",
+                    layout.bytes()
+                )
+            })?;
+            let mut samples = Vec::new();
+            samples.try_reserve_exact(len).map_err(|_| {
+                format!(
+                    "frame allocation failed: host could not allocate {} bytes",
+                    layout.bytes()
+                )
+            })?;
+            samples.resize(len, 0);
+            planes.push(Plane {
+                layout: *layout,
+                samples,
+            });
+        }
+        Ok(Frame { spec, planes })
     }
 
     /// A Gray8 frame from its samples.
@@ -537,13 +568,6 @@ impl FrameRing {
     ) -> Result<FrameRing, RingError> {
         if width == 0 || height == 0 {
             return Err(RingError::ZeroExtent { width, height });
-        }
-        if u64::from(width) > MAX_DIM as u64 || u64::from(height) > MAX_DIM as u64 {
-            return Err(RingError::Oversized {
-                width,
-                height,
-                limit: MAX_DIM as u32,
-            });
         }
         if depth == 0 {
             return Err(RingError::ZeroDepth);
@@ -1194,15 +1218,11 @@ pub struct GraphStage {
 }
 
 impl GraphStage {
-    /// A stage. The target geometry must be valid.
+    /// A stage. The target geometry must be positive; no artificial pixel
+    /// cap is imposed.
     pub fn new(kernel: KernelKind, target_width: u32, target_height: u32) -> R<Self> {
         if target_width == 0 || target_height == 0 {
             return Err("a stage needs at least one pixel in both extents".to_string());
-        }
-        if u64::from(target_width) > MAX_DIM as u64 || u64::from(target_height) > MAX_DIM as u64 {
-            return Err(format!(
-                "a stage extent exceeds the {MAX_DIM}-pixel limit"
-            ));
         }
         Ok(Self {
             kernel,
@@ -1803,7 +1823,7 @@ impl ReferenceExecutor {
             ));
         }
         validate_regions(dispatches, target)?;
-        let mut out = Frame::blank(target.clone());
+        let mut out = Frame::try_blank(target.clone())?;
         let items = work_items(dispatches);
         let workers = self.worker_count(items.len());
         let collected: Vec<Vec<PlaneWork>> = if workers <= 1 || items.len() <= 1 {
@@ -2008,6 +2028,321 @@ fn merge_work_item(out: &mut Frame, work: Vec<PlaneWork>) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The operation surface
+// ---------------------------------------------------------------------------
+
+/// The accelerator kernel operation: the CLI and the serve bridge drive it
+/// to report what this machine's engines can carry, how a compute graph
+/// binds onto each of them, and to run a real reference dispatch and
+/// receipt it.
+///
+/// Every input field is optional:
+/// * `action` — "scan" (the default), "bind" or "dispatch". A scan call
+///   reports the OS devices and the engine capability scan. A bind call
+///   additionally lowers one compute graph onto every engine the scan
+///   exposes and reports the support matrix, including the figures each
+///   engine still has to measure. A dispatch call additionally runs the
+///   reference executor over a real tile-kernel upscale and receipts every
+///   dispatch.
+/// * `width`, `height` — the source picture in pixels; 320 by 240 by
+///   default. The target picture is twice the source on each axis.
+/// * `kernel` — "nearest", "bilinear", "bicubic" or "lanczos3"; "lanczos3"
+///   by default.
+/// * `tile_width`, `tile_height` — the tile geometry the bindings and the
+///   dispatch set use; the saved accelerator tile by default, clamped to
+///   the target picture.
+const ACCEL_KERNELS_FIELDS: [&str; 6] = [
+    "action",
+    "width",
+    "height",
+    "kernel",
+    "tile_width",
+    "tile_height",
+];
+
+fn parse_positive_u32_field(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> R<Option<u32>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::Number(num)) => {
+            let raw = num
+                .as_u64()
+                .ok_or_else(|| format!("{key} must be a positive integer"))?;
+            if raw == 0 {
+                return Err(format!("{key} must be at least 1"));
+            }
+            let val = u32::try_from(raw)
+                .map_err(|_| format!("{key} exceeds 32-bit pixel geometry"))?;
+            Ok(Some(val))
+        }
+        Some(_) => Err(format!("{key} must be a positive integer")),
+    }
+}
+
+fn parse_text_field<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> R<Option<&'a str>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+/// Validate persisted `accel_kernels` defaults against the strict saved field
+/// allowlist, geometry bounds, and lowercase kernel names.
+pub fn validate_defaults(map: &serde_json::Map<String, serde_json::Value>) -> R<()> {
+    const SAVED_FIELDS: [&str; 5] = ["width", "height", "kernel", "tile_width", "tile_height"];
+    for key in map.keys() {
+        if !SAVED_FIELDS.contains(&key.as_str()) {
+            return Err(format!("accel_kernels: unknown field {key:?}"));
+        }
+    }
+    if let Some(width) = parse_positive_u32_field(map, "width")? {
+        width
+            .checked_mul(2)
+            .ok_or_else(|| "the target picture width overflows 32-bit pixel geometry".to_string())?;
+    }
+    if let Some(height) = parse_positive_u32_field(map, "height")? {
+        height
+            .checked_mul(2)
+            .ok_or_else(|| "the target picture height overflows 32-bit pixel geometry".to_string())?;
+    }
+    match parse_text_field(map, "kernel")? {
+        None | Some("lanczos3" | "nearest" | "bilinear" | "bicubic") => {}
+        Some(other) => return Err(format!("Unknown kernel {other:?}")),
+    }
+    let _ = parse_positive_u32_field(map, "tile_width")?;
+    let _ = parse_positive_u32_field(map, "tile_height")?;
+    Ok(())
+}
+
+pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
+    let map = input
+        .as_object()
+        .ok_or_else(|| "accel_kernels: expected a JSON object".to_string())?;
+    for key in map.keys() {
+        if !ACCEL_KERNELS_FIELDS.contains(&key.as_str()) {
+            return Err(format!("accel_kernels: unknown field {key:?}"));
+        }
+    }
+    let action = match parse_text_field(map, "action")? {
+        None | Some("scan") => "scan",
+        Some("bind") => "bind",
+        Some("dispatch") => "dispatch",
+        Some(other) => return Err(format!("Unknown action {other:?}")),
+    };
+    let width = parse_positive_u32_field(map, "width")?.unwrap_or(320);
+    let height = parse_positive_u32_field(map, "height")?.unwrap_or(240);
+    let kernel = match parse_text_field(map, "kernel")? {
+        None | Some("lanczos3") => KernelKind::Lanczos3,
+        Some("nearest") => KernelKind::Nearest,
+        Some("bilinear") => KernelKind::Bilinear,
+        Some("bicubic") => KernelKind::Bicubic,
+        Some(other) => return Err(format!("Unknown kernel {other:?}")),
+    };
+    let target_width = width
+        .checked_mul(2)
+        .ok_or_else(|| "the target picture width overflows 32-bit pixel geometry".to_string())?;
+    let target_height = height
+        .checked_mul(2)
+        .ok_or_else(|| "the target picture height overflows 32-bit pixel geometry".to_string())?;
+    let saved = crate::overrides::accelerator_options()?;
+    let default_tile_w = (saved.1.min(target_width as usize)) as u32;
+    let default_tile_h = (saved.1.min(target_height as usize)) as u32;
+    let tile = TileShape::new(
+        parse_positive_u32_field(map, "tile_width")?
+            .unwrap_or(default_tile_w)
+            .min(target_width),
+        parse_positive_u32_field(map, "tile_height")?
+            .unwrap_or(default_tile_h)
+            .min(target_height),
+    )?;
+    let devices = disc_os_ffi::accel::probe();
+    let capabilities = capability_scan(&devices);
+    let dispatch_policy = crate::memory_budget::shared_policy();
+    let mut out = serde_json::json!({
+        "operation": "accel_kernels",
+        "action": action,
+        "platform": std::env::consts::OS,
+        "budget": {
+            "mode": dispatch_policy.mode.key(),
+            "system_total_bytes": dispatch_policy.capacity.system_total,
+            "system_ceiling_bytes": dispatch_policy.system_ceiling(),
+        },
+        "devices": devices
+            .iter()
+            .map(|device| serde_json::json!({
+                "kind": device.kind.label(),
+                "name": device.name,
+                "path": device.path,
+            }))
+            .collect::<Vec<_>>(),
+        "engines": capabilities
+            .iter()
+            .map(|capability| serde_json::json!({
+                "engine": capability.engine.label(),
+                "present": capability.present,
+                "enabled": capability.enabled,
+                "eligible": capability.eligible(),
+                "vector_bytes": capability.vector_bytes,
+                "workgroup": [
+                    capability.workgroup.0,
+                    capability.workgroup.1,
+                    capability.workgroup.2,
+                ],
+                "device_bytes": capability.device_bytes,
+            }))
+            .collect::<Vec<_>>(),
+    });
+    if action == "scan" {
+        return Ok(out);
+    }
+    let graph = ComputeGraph::new(vec![GraphStage::new(kernel, target_width, target_height)?])?;
+    if action == "bind" {
+        let bindings = [Engine::HexagonNpu, Engine::DirectMl, Engine::Vulkan, Engine::Cpu]
+            .iter()
+            .map(|engine| {
+                let Some(capability) = capabilities
+                    .iter()
+                    .find(|capability| capability.engine == *engine)
+                else {
+                    return serde_json::json!({
+                        "engine": engine.label(),
+                        "bound": false,
+                        "error": format!("{} is not exposed by the operating system", engine.label()),
+                    });
+                };
+                match bind(*engine, 0, &graph, capability, tile) {
+                    Ok(binding) => serde_json::json!({
+                        "engine": engine.label(),
+                        "bound": true,
+                        "describe": binding.describe(),
+                        "nodes": binding.node_count(),
+                    }),
+                    Err(error) => serde_json::json!({
+                        "engine": engine.label(),
+                        "bound": false,
+                        "error": error.to_string(),
+                    }),
+                }
+            })
+            .collect::<Vec<_>>();
+        out["tile"] = serde_json::json!({ "width": tile.width, "height": tile.height });
+        out["graph"] = serde_json::json!({
+            "stages": graph
+                .stages()
+                .iter()
+                .map(|stage| serde_json::json!({
+                    "kernel": stage.kernel.label(),
+                    "target_width": stage.target_width,
+                    "target_height": stage.target_height,
+                }))
+                .collect::<Vec<_>>(),
+        });
+        out["bindings"] = serde_json::json!(bindings);
+        return Ok(out);
+    }
+    let source_spec = FrameSpec::new(FrameFormat::Gray8, width, height)?;
+    let target = FrameSpec::new(FrameFormat::Gray8, target_width, target_height)?;
+    let required_bytes = source_spec
+        .bytes()
+        .checked_add(target.bytes().saturating_mul(2))
+        .ok_or_else(|| "dispatch working set overflows 64 bits".to_string())?;
+    let system_ceiling = dispatch_policy.system_ceiling();
+    if required_bytes > system_ceiling {
+        return Err(format!(
+            "dispatch requires {required_bytes} bytes, exceeding the {system_ceiling}-byte memory ceiling"
+        ));
+    }
+    let required_len = usize::try_from(required_bytes).map_err(|_| {
+        format!("dispatch allocation failed: {required_bytes} bytes exceeds host address space")
+    })?;
+    let mut working_set_probe = Vec::<u8>::new();
+    working_set_probe.try_reserve_exact(required_len).map_err(|_| {
+        format!(
+            "dispatch allocation failed: host could not allocate {required_bytes} bytes for {width}x{height} -> {target_width}x{target_height} working set"
+        )
+    })?;
+    drop(working_set_probe);
+    let source_len = usize::try_from(source_spec.bytes()).map_err(|_| {
+        format!(
+            "dispatch source allocation failed: {} bytes exceeds host address space",
+            source_spec.bytes()
+        )
+    })?;
+    let mut source_samples = Vec::new();
+    source_samples.try_reserve_exact(source_len).map_err(|_| {
+        format!(
+            "dispatch source allocation failed: host could not allocate {} bytes",
+            source_spec.bytes()
+        )
+    })?;
+    for index in 0..u64::from(width) * u64::from(height) {
+        let x = index % u64::from(width);
+        let y = index / u64::from(width);
+        source_samples.push(((x * 3 + y * 5) % 256) as u8);
+    }
+    let source = Frame::gray8(width, height, source_samples)?;
+    let dispatches = TileRect::grid(target_width, target_height, tile)
+        .iter()
+        .enumerate()
+        .map(|(index, region)| {
+            KernelDispatch::new(
+                index as u64,
+                kernel,
+                SlotRef { slot: 0, generation: 0 },
+                SlotRef { slot: 1, generation: 0 },
+                *region,
+            )
+        })
+        .collect::<R<Vec<_>>>()?;
+    let output = ReferenceExecutor::new(0).execute(&source, &dispatches, &target)?;
+    let single_worker = ReferenceExecutor::new(1).execute(&source, &dispatches, &target)?;
+    let receipts = dispatches
+        .iter()
+        .map(|dispatch| {
+            let resident = dispatch.resident_bytes(source.spec(), &target)?;
+            Ok(serde_json::json!({
+                "id": dispatch.id,
+                "kernel": dispatch.kernel.label(),
+                "region": {
+                    "x": dispatch.region.x,
+                    "y": dispatch.region.y,
+                    "width": dispatch.region.width,
+                    "height": dispatch.region.height,
+                },
+                "resident_bytes": resident,
+            }))
+        })
+        .collect::<R<Vec<_>>>()?;
+    out["kernel"] = serde_json::json!(kernel.label());
+    out["source"] = serde_json::json!({
+        "format": source.spec().format().label(),
+        "width": width,
+        "height": height,
+    });
+    out["target"] = serde_json::json!({
+        "format": target.format().label(),
+        "width": target_width,
+        "height": target_height,
+    });
+    out["tile"] = serde_json::json!({ "width": tile.width, "height": tile.height });
+    out["receipt"] = serde_json::json!({
+        "dispatches": receipts,
+        "output": {
+            "planes": output.planes().len(),
+            "bytes": output.spec().planes().iter().map(|layout| layout.bytes()).sum::<u64>(),
+        },
+        "deterministic": output == single_worker,
+    });
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2099,22 +2434,22 @@ mod tests {
     fn zero_and_oversized_extents_are_refused() {
         assert!(FrameSpec::new(FrameFormat::Gray8, 0, 5).is_err());
         assert!(FrameSpec::new(FrameFormat::Gray8, 5, 0).is_err());
-        assert!(FrameSpec::new(FrameFormat::Gray8, MAX_DIM as u32 + 1, 5).is_err());
-        assert!(FrameSpec::new(FrameFormat::Gray8, MAX_DIM as u32, 5).is_ok());
+        // Extents carry no artificial 8192-pixel cap; large valid geometries succeed.
+        assert!(FrameSpec::new(FrameFormat::Gray8, 9000, 5).is_ok());
+        assert!(FrameSpec::new(FrameFormat::Gray8, 16384, 9216).is_ok());
+        // A byte footprint overflowing 64 bits is still refused.
+        assert!(FrameSpec::new(FrameFormat::Rgba8, u32::MAX, u32::MAX).is_err());
 
         let policy = standard_policy();
         assert_eq!(
             FrameRing::new(&policy, FrameFormat::Gray8, 0, 4, 2).unwrap_err(),
             RingError::ZeroExtent { width: 0, height: 4 }
         );
-        assert_eq!(
-            FrameRing::new(&policy, FrameFormat::Gray8, MAX_DIM as u32 + 1, 4, 2).unwrap_err(),
-            RingError::Oversized {
-                width: MAX_DIM as u32 + 1,
-                height: 4,
-                limit: MAX_DIM as u32
-            }
-        );
+        assert!(FrameRing::new(&policy, FrameFormat::Gray8, 9000, 4, 2).is_ok());
+        assert!(matches!(
+            FrameRing::new(&policy, FrameFormat::Rgba8, 65536, 65536, 2).unwrap_err(),
+            RingError::OverBudget { .. }
+        ));
         assert_eq!(
             FrameRing::new(&policy, FrameFormat::Gray8, 4, 4, 0).unwrap_err(),
             RingError::ZeroDepth
@@ -2964,7 +3299,9 @@ mod tests {
 
         assert!(ComputeGraph::new(vec![]).is_err());
         assert!(GraphStage::new(KernelKind::Bilinear, 0, 5).is_err());
-        assert!(GraphStage::new(KernelKind::Bilinear, MAX_DIM as u32 + 1, 5).is_err());
+        assert!(GraphStage::new(KernelKind::Bilinear, 5, 0).is_err());
+        assert!(GraphStage::new(KernelKind::Bilinear, 9000, 5).is_ok());
+        assert!(GraphStage::new(KernelKind::Bilinear, 18000, 480).is_ok());
     }
 
     #[test]
@@ -3137,12 +3474,14 @@ mod tests {
         assert_eq!(with_npu[1].vector_bytes, 0);
 
         let with_gpu = capability_scan(&[gpu.clone()]);
-        assert_eq!(with_gpu.len(), 2);
+        // Windows also carries the DirectML engine for a GPU, so the scan
+        // reports one extra entry there.
+        assert_eq!(with_gpu.len(), 2 + usize::from(cfg!(windows)));
         assert_eq!(with_gpu[1].engine, Engine::Vulkan);
         assert!(with_gpu[1].eligible());
 
         let with_both = capability_scan(&[gpu.clone(), npu.clone()]);
-        assert_eq!(with_both.len(), 3);
+        assert_eq!(with_both.len(), 3 + usize::from(cfg!(windows)));
         assert_eq!(with_both[1].engine, Engine::HexagonNpu);
         assert_eq!(with_both[2].engine, Engine::Vulkan);
 
@@ -3172,6 +3511,89 @@ mod tests {
         for region in &grid {
             assert!(region.x + region.width <= 12);
             assert!(region.y + region.height <= 7);
+        }
+    }
+
+    #[test]
+    fn frame_ring_follows_three_mode_policy_and_try_blank_recovers_on_oom() {
+        let capacity = MemoryCapacity::new(32 << 30, 28 << 30, 0, 0, false);
+        let std_policy = BudgetPolicy::new(ResourceMode::Standard, capacity);
+        let perf_policy = BudgetPolicy::new(ResourceMode::Performance, capacity);
+        let yolo_policy = BudgetPolicy::new(ResourceMode::Yolo, capacity);
+        // 16384 x 16384 Rgba8 = 1 GiB per slot.
+        // 20 slots = 20 GiB: exceeds Standard (16 GiB), fits Performance (30 GiB) and YOLO (unbounded).
+        assert!(matches!(
+            FrameRing::new(&std_policy, FrameFormat::Rgba8, 16_384, 16_384, 20),
+            Err(RingError::OverBudget { .. })
+        ));
+        let perf_ring = FrameRing::new(&perf_policy, FrameFormat::Rgba8, 16_384, 16_384, 20)
+            .expect("Performance admits 20 GiB ring on 32 GiB host");
+        assert_eq!(perf_ring.budget().ceiling, 30 << 30);
+
+        // 40 slots = 40 GiB: exceeds Performance (30 GiB), admitted by YOLO (unbounded ceiling).
+        assert!(matches!(
+            FrameRing::new(&perf_policy, FrameFormat::Rgba8, 16_384, 16_384, 40),
+            Err(RingError::OverBudget { .. })
+        ));
+        let yolo_ring = FrameRing::new(&yolo_policy, FrameFormat::Rgba8, 16_384, 16_384, 40)
+            .expect("YOLO lifts software ring ceiling");
+        assert_eq!(yolo_ring.budget().ceiling, crate::memory_budget::UNBOUNDED_CEILING);
+
+        // Truthful allocation-failure recovery: an impossibly large frame returns Err without aborting.
+        let impossible = FrameSpec::new(FrameFormat::Gray8, 1_000_000, 1_000_000).unwrap();
+        let err = Frame::try_blank(impossible).unwrap_err();
+        assert!(err.contains("allocation failed"), "{err}");
+    }
+
+    #[test]
+    fn validate_defaults_and_operation_refuse_null_action_and_invalid_fields() {
+        let null_action = operation(&serde_json::json!({ "action": null })).unwrap_err();
+        assert!(null_action.contains("action must be a string"), "{null_action}");
+
+        let ok_empty = serde_json::Map::new();
+        validate_defaults(&ok_empty).expect("empty defaults are valid");
+        for kernel in ["nearest", "bilinear", "bicubic", "lanczos3"] {
+            let valid = serde_json::json!({
+                "width": 160,
+                "height": 120,
+                "kernel": kernel,
+                "tile_width": 64,
+                "tile_height": 64,
+            });
+            validate_defaults(valid.as_object().unwrap()).expect("valid defaults pass");
+        }
+
+        for bad in [
+            serde_json::json!({ "bogus": 1 }),
+            serde_json::json!({ "action": "scan" }),
+            serde_json::json!({ "mode": "YOLO" }),
+            serde_json::json!({ "ceiling_bytes": "abc" }),
+            serde_json::json!({ "width": "abc" }),
+            serde_json::json!({ "width": 0 }),
+            serde_json::json!({ "width": -1 }),
+            serde_json::json!({ "width": null }),
+            serde_json::json!({ "width": 3_000_000_000u64 }),
+            serde_json::json!({ "height": "abc" }),
+            serde_json::json!({ "height": 0 }),
+            serde_json::json!({ "height": null }),
+            serde_json::json!({ "height": 3_000_000_000u64 }),
+            serde_json::json!({ "tile_width": -1 }),
+            serde_json::json!({ "tile_width": 0 }),
+            serde_json::json!({ "tile_width": "abc" }),
+            serde_json::json!({ "tile_width": null }),
+            serde_json::json!({ "tile_height": -1 }),
+            serde_json::json!({ "tile_height": 0 }),
+            serde_json::json!({ "tile_height": null }),
+            serde_json::json!({ "kernel": "LANCZOS3" }),
+            serde_json::json!({ "kernel": "Nearest" }),
+            serde_json::json!({ "kernel": "YOLO" }),
+            serde_json::json!({ "kernel": 123 }),
+            serde_json::json!({ "kernel": null }),
+        ] {
+            assert!(
+                validate_defaults(bad.as_object().unwrap()).is_err(),
+                "expected validate_defaults to reject {bad}"
+            );
         }
     }
 }

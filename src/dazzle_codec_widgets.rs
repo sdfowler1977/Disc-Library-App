@@ -29,11 +29,13 @@
 //! Every drawn row is bound to the data contract its widget node declares,
 //! so the declaration and the drawn value agree on what is being reported.
 
-use crate::dazzle_library_widgets::{load_widget, validate_declaration, BindingError};
-use crate::hevc_av1::{Av1Stream, ColourDescription, HdrMetadata, HevcStream};
+use crate::dazzle_library_widgets::{validate_declaration, BindingError};
+use crate::hevc_av1::{
+    parse_bitstream, Av1Stream, ColourDescription, HdrMetadata, HevcStream, ParsedBitstream,
+};
 use crate::hw_encoder_tuning::{
-    Adjustment, EncoderPlatform, EncodePlan, GopProfile, RateController, RateControlMode,
-    RateProfile,
+    mode_label, Adjustment, CodecSupport, EncoderPlatform, EncodePlan, GopProfile, QualityLadder,
+    RateController, RateControlMode, RateModel, RateProfile,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -51,9 +53,17 @@ pub const ENCODER_TELEMETRY_WIDGET: &str = "widget.disc-library.encoder-telemetr
 /// The repository-relative path of the HDR and colour declaration.
 pub const HDR_COLOR_DOCUMENT: &str = "design/widgets/widget.disc-library.hdr-color.dzv3";
 
+/// Embedded HDR and colour widget declaration for relocated single-file execution.
+pub const HDR_COLOR_SOURCE: &str =
+    include_str!("../design/widgets/widget.disc-library.hdr-color.dzv3");
+
 /// The repository-relative path of the encoder telemetry declaration.
 pub const ENCODER_TELEMETRY_DOCUMENT: &str =
     "design/widgets/widget.disc-library.encoder-telemetry.dzv3";
+
+/// Embedded encoder telemetry widget declaration for relocated single-file execution.
+pub const ENCODER_TELEMETRY_SOURCE: &str =
+    include_str!("../design/widgets/widget.disc-library.encoder-telemetry.dzv3");
 
 /// The command the colour widget's host answers to: it copies the reported
 /// colour facts to the clipboard.
@@ -814,19 +824,379 @@ pub fn validate_encoder_telemetry(document: &Value) -> Result<(), BindingError> 
     validate_codec_bounds(document, ENCODER_TELEMETRY_WIDGET)
 }
 
-/// Validate both shipped codec declarations as they sit on disk. This is the
-/// wiring proof: the binding and the files it binds agree, and the test suite
-/// runs this over the shipped tree.
+fn resolve_codec_document_path(relative: &str) -> Option<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    let exe_opt = std::env::current_exe().ok();
+    if let Some(ref exe) = exe_opt {
+        if let Some(dir) = exe.parent() {
+            roots.push(dir.to_path_buf());
+            if let Some(parent) = dir.parent() {
+                roots.push(parent.join("share").join("disc-library"));
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        if !roots.iter().any(|existing| existing == &cwd) {
+            roots.push(cwd);
+        }
+    }
+    let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let in_build_tree = exe_opt.as_ref().is_some_and(|exe| {
+        exe.starts_with(&manifest)
+            || std::fs::canonicalize(exe)
+                .ok()
+                .zip(std::fs::canonicalize(&manifest).ok())
+                .is_some_and(|(ce, cm)| ce.starts_with(&cm))
+    });
+    if in_build_tree && !roots.iter().any(|existing| existing == &manifest) {
+        roots.push(manifest);
+    }
+    let rel = std::path::Path::new(relative);
+    for root in roots {
+        let candidate = root.join(rel);
+        if std::fs::symlink_metadata(&candidate).is_ok() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn parse_and_validate_codec_widget(
+    label: &str,
+    text: &str,
+    validator: fn(&Value) -> Result<(), BindingError>,
+) -> Result<Value, BindingError> {
+    let document: Value = serde_json::from_str(text)
+        .map_err(|error| BindingError::Parse(format!("{label}: {error}")))?;
+    validator(&document)?;
+    Ok(document)
+}
+
+fn load_shipped_codec_widget(
+    document_path: &str,
+    embedded_source: &'static str,
+    validator: fn(&Value) -> Result<(), BindingError>,
+) -> Result<Value, BindingError> {
+    match resolve_codec_document_path(document_path) {
+        Some(path) => {
+            let text = std::fs::read_to_string(&path).map_err(|error| {
+                BindingError::Parse(format!("{} could not be read: {error}", path.display()))
+            })?;
+            parse_and_validate_codec_widget(&path.display().to_string(), &text, validator)
+        }
+        None => parse_and_validate_codec_widget(document_path, embedded_source, validator),
+    }
+}
+
+/// Validate both shipped codec declarations (preferring on-disk files when a
+/// `design/` tree is shipped beside the binary, and falling back to embedded
+/// compile-time declarations for standalone relocated binaries).
 pub fn validate_shipped_codec_declarations() -> Result<(), BindingError> {
-    validate_hdr_color(&load_widget(HDR_COLOR_DOCUMENT)?)?;
-    validate_encoder_telemetry(&load_widget(ENCODER_TELEMETRY_DOCUMENT)?)
+    load_shipped_codec_widget(HDR_COLOR_DOCUMENT, HDR_COLOR_SOURCE, validate_hdr_color)?;
+    load_shipped_codec_widget(
+        ENCODER_TELEMETRY_DOCUMENT,
+        ENCODER_TELEMETRY_SOURCE,
+        validate_encoder_telemetry,
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The operation surface
+// ---------------------------------------------------------------------------
+
+/// The picture the measurement encoder codes: small enough that the run
+/// stays fast, even enough for the encoder's own block grid, and given to
+/// the encoder at the rate the negotiation settled on.
+const MEASUREMENT_WIDTH: u32 = 128;
+const MEASUREMENT_HEIGHT: u32 = 96;
+const MEASUREMENT_FRAMES: u32 = 8;
+
+const CODEC_WIDGETS_FIELDS: [&str; 9] = [
+    "stream",
+    "commands",
+    "codec",
+    "hardware",
+    "quality",
+    "width",
+    "height",
+    "frame_rate",
+    "bitrate_kbps",
+];
+
+const CODEC_WIDGET_COMMAND_FIELDS: [&str; 2] = ["widget", "command"];
+
+/// Convert a measured byte count across `frames` pictures at `frame_rate`
+/// pictures per second into rounded kilobits per second (1 kbps = 1,000 bps).
+pub fn bitrate_kbps_from_bytes(bytes: u64, frames: u32, frame_rate: u32) -> Result<u32, String> {
+    if frames == 0 || frame_rate == 0 {
+        return Err("the measurement run produced no rate".to_string());
+    }
+    let total_bits_per_sec_num = u128::from(bytes)
+        .saturating_mul(8)
+        .saturating_mul(u128::from(frame_rate));
+    let kbps_denom = u128::from(frames).saturating_mul(1000);
+    let kbps = (total_bits_per_sec_num + kbps_denom / 2) / kbps_denom;
+    u32::try_from(kbps).map_err(|_| "the measured bitrate overflows 32 bits".to_string())
+}
+
+/// Run the product's own encoder over a small deterministic picture and
+/// return the rate the run measured, in kilobits a second, with the total
+/// bytes the run produced.
+fn measure_encoder_rate(
+    tuning: &crate::hw_encoder_tuning::TuningInput,
+    target_bitrate_kbps: u32,
+) -> Result<(u32, u64), String> {
+    use crate::media_pipeline::h264::RealH264Encoder;
+    let width = MEASUREMENT_WIDTH as usize;
+    let height = MEASUREMENT_HEIGHT as usize;
+    let frame_rate = tuning.format.rate().max(1);
+    let topology = crate::media_pipeline::active_topology(false);
+    let mut encoder = RealH264Encoder::new(width, height, frame_rate, target_bitrate_kbps);
+    let mut bytes = 0u64;
+    for frame in 0..MEASUREMENT_FRAMES {
+        // A deterministic moving pattern: every frame differs from the one
+        // before it, so the encoder's inter prediction and its rate control
+        // both do real work.
+        let luma = (0..width * height)
+            .map(|index| {
+                let x = index % width;
+                let y = index / width;
+                ((x * 7 + y * 11 + frame as usize * 13) % 256) as u8
+            })
+            .collect::<Vec<u8>>();
+        let chroma = vec![128u8; (width / 2) * (height / 2)];
+        let pts_us = u64::from(frame) * 1_000_000 / u64::from(frame_rate);
+        let (compressed, _) =
+            encoder.encode_yuv420p(&topology, &luma, &chroma, &chroma, pts_us, frame == 0);
+        bytes += compressed.avcc_sample.len() as u64;
+    }
+    let kbps = bitrate_kbps_from_bytes(bytes, MEASUREMENT_FRAMES, frame_rate)?;
+    Ok((kbps, bytes))
+}
+
+/// The codec widget operation: the CLI and the serve bridge drive it to draw
+/// both codec widgets from real data. The encoder telemetry widget is drawn
+/// from a real encoder negotiation plus a real encoder measurement; the HDR
+/// colour widget is drawn from a real HEVC or AV1 bitstream.
+///
+/// Every input field is optional:
+/// * `stream` — the path of an HEVC or AV1 bitstream the colour widget
+///   reports on. Without one the widget honestly reports that no bitstream
+///   has been presented.
+/// * `commands` — the widget commands to run: "renegotiate_encoder" on the
+///   encoder telemetry widget and "copy_colour_report" on the HDR colour
+///   widget. Each entry is an object carrying the command name and, at most,
+///   the widget it belongs to.
+/// * The delivery settings the negotiation works from are the same fields
+///   the hardware encoder tuning operation reads: "codec", "hardware",
+///   "quality", "width", "height", "frame_rate" and "bitrate_kbps", each
+///   seeded from the saved delivery settings when omitted.
+///
+/// The caller supplies the saved delivery settings and the encoder families
+/// the machine reports, so the module names no store and no platform path of
+/// its own.
+pub fn operation(
+    input: &Value,
+    saved: &crate::hw_encoder_tuning::SavedDelivery,
+    families: &[CodecSupport],
+) -> Result<Value, String> {
+    // The wiring proof runs on every call: the declarations the widgets bind
+    // must agree with the binding before a single row is drawn.
+    validate_shipped_codec_declarations().map_err(|e| e.to_string())?;
+    let map = input
+        .as_object()
+        .ok_or_else(|| "codec_widgets: expected a JSON object".to_owned())?;
+    for key in map.keys() {
+        if !CODEC_WIDGETS_FIELDS.contains(&key.as_str()) {
+            return Err(format!("codec_widgets: unknown field {key:?}"));
+        }
+    }
+    let stream_path = match map.get("stream") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        Some(_) => return Err("stream must be a string".to_owned()),
+    };
+    let commands_list = match map.get("commands") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => Some(items),
+        Some(_) => return Err("commands must be an array".to_owned()),
+    };
+    let tuning = crate::hw_encoder_tuning::read_tuning_input(input, saved)?;
+    let negotiated = crate::hw_encoder_tuning::negotiate_tuning(&tuning, families)?;
+    let mut telemetry = EncoderTelemetry::from_plan(&negotiated.plan);
+    // The measured rate comes from a real run of the product's own encoder
+    // over the measurement picture, at the rate the negotiation settled on.
+    let (measured_bitrate_kbps, measured_bytes) =
+        measure_encoder_rate(&tuning, telemetry.rate.target_bitrate_kbps)?;
+    let ladder = QualityLadder::default();
+    let model = RateModel::default();
+    let mut controller = RateController::new(
+        telemetry.rate.target_bitrate_kbps,
+        model.quantizer_for_density(ladder.density(tuning.step, tuning.format)),
+        telemetry.rate.min_quantizer,
+        telemetry.rate.max_quantizer,
+    );
+    controller.update(measured_bitrate_kbps);
+    telemetry.record_measurement(&controller);
+    // The colour widget reports the bitstream the caller presented; without
+    // one it honestly reports that nothing has been presented.
+    let (report, stream) = match stream_path {
+        None => (ColourReport::default(), Value::Null),
+        Some(path) => {
+            let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            if data.is_empty() {
+                return Err(format!("{path}: the file carries no picture data"));
+            }
+            let (report, stream_info) = match parse_bitstream(&data)? {
+                ParsedBitstream::Hevc(parsed) => (
+                    ColourReport::from_hevc_stream(&parsed),
+                    json!({ "path": path, "codec": "hevc", "bytes": data.len() }),
+                ),
+                ParsedBitstream::Av1(parsed) => {
+                    let sequence_header = parsed.sequence_header.as_ref().map(|header| {
+                        json!({
+                            "profile": header.profile,
+                            "profile_name": header.profile_name(),
+                            "level_index": header.level_index,
+                            "level": header.level_name(),
+                            "tier": header.tier,
+                            "bit_depth": header.bit_depth,
+                            "monochrome": header.monochrome,
+                            "chroma_subsampling_x": header.chroma_subsampling_x,
+                            "chroma_subsampling_y": header.chroma_subsampling_y,
+                            "chroma_sample_position": header.chroma_sample_position,
+                            "width": header.width,
+                            "height": header.height,
+                            "frame_rate": header.frame_rate.map(|(numerator, denominator)| json!({
+                                "numerator": numerator,
+                                "denominator": denominator,
+                            })),
+                            "film_grain_params_present": header.film_grain_params_present,
+                            "colour": header.colour.as_ref().map(|c| json!({
+                                "primaries": c.primaries,
+                                "transfer_characteristics": c.transfer_characteristics,
+                                "matrix_coefficients": c.matrix_coefficients,
+                                "full_range": c.full_range,
+                            })),
+                            "high_dynamic_range": header.is_high_dynamic_range(),
+                        })
+                    });
+                    (
+                        ColourReport::from_av1_stream(&parsed),
+                        json!({
+                            "path": path,
+                            "codec": "av1",
+                            "bytes": data.len(),
+                            "units": parsed.units.len(),
+                            "sequence_header": sequence_header,
+                        }),
+                    )
+                }
+            };
+            (report, stream_info)
+        }
+    };
+    let mut outcomes = Vec::new();
+    if let Some(commands) = commands_list {
+        for command in commands {
+            let object = command
+                .as_object()
+                .ok_or_else(|| format!("the command is not an object: {command}"))?;
+            for key in object.keys() {
+                if !CODEC_WIDGET_COMMAND_FIELDS.contains(&key.as_str()) {
+                    return Err(format!("codec_widgets: unknown command field {key:?}"));
+                }
+            }
+            let name = match object.get("command") {
+                Some(Value::String(s)) => s.as_str(),
+                None | Some(Value::Null) => {
+                    return Err("the command carries no command name".to_owned())
+                }
+                Some(_) => return Err("command must be a string".to_owned()),
+            };
+            let widget = match object.get("widget") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return Err("widget must be a string".to_owned()),
+            };
+            let outcome = match name {
+                "renegotiate_encoder" => {
+                    if !matches!(widget, None | Some(ENCODER_TELEMETRY_WIDGET)) {
+                        return Err(format!(
+                            "the codec widgets hold no widget named {widget:?}"
+                        ));
+                    }
+                    json!({
+                        "outcome": "encoder_renegotiated",
+                        "command": name,
+                        "state": telemetry.state().state_value(),
+                    })
+                }
+                "copy_colour_report" => {
+                    if !matches!(widget, None | Some(HDR_COLOR_WIDGET)) {
+                        return Err(format!(
+                            "the codec widgets hold no widget named {widget:?}"
+                        ));
+                    }
+                    json!({
+                        "outcome": "colour_report_copied",
+                        "command": name,
+                        "state": report.state().state_value(),
+                        "rows": rows_json(&report.rows()),
+                    })
+                }
+                other => {
+                    return Err(format!(
+                        "the codec widgets hold no command named {other:?}"
+                    ))
+                }
+            };
+            outcomes.push(outcome);
+        }
+    }
+    Ok(json!({
+        "operation": "codec_widgets",
+        "state": {
+            ENCODER_TELEMETRY_WIDGET: encoder_telemetry_json(&telemetry),
+            HDR_COLOR_WIDGET: colour_report_json(&report),
+        },
+        "encoder": {
+            "platform": EncoderPlatform::host().label(),
+            "hardware_attempted": negotiated.codec.hardware,
+            "hardware_accepted": negotiated.codec.hardware,
+            "codec": negotiated.codec.codec.label(),
+            "pixel_format": negotiated.codec.pixel_format.label(),
+            "bit_depth": negotiated.codec.bit_depth,
+            "rate_control": mode_label(negotiated.codec.rate_control),
+            "lookahead_frames": negotiated.codec.lookahead_frames,
+            "measured_encoder": "H.264",
+            "measured_bitrate_kbps": measured_bitrate_kbps,
+            "measured_bytes": measured_bytes,
+            "measurement": {
+                "width": MEASUREMENT_WIDTH,
+                "height": MEASUREMENT_HEIGHT,
+                "frames": MEASUREMENT_FRAMES,
+            },
+        },
+        "stream": stream,
+        "outcomes": outcomes,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dazzle_library_widgets::{
-        action_commands, canonical_digest, focus_order, focusable_control_ids, scan_user_text,
+        action_commands, canonical_digest, focus_order, focusable_control_ids, load_widget,
+        scan_user_text,
     };
     use crate::hevc_av1::{ProfileTierLevel, SequenceHeader, SequenceParameterSet};
     use crate::hw_encoder_tuning::{
@@ -1770,6 +2140,44 @@ mod tests {
             ENCODER_TELEMETRY_COMMANDS.to_vec(),
             action_commands(&encoder_telemetry_document())
         );
+    }
+
+    #[test]
+    fn bitrate_kbps_converts_bytes_and_frames_accurately() {
+        // 14,680 bytes * 8 bits/byte = 117,440 bits over 8 frames @ 25 fps (0.32 s)
+        // = 367,000 bits/s = 367 kbps (1 kbps = 1,000 bps).
+        assert_eq!(bitrate_kbps_from_bytes(14_680, 8, 25), Ok(367));
+        // 146,800 bytes over 8 frames @ 25 fps = 3,670,000 bits/s = 3,670 kbps.
+        assert_eq!(bitrate_kbps_from_bytes(146_800, 8, 25), Ok(3_670));
+        // Zero frames or zero frame rate is rejected cleanly.
+        assert!(bitrate_kbps_from_bytes(14_680, 0, 25).is_err());
+        assert!(bitrate_kbps_from_bytes(14_680, 8, 0).is_err());
+    }
+
+    #[test]
+    fn codec_widgets_operation_rejects_malformed_json_fields_and_types() {
+        let saved = crate::hw_encoder_tuning::SavedDelivery {
+            output_height: 1080,
+            bitrate_kbps: 6000,
+        };
+        let families = [CodecSupport::baseline()];
+        for bad in [
+            json!({"bogus_field": 1}),
+            json!({"stream": 123}),
+            json!({"stream": true}),
+            json!({"commands": 123}),
+            json!({"commands": [{"widget": 123, "command": "renegotiate_encoder"}]}),
+            json!({"commands": [{"command": "renegotiate_encoder", "extra": 1}]}),
+            json!({"codec": true}),
+            json!({"hardware": "yes"}),
+            json!({"width": "bad"}),
+            json!({"width": 0, "height": 0}),
+        ] {
+            assert!(
+                operation(&bad, &saved, &families).is_err(),
+                "expected error for {bad}"
+            );
+        }
     }
 
     #[test]

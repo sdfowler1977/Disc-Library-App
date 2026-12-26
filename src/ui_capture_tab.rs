@@ -1,11 +1,9 @@
-// The Capture tab: a Basic Mode and Professional Mode workspace.
-// Basic records played video hands-free; Professional Mode adds the studio controls (scenes, layers,
-// streaming outputs, AI camera/microphone effects, capture cards and encoder tuning).
-// The automation, AI-assistance and upscaling controls are shared by both modes.
-// Included inside ui.rs; matches the existing dark-slate PANEL/FIELD/CYAN/AMBER UI style.
+// The Basic Mode Capture tab: clean, hands-free capture with Standard MP4 default,
+// flush segmented controls, zero label clipping, and live Capture Studio + Macro Pad bindings.
+// Included inside ui.rs; shares the unified pro studio design language.
 impl App {
-    /// A text field for the Professional Mode capture settings. Clicking it routes keyboard input
-    /// (see App::input) into the matching setting through cap_editing.
+    /// A compact recessed text input field for capture & studio settings.
+    /// Clicking it routes keyboard input (see App::input) through `cap_editing`.
     fn cap_field(
         &mut self,
         c: &mut Canvas,
@@ -24,32 +22,808 @@ impl App {
             y,
             w,
             h,
-            8,
+            4,
             FIELD,
-            if hot || editing { CYAN } else { 0x30485e },
+            if editing {
+                CYAN
+            } else if hot {
+                LINE_HI
+            } else {
+                LINE
+            },
         );
-        c.txt(
-            x + 10,
-            y + (h - 14) / 2,
-            w - 20,
+        let font_size = if h <= 20 { 11 } else { 12 };
+        c.text(
+            x + 8,
+            y,
+            (w - 16).max(20),
+            h,
             if value.is_empty() { placeholder } else { value },
-            13,
+            font_size,
             false,
             if value.is_empty() { MUTED } else { WHITE },
+            0,
         );
+    }
+
+    /// A compact button for the Capture monitor picker's 16–20px rows so
+    /// labels fit crisply without vertical crowding or ellipsis clipping.
+    fn cap_btn(
+        &mut self,
+        c: &mut Canvas,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        key: &str,
+        label: &str,
+        style: i32,
+    ) {
+        let on = self.hit(c, x, y, w, h, key);
+        let (mut bg, mut fg, mut edge) = match style {
+            1 => (CYAN, DARK, CYAN),
+            2 => (0x13303e, CYAN, 0x275567),
+            3 => (PANEL, SOFT, PANEL),
+            _ => (FIELD, WHITE, 0x2b4056),
+        };
+        if on {
+            bg = mix(bg, 0x99fbff, 0.15);
+            edge = CYAN;
+        }
+        if key.is_empty() {
+            bg = 0x142031;
+            fg = 0x72859b;
+            edge = LINE;
+        } else if self.locked(key) {
+            bg = mix(bg, PANEL, 0.62);
+            fg = if style == 2 { CYAN } else { MUTED };
+            edge = if style == 2 { 0x275567 } else { LINE };
+        }
+        c.panel(x, y, w, h, 6, bg, edge);
+        if label.starts_with('@') {
+            c.icon(x + w / 2, y + h / 2, &label[1..], fg);
+        } else {
+            let font_size = if h <= 20 { 12 } else { 14 };
+            c.center(x + 4, y, w - 8, h, label, font_size, true, fg);
+        }
+    }
+
+    /// Render the capture monitor picker directly from the validated `.dzv3`
+    /// declaration (`self.cap_picker_decl`): every section, label, placeholder,
+    /// empty-state message, pagination page size, layout dimension, action
+    /// binding, status readout, and live crop-overlay preview comes from the
+    /// `.dzv3` object tree.
+    fn draw_monitor_picker(&mut self, c: &mut Canvas, panel_x: i32, top: i32, lw: i32) {
+        const PANEL_ID: &str = "decoration.disc-library.capture-monitor-picker.panel";
+        const FOCUS_BOTH_ID: &str = "control.disc-library.capture-monitor-picker.focus-both";
+        const DISPLAY_LIST_ID: &str = "control.disc-library.capture-monitor-picker.display-list";
+        const SOURCE_LIST_ID: &str = "control.disc-library.capture-monitor-picker.source-list";
+        const WIN_SEL_ID: &str = "control.disc-library.capture-monitor-picker.window-selector";
+        const REGION_INPUT_ID: &str = "control.disc-library.capture-monitor-picker.region-input";
+        const DPI_SWITCH_ID: &str = "control.disc-library.capture-monitor-picker.dpi-framing";
+        const MODE_MANUAL_ID: &str = "control.disc-library.capture-monitor-picker.mode-manual";
+        const MODE_AI_ID: &str = "control.disc-library.capture-monitor-picker.mode-ai";
+        const ASSIST_TOGGLE_ID: &str = "control.disc-library.capture-monitor-picker.assist-toggle";
+        const ASSIST_SHARE_ID: &str = "control.disc-library.capture-monitor-picker.assist-share";
+        const OVERLAY_ID: &str = "overlays.disc-library.capture-monitor-picker.crop";
+        const STATUS_ID: &str = "status.disc-library.capture-monitor-picker.state";
+
+        let decl = self.cap_picker_decl.clone();
+        let pad = decl.token(PANEL_ID, "inner_padding_dip", 16) as i32;
+        let left_x = panel_x + pad;
+        let left_w = decl.token(PANEL_ID, "left_column_width_dip", 244) as i32;
+        let col_gap = decl.token(PANEL_ID, "column_gap_dip", 12) as i32;
+        let right_x = left_x + left_w + col_gap;
+        let right_w = (panel_x + lw - pad) - right_x;
+        let row_h = decl.token(PANEL_ID, "row_height_dip", 16) as i32;
+        let ctrl_h = decl.token(PANEL_ID, "control_height_dip", 18) as i32;
+        let row_gap = decl.token(PANEL_ID, "row_gap_dip", 2) as i32;
+        let preview_w = decl.token(PANEL_ID, "preview_width_dip", 96) as i32;
+        let preview_h = decl.token(PANEL_ID, "preview_height_dip", 41) as i32;
+        let content_groups: Vec<String> = decl
+            .slot_children("content")
+            .into_iter()
+            .map(|n| n.id.clone())
+            .collect();
+
+        for group_id in content_groups {
+            match group_id.as_str() {
+                "content.disc-library.capture-monitor-picker.focus" => {
+                    let Some(list_node) = decl.node(DISPLAY_LIST_ID) else {
+                        continue;
+                    };
+                    let displays_per_page = list_node
+                        .number("displays_per_page")
+                        .unwrap_or(3)
+                        .max(1) as usize;
+                    let header_label = list_node.text("label").unwrap_or("Displays");
+                    let both_node = decl.node(FOCUS_BOTH_ID);
+                    let all_binding = both_node
+                        .and_then(|n| n.text("binding"))
+                        .or_else(|| list_node.text("all_binding"))
+                        .unwrap_or("cap_mon_all");
+                    let all_text = both_node
+                        .and_then(|n| n.text("short_text"))
+                        .or_else(|| list_node.text("all_text"))
+                        .unwrap_or("All");
+                    let all_w = decl.token(FOCUS_BOTH_ID, "minimum_width_dip", 38) as i32;
+                    let prev_binding = list_node.text("prev_binding").unwrap_or("cap_mon_prev");
+                    let next_binding = list_node.text("next_binding").unwrap_or("cap_mon_next");
+                    let item_binding = list_node.text("binding").unwrap_or("cap_mon");
+                    let empty_state = list_node
+                        .text("empty_state")
+                        .unwrap_or("No displays found. Press Refresh.");
+
+                    let total_displays = self.cap_displays.len();
+                    let display_pages = total_displays.div_ceil(displays_per_page).max(1);
+                    if self.cap_display_page >= display_pages {
+                        self.cap_display_page = display_pages - 1;
+                    }
+                    let all_selected = !self.cap_picks.is_empty()
+                        && self.cap_picks.iter().all(|on| *on)
+                        && self.cap_win_idx.is_none();
+                    c.txt(left_x, top + 27, 64, header_label, 12, true, SOFT);
+                    self.cap_btn(
+                        c,
+                        left_x + 68,
+                        top + 26,
+                        all_w,
+                        row_h,
+                        all_binding,
+                        all_text,
+                        if all_selected { 2 } else { 0 },
+                    );
+                    if total_displays > displays_per_page {
+                        let page_text =
+                            format!("{}/{}", self.cap_display_page + 1, display_pages);
+                        self.cap_btn(
+                            c,
+                            left_x + left_w - 82,
+                            top + 26,
+                            20,
+                            row_h,
+                            prev_binding,
+                            "<",
+                            0,
+                        );
+                        c.txt(left_x + left_w - 58, top + 28, 34, &page_text, 11, false, MUTED);
+                        self.cap_btn(
+                            c,
+                            left_x + left_w - 20,
+                            top + 26,
+                            20,
+                            row_h,
+                            next_binding,
+                            ">",
+                            0,
+                        );
+                    }
+
+                    let start = self.cap_display_page * displays_per_page;
+                    let end = (start + displays_per_page).min(total_displays);
+                    let rows: Vec<(usize, String, bool)> = self.cap_displays[start..end]
+                        .iter()
+                        .map(|display| {
+                            let (pw, ph) = display.physical_size(self.cap_dpi_framing);
+                            let label: String = format!(
+                                "D{} {} {}x{}",
+                                display.index, display.name, pw, ph
+                            )
+                            .chars()
+                            .take(30)
+                            .collect();
+                            let on = self.cap_picks.get(display.index).copied().unwrap_or(false);
+                            (display.index, label, on)
+                        })
+                        .collect();
+                    for (slot, (index, label, on)) in rows.iter().enumerate() {
+                        let row_y = top + 44 + slot as i32 * (row_h + 1);
+                        self.cap_btn(
+                            c,
+                            left_x,
+                            row_y,
+                            left_w,
+                            row_h,
+                            &format!("{item_binding}:{index}"),
+                            label,
+                            if *on { 2 } else { 0 },
+                        );
+                    }
+                    if total_displays == 0 {
+                        c.txt(left_x, top + 48, left_w, empty_state, 12, false, MUTED);
+                    }
+                }
+                "content.disc-library.capture-monitor-picker.sources" => {
+                    if let Some(src_node) = decl.node(SOURCE_LIST_ID) {
+                        let sources_per_page = src_node
+                            .number("sources_per_page")
+                            .unwrap_or(4)
+                            .max(1) as usize;
+                        let src_label = src_node.text("label").unwrap_or("Capture source");
+                        let prev_binding = src_node.text("prev_binding").unwrap_or("cap_src_prev");
+                        let next_binding = src_node.text("next_binding").unwrap_or("cap_src_next");
+                        let item_binding = src_node.text("binding").unwrap_or("cap_src");
+                        let empty_state = src_node
+                            .text("empty_state")
+                            .unwrap_or("No capture sources. Press Refresh.");
+
+                        let total_sources = self.cap_sources.len();
+                        let src_pages = total_sources.div_ceil(sources_per_page).max(1);
+                        if self.cap_src_page >= src_pages {
+                            self.cap_src_page = src_pages - 1;
+                        }
+                        c.txt(left_x, top + 97, 110, src_label, 12, true, SOFT);
+                        if total_sources > sources_per_page {
+                            let page_text = format!("{}/{}", self.cap_src_page + 1, src_pages);
+                            self.cap_btn(
+                                c,
+                                left_x + left_w - 82,
+                                top + 96,
+                                20,
+                                row_h,
+                                prev_binding,
+                                "<",
+                                0,
+                            );
+                            c.txt(left_x + left_w - 58, top + 98, 34, &page_text, 11, false, MUTED);
+                            self.cap_btn(
+                                c,
+                                left_x + left_w - 20,
+                                top + 96,
+                                20,
+                                row_h,
+                                next_binding,
+                                ">",
+                                0,
+                            );
+                        }
+                        let src_start = self.cap_src_page * sources_per_page;
+                        let src_end = (src_start + sources_per_page).min(total_sources);
+                        let visible_sources: Vec<(usize, String)> = self.cap_sources
+                            [src_start..src_end]
+                            .iter()
+                            .enumerate()
+                            .map(|(offset, src)| {
+                                let idx = src_start + offset;
+                                let label: String = src.label.chars().take(16).collect();
+                                (idx, label)
+                            })
+                            .collect();
+                        if visible_sources.is_empty() {
+                            c.txt(left_x, top + 116, left_w, empty_state, 11, false, MUTED);
+                        } else {
+                            let btn_w = (left_w - 4) / 2;
+                            for (slot, (idx, label)) in visible_sources.iter().enumerate() {
+                                let col = (slot % 2) as i32;
+                                let row = (slot / 2) as i32;
+                                self.cap_btn(
+                                    c,
+                                    left_x + col * (btn_w + 4),
+                                    top + 114 + row * (row_h + 1),
+                                    btn_w,
+                                    row_h,
+                                    &format!("{item_binding}:{idx}"),
+                                    label,
+                                    if *idx == self.cap_idx { 2 } else { 0 },
+                                );
+                            }
+                        }
+                    }
+
+                    if let Some(win_node) = decl.node(WIN_SEL_ID) {
+                        let win_empty = win_node.text("empty_state").unwrap_or("No windows");
+                        let toggle_binding = win_node.text("binding").unwrap_or("cap_win_toggle");
+                        let prev_binding = win_node.text("prev_binding").unwrap_or("cap_win_prev");
+                        let next_binding = win_node.text("next_binding").unwrap_or("cap_win_next");
+                        let standing = self.cap_win_idx.unwrap_or(0);
+                        let title: String = self
+                            .cap_windows
+                            .get(standing)
+                            .map(|window| window.title.as_str())
+                            .unwrap_or(win_empty)
+                            .chars()
+                            .take(30)
+                            .collect();
+                        let row_win = top + 26;
+                        self.cap_btn(c, right_x, row_win, 24, ctrl_h, prev_binding, "@back", 0);
+                        self.cap_btn(
+                            c,
+                            right_x + 28,
+                            row_win,
+                            right_w - 56,
+                            ctrl_h,
+                            toggle_binding,
+                            &title,
+                            if self.cap_win_idx.is_some() { 2 } else { 0 },
+                        );
+                        self.cap_btn(
+                            c,
+                            right_x + right_w - 24,
+                            row_win,
+                            24,
+                            ctrl_h,
+                            next_binding,
+                            "@go",
+                            0,
+                        );
+                    }
+                }
+                "content.disc-library.capture-monitor-picker.region" => {
+                    let region_y = top + 26 + ctrl_h + row_gap;
+                    let region = self.cap_region_text.clone();
+                    let region_node = decl.node(REGION_INPUT_ID);
+                    let region_binding = region_node
+                        .and_then(|n| n.text("binding"))
+                        .unwrap_or("capedit:region");
+                    let region_hint = region_node
+                        .and_then(|n| n.text("hint_text"))
+                        .unwrap_or("Region (whole selection)");
+                    let reset_node = decl.action_node("reset_crop");
+                    let reset_binding = reset_node
+                        .and_then(|n| n.text("binding"))
+                        .unwrap_or("cap_region_clear");
+                    let reset_label = reset_node
+                        .and_then(|n| n.text("short_text").or_else(|| n.text("label")))
+                        .unwrap_or("Reset");
+                    let reset_w = reset_node
+                        .map(|n| decl.token(&n.id, "minimum_width_dip", 50) as i32)
+                        .unwrap_or(50);
+                    self.cap_field(
+                        c,
+                        right_x,
+                        region_y,
+                        right_w - (reset_w + 4),
+                        ctrl_h,
+                        region_binding,
+                        &region,
+                        region_hint,
+                    );
+                    self.cap_btn(
+                        c,
+                        right_x + right_w - reset_w,
+                        region_y,
+                        reset_w,
+                        ctrl_h,
+                        reset_binding,
+                        reset_label,
+                        0,
+                    );
+
+                    let ai_y = region_y + ctrl_h + row_gap;
+                    let accept_w = ((right_w - 8) * 36 / 100).max(118);
+                    let side_w = (right_w - 8 - accept_w) / 2;
+                    let apply_w = right_w - 8 - accept_w - side_w;
+                    if let Some(detect_node) = decl.action_node("detect_crop") {
+                        self.cap_btn(
+                            c,
+                            right_x,
+                            ai_y,
+                            side_w,
+                            ctrl_h,
+                            detect_node.text("binding").unwrap_or("cap_ai_detect"),
+                            detect_node.text("label").unwrap_or("Detect crop"),
+                            0,
+                        );
+                    }
+                    if let Some(accept_node) = decl.action_node("accept_crop") {
+                        self.cap_btn(
+                            c,
+                            right_x + side_w + 4,
+                            ai_y,
+                            accept_w,
+                            ctrl_h,
+                            accept_node.text("binding").unwrap_or("cap_ai_accept"),
+                            accept_node.text("label").unwrap_or("Use proposed"),
+                            0,
+                        );
+                    }
+                    if let Some(apply_node) = decl.action_node("apply_crop") {
+                        self.cap_btn(
+                            c,
+                            right_x + side_w + 4 + accept_w + 4,
+                            ai_y,
+                            apply_w,
+                            ctrl_h,
+                            apply_node.text("binding").unwrap_or("cap_crop_apply"),
+                            apply_node.text("label").unwrap_or("Apply crop"),
+                            if self.cap_picker.crop.is_some() { 2 } else { 0 },
+                        );
+                    }
+
+                    let opts_y = ai_y + ctrl_h + row_gap;
+                    let dpi_w = (decl.token(DPI_SWITCH_ID, "minimum_width_dip", 132) as i32).max(144);
+                    let mode_w = (right_w - dpi_w - 8) / 2;
+                    if let Some(dpi_node) = decl.node(DPI_SWITCH_ID) {
+                        let dpi_label = if self.cap_dpi_framing {
+                            dpi_node.text("on_state").unwrap_or("DPI framing: On")
+                        } else {
+                            dpi_node.text("off_state").unwrap_or("DPI framing: Off")
+                        };
+                        self.cap_btn(
+                            c,
+                            right_x,
+                            opts_y,
+                            dpi_w,
+                            ctrl_h,
+                            dpi_node.text("binding").unwrap_or("cap_dpi_framing"),
+                            dpi_label,
+                            if self.cap_dpi_framing { 2 } else { 0 },
+                        );
+                    }
+                    if let Some(manual_node) = decl.node(MODE_MANUAL_ID) {
+                        self.cap_btn(
+                            c,
+                            right_x + dpi_w + 4,
+                            opts_y,
+                            mode_w,
+                            ctrl_h,
+                            manual_node
+                                .text("binding")
+                                .unwrap_or("cap_region_mode:manual"),
+                            manual_node.text("label").unwrap_or("Manual"),
+                            if self.cap_region_mode == crate::capture_select::RegionMode::Manual {
+                                2
+                            } else {
+                                0
+                            },
+                        );
+                    }
+                    if let Some(ai_node) = decl.node(MODE_AI_ID) {
+                        self.cap_btn(
+                            c,
+                            right_x + dpi_w + 4 + mode_w + 4,
+                            opts_y,
+                            right_w - (dpi_w + 4 + mode_w + 4),
+                            ctrl_h,
+                            ai_node.text("binding").unwrap_or("cap_region_mode:ai"),
+                            ai_node.text("label").unwrap_or("AI crop"),
+                            if self.cap_region_mode == crate::capture_select::RegionMode::Ai {
+                                2
+                            } else {
+                                0
+                            },
+                        );
+                    }
+                }
+                "content.disc-library.capture-monitor-picker.overlay" => {
+                    let overlay_y = top + 26 + (ctrl_h + row_gap) * 4;
+                    let overlay_node = decl.node(OVERLAY_ID);
+                    let overlay_binding = overlay_node
+                        .and_then(|n| n.text("binding"))
+                        .unwrap_or("cap_overlay_preview");
+                    let drag_handles = overlay_node
+                        .and_then(|n| n.number("drag_handles"))
+                        .unwrap_or(8);
+                    let hot = self.draw_crop_overlay_preview(
+                        c,
+                        right_x,
+                        overlay_y,
+                        preview_w,
+                        preview_h,
+                        overlay_binding,
+                        drag_handles,
+                    );
+
+                    let status_x = right_x + preview_w + 8;
+                    let status_w = (right_x + right_w - status_x).max(40);
+                    let crop_line = self.cap_crop_line();
+                    c.txt(status_x, overlay_y + 1, status_w, &crop_line, 11, false, SOFT);
+                    let status_node = decl.node(STATUS_ID);
+                    if !self.cap_ai_text.is_empty() {
+                        c.txt(
+                            status_x,
+                            overlay_y + 15,
+                            status_w,
+                            &format!("Proposal {} · advisory", self.cap_ai_text),
+                            10,
+                            false,
+                            AMBER,
+                        );
+                    } else if let Some(kb_hint) = status_node.and_then(|n| n.text("keyboard_hint"))
+                    {
+                        c.txt(status_x, overlay_y + 15, status_w, kb_hint, 10, false, MUTED);
+                    }
+                    if let Some(move_hint) = status_node.and_then(|n| n.text("move_hint")) {
+                        c.txt(
+                            status_x,
+                            overlay_y + 28,
+                            status_w,
+                            move_hint,
+                            10,
+                            false,
+                            if hot { CYAN } else { MUTED },
+                        );
+                    }
+                }
+                "content.disc-library.capture-monitor-picker.assist" => {
+                    let assist_y = top + 149;
+                    if let Some(assist_node) = decl.node(ASSIST_TOGGLE_ID) {
+                        let assist_label = if self.cap_picker.assist {
+                            assist_node.text("on_state").unwrap_or("Assisted bounds on")
+                        } else {
+                            assist_node.text("off_state").unwrap_or("Assisted bounds off")
+                        };
+                        self.cap_btn(
+                            c,
+                            left_x,
+                            assist_y,
+                            left_w,
+                            ctrl_h,
+                            "cap_assist_toggle",
+                            assist_label,
+                            if self.cap_picker.assist { 2 } else { 0 },
+                        );
+                    }
+                    if let Some(share_node) = decl.node(ASSIST_SHARE_ID) {
+                        let share_label = share_node.text("label").unwrap_or("Maximum share");
+                        let min_share = share_node.number("minimum").unwrap_or(0).clamp(0, 100);
+                        let max_share = share_node
+                            .number("maximum")
+                            .unwrap_or(50)
+                            .clamp(min_share, 100);
+                        let share_pct = self.cap_picker.max_shrink_percent;
+                        c.text(right_x, assist_y, 108, ctrl_h, share_label, 11, true, SOFT, 0);
+                        self.cap_btn(
+                            c,
+                            right_x + 112,
+                            assist_y,
+                            24,
+                            ctrl_h,
+                            "cap_assist_share_dec",
+                            "-",
+                            0,
+                        );
+                        c.panel(
+                            right_x + 140,
+                            assist_y,
+                            46,
+                            ctrl_h,
+                            6,
+                            FIELD,
+                            if self.cap_picker.assist { 0x275567 } else { 0x30485e },
+                        );
+                        c.center(
+                            right_x + 140,
+                            assist_y,
+                            46,
+                            ctrl_h,
+                            &format!("{share_pct}%"),
+                            12,
+                            true,
+                            if self.cap_picker.assist { CYAN } else { WHITE },
+                        );
+                        self.cap_btn(
+                            c,
+                            right_x + 190,
+                            assist_y,
+                            24,
+                            ctrl_h,
+                            "cap_assist_share_inc",
+                            "+",
+                            0,
+                        );
+                        let hint_x = right_x + 220;
+                        let hint_w = (right_x + right_w - hint_x).max(40);
+                        c.text(
+                            hint_x,
+                            assist_y,
+                            hint_w,
+                            ctrl_h,
+                            &format!("{min_share}–{max_share}% adviser cap"),
+                            10,
+                            false,
+                            MUTED,
+                            0,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Draw the live crop overlay rectangle over the focused monitor/window
+    /// preview as declared by `overlays.disc-library.capture-monitor-picker.crop`.
+    fn draw_crop_overlay_preview(
+        &mut self,
+        c: &mut Canvas,
+        px: i32,
+        py: i32,
+        pw: i32,
+        ph: i32,
+        binding: &str,
+        drag_handles: i64,
+    ) -> bool {
+        let hot = self.hit(c, px, py, pw, ph, binding);
+        c.panel(px, py, pw, ph, 6, DARK, if hot { CYAN } else { 0x30485e });
+
+        let (vx, vy, vw, vh) = self.cap_overlay_virtual_bounds();
+        let (ox, oy, draw_w, draw_h) = Self::cap_overlay_projection(px, py, pw, ph, vw, vh);
+        let project = |rx: i32, ry: i32, rw: i32, rh: i32| -> (i32, i32, i32, i32) {
+            let x0 = ox + (((rx - vx) as f64 / vw as f64) * draw_w as f64).round() as i32;
+            let y0 = oy + (((ry - vy) as f64 / vh as f64) * draw_h as f64).round() as i32;
+            let x1 = ox + ((((rx + rw) - vx) as f64 / vw as f64) * draw_w as f64).round() as i32;
+            let y1 = oy + ((((ry + rh) - vy) as f64 / vh as f64) * draw_h as f64).round() as i32;
+            let dx = x0.clamp(ox, (ox + draw_w - 2).max(ox));
+            let dy = y0.clamp(oy, (oy + draw_h - 2).max(oy));
+            let dw = (x1 - dx).max(2).min((ox + draw_w - dx).max(2));
+            let dh = (y1 - dy).max(2).min((oy + draw_h - dy).max(2));
+            (dx, dy, dw, dh)
+        };
+
+        let any_picked = self.cap_picks.iter().any(|on| *on);
+        for display in &self.cap_displays {
+            let b = display.physical_bounds(self.cap_dpi_framing);
+            let (dx, dy, dw, dh) = project(b.x, b.y, b.width as i32, b.height as i32);
+            let active = self.cap_win_idx.is_none()
+                && (self.cap_picks.get(display.index).copied().unwrap_or(false)
+                    || (!any_picked && (display.primary || display.index == 0)));
+            c.panel(
+                dx,
+                dy,
+                dw,
+                dh,
+                2,
+                if active { 0x152c40 } else { 0x0b1724 },
+                if active { SOFT } else { 0x2b4056 },
+            );
+        }
+
+        let sel = self.cap_selection();
+        let region = match crate::capture_select::parse_region(self.cap_region_text.trim()) {
+            Ok(region) => Some(region),
+            Err(_) => self
+                .cap_picker
+                .crop
+                .map(|crop| (crop.left, crop.top, crop.width(), crop.height())),
+        };
+        if let Ok(resolved) = crate::capture_select::resolve_selection(
+            &sel,
+            &self.cap_displays,
+            &self.cap_windows,
+            region,
+            self.cap_dpi_framing,
+        ) {
+            if self.cap_win_idx.is_some() || self.cap_displays.is_empty() {
+                let (sx, sy, sw, sh) = project(
+                    resolved.scope.x,
+                    resolved.scope.y,
+                    resolved.scope.width as i32,
+                    resolved.scope.height as i32,
+                );
+                c.panel(sx, sy, sw, sh, 2, 0x152c40, SOFT);
+            }
+
+            if !self.cap_ai_text.trim().is_empty() {
+                if let Ok((ax, ay, aw, ah)) =
+                    crate::capture_select::parse_region(self.cap_ai_text.trim())
+                {
+                    let (adx, ady, adw, adh) = project(
+                        resolved.scope.x + ax,
+                        resolved.scope.y + ay,
+                        aw as i32,
+                        ah as i32,
+                    );
+                    c.panel(adx, ady, adw, adh, 2, mix(0x152c40, AMBER, 0.14), AMBER);
+                }
+            }
+
+            let layout = self.cap_picker_layout();
+            let overlay = self.cap_picker.crop.and_then(|crop| {
+                crate::dazzle_monitor_picker::crop_overlay(&layout, self.cap_picker.focus, &crop)
+                    .ok()
+            });
+            let (gx, gy, gw, gh) = if let Some(crop) = overlay.filter(|_| region.is_none()) {
+                (
+                    resolved.scope.x + crop.left,
+                    resolved.scope.y + crop.top,
+                    crop.width() as i32,
+                    crop.height() as i32,
+                )
+            } else {
+                (
+                    resolved.grab.x,
+                    resolved.grab.y,
+                    resolved.width as i32,
+                    resolved.height as i32,
+                )
+            };
+            let (cx, cy, cw, ch) = project(gx, gy, gw, gh);
+            c.panel(cx, cy, cw, ch, 2, mix(0x152c40, CYAN, 0.24), CYAN);
+            let x1 = cx + cw - 1;
+            let y1 = cy + ch - 1;
+            let xm = cx + cw / 2;
+            let ym = cy + ch / 2;
+            if drag_handles >= 4 {
+                for (hx, hy) in [(cx, cy), (x1, cy), (cx, y1), (x1, y1)] {
+                    c.dot(hx, hy, 1, CYAN);
+                }
+            }
+            if drag_handles >= 8 && cw >= 6 && ch >= 6 {
+                for (hx, hy) in [(xm, cy), (xm, y1), (cx, ym), (x1, ym)] {
+                    c.dot(hx, hy, 1, CYAN);
+                }
+            }
+        }
+        hot
+    }
+
+    /// The physical crop the picker's selection, region, and DPI framing
+    /// resolve to through `dazzle_monitor_picker`, as the line under the controls.
+    fn cap_crop_line(&self) -> String {
+        let selection = self.cap_selection();
+        let region = match crate::capture_select::parse_region(self.cap_region_text.trim()) {
+            Ok(region) => Some(region),
+            Err(_) => self.cap_picker.crop.map(|crop| {
+                (crop.left, crop.top, crop.width(), crop.height())
+            }),
+        };
+        let resolved = match crate::capture_select::resolve_selection(
+            &selection,
+            &self.cap_displays,
+            &self.cap_windows,
+            region,
+            self.cap_dpi_framing,
+        ) {
+            Ok(resolved) => resolved,
+            Err(e) => return e,
+        };
+        let layout = self.cap_picker_layout();
+        let overlay = self.cap_picker.crop.and_then(|crop| {
+            crate::dazzle_monitor_picker::crop_overlay(&layout, self.cap_picker.focus, &crop).ok()
+        });
+        let owner = match &selection {
+            crate::capture_select::SourceSelection::Monitor(index) => {
+                self.cap_displays.get(*index)
+            }
+            crate::capture_select::SourceSelection::Monitors(indices) => {
+                self.cap_displays.get(indices[0])
+            }
+            crate::capture_select::SourceSelection::DisplayId(id) => {
+                self.cap_displays.iter().find(|d| d.matches_id(id))
+            }
+            crate::capture_select::SourceSelection::DisplayIds(ids) => ids
+                .first()
+                .and_then(|id| self.cap_displays.iter().find(|d| d.matches_id(id))),
+            crate::capture_select::SourceSelection::Primary => self
+                .cap_displays
+                .iter()
+                .find(|display| display.primary)
+                .or_else(|| self.cap_displays.first()),
+            crate::capture_select::SourceSelection::Window(id) => self
+                .cap_windows
+                .iter()
+                .find(|window| window.id == *id)
+                .and_then(|window| window.monitor_index)
+                .and_then(|index| self.cap_displays.get(index))
+                .or_else(|| self.cap_displays.first()),
+            crate::capture_select::SourceSelection::Auto
+            | crate::capture_select::SourceSelection::All => self
+                .cap_displays
+                .iter()
+                .find(|display| display.primary)
+                .or_else(|| self.cap_displays.first()),
+        };
+        let scale = owner
+            .map(|display| {
+                if self.cap_dpi_framing && display.bounds_are_logical {
+                    display.scale_percent.max(1)
+                } else {
+                    100
+                }
+            })
+            .unwrap_or(100);
+        let mode_label = self.cap_region_mode.as_str();
+        let (w, h, x, y) = if let Some(crop) = overlay.filter(|_| region.is_none()) {
+            (crop.width(), crop.height(), resolved.scope.x + crop.left, resolved.scope.y + crop.top)
+        } else {
+            (resolved.width, resolved.height, resolved.grab.x, resolved.grab.y)
+        };
+        format!("Crop {w}x{h} at {x},{y} · {scale}% · {mode_label}")
     }
 
     fn draw_capture_workspace(&mut self, c: &mut Canvas, w: i32, h: i32) {
         let active = self.jobs.iter().filter(|j| j.active()).count();
-        let professional = crate::overrides::capture_mode_is_advanced(&self.edit.extra);
-        let cam_fx = self.edit.extra.capture_camera_fx;
-        let mic_fx = self.edit.extra.capture_mic_fx;
-        let tune_sel = match self.edit.extra.capture_encoder_tune.as_str() {
-            "speed" => 1,
-            "quality" => 2,
-            "low_latency" => 3,
-            _ => 0,
-        };
         let mode = if self.edit.queen {
             3
         } else if self.edit.remote {
@@ -57,479 +831,292 @@ impl App {
         } else {
             self.edit.detail as usize
         };
-        // Header: title, the mode switch and the pending-changes actions.
-        c.txt(24, 79, 130, "Capture", 21, true, WHITE);
-        self.btn(
-            c,
-            170,
-            76,
-            110,
-            34,
-            "capmode:basic",
-            "Basic Mode",
-            if !professional { 2 } else { 0 },
+        let left = 18;
+        let full_w = w - left * 2;
+
+        // Clean workspace sub-toolbar (mode switcher lives in the unified top bar).
+        let bar_y = 52;
+        c.txt(left, bar_y + 4, 140, "Basic Capture", 16, true, WHITE);
+        c.txt(
+            left + 132,
+            bar_y + 7,
+            (full_w - 332).max(160),
+            self.mode_hint(),
+            12,
+            false,
+            SOFT,
         );
-        self.btn(
+        self.btn(c, w - left - 186, bar_y + 2, 102, 26, "apply", if active > 0 { "Job running" } else { design::APPLY }, 1);
+        self.btn(c, w - left - 78, bar_y + 2, 78, 26, "reset", "Reset", 0);
+
+        // Top row: Declarative Capture Monitor Picker (left) + Recording Settings Standard MP4 (right).
+        let top = 82;
+        let top_h = 232;
+        let gap = 10;
+        let lw = ((full_w - gap) * 56) / 100;
+        let rx = left + lw + gap;
+        let rw = full_w - lw - gap;
+        let pad = self
+            .cap_picker_decl
+            .token("decoration.disc-library.capture-monitor-picker.panel", "inner_padding_dip", 16)
+            as i32;
+        let left_x = left + pad;
+
+        let picker_title = self.cap_picker_decl.title.clone();
+        let _ = c.dock_pane(left, top, lw, top_h, &picker_title, "", SOFT);
+        let (refresh_binding, refresh_label, refresh_w, refresh_h) = self
+            .cap_picker_decl
+            .action_node("refresh_sources")
+            .map(|n| {
+                (
+                    n.text("binding").unwrap_or("capture_refresh").to_owned(),
+                    n.text("label").unwrap_or("Refresh").to_owned(),
+                    self.cap_picker_decl
+                        .token(&n.id, "minimum_width_dip", 76) as i32,
+                    self.cap_picker_decl
+                        .token(&n.id, "minimum_height_dip", 20) as i32,
+                )
+            })
+            .unwrap_or_else(|| ("capture_refresh".to_owned(), "Refresh".to_owned(), 76, 20));
+        self.cap_btn(
             c,
-            288,
-            76,
-            164,
-            34,
-            "capmode:professional",
-            "Professional Mode",
-            if professional { 2 } else { 0 },
-        );
-        // The header describes the selected capture-engine mode, so the mode buttons and the
-        // line that explains them stay together.
-        c.txt(465, 86, w - 695, self.mode_hint(), 12, false, SOFT);
-        self.btn(c, w - 108, 74, 84, 32, "reset", "Reset", 0);
-        self.btn(
-            c,
-            w - 216,
-            74,
-            100,
-            32,
-            "apply",
-            if active > 0 {
-                "Job running"
-            } else {
-                design::APPLY
-            },
-            1,
-        );
-        let top = 118;
-        let ph = 204;
-        let lw = 552;
-        let rx = 24 + lw + 48;
-        let rw = w - rx - 24;
-        // Left column: capture source, title, library and the record control (both modes).
-        c.panel(24, top, lw, ph, 14, PANEL, LINE);
-        c.txt(48, top + 8, 220, "Capture source", 15, true, WHITE);
-        let src_pages = self.cap_sources.len().div_ceil(4).max(1);
-        self.cap_src_page = self.cap_src_page.min(src_pages - 1);
-        if src_pages > 1 {
-            self.btn(c, 24 + lw - 216, top + 4, 24, 24, "cap_src_prev", "<", 0);
-            c.center(
-                24 + lw - 190,
-                top + 4,
-                40,
-                24,
-                &format!("{}/{}", self.cap_src_page + 1, src_pages),
-                11,
-                false,
-                SOFT,
-            );
-            self.btn(c, 24 + lw - 148, top + 4, 24, 24, "cap_src_next", ">", 0);
-        }
-        self.btn(
-            c,
-            24 + lw - 120,
-            top + 4,
-            96,
-            24,
-            "capture_refresh",
-            "Refresh",
+            left + lw - pad - refresh_w,
+            top + 2,
+            refresh_w,
+            refresh_h,
+            &refresh_binding,
+            &refresh_label,
             0,
         );
-        let page_start = self.cap_src_page * 4;
-        let page_end = (page_start + 4).min(self.cap_sources.len());
-        let src_bw = (lw - 56) / 2;
-        for (slot, i) in (page_start..page_end).enumerate() {
-            let src = &self.cap_sources[i];
-            let label: String = src.label.chars().take(28).collect();
-            let col = (slot % 2) as i32;
-            let row = (slot / 2) as i32;
-            self.btn(
-                c,
-                48 + col * (src_bw + 8),
-                top + 32 + row * 28,
-                src_bw,
-                24,
-                &format!("cap_src:{i}"),
-                &label,
-                if i == self.cap_idx { 2 } else { 0 },
-            );
-        }
-        if self.cap_sources.is_empty() {
-            c.txt(
-                48,
-                top + 36,
-                lw - 48,
-                "No capture sources found. Press Refresh.",
-                13,
-                false,
-                MUTED,
-            );
-        }
-        // Capture-engine mode: what the recording engine follows. It sits beside the source
-        // list because it decides how the selected source is captured.
-        c.txt(48, top + 92, 90, "Mode", 13, true, WHITE);
+        self.draw_monitor_picker(c, left, top, lw);
+
+        // Capture-engine mode: what the recording engine follows.
+        c.txt(left_x, top + 172, 64, "Mode", 12, true, SOFT);
         for (i, engine_mode) in crate::capture::CaptureMode::all().into_iter().enumerate() {
-            self.btn(
+            self.cap_btn(
                 c,
-                150 + i as i32 * 136,
-                top + 90,
-                130,
-                22,
+                left_x + 70 + i as i32 * 146,
+                top + 170,
+                140,
+                18,
                 &format!("cap_mode:{}", engine_mode.label().to_lowercase()),
                 engine_mode.label(),
                 if self.cap_mode == engine_mode { 2 } else { 0 },
             );
         }
-        c.txt(48, top + 116, 90, "Title", 13, true, WHITE);
+
+        c.txt(left_x, top + 192, 64, "Title", 12, true, SOFT);
         let title = self.cap_title.clone();
         self.cap_field(
             c,
-            150,
-            top + 114,
-            lw - 150,
-            22,
+            left_x + 70,
+            top + 190,
+            lw - pad * 2 - 70,
+            18,
             "capedit:",
             &title,
             "Stream Capture",
         );
-        c.txt(48, top + 140, 90, "Library", 13, true, WHITE);
-        self.btn(
+
+        c.txt(left_x, top + 212, 64, "Library", 12, true, SOFT);
+        self.cap_btn(
             c,
-            150,
-            top + 138,
-            120,
-            22,
+            left_x + 70,
+            top + 210,
+            78,
+            18,
             "cap_cat:movie",
             "Movies",
             if !self.cap_is_tv { 2 } else { 0 },
         );
-        self.btn(
+        self.cap_btn(
             c,
-            278,
-            top + 138,
-            120,
-            22,
+            left_x + 152,
+            top + 210,
+            88,
+            18,
             "cap_cat:tv",
             "TV Shows",
             if self.cap_is_tv { 2 } else { 0 },
         );
+
+        let capture_pause = self.capture.as_ref().and_then(|cap| cap.pause_status().ok());
+        let capture_paused = capture_pause
+            .as_ref()
+            .is_some_and(|status| status.state == crate::recording_pause::PauseState::Paused);
         let status_line = if let Some(ref cap) = self.capture {
-            let secs = cap.elapsed().as_secs();
+            let secs = capture_pause
+                .as_ref()
+                .map(|status| status.recorded_duration.as_secs())
+                .unwrap_or_else(|| cap.elapsed().as_secs());
             let frames = cap.frames();
-            format!(
-                "Recording {:02}:{:02}   ({frames} frames)",
-                secs / 60,
-                secs % 60
-            )
-        } else {
-            let target_dir = if !self.cfg.dest.is_empty() {
-                let lib = crate::library::Settings::load(std::path::Path::new(&self.cfg.dest));
-                if self.cap_is_tv {
-                    lib.tv
-                } else {
-                    lib.movies
-                }
+            if capture_paused {
+                let paused = capture_pause
+                    .as_ref()
+                    .map(|status| crate::recording_pause::format_clock(status.paused_duration))
+                    .unwrap_or_else(|| "00:00".into());
+                format!(
+                    "Paused {paused}  ({frames} frames, recorded {:02}:{:02})",
+                    secs / 60,
+                    secs % 60
+                )
             } else {
-                home()
-            };
-            format!("Destination: {}", target_dir.display())
-        };
-        c.txt(48, top + 162, lw - 48, &status_line, 11, false, SOFT);
-        self.btn(
-            c,
-            48,
-            top + 176,
-            lw - 48,
-            22,
-            "capture_toggle",
-            if self.capture.is_some() {
-                "Stop capture"
-            } else {
-                "Start capture"
-            },
-            1,
-        );
-        // Right column: mode information (Basic) or the studio controls (Professional Mode).
-        c.panel(rx, top, rw, ph, 14, PANEL, LINE);
-        if professional {
-            let fw = rw - 48;
-            // The compressed panel leaves the studio controls two fields per
-            // row; every control stays above the recording settings band.
-            let col = (fw - 8) / 2;
-            let lx = rx + 24;
-            let mx = lx + col + 8;
-            c.txt(lx, top + 8, fw, "Studio", 15, true, WHITE);
-            c.txt(lx, top + 28, col, "Scene", 13, true, WHITE);
-            c.txt(mx, top + 28, col, "Source layers", 13, true, WHITE);
-            let scene = self.edit.extra.capture_scene.clone();
-            self.cap_field(
-                c,
-                lx,
-                top + 44,
-                col,
-                22,
-                "capedit:scene",
-                &scene,
-                "Main scene",
-            );
-            let layers = self.edit.extra.capture_layers.clone();
-            self.cap_field(
-                c,
-                mx,
-                top + 44,
-                col,
-                22,
-                "capedit:layers",
-                &layers,
-                "Screen;Audio;Camera",
-            );
-            c.txt(lx, top + 70, col, "Stream output", 13, true, WHITE);
-            c.txt(mx, top + 70, col, "Capture card", 13, true, WHITE);
-            let stream = self.edit.extra.capture_stream.clone();
-            self.cap_field(
-                c,
-                lx,
-                top + 86,
-                col,
-                22,
-                "capedit:stream",
-                &stream,
-                "Local file only",
-            );
-            let card = self.edit.extra.capture_card.clone();
-            self.cap_field(
-                c,
-                mx,
-                top + 86,
-                col,
-                22,
-                "capedit:card",
-                &card,
-                "Any input device",
-            );
-            self.toggle(
-                c,
-                lx,
-                top + 112,
-                col,
-                "cap_camfx",
-                "AI camera effects",
-                cam_fx,
-            );
-            self.toggle(
-                c,
-                mx,
-                top + 112,
-                col,
-                "cap_micfx",
-                "AI microphone effects",
-                mic_fx,
-            );
-            c.txt(lx, top + 154, 200, "Encoder tuning", 13, true, WHITE);
-            let bw = (fw - 18) / 4;
-            for (i, s) in ["Auto", "Speed", "Quality", "Low latency"]
-                .iter()
-                .enumerate()
-            {
-                self.btn(
-                    c,
-                    lx + i as i32 * (bw + 6),
-                    top + 170,
-                    bw,
-                    24,
-                    &format!("tune{i}"),
-                    s,
-                    if tune_sel == i { 2 } else { 0 },
-                );
+                format!("Recording {:02}:{:02}  ({frames} frames)", secs / 60, secs % 60)
             }
         } else {
-            c.txt(rx + 24, top + 14, rw - 48, "Basic Mode", 15, true, WHITE);
-            c.txt(
-                rx + 24,
-                top + 52,
-                rw - 48,
-                "Records played video hands-free.",
-                13,
-                false,
-                SOFT,
-            );
-            c.txt(
-                rx + 24,
-                top + 76,
-                rw - 48,
-                "Saves a clean, cropped and upscaled copy to your movie folder.",
-                13,
-                false,
-                SOFT,
-            );
-            c.txt(
-                rx + 24,
-                top + 100,
-                rw - 48,
-                "The automation, AI and upscaling controls below work in both capture modes.",
-                13,
-                false,
-                SOFT,
-            );
-        }
-        // The recording settings every capture mode runs with. The rate, the
-        // frame rate, the rate control, the codec, the keyframe timing and
-        // the audio tracks are all runtime values: the controls carry them
-        // through uncapped, and the command line outranks whatever is chosen
-        // here.
-        let band_y = top + ph + 4;
-        let band_h = 62;
-        c.panel(24, band_y, w - 48, band_h, 14, PANEL, LINE);
+            let target_dir = self.capture_output_dir();
+            format!("Folder: {}", target_dir.display())
+        };
+        let start_w = 136;
+        let start_x = left + lw - pad - start_w;
+        let pause_w = 84;
+        let pause_gap = 6;
+        let pause_x = if self.capture.is_some() {
+            start_x - pause_gap - pause_w
+        } else {
+            start_x
+        };
         c.txt(
-            40,
-            band_y + 4,
-            500,
-            "RECORDING SETTINGS — EVERY CAPTURE MODE",
-            12,
-            true,
+            left_x + 246,
+            top + 213,
+            (pause_x - pause_gap - (left_x + 246)).max(40),
+            &status_line,
+            11,
+            false,
             SOFT,
         );
-        // The recording settings the capture will really run with: the GUI's
-        // choices promoted over the persisted settings, so the buttons show
-        // what the recording uses.
+        if self.capture.is_some() {
+            self.cap_btn(
+                c,
+                pause_x,
+                top + 210,
+                pause_w,
+                18,
+                "capture_pause_toggle",
+                if capture_paused { "Resume" } else { "Pause" },
+                if capture_paused { 2 } else { 0 },
+            );
+        }
+        self.cap_btn(
+            c,
+            start_x,
+            top + 210,
+            start_w,
+            18,
+            "capture_toggle",
+            if self.capture.is_some() { "Stop capture" } else { "Start capture" },
+            if self.capture.is_some() { 4 } else { 1 },
+        );
+
+        // Right top pane: Recording Settings (Standard MP4 default, zero text overlap).
+        let active_basic_container = self
+            .studio_settings
+            .get_text("output.container")
+            .unwrap_or_else(|_| "mp4".into());
+        let basic_badge = if active_basic_container == "mp4" {
+            "STANDARD MP4".to_owned()
+        } else {
+            active_basic_container.replace('_', " ").to_uppercase()
+        };
+        let rbody_y = c.dock_pane(
+            rx,
+            top,
+            rw,
+            top_h,
+            "RECORDING SETTINGS · BASIC MODE",
+            &basic_badge,
+            CYAN,
+        );
+        let rix = rx + 12;
+        let riw = rw - 24;
         let mut cap_settings = crate::screen_capture::config::EngineSettings::load();
         crate::screen_capture::settings::promote_extra(&mut cap_settings, &self.edit.extra);
         let rc_sel = cap_settings.basic.rate_control.trim().to_lowercase();
         let codec_sel = cap_settings.basic.video_codec.trim().to_lowercase();
         let timing_sel = cap_settings.basic.timing.trim().to_lowercase();
-        let container_sel = "mp4";
-        let row_y = band_y + 32;
-        c.txt(40, band_y + 20, 130, "Bitrate (kbps)", 12, true, WHITE);
+
+        // Row 1: Bitrate, FPS, Timing, Container
+        c.txt(rix, rbody_y + 6, 108, "Bitrate (kbps)", 11, true, SOFT);
+        c.txt(rix + 116, rbody_y + 6, 70, "FPS", 11, true, SOFT);
+        c.txt(rix + 194, rbody_y + 6, 128, "Timing", 11, true, SOFT);
+        c.txt(rix + 332, rbody_y + 6, 120, "Container", 11, true, SOFT);
         let bitrate = self.edit.extra.capture_video_bitrate_kbps.clone();
-        self.cap_field(c, 40, row_y, 120, 28, "capedit:bitrate", &bitrate, "8000");
-        c.txt(172, band_y + 20, 130, "FPS", 12, true, WHITE);
+        self.cap_field(c, rix, rbody_y + 22, 108, 26, "capedit:bitrate", &bitrate, "8000");
         let fps = self.edit.extra.capture_fps.clone();
-        self.cap_field(c, 172, row_y, 64, 28, "capedit:fps", &fps, "30");
-        c.txt(248, band_y + 20, 140, "Rate control", 12, true, WHITE);
-        self.btn(
+        self.cap_field(c, rix + 116, rbody_y + 22, 70, 26, "capedit:fps", &fps, "30");
+        self.seg_row(
             c,
-            248,
-            row_y,
-            46,
+            rix + 194,
+            rbody_y + 22,
+            128,
             26,
-            "caprc:cbr",
-            "CBR",
-            if rc_sel == "cbr" { 2 } else { 0 },
+            &[
+                ("captiming:cfr", "CFR", timing_sel == "cfr"),
+                ("captiming:vfr", "VFR", timing_sel == "vfr"),
+            ],
         );
-        self.btn(
+        let btn_container_lbl = active_basic_container.replace('_', " ").to_uppercase();
+        self.btn(c, rix + 332, rbody_y + 22, (riw - 332).max(66), 26, "capcontainer:mp4", &btn_container_lbl, 2);
+
+        // Row 2: Rate control + Codec (unified segmented tracks)
+        let r2 = rbody_y + 56;
+        let rc_w = (riw * 56) / 100;
+        let cd_x = rix + rc_w + 10;
+        let cd_w = riw - rc_w - 10;
+        c.txt(rix, r2, rc_w, "Rate control", 11, true, SOFT);
+        c.txt(cd_x, r2, cd_w, "Codec", 11, true, SOFT);
+        self.seg_row(
             c,
-            298,
-            row_y,
-            46,
+            rix,
+            r2 + 16,
+            rc_w,
             26,
-            "caprc:vbr",
-            "VBR",
-            if rc_sel == "vbr" { 2 } else { 0 },
+            &[
+                ("caprc:cbr", "CBR", rc_sel == "cbr"),
+                ("caprc:vbr", "VBR", rc_sel == "vbr"),
+                ("caprc:cqp", "CQP", rc_sel == "cqp"),
+                ("caprc:lossless", "Lossless", rc_sel == "lossless"),
+            ],
         );
-        self.btn(
+        self.seg_row(
             c,
-            348,
-            row_y,
-            46,
+            cd_x,
+            r2 + 16,
+            cd_w,
             26,
-            "caprc:cqp",
-            "CQP",
-            if rc_sel == "cqp" { 2 } else { 0 },
+            &[
+                ("capcodec:h264", "H.264", codec_sel == "h264"),
+                ("capcodec:hevc", "HEVC", codec_sel == "hevc"),
+                ("capcodec:av1", "AV1", codec_sel == "av1"),
+            ],
         );
-        self.btn(
-            c,
-            398,
-            row_y,
-            100,
-            26,
-            "caprc:lossless",
-            "Lossless",
-            if rc_sel == "lossless" { 2 } else { 0 },
-        );
-        c.txt(510, band_y + 20, 120, "Codec", 12, true, WHITE);
-        self.btn(
-            c,
-            510,
-            row_y,
-            68,
-            26,
-            "capcodec:h264",
-            "H.264",
-            if codec_sel == "h264" { 2 } else { 0 },
-        );
-        self.btn(
-            c,
-            582,
-            row_y,
-            56,
-            26,
-            "capcodec:hevc",
-            "HEVC",
-            if codec_sel == "hevc" { 2 } else { 0 },
-        );
-        self.btn(
-            c,
-            642,
-            row_y,
-            48,
-            26,
-            "capcodec:av1",
-            "AV1",
-            if codec_sel == "av1" { 2 } else { 0 },
-        );
-        c.txt(702, band_y + 20, 100, "Timing", 12, true, WHITE);
-        self.btn(
-            c,
-            702,
-            row_y,
-            46,
-            26,
-            "captiming:cfr",
-            "CFR",
-            if timing_sel == "cfr" { 2 } else { 0 },
-        );
-        self.btn(
-            c,
-            752,
-            row_y,
-            46,
-            26,
-            "captiming:vfr",
-            "VFR",
-            if timing_sel == "vfr" { 2 } else { 0 },
-        );
-        c.txt(810, band_y + 20, 120, "Container", 12, true, WHITE);
-        self.btn(
-            c,
-            810,
-            row_y,
-            46,
-            26,
-            "capcontainer:mp4",
-            "MP4",
-            if container_sel == "mp4" { 2 } else { 0 },
-        );
-        c.txt(918, band_y + 20, 260, "Audio tracks", 12, true, WHITE);
+
+        // Row 3: Audio tracks + Quick Pro Workspace hint
+        let r3 = rbody_y + 106;
+        c.txt(rix, r3, riw, "Audio tracks", 11, true, SOFT);
         let tracks = self.edit.extra.capture_audio_tracks.clone();
-        self.cap_field(
-            c,
-            918,
-            row_y,
-            (w - 40) - 918,
-            28,
-            "capedit:audio_tracks",
-            &tracks,
-            "aac:48000:2:16:192",
+        self.cap_field(c, rix, r3 + 16, riw, 26, "capedit:audio_tracks", &tracks, "aac:48000:2:16:192");
+        c.txt(
+            rix,
+            r3 + 50,
+            riw,
+            "Hands-free MP4 capture. Switch to Professional Mode in the top bar for multi-pane studio controls.",
+            11,
+            false,
+            MUTED,
         );
 
-        // The Capture Studio and Macro Pad widgets, drawn live from the state
-        // the workspace drives. They sit between the recording settings band
-        // and the shared control strip.
-        let strip_y = h - 200;
-        let ws_y = band_y + band_h + 4;
-        let ws_h = (strip_y - ws_y - 4).max(120);
-        let ws_gap = 12;
-        let cs_w = ((w - 48 - ws_gap) * 56) / 100;
-        let pad_x = 24 + cs_w + ws_gap;
-        let pad_w = (w - 24) - pad_x;
+        // Middle row: Capture Studio, Audio Mastering, and Macro Pad dock panes.
+        let strip_y = h - 178;
+        let ws_y = top + top_h + 8;
+        let ws_h = (strip_y - ws_y - 8).max(206);
+        let avail_w = full_w - 2 * gap;
+        let cs_w = (avail_w * 42) / 100;
+        let am_x = left + cs_w + gap;
+        let am_w = (avail_w * 28) / 100;
+        let pad_x = am_x + am_w + gap;
+        let pad_w = full_w - cs_w - am_w - 2 * gap;
 
-        // ----- Capture Studio ------------------------------------------------
         let cs_mode = self.capture_studio.mode();
         let cs_sel = self.capture_studio.selected_source_index();
         let cs_count = self.capture_studio.source_count();
@@ -551,202 +1138,166 @@ impl App {
         let cs_bitrate = self.capture_studio.bitrate_kbps();
         let cs_last_clip = self.capture_studio.last_clip().cloned();
 
-        c.panel(24, ws_y, cs_w, ws_h, 14, PANEL, LINE);
-        c.txt(40, ws_y + 6, 190, "Capture Studio", 14, true, WHITE);
-        let cs_live = if cs_recording {
-            "● REC      "
-        } else if cs_streaming {
-            "● STREAM   "
+        let cs_mode_full = if cs_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional {
+            "Professional Mode"
         } else {
-            ""
+            "Basic Mode"
         };
-        c.txt(
-            236,
-            ws_y + 7,
-            cs_w - 276,
-            &format!("{cs_live}{} mode", cs_mode.label()),
-            11,
-            false,
-            if cs_recording || cs_streaming {
-                AMBER
-            } else {
-                SOFT
-            },
+        let cs_pause = self.capture.as_ref().and_then(|cap| cap.pause_status().ok());
+        let cs_paused = cs_pause
+            .as_ref()
+            .is_some_and(|status| status.state == crate::recording_pause::PauseState::Paused);
+        let cs_badge = if cs_paused {
+            "PAUSED"
+        } else if cs_recording {
+            "REC"
+        } else if cs_streaming {
+            "STREAM"
+        } else {
+            cs_mode_full
+        };
+        let cs_body = c.dock_pane(
+            left,
+            ws_y,
+            cs_w,
+            ws_h,
+            "CAPTURE STUDIO",
+            cs_badge,
+            if cs_recording || cs_streaming { RED } else { SOFT },
         );
-        // The studio's own source list, walked one entry at a time and
-        // rescanned from the live capture inputs.
-        let src_y = ws_y + 26;
-        self.btn(c, 40, src_y, 28, 24, "cs_src_prev", "<", 0);
-        self.btn(c, 72, src_y, 28, 24, "cs_src_next", ">", 0);
-        self.btn(c, 104, src_y, 70, 24, "cs_rescan", "Rescan", 0);
-        let mode_w = 120;
-        let mode_x = 24 + cs_w - 16 - mode_w;
+        let cs_ix = left + 12;
+        let cs_iw = cs_w - 24;
+
+        // Source row
+        self.btn(c, cs_ix, cs_body + 6, 26, 24, "cs_src_prev", "<", 0);
+        self.btn(c, cs_ix + 30, cs_body + 6, 26, 24, "cs_src_next", ">", 0);
+        self.btn(c, cs_ix + 60, cs_body + 6, 68, 24, "cs_rescan", "Rescan", 0);
+        let mode_w = 136;
+        let mode_x = cs_ix + cs_iw - mode_w;
         self.btn(
             c,
             mode_x,
-            src_y,
+            cs_body + 6,
             mode_w,
             24,
             "cs_mode",
-            cs_mode.label(),
-            if cs_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional {
-                2
-            } else {
-                0
-            },
+            cs_mode_full,
+            if cs_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional { 2 } else { 0 },
         );
         c.txt(
-            182,
-            src_y + 5,
-            (mode_x - 190).max(40),
-            &format!("{cs_sel_name}   ·   {cs_count} sources"),
+            cs_ix + 136,
+            cs_body + 10,
+            (mode_x - (cs_ix + 142)).max(60),
+            &format!("{cs_sel_name} · {cs_count} sources"),
             12,
             false,
             SOFT,
         );
-        // The frame rate and bitrate the declaration's text controls bind, the
-        // constant-frame-rate and multi-track-audio switches and the transport.
-        let field_y = ws_y + 56;
-        let mut field_x = 40;
-        for field in crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_FIELDS
-            .iter()
-            .copied()
-        {
+
+        // Rate / Bitrate / CFR / Multi-audio row
+        let fy = cs_body + 38;
+        let mut fx = cs_ix;
+        for field in crate::dazzle_capture_studio_widgets::CAPTURE_STUDIO_FIELDS.iter().copied() {
             let buf: String = match field {
                 "frame_rate" => self.cs_frame_rate_buf.clone(),
                 "bitrate" => self.cs_bitrate_buf.clone(),
                 _ => String::new(),
             };
             let (placeholder, fw) = match field {
-                "frame_rate" => ("30", 58),
-                "bitrate" => ("8000", 70),
-                _ => ("", 60),
+                "frame_rate" => ("30 fps", 64),
+                "bitrate" => ("8000 kbps", 82),
+                _ => ("", 64),
             };
-            self.cap_field(
-                c,
-                field_x,
-                field_y,
-                fw,
-                22,
-                &format!("capedit:cs_{field}"),
-                &buf,
-                placeholder,
-            );
-            field_x += fw + 6;
+            self.cap_field(c, fx, fy, fw, 26, &format!("capedit:cs_{field}"), &buf, placeholder);
+            fx += fw + 6;
         }
-        self.btn(
+        self.btn(c, fx, fy, 48, 26, "cs_cfr", "CFR", if cs_cfr { 2 } else { 0 });
+        self.btn(c, fx + 54, fy, 88, 26, "cs_multi", "Multi audio", if cs_multi { 2 } else { 0 });
+
+        // Codec & Transition segmented tracks
+        let ey = cs_body + 72;
+        self.seg_row(
             c,
-            field_x,
-            field_y,
-            44,
-            22,
-            "cs_cfr",
-            "CFR",
-            if cs_cfr { 2 } else { 0 },
+            cs_ix,
+            ey,
+            192,
+            26,
+            &[
+                ("cs_codec:h264", "H.264", cs_codec == crate::dazzle_capture_studio_widgets::VideoCodec::H264),
+                ("cs_codec:hevc", "HEVC", cs_codec == crate::dazzle_capture_studio_widgets::VideoCodec::Hevc),
+                ("cs_codec:av1", "AV1", cs_codec == crate::dazzle_capture_studio_widgets::VideoCodec::Av1),
+            ],
         );
-        self.btn(
+        self.seg_row(
             c,
-            field_x + 48,
-            field_y,
-            84,
-            22,
-            "cs_multi",
-            "Multi audio",
-            if cs_multi { 2 } else { 0 },
+            cs_ix + 202,
+            ey,
+            (cs_iw - 202).max(160),
+            26,
+            &[
+                ("cs_transition:cut", "Cut", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::Cut),
+                ("cs_transition:fade", "Fade", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::Fade),
+                ("cs_transition:swipe", "Swipe", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::Swipe),
+                ("cs_transition:luma_wipe", "Luma wipe", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::LumaWipe),
+            ],
         );
-        let rec_x = 24 + cs_w - 16 - 224;
+
+        // Transport row
+        let ty = cs_body + 106;
+        let tbw = (cs_iw - 24) / 4;
         self.btn(
             c,
-            rec_x,
-            field_y,
-            70,
-            22,
+            cs_ix,
+            ty,
+            tbw,
+            28,
             "cs_record",
-            if cs_recording { "Stop rec" } else { "Record" },
-            if cs_recording { 1 } else { 0 },
+            if cs_recording { "Stop recording" } else { "Record" },
+            if cs_recording { 4 } else { 1 },
+        );
+        let cs_pause_label = if cs_paused {
+            format!(
+                "Resume ({})",
+                cs_pause
+                    .as_ref()
+                    .map(|status| crate::recording_pause::format_clock(status.paused_duration))
+                    .unwrap_or_else(|| "00:00".into())
+            )
+        } else {
+            "Pause".to_string()
+        };
+        self.btn(
+            c,
+            cs_ix + tbw + 8,
+            ty,
+            tbw,
+            28,
+            "capture_pause_toggle",
+            &cs_pause_label,
+            if cs_paused { 2 } else { 0 },
         );
         self.btn(
             c,
-            rec_x + 76,
-            field_y,
-            70,
-            22,
+            cs_ix + (tbw + 8) * 2,
+            ty,
+            tbw,
+            28,
             "cs_stream",
-            if cs_streaming { "Stop str" } else { "Stream" },
-            if cs_streaming { 1 } else { 0 },
+            if cs_streaming { "Stop stream" } else { "Stream" },
+            if cs_streaming { 4 } else { 0 },
         );
-        self.btn(c, rec_x + 152, field_y, 72, 22, "cs_clip", "Save clip", 0);
-        // The codec and the scene transition.
-        let enc_y = ws_y + 84;
-        let mut cx = 40;
-        for (codec, label) in [
-            (
-                crate::dazzle_capture_studio_widgets::VideoCodec::H264,
-                "H.264",
-            ),
-            (
-                crate::dazzle_capture_studio_widgets::VideoCodec::Hevc,
-                "HEVC",
-            ),
-            (crate::dazzle_capture_studio_widgets::VideoCodec::Av1, "AV1"),
-        ] {
-            self.btn(
-                c,
-                cx,
-                enc_y,
-                50,
-                24,
-                &format!("cs_codec:{}", codec.label()),
-                label,
-                if cs_codec == codec { 2 } else { 0 },
-            );
-            cx += 54;
-        }
-        cx += 10;
-        for (transition, label) in [
-            (
-                crate::dazzle_capture_studio_widgets::SceneTransition::Cut,
-                "Cut",
-            ),
-            (
-                crate::dazzle_capture_studio_widgets::SceneTransition::Fade,
-                "Fade",
-            ),
-            (
-                crate::dazzle_capture_studio_widgets::SceneTransition::Swipe,
-                "Swipe",
-            ),
-            (
-                crate::dazzle_capture_studio_widgets::SceneTransition::LumaWipe,
-                "Luma wipe",
-            ),
-        ] {
-            let tw = if label == "Luma wipe" { 74 } else { 46 };
-            self.btn(
-                c,
-                cx,
-                enc_y,
-                tw,
-                24,
-                &format!("cs_transition:{}", transition.label()),
-                label,
-                if cs_transition == transition { 2 } else { 0 },
-            );
-            cx += tw + 4;
-        }
+        self.btn(c, cs_ix + (tbw + 8) * 3, ty, tbw, 28, "cs_clip", "Save clip", 0);
+
         let cs_clip_note = match &cs_last_clip {
-            Some(receipt) => format!(
-                "last clip {} s ({} pkts)",
-                receipt.requested_seconds, receipt.packet_count
-            ),
+            Some(receipt) => format!("last clip {} s ({} pkts)", receipt.requested_seconds, receipt.packet_count),
             None => "no clip saved".to_string(),
         };
         c.txt(
-            40,
-            ws_y + ws_h - 18,
-            cs_w - 56,
+            cs_ix,
+            ws_y + ws_h - 20,
+            cs_iw,
             &format!(
-                "{} · {} fps · {} kbps · {} s replay · {} audio tracks · {}",
+                "{} · {} fps · {} kbps · {} s replay · {} tracks · {}",
                 cs_codec.label().to_uppercase(),
                 cs_frame_rate,
                 cs_bitrate,
@@ -756,10 +1307,302 @@ impl App {
             ),
             11,
             false,
+            MUTED,
+        );
+
+        // Center middle pane: Audio Mastering.
+        let am_fmt_label = if self.audio_mastering.output_format() == "auto" {
+            "AUTO".to_owned()
+        } else {
+            self.audio_mastering.output_format().to_ascii_uppercase()
+        };
+        let am_body = c.dock_pane(
+            am_x,
+            ws_y,
+            am_w,
+            ws_h,
+            "AUDIO MASTERING",
+            &am_fmt_label,
+            CYAN,
+        );
+        let am_ix = am_x + 10;
+        let am_iw = (am_w - 20).max(200);
+        let am_load_w = 56;
+        let am_src_w = (am_iw - am_load_w - 6).max(60);
+        let am_source_buf = self.am_source_buf.clone();
+        self.cap_field(
+            c,
+            am_ix,
+            am_body + 6,
+            am_src_w,
+            24,
+            "capedit:am_source",
+            &am_source_buf,
+            "soundtrack.flac",
+        );
+        self.btn(
+            c,
+            am_ix + am_iw - am_load_w,
+            am_body + 6,
+            am_load_w,
+            24,
+            "am_load",
+            "Load",
+            0,
+        );
+        let cur_arr = self.audio_mastering.arrangement_name();
+        self.seg_row(
+            c,
+            am_ix,
+            am_body + 36,
+            am_iw,
+            24,
+            &[
+                ("am_arrangement:source", "Src", cur_arr == "source"),
+                ("am_arrangement:mono", "Mono", cur_arr == "mono"),
+                ("am_arrangement:stereo", "Ster", cur_arr == "stereo"),
+                ("am_arrangement:surround_five", "5ch", cur_arr == "surround_five"),
+                ("am_arrangement:surround_seven", "7ch", cur_arr == "surround_seven"),
+            ],
+        );
+        let cur_lfr = self.audio_mastering.low_frequency_name();
+        self.seg_row(
+            c,
+            am_ix,
+            am_body + 66,
+            am_iw,
+            24,
+            &[
+                ("am_low_frequency:drop", "Drop", cur_lfr == "drop"),
+                ("am_low_frequency:to_surround", "To surr", cur_lfr == "to_surround"),
+                ("am_low_frequency:to_front", "To front", cur_lfr == "to_front"),
+            ],
+        );
+        let am_target_buf = self.am_target_buf.clone();
+        self.cap_field(
+            c,
+            am_ix,
+            am_body + 96,
+            60,
+            24,
+            "capedit:am_target",
+            &am_target_buf,
+            "-16",
+        );
+        self.btn(c, am_ix + 64, am_body + 96, 40, 24, "am_target_set", "Set", 0);
+        let am_fmt_btn = if self.audio_mastering.output_format() == "auto" {
+            "Auto".to_owned()
+        } else {
+            self.audio_mastering.output_format().to_ascii_uppercase()
+        };
+        self.btn(
+            c,
+            am_ix + 108,
+            am_body + 96,
+            64,
+            24,
+            "am_format",
+            &am_fmt_btn,
+            if self.audio_mastering.output_format() != "auto" {
+                2
+            } else {
+                0
+            },
+        );
+        self.btn(
+            c,
+            am_ix + 176,
+            am_body + 96,
+            (am_iw - 176).max(24),
+            24,
+            "am_export",
+            "Export",
+            0,
+        );
+        let am_bw = ((am_iw - 12) / 3).max(24);
+        self.btn(c, am_ix, am_body + 126, am_bw, 26, "am_measure", "Measure", 0);
+        self.btn(
+            c,
+            am_ix + am_bw + 6,
+            am_body + 126,
+            am_bw,
+            26,
+            "am_master",
+            "Master",
+            2,
+        );
+        self.btn(
+            c,
+            am_ix + (am_bw + 6) * 2,
+            am_body + 126,
+            (am_iw - (am_bw + 6) * 2).max(24),
+            26,
+            "am_save",
+            "Save",
+            0,
+        );
+        let am_status = self
+            .audio_mastering
+            .status_lines()
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        c.txt(
+            am_ix,
+            ws_y + ws_h - 20,
+            am_iw,
+            &am_status,
+            11,
+            false,
             SOFT,
         );
 
-        // ----- Macro Pad -----------------------------------------------------
+        // Right middle pane: Macro Pad.
+        self.draw_macro_pad_pane(c, pad_x, ws_y, pad_w, ws_h);
+
+        // Bottom shared pipeline strip: Automation, AI assistance, Upscaling.
+        let strip_h = (h - 34 - strip_y).max(134);
+        let gw = (full_w - gap * 2) / 3;
+        let x1 = left;
+        let x2 = left + gw + gap;
+        let x3 = left + (gw + gap) * 2;
+        let gw3 = full_w - (gw + gap) * 2;
+
+        let b1 = c.dock_pane(x1, strip_y, gw, strip_h, "AUTOMATION", "", SOFT);
+        let iw1 = gw - 24;
+        self.toggle(c, x1 + 12, b1 + 6, iw1, "capautorec", "Start recording automatically", self.edit.extra.capture_auto_record);
+        self.toggle(c, x1 + 12, b1 + 38, iw1, "auto", design::AUTO_START_ON_INSERT, self.edit.auto);
+        self.toggle(
+            c,
+            x1 + 12,
+            b1 + 70,
+            iw1,
+            "eject",
+            if self.edit.queen { "Eject after saving" } else { design::EJECT_AFTER_READING },
+            self.edit.eject,
+        );
+
+        let pb_label = self
+            .pb_list
+            .get(self.pb_idx)
+            .map(|name| format!("Run: {name}"))
+            .unwrap_or_else(|| "No playbooks".into());
+        let b2 = c.dock_pane(
+            x2,
+            strip_y,
+            gw,
+            strip_h,
+            "AI ASSISTANCE",
+            if self.edit.extra.ai_assist { "ON" } else { "LOCAL ONLY" },
+            if self.edit.extra.ai_assist { CYAN } else { SOFT },
+        );
+        let iw2 = gw - 24;
+        self.toggle(c, x2 + 12, b2 + 2, iw2, "aifx", "Enable AI assistance", self.edit.extra.ai_assist);
+        self.seg_row(
+            c,
+            x2 + 12,
+            b2 + 35,
+            iw2,
+            26,
+            &[
+                ("mode0", "Standard", mode == 0),
+                ("mode1", "Adaptive", mode == 1),
+                ("mode2", "AI worker", mode == 2),
+                ("mode3", "AI DVD", mode == 3),
+            ],
+        );
+        c.txt(
+            x2 + 12,
+            b2 + 65,
+            iw2,
+            if self.edit.extra.ai_assist {
+                [
+                    "Resize without extra sharpening.",
+                    "Learn a detail filter from the current film.",
+                    "Uses your selected worker in Connections.",
+                    "DVD Play / configured AI",
+                ][mode]
+            } else {
+                "Everything runs locally when AI is off."
+            },
+            11,
+            false,
+            SOFT,
+        );
+        self.btn(c, x2 + 12, b2 + 88, 26, 26, "cap_pb_prev", "<", 0);
+        self.btn(
+            c,
+            x2 + 42,
+            b2 + 88,
+            (iw2 - 146).max(40),
+            26,
+            "cap_pb_run",
+            &pb_label,
+            if self.pb_list.is_empty() { 3 } else { 2 },
+        );
+        self.btn(c, x2 + 12 + iw2 - 100, b2 + 88, 26, 26, "cap_pb_next", ">", 0);
+        self.btn(c, x2 + 12 + iw2 - 70, b2 + 88, 70, 26, "cap_pb_open", "Playbooks", 0);
+
+        let b3 = c.dock_pane(x3, strip_y, gw3, strip_h, "UPSCALING PIPELINE", "", SOFT);
+        let iw3 = gw3 - 24;
+        self.seg_row(
+            c,
+            x3 + 12,
+            b3 + 4,
+            (iw3 - 134).max(108),
+            26,
+            &[
+                ("size0", "Source", self.edit.height == 0),
+                ("size1080", "1080p", self.edit.height == 1080),
+                ("size2160", "4K", self.edit.height == 2160),
+            ],
+        );
+        self.btn(
+            c,
+            x3 + 12 + iw3 - 128,
+            b3 + 4,
+            128,
+            26,
+            "cap_hk_open",
+            "Hotkeys & Macros",
+            if !self.hk_profile.bindings.is_empty() || !self.hk_profile.macros.is_empty() {
+                2
+            } else {
+                0
+            },
+        );
+        self.toggle(c, x3 + 12, b3 + 35, iw3, "hw", "Prefer hardware encoding", self.edit.hw);
+        c.txt(
+            x3 + 12,
+            b3 + 67,
+            iw3,
+            "Applies across capture, disc intake and render queue.",
+            11,
+            false,
+            MUTED,
+        );
+        let macro_label = self
+            .hk_profile
+            .macros
+            .get(self.hk_macro_idx)
+            .map(|m| format!("Run macro: {}", m.name))
+            .unwrap_or_else(|| "No macros".into());
+        self.btn(c, x3 + 12, b3 + 88, 26, 26, "cap_macro_prev", "<", 0);
+        self.btn(
+            c,
+            x3 + 42,
+            b3 + 88,
+            (iw3 - 60).max(40),
+            26,
+            "cap_macro_run",
+            &macro_label,
+            if self.hk_profile.macros.is_empty() { 3 } else { 2 },
+        );
+        self.btn(c, x3 + 12 + iw3 - 26, b3 + 88, 26, 26, "cap_macro_next", ">", 0);
+    }
+
+    /// Reusable Macro Pad dock pane (used in both Basic Capture and Professional Mode Macros layout).
+    fn draw_macro_pad_pane(&mut self, c: &mut Canvas, pad_x: i32, ws_y: i32, pad_w: i32, ws_h: i32) {
         let pad_mode = self.stream_deck.mode();
         let pad_grid = self.stream_deck.grid_size();
         let pad_keys = self.stream_deck.keys().to_vec();
@@ -782,68 +1625,72 @@ impl App {
         let cmds = crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS;
         let selected_cmd = cmds[self.pad_cmd_idx % cmds.len()];
 
-        c.panel(pad_x, ws_y, pad_w, ws_h, 14, PANEL, LINE);
-        let pad_inner_x = pad_x + 12;
-        let pad_inner_w = (pad_w - 24).max(160);
-        let pad_mode_w = 88;
-        let pad_mode_x = pad_x + pad_w - 12 - pad_mode_w;
+        let body_y = c.dock_pane(
+            pad_x,
+            ws_y,
+            pad_w,
+            ws_h,
+            &format!("MACRO PAD · {}×{}", pad_grid.0, pad_grid.1),
+            &format!("{pad_on_air} ON AIR"),
+            if pad_on_air > 0 { RED } else { SOFT },
+        );
+        let inner_x = pad_x + 10;
+        let inner_w = (pad_w - 20).max(200);
+
+        // Top control row: grid page + mode toggle (never truncated).
+        let pad_mode_full = if pad_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional {
+            "Professional Mode"
+        } else {
+            "Basic Mode"
+        };
+        let mode_w = 136;
+        let mode_x = inner_x + inner_w - mode_w;
         self.btn(
             c,
-            pad_mode_x,
-            ws_y + 4,
-            pad_mode_w,
-            22,
+            mode_x,
+            body_y + 4,
+            mode_w,
+            24,
             "pad_mode",
-            pad_mode.label(),
-            if pad_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional {
-                2
-            } else {
-                0
-            },
+            pad_mode_full,
+            if pad_mode == crate::dazzle_capture_studio_widgets::ProductMode::Professional { 2 } else { 0 },
         );
-        // Compute grid pagination so every key in any grid dimension is reachable.
-        let ctrl_block_h = 72;
-        let grid_top = ws_y + 28;
-        let grid_avail_h = (ws_h - 30 - ctrl_block_h).max(22);
+
+        let ctrl_block_h = 84;
+        let grid_top = body_y + 32;
+        let grid_avail_h = (ws_y + ws_h - 6 - ctrl_block_h - grid_top).max(26);
         let key_gap = 4;
-        let key_h = 22;
+        let key_h = 24;
         let visible_rows = ((grid_avail_h + key_gap) / (key_h + key_gap)).max(1) as usize;
-        let max_cols_fit = ((pad_inner_w + key_gap) / (56 + key_gap)).max(1) as usize;
+        let max_cols_fit = ((inner_w + key_gap) / (58 + key_gap)).max(1) as usize;
         let visible_cols = pad_grid.1.max(1).min(max_cols_fit);
         let per_page = (visible_rows * visible_cols).max(1);
         let key_pages = pad_keys.len().div_ceil(per_page).max(1);
         self.pad_key_page = self.pad_key_page.min(key_pages - 1);
-        let page_x = pad_mode_x - 84;
+
         if key_pages > 1 {
-            self.btn(c, page_x, ws_y + 4, 22, 22, "pad_page_prev", "<", 0);
+            self.btn(c, inner_x, body_y + 4, 24, 24, "pad_page_prev", "<", 0);
             c.center(
-                page_x + 24,
-                ws_y + 4,
-                32,
-                22,
+                inner_x + 26,
+                body_y + 4,
+                40,
+                24,
                 &format!("{}/{}", self.pad_key_page + 1, key_pages),
                 11,
                 false,
                 SOFT,
             );
-            self.btn(c, page_x + 58, ws_y + 4, 22, 22, "pad_page_next", ">", 0);
+            self.btn(c, inner_x + 68, body_y + 4, 24, 24, "pad_page_next", ">", 0);
+        } else {
+            c.txt(inner_x, body_y + 9, (mode_x - inner_x - 8).max(60), "Press any key to execute or select", 11, false, MUTED);
         }
-        c.txt(
-            pad_inner_x,
-            ws_y + 6,
-            (page_x - pad_inner_x - 4).max(80),
-            &format!("Macro Pad · {}×{}", pad_grid.0, pad_grid.1),
-            14,
-            true,
-            WHITE,
-        );
-        let key_w = ((pad_inner_w - (visible_cols as i32 - 1) * key_gap) / visible_cols as i32)
-            .max(24);
+
+        let key_w = ((inner_w - (visible_cols as i32 - 1) * key_gap) / visible_cols as i32).max(24);
         let key_start = self.pad_key_page * per_page;
         for (slot, key) in pad_keys.iter().skip(key_start).take(per_page).enumerate() {
             let row = slot / visible_cols;
             let col = slot % visible_cols;
-            let kx = pad_inner_x + col as i32 * (key_w + key_gap);
+            let kx = inner_x + col as i32 * (key_w + key_gap);
             let ky = grid_top + row as i32 * (key_h + key_gap);
             let tally = self
                 .stream_deck
@@ -852,8 +1699,8 @@ impl App {
             let hot = self.hit(c, kx, ky, key_w, key_h, &format!("pad_key:{}", key.index));
             let selected = key.index == pad_selected_key;
             let bg = match tally {
-                crate::dazzle_capture_studio_widgets::TallyState::OnAir => 0x6e2430,
-                crate::dazzle_capture_studio_widgets::TallyState::Preview => 0x5e4322,
+                crate::dazzle_capture_studio_widgets::TallyState::OnAir => 0x5c1f28,
+                crate::dazzle_capture_studio_widgets::TallyState::Preview => 0x523b1c,
                 crate::dazzle_capture_studio_widgets::TallyState::Off => FIELD,
             };
             let border = if hot {
@@ -861,301 +1708,50 @@ impl App {
             } else if selected {
                 AMBER
             } else {
-                0x2b4056
+                LINE
             };
-            c.panel(
-                kx,
-                ky,
-                key_w,
-                key_h,
-                6,
-                if hot { mix(bg, 0x99fbff, 0.18) } else { bg },
-                border,
-            );
-            c.center(
-                kx + 3,
-                ky,
-                key_w - 6,
-                key_h,
-                &key.label,
-                11,
-                false,
-                if tally == crate::dazzle_capture_studio_widgets::TallyState::Off {
-                    WHITE
-                } else {
-                    DARK
-                },
-            );
+            c.panel(kx, ky, key_w, key_h, 4, if hot { mix(bg, WHITE, 0.12) } else { bg }, border);
+            c.center(kx + 3, ky, key_w - 6, key_h, &key.label, 11, selected, WHITE);
         }
-        // Row A: Key command assignment (select key, pick command, assign).
-        let ctrl_y = ws_y + ws_h - ctrl_block_h;
-        let assign_w = 58;
-        let assign_x = pad_x + pad_w - 12 - assign_w;
-        self.btn(c, pad_inner_x, ctrl_y, 20, 20, "pad_sel_prev", "<", 0);
-        c.center(
-            pad_inner_x + 22,
-            ctrl_y,
-            34,
-            20,
-            &format!("K{}", pad_selected_key + 1),
-            11,
-            true,
-            WHITE,
-        );
-        self.btn(c, pad_inner_x + 58, ctrl_y, 20, 20, "pad_sel_next", ">", 0);
-        let cmd_x = pad_inner_x + 84;
-        self.btn(c, cmd_x, ctrl_y, 20, 20, "pad_cmd_prev", "<", 0);
-        let cmd_next_x = assign_x - 26;
-        c.center(
-            cmd_x + 22,
-            ctrl_y,
-            (cmd_next_x - (cmd_x + 24)).max(40),
-            20,
-            selected_cmd,
-            11,
-            false,
-            SOFT,
-        );
-        self.btn(c, cmd_next_x, ctrl_y, 20, 20, "pad_cmd_next", ">", 0);
-        self.btn(c, assign_x, ctrl_y, assign_w, 20, "pad_assign", "Assign", 2);
 
-        // Row B: Declared playbook list selector and Run Playbook trigger.
-        let pb_y = ctrl_y + 24;
-        let run_pb_w = 96;
-        let run_pb_x = pad_x + pad_w - 12 - run_pb_w;
-        c.txt(pad_inner_x, pb_y + 3, 58, "Playbook", 11, true, SOFT);
-        let pb_prev_x = pad_inner_x + 60;
-        let pb_next_x = run_pb_x - 26;
-        self.btn(c, pb_prev_x, pb_y, 20, 20, "pad_pb_prev", "<", 0);
-        c.center(
-            pb_prev_x + 22,
-            pb_y,
-            (pb_next_x - (pb_prev_x + 24)).max(40),
-            20,
-            &pad_selected_pb,
-            11,
-            false,
-            WHITE,
-        );
-        self.btn(c, pb_next_x, pb_y, 20, 20, "pad_pb_next", ">", 0);
-        self.btn(
-            c,
-            run_pb_x,
-            pb_y,
-            run_pb_w,
-            20,
-            "pad_run_playbook",
-            "Run playbook",
-            0,
-        );
+        // Row A: Key assignment
+        let ctrl_y = ws_y + ws_h - ctrl_block_h - 4;
+        let assign_w = 64;
+        let assign_x = inner_x + inner_w - assign_w;
+        self.btn(c, inner_x, ctrl_y, 24, 24, "pad_sel_prev", "<", 0);
+        c.center(inner_x + 26, ctrl_y, 30, 24, &format!("K{}", pad_selected_key + 1), 11, true, WHITE);
+        self.btn(c, inner_x + 58, ctrl_y, 24, 24, "pad_sel_next", ">", 0);
+        let cmd_x = inner_x + 88;
+        self.btn(c, cmd_x, ctrl_y, 24, 24, "pad_cmd_prev", "<", 0);
+        let cmd_next_x = assign_x - 30;
+        c.center(cmd_x + 26, ctrl_y, (cmd_next_x - (cmd_x + 28)).max(40), 24, selected_cmd, 11, false, SOFT);
+        self.btn(c, cmd_next_x, ctrl_y, 24, 24, "pad_cmd_next", ">", 0);
+        self.btn(c, assign_x, ctrl_y, assign_w, 24, "pad_assign", "Assign", 2);
 
-        // Row C: Clip-window stepper (uncapped positive seconds), Instant Clip,
-        // and live tally count.
-        let clip_y = ctrl_y + 48;
-        c.txt(pad_inner_x, clip_y + 3, 30, "Clip", 11, true, SOFT);
-        self.btn(c, pad_inner_x + 32, clip_y, 20, 20, "pad_clip_less", "-", 0);
-        self.cap_field(
-            c,
-            pad_inner_x + 56,
-            clip_y,
-            58,
-            20,
-            "capedit:pad_clip_window",
-            &pad_clip_buf,
-            "60",
-        );
-        self.btn(c, pad_inner_x + 118, clip_y, 20, 20, "pad_clip_more", "+", 0);
-        self.btn(
-            c,
-            pad_inner_x + 144,
-            clip_y,
-            88,
-            20,
-            "pad_instant_clip",
-            "Instant clip",
-            1,
-        );
+        // Row B: Playbook selector + Run playbook
+        let pb_y = ctrl_y + 28;
+        let run_pb_w = 104;
+        let run_pb_x = inner_x + inner_w - run_pb_w;
+        c.txt(inner_x, pb_y + 5, 56, "Playbook", 11, true, SOFT);
+        let pb_prev_x = inner_x + 60;
+        let pb_next_x = run_pb_x - 30;
+        self.btn(c, pb_prev_x, pb_y, 24, 24, "pad_pb_prev", "<", 0);
+        c.center(pb_prev_x + 26, pb_y, (pb_next_x - (pb_prev_x + 28)).max(40), 24, &pad_selected_pb, 11, false, WHITE);
+        self.btn(c, pb_next_x, pb_y, 24, 24, "pad_pb_next", ">", 0);
+        self.btn(c, run_pb_x, pb_y, run_pb_w, 24, "pad_run_playbook", "Run playbook", 0);
+
+        // Row C: Clip window + Instant clip
+        let clip_y = ctrl_y + 56;
+        c.txt(inner_x, clip_y + 5, 34, "Clip", 11, true, SOFT);
+        self.btn(c, inner_x + 36, clip_y, 24, 24, "pad_clip_less", "-", 0);
+        self.cap_field(c, inner_x + 64, clip_y, 58, 24, "capedit:pad_clip_window", &pad_clip_buf, "60");
+        self.btn(c, inner_x + 126, clip_y, 24, 24, "pad_clip_more", "+", 0);
+        self.btn(c, inner_x + 156, clip_y, 96, 24, "pad_instant_clip", "Instant clip", 1);
         let pad_clip_note = match self.stream_deck.last_clip() {
-            Some(receipt) => format!(" · {}s", receipt.requested_seconds),
-            None => String::new(),
+            Some(receipt) => format!("Saved {} s ({} pkts)", receipt.requested_seconds, receipt.packet_count),
+            None => "Replay ring ready".to_owned(),
         };
-        c.txt(
-            pad_inner_x + 238,
-            clip_y + 3,
-            (pad_x + pad_w - 12 - (pad_inner_x + 238)).max(40),
-            &format!("{pad_on_air} on air{pad_clip_note}"),
-            11,
-            false,
-            SOFT,
-        );
-
-        // Shared control strip: automation, AI assistance and the upscaling pipeline.
-        // Anchored above the status bar, below the widget band.
-        let gw = (w - 96) / 3;
-        let iw = gw - 32;
-        for gx in [24, 24 + gw + 24, 24 + 2 * (gw + 24)] {
-            c.panel(gx, strip_y, gw, 150, 14, PANEL, LINE);
-        }
-        let ix = 24 + 16;
-        c.txt(ix, strip_y + 8, iw, "Automation", 14, true, WHITE);
-        self.toggle(
-            c,
-            ix,
-            strip_y + 30,
-            iw,
-            "capautorec",
-            "Start recording automatically",
-            self.edit.extra.capture_auto_record,
-        );
-        self.toggle(
-            c,
-            ix,
-            strip_y + 68,
-            iw,
-            "auto",
-            design::AUTO_START_ON_INSERT,
-            self.edit.auto,
-        );
-        self.toggle(
-            c,
-            ix,
-            strip_y + 106,
-            iw,
-            "eject",
-            if self.edit.queen {
-                "Eject after saving"
-            } else {
-                design::EJECT_AFTER_READING
-            },
-            self.edit.eject,
-        );
-        let pb_label = self
-            .pb_list
-            .get(self.pb_idx)
-            .map(|name| format!("Run: {name}"))
-            .unwrap_or_else(|| "No playbooks".into());
-        let ix = 24 + (gw + 24) + 16;
-        c.txt(ix, strip_y + 8, 104, "AI assistance", 14, true, WHITE);
-        c.txt(
-            ix + 108,
-            strip_y + 10,
-            (iw - 108).max(40),
-            "Everything runs locally when AI is off.",
-            11,
-            false,
-            MUTED,
-        );
-        self.toggle(
-            c,
-            ix,
-            strip_y + 28,
-            iw,
-            "aifx",
-            "Enable AI assistance",
-            self.edit.extra.ai_assist,
-        );
-        let bw = (iw - 18) / 4;
-        for (i, s) in ["Standard", "Adaptive", "AI worker", "AI DVD"]
-            .iter()
-            .enumerate()
-        {
-            self.btn(
-                c,
-                ix + i as i32 * (bw + 6),
-                strip_y + 68,
-                bw,
-                28,
-                &format!("mode{i}"),
-                s,
-                if mode == i { 2 } else { 0 },
-            )
-        }
-        c.txt(
-            ix,
-            strip_y + 100,
-            iw,
-            [
-                "Resize without extra sharpening.",
-                "Learn a detail filter from the current film.",
-                "Uses your selected worker in Connections.",
-                "DVD Play  /  configured AI",
-            ][mode],
-            12,
-            false,
-            SOFT,
-        );
-        self.btn(c, ix, strip_y + 118, 28, 26, "cap_pb_prev", "<", 0);
-        self.btn(
-            c,
-            ix + 32,
-            strip_y + 118,
-            iw - 146,
-            26,
-            "cap_pb_run",
-            &pb_label,
-            if self.pb_list.is_empty() { 3 } else { 2 },
-        );
-        self.btn(c, ix + iw - 110, strip_y + 118, 28, 26, "cap_pb_next", ">", 0);
-        self.btn(c, ix + iw - 78, strip_y + 118, 78, 26, "cap_pb_open", "Playbooks", 0);
-        let ix = 24 + 2 * (gw + 24) + 16;
-        c.txt(ix, strip_y + 8, iw - 136, "Upscaling", 14, true, WHITE);
-        self.btn(
-            c,
-            ix + iw - 132,
-            strip_y + 4,
-            132,
-            24,
-            "cap_hk_open",
-            "Hotkeys & Macros",
-            if !self.hk_profile.bindings.is_empty() || !self.hk_profile.macros.is_empty() {
-                2
-            } else {
-                0
-            },
-        );
-        let bw = (iw - 16) / 3;
-        for (i, (s, n)) in [("Source", 0), ("1080p", 1080), ("4K", 2160)]
-            .iter()
-            .enumerate()
-        {
-            self.btn(
-                c,
-                ix + i as i32 * (bw + 8),
-                strip_y + 34,
-                bw,
-                30,
-                &format!("size{n}"),
-                s,
-                if self.edit.height == *n { 2 } else { 0 },
-            )
-        }
-        self.toggle(
-            c,
-            ix,
-            strip_y + 72,
-            iw,
-            "hw",
-            "Prefer hardware encoding",
-            self.edit.hw,
-        );
-        let macro_label = self
-            .hk_profile
-            .macros
-            .get(self.hk_macro_idx)
-            .map(|m| format!("Run macro: {}", m.name))
-            .unwrap_or_else(|| "No macros".into());
-        self.btn(c, ix, strip_y + 118, 28, 26, "cap_macro_prev", "<", 0);
-        self.btn(
-            c,
-            ix + 32,
-            strip_y + 118,
-            iw - 64,
-            26,
-            "cap_macro_run",
-            &macro_label,
-            if self.hk_profile.macros.is_empty() { 3 } else { 2 },
-        );
-        self.btn(c, ix + iw - 28, strip_y + 118, 28, 26, "cap_macro_next", ">", 0);
+        c.txt(inner_x + 260, clip_y + 5, (inner_x + inner_w - (inner_x + 260)).max(40), &pad_clip_note, 11, false, SOFT);
     }
 
     fn studio_field(
@@ -1172,14 +1768,17 @@ impl App {
     ) {
         let hot = self.hit(c, x, y, w, h, action);
         c.panel(x, y, w, h, 8, FIELD, if hot || active { CYAN } else { 0x30485e });
-        c.txt(
+        let font_size = if h <= 20 { 11 } else { 13 };
+        c.text(
             x + 10,
-            y + (h - 14) / 2,
+            y,
             w - 20,
+            h,
             if value.is_empty() { placeholder } else { value },
-            13,
+            font_size,
             false,
             if value.is_empty() { MUTED } else { WHITE },
+            0,
         );
     }
 
@@ -1869,6 +2468,11 @@ impl App {
             Operation::FlushReplayBuffer => "Save replay buffer".to_owned(),
             Operation::ToggleRecording => "Toggle recording".to_owned(),
             Operation::ToggleStreaming => "Toggle streaming".to_owned(),
+            Operation::AddChapterMarker { label } if label.is_empty() => {
+                "Add chapter marker".to_owned()
+            }
+            Operation::AddChapterMarker { label } => format!("Add chapter marker: {label}"),
+            Operation::SplitRecording => "Split recording".to_owned(),
             Operation::RunMacro { name } => format!("Run macro: {name}"),
         }
     }

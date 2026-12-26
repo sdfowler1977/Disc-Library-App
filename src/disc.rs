@@ -453,6 +453,12 @@ fn clip_seconds(bdmv: &crate::bdmv_reader::BdmvRoot, clip: &Path) -> u64 {
         .map(|info| info.duration_seconds())
         .unwrap_or(0)
 }
+fn load_disc_registry() -> Option<disc_library::settings_registry::SettingsRegistry> {
+    let path = crate::overrides::default_data_dir().join("studio.json");
+    let raw = fs::read_to_string(path).ok()?;
+    disc_library::settings_registry::SettingsRegistry::from_json(&raw).ok()
+}
+
 pub fn scan(root: &Path) -> R<Vec<Title>> {
     if root.is_file() {
         let part = whole(root.into()).ok_or("No readable video")?;
@@ -469,10 +475,22 @@ pub fn scan(root: &Path) -> R<Vec<Title>> {
             manual: false,
         }]);
     }
+    let reg = load_disc_registry();
+    let prefer_wide = reg
+        .as_ref()
+        .and_then(|r| r.get_bool("disc.prefer_widescreen").ok())
+        .unwrap_or(true);
+    let dvd_nav_policy = reg
+        .as_ref()
+        .and_then(|r| r.get_text("disc.dvd_menu_navigation").ok())
+        .unwrap_or_else(|| "auto_play".into());
+    let bdmv_strategy = reg
+        .as_ref()
+        .and_then(|r| r.get_text("disc.bdmv_playlist_strategy").ok())
+        .unwrap_or_else(|| "longest_feature".into());
+
+    let is_bdmv = root.join("BDMV").is_dir();
     let mut list = Vec::<Title>::new();
-    if root.join("AACS").exists() || root.join("BDSVM").exists() {
-        return Err("Protected Blu-ray. Add a playable video file instead.".into());
-    }
     let dvd = root.join("VIDEO_TS");
     if dvd.is_dir() {
         let names = fs::read_dir(&dvd)
@@ -494,7 +512,10 @@ pub fn scan(root: &Path) -> R<Vec<Title>> {
                 if table != 0 && crate::disc_optical::ifo::vts_pgc_count(&b).is_ok() {
                     let pgc_count = crate::disc_optical::ifo::vts_pgc_count(&b).unwrap_or(0);
                     for i in 0..pgc_count.min(512) {
-                        if let Some(t) = dvd_pgc(&b, table, i, &files, n) {
+                        if let Some(mut t) = dvd_pgc(&b, table, i, &files, n) {
+                            if dvd_nav_policy == "manual_menu" {
+                                t.manual = true;
+                            }
                             found = true;
                             if !list.iter().any(|x| x.parts == t.parts) {
                                 list.push(t)
@@ -514,18 +535,9 @@ pub fn scan(root: &Path) -> R<Vec<Title>> {
                 })
             }
         }
-    } else if root.join("BDMV").is_dir() {
+    } else if is_bdmv {
         if let Ok(bdmv) = crate::bdmv_reader::BdmvRoot::discover(root) {
-            // the titles the disc names, in the order the disc plays them
-            for p in named_playlists(&bdmv) {
-                if let Some(t) = blu_ray_title(&p, &bdmv) {
-                    if !list.iter().any(|x| x.parts == t.parts && x.secs == t.secs) {
-                        list.push(t)
-                    }
-                }
-            }
-            if list.is_empty() {
-                // a disc without a title index still carries its playlists
+            if bdmv_strategy == "all_episodes" {
                 for p in bdmv.playlists().unwrap_or_default() {
                     if let Some(t) = blu_ray_title(&p, &bdmv) {
                         if !list.iter().any(|x| x.parts == t.parts && x.secs == t.secs) {
@@ -533,11 +545,33 @@ pub fn scan(root: &Path) -> R<Vec<Title>> {
                         }
                     }
                 }
+            } else {
+                for p in named_playlists(&bdmv) {
+                    if let Some(mut t) = blu_ray_title(&p, &bdmv) {
+                        if bdmv_strategy == "manual" {
+                            t.manual = true;
+                        }
+                        if !list.iter().any(|x| x.parts == t.parts && x.secs == t.secs) {
+                            list.push(t)
+                        }
+                    }
+                }
+                if list.is_empty() {
+                    for p in bdmv.playlists().unwrap_or_default() {
+                        if let Some(mut t) = blu_ray_title(&p, &bdmv) {
+                            if bdmv_strategy == "manual" {
+                                t.manual = true;
+                            }
+                            if !list.iter().any(|x| x.parts == t.parts && x.secs == t.secs) {
+                                list.push(t)
+                            }
+                        }
+                    }
+                }
             }
         }
         if list.is_empty() {
             if let Ok(bdmv) = crate::bdmv_reader::BdmvRoot::discover(root) {
-                // the clips of the disc, with the length the clip information gives
                 for p in bdmv.streams().unwrap_or_default() {
                     if p.extension()
                         .is_some_and(|x| x.eq_ignore_ascii_case("m2ts"))
@@ -562,10 +596,14 @@ pub fn scan(root: &Path) -> R<Vec<Title>> {
             }
         }
     }
-    list.sort_by_key(|t| std::cmp::Reverse((t.secs, t.len())));
+    let keep_natural_order = (is_bdmv && bdmv_strategy == "all_episodes")
+        || (!is_bdmv && dvd_nav_policy == "extract_all_titles");
+    if !keep_natural_order {
+        list.sort_by_key(|t| std::cmp::Reverse((t.secs, t.len())));
+    }
     if let Some(mate) = edition_pair(&list) {
         list.swap(1, mate);
-        if list[1].edition.as_ref().is_some_and(|e| e.wide) {
+        if list[1].edition.as_ref().is_some_and(|e| e.wide == prefer_wide) {
             list.swap(0, 1);
         }
     }
@@ -585,6 +623,12 @@ fn edition_pair(t: &[Title]) -> Option<usize> {
     matches.next().is_none().then_some(i)
 }
 pub fn review(t: &[Title]) -> bool {
+    if load_disc_registry()
+        .and_then(|r| r.get_text("disc.dvd_menu_navigation").ok())
+        .is_some_and(|p| p == "manual_menu")
+    {
+        return true;
+    }
     let f = &t[0];
     let mate = edition_pair(t);
     f.manual
@@ -599,26 +643,84 @@ pub fn scrambled(data:&[u8])->bool {
         && s[14..17]==[0,0,1] && (s[17]==0xbd || s[17]&0xf0==0xe0))
 }
 pub fn stage(t: &Title, dst: &Path, mut tick: impl FnMut(f32, String) -> R<()>) -> R<()> {
+    let reg = load_disc_registry();
+    let max_retries = reg
+        .as_ref()
+        .and_then(|r| r.get_int("disc.optical_read_retries").ok())
+        .unwrap_or(4)
+        .max(0) as u32;
+    let speed_limit = reg
+        .as_ref()
+        .and_then(|r| r.get_int("disc.drive_speed_limit").ok())
+        .unwrap_or(0)
+        .max(0) as u64;
+
+    let mut aacs_decrypter = if t.ext.eq_ignore_ascii_case("m2ts") {
+        t.parts
+            .first()
+            .and_then(|p| crate::aacs::AacsDecrypter::find_bluray_root(&p.path))
+            .map(|bd_root| crate::aacs::AacsDecrypter::open(&bd_root))
+            .transpose()?
+    } else {
+        None
+    };
+
     let mut file = File::create_new(dst).msg()?;
     let start = Instant::now();
-    let mut b = vec![0; 2 * 1024 * 1024];
+    // Exact multiple of 6,144-byte Blu-ray BDAV aligned units (336 × 6,144 = 2,064,384 B)
+    // and 2,048-byte DVD sectors (1,008 × 2,048 = 2,064,384 B).
+    let mut b = vec![0; 336 * crate::aacs::ALIGNED_UNIT_SIZE];
     let mut done = 0u64;
     let total = t.len();
     for part in &t.parts {
         let mut f = File::open(&part.path).msg()?;
-        f.seek(SeekFrom::Start(part.start)).msg()?;
+        let mut cursor = part.start;
+        f.seek(SeekFrom::Start(cursor)).msg()?;
         let mut left = part.bytes;
+        let mut unit_index = part.start / crate::aacs::ALIGNED_UNIT_SIZE as u64;
         while left > 0 {
             let n = left.min(b.len() as u64) as usize;
-            f.read_exact(&mut b[..n])
-                .map_err(|e| format!("Read failed. The disc may be damaged or protected. {e}"))?;
-            if t.ext == "vob" && scrambled(&b[..n])
-            {
+            let mut attempt = 0u32;
+            loop {
+                match f.read_exact(&mut b[..n]) {
+                    Ok(()) => break,
+                    Err(_e) if attempt < max_retries => {
+                        attempt += 1;
+                        let _ = f.seek(SeekFrom::Start(cursor));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "Read failed after {} attempt(s). The disc may be damaged or protected. {e}",
+                            attempt + 1
+                        ))
+                    }
+                }
+            }
+            if t.ext == "vob" && scrambled(&b[..n]) {
                 return Err("Protected DVD. Add a playable video file instead.".into());
             }
+            if let Some(dec) = aacs_decrypter.as_mut() {
+                for unit_slice in b[..n].chunks_exact_mut(crate::aacs::ALIGNED_UNIT_SIZE) {
+                    let unit_arr: &mut [u8; crate::aacs::ALIGNED_UNIT_SIZE] =
+                        unit_slice.try_into().unwrap();
+                    dec.decrypt_aligned_unit(unit_index, unit_arr)?;
+                    unit_index += 1;
+                }
+            }
             file.write_all(&b[..n]).msg()?;
+            cursor += n as u64;
             left -= n as u64;
             done += n as u64;
+            if speed_limit > 0 {
+                let max_bps = speed_limit.saturating_mul(1_385_000).max(1);
+                let min_elapsed = done as f64 / max_bps as f64;
+                let actual = start.elapsed().as_secs_f64();
+                if min_elapsed > actual {
+                    std::thread::sleep(std::time::Duration::from_secs_f64(
+                        (min_elapsed - actual).min(0.25),
+                    ));
+                }
+            }
             tick(
                 done as f32 / total as f32,
                 format!(

@@ -7,8 +7,49 @@ use std::{
     env, fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
 };
+
+static SETTINGS_IO: Mutex<()> = Mutex::new(());
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn write_atomic_settings(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let pid = std::process::id();
+    let (tmp, mut file) = (|| -> Result<(PathBuf, fs::File), std::io::Error> {
+        for attempt in 0..1024u32 {
+            let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = path.with_extension(format!("{pid}.{nanos}.{seq}.{attempt}.tmp"));
+            match fs::File::create_new(&candidate) {
+                Ok(file) => return Ok((candidate, file)),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "exhausted temporary settings file attempts",
+        ))
+    })()
+    .map_err(|e| format!("Could not open temp file for {}: {e}", path.display()))?;
+    if let Err(err) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Could not write {}: {err}", tmp.display()));
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("Could not move {}: {err}", tmp.display()));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverrideSource {
@@ -145,6 +186,8 @@ pub struct ExtraSettings {
     pub accelerator_halo: usize,
     pub accelerator_budget_ms: f64,
     pub denoise_grain_mode: String,
+    /// AI enhancement tier: "auto" | "fast" | "temporal_ai" | "deep_ai".
+    pub upscale_mode: String,
     /// Invalid persisted policy rows, retained verbatim until that key is repaired.
     pub invalid_policy_rows: Vec<(String, String)>,
     // Row 50: Data folder override (DISC_LIBRARY_DATA)
@@ -182,6 +225,10 @@ pub struct ExtraSettings {
     pub node_advertise: bool,
     // Row 64: Headless MCP server port (--serve [port])
     pub serve_port: Option<u16>,
+    // The ACP agent endpoint switch on the serve surface (adv.serve_acp)
+    pub serve_acp: bool,
+    // The A2A task exchange endpoint switch on the serve surface (adv.serve_a2a)
+    pub serve_a2a: bool,
     // Row 65: Import action source path (--import)
     pub import_source: String,
     // Row 66: Guided DVD action source path (--queen-dvd)
@@ -263,6 +310,7 @@ impl Default for ExtraSettings {
             accelerator_halo: 16,
             accelerator_budget_ms: 16.667,
             denoise_grain_mode: "off".into(),
+            upscale_mode: "auto".into(),
             invalid_policy_rows: Vec::new(),
             data_dir: String::new(),
             ffmpeg_path: String::new(),
@@ -284,6 +332,8 @@ impl Default for ExtraSettings {
             node_ip: String::new(),
             node_advertise: false,
             serve_port: None,
+            serve_acp: false,
+            serve_a2a: false,
             import_source: String::new(),
             queen_dvd_source: String::new(),
             library_scan_queen: false,
@@ -337,12 +387,47 @@ impl ExtraSettings {
                 self.invalid_policy_rows.retain(|(key, _)| key != k.trim());
             }
             match k.trim() {
-                "adv.accelerator" if matches!(v, "auto" | "npu" | "gpu" | "cpu" | "dsp") => self.accelerator = v.to_owned(),
-                "adv.accelerator_tile" if v.parse::<usize>().is_ok_and(|n| n > 0 && i64::try_from(n).is_ok()) => self.accelerator_tile = v.parse().expect("validated tile"),
-                "adv.accelerator_halo" if v.parse::<usize>().is_ok_and(|n| i64::try_from(n).is_ok()) => self.accelerator_halo = v.parse().expect("validated halo"),
-                "adv.accelerator_budget_ms" if v.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0) => self.accelerator_budget_ms = v.parse().expect("validated budget"),
-                "adv.denoise_grain_mode" if matches!(v, "off" | "remove" | "preserve" | "synthesize") => self.denoise_grain_mode = v.to_owned(),
-                key @ ("adv.accelerator" | "adv.accelerator_tile" | "adv.accelerator_halo" | "adv.accelerator_budget_ms" | "adv.denoise_grain_mode") => self.invalid_policy_rows.push((key.to_owned(), raw_value.to_owned())),
+                "adv.accelerator"
+                    if matches!(v, "auto" | "npu" | "gpu" | "cpu" | "dsp")
+                        || ["gpu:", "npu:"].iter().any(|prefix| {
+                            v.strip_prefix(prefix).is_some_and(|id| !id.is_empty())
+                        }) =>
+                {
+                    self.accelerator = v.to_owned()
+                }
+                "adv.accelerator_tile"
+                    if v.parse::<usize>()
+                        .is_ok_and(|n| n > 0 && i64::try_from(n).is_ok()) =>
+                {
+                    self.accelerator_tile = v.parse().expect("validated tile")
+                }
+                "adv.accelerator_halo"
+                    if v.parse::<usize>().is_ok_and(|n| i64::try_from(n).is_ok()) =>
+                {
+                    self.accelerator_halo = v.parse().expect("validated halo")
+                }
+                "adv.accelerator_budget_ms"
+                    if v.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0) =>
+                {
+                    self.accelerator_budget_ms = v.parse().expect("validated budget")
+                }
+                "adv.denoise_grain_mode"
+                    if matches!(v, "off" | "remove" | "preserve" | "synthesize") =>
+                {
+                    self.denoise_grain_mode = v.to_owned()
+                }
+                "adv.upscale_mode"
+                    if matches!(v, "auto" | "fast" | "temporal_ai" | "deep_ai") =>
+                {
+                    self.upscale_mode = v.to_owned()
+                }
+                key @ ("adv.accelerator"
+                | "adv.accelerator_tile"
+                | "adv.accelerator_halo"
+                | "adv.accelerator_budget_ms"
+                | "adv.denoise_grain_mode") => self
+                    .invalid_policy_rows
+                    .push((key.to_owned(), raw_value.to_owned())),
                 "adv.data_dir" => self.data_dir = v.to_owned(),
                 "adv.ffmpeg_path" => self.ffmpeg_path = v.to_owned(),
                 "adv.vlc_path" => self.vlc_path = v.to_owned(),
@@ -363,6 +448,8 @@ impl ExtraSettings {
                 "adv.node_ip" => self.node_ip = v.to_owned(),
                 "adv.node_advertise" => self.node_advertise = parse_truthy(v),
                 "adv.serve_port" => self.serve_port = v.parse::<u16>().ok(),
+                "adv.serve_acp" => self.serve_acp = parse_truthy(v),
+                "adv.serve_a2a" => self.serve_a2a = parse_truthy(v),
                 "adv.import_source" => self.import_source = v.to_owned(),
                 "adv.queen_dvd_source" => self.queen_dvd_source = v.to_owned(),
                 "adv.library_scan_queen" => self.library_scan_queen = parse_truthy(v),
@@ -388,10 +475,10 @@ impl ExtraSettings {
                 "adv.capture_lookahead" => self.capture_lookahead = v.to_owned(),
                 "adv.capture_timing" => self.capture_timing = v.to_owned(),
                 "adv.capture_container" => {
-                    self.capture_container = if v.eq_ignore_ascii_case("wmv")
-                        || v.eq_ignore_ascii_case("mp4")
-                    {
+                    self.capture_container = if v.eq_ignore_ascii_case("wmv") {
                         "mp4".to_owned()
+                    } else if let Some(c) = disc_library::settings_registry::normalize_recording_container(v) {
+                        c.to_owned()
                     } else {
                         v.to_owned()
                     }
@@ -426,6 +513,7 @@ impl ExtraSettings {
         if self.accelerator_halo != 16 { out.push_str(&format!("adv.accelerator_halo={}\n", self.accelerator_halo)); }
         if self.accelerator_budget_ms != 16.667 { out.push_str(&format!("adv.accelerator_budget_ms={}\n", self.accelerator_budget_ms)); }
         if self.denoise_grain_mode != "off" { out.push_str(&format!("adv.denoise_grain_mode={}\n", self.denoise_grain_mode)); }
+        if self.upscale_mode != "auto" { out.push_str(&format!("adv.upscale_mode={}\n", self.upscale_mode)); }
         for (key, value) in &self.invalid_policy_rows { out.push_str(&format!("{key}={value}\n")); }
         push_str(&mut out, "adv.ffmpeg_path", &self.ffmpeg_path);
         push_str(&mut out, "adv.vlc_path", &self.vlc_path);
@@ -455,6 +543,12 @@ impl ExtraSettings {
         }
         if let Some(p) = self.serve_port {
             out.push_str(&format!("adv.serve_port={p}\n"));
+        }
+        if self.serve_acp {
+            out.push_str("adv.serve_acp=true\n");
+        }
+        if self.serve_a2a {
+            out.push_str("adv.serve_a2a=true\n");
         }
         push_str(&mut out, "adv.import_source", &self.import_source);
         push_str(&mut out, "adv.queen_dvd_source", &self.queen_dvd_source);
@@ -507,13 +601,12 @@ impl ExtraSettings {
         push_str(&mut out, "adv.capture_lookahead", &self.capture_lookahead);
         push_str(&mut out, "adv.capture_timing", &self.capture_timing);
         let held_container = self.capture_container.trim();
-        let container = if held_container.eq_ignore_ascii_case("wmv")
-            || held_container.eq_ignore_ascii_case("mp4")
-        {
-            "mp4"
+        let norm_container = if held_container.eq_ignore_ascii_case("wmv") {
+            Some("mp4")
         } else {
-            self.capture_container.as_str()
+            disc_library::settings_registry::normalize_recording_container(held_container)
         };
+        let container = norm_container.unwrap_or(self.capture_container.as_str());
         push_str(&mut out, "adv.capture_container", container);
         push_str(&mut out, "adv.capture_audio_tracks", &self.capture_audio_tracks);
         push_str(&mut out, "adv.capture_audio_hz", &self.capture_audio_hz);
@@ -533,11 +626,13 @@ fn cli_store() -> &'static Mutex<BTreeMap<String, (String, String)>> {
 }
 
 pub fn set_cli_override(key: &str, flag: &str, value: &str) {
-    if key == "capture_container" && !value.trim().eq_ignore_ascii_case("mp4") {
-        return;
-    }
+    let owned_norm;
     let value = if key == "capture_container" {
-        "mp4"
+        let Some(c) = disc_library::settings_registry::normalize_recording_container(value) else {
+            return;
+        };
+        owned_norm = c.to_owned();
+        owned_norm.as_str()
     } else {
         value
     };
@@ -549,6 +644,12 @@ pub fn set_cli_override(key: &str, flag: &str, value: &str) {
 pub fn clear_cli_overrides() {
     if let Ok(mut map) = cli_store().lock() {
         map.clear();
+    }
+}
+
+pub fn remove_cli_override(key: &str) {
+    if let Ok(mut map) = cli_store().lock() {
+        map.remove(key);
     }
 }
 
@@ -730,7 +831,7 @@ fn engines_value(lines: &[String], key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn read_engines_file(key: &str) -> Option<String> {
+pub fn read_engines_file(key: &str) -> Option<String> {
     let exe = env::current_exe().ok()?;
     let text = fs::read_to_string(exe.with_file_name("DVD engines.txt")).ok()?;
     text.lines()
@@ -764,6 +865,20 @@ pub fn accelerator_options() -> Result<(String, usize, usize, f64), String> {
     Ok((saved.accelerator, saved.accelerator_tile, saved.accelerator_halo, saved.accelerator_budget_ms))
 }
 
+/// Whether hardware accelerators are enabled under the active CLI override
+/// (`--accelerator`) or persisted `adv.accelerator` setting.
+///
+/// Enabled by default (R20) unless explicitly disabled with `"cpu"`.
+pub fn accelerators_enabled() -> bool {
+    if let Some((_, value)) = get_cli_override("accelerator") {
+        return !value.trim().eq_ignore_ascii_case("cpu");
+    }
+    !load_extra_settings()
+        .accelerator
+        .trim()
+        .eq_ignore_ascii_case("cpu")
+}
+
 /// Saved grain handling for the local picture path.
 pub fn denoise_grain_mode() -> Result<String, String> {
     if let Some(value) = get_cli_override("denoise_grain_mode").map(|(_, value)| value) {
@@ -786,9 +901,46 @@ pub fn save_grain_mode(mode: &str) -> Result<(), String> {
 }
 
 /// Persist the accelerator policy without changing other settings.
-pub fn save_accelerator_options(accelerator: &str, tile: usize, halo: usize, budget_ms: f64) -> Result<(), String> {
-    if !matches!(accelerator, "auto" | "npu" | "gpu" | "cpu" | "dsp")
-        || tile == 0 || !budget_ms.is_finite() || budget_ms <= 0.0 {
+fn valid_accelerator(value: &str) -> bool {
+    if matches!(value, "auto" | "npu" | "gpu" | "cpu" | "dsp") {
+        return true;
+    }
+    let Some((backend, id)) = value.split_once(':') else {
+        return false;
+    };
+    if id.is_empty() {
+        return false;
+    }
+    let report = match backend {
+        "gpu" => disc_os_ffi::compute::probe_gpu_only(),
+        "npu" => {
+            if !disc_os_ffi::compute::has_reusable_probe()
+                && !disc_os_ffi::compute::has_npu_adapter_id(id)
+            {
+                return false;
+            }
+            disc_os_ffi::compute::probe()
+        }
+        _ => return false,
+    };
+    report.devices.iter().any(|device| {
+        device.backend == backend
+            && device.id == id
+            && match backend {
+                "gpu" => report.gpu.is_ok(),
+                "npu" => report.npu.is_ok(),
+                _ => false,
+            }
+    })
+}
+
+pub fn save_accelerator_options(
+    accelerator: &str,
+    tile: usize,
+    halo: usize,
+    budget_ms: f64,
+) -> Result<(), String> {
+    if !valid_accelerator(accelerator) || tile == 0 || !budget_ms.is_finite() || budget_ms <= 0.0 {
         return Err("Invalid accelerator policy".into());
     }
     save_setting_lines(&[
@@ -802,7 +954,7 @@ pub fn save_accelerator_options(accelerator: &str, tile: usize, halo: usize, bud
 /// Repair one persisted policy row without rewriting other policy rows.
 pub fn save_accelerator_setting(key: &str, value: &str) -> Result<(), String> {
     let valid = match key {
-        "adv.accelerator" => matches!(value, "auto" | "npu" | "gpu" | "cpu" | "dsp"),
+        "adv.accelerator" => valid_accelerator(value),
         "adv.accelerator_tile" => value.parse::<usize>().is_ok_and(|n| n > 0),
         "adv.accelerator_halo" => value.parse::<usize>().is_ok(),
         "adv.accelerator_budget_ms" => value.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0),
@@ -812,7 +964,50 @@ pub fn save_accelerator_setting(key: &str, value: &str) -> Result<(), String> {
     save_setting_lines(&[(key, value.to_owned())])
 }
 
+/// Persist the selected compute device into base row 13 (index 12) of the
+/// unified settings file without modifying any other base, `adv.*`, or `cap.*`
+/// row.
+pub fn save_encode_device(device: &str) -> Result<(), String> {
+    let trimmed = device.trim();
+    if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
+        return Err("Invalid compute device".into());
+    }
+    let _io_guard = SETTINGS_IO.lock().unwrap_or_else(|e| e.into_inner());
+    let path = unified_data_dir().join("settings");
+    fs::create_dir_all(path.parent().ok_or("Missing settings directory")?)
+        .map_err(|e| e.to_string())?;
+    let current = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => default_base_rows().join("\n"),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut lines: Vec<String> = current.lines().map(str::to_owned).collect();
+    let base_count = lines
+        .iter()
+        .position(|line| {
+            line.split_once('=').is_some_and(|(key, _)| {
+                !key.is_empty()
+                    && key
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.')
+            })
+        })
+        .unwrap_or(lines.len())
+        .min(16);
+    if base_count < 16 {
+        let defaults = default_base_rows();
+        lines.splice(
+            base_count..base_count,
+            defaults[base_count..].iter().map(|row| (*row).to_owned()),
+        );
+    }
+    lines[12] = trimmed.to_owned();
+    let body = format!("{}\n", lines.join("\n"));
+    write_atomic_settings(&path, body.as_bytes())
+}
+
 fn save_setting_lines(changes: &[(&str, String)]) -> Result<(), String> {
+    let _io_guard = SETTINGS_IO.lock().unwrap_or_else(|e| e.into_inner());
     let path = unified_data_dir().join("settings");
     fs::create_dir_all(path.parent().ok_or("Missing settings directory")?).map_err(|e| e.to_string())?;
     let current = match fs::read_to_string(&path) {
@@ -829,12 +1024,8 @@ fn save_setting_lines(changes: &[(&str, String)]) -> Result<(), String> {
         lines.splice(base_count..base_count, defaults[base_count..].iter().map(|row| (*row).to_owned()));
     }
     lines.extend(changes.iter().map(|(key, value)| format!("{key}={value}")));
-    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos()));
-    let mut file = fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
-    file.write_all(format!("{}\n", lines.join("\n")).as_bytes()).map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    drop(file);
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    let body = format!("{}\n", lines.join("\n"));
+    write_atomic_settings(&path, body.as_bytes())
 }
 
 /// The data directory that holds the unified settings file, resolved the way
@@ -900,6 +1091,7 @@ fn default_base_rows() -> [&'static str; 16] {
 /// Fold rows into the unified settings file: its cap.* rows are replaced with these and
 /// every other line is kept verbatim. The legacy capture-settings file is never written.
 pub fn save_capture_rows(rows: &[(String, String)]) -> Result<(), String> {
+    let _io_guard = SETTINGS_IO.lock().unwrap_or_else(|e| e.into_inner());
     let path = unified_data_dir().join("settings");
     let mut out = String::new();
     let mut kept = 0usize;
@@ -925,22 +1117,7 @@ pub fn save_capture_rows(rows: &[(String, String)]) -> Result<(), String> {
         out.push_str(v);
         out.push('\n');
     }
-    let tmp = path.with_extension(format!(
-        "{}.{}.tmp",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
-    let mut f =
-        fs::File::create_new(&tmp).map_err(|e| format!("Could not open {}: {e}", tmp.display()))?;
-    f.write_all(out.as_bytes())
-        .map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("Could not sync {}: {e}", tmp.display()))?;
-    drop(f);
-    fs::rename(&tmp, &path).map_err(|e| format!("Could not move {}: {e}", tmp.display()))
+    write_atomic_settings(&path, out.as_bytes())
 }
 
 fn read_rows(path: PathBuf) -> Vec<(String, String)> {
@@ -1455,6 +1632,29 @@ pub fn resolve_upscale_sharpen(extra: &ExtraSettings) -> Resolved<bool> {
     )
 }
 
+/// AI enhancement quality/speed tier: "auto" (default), "fast", "temporal_ai", or "deep_ai".
+pub fn resolve_upscale_mode(extra: &ExtraSettings) -> Resolved<String> {
+    let cli = get_cli_override("upscale_mode");
+    let env_val = env::var("DISC_UPSCALE_MODE").ok();
+    let raw = resolve_str(
+        cli.as_ref().map(|(f, v)| (f.as_str(), v.as_str())),
+        Some(("DISC_UPSCALE_MODE", env_val)),
+        None,
+        &extra.upscale_mode,
+        "auto",
+    );
+    let norm = match raw.value.trim().to_ascii_lowercase().as_str() {
+        "fast" => "fast",
+        "temporal_ai" | "smart" | "smart_ai" => "temporal_ai",
+        "deep_ai" | "max" | "max_ai" => "deep_ai",
+        _ => "auto",
+    };
+    Resolved {
+        value: norm.to_owned(),
+        source: raw.source,
+    }
+}
+
 /// Capture automation: start recording automatically when a source is detected.
 /// Priority: CLI > env (DISC_CAPTURE_AUTO_RECORD) > config.
 pub fn resolve_capture_auto_record(extra: &ExtraSettings) -> Resolved<bool> {
@@ -1468,25 +1668,32 @@ pub fn resolve_capture_auto_record(extra: &ExtraSettings) -> Resolved<bool> {
     )
 }
 
-/// Environment variables and the CLI override store are process-wide; every test that
-/// reads or changes them holds this lock.
-#[cfg(test)]
-pub(crate) static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+/// Environment variables and the CLI override store are process-wide; tests
+/// that mutate them hold an exclusive write guard via `test_env_lock()`, while
+/// tests that only read environment-backed settings hold a concurrent read
+/// guard via `test_env_read_lock()` so parallel readers never race with
+/// temporary `TestDataDir` / env overrides.
+///
+/// The guard and the temporary data directory live in the library crate
+/// because the library and the binaries compile the same settings module:
+/// one guard keeps every writer in one process on the same lock.
+pub static TEST_ENV_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
-#[cfg(test)]
-pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {
-    TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+pub fn test_env_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
+    TEST_ENV_LOCK.write().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn test_env_read_lock() -> std::sync::RwLockReadGuard<'static, ()> {
+    TEST_ENV_LOCK.read().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Point DISC_LIBRARY_DATA at a fresh temporary folder for one test and restore it afterwards.
-#[cfg(test)]
-pub(crate) struct TestDataDir {
+pub struct TestDataDir {
     previous: Option<std::ffi::OsString>,
-    pub(crate) path: PathBuf,
+    pub path: PathBuf,
 }
-#[cfg(test)]
 impl TestDataDir {
-    pub(crate) fn new(tag: &str) -> Self {
+    pub fn new(tag: &str) -> Self {
         let path = env::temp_dir().join(format!(
             "disc-library-test-{tag}-{}-{}",
             std::process::id(),
@@ -1501,7 +1708,6 @@ impl TestDataDir {
         Self { previous, path }
     }
 }
-#[cfg(test)]
 impl Drop for TestDataDir {
     fn drop(&mut self) {
         match &self.previous {
@@ -1514,10 +1720,16 @@ impl Drop for TestDataDir {
 
 #[cfg(test)]
 mod tests {
-    fn env_read_lock() -> std::sync::MutexGuard<'static, ()> {
+    fn env_read_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
         super::test_env_lock()
     }
     use super::*;
+
+    #[test]
+    fn env_read_guards_allow_concurrent_readers() {
+        let _first = super::test_env_read_lock();
+        let _second = super::test_env_read_lock();
+    }
 
     #[test]
     fn accelerator_save_keeps_short_existing_settings() {
@@ -1551,6 +1763,14 @@ mod tests {
 
     #[test]
     fn invalid_policy_rows_remain_visible_and_round_trip_until_repaired() {
+        if std::env::var_os("DISC_LIBRARY_POLICY_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "overrides::tests::invalid_policy_rows_remain_visible_and_round_trip_until_repaired"])
+                .env("DISC_LIBRARY_POLICY_CHILD", "1")
+                .status().unwrap();
+            assert!(status.success(), "isolated invalid policy test failed");
+            return;
+        }
         let _lock = env_read_lock();
         let _data = TestDataDir::new("invalid-policy-rows");
         let path = unified_data_dir().join("settings");
@@ -1585,6 +1805,7 @@ mod tests {
             accelerator_halo: 8,
             accelerator_budget_ms: 12.5,
             denoise_grain_mode: "preserve".into(),
+            upscale_mode: "temporal_ai".into(),
             invalid_policy_rows: Vec::new(),
             data_dir: "C:\\data".into(),
             ffmpeg_path: "C:\\tools\\enc.exe".into(),
@@ -1606,6 +1827,8 @@ mod tests {
             node_ip: "127.0.0.1".into(),
             node_advertise: true,
             serve_port: Some(18770),
+            serve_acp: true,
+            serve_a2a: true,
             import_source: "D:\\".into(),
             queen_dvd_source: "E:\\".into(),
             library_scan_queen: true,
@@ -1793,6 +2016,7 @@ mod tests {
             accelerator_halo: 16,
             accelerator_budget_ms: 16.667,
             denoise_grain_mode: "off".into(),
+            upscale_mode: "auto".into(),
             invalid_policy_rows: Vec::new(),
             data_dir: "C:\\gui_data".into(),
             ffmpeg_path: "C:\\gui\\enc.exe".into(),
@@ -1814,6 +2038,8 @@ mod tests {
             node_ip: "10.0.0.2".into(),
             node_advertise: true,
             serve_port: Some(18777),
+            serve_acp: false,
+            serve_a2a: false,
             import_source: "D:\\".into(),
             queen_dvd_source: "E:\\".into(),
             library_scan_queen: true,
@@ -2049,7 +2275,7 @@ mod tests {
 
     #[test]
     fn alias_pairs_resolve_the_same_way() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = TEST_ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
         let _env = EnvGuard::clear(ALIAS_ENV);
         let extra = ExtraSettings::default();
         for (neutral, legacy, which) in [
@@ -2083,7 +2309,7 @@ mod tests {
 
     #[test]
     fn neutral_name_beats_legacy_name_when_both_are_set() {
-        let _lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = TEST_ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
         let _env = EnvGuard::clear(ALIAS_ENV);
         let extra = ExtraSettings::default();
         env::set_var("DISC_PLANNER", "neutral-runner");
@@ -2445,6 +2671,32 @@ mod tests {
         .unwrap();
         let rows = load_capture_rows();
         assert_eq!(rows, vec![("cap.basic.fps".to_owned(), "60".to_owned())]);
+    }
+
+    #[test]
+    fn concurrent_atomic_settings_writes_never_collide() {
+        let _lock = super::test_env_lock();
+        let data = super::TestDataDir::new("concurrent-settings-io");
+        let path = data.path.join("settings");
+        std::thread::scope(|scope| {
+            for worker in 0..8usize {
+                let target = path.clone();
+                scope.spawn(move || {
+                    for iter in 0..16usize {
+                        let payload = format!("worker={worker}\niter={iter}\n");
+                        let _guard = SETTINGS_IO.lock().unwrap_or_else(|e| e.into_inner());
+                        write_atomic_settings(&target, payload.as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        assert!(path.is_file());
+        let leftovers: Vec<_> = fs::read_dir(&data.path)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
     }
 }
 

@@ -36,6 +36,11 @@ pub const CHECKPOINT_FILE: &str = "drive-watcher.json";
 /// The attempt budget a watcher uses when the caller states none.
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 
+/// The poll interval the watcher uses when the caller names none, in
+/// milliseconds. The interval is the caller's to choose: the watcher polls
+/// as often as it is told to.
+pub const DEFAULT_POLL_INTERVAL_MS: u64 = 2000;
+
 /// The observation rule: how many consecutive scans must agree before a
 /// tray change is confirmed. A flapping tray or a drive that briefly
 /// leaves the enumeration produces no event until the required agreement
@@ -140,7 +145,7 @@ impl IngestPolicy {
 /// destination reports as network storage when its mount states a network
 /// file system, and as a local folder otherwise.
 pub fn classify_destination(destination: &Path) -> crate::network_delivery::DestinationKind {
-    crate::network_delivery::classify(destination)
+    classify_destination_with(destination, &crate::network_delivery::mount_table())
 }
 
 /// Classifies the ingest destination against a mount table the caller
@@ -149,7 +154,7 @@ pub fn classify_destination_with(
     destination: &Path,
     mounts: &str,
 ) -> crate::network_delivery::DestinationKind {
-    crate::network_delivery::classify_mounts(destination, mounts)
+    crate::network_delivery::classify_with_mounts(destination, mounts)
 }
 
 /// The facts a disc states: where it is readable, what its volume names
@@ -660,6 +665,21 @@ pub struct DriveWatcher {
     sequence: u64,
 }
 
+/// The result of one bounded polling watch run.
+#[derive(Clone, Debug)]
+pub struct WatchRun {
+    /// The drives seen on the final observation of the run.
+    pub last_scan: Vec<ObservedDrive>,
+    /// Every confirmed event emitted across the run's observations.
+    pub events: Vec<WatcherEvent>,
+    /// How many observations the run completed.
+    pub polls: u64,
+    /// Measured wall-clock duration of the run, in milliseconds.
+    pub elapsed_ms: u64,
+    /// True when the run ended early because cancellation was signalled.
+    pub cancelled: bool,
+}
+
 impl DriveWatcher {
     /// Builds a watcher with the given observation, tray and ingest
     /// rules.
@@ -742,6 +762,99 @@ impl DriveWatcher {
             events.extend(self.apply(&drive, None));
         }
         events
+    }
+
+    /// Runs a bounded polling loop that repeatedly observes the drives at
+    /// `poll_interval`, honouring `confirmations`, optional poll/duration
+    /// bounds, durable checkpointing on confirmed events, and prompt
+    /// cancellation via `cancel`.
+    ///
+    /// When neither `max_polls` nor `max_duration` is given, the run performs
+    /// `confirmations` observations so a steady tray change can be confirmed
+    /// within a single watch call.
+    pub fn watch_bounded<F>(
+        &mut self,
+        mut scan: F,
+        poll_interval: std::time::Duration,
+        max_polls: Option<u64>,
+        max_duration: Option<std::time::Duration>,
+        checkpoint: Option<&Path>,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> R<WatchRun>
+    where
+        F: FnMut() -> Vec<ObservedDrive>,
+    {
+        let started = std::time::Instant::now();
+        let mut last_scan = Vec::new();
+        let mut all_events = Vec::new();
+        let mut polls = 0u64;
+        let poll_limit = match (max_polls, max_duration) {
+            (Some(n), _) => Some(n.max(1)),
+            (None, Some(_)) => None,
+            (None, None) => Some(u64::from(self.watch.confirmations.max(1))),
+        };
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(WatchRun {
+                    last_scan,
+                    events: all_events,
+                    polls,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    cancelled: true,
+                });
+            }
+            let observed = scan();
+            let events = self.observe(&observed);
+            polls += 1;
+            last_scan = observed;
+            if !events.is_empty() {
+                if let Some(path) = checkpoint {
+                    self.checkpoint(path)?;
+                }
+                all_events.extend(events);
+            }
+            if let Some(limit) = poll_limit {
+                if polls >= limit {
+                    break;
+                }
+            }
+            if let Some(dur) = max_duration {
+                if started.elapsed() >= dur {
+                    break;
+                }
+            }
+            let mut sleep_for = poll_interval;
+            if let Some(dur) = max_duration {
+                let remaining = dur.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                sleep_for = sleep_for.min(remaining);
+            }
+            let wake_at = std::time::Instant::now() + sleep_for;
+            while std::time::Instant::now() < wake_at {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(WatchRun {
+                        last_scan,
+                        events: all_events,
+                        polls,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        cancelled: true,
+                    });
+                }
+                let left = wake_at.saturating_duration_since(std::time::Instant::now());
+                std::thread::sleep(left.min(std::time::Duration::from_millis(25)));
+            }
+        }
+
+        Ok(WatchRun {
+            last_scan,
+            events: all_events,
+            polls,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            cancelled: false,
+        })
     }
 
     /// The tray decision for one drive after its disc job ends: the
@@ -1176,6 +1289,60 @@ mod tests {
         let events = w.observe(&present);
         assert_eq!(events.len(), 1);
         assert!(matches!(events[0], WatcherEvent::DiscInserted { .. }));
+    }
+
+    #[test]
+    fn watch_bounded_polls_on_interval_confirms_and_honours_cancellation() {
+        let dir = scratch("bounded-poll");
+        let checkpoint = dir.join(CHECKPOINT_FILE);
+        let mut w = watcher(2, false, true);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut calls = 0u32;
+        let run = w
+            .watch_bounded(
+                || {
+                    calls += 1;
+                    vec![disc("drive-a", "/mnt/one", "DISC_ONE", Some("id-one"))]
+                },
+                std::time::Duration::from_millis(40),
+                Some(3),
+                None,
+                Some(&checkpoint),
+                &cancel,
+            )
+            .expect("bounded watch runs");
+        assert_eq!(calls, 3);
+        assert_eq!(run.polls, 3);
+        assert!(!run.cancelled);
+        assert!(
+            run.elapsed_ms >= 70,
+            "expected >= 2 intervals of 40ms, got {}ms",
+            run.elapsed_ms
+        );
+        assert_eq!(run.events.len(), 1);
+        assert!(matches!(run.events[0], WatcherEvent::DiscInserted { .. }));
+        assert!(checkpoint.is_file());
+
+        // Pre-set cancellation returns immediately without polling.
+        cancel.store(true, Ordering::Relaxed);
+        let mut extra = 0u32;
+        let stopped = w
+            .watch_bounded(
+                || {
+                    extra += 1;
+                    vec![]
+                },
+                std::time::Duration::from_millis(500),
+                Some(5),
+                None,
+                None,
+                &cancel,
+            )
+            .expect("cancelled watch returns cleanly");
+        assert!(stopped.cancelled);
+        assert_eq!(extra, 0);
+        assert_eq!(stopped.polls, 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

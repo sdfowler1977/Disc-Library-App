@@ -768,12 +768,29 @@ fn decode_audio(stream: &Stream, samples: &[Sample]) -> Result<Option<Soundtrack
             }
             Soundtrack::new(format.rate, format.channels, pcm)
         }
+        0x0050 => {
+            let bytes = packets
+                .iter()
+                .flat_map(|packet| packet.bytes.iter().copied())
+                .collect::<Vec<_>>();
+            let pcm = crate::media_pipeline::mp2::decode_pcm(&bytes)?;
+            Soundtrack::new(pcm.sample_rate, pcm.channels, pcm.samples)
+        }
         0x00ff | 0x1601 => {
+            if format.tag == 0x00ff && format.private.len() >= 2 {
+                crate::media_pipeline::aac_lc::validate_aac_lc_config(&format.private)?;
+            } else if format.tag == 0x1601 && format.private.len() >= 14 {
+                crate::media_pipeline::aac_lc::validate_aac_lc_config(&format.private[12..])?;
+            }
             let frames = packets
                 .iter()
                 .map(|packet| packet.bytes.clone())
                 .collect::<Vec<_>>();
-            let pcm = crate::media_pipeline::decode_audio(&frames, format.channels)?;
+            let pcm = crate::media_pipeline::aac_lc::decode_audio_with_rate(
+                &frames,
+                format.channels,
+                format.rate,
+            )?;
             Soundtrack::new(format.rate, format.channels, pcm)
         }
         0x1600 => {
@@ -781,7 +798,11 @@ fn decode_audio(stream: &Stream, samples: &[Sample]) -> Result<Option<Soundtrack
             for packet in &packets {
                 frames.extend(split_adts(&packet.bytes)?);
             }
-            let pcm = crate::media_pipeline::decode_audio(&frames, format.channels)?;
+            let pcm = crate::media_pipeline::aac_lc::decode_audio_with_rate(
+                &frames,
+                format.channels,
+                format.rate,
+            )?;
             Soundtrack::new(format.rate, format.channels, pcm)
         }
         0x2000 => {
@@ -822,6 +843,10 @@ fn split_adts(data: &[u8]) -> Result<Vec<Vec<u8>>, String> {
             .ok_or("Truncated ASF AAC ADTS header")?;
         if header[0] != 0xff || header[1] & 0xf6 != 0xf0 {
             return Err("Invalid ASF AAC ADTS sync word".into());
+        }
+        let profile = (header[2] >> 6) & 0x03;
+        if profile != 1 {
+            return Err("Only AAC-LC audio is decodable".into());
         }
         let header_size = if header[1] & 1 == 0 { 9usize } else { 7usize };
         let frame_size = (usize::from(header[3] & 3) << 11)

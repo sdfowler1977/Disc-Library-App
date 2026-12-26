@@ -24,14 +24,13 @@ pub struct LiveLink {
 }
 
 impl LiveLink {
-    pub fn open(
+    pub fn bind_socket(
         role: PeerRole,
         bind: SocketAddr,
         peer: Option<SocketAddr>,
         passphrase: &str,
         config: TransportConfig,
-        timeout: Duration,
-    ) -> Result<Self, String> {
+    ) -> Result<SocketLink, String> {
         if passphrase.is_empty() {
             return Err("live link requires a passphrase".into());
         }
@@ -49,14 +48,38 @@ impl LiveLink {
         if let Some(peer) = peer {
             options = options.with_peer(peer);
         }
-        let mut socket = if role == PeerRole::Caller {
-            SocketLink::connect(options, config)?
+        if role == PeerRole::Caller {
+            SocketLink::connect(options, config)
         } else {
-            SocketLink::bind(options, config)?
-        };
-        socket.handshake(timeout)?;
-        socket.negotiate_passphrase(passphrase, timeout)?;
+            SocketLink::bind(options, config)
+        }
+    }
+
+    pub fn from_established_socket(socket: SocketLink) -> Self {
+        Self { socket }
+    }
+
+    pub fn from_bound_socket(
+        mut socket: SocketLink,
+        passphrase: &str,
+        handshake_timeout: Duration,
+        proof_timeout: Duration,
+    ) -> Result<Self, String> {
+        socket.handshake(handshake_timeout)?;
+        socket.negotiate_passphrase(passphrase, proof_timeout)?;
         Ok(Self { socket })
+    }
+
+    pub fn open(
+        role: PeerRole,
+        bind: SocketAddr,
+        peer: Option<SocketAddr>,
+        passphrase: &str,
+        config: TransportConfig,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        let socket = Self::bind_socket(role, bind, peer, passphrase, config)?;
+        Self::from_bound_socket(socket, passphrase, timeout, timeout)
     }
 
     pub fn send(&mut self, packet: &LivePacket) -> Result<usize, String> {
@@ -349,13 +372,25 @@ pub fn operation(x: &Value) -> Result<Value, String> {
         .ok_or("datagram too small")?;
     if action == "send" {
         let path = field(x, "source")?;
+        if std::path::Path::new(path)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("source path must not traverse '..'".into());
+        }
         let media = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
         if !media.is_file() || media.len() == 0 {
             return Err("source must be a nonempty file".into());
         }
     } else {
         let path = field(x, "output")?;
-        if std::path::Path::new(path).exists() {
+        if std::path::Path::new(path)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("output path must not traverse '..'".into());
+        }
+        if std::fs::symlink_metadata(path).is_ok() {
             return Err("output already exists".into());
         }
         if bind.port() == 0 && role != PeerRole::Caller {
@@ -429,21 +464,18 @@ fn live_operation(x: &Value, action: &str) -> Result<Value, String> {
     if passphrase.is_empty() {
         return Err("SRT passphrase is not configured".into());
     }
-    let timeout_ms = x
-        .get("timeout_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(30_000);
+    let number = |name: &str, default: u64| -> Result<u64, String> {
+        match x.get(name) {
+            None => Ok(default),
+            Some(v) => v.as_u64().ok_or_else(|| format!("invalid {name}")),
+        }
+    };
+    let timeout_ms = number("timeout_ms", 30_000)?;
     let timeout = Duration::from_millis(timeout_ms);
-    let latency = u32::try_from(x.get("latency_ms").and_then(Value::as_u64).unwrap_or(200))
-        .map_err(|_| "invalid latency_ms")?;
-    let mtu = usize::try_from(x.get("mtu").and_then(Value::as_u64).unwrap_or(1400))
-        .map_err(|_| "invalid mtu")?;
-    let window = usize::try_from(
-        x.get("window_packets")
-            .and_then(Value::as_u64)
-            .unwrap_or(256),
-    )
-    .map_err(|_| "invalid window_packets")?;
+    let latency = u32::try_from(number("latency_ms", 200)?).map_err(|_| "invalid latency_ms")?;
+    let mtu = usize::try_from(number("mtu", 1400)?).map_err(|_| "invalid mtu")?;
+    let window =
+        usize::try_from(number("window_packets", 256)?).map_err(|_| "invalid window_packets")?;
     let config = TransportConfig::new(latency, timeout_ms, mtu, 0, FecMatrix::new(2, 2)?, window)?;
     let mut link = LiveLink::open(role, bind, peer, passphrase, config, timeout)?;
     if action == "live-send" {

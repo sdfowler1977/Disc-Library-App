@@ -1430,6 +1430,7 @@ fn action_commands(declaration: &Declaration) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library_catalog::ScanOptions;
     use crate::overrides::{clear_cli_overrides, set_cli_override, TestDataDir, TEST_ENV_LOCK};
     use crate::quality::Quality;
     use std::fs;
@@ -1692,7 +1693,7 @@ mod tests {
 
     #[test]
     fn the_settings_view_resolves_the_precedence_ladder() {
-        let _env_lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env_lock = TEST_ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
         clear_cli_overrides();
         let data = TestDataDir::new("settings-view");
         // Clear the data folder the test harness points at, so the row under
@@ -1736,7 +1737,7 @@ mod tests {
 
     #[test]
     fn the_settings_view_reads_the_base_settings_from_the_config() {
-        let _env_lock = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _env_lock = TEST_ENV_LOCK.write().unwrap_or_else(|e| e.into_inner());
         clear_cli_overrides();
         let home = scratch_dir("settings-view-base");
         let mut config = test_config();
@@ -1793,7 +1794,7 @@ mod tests {
         fs::write(library.join("Big movie alt.mkv"), &other).unwrap();
 
         let mut catalog = Catalog::open(&catalog_dir).unwrap();
-        let report = catalog.scan(&library).unwrap();
+        let report = catalog.scan(&library, &ScanOptions::default()).unwrap();
         assert_eq!(report.errors, Vec::<String>::new());
         assert_eq!(report.added, 4);
         catalog.digest_missing().unwrap();
@@ -2051,12 +2052,36 @@ mod tests {
             .unwrap();
 
         let mut catalog = Catalog::open(&catalog_dir).unwrap();
-        catalog.scan(&library).unwrap();
+        catalog.scan(&library, &ScanOptions::default()).unwrap();
         let view = library_view(&catalog).unwrap();
         assert_eq!(view.titles.len(), 2);
         for title in &view.titles {
             assert_eq!(title.files, 1);
             assert!(!title.episode);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_view_preserves_uncapped_compute_device_ids() {
+        let root = scratch_dir("uncapped-device-view");
+        for device_id in [
+            "cpu",
+            "auto",
+            "npu:0000000000012c88",
+            "gpu:0000000000012c87",
+            "directml:0",
+            "vulkan:0",
+            "cuda:2",
+        ] {
+            let mut cfg = test_config();
+            cfg.device = device_id.to_owned();
+            let rows = settings_view(&cfg, &root);
+            let row = rows
+                .iter()
+                .find(|entry| entry.row == 20 && entry.field == "device")
+                .expect("row 20 device entry");
+            assert_eq!(row.value, device_id);
         }
         let _ = fs::remove_dir_all(&root);
     }

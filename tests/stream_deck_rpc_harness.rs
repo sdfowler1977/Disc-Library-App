@@ -76,6 +76,7 @@ struct Harness {
     key: String,
     data: PathBuf,
     child: Child,
+    stderr_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
 }
 
 impl Harness {
@@ -91,24 +92,39 @@ impl Harness {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the server starts");
+        let stderr_drain = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut drained = Vec::new();
+                let _ = pipe.read_to_end(&mut drained);
+                drained
+            })
+        });
         let mut stdout =
             BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
         stdout.read_line(&mut line).expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
-            let mut err = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = stderr.read_to_string(&mut err);
-            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let err = stderr_drain
+                .and_then(|handle| handle.join().ok())
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default();
             panic!("the server did not serve on loopback: {address:?} {err}");
         }
-        let key = fs::read_to_string(data.join("harness-v2.key"))
+        let key = fs::read_to_string(data.join("server.key"))
             .expect("the bearer key exists once the server starts");
         let key = key.trim().to_string();
         assert_eq!(key.len(), 64, "the bearer key is 64 hex characters");
         assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
-        Harness { port, key, data, child }
+        Harness {
+            port,
+            key,
+            data,
+            child,
+            stderr_drain,
+        }
     }
 
     fn post(&self, auth: bool, body: &V) -> (u16, V) {
@@ -251,6 +267,9 @@ impl Drop for Harness {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(drain) = self.stderr_drain.take() {
+            let _ = drain.join();
+        }
         let _ = fs::remove_dir_all(&self.data);
     }
 }
@@ -325,9 +344,10 @@ fn stream_deck_rpc_harness() {
     let (status, value) = server.post(true, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
     assert_eq!(status, 200);
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
-    // Shared, product, studio and picture tools plus registered file operations.
+    // Shared, product, studio, picture and monitor-capture tools plus
+    // registered file operations.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 14 + 21 + 4 + operations.len(), "the catalog carries every tool");
+    assert_eq!(tools.len(), 13 + 15 + 30 + 4 + 7 + operations.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
@@ -363,13 +383,21 @@ fn stream_deck_rpc_harness() {
         "plan_dvd_restoration",
         "probe_worker",
         "studio_status",
+        "studio_set_mode",
+        "settings_get",
+        "settings_set",
+        "settings_describe",
         "capture_start",
         "capture_stop",
         "scene_switch",
+        "studio_transition",
         "scene_new",
         "source_switch",
+        "layer_transform",
         "audio_mute",
+        "audio_solo",
         "audio_gain",
+        "recover_recording",
         "encode_profile",
         "replay_save",
         "studio_export",
@@ -384,6 +412,14 @@ fn stream_deck_rpc_harness() {
         "organizer_ingest",
         "studio_events",
         "dvd_nav",
+        "display_list",
+        "window_list",
+        "capture_select_source",
+        "capture_region_detect",
+        "capture_region_set",
+        "capture_settings",
+        "capture_display",
+        "disc_mastering",
     ] {
         assert!(names.contains(&expected), "the {expected} tool is served");
     }
@@ -414,7 +450,7 @@ fn stream_deck_rpc_harness() {
     assert_eq!(status["audio_tracks"].as_array().expect("the mixer").len(), 8);
     assert_eq!(
         status["audio_tracks"][0],
-        json!({"track":1,"muted":false,"gain_db":0.0})
+        json!({"track":1,"muted":false,"solo":false,"gain_db":0.0,"level":0.0,"peak":0.0})
     );
     assert_eq!(status["encoder"], json!({"codec":"h264","preference":"auto"}));
     assert_eq!(status["replay"]["retention_ms"], json!(30000));
@@ -446,7 +482,7 @@ fn stream_deck_rpc_harness() {
 
     // -- The audio mixer ------------------------------------------------------
     let muted = server.ok("audio_mute", json!({"track":1}));
-    assert_eq!(muted, json!({"track":1,"muted":true,"gain_db":0.0}));
+    assert_eq!(muted, json!({"track":1,"muted":true,"solo":false,"gain_db":0.0}));
     let gain = server.ok("audio_gain", json!({"track":1,"gain_db":"-3"}));
     assert_eq!(gain["gain_db"].as_f64(), Some(-3.0));
     assert_eq!(gain["muted"], json!(true));
@@ -464,7 +500,9 @@ fn stream_deck_rpc_harness() {
     let scene = server.ok("scene_new", json!({"name":"harness","width":1280,"height":720}));
     assert_eq!(scene, json!({"active":1,"name":"harness","width":1280,"height":720}));
     let switched = server.ok("scene_switch", json!({"scene":"Untitled"}));
-    assert_eq!(switched, json!({"active":0,"name":"Untitled","count":2}));
+    assert_eq!(switched["active"], json!(0));
+    assert_eq!(switched["name"], json!("Untitled"));
+    assert_eq!(switched["count"], json!(2));
     let by_index = server.ok("scene_switch", json!({"scene":"1"}));
     assert_eq!(by_index["name"], "harness");
     assert!(server.fails("scene_switch", json!({"scene":"9"})).contains("2 scenes"));
@@ -598,6 +636,101 @@ audio_gain track=2 gain_db=\"-6\"
     verify_clip_file(Path::new(short["saved"].as_str().expect("the clip path")), &short);
     let status = server.ok("studio_status", json!({}));
     assert_eq!(status["replay"]["retention_ms"], json!(5400000));
+
+    // -- Optical disc mastering & burn RPC --------------------------------------
+    let burners = server.ok("disc_mastering", json!({"action":"list_burners"}));
+    assert!(burners["burners"].is_array(), "list_burners returns burners array");
+    let rpc_iso = server.data.join("rpc-archive.iso");
+    let iso_res = server.ok(
+        "disc_mastering",
+        json!({
+            "action": "master_iso",
+            "sources": [{"source": server.data.join("audio.wav"), "disc_path": "Audio/track.wav"}],
+            "output": rpc_iso,
+            "volume_label": "RPC_ARCHIVE",
+            "filesystem": "iso9660_udf250",
+            "finalize_disc": true
+        }),
+    );
+    assert_eq!(iso_res["verified"], json!(true));
+    assert_eq!(iso_res["file_count"], json!(1));
+    let iso_bytes = fs::read(&rpc_iso).expect("RPC ISO written");
+    assert_eq!(&iso_bytes[16 * 2048 + 1..16 * 2048 + 6], b"CD001");
+    assert_eq!(&iso_bytes[18 * 2048 + 1..18 * 2048 + 6], b"BEA01");
+    assert_eq!(&iso_bytes[19 * 2048 + 1..19 * 2048 + 6], b"NSR03");
+    assert_eq!(&iso_bytes[20 * 2048 + 1..20 * 2048 + 6], b"TEA01");
+    let verify_res = server.ok("disc_mastering", json!({"action":"verify","path":rpc_iso}));
+    assert_eq!(verify_res["verified"], json!(true));
+    assert_eq!(verify_res["udf_nsr"], json!("NSR03"));
+    let rpc_joliet_iso = server.data.join("rpc-joliet.iso");
+    let j_res = server.ok(
+        "disc_mastering",
+        json!({
+            "action": "master_iso",
+            "sources": [{"source": server.data.join("audio.wav"), "disc_path": "My Long Folder/My Long File Name With Spaces.wav"}],
+            "output": rpc_joliet_iso,
+            "volume_label": "RPC_JOLIET",
+            "filesystem": "iso9660",
+            "finalize_disc": true
+        }),
+    );
+    assert_eq!(j_res["verified"], json!(true));
+    let j_verify = server.ok("disc_mastering", json!({"action":"verify","path":rpc_joliet_iso}));
+    assert_eq!(j_verify["verified"], json!(true));
+    assert_eq!(j_verify["has_joliet_svd"], json!(true));
+    assert_eq!(j_verify["joliet_file_count"], json!(1));
+    let rpc_cue = server.data.join("rpc-album.cue");
+    let cdda_res = server.ok(
+        "disc_mastering",
+        json!({
+            "action": "author_cdda",
+            "album_title": "RPC Session",
+            "album_performer": "Studio Ensemble",
+            "output": rpc_cue,
+            "tracks": [{"source": server.data.join("audio.wav"), "title": "Opening", "performer": "Ensemble"}]
+        }),
+    );
+    assert_eq!(cdda_res["verified"], json!(true));
+    assert!(Path::new(cdda_res["bin_path"].as_str().unwrap()).is_file());
+    let rpc_mp3_iso = server.data.join("rpc-mp3-cd.iso");
+    let mp3_res = server.ok(
+        "disc_mastering",
+        json!({
+            "action": "author_mp3_cd",
+            "album_title": "RPC MP3 Disc",
+            "album_performer": "Studio Ensemble",
+            "volume_label": "RPC_MP3_CD",
+            "mp3_bitrate_kbps": 192,
+            "output": rpc_mp3_iso,
+            "tracks": [{"source": server.data.join("audio.wav"), "title": "Track One", "performer": "Ensemble"}]
+        }),
+    );
+    assert_eq!(mp3_res["verified"], json!(true));
+    assert_eq!(mp3_res["track_count"], json!(1));
+    assert_eq!(mp3_res["bitrate_kbps"], json!(192));
+    assert_eq!(mp3_res["playlist_written"], json!(true));
+    assert_eq!(
+        server.ok("disc_mastering", json!({"action":"verify","path":rpc_mp3_iso}))["verified"],
+        json!(true)
+    );
+    assert!(server
+        .fails(
+            "disc_mastering",
+            json!({"action":"burn_audio_cd","image":rpc_cue,"device":"/dev/nonexistent-optical-unit"})
+        )
+        .contains("does not exist"));
+    assert!(server
+        .fails(
+            "disc_mastering",
+            json!({"action":"burn_disc","image":rpc_iso,"device":"/dev/nonexistent-optical-unit"})
+        )
+        .contains("does not exist"));
+    assert!(server
+        .fails(
+            "disc_mastering",
+            json!({"action":"verify","path":server.data.join("audio.wav")})
+        )
+        .contains("Unsupported"));
 
     // -- The export ---------------------------------------------------------------
     let export = server.ok("studio_export", json!({}));

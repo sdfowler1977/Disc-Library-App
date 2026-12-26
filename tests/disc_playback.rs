@@ -69,8 +69,12 @@ fn filtered_readback(source: &Path, output: &Path) -> Vec<u8> {
 fn command_and_serve_play_disc_with_explicit_subtitle_selection() {
     let root = workspace();
     disc(&root);
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
     let plain = root.join("plain.mp4");
-    let command = Command::new(binary()).arg("--dvd-nav")
+    let command = Command::new(binary())
+        .env("DISC_LIBRARY_DATA", &data)
+        .arg("--dvd-nav")
         .arg(json!({"action":"play","source":root,"output":plain,"title":1}).to_string()).output().unwrap();
     assert!(command.status.success(), "DVD command: {}", String::from_utf8_lossy(&command.stderr));
     let result: Value = serde_json::from_slice(&command.stdout).unwrap();
@@ -78,16 +82,35 @@ fn command_and_serve_play_disc_with_explicit_subtitle_selection() {
     probe(&plain);
     let plain_frames = filtered_readback(&plain, &root.join("plain-readback.mp4"));
 
-    let data = root.join("data");
-    fs::create_dir_all(&data).unwrap();
     fs::write(data.join("settings"), "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n").unwrap();
+    struct ServerGuard {
+        child: std::process::Child,
+        stderr_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
+    }
+    impl Drop for ServerGuard {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            if let Some(drain) = self.stderr_drain.take() {
+                let _ = drain.join();
+            }
+        }
+    }
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    let mut server = Command::new(binary()).arg("--serve").arg(port.to_string())
+    let mut child = Command::new(binary()).arg("--serve").arg(port.to_string())
         .env("DISC_LIBRARY_DATA", &data).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let stderr_drain = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut drained = Vec::new();
+            let _ = pipe.read_to_end(&mut drained);
+            drained
+        })
+    });
+    let mut server = ServerGuard { child, stderr_drain };
     let mut address = String::new();
-    BufReader::new(server.stdout.take().unwrap()).read_line(&mut address).unwrap();
+    BufReader::new(server.child.stdout.take().unwrap()).read_line(&mut address).unwrap();
     assert!(address.starts_with("http://127.0.0.1:"));
-    let key = fs::read_to_string(data.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(data.join("server.key")).unwrap();
     let subtitle = root.join("subtitle.mp4");
     let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
         "name":"dvd_nav","arguments":{"action":"play","source":root,"output":subtitle,"title":1,"subtitle":0}}}).to_string();
@@ -104,6 +127,5 @@ fn command_and_serve_play_disc_with_explicit_subtitle_selection() {
     assert_ne!(fs::read(&plain).unwrap(), fs::read(&subtitle).unwrap());
     let subtitle_frames = filtered_readback(&subtitle, &root.join("subtitle-readback.mp4"));
     assert_ne!(plain_frames, subtitle_frames, "decoded subtitle frames must differ from default-off playback");
-    let _ = server.kill();
-    let _ = server.wait();
+    drop(server);
 }

@@ -1,0 +1,23 @@
+[Unit]
+Description=Disc Library Pure-Rust AI VSR & MCP Offload Worker
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Disc-Library
+EnvironmentFile=-%h/Disc-Library/worker.env
+ExecStart=%h/Disc-Library/engine/disc-node
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=%h/Disc-Library/state
+# Uncapped CPU & RAM so dual-RTX 3090/4090/5090 & NVIDIA DGX Spark offload nodes
+# use the user's configured DISC_MEMORY_BUDGET_MODE (standard | performance | yolo).
+Environment=DISC_MEMORY_BUDGET_MODE=performance
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+[Install]
+WantedBy=default.target

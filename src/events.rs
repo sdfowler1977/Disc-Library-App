@@ -1,9 +1,23 @@
 pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) -> R<()> {
     crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
         .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-    let win = start(snapshot.is_some());
+    crate::dazzle_studio_shell::validate_shipped_studio_shell()
+        .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
+    crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
+        .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
+    crate::dazzle_monitor_picker::validate_shipped_declaration()
+        .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
+    crate::dazzle_scaling_widgets::validate_shipped_scaling_declarations()
+        .map_err(|e| format!("the shipped display scale widget declarations drifted: {e}"))?;
+    let startup_target = crate::engine_cli::gui_layout_target()?;
+    let win = start_scaled(
+        snapshot.is_some(),
+        startup_target.physical_width,
+        startup_target.physical_height,
+        startup_target.physical_margin,
+    );
     let mut a = App::try_new(win)?;
-    let mut c = Canvas::new(1200, 750);
+    let mut c = a.create_canvas();
     if let Some(p) = snapshot {
         a.drives = drives();
         if screen == "advanced-main" {
@@ -30,7 +44,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             a.page = Page::Connections;
             a.adv_open = true;
             // Hover over the "Planner runner" row (first row of the Connections Advanced panel).
-            let top = (750 - 636) / 2;
+            let top = (750 - App::connections_advanced_height()) / 2;
             a.hover = (300, top + 66 + 20);
         } else if screen == "advanced-library" {
             let settings = Shelves::load(std::path::Path::new(&a.cfg.dest));
@@ -49,8 +63,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             a.page=Page::Quality
         }else if screen == "connections" {
             a.page = Page::Connections
-        } else if screen == "settings" {
-            a.page = Page::Settings
+        } else if screen == "settings" || screen.starts_with("settings-") {
+            a.page = Page::Settings;
+            a.settings_tab = match screen {
+                "settings-broadcast" => 1,
+                "settings-audio" => 2,
+                "settings-nle" => 3,
+                "settings-disc" => 4,
+                "settings-json" => 5,
+                _ => 0,
+            };
         } else if screen == "operations" || screen.starts_with("operations-") {
             a.page = Page::Operations;
             if let Some(operation) = screen.strip_prefix("operations-") {
@@ -60,11 +82,28 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     a.operation.choices_page = index / 4;
                 }
             }
-        } else if screen == "capture" || matches!(screen, "capture-professional" | "capture-advanced") {
+        } else if screen == "capture"
+            || matches!(
+                screen,
+                "capture-professional" | "capture-advanced" | "studio" | "pro-studio" | "studio-edit" | "studio-macros"
+            )
+        {
             a.page = Page::Capture;
             a.cap_sources = crate::capture::list_sources();
-            if matches!(screen, "capture-professional" | "capture-advanced") {
+            if screen != "capture" {
                 a.edit.extra.capture_mode = "professional".into();
+                a.studio_settings.set_mode(crate::settings_registry::Mode::Professional);
+                if screen == "studio-edit" {
+                    let _ = a.studio_settings.set_user(
+                        "pro.layout",
+                        crate::settings_registry::SettingValue::Text("edit_color".into()),
+                    );
+                } else if screen == "studio-macros" {
+                    let _ = a.studio_settings.set_user(
+                        "pro.layout",
+                        crate::settings_registry::SettingValue::Text("macros".into()),
+                    );
+                }
             }
         } else if let Some(j) = a.jobs.first() {
             a.selected = j.id.clone();
@@ -115,6 +154,8 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         c.save_snapshot(p, screen);
         return Ok(());
     }
+    disc_os_ffi::fs::install_shutdown_handler();
+    crate::output_projector::restore_saved_layouts();
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || loop {
         if tx.send(drives()).is_err() {
@@ -125,6 +166,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     let mut initial_scan=true;
     let mut dirty = true;
     let mut down = None;
+    let mut down_pt = (-1i32, -1i32);
     let mut msg = Msg::default();
     let mut last = Instant::now();
     loop {
@@ -144,15 +186,70 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     }
                     cursor(ix.is_some());
                     if msg.id == 0x201 {
-                        down = ix.and_then(|i| a.hits.get(i)).map(|h| h.action.clone())
+                        down = ix.and_then(|i| a.hits.get(i)).map(|h| h.action.clone());
+                        down_pt = a.hover;
                     }
                     if msg.id == 0x202 {
-                        if let Some(i) = ix {
+                        if down.as_deref() == Some("cap_overlay_preview")
+                            && ((a.hover.0 - down_pt.0).abs() >= 4
+                                || (a.hover.1 - down_pt.1).abs() >= 4)
+                        {
+                            if a.drag_cap_overlay_preview(down_pt, a.hover) {
+                                dirty = true;
+                            }
+                        } else if let Some(i) = ix {
                             if down.as_ref() == Some(&a.hits[i].action) {
                                 hit = Some(i)
                             }
                         }
                         down = None
+                    }
+                }
+                0x020A => {
+                    // Mouse wheel scroll (Windows WM_MOUSEWHEEL & Linux X11 Button4/Button5).
+                    let delta = ((msg.wp >> 16) as u16) as i16;
+                    let scroll_down = delta < 0;
+                    if a.pb_open {
+                        if scroll_down {
+                            a.pb_scroll = a.pb_scroll.saturating_add(1);
+                        } else {
+                            a.pb_scroll = a.pb_scroll.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.hk_open {
+                        if scroll_down {
+                            a.hk_scroll = a.hk_scroll.saturating_add(1);
+                        } else {
+                            a.hk_scroll = a.hk_scroll.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.page == Page::Settings && a.settings_tab > 0 {
+                        if scroll_down {
+                            a.settings_page = a.settings_page.saturating_add(1);
+                        } else {
+                            a.settings_page = a.settings_page.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.page == Page::Main {
+                        if scroll_down {
+                            a.offset = a.offset.saturating_add(1);
+                        } else {
+                            a.offset = a.offset.saturating_sub(1);
+                        }
+                        dirty = true;
+                    } else if a.page == Page::Capture {
+                        if a.hover.0 < 380 {
+                            if scroll_down {
+                                a.pro_scene_page = a.pro_scene_page.saturating_add(1);
+                            } else {
+                                a.pro_scene_page = a.pro_scene_page.saturating_sub(1);
+                            }
+                        } else if scroll_down {
+                            a.pro_mixer_page = a.pro_mixer_page.saturating_add(1);
+                        } else {
+                            a.pro_mixer_page = a.pro_mixer_page.saturating_sub(1);
+                        }
+                        dirty = true;
                     }
                 }
                 0x0312 => {
@@ -179,34 +276,44 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         dirty = true;
                     } else if msg.id == 0x100 {
                         dirty = true;
-                        match msg.wp {
-                            27 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
-                                a.accelerator_editing = None;
-                                a.all = false;
-                            }
-                            27 => a.close(),
-                            13 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
-                                if let Err(error) = a.commit_accelerator_edit() { a.status = error; }
-                            }
-                            9 => {
-                                let len = a.hits.len().max(1);
-                                a.focus = if get_key_state(16) < 0 {
-                                    a.focus.min(len).checked_sub(1).unwrap_or(len - 1)
-                                } else {
-                                    a.focus.wrapping_add(1) % len
+                        let shift = get_key_state(16) < 0;
+                        if !a.handle_capture_key(msg.wp, ctrl, shift) {
+                            match msg.wp {
+                                27 if a.page == Page::Settings && a.settings_editing.is_some() => {
+                                    a.settings_editing = None;
+                                    a.all = false;
                                 }
-                            }
-                            13 | 32 if a.focus < a.hits.len() => {
-                                hit = Some(a.focus);
-                            }
-                            65 if ctrl => a.all = true,
-                            86 if ctrl => a.input(&clip(win, None)),
-                            13 if a.page == Page::Details => {
-                                if let Some(i) = a.hits.iter().position(|h| h.action == "retry") {
-                                    hit = Some(i)
+                                27 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
+                                    a.accelerator_editing = None;
+                                    a.all = false;
                                 }
+                                27 => a.close(),
+                                13 if a.page == Page::Settings && a.settings_editing.is_some() => {
+                                    if let Err(error) = a.commit_studio_json_edit() { a.status = error; }
+                                }
+                                13 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
+                                    if let Err(error) = a.commit_accelerator_edit() { a.status = error; }
+                                }
+                                9 => {
+                                    let len = a.hits.len().max(1);
+                                    a.focus = if shift {
+                                        a.focus.min(len).checked_sub(1).unwrap_or(len - 1)
+                                    } else {
+                                        a.focus.wrapping_add(1) % len
+                                    }
+                                }
+                                13 | 32 if a.focus < a.hits.len() => {
+                                    hit = Some(a.focus);
+                                }
+                                65 if ctrl => a.all = true,
+                                86 if ctrl => a.input(&clip(win, None)),
+                                13 if a.page == Page::Details => {
+                                    if let Some(i) = a.hits.iter().position(|h| h.action == "retry") {
+                                        hit = Some(i)
+                                    }
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -229,13 +336,28 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         a.status = e;
                         if matches!(a.page,Page::Library|Page::Batch) {
                             a.lib.note=a.status.clone()
-                        } else if !matches!(a.page, Page::Main | Page::Settings | Page::Capture) {
+                        } else if a.page == Page::Operations {
+                            a.operation.preview = None;
+                            a.operation.last_response = None;
+                            a.operation.menu_frame = None;
+                            a.operation.job_page = 0;
+                            a.operation.result = format!("Error: {}", a.status);
+                        } else if !matches!(
+                            a.page,
+                            Page::Main | Page::Settings | Page::Capture | Page::Restore
+                        ) {
                             a.page = Page::Main
                         }
                     }
                     dirty = true
                 }
             }
+        }
+        if disc_os_ffi::fs::shutdown_requested() {
+            for j in &a.jobs {
+                j.stop.store(true, Ordering::Relaxed);
+            }
+            break;
         }
         if QUIT.swap(false, Ordering::Relaxed) {
             if !a.jobs.iter().any(|j|j.active() && !j.external)||confirm(win,"Stop jobs started here and close Disc Library? Background workers will continue."){
@@ -299,8 +421,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         if dirty || last.elapsed().as_secs() >= 3 {
             let r = get_client_rect(win);
             if r.r > 16 && r.b > 16 {
-                if c.w != r.r || c.h != r.b {
-                    c = Canvas::new(r.r, r.b)
+                let target = a.layout_target();
+                let desired_scale = target.effective_scale_for_client(r.r as u32, r.b as u32);
+                if c.w != r.r || c.h != r.b || (c.scale - desired_scale).abs() > 1e-4 {
+                    c = Canvas::new_scaled(r.r, r.b, desired_scale);
                 }
                 a.draw(&mut c);
                 c.show(win)
@@ -313,6 +437,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         } else {
             16
         }));
+    }
+    if crate::output_projector::has_session_activity() {
+        crate::output_projector::save_layouts_on_exit();
+        crate::output_projector::close_all_native_windows_on_exit();
     }
     Ok(())
 }

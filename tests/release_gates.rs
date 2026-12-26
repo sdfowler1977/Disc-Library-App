@@ -1095,9 +1095,10 @@ fn release_gate_capture_settings_carry_no_cap() {
             );
         } else {
             // The only acceptable failure is the capture backend's own
-            // platform error on a machine without the Windows capture stack.
+            // platform error when running headless without an X11 display or
+            // Windows DXGI capture stack.
             assert!(
-                text.contains("requires Windows"),
+                text.contains("requires Windows") || text.contains("No X11 display is available"),
                 "the uncapped settings failed somewhere other than the \
                  capture backend: {text}"
             );
@@ -1144,7 +1145,9 @@ fn release_gate_capture_settings_carry_no_cap() {
         );
         assert!(
             !rejected.status.success()
-                && rejected_text.contains("--capture-container must be mp4"),
+                && rejected_text.contains(
+                    "--capture-container must be one of hybrid_mp4, mp4, mkv, mov, ts, flv or fmp4"
+                ),
             "the command line must reject WMV before dispatch: {rejected_text}"
         );
     }

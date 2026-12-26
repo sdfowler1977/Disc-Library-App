@@ -1,12 +1,20 @@
 //! The mode-aware settings registry: the layers, the bounds, the proposals,
 //! the audit and the saved document.
 
+pub use disc_library::audio_track_splitter;
+
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
 
+#[path = "../src/projector_limits.rs"]
+mod projector_limits;
+#[path = "../src/disc_filesystem.rs"]
+mod disc_filesystem;
+
 use serde_json::{json, Value};
 use settings_registry::{
-    built_in_descriptors, cli_dispatch, rpc_dispatch, AuditFinding, CliOutcome, Mode, Origin,
+    built_in_descriptors, cli_dispatch, discover_compute_devices, is_valid_compute_device_id,
+    rpc_dispatch, validate_compute_device, AuditFinding, CliOutcome, ComputeDevice, Mode, Origin,
     Rule, SettingDescriptor, SettingValue, SettingsRegistry, Unit, UpperBound, ValueType,
     ASSISTANT_KEY, MODE_KEY,
 };
@@ -75,6 +83,45 @@ fn the_layers_are_walked_from_the_highest_to_the_lowest() {
     assert_eq!(
         registry.get_with_origin(LAYER_KEY).unwrap().1,
         Origin::CliOrServeSession
+    );
+
+    // Each layer holds its own value and reads on its own: the built-in
+    // default reads through the descriptor, and a layer that holds nothing
+    // reads as None.
+    assert_eq!(
+        registry.layer_value(Origin::BuiltInDefault, LAYER_KEY),
+        Some(SettingValue::Int(12))
+    );
+    assert_eq!(
+        registry.layer_value(Origin::Profile, LAYER_KEY),
+        Some(SettingValue::Int(20))
+    );
+    assert_eq!(
+        registry.layer_value(Origin::ModePreset, LAYER_KEY),
+        Some(SettingValue::Int(30))
+    );
+    assert_eq!(
+        registry.layer_value(Origin::DeterministicRecommendation, LAYER_KEY),
+        Some(SettingValue::Int(40))
+    );
+    assert_eq!(registry.layer_value(Origin::AiProposal, LAYER_KEY), None);
+    assert_eq!(
+        registry.layer_value(Origin::UserOverride, LAYER_KEY),
+        Some(SettingValue::Int(50))
+    );
+    assert_eq!(
+        registry.layer_value(Origin::CliOrServeSession, LAYER_KEY),
+        Some(SettingValue::Int(60))
+    );
+
+    // A key that no layer holds reads as None at every layer.
+    assert_eq!(
+        registry.layer_value(Origin::BuiltInDefault, "cap.no.such.key"),
+        None
+    );
+    assert_eq!(
+        registry.layer_value(Origin::CliOrServeSession, "cap.no.such.key"),
+        None
     );
 
     // The order of the origins is the order of the layers.
@@ -755,4 +802,714 @@ fn the_request_surface_describes_gets_and_sets() {
     let parsed: Value = serde_json::from_str(&answered).unwrap();
     assert_eq!(parsed["ok"], json!(true));
     assert!(parsed["result"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn encode_device_is_uncapped_and_validated_against_dynamic_discovery() {
+    let descriptor = SettingsRegistry::new()
+        .descriptor("enc.device")
+        .cloned()
+        .expect("enc.device descriptor");
+    assert_eq!(descriptor.default, SettingValue::Text("cpu".to_owned()));
+    assert_eq!(descriptor.rule, Rule::ComputeDevice);
+    assert_eq!(descriptor.upper_bound, UpperBound::Unbounded);
+
+    // Live OS discovery always exposes at least the CPU baseline.
+    let live = discover_compute_devices();
+    assert!(live.iter().any(|d| d.id == "cpu" && d.available));
+
+    // Syntax helper allows uncapped CUDA indices, NPU, DirectML, Vulkan, DSP, CPU, and auto,
+    // while rejecting malformed or bare class tokens.
+    for valid in [
+        "cpu",
+        "auto",
+        "dsp",
+        "npu:0000000000012c88",
+        "gpu:0000000000012c87",
+        "directml:0",
+        "dml:1",
+        "vulkan:0",
+        "cuda:0",
+        "cuda:1",
+        "cuda:2",
+        "cuda:16",
+    ] {
+        assert!(is_valid_compute_device_id(valid), "expected valid syntax: {valid}");
+    }
+    for invalid in ["", "bogus", "gpu", "npu", "npu:", "gpu:", "cuda:", "cuda:abc", "cuda:-1", "opencl:0"] {
+        assert!(!is_valid_compute_device_id(invalid), "expected invalid syntax: {invalid}");
+    }
+
+    // Dynamic inventory with NPU, non-CUDA GPUs (DirectML + Vulkan), uncapped CUDA (>1),
+    // DSP, CPU, and an unavailable/offline NPU.
+    let inventory = vec![
+        ComputeDevice {
+            id: "cpu".to_owned(),
+            name: "CPU".to_owned(),
+            backend: "cpu".to_owned(),
+            available: true,
+        },
+        ComputeDevice {
+            id: "npu:0000000000012c88".to_owned(),
+            name: "Neural Processing Unit".to_owned(),
+            backend: "npu".to_owned(),
+            available: true,
+        },
+        ComputeDevice {
+            id: "gpu:0000000000012c87".to_owned(),
+            name: "DirectML GPU".to_owned(),
+            backend: "gpu".to_owned(),
+            available: true,
+        },
+        ComputeDevice {
+            id: "vulkan:0".to_owned(),
+            name: "Vulkan GPU".to_owned(),
+            backend: "vulkan".to_owned(),
+            available: true,
+        },
+        ComputeDevice {
+            id: "directml:0".to_owned(),
+            name: "DirectML Adapter 0".to_owned(),
+            backend: "directml".to_owned(),
+            available: true,
+        },
+        ComputeDevice {
+            id: "cuda:2".to_owned(),
+            name: "Compute GPU 2".to_owned(),
+            backend: "cuda".to_owned(),
+            available: true,
+        },
+        ComputeDevice {
+            id: "dsp".to_owned(),
+            name: "Signal processor".to_owned(),
+            backend: "dsp".to_owned(),
+            available: true,
+        },
+        ComputeDevice {
+            id: "npu:offline".to_owned(),
+            name: "Offline NPU".to_owned(),
+            backend: "npu".to_owned(),
+            available: false,
+        },
+    ];
+
+    for accepted in [
+        "cpu",
+        "auto",
+        "npu:0000000000012c88",
+        "gpu:0000000000012c87",
+        "vulkan:0",
+        "directml:0",
+        "cuda:2",
+        "dsp",
+    ] {
+        assert!(
+            validate_compute_device(accepted, &inventory).is_ok(),
+            "discovered device {accepted} must be accepted"
+        );
+    }
+    for rejected in [
+        "npu:offline",
+        "npu:absent",
+        "gpu:absent",
+        "vulkan:9",
+        "directml:9",
+        "cuda:0",
+        "cuda:99",
+        "bogus",
+        "gpu",
+        "",
+    ] {
+        assert!(
+            validate_compute_device(rejected, &inventory).is_err(),
+            "unavailable or unknown device {rejected:?} must be rejected"
+        );
+    }
+
+    let mut registry = SettingsRegistry::new().with_compute_devices(inventory.clone());
+    assert_eq!(registry.compute_devices(), inventory);
+
+    // Registry direct set, CLI dispatch, and RPC dispatch all accept discovered NPU,
+    // non-CUDA GPUs, and uncapped CUDA devices.
+    registry
+        .set_user(
+            "enc.device",
+            SettingValue::Text("npu:0000000000012c88".to_owned()),
+        )
+        .unwrap();
+    assert_eq!(
+        registry.get_text("enc.device").unwrap(),
+        "npu:0000000000012c88"
+    );
+
+    // Round-trip through JSON with the discovered inventory preserves the uncapped NPU id.
+    let saved = registry.to_json();
+    let reloaded =
+        SettingsRegistry::from_json_value_with_devices(&saved, Some(inventory.clone())).unwrap();
+    assert_eq!(
+        reloaded.get_text("enc.device").unwrap(),
+        "npu:0000000000012c88"
+    );
+
+    // CLI dispatch accepts a non-CUDA GPU (vulkan:0) and uncapped cuda:2, and rejects unavailable ids.
+    match cli_dispatch(
+        &[
+            "--settings-set".to_owned(),
+            "enc.device=vulkan:0".to_owned(),
+        ],
+        &mut registry,
+    ) {
+        CliOutcome::Set(row) => assert_eq!(row.value, SettingValue::Text("vulkan:0".to_owned())),
+        other => panic!("expected vulkan:0 accepted via cli_dispatch, got {other:?}"),
+    }
+    match cli_dispatch(
+        &["--settings-set".to_owned(), "enc.device=cuda:2".to_owned()],
+        &mut registry,
+    ) {
+        CliOutcome::Set(row) => assert_eq!(row.value, SettingValue::Text("cuda:2".to_owned())),
+        other => panic!("expected cuda:2 accepted via cli_dispatch, got {other:?}"),
+    }
+    match cli_dispatch(
+        &[
+            "--settings-set".to_owned(),
+            "enc.device=npu:offline".to_owned(),
+        ],
+        &mut registry,
+    ) {
+        CliOutcome::Failed(reason) => assert!(reason.contains("unavailable"), "{reason}"),
+        other => panic!("expected npu:offline rejected via cli_dispatch, got {other:?}"),
+    }
+    assert_eq!(registry.get_text("enc.device").unwrap(), "cuda:2");
+
+    // RPC dispatch writes Origin::UserOverride; verify on a registry without a
+    // higher-precedence CLI session override shadowing the user layer.
+    let mut rpc_registry = SettingsRegistry::new().with_compute_devices(inventory.clone());
+    let ok_dml: Value = serde_json::from_str(&rpc_dispatch(
+        &mut rpc_registry,
+        r#"{"method": "settings.set", "key": "enc.device", "value": "directml:0"}"#,
+    ))
+    .unwrap();
+    assert_eq!(ok_dml["ok"], json!(true), "{ok_dml}");
+    assert_eq!(ok_dml["result"]["value"], json!("directml:0"));
+
+    let ok_npu: Value = serde_json::from_str(&rpc_dispatch(
+        &mut rpc_registry,
+        r#"{"method": "settings.set", "key": "enc.device", "value": "npu:0000000000012c88"}"#,
+    ))
+    .unwrap();
+    assert_eq!(ok_npu["ok"], json!(true), "{ok_npu}");
+    assert_eq!(ok_npu["result"]["value"], json!("npu:0000000000012c88"));
+
+    let rejected_rpc: Value = serde_json::from_str(&rpc_dispatch(
+        &mut rpc_registry,
+        r#"{"method": "settings.set", "key": "enc.device", "value": "npu:missing"}"#,
+    ))
+    .unwrap();
+    assert_eq!(rejected_rpc["ok"], json!(false), "{rejected_rpc}");
+    assert!(
+        rejected_rpc["error"]
+            .as_str()
+            .unwrap()
+            .contains("unavailable"),
+        "{rejected_rpc}"
+    );
+    assert_eq!(
+        rpc_registry.get_text("enc.device").unwrap(),
+        "npu:0000000000012c88"
+    );
+    rpc_registry.clear_compute_devices();
+    assert_eq!(
+        rpc_registry.get_text("enc.device").unwrap(),
+        "npu:0000000000012c88"
+    );
+    assert!(rpc_registry
+        .set_user(
+            "enc.device",
+            SettingValue::Text("npu:definitely-unavailable-device".to_owned())
+        )
+        .is_err());
+
+    // Live default registry (without injected devices) accepts cpu and auto and rejects
+    // unavailable explicit device ids against real OS discovery.
+    let mut live_reg = SettingsRegistry::new();
+    live_reg
+        .set_user("enc.device", SettingValue::Text("auto".to_owned()))
+        .unwrap();
+    assert_eq!(live_reg.get_text("enc.device").unwrap(), "auto");
+    assert!(live_reg
+        .set_user(
+            "enc.device",
+            SettingValue::Text("npu:definitely-unavailable-device".to_owned())
+        )
+        .is_err());
+    assert!(live_reg
+        .set_user(
+            "enc.device",
+            SettingValue::Text("vulkan:definitely-unavailable".to_owned())
+        )
+        .is_err());
+    assert!(live_reg
+        .set_user("enc.device", SettingValue::Text("cuda:999".to_owned()))
+        .is_err());
+    assert_eq!(live_reg.get_text("enc.device").unwrap(), "auto");
+}
+
+#[test]
+fn clear_layer_removes_precedence_override_and_cli_rejects_extra_args() {
+    let mut registry = SettingsRegistry::new();
+    registry
+        .set_profile("capture.source", SettingValue::Text("monitor:HDMI-0".into()))
+        .unwrap();
+    registry
+        .set_user("capture.source", SettingValue::Text("monitor:DP-1".into()))
+        .unwrap();
+    assert_eq!(registry.get_text("capture.source").unwrap(), "monitor:DP-1");
+    registry.clear_layer(Origin::UserOverride, "capture.source");
+    assert_eq!(registry.get_text("capture.source").unwrap(), "monitor:HDMI-0");
+    registry.clear_layer(Origin::Profile, "capture.source");
+    assert_eq!(registry.get_text("capture.source").unwrap(), "auto");
+
+    let args: Vec<String> = vec![
+        "--settings-get".into(),
+        "capture.source".into(),
+        "--bogus".into(),
+    ];
+    match cli_dispatch(&args, &mut registry) {
+        CliOutcome::Failed(msg) => assert!(msg.contains("--bogus"), "unexpected: {msg}"),
+        other => panic!("expected Failed on extra CLI arg, got {other:?}"),
+    }
+}
+
+#[test]
+fn memory_budget_yolo_persists_reloads_and_strictly_rejects_invalid_inputs() {
+    let mut registry = SettingsRegistry::new();
+    assert_eq!(registry.get_text("memory_budget.mode").unwrap(), "standard");
+
+    // Persist and reload "yolo" through JSON document and disk file.
+    registry
+        .set_user("memory_budget.mode", SettingValue::Text("yolo".to_owned()))
+        .unwrap();
+    assert_eq!(registry.get_text("memory_budget.mode").unwrap(), "yolo");
+    let doc = registry.to_json_string();
+    let reloaded = SettingsRegistry::from_json(&doc).unwrap();
+    assert_eq!(reloaded.get_text("memory_budget.mode").unwrap(), "yolo");
+    assert_eq!(
+        reloaded.get_with_origin("memory_budget.mode").unwrap().1,
+        Origin::UserOverride
+    );
+
+    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("settings-registry-yolo-test");
+    let path = folder.join("studio.json");
+    registry.save_file(&path).unwrap();
+    let disk_reloaded = SettingsRegistry::load_file(&path).unwrap();
+    assert_eq!(disk_reloaded.get_text("memory_budget.mode").unwrap(), "yolo");
+    let _ = std::fs::remove_dir_all(&folder);
+
+    // Reject unknown modes via set_user, from_json, and rpc_dispatch.
+    for bad_mode in ["turbo", "warp", "max", "", "YOLO"] {
+        assert!(
+            registry
+                .set_user("memory_budget.mode", SettingValue::Text(bad_mode.to_owned()))
+                .is_err(),
+            "unknown mode {bad_mode:?} must be refused"
+        );
+        let bad_doc = json!({"overrides": {"memory_budget.mode": bad_mode}}).to_string();
+        assert!(
+            SettingsRegistry::from_json(&bad_doc).is_err(),
+            "from_json must refuse unknown mode {bad_mode:?}"
+        );
+    }
+
+    // Reject wrong JSON types for memory_budget.mode and memory_budget.ceiling_bytes.
+    for bad_json in [
+        r#"{"overrides": {"memory_budget.mode": 123}}"#,
+        r#"{"overrides": {"memory_budget.mode": true}}"#,
+        r#"{"overrides": {"memory_budget.mode": null}}"#,
+        r#"{"overrides": {"memory_budget.mode": ["yolo"]}}"#,
+        r#"{"overrides": {"memory_budget.mode": {"mode": "yolo"}}}"#,
+        r#"{"overrides": {"memory_budget.ceiling_bytes": "1024"}}"#,
+        r#"{"overrides": {"memory_budget.ceiling_bytes": true}}"#,
+        r#"{"overrides": {"memory_budget.ceiling_bytes": 1.5}}"#,
+    ] {
+        assert!(
+            SettingsRegistry::from_json(bad_json).is_err(),
+            "wrong JSON type must be refused: {bad_json}"
+        );
+    }
+
+    // Reject unknown top-level fields and unknown override keys in from_json.
+    for unknown_field_doc in [
+        r#"{"bogus_top_level": true, "overrides": {"memory_budget.mode": "yolo"}}"#,
+        r#"{"extra": 1}"#,
+        r#"{"overrides": {"memory_budget.unknown_key": "yolo"}}"#,
+    ] {
+        assert!(
+            SettingsRegistry::from_json(unknown_field_doc).is_err(),
+            "unknown field must be refused: {unknown_field_doc}"
+        );
+    }
+
+    // Dotted settings.set / settings.get over rpc_dispatch: accept yolo, reject invalid types & unknown fields.
+    let mut rpc_reg = SettingsRegistry::new();
+    let set_yolo: Value = serde_json::from_str(&rpc_dispatch(
+        &mut rpc_reg,
+        r#"{"method": "settings.set", "key": "memory_budget.mode", "value": "yolo"}"#,
+    ))
+    .unwrap();
+    assert_eq!(set_yolo["ok"], json!(true));
+    assert_eq!(set_yolo["result"]["value"], json!("yolo"));
+
+    let get_yolo: Value = serde_json::from_str(&rpc_dispatch(
+        &mut rpc_reg,
+        r#"{"method": "settings.get", "key": "memory_budget.mode"}"#,
+    ))
+    .unwrap();
+    assert_eq!(get_yolo["ok"], json!(true));
+    assert_eq!(get_yolo["result"]["value"], json!("yolo"));
+
+    for bad_rpc in [
+        r#"{"method": "settings.set", "key": "memory_budget.mode", "value": "turbo"}"#,
+        r#"{"method": "settings.set", "key": "memory_budget.mode", "value": 42}"#,
+        r#"{"method": "settings.set", "key": "memory_budget.mode", "value": true}"#,
+        r#"{"method": "settings.set", "key": "memory_budget.mode", "value": "yolo", "extra": 1}"#,
+        r#"{"method": "settings.get", "key": "memory_budget.mode", "extra": 1}"#,
+        r#"{"method": "settings.describe", "extra": 1}"#,
+    ] {
+        let resp: Value = serde_json::from_str(&rpc_dispatch(&mut rpc_reg, bad_rpc)).unwrap();
+        assert_eq!(resp["ok"], json!(false), "must refuse invalid RPC: {bad_rpc}");
+    }
+    // State remained intact ("yolo") after all rejected attempts.
+    assert_eq!(rpc_reg.get_text("memory_budget.mode").unwrap(), "yolo");
+}
+
+#[test]
+fn output_projector_settings_bounds_match_projector_limits() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(projector_limits::MAX_PICTURE_EDGE, 16_384);
+    assert_eq!(projector_limits::MAX_BADGE_LEN, 64);
+    assert!(reg
+        .set_user(
+            "output_projector.default_window_width",
+            SettingValue::Int(projector_limits::MAX_PICTURE_EDGE)
+        )
+        .is_ok());
+    assert!(reg
+        .set_user(
+            "output_projector.default_window_width",
+            SettingValue::Int(projector_limits::MAX_PICTURE_EDGE + 1)
+        )
+        .is_err());
+    assert!(reg
+        .set_user(
+            "output_projector.default_window_height",
+            SettingValue::Int(0)
+        )
+        .is_err());
+}
+
+#[test]
+fn audio_track_splitter_saved_default_fields_match_registry_and_defaults() {
+    use std::collections::BTreeSet;
+
+    let allowlist: BTreeSet<&str> = audio_track_splitter::SAVED_DEFAULT_FIELDS
+        .iter()
+        .copied()
+        .collect();
+    let registry_fields: BTreeSet<&str> = built_in_descriptors()
+        .iter()
+        .filter_map(|d| d.key.strip_prefix("audio_track_splitter."))
+        .collect();
+    assert_eq!(
+        registry_fields, allowlist,
+        "audio_track_splitter.* registry keys must match SAVED_DEFAULT_FIELDS"
+    );
+
+    let (_, _, built_in_json) = settings_registry::OPERATIONS
+        .iter()
+        .find(|(key, _, _)| *key == "audio_track_splitter")
+        .expect("audio_track_splitter registered in OPERATIONS");
+    let built_in_map: serde_json::Map<String, Value> =
+        serde_json::from_str(built_in_json).expect("valid built-in defaults JSON");
+    audio_track_splitter::validate_defaults(&built_in_map)
+        .expect("built-in defaults pass validate_defaults");
+    let built_in_keys: BTreeSet<&str> = built_in_map.keys().map(String::as_str).collect();
+    assert_eq!(
+        built_in_keys, allowlist,
+        "built-in audio_track_splitter defaults keys must match SAVED_DEFAULT_FIELDS"
+    );
+}
+
+#[test]
+fn audio_track_splitter_dotted_settings_enforce_validate_defaults_and_format_choices() {
+    let mut registry = SettingsRegistry::new();
+
+    // Every OUTPUT_FORMAT_CHOICES value is accepted by OutputFormat::from_option and the registry.
+    for choice in audio_track_splitter::OUTPUT_FORMAT_CHOICES {
+        audio_track_splitter::stream::OutputFormat::from_option(choice)
+            .unwrap_or_else(|e| panic!("OUTPUT_FORMAT_CHOICES {choice:?} must parse: {e}"));
+        registry
+            .set_user(
+                "audio_track_splitter.output_format",
+                SettingValue::Text((*choice).to_owned()),
+            )
+            .unwrap_or_else(|e| panic!("registry must accept output_format={choice:?}: {e}"));
+    }
+
+    // Every unsupported container in audio_codecs::FORMAT_CHOICES is refused everywhere.
+    for bad_fmt in ["wave", "m4b", "ac3", "aif", "m4v", "mkv", "mka", "mov"] {
+        assert!(
+            audio_track_splitter::stream::OutputFormat::from_option(bad_fmt).is_err(),
+            "{bad_fmt} is unsupported by OutputFormat::from_option"
+        );
+        assert!(
+            registry
+                .set_user(
+                    "audio_track_splitter.output_format",
+                    SettingValue::Text(bad_fmt.to_owned()),
+                )
+                .is_err(),
+            "set_user must refuse unsupported output_format {bad_fmt:?}"
+        );
+        let doc = json!({"overrides": {"audio_track_splitter.output_format": bad_fmt}}).to_string();
+        assert!(
+            SettingsRegistry::from_json(&doc).is_err(),
+            "from_json must refuse unsupported output_format {bad_fmt:?}"
+        );
+    }
+
+    // Full -120..=0 dBFS range works for silence_threshold_db while EBU R128 SoundLevel stays -70..=0 dB.
+    registry
+        .set_user(
+            "audio_track_splitter.silence_threshold_db",
+            SettingValue::Float(-120.0),
+        )
+        .unwrap();
+    assert_eq!(
+        registry.get_float("audio_track_splitter.silence_threshold_db").unwrap(),
+        -120.0
+    );
+    assert!(
+        registry
+            .set_user("audio.target_lufs", SettingValue::Float(-70.1))
+            .is_err(),
+        "audio.target_lufs must keep EBU R128 -70 dB floor"
+    );
+
+    // Valid dotted values persist, audit cleanly, and round-trip through JSON.
+    registry
+        .set_user(
+            "audio_track_splitter.silence_threshold_db",
+            SettingValue::Float(-48.5),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "audio_track_splitter.min_silence_seconds",
+            SettingValue::Float(0.5),
+        )
+        .unwrap();
+    registry
+        .set_user("audio_track_splitter.padding_ms", SettingValue::Int(250))
+        .unwrap();
+    registry
+        .set_user(
+            "audio_track_splitter.output_format",
+            SettingValue::Text("flac".to_owned()),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "audio_track_splitter.name_template",
+            SettingValue::Text("{index:03} - {title}".to_owned()),
+        )
+        .unwrap();
+    assert!(registry.audit().is_empty(), "valid dotted values must audit cleanly");
+    let reloaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(reloaded.get_float("audio_track_splitter.silence_threshold_db").unwrap(), -48.5);
+    assert_eq!(reloaded.get_float("audio_track_splitter.min_silence_seconds").unwrap(), 0.5);
+    assert_eq!(reloaded.get_int("audio_track_splitter.padding_ms").unwrap(), 250);
+    assert_eq!(reloaded.get_text("audio_track_splitter.output_format").unwrap(), "flac");
+    assert_eq!(
+        reloaded.get_text("audio_track_splitter.name_template").unwrap(),
+        "{index:03} - {title}"
+    );
+
+    // Invalid dotted values are refused by set_user, from_json, cli_dispatch, and rpc_dispatch.
+    let invalid_cases: Vec<(&str, SettingValue, Value, &str)> = vec![
+        (
+            "audio_track_splitter.min_silence_seconds",
+            SettingValue::Float(50.0),
+            json!(50.0),
+            "50",
+        ),
+        (
+            "audio_track_splitter.min_silence_seconds",
+            SettingValue::Float(0.0),
+            json!(0.0),
+            "0",
+        ),
+        (
+            "audio_track_splitter.padding_ms",
+            SettingValue::Int(20_000),
+            json!(20_000),
+            "20000",
+        ),
+        (
+            "audio_track_splitter.padding_ms",
+            SettingValue::Int(-5),
+            json!(-5),
+            "-5",
+        ),
+        (
+            "audio_track_splitter.silence_threshold_db",
+            SettingValue::Float(-150.0),
+            json!(-150.0),
+            "-150",
+        ),
+        (
+            "audio_track_splitter.silence_threshold_db",
+            SettingValue::Float(1.0),
+            json!(1.0),
+            "1",
+        ),
+        (
+            "audio_track_splitter.output_format",
+            SettingValue::Text("mkv".to_owned()),
+            json!("mkv"),
+            "mkv",
+        ),
+        (
+            "audio_track_splitter.output_format",
+            SettingValue::Text("ac3".to_owned()),
+            json!("ac3"),
+            "ac3",
+        ),
+        (
+            "audio_track_splitter.name_template",
+            SettingValue::Text("{bad}".to_owned()),
+            json!("{bad}"),
+            "{bad}",
+        ),
+        (
+            "audio_track_splitter.name_template",
+            SettingValue::Text("{index".to_owned()),
+            json!("{index"),
+            "{index",
+        ),
+        (
+            "audio_track_splitter.name_template",
+            SettingValue::Text("{index:09}".to_owned()),
+            json!("{index:09}"),
+            "{index:09}",
+        ),
+    ];
+
+    for (key, typed, raw_json, cli_text) in invalid_cases {
+        assert!(
+            registry.set_user(key, typed).is_err(),
+            "set_user must refuse {key}={cli_text}"
+        );
+        let doc = json!({"overrides": {key: raw_json}}).to_string();
+        assert!(
+            SettingsRegistry::from_json(&doc).is_err(),
+            "from_json must refuse {key}={cli_text}"
+        );
+        let cli_args = vec!["--settings-set".to_owned(), format!("{key}={cli_text}")];
+        assert!(
+            matches!(cli_dispatch(&cli_args, &mut registry), CliOutcome::Failed(_)),
+            "cli_dispatch must refuse {key}={cli_text}"
+        );
+        let rpc_req = json!({"method": "settings.set", "key": key, "value": raw_json}).to_string();
+        let rpc_resp: Value = serde_json::from_str(&rpc_dispatch(&mut registry, &rpc_req)).unwrap();
+        assert_eq!(
+            rpc_resp["ok"],
+            json!(false),
+            "rpc_dispatch must refuse {key}={cli_text}: {rpc_resp}"
+        );
+    }
+
+    // Previously saved valid values remained completely intact after all rejected writes.
+    assert_eq!(registry.get_float("audio_track_splitter.silence_threshold_db").unwrap(), -48.5);
+    assert_eq!(registry.get_float("audio_track_splitter.min_silence_seconds").unwrap(), 0.5);
+    assert_eq!(registry.get_int("audio_track_splitter.padding_ms").unwrap(), 250);
+    assert_eq!(registry.get_text("audio_track_splitter.output_format").unwrap(), "flac");
+    assert_eq!(
+        registry.get_text("audio_track_splitter.name_template").unwrap(),
+        "{index:03} - {title}"
+    );
+}
+
+#[test]
+fn persisted_stale_custom_default_preset_loads_cleanly_while_writes_stay_strict() {
+    // Loading studio.json when a previously saved custom default preset no
+    // longer exists in restore-presets.json must not brick registry load,
+    // audit, or unrelated settings writes.
+    let stale_doc = json!({
+        "mode": "professional",
+        "overrides": {
+            "restore_presets.default_preset": "removed-custom-preset",
+            "memory_budget.mode": "yolo",
+        }
+    })
+    .to_string();
+    let mut loaded = SettingsRegistry::from_json(&stale_doc)
+        .expect("persisted syntactically valid custom preset slug must load");
+    assert_eq!(
+        loaded.get_text("restore_presets.default_preset").unwrap(),
+        "removed-custom-preset"
+    );
+    assert_eq!(loaded.get_text("memory_budget.mode").unwrap(), "yolo");
+    assert!(
+        loaded.audit().is_empty(),
+        "persisted custom preset slug must not trigger audit failure: {:?}",
+        loaded.audit()
+    );
+
+    // Unrelated writes and repairing default_preset back to a built-in both succeed.
+    loaded
+        .set_user("memory_budget.mode", SettingValue::Text("performance".into()))
+        .expect("unrelated setting write must succeed");
+    assert_eq!(
+        loaded.get_text("memory_budget.mode").unwrap(),
+        "performance"
+    );
+    loaded
+        .set_user(
+            "restore_presets.default_preset",
+            SettingValue::Text("dvd-480-to-1080".into()),
+        )
+        .expect("repairing default_preset to a built-in must succeed");
+    assert_eq!(
+        loaded.get_text("restore_presets.default_preset").unwrap(),
+        "dvd-480-to-1080"
+    );
+
+    // Writing a nonexistent preset id remains strictly refused.
+    let write_err = loaded
+        .set_user(
+            "restore_presets.default_preset",
+            SettingValue::Text("removed-custom-preset".into()),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(
+        write_err.contains("use one of:"),
+        "write of nonexistent preset must be refused with choices: {write_err:?}"
+    );
+
+    // Malformed / non-slug values remain refused even on load.
+    for bad_persisted in [
+        json!({"overrides": {"restore_presets.default_preset": ""}}),
+        json!({"overrides": {"restore_presets.default_preset": "../evil"}}),
+        json!({"overrides": {"restore_presets.default_preset": "UPPER_BAD"}}),
+        json!({"overrides": {"restore_presets.default_preset": "a".repeat(65)}}),
+        json!({"overrides": {"restore_presets.default_preset": 42}}),
+    ] {
+        assert!(
+            SettingsRegistry::from_json(&bad_persisted.to_string()).is_err(),
+            "malformed restore_presets.default_preset must fail load: {bad_persisted}"
+        );
+    }
 }

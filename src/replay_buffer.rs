@@ -46,19 +46,65 @@ pub enum PacketKind {
     /// A difference from the previous picture. It decodes only from its
     /// group's key frame.
     DeltaFrame,
-    /// An audio block. Audio keeps its own timeline and interleaves with
-    /// the picture packets.
+    /// Primary Program Mix audio block (Track 0). Audio keeps its own timeline
+    /// and interleaves with the picture packets.
     Audio,
+    /// Isolated auxiliary audio track block (`1..=5`, e.g. Track 1 = Microphone,
+    /// Track 2 = VOD Clean, Track 3 = Desktop Audio) carried alongside Track 0
+    /// for OBS-grade multi-track instant replay clips.
+    AudioAux(u8),
 }
 
 impl PacketKind {
+    /// Maximum simultaneous audio tracks retained in one replay ring.
+    pub const MAX_AUDIO_TRACKS: u8 = 6;
+
+    /// Whether this packet carries audio samples (primary or auxiliary track).
+    pub fn is_audio(self) -> bool {
+        matches!(self, PacketKind::Audio | PacketKind::AudioAux(_))
+    }
+
+    /// Zero-based audio track index (`0` = Program Mix, `1` = Microphone,
+    /// `2` = VOD Clean, `3` = Desktop Audio, `4..=5` = Aux), or `None` for video/config.
+    pub fn audio_track_index(self) -> Option<u8> {
+        match self {
+            PacketKind::Audio => Some(0),
+            PacketKind::AudioAux(track) => Some(track.clamp(1, Self::MAX_AUDIO_TRACKS - 1)),
+            _ => None,
+        }
+    }
+
+    /// Construct the packet kind for a zero-based audio track index.
+    pub fn audio_for_track(track_index: u8) -> PacketKind {
+        if track_index == 0 {
+            PacketKind::Audio
+        } else {
+            PacketKind::AudioAux(track_index.min(Self::MAX_AUDIO_TRACKS - 1))
+        }
+    }
+
+    /// Human-readable MP4 track label for a zero-based audio track index.
+    pub fn audio_track_label(track_index: u8) -> &'static str {
+        match track_index {
+            0 => "Program Mix",
+            1 => "Microphone",
+            2 => "VOD Clean",
+            3 => "Desktop Audio",
+            4 => "Aux Track 5",
+            _ => "Aux Track 6",
+        }
+    }
+
     /// The wire byte for this kind.
+    /// Primary stream packets use `0..=3`; auxiliary multi-track audio packets
+    /// use the high-bit namespace `0x81..=0x85` (`0x80 | track_index`).
     pub fn code(self) -> u8 {
         match self {
             PacketKind::Config => 0,
             PacketKind::KeyFrame => 1,
             PacketKind::DeltaFrame => 2,
             PacketKind::Audio => 3,
+            PacketKind::AudioAux(track) => 0x80 | track.clamp(1, Self::MAX_AUDIO_TRACKS - 1),
         }
     }
 
@@ -69,6 +115,7 @@ impl PacketKind {
             1 => PacketKind::KeyFrame,
             2 => PacketKind::DeltaFrame,
             3 => PacketKind::Audio,
+            0x81..=0x85 => PacketKind::AudioAux(code & 0x7F),
             _ => return None,
         })
     }
@@ -293,6 +340,17 @@ impl ReplayBuffer {
         &self.config
     }
 
+    /// Update the ring's configuration in place, keeping retained packets and
+    /// any waiting configuration while immediately enforcing the updated
+    /// retention window and byte budget.
+    pub fn reconfigure(&mut self, config: ReplayConfig) {
+        self.config = config;
+        if !self.retained.is_empty() {
+            self.window_trim();
+            self.budget_trim();
+        }
+    }
+
     /// Whether the ring holds no packet.
     pub fn is_empty(&self) -> bool {
         self.retained.is_empty()
@@ -359,6 +417,30 @@ impl ReplayBuffer {
         self.window_trim();
         self.budget_trim();
         Ok(())
+    }
+
+    /// Non-destructive read of up to `max_packets` most recent retained audio
+    /// packets as `(track_index, pts_ms, pcm_bytes)`.
+    #[allow(dead_code)]
+    pub fn retained_audio_packets(&self, max_packets: usize) -> Vec<(u8, u64, Vec<u8>)> {
+        if max_packets == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<(u8, u64, Vec<u8>)> = self
+            .retained
+            .iter()
+            .rev()
+            .filter_map(|packet| {
+                let track = packet.kind.audio_track_index()?;
+                if packet.bytes.is_empty() {
+                    return None;
+                }
+                Some((track, packet.pts_ms, packet.bytes.clone()))
+            })
+            .take(max_packets)
+            .collect();
+        out.reverse();
+        out
     }
 
     /// Hand the retained packets over as one clip covering the window that
@@ -445,7 +527,7 @@ impl ReplayBuffer {
             if packet.pts_ms > end_ms {
                 continue;
             }
-            if packet.kind == PacketKind::Audio && packet.pts_ms < keyframe_pts {
+            if packet.kind.is_audio() && packet.pts_ms < keyframe_pts {
                 continue;
             }
             delivered[i] = true;
@@ -553,7 +635,7 @@ impl ReplayBuffer {
             match packet.kind {
                 PacketKind::Config => {}
                 PacketKind::KeyFrame | PacketKind::DeltaFrame => video_packets += 1,
-                PacketKind::Audio => audio_packets += 1,
+                PacketKind::Audio | PacketKind::AudioAux(_) => audio_packets += 1,
             }
         }
         // A clip starts at a key frame when its first video packet is a key
@@ -611,9 +693,21 @@ impl ReplayBuffer {
             self.resident = 0;
             return;
         };
+        let first_live_needs_governing_key = match self.retained[first_live].kind {
+            PacketKind::DeltaFrame => true,
+            PacketKind::Audio | PacketKind::AudioAux(_) => self.retained[first_live..]
+                .iter()
+                .find(|p| matches!(p.kind, PacketKind::KeyFrame | PacketKind::DeltaFrame))
+                .is_some_and(|p| p.kind == PacketKind::DeltaFrame),
+            PacketKind::KeyFrame | PacketKind::Config => false,
+        };
         let start = if first_live == 0 {
             0
-        } else if self.retained[first_live].kind != PacketKind::DeltaFrame {
+        } else if self.retained[first_live].kind == PacketKind::KeyFrame
+            && self.retained[first_live - 1].kind == PacketKind::Config
+        {
+            first_live - 1
+        } else if !first_live_needs_governing_key {
             first_live
         } else {
             // The live region begins with a difference: keep the key frame
@@ -717,7 +811,7 @@ impl ReplayBuffer {
                 PacketKind::DeltaFrame => true,
                 PacketKind::Config => false,
                 PacketKind::KeyFrame => false,
-                PacketKind::Audio => match keyframe {
+                PacketKind::Audio | PacketKind::AudioAux(_) => match keyframe {
                     Some(k) if k > 0 => first.pts_ms < self.retained[k].pts_ms,
                     _ => false,
                 },
@@ -776,6 +870,18 @@ pub struct FlushedClip {
 }
 
 impl FlushedClip {
+    /// Sorted unique zero-based audio track indices present in this clip.
+    pub fn audio_track_indices(&self) -> Vec<u8> {
+        let mut tracks: Vec<u8> = self
+            .packets
+            .iter()
+            .filter_map(|p| p.kind.audio_track_index())
+            .collect();
+        tracks.sort_unstable();
+        tracks.dedup();
+        tracks
+    }
+
     fn empty(mode: CaptureMode, target: u64, end: u64) -> FlushedClip {
         FlushedClip {
             mode,
@@ -1350,6 +1456,94 @@ mod tests {
         assert_eq!(clip.duration_ms, 500);
         assert!(!clip.front_trimmed);
         assert_eq!(clip.extended_by_ms, 0);
+    }
+
+    #[test]
+    fn reconfigure_preserves_packets_and_enforces_shrunk_window_and_budget() {
+        let mut ring = buffer(CaptureMode::Basic, 10_000, 1024);
+        ring.push(packet(PacketKind::Config, 0, 8)).unwrap();
+        ring.push(packet(PacketKind::KeyFrame, 0, 100)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 500, 100)).unwrap();
+        ring.push(packet(PacketKind::Config, 4_000, 8)).unwrap();
+        ring.push(packet(PacketKind::KeyFrame, 4_000, 100)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 8_000, 100)).unwrap();
+        ring.push(packet(PacketKind::Config, 9_000, 8)).unwrap();
+
+        // Growing retention keeps mode, budget, packets, and pending config.
+        let grown = ReplayConfig::new(CaptureMode::Basic, 30_000, 1024).unwrap();
+        ring.reconfigure(grown);
+        let w = ring.inspect();
+        assert_eq!(w.mode, CaptureMode::Basic);
+        assert_eq!(w.budget_bytes, 1024);
+        assert_eq!(w.packet_count, 6);
+        assert!(w.pending_configuration);
+
+        // Shrinking retention immediately drops expired groups.
+        let shrunk = ReplayConfig::new(CaptureMode::Basic, 4_000, 1024).unwrap();
+        ring.reconfigure(shrunk);
+        let w = ring.inspect();
+        assert_eq!(w.oldest_pts_ms, Some(4_000));
+        assert_eq!(w.packet_count, 3);
+        assert!(w.starts_at_keyframe);
+
+        // Shrinking budget immediately enforces resident_bytes <= budget_bytes.
+        let tight = ReplayConfig::new(CaptureMode::Basic, 4_000, 120).unwrap();
+        ring.reconfigure(tight);
+        let w = ring.inspect();
+        assert!(w.resident_bytes <= 120);
+        assert_eq!(w.budget_bytes, 120);
+    }
+
+    #[test]
+    fn audio_interleaved_window_trim_preserves_governing_keyframe() {
+        let mut ring = buffer(CaptureMode::Basic, 2_000, 1 << 20);
+        ring.push(packet(PacketKind::Config, 0, 8)).unwrap();
+        ring.push(packet(PacketKind::KeyFrame, 0, 16)).unwrap();
+        ring.push(packet(PacketKind::Audio, 1_500, 16)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 1_600, 16)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 3_500, 16)).unwrap();
+        // Anchor is 3500; first_live is Audio(1500), followed by DeltaFrame(1600).
+        // The governing KeyFrame(0) and Config(0) must remain so the delta frame is not orphaned.
+        let w = ring.inspect();
+        assert!(w.starts_at_keyframe);
+        assert_eq!(w.oldest_pts_ms, Some(0));
+    }
+
+    #[test]
+    fn multitrack_audio_roundtrips_wire_codes_and_flushes_all_tracks_aligned() {
+        for idx in 0..PacketKind::MAX_AUDIO_TRACKS {
+            let kind = PacketKind::audio_for_track(idx);
+            assert!(kind.is_audio());
+            assert_eq!(kind.audio_track_index(), Some(idx));
+            assert_eq!(PacketKind::from_code(kind.code()), Some(kind));
+            assert!(!PacketKind::audio_track_label(idx).is_empty());
+        }
+        assert_eq!(PacketKind::from_code(0x86), None);
+        assert_eq!(PacketKind::from_code(4), None);
+
+        let mut ring = buffer(CaptureMode::Professional, 10_000, 1 << 20);
+        ring.push(packet(PacketKind::Config, 0, 16)).unwrap();
+        ring.push(packet(PacketKind::KeyFrame, 0, 64)).unwrap();
+        // Audio before the second keyframe (t=500) must be excluded when flushing from t=1000..=2000.
+        ring.push(packet(PacketKind::Audio, 500, 32)).unwrap();
+        ring.push(packet(PacketKind::AudioAux(1), 500, 32)).unwrap();
+        ring.push(packet(PacketKind::AudioAux(2), 500, 32)).unwrap();
+
+        ring.push(packet(PacketKind::KeyFrame, 1_000, 64)).unwrap();
+        ring.push(packet(PacketKind::Audio, 1_000, 32)).unwrap();
+        ring.push(packet(PacketKind::AudioAux(1), 1_000, 32)).unwrap();
+        ring.push(packet(PacketKind::AudioAux(2), 1_000, 32)).unwrap();
+        ring.push(packet(PacketKind::AudioAux(3), 1_000, 32)).unwrap();
+        ring.push(packet(PacketKind::DeltaFrame, 1_500, 24)).unwrap();
+        ring.push(packet(PacketKind::Audio, 1_500, 32)).unwrap();
+        ring.push(packet(PacketKind::AudioAux(1), 1_500, 32)).unwrap();
+
+        let clip = ring.flush(1_500, 500).unwrap();
+        assert!(clip.starts_at_keyframe);
+        assert_eq!(clip.video_packet_count, 2);
+        assert_eq!(clip.audio_packet_count, 6);
+        assert_eq!(clip.audio_track_indices(), vec![0, 1, 2, 3]);
+        assert!(clip.packets.iter().all(|p| !p.kind.is_audio() || p.pts_ms >= 1_000));
     }
 
     #[test]

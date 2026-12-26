@@ -16,8 +16,10 @@ use std::path::Path;
 use super::frame::R;
 use crate::media_pipeline::mp4::Mp4Writer;
 use crate::media_pipeline::types::MediaTags;
+use crate::memory_budget::{self, ResourceMode};
 use crate::replay_buffer::{
     CaptureMode, FlushedClip, PacketKind, ReplayBuffer, ReplayConfig, ReplayPacket,
+    DEFAULT_BUDGET_BYTES,
 };
 
 /// How far back the instant clip reaches: the last thirty seconds.
@@ -45,14 +47,45 @@ pub struct InstantClip {
 }
 
 impl InstantClip {
-    /// Start keeping the recent window of a capture of the given mode.
+    /// Start keeping the recent window of a capture of the given mode under
+    /// the active shared memory budget.
     ///
     /// The pictures are described by the size, the rate and the decoder
     /// configuration record of the encoder that is writing the capture, so
     /// the clip the window becomes can be decoded on its own.
     pub fn new(mode: CaptureMode, width: u32, height: u32, fps: u32, avcc: Vec<u8>) -> Self {
+        let policy = memory_budget::shared_policy();
+        Self::with_policy(mode, width, height, fps, avcc, &policy)
+    }
+
+    /// Start keeping the recent window of a capture under a specific R16
+    /// resource mode (`Standard` or `Performance`) combined with the shared
+    /// configured ceiling and reservation.
+    pub fn new_with_resource_mode(
+        mode: CaptureMode,
+        resource_mode: ResourceMode,
+        width: u32,
+        height: u32,
+        fps: u32,
+        avcc: Vec<u8>,
+    ) -> Self {
+        let policy = memory_budget::policy_for(resource_mode);
+        Self::with_policy(mode, width, height, fps, avcc, &policy)
+    }
+
+    fn with_policy(
+        mode: CaptureMode,
+        width: u32,
+        height: u32,
+        fps: u32,
+        avcc: Vec<u8>,
+        policy: &memory_budget::BudgetPolicy,
+    ) -> Self {
+        let budget = memory_budget::capture_ring_budget(policy, DEFAULT_BUDGET_BYTES);
+        let config = ReplayConfig::new(mode, CLIP_WINDOW_MS, budget)
+            .unwrap_or_else(|_| ReplayConfig::default_for(mode));
         Self {
-            ring: ReplayBuffer::new(ReplayConfig::default_for(mode)),
+            ring: ReplayBuffer::new(config),
             avcc,
             admitted: false,
             width,
@@ -128,7 +161,7 @@ impl InstantClip {
                 PacketKind::Config => writer.set_video_config(packet.bytes.clone()),
                 PacketKind::KeyFrame | PacketKind::DeltaFrame => writer
                     .write_video_sample(&packet.bytes, packet.kind == PacketKind::KeyFrame)?,
-                PacketKind::Audio => {}
+                PacketKind::Audio | PacketKind::AudioAux(_) => {}
             }
         }
         writer.finish()?;

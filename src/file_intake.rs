@@ -299,8 +299,16 @@ fn be64(b: &[u8], at: usize) -> Option<u64> {
 
 /// Recognize a container from the head of a file.
 pub fn detect_container(head: &[u8]) -> Container {
-    if head.len() >= 12 && &head[4..8] == b"ftyp" {
-        return Container::IsoBaseMedia;
+    if head.len() >= 8
+        && matches!(
+            &head[4..8],
+            b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide" | b"pnot"
+        )
+    {
+        let first_size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+        if first_size == 1 || first_size >= 8 || (&head[4..8] == b"mdat" && first_size == 0) {
+            return Container::IsoBaseMedia;
+        }
     }
     if head.len() >= 4 && head[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
         return Container::Matroska;

@@ -34,6 +34,23 @@ pub(crate) fn to_f16(value: f32) -> u16 {
 }
 
 pub(crate) fn from_f16(value: u16) -> f32 {
+    from_f16_lut()[usize::from(value)]
+}
+
+pub(crate) fn from_f16_lut() -> &'static [f32; 65536] {
+    static LUT: std::sync::OnceLock<Box<[f32; 65536]>> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = vec![0.0f32; 65536].into_boxed_slice();
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = from_f16_scalar(i as u16);
+        }
+        table
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("65536-element f16 LUT"))
+    })
+}
+
+fn from_f16_scalar(value: u16) -> f32 {
     let sign = (u32::from(value & 0x8000)) << 16;
     let exponent = (value >> 10) & 0x1f;
     let fraction = u32::from(value & 0x03ff);

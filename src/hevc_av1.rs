@@ -755,7 +755,7 @@ pub fn parse_sequence_parameter_set(nal: &[u8]) -> Result<SequenceParameterSet, 
     }
     let _temporal_mvp = bits.u(1)?;
     let _strong_intra_smoothing = bits.u(1)?;
-    let colour = if bits.u(1)? == 1 {
+    let colour = if bits.more_rbsp_data() && bits.u(1)? == 1 {
         parse_video_information(&mut bits)?
     } else {
         None
@@ -822,6 +822,71 @@ pub fn parse_picture_parameter_set(nal: &[u8]) -> Result<PictureParameterSet, St
     })
 }
 
+fn parse_itu_h265_sei_messages(rbsp: &[u8]) -> Result<(HdrMetadata, bool), String> {
+    let mut metadata = HdrMetadata::default();
+    let mut found = false;
+    let mut offset = 0usize;
+    while offset < rbsp.len() {
+        let mut payload_type = 0u32;
+        while offset < rbsp.len() && rbsp[offset] == 0xff {
+            payload_type = payload_type.saturating_add(255);
+            offset += 1;
+        }
+        if offset >= rbsp.len() {
+            return Err("the supplemental unit ends inside a payload type".to_string());
+        }
+        payload_type = payload_type.saturating_add(u32::from(rbsp[offset]));
+        offset += 1;
+
+        let mut payload_size = 0usize;
+        while offset < rbsp.len() && rbsp[offset] == 0xff {
+            payload_size = payload_size.saturating_add(255);
+            offset += 1;
+        }
+        if offset >= rbsp.len() {
+            return Err("the supplemental unit ends inside a payload size".to_string());
+        }
+        payload_size = payload_size.saturating_add(usize::from(rbsp[offset]));
+        offset += 1;
+
+        if offset + payload_size > rbsp.len() {
+            return Err("the supplemental unit ends inside a payload".to_string());
+        }
+        let payload = &rbsp[offset..offset + payload_size];
+        offset += payload_size;
+
+        if payload_type == u32::from(PAYLOAD_MASTERING_DISPLAY) {
+            if payload.len() != 24 {
+                return Err("the mastering display payload is not 24 bytes".to_string());
+            }
+            for index in 0..3 {
+                let x = u16::from_be_bytes([payload[index * 4], payload[index * 4 + 1]]);
+                let y = u16::from_be_bytes([payload[index * 4 + 2], payload[index * 4 + 3]]);
+                metadata.display_primaries[index] = (x, y);
+            }
+            metadata.white_point = (
+                u16::from_be_bytes([payload[12], payload[13]]),
+                u16::from_be_bytes([payload[14], payload[15]]),
+            );
+            metadata.max_display_mastering_luminance =
+                u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]);
+            metadata.min_display_mastering_luminance =
+                u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]);
+            found = true;
+        } else if payload_type == u32::from(PAYLOAD_CONTENT_LIGHT_LEVEL) {
+            if payload.len() != 4 {
+                return Err("the content light level payload is not 4 bytes".to_string());
+            }
+            let max_cll = u16::from_be_bytes([payload[0], payload[1]]);
+            let max_fall = u16::from_be_bytes([payload[2], payload[3]]);
+            metadata.max_content_light_level = u32::from(max_cll).saturating_mul(10_000);
+            metadata.max_frame_average_light_level = u32::from(max_fall).saturating_mul(10_000);
+            found = true;
+        }
+    }
+    Ok((metadata, found))
+}
+
 /// Read the high dynamic range information a supplemental unit carries.
 pub fn parse_supplemental_information(nal: &[u8]) -> Result<HdrMetadata, String> {
     let header = parse_nal_header(nal)?;
@@ -832,6 +897,12 @@ pub fn parse_supplemental_information(nal: &[u8]) -> Result<HdrMetadata, String>
     }
     let rbsp = remove_emulation_prevention(&nal[2..]);
     let payload_area = rbsp_payload_length(&rbsp);
+    if payload_area == 0 {
+        return Err("the supplemental unit carries no high dynamic range information".to_string());
+    }
+    if let Ok((metadata, true)) = parse_itu_h265_sei_messages(&rbsp[..payload_area]) {
+        return Ok(metadata);
+    }
 
     let mut metadata = HdrMetadata::default();
     let mut found = false;
@@ -1176,8 +1247,15 @@ pub fn parse_obu_header(bytes: &[u8]) -> Result<ObuHeader, String> {
     if byte & 0x80 != 0 {
         return Err("the forbidden bit of the unit header is set".to_string());
     }
+    if byte & 0x01 != 0 {
+        return Err("the reserved bit of the unit header is set".to_string());
+    }
+    let unit_type = (byte >> 3) & 0x0f;
+    if unit_type == 0 || (9..=14).contains(&unit_type) {
+        return Err(format!("reserved open bitstream unit type {unit_type}"));
+    }
     Ok(ObuHeader {
-        unit_type: (byte >> 3) & 0x0f,
+        unit_type,
         extension: byte & 0x04 != 0,
         has_size_field: byte & 0x02 != 0,
     })
@@ -1200,6 +1278,9 @@ pub fn split_obu(bytes: &[u8]) -> Result<Obu<'_>, String> {
     let mut offset = 1usize;
     if header.extension {
         offset += 1;
+        if offset > bytes.len() {
+            return Err("the open bitstream unit ends inside its extension header".to_string());
+        }
     }
     if header.has_size_field {
         let (size, used) = read_leb128(&bytes[offset..])?;
@@ -1258,8 +1339,11 @@ impl SequenceHeader {
         }
     }
 
-    /// The name of the level, such as "5.1".
+    /// The name of the level, such as "5.1" or "max" for level index 31.
     pub fn level_name(&self) -> String {
+        if self.level_index == 31 {
+            return "max".to_string();
+        }
         let major = self.level_index / 4 + 2;
         let minor = self.level_index % 4;
         format!("{major}.{minor}")
@@ -1273,14 +1357,20 @@ impl SequenceHeader {
     }
 }
 
-/// Read a variable length unsigned number of bits.
+/// Read a variable length unsigned number of bits (AV1 spec 4.10.3 `uvlc()`).
 fn read_uvlc(bits: &mut Bits) -> Result<u64, String> {
     let mut zeros = 0usize;
-    while bits.u(1)? == 0 {
+    loop {
+        if bits.u(1)? == 1 {
+            break;
+        }
         zeros += 1;
-        if zeros >= 32 {
+        if zeros > 64 {
             return Err("the number is longer than its field allows".to_string());
         }
+    }
+    if zeros >= 32 {
+        return Ok((1u64 << 32) - 1);
     }
     if zeros == 0 {
         return Ok(0);
@@ -1380,29 +1470,37 @@ pub fn parse_sequence_header(obu: &[u8]) -> Result<SequenceHeader, String> {
         level_index = bits.u(5)? as u8;
     } else {
         let timing_present = bits.u(1)? == 1;
+        let mut decoder_model_present = false;
+        let mut buffer_delay_length = 0usize;
         if timing_present {
             let num_units_in_display_tick = bits.u(32)?;
             let time_scale = bits.u(32)?;
             let equal_picture_interval = bits.u(1)? == 1;
             let ticks_per_picture = if equal_picture_interval {
-                read_uvlc(&mut bits)? + 1
+                read_uvlc(&mut bits)?.saturating_add(1)
             } else {
                 1
             };
             if time_scale > 0 && num_units_in_display_tick > 0 {
-                frame_rate = Some((
-                    time_scale as u32,
-                    (num_units_in_display_tick as u64 * ticks_per_picture) as u32,
-                ));
+                if let Some(denominator) = u64::from(num_units_in_display_tick)
+                    .checked_mul(ticks_per_picture)
+                    .and_then(|v| u32::try_from(v).ok())
+                {
+                    frame_rate = Some((time_scale, denominator));
+                }
             }
-        }
-        let decoder_model_present = bits.u(1)? == 1;
-        let mut buffer_removal_time_length = 0usize;
-        if decoder_model_present {
-            bits.u(5)?;
-            bits.u(32)?;
-            buffer_removal_time_length = bits.u(5)? as usize + 1;
-            bits.u(5)?;
+            // Per AV1 spec 5.5.1, `decoder_model_info_present_flag` is only
+            // present when `timing_info_present_flag` is set.
+            decoder_model_present = bits.u(1)? == 1;
+            if decoder_model_present {
+                // `decoder_model_info()` (AV1 spec 5.5.4):
+                // buffer_delay_length_minus_1 (5), num_units_in_decoding_tick (32),
+                // buffer_removal_time_length_minus_1 (5), frame_presentation_time_length_minus_1 (5).
+                buffer_delay_length = bits.u(5)? as usize + 1;
+                bits.u(32)?;
+                bits.u(5)?;
+                bits.u(5)?;
+            }
         }
         let initial_display_delay_present = bits.u(1)? == 1;
         let operating_points = bits.u(5)?;
@@ -1419,11 +1517,13 @@ pub fn parse_sequence_header(obu: &[u8]) -> Result<SequenceHeader, String> {
                 }
             }
             if decoder_model_present && bits.u(1)? == 1 {
-                bits.u(buffer_removal_time_length)?;
-                bits.u(buffer_removal_time_length)?;
+                // `operating_parameters_info(op)` (AV1 spec 5.5.5) uses
+                // `n = buffer_delay_length_minus_1 + 1`.
+                bits.u(buffer_delay_length)?;
+                bits.u(buffer_delay_length)?;
                 bits.u(1)?;
             }
-            if initial_display_delay_present {
+            if initial_display_delay_present && bits.u(1)? == 1 {
                 bits.u(4)?;
             }
         }
@@ -1672,40 +1772,427 @@ fn split_start_code_stream(data: &[u8]) -> Vec<Vec<u8>> {
     units
 }
 
-/// Read an HEVC stream that carries its units behind start codes.
-pub fn parse_hevc_stream(data: &[u8]) -> Result<HevcStream, String> {
-    let mut stream = HevcStream::default();
-    for bytes in split_start_code_stream(data) {
-        if bytes.len() < 2 {
+fn push_hevc_nal_unit(stream: &mut HevcStream, bytes: Vec<u8>) -> Result<(), String> {
+    if bytes.len() < 2 {
+        return Ok(());
+    }
+    let header = parse_nal_header(&bytes)?;
+    stream.units.push(NalUnit {
+        unit_type: header.unit_type,
+        bytes: bytes.clone(),
+    });
+    match header.unit_type {
+        VIDEO_PARAMETER_SET => {
+            if stream.video_parameter_set.is_none() {
+                stream.video_parameter_set = Some(parse_video_parameter_set(&bytes)?);
+            }
+        }
+        SEQUENCE_PARAMETER_SET => {
+            if stream.sequence_parameter_set.is_none() {
+                stream.sequence_parameter_set = Some(parse_sequence_parameter_set(&bytes)?);
+            }
+        }
+        PICTURE_PARAMETER_SET => {
+            if stream.picture_parameter_set.is_none() {
+                stream.picture_parameter_set = Some(parse_picture_parameter_set(&bytes)?);
+            }
+        }
+        PREFIX_SUPPLEMENTAL_INFORMATION | SUFFIX_SUPPLEMENTAL_INFORMATION => {
+            if let Ok(metadata) = parse_supplemental_information(&bytes) {
+                merge_hdr_metadata(&mut stream.hdr, metadata);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Reject known unsupported containers upfront with a clear container error
+/// instead of letting raw bitstream bit-readers fail mid-header.
+fn reject_unsupported_container(data: &[u8]) -> Result<(), String> {
+    if data.is_empty() {
+        return Err("the file carries no picture data".to_string());
+    }
+    if data.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Err(
+            "unsupported Matroska/WebM (.mkv/.webm) container; supply a raw HEVC/AV1 bitstream, AV1 IVF, or ISO-BMFF (.mp4)"
+                .to_string(),
+        );
+    }
+    if data.starts_with(b"RIFF") {
+        return Err("unsupported RIFF/AVI/WAV container; supply an HEVC or AV1 stream".to_string());
+    }
+    if data.starts_with(b"OggS") {
+        return Err("unsupported Ogg container; supply an HEVC or AV1 stream".to_string());
+    }
+    if data.starts_with(b"FLV\x01") {
+        return Err("unsupported FLV container; supply an HEVC or AV1 stream".to_string());
+    }
+    if data.starts_with(&[0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11]) {
+        return Err("unsupported ASF/WMV container; supply an HEVC or AV1 stream".to_string());
+    }
+    if data.len() >= 376 && data[0] == 0x47 && data[188] == 0x47 {
+        return Err(
+            "unsupported MPEG-TS transport stream container; supply an elementary HEVC/AV1 stream or ISO-BMFF (.mp4)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Whether `data` begins with an ISO-BMFF (`.mp4` / `.mov` / `.m4v`) box header.
+fn is_iso_bmff_container(data: &[u8]) -> bool {
+    if data.len() < 8 {
+        return false;
+    }
+    let kind = &data[4..8];
+    if !matches!(
+        kind,
+        b"ftyp" | b"styp" | b"moov" | b"moof" | b"mdat" | b"free" | b"skip" | b"wide"
+    ) {
+        return false;
+    }
+    let size = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    size == 0 || size == 1 || size >= 8
+}
+
+/// Iterate consecutive ISO-BMFF boxes inside `buf`.
+fn iter_iso_bmff_boxes(buf: &[u8]) -> Result<Vec<([u8; 4], &[u8])>, String> {
+    let mut boxes = Vec::new();
+    let mut offset = 0usize;
+    while offset < buf.len() {
+        if offset + 8 > buf.len() {
+            return Err("the ISO-BMFF (.mp4) container has a truncated box header".to_string());
+        }
+        let raw_size = u32::from_be_bytes([
+            buf[offset],
+            buf[offset + 1],
+            buf[offset + 2],
+            buf[offset + 3],
+        ]);
+        let kind = [
+            buf[offset + 4],
+            buf[offset + 5],
+            buf[offset + 6],
+            buf[offset + 7],
+        ];
+        let (header_len, total_len) = if raw_size == 1 {
+            if offset + 16 > buf.len() {
+                return Err(
+                    "the ISO-BMFF (.mp4) container has a truncated 64-bit box header".to_string(),
+                );
+            }
+            let large = u64::from_be_bytes([
+                buf[offset + 8],
+                buf[offset + 9],
+                buf[offset + 10],
+                buf[offset + 11],
+                buf[offset + 12],
+                buf[offset + 13],
+                buf[offset + 14],
+                buf[offset + 15],
+            ]);
+            let len = usize::try_from(large)
+                .map_err(|_| "the ISO-BMFF (.mp4) box size overflows usize".to_string())?;
+            if len < 16 {
+                return Err("the ISO-BMFF (.mp4) 64-bit box size is smaller than 16".to_string());
+            }
+            (16usize, len)
+        } else if raw_size == 0 {
+            (8usize, buf.len() - offset)
+        } else {
+            let len = raw_size as usize;
+            if len < 8 {
+                return Err("the ISO-BMFF (.mp4) box size is smaller than 8".to_string());
+            }
+            (8usize, len)
+        };
+        let end = offset
+            .checked_add(total_len)
+            .filter(|end| *end <= buf.len())
+            .ok_or_else(|| "the ISO-BMFF (.mp4) box extends past the end of the file".to_string())?;
+        boxes.push((kind, &buf[offset + header_len..end]));
+        offset = end;
+    }
+    Ok(boxes)
+}
+
+/// Extract up to `max_samples` sample slices from an ISO-BMFF `stbl` using
+/// `stsz` and `stco`/`co64`.
+fn extract_stbl_leading_samples<'a>(
+    file_data: &'a [u8],
+    stbl_boxes: &[([u8; 4], &'a [u8])],
+    max_samples: usize,
+) -> Vec<&'a [u8]> {
+    let first_chunk_offset = stbl_boxes
+        .iter()
+        .find_map(|(kind, payload)| {
+            if kind == b"stco" && payload.len() >= 12 {
+                let count = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                if count >= 1 {
+                    return Some(u64::from(u32::from_be_bytes([
+                        payload[8],
+                        payload[9],
+                        payload[10],
+                        payload[11],
+                    ])));
+                }
+            } else if kind == b"co64" && payload.len() >= 16 {
+                let count = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                if count >= 1 {
+                    return Some(u64::from_be_bytes([
+                        payload[8],
+                        payload[9],
+                        payload[10],
+                        payload[11],
+                        payload[12],
+                        payload[13],
+                        payload[14],
+                        payload[15],
+                    ]));
+                }
+            }
+            None
+        })
+        .and_then(|off| usize::try_from(off).ok());
+
+    let Some(mut cursor) = first_chunk_offset else {
+        return Vec::new();
+    };
+    let Some((_, stsz)) = stbl_boxes.iter().find(|(kind, _)| kind == b"stsz") else {
+        return Vec::new();
+    };
+    if stsz.len() < 12 {
+        return Vec::new();
+    }
+    let fixed_size = u32::from_be_bytes([stsz[4], stsz[5], stsz[6], stsz[7]]) as usize;
+    let sample_count = u32::from_be_bytes([stsz[8], stsz[9], stsz[10], stsz[11]]) as usize;
+    let first_chunk_samples = stbl_boxes
+        .iter()
+        .find(|(kind, _)| kind == b"stsc")
+        .and_then(|(_, stsc)| {
+            if stsc.len() >= 20 {
+                let entry_count = u32::from_be_bytes([stsc[4], stsc[5], stsc[6], stsc[7]]);
+                if entry_count >= 1 {
+                    return Some(
+                        u32::from_be_bytes([stsc[12], stsc[13], stsc[14], stsc[15]]) as usize,
+                    );
+                }
+            }
+            None
+        })
+        .unwrap_or(1);
+
+    let limit = sample_count.min(first_chunk_samples).min(max_samples);
+    let mut out = Vec::new();
+    for idx in 0..limit {
+        let size = if fixed_size != 0 {
+            fixed_size
+        } else {
+            let pos = 12 + idx * 4;
+            if pos + 4 > stsz.len() {
+                break;
+            }
+            u32::from_be_bytes([stsz[pos], stsz[pos + 1], stsz[pos + 2], stsz[pos + 3]]) as usize
+        };
+        let Some(end) = cursor.checked_add(size) else {
+            break;
+        };
+        if size == 0 || end > file_data.len() {
+            break;
+        }
+        out.push(&file_data[cursor..end]);
+        cursor = end;
+    }
+    out
+}
+
+/// Collect every `stbl` box list inside an ISO-BMFF `moov` hierarchy.
+fn collect_iso_bmff_stbls(data: &[u8]) -> Result<Vec<Vec<([u8; 4], &[u8])>>, String> {
+    let top = iter_iso_bmff_boxes(data)?;
+    let mut stbls = Vec::new();
+    for (kind, moov_payload) in top {
+        if &kind != b"moov" {
             continue;
         }
-        let header = parse_nal_header(&bytes)?;
-        stream.units.push(NalUnit { unit_type: header.unit_type, bytes: bytes.clone() });
-        match header.unit_type {
-            VIDEO_PARAMETER_SET => {
-                if stream.video_parameter_set.is_none() {
-                    stream.video_parameter_set = Some(parse_video_parameter_set(&bytes)?);
-                }
+        for (tk_kind, trak_payload) in iter_iso_bmff_boxes(moov_payload)? {
+            if &tk_kind != b"trak" {
+                continue;
             }
-            SEQUENCE_PARAMETER_SET => {
-                if stream.sequence_parameter_set.is_none() {
-                    stream.sequence_parameter_set = Some(parse_sequence_parameter_set(&bytes)?);
+            for (md_kind, mdia_payload) in iter_iso_bmff_boxes(trak_payload)? {
+                if &md_kind != b"mdia" {
+                    continue;
                 }
-            }
-            PICTURE_PARAMETER_SET => {
-                if stream.picture_parameter_set.is_none() {
-                    stream.picture_parameter_set = Some(parse_picture_parameter_set(&bytes)?);
-                }
-            }
-            PREFIX_SUPPLEMENTAL_INFORMATION | SUFFIX_SUPPLEMENTAL_INFORMATION => {
-                if stream.hdr.is_none() {
-                    if let Ok(metadata) = parse_supplemental_information(&bytes) {
-                        stream.hdr = Some(metadata);
+                for (mi_kind, minf_payload) in iter_iso_bmff_boxes(mdia_payload)? {
+                    if &mi_kind != b"minf" {
+                        continue;
+                    }
+                    for (st_kind, stbl_payload) in iter_iso_bmff_boxes(minf_payload)? {
+                        if &st_kind == b"stbl" {
+                            stbls.push(iter_iso_bmff_boxes(stbl_payload)?);
+                        }
                     }
                 }
             }
-            _ => {}
         }
+    }
+    Ok(stbls)
+}
+
+/// Extract ISO/IEC 14496-12 `clli` and `mdcv` HDR metadata boxes when present on a sample entry.
+fn extract_iso_bmff_hdr_boxes(children: &[([u8; 4], &[u8])], slot: &mut Option<HdrMetadata>) {
+    if let Some((_, clli)) = children.iter().find(|(k, _)| k == b"clli") {
+        if clli.len() >= 4 {
+            let max_cll = u16::from_be_bytes([clli[0], clli[1]]);
+            let max_fall = u16::from_be_bytes([clli[2], clli[3]]);
+            let mut incoming = HdrMetadata::default();
+            incoming.max_content_light_level = u32::from(max_cll).saturating_mul(10_000);
+            incoming.max_frame_average_light_level = u32::from(max_fall).saturating_mul(10_000);
+            merge_hdr_metadata(slot, incoming);
+        }
+    }
+    if let Some((_, mdcv)) = children.iter().find(|(k, _)| k == b"mdcv") {
+        if mdcv.len() >= 24 {
+            let mut incoming = HdrMetadata::default();
+            for index in 0..3 {
+                let x = u16::from_be_bytes([mdcv[index * 4], mdcv[index * 4 + 1]]);
+                let y = u16::from_be_bytes([mdcv[index * 4 + 2], mdcv[index * 4 + 3]]);
+                incoming.display_primaries[index] = (x, y);
+            }
+            incoming.white_point = (
+                u16::from_be_bytes([mdcv[12], mdcv[13]]),
+                u16::from_be_bytes([mdcv[14], mdcv[15]]),
+            );
+            incoming.max_display_mastering_luminance =
+                u32::from_be_bytes([mdcv[16], mdcv[17], mdcv[18], mdcv[19]]);
+            incoming.min_display_mastering_luminance =
+                u32::from_be_bytes([mdcv[20], mdcv[21], mdcv[22], mdcv[23]]);
+            merge_hdr_metadata(slot, incoming);
+        }
+    }
+}
+
+/// Parse an AV1 track (`av01` + `av1C` + leading video samples) from an ISO-BMFF container.
+fn extract_iso_bmff_av1(data: &[u8]) -> Result<Option<Av1Stream>, String> {
+    let stbls = collect_iso_bmff_stbls(data)?;
+    for stbl_boxes in &stbls {
+        let Some((_, stsd)) = stbl_boxes.iter().find(|(k, _)| k == b"stsd") else {
+            continue;
+        };
+        if stsd.len() < 8 {
+            continue;
+        }
+        for (entry_kind, entry_payload) in iter_iso_bmff_boxes(&stsd[8..])? {
+            if &entry_kind != b"av01" || entry_payload.len() < 78 {
+                continue;
+            }
+            let children = iter_iso_bmff_boxes(&entry_payload[78..])?;
+            let mut stream = Av1Stream::default();
+            extract_iso_bmff_hdr_boxes(&children, &mut stream.hdr);
+            if let Some((_, av1c_bytes)) = children.iter().find(|(k, _)| k == b"av1C") {
+                let av1c = parse_av1c(av1c_bytes)?;
+                if !av1c.config_obus.is_empty() {
+                    parse_av1_obus_into(&av1c.config_obus, &mut stream, false)?;
+                }
+            }
+            for sample in extract_stbl_leading_samples(data, stbl_boxes, 4) {
+                let _ = parse_av1_obus_into(sample, &mut stream, false);
+            }
+            if stream.sequence_header.is_none() {
+                return Err(
+                    "the ISO-BMFF (.mp4) AV1 track carries no valid sequence header".to_string(),
+                );
+            }
+            return Ok(Some(stream));
+        }
+    }
+    Ok(None)
+}
+
+/// Parse an HEVC track (`hvc1` / `hev1` + `hvcC` + leading video samples) from an ISO-BMFF container.
+fn extract_iso_bmff_hevc(data: &[u8]) -> Result<Option<HevcStream>, String> {
+    let stbls = collect_iso_bmff_stbls(data)?;
+    for stbl_boxes in &stbls {
+        let Some((_, stsd)) = stbl_boxes.iter().find(|(k, _)| k == b"stsd") else {
+            continue;
+        };
+        if stsd.len() < 8 {
+            continue;
+        }
+        for (entry_kind, entry_payload) in iter_iso_bmff_boxes(&stsd[8..])? {
+            if (&entry_kind != b"hvc1" && &entry_kind != b"hev1") || entry_payload.len() < 78 {
+                continue;
+            }
+            let children = iter_iso_bmff_boxes(&entry_payload[78..])?;
+            let Some((_, hvcc_bytes)) = children.iter().find(|(k, _)| k == b"hvcC") else {
+                return Err(
+                    "the ISO-BMFF (.mp4) HEVC track carries no hvcC configuration box".to_string(),
+                );
+            };
+            let hvcc = parse_hvcc(hvcc_bytes)?;
+            let mut stream = HevcStream::default();
+            extract_iso_bmff_hdr_boxes(&children, &mut stream.hdr);
+            for array in &hvcc.arrays {
+                for unit in &array.units {
+                    push_hevc_nal_unit(&mut stream, unit.clone())?;
+                }
+            }
+            let len_size = usize::from(hvcc.nal_length_size);
+            if (1..=4).contains(&len_size) {
+                for sample in extract_stbl_leading_samples(data, stbl_boxes, 4) {
+                    let mut pos = 0usize;
+                    while pos + len_size <= sample.len() {
+                        let mut n = 0usize;
+                        for b in &sample[pos..pos + len_size] {
+                            n = (n << 8) | usize::from(*b);
+                        }
+                        pos += len_size;
+                        let Some(end) = pos.checked_add(n) else {
+                            break;
+                        };
+                        if n == 0 || end > sample.len() {
+                            break;
+                        }
+                        let _ = push_hevc_nal_unit(&mut stream, sample[pos..end].to_vec());
+                        pos = end;
+                    }
+                }
+            }
+            if stream.sequence_parameter_set.is_none() {
+                return Err(
+                    "the ISO-BMFF (.mp4) HEVC track carries no sequence parameter set".to_string(),
+                );
+            }
+            return Ok(Some(stream));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether `data` begins with an Annex-B start code (`00..00 01`).
+fn leads_with_annex_b_start_code(data: &[u8]) -> bool {
+    for index in 0..data.len().saturating_sub(2) {
+        if data[index] == 0 && data[index + 1] == 0 && data[index + 2] == 1 {
+            return data[..index].iter().all(|byte| *byte == 0);
+        }
+    }
+    false
+}
+
+/// Read an HEVC stream that carries its units behind start codes or an ISO-BMFF container.
+pub fn parse_hevc_stream(data: &[u8]) -> Result<HevcStream, String> {
+    reject_unsupported_container(data)?;
+    if is_iso_bmff_container(data) {
+        return extract_iso_bmff_hevc(data)?.ok_or_else(|| {
+            "the ISO-BMFF (.mp4) container carries no HEVC video track".to_string()
+        });
+    }
+    let mut stream = HevcStream::default();
+    for bytes in split_start_code_stream(data) {
+        push_hevc_nal_unit(&mut stream, bytes)?;
+    }
+    if stream.sequence_parameter_set.is_none() {
+        return Err("the stream carries no HEVC sequence parameter set".to_string());
     }
     Ok(stream)
 }
@@ -1730,12 +2217,107 @@ pub struct Av1Stream {
     pub hdr: Option<HdrMetadata>,
 }
 
-/// Read an AV1 stream that carries its units one behind another.
-pub fn parse_av1_stream(data: &[u8]) -> Result<Av1Stream, String> {
-    let mut stream = Av1Stream::default();
+/// The four-byte signature that opens every IVF container file.
+const IVF_SIGNATURE: &[u8; 4] = b"DKIF";
+/// The FourCC that marks an AV1 stream inside an IVF container.
+const IVF_AV1_FOURCC: &[u8; 4] = b"AV01";
+/// The minimum size of an IVF file header, in bytes.
+const IVF_HEADER_MIN_LEN: usize = 32;
+/// The size of an IVF per-frame header (4-byte size + 8-byte PTS), in bytes.
+const IVF_FRAME_HEADER_LEN: usize = 12;
+
+/// Whether the bytes open with an IVF container header (`DKIF`).
+fn is_ivf_container(data: &[u8]) -> bool {
+    data.len() >= IVF_SIGNATURE.len() && &data[..IVF_SIGNATURE.len()] == IVF_SIGNATURE
+}
+
+/// Extract the frame payloads from an AV1 IVF container.
+fn extract_ivf_frames(data: &[u8]) -> Result<Vec<&[u8]>, String> {
+    if data.len() < IVF_HEADER_MIN_LEN {
+        return Err("the IVF header is too short".to_string());
+    }
+    if &data[..IVF_SIGNATURE.len()] != IVF_SIGNATURE {
+        return Err("the buffer does not carry an IVF signature".to_string());
+    }
+    let version = u16::from_le_bytes([data[4], data[5]]);
+    if version != 0 {
+        return Err(format!("the IVF container has unsupported version {version}"));
+    }
+    let header_len = usize::from(u16::from_le_bytes([data[6], data[7]]));
+    if header_len < IVF_HEADER_MIN_LEN || header_len > data.len() {
+        return Err("the IVF header length is outside the file".to_string());
+    }
+    let fourcc = &data[8..12];
+    if fourcc != IVF_AV1_FOURCC {
+        let codec = String::from_utf8_lossy(fourcc);
+        return Err(format!("the IVF container carries codec {codec:?}, not AV1"));
+    }
+
+    let mut frames = Vec::new();
+    let mut offset = header_len;
+    while offset < data.len() {
+        if offset + IVF_FRAME_HEADER_LEN > data.len() {
+            return Err("the IVF frame header is truncated".to_string());
+        }
+        let frame_size = u32::from_le_bytes([
+            data[offset],
+            data[offset + 1],
+            data[offset + 2],
+            data[offset + 3],
+        ]) as usize;
+        offset += IVF_FRAME_HEADER_LEN;
+        let end = offset
+            .checked_add(frame_size)
+            .ok_or_else(|| "the IVF frame size does not fit".to_string())?;
+        if end > data.len() {
+            return Err("the IVF frame payload is truncated".to_string());
+        }
+        frames.push(&data[offset..end]);
+        offset = end;
+    }
+    if frames.is_empty() || frames.iter().all(|frame| frame.is_empty()) {
+        return Err("the IVF container carries no AV1 frames".to_string());
+    }
+    Ok(frames)
+}
+
+/// Merge newly parsed AV1 HDR metadata (CLL or MDCV) into an existing slot.
+fn merge_hdr_metadata(slot: &mut Option<HdrMetadata>, incoming: HdrMetadata) {
+    match slot {
+        None => *slot = Some(incoming),
+        Some(existing) => {
+            if incoming.max_content_light_level != 0 || incoming.max_frame_average_light_level != 0 {
+                existing.max_content_light_level = incoming.max_content_light_level;
+                existing.max_frame_average_light_level = incoming.max_frame_average_light_level;
+            }
+            if incoming.max_display_mastering_luminance != 0
+                || incoming.min_display_mastering_luminance != 0
+                || incoming.white_point != (0, 0)
+                || incoming.display_primaries != [(0, 0); 3]
+            {
+                existing.display_primaries = incoming.display_primaries;
+                existing.white_point = incoming.white_point;
+                existing.max_display_mastering_luminance = incoming.max_display_mastering_luminance;
+                existing.min_display_mastering_luminance = incoming.min_display_mastering_luminance;
+            }
+        }
+    }
+}
+
+/// Parse one contiguous slice of AV1 open bitstream units into `stream`.
+fn parse_av1_obus_into(
+    data: &[u8],
+    stream: &mut Av1Stream,
+    require_size_field: bool,
+) -> Result<(), String> {
     let mut offset = 0usize;
     while offset < data.len() {
         let unit = split_obu(&data[offset..])?;
+        if require_size_field && !unit.header.has_size_field {
+            return Err(
+                "raw AV1 low-overhead bitstream requires explicit OBU size fields".to_string(),
+            );
+        }
         let unit_type = unit.header.unit_type;
         let bytes = data[offset..offset + unit.length].to_vec();
         stream.units.push(ObuUnit { unit_type, bytes: bytes.clone() });
@@ -1746,17 +2328,69 @@ pub fn parse_av1_stream(data: &[u8]) -> Result<Av1Stream, String> {
                 }
             }
             OBU_METADATA => {
-                if stream.hdr.is_none() {
-                    if let Ok(metadata) = parse_av1_metadata(&bytes) {
-                        stream.hdr = Some(metadata);
-                    }
+                if let Ok(metadata) = parse_av1_metadata(&bytes) {
+                    merge_hdr_metadata(&mut stream.hdr, metadata);
                 }
             }
             _ => {}
         }
         offset += unit.length;
     }
+    Ok(())
+}
+
+/// Read an AV1 stream from raw open bitstream units, an IVF container, or an ISO-BMFF (`.mp4`) container.
+pub fn parse_av1_stream(data: &[u8]) -> Result<Av1Stream, String> {
+    reject_unsupported_container(data)?;
+    if is_iso_bmff_container(data) {
+        return extract_iso_bmff_av1(data)?.ok_or_else(|| {
+            "the ISO-BMFF (.mp4) container carries no AV1 video track".to_string()
+        });
+    }
+    let mut stream = Av1Stream::default();
+    if is_ivf_container(data) {
+        for frame in extract_ivf_frames(data)? {
+            parse_av1_obus_into(frame, &mut stream, false)?;
+        }
+    } else {
+        parse_av1_obus_into(data, &mut stream, true)?;
+    }
+    if stream.sequence_header.is_none() {
+        return Err("the stream carries no AV1 sequence header".to_string());
+    }
     Ok(stream)
+}
+
+/// Either a decoded HEVC bitstream or a decoded AV1 bitstream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParsedBitstream {
+    /// An HEVC stream (Annex-B elementary stream or ISO-BMFF `hvc1`/`hev1`).
+    Hevc(HevcStream),
+    /// An AV1 stream (low-overhead `.obu`, `.ivf`, or ISO-BMFF `av01`).
+    Av1(Av1Stream),
+}
+
+/// Detect and parse an HEVC or AV1 bitstream or supported container (`.obu`, `.ivf`, `.hevc`, `.mp4`).
+pub fn parse_bitstream(data: &[u8]) -> Result<ParsedBitstream, String> {
+    reject_unsupported_container(data)?;
+    if is_iso_bmff_container(data) {
+        if let Some(av1) = extract_iso_bmff_av1(data)? {
+            return Ok(ParsedBitstream::Av1(av1));
+        }
+        if let Some(hevc) = extract_iso_bmff_hevc(data)? {
+            return Ok(ParsedBitstream::Hevc(hevc));
+        }
+        return Err(
+            "the ISO-BMFF (.mp4) container carries no HEVC or AV1 video track".to_string(),
+        );
+    }
+    if is_ivf_container(data) {
+        return Ok(ParsedBitstream::Av1(parse_av1_stream(data)?));
+    }
+    if leads_with_annex_b_start_code(data) {
+        return Ok(ParsedBitstream::Hevc(parse_hevc_stream(data)?));
+    }
+    Ok(ParsedBitstream::Av1(parse_av1_stream(data)?))
 }
 
 /// Read the high dynamic range information an AV1 metadata unit carries.
@@ -1770,47 +2404,83 @@ pub fn parse_av1_metadata(obu: &[u8]) -> Result<HdrMetadata, String> {
     let mut metadata = HdrMetadata::default();
     match metadata_type {
         METADATA_TYPE_CONTENT_LIGHT_LEVEL => {
-            if payload.len() < 8 {
+            if payload.len() == 5 && payload[4] == 0x80 {
+                // AV1 spec 5.8.3 (`metadata_hdr_cll`): 16-bit max_cll + 16-bit max_fall (in nits)
+                // followed by OBU trailing stop bit byte (0x80).
+                let max_cll = u16::from_be_bytes([payload[0], payload[1]]);
+                let max_fall = u16::from_be_bytes([payload[2], payload[3]]);
+                metadata.max_content_light_level = u32::from(max_cll).saturating_mul(10_000);
+                metadata.max_frame_average_light_level = u32::from(max_fall).saturating_mul(10_000);
+            } else if payload.len() >= 8 {
+                metadata.max_content_light_level = u32::from_be_bytes([
+                    payload[0],
+                    payload[1],
+                    payload[2],
+                    payload[3],
+                ]);
+                metadata.max_frame_average_light_level = u32::from_be_bytes([
+                    payload[4],
+                    payload[5],
+                    payload[6],
+                    payload[7],
+                ]);
+            } else {
                 return Err("the content light level payload is too short".to_string());
             }
-            metadata.max_content_light_level = u32::from_be_bytes([
-                payload[0],
-                payload[1],
-                payload[2],
-                payload[3],
-            ]);
-            metadata.max_frame_average_light_level = u32::from_be_bytes([
-                payload[4],
-                payload[5],
-                payload[6],
-                payload[7],
-            ]);
         }
         METADATA_TYPE_MASTERING_DISPLAY => {
             if payload.len() < 24 {
                 return Err("the mastering display payload is too short".to_string());
             }
-            for index in 0..3 {
-                let x = u16::from_be_bytes([payload[index * 4], payload[index * 4 + 1]]);
-                let y = u16::from_be_bytes([payload[index * 4 + 2], payload[index * 4 + 3]]);
-                metadata.display_primaries[index] = (x, y);
+            if payload.len() == 25 && payload[24] == 0x80 {
+                // AV1 spec 5.8.4 (`metadata_hdr_mdcv`): chromaticities in 0.16 (1/65536),
+                // luminance_max in 24.8 (1/256 nit), luminance_min in 18.14 (1/16384 nit),
+                // followed by OBU trailing stop bit byte (0x80). Convert into HdrMetadata's
+                // canonical 1/50000 chromaticity and 1/10000-nit luminance units.
+                let scale_coord = |raw: u16| -> u16 {
+                    ((u32::from(raw) * 50_000 + 32_768) / 65_536).min(u32::from(u16::MAX)) as u16
+                };
+                for index in 0..3 {
+                    let x = u16::from_be_bytes([payload[index * 4], payload[index * 4 + 1]]);
+                    let y = u16::from_be_bytes([payload[index * 4 + 2], payload[index * 4 + 3]]);
+                    metadata.display_primaries[index] = (scale_coord(x), scale_coord(y));
+                }
+                let wx = u16::from_be_bytes([payload[12], payload[13]]);
+                let wy = u16::from_be_bytes([payload[14], payload[15]]);
+                metadata.white_point = (scale_coord(wx), scale_coord(wy));
+                let lum_max_24_8 =
+                    u32::from_be_bytes([payload[16], payload[17], payload[18], payload[19]]);
+                let lum_min_18_14 =
+                    u32::from_be_bytes([payload[20], payload[21], payload[22], payload[23]]);
+                metadata.max_display_mastering_luminance =
+                    ((u64::from(lum_max_24_8) * 10_000 + 128) / 256).min(u64::from(u32::MAX))
+                        as u32;
+                metadata.min_display_mastering_luminance =
+                    ((u64::from(lum_min_18_14) * 10_000 + 8_192) / 16_384).min(u64::from(u32::MAX))
+                        as u32;
+            } else {
+                for index in 0..3 {
+                    let x = u16::from_be_bytes([payload[index * 4], payload[index * 4 + 1]]);
+                    let y = u16::from_be_bytes([payload[index * 4 + 2], payload[index * 4 + 3]]);
+                    metadata.display_primaries[index] = (x, y);
+                }
+                metadata.white_point = (
+                    u16::from_be_bytes([payload[12], payload[13]]),
+                    u16::from_be_bytes([payload[14], payload[15]]),
+                );
+                metadata.max_display_mastering_luminance = u32::from_be_bytes([
+                    payload[16],
+                    payload[17],
+                    payload[18],
+                    payload[19],
+                ]);
+                metadata.min_display_mastering_luminance = u32::from_be_bytes([
+                    payload[20],
+                    payload[21],
+                    payload[22],
+                    payload[23],
+                ]);
             }
-            metadata.white_point = (
-                u16::from_be_bytes([payload[12], payload[13]]),
-                u16::from_be_bytes([payload[14], payload[15]]),
-            );
-            metadata.max_display_mastering_luminance = u32::from_be_bytes([
-                payload[16],
-                payload[17],
-                payload[18],
-                payload[19],
-            ]);
-            metadata.min_display_mastering_luminance = u32::from_be_bytes([
-                payload[20],
-                payload[21],
-                payload[22],
-                payload[23],
-            ]);
         }
         _ => return Err("the metadata unit carries no high dynamic range information".to_string()),
     }
@@ -2380,8 +3050,7 @@ pub(crate) mod tests {
         bits.u(3, 2);
         bits.u(1, 0);
         bits.u(1, 0);
-        // The picture carries no timing, no decoder model and no display delay.
-        bits.u(1, 0);
+        // The picture carries no timing (so no decoder model flag) and no display delay.
         bits.u(1, 0);
         bits.u(1, 0);
         // The operating point of the picture: level 3.0.
@@ -2441,6 +3110,10 @@ pub(crate) mod tests {
         bits.u(11, 1079);
         // The tools the picture was coded with.
         bits.u(1, 1);
+        bits.u(1, 1);
+        bits.u(1, 1);
+        // enable_superres, enable_cdef, enable_restoration
+        bits.u(1, 0);
         bits.u(1, 1);
         bits.u(1, 1);
         // The colour of the picture.
@@ -2781,7 +3454,12 @@ pub(crate) mod tests {
         assert_eq!(parsed.level_name(), "3.1");
         assert_eq!(parsed.width, 1920);
         assert_eq!(parsed.height, 1080);
+        assert_eq!(parsed.bit_depth, 8);
         assert_eq!(parsed.frame_rate, None);
+        let colour = parsed.colour.expect("the still header carries colour");
+        assert_eq!(colour.primaries, 9);
+        assert_eq!(colour.transfer_characteristics, 16);
+        assert_eq!(colour.matrix_coefficients, 9);
     }
 
     #[test]
@@ -3079,5 +3757,290 @@ pub(crate) mod tests {
     fn a_truncated_sequence_header_is_refused() {
         let full = av1_sequence_header();
         assert!(parse_sequence_header(&full[..full.len() - 2]).is_err());
+    }
+
+    /// Wrap frame payloads inside an IVF container header (`DKIF` + `AV01`).
+    fn wrap_ivf(fourcc: &[u8; 4], width: u16, height: u16, frames: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"DKIF");
+        out.extend_from_slice(&0u16.to_le_bytes()); // version
+        out.extend_from_slice(&32u16.to_le_bytes()); // header length
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        out.extend_from_slice(&25u32.to_le_bytes()); // timebase den
+        out.extend_from_slice(&1u32.to_le_bytes()); // timebase num
+        out.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // unused
+        for (pts, frame) in frames.iter().enumerate() {
+            out.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(pts as u64).to_le_bytes());
+            out.extend_from_slice(frame);
+        }
+        out
+    }
+
+    #[test]
+    fn real_rav1e_and_libaom_sequence_headers_parse_cleanly() {
+        // Real librav1e Main profile yuv420p 128x96 OBU (TD + Sequence Header).
+        let rav1e_yuv420p: &[u8] = &[
+            0x12, 0x00, 0x0a, 0x0d, 0x00, 0x00, 0x00, 0xf9, 0x9b, 0xfd, 0xf1, 0x08, 0x56, 0x40,
+            0x80, 0x80, 0x85,
+        ];
+        let stream = parse_av1_stream(rav1e_yuv420p).expect("rav1e yuv420p OBU parses");
+        let header = stream.sequence_header.expect("rav1e carries sequence header");
+        assert_eq!(header.profile, 0);
+        assert_eq!(header.profile_name(), "main");
+        assert_eq!(header.level_index, 31);
+        assert_eq!(header.level_name(), "max");
+        assert_eq!(header.width, 128);
+        assert_eq!(header.height, 96);
+        assert_eq!(header.bit_depth, 8);
+        assert!(!header.monochrome);
+        assert!(header.chroma_subsampling_x);
+        assert!(header.chroma_subsampling_y);
+        assert_eq!(header.frame_rate, None);
+        assert!(!header.film_grain_params_present);
+        let colour = header.colour.expect("colour config present");
+        assert_eq!(colour.primaries, 2);
+        assert_eq!(colour.transfer_characteristics, 2);
+        assert_eq!(colour.matrix_coefficients, 2);
+        assert!(!colour.full_range);
+
+        // Real libaom-av1 Main profile yuv420p 128x96 OBU.
+        let libaom_yuv420p: &[u8] = &[
+            0x12, 0x00, 0x0a, 0x0a, 0x00, 0x00, 0x00, 0x03, 0x37, 0xfb, 0xe7, 0xff, 0xcc, 0x02,
+        ];
+        let stream = parse_av1_stream(libaom_yuv420p).expect("libaom yuv420p OBU parses");
+        let header = stream.sequence_header.expect("libaom carries sequence header");
+        assert_eq!(header.profile, 0);
+        assert_eq!(header.level_index, 0);
+        assert_eq!(header.level_name(), "2.0");
+        assert_eq!(header.width, 128);
+        assert_eq!(header.height, 96);
+        assert_eq!(header.bit_depth, 8);
+        assert!(header.chroma_subsampling_x && header.chroma_subsampling_y);
+
+        // Real libaom-av1 Main profile 10-bit BT.2020 PQ HDR 128x96 OBU.
+        let libaom_hdr: &[u8] = &[
+            0x12, 0x00, 0x0a, 0x0d, 0x00, 0x00, 0x00, 0x03, 0x37, 0xfb, 0xe7, 0xff, 0xce, 0x84,
+            0x88, 0x04, 0x82,
+        ];
+        let stream = parse_av1_stream(libaom_hdr).expect("libaom 10-bit HDR OBU parses");
+        let header = stream.sequence_header.expect("libaom HDR carries sequence header");
+        assert_eq!(header.profile, 0);
+        assert_eq!(header.bit_depth, 10);
+        assert_eq!(header.width, 128);
+        assert_eq!(header.height, 96);
+        assert!(header.is_high_dynamic_range());
+        let colour = header.colour.expect("HDR colour config present");
+        assert_eq!(colour.primaries, 9);
+        assert_eq!(colour.transfer_characteristics, 16);
+        assert_eq!(colour.matrix_coefficients, 9);
+        assert!(!colour.full_range);
+    }
+
+    #[test]
+    fn sequence_header_with_decoder_model_and_display_delay_parses_all_operating_points() {
+        let mut bits = BitWriter::new();
+        bits.u(3, 0); // main profile
+        bits.u(1, 0); // still_picture
+        bits.u(1, 0); // reduced_still_picture_header
+        // timing_info_present_flag = 1
+        bits.u(1, 1);
+        bits.u(32, 1); // num_units_in_display_tick
+        bits.u(32, 30); // time_scale
+        bits.u(1, 1); // equal_picture_interval
+        bits.uvlc(0); // num_ticks_per_picture_minus_1 = 0 -> 1 tick/picture
+        // decoder_model_info_present_flag = 1
+        bits.u(1, 1);
+        bits.u(5, 9); // buffer_delay_length_minus_1 = 9 -> 10 bits! (distinct from removal length!)
+        bits.u(32, 1); // num_units_in_decoding_tick
+        bits.u(5, 15); // buffer_removal_time_length_minus_1 = 15 -> 16 bits
+        bits.u(5, 15); // frame_presentation_time_length_minus_1 = 15 -> 16 bits
+        // initial_display_delay_present_flag = 1
+        bits.u(1, 1);
+        // operating_points_cnt_minus_1 = 1 -> 2 operating points
+        bits.u(5, 1);
+        // Operating point 0: level 4.0 (idx 8 > 7 -> tier 1), decoder model present, display delay present
+        bits.u(12, 0x0101);
+        bits.u(5, 8);
+        bits.u(1, 1); // tier = 1
+        bits.u(1, 1); // decoder_model_present_for_this_op[0] = 1
+        bits.u(10, 123); // decoder_buffer_delay (10 bits, per buffer_delay_length_minus_1 + 1)
+        bits.u(10, 456); // encoder_buffer_delay (10 bits)
+        bits.u(1, 0); // low_delay_mode_flag
+        bits.u(1, 1); // initial_display_delay_present_for_this_op[0] = 1
+        bits.u(4, 3); // initial_display_delay_minus_1[0]
+        // Operating point 1: level 2.0 (idx 0 <= 7 -> no tier), decoder model absent, display delay absent
+        bits.u(12, 0x0001);
+        bits.u(5, 0);
+        bits.u(1, 0); // decoder_model_present_for_this_op[1] = 0
+        bits.u(1, 0); // initial_display_delay_present_for_this_op[1] = 0 (no 4-bit field follows!)
+        // Frame dimensions: 640x360
+        bits.u(4, 9); // 10 width bits
+        bits.u(4, 8); // 9 height bits
+        bits.u(10, 639);
+        bits.u(9, 359);
+        bits.u(1, 0); // frame_id_numbers_present_flag
+        bits.u(1, 0); // use_128x128_superblock
+        bits.u(1, 1); // enable_filter_intra
+        bits.u(1, 1); // enable_intra_edge_filter
+        bits.u(1, 0); // interintra
+        bits.u(1, 0); // masked
+        bits.u(1, 0); // warped
+        bits.u(1, 0); // dual
+        bits.u(1, 0); // enable_order_hint = 0
+        bits.u(1, 1); // seq_choose_screen_content_tools = 1
+        bits.u(1, 1); // seq_choose_integer_mv = 1
+        bits.u(1, 0); // superres
+        bits.u(1, 1); // cdef
+        bits.u(1, 1); // restoration
+        // color_config: 8-bit BT.709 limited
+        bits.u(1, 0); // high_bitdepth
+        bits.u(1, 0); // mono_chrome
+        bits.u(1, 1); // color_description_present_flag
+        bits.u(8, 1); // bt709
+        bits.u(8, 1); // bt709
+        bits.u(8, 1); // bt709
+        bits.u(1, 0); // limited range
+        bits.u(2, 1); // chroma_sample_position = vertical
+        bits.u(1, 0); // separate_uv_delta_q
+        bits.u(1, 1); // film_grain_params_present = true
+        bits.stop();
+
+        let parsed = parse_sequence_header(&obu(OBU_SEQUENCE_HEADER, &bits.finish()))
+            .expect("multi-op header with decoder model and display delay parses");
+        assert_eq!(parsed.profile, 0);
+        assert_eq!(parsed.level_index, 8);
+        assert_eq!(parsed.level_name(), "4.0");
+        assert_eq!(parsed.tier, 1);
+        assert_eq!(parsed.width, 640);
+        assert_eq!(parsed.height, 360);
+        assert_eq!(parsed.bit_depth, 8);
+        assert_eq!(parsed.frame_rate, Some((30, 1)));
+        assert_eq!(parsed.chroma_sample_position, 1);
+        assert!(parsed.film_grain_params_present);
+        let colour = parsed.colour.expect("colour description parsed");
+        assert_eq!(colour.primaries, 1);
+        assert_eq!(colour.transfer_characteristics, 1);
+        assert_eq!(colour.matrix_coefficients, 1);
+        assert!(!colour.full_range);
+    }
+
+    #[test]
+    fn av1_ivf_container_extracts_sequence_header_and_metadata() {
+        let rav1e_yuv420p: &[u8] = &[
+            0x12, 0x00, 0x0a, 0x0d, 0x00, 0x00, 0x00, 0xf9, 0x9b, 0xfd, 0xf1, 0x08, 0x56, 0x40,
+            0x80, 0x80, 0x85,
+        ];
+        let meta = av1_metadata();
+        let ivf = wrap_ivf(b"AV01", 128, 96, &[rav1e_yuv420p, &meta]);
+        let stream = parse_av1_stream(&ivf).expect("AV1 IVF container parses");
+        let header = stream
+            .sequence_header
+            .expect("IVF frame carries sequence header");
+        assert_eq!(header.profile, 0);
+        assert_eq!(header.width, 128);
+        assert_eq!(header.height, 96);
+        assert_eq!(header.bit_depth, 8);
+        let hdr = stream.hdr.expect("IVF frame carries HDR metadata");
+        assert_eq!(hdr.max_content_light_level, 1000);
+        assert_eq!(hdr.max_frame_average_light_level, 400);
+
+        // Non-AV1 IVF (e.g. VP90) and truncated IVF are refused cleanly.
+        let vp9_ivf = wrap_ivf(b"VP90", 128, 96, &[rav1e_yuv420p]);
+        assert!(parse_av1_stream(&vp9_ivf).is_err());
+        assert!(parse_av1_stream(&ivf[..20]).is_err());
+        assert!(parse_av1_stream(&ivf[..ivf.len() - 2]).is_err());
+    }
+
+    #[test]
+    fn truncated_extension_obu_is_refused_without_panicking() {
+        // Extension flag set (0x04), but only 1 byte present.
+        assert!(split_obu(&[(OBU_SEQUENCE_HEADER << 3) | 0x04]).is_err());
+    }
+
+    #[test]
+    fn reserved_zero_obu_header_only_ivf_garbage_and_mkv_are_rejected_cleanly() {
+        // Leading 0x00 (reserved OBU type 0, size-less) must never fake an AV1 unit.
+        assert!(parse_obu_header(&[0x00]).is_err());
+        assert!(split_obu(&[0x00, 0x00, 0x00, 0x1c, b'f', b't', b'y', b'p']).is_err());
+        assert!(parse_av1_stream(&[0x00; 64]).is_err());
+        assert!(parse_bitstream(&[0x00; 64]).is_err());
+
+        // Header-only IVF (0 frames) must fail cleanly instead of returning sequence_header: null.
+        let empty_ivf = wrap_ivf(b"AV01", 128, 96, &[]);
+        assert!(parse_av1_stream(&empty_ivf).is_err());
+        assert!(parse_bitstream(&empty_ivf).is_err());
+
+        // 1 KB deterministic pseudo-random garbage must fail cleanly.
+        let garbage: Vec<u8> = (0..1024u32)
+            .map(|i| ((i.wrapping_mul(1103515245).wrapping_add(12345)) >> 16) as u8)
+            .collect();
+        assert!(parse_av1_stream(&garbage).is_err());
+        assert!(parse_bitstream(&garbage).is_err());
+
+        // Matroska/WebM EBML header must report a clear container message, not "forbidden bit".
+        let mut mkv = vec![0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01];
+        mkv.resize(128, 0x80);
+        let err = parse_bitstream(&mkv).unwrap_err();
+        assert!(
+            err.contains("Matroska/WebM"),
+            "expected clear MKV/WebM container error, got: {err}"
+        );
+        assert!(
+            !err.contains("forbidden bit"),
+            "MKV/WebM error must not blame OBU forbidden bit: {err}"
+        );
+    }
+
+    #[test]
+    fn iso_bmff_mp4_with_av1c_parses_sequence_header_and_rejects_non_av1_hevc_mp4() {
+        fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let size = (8 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(size as usize);
+            out.extend_from_slice(&size.to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        let seq_obu = av1_sequence_header();
+        let av1c_record = build_av1c_from_sequence_header(&seq_obu).expect("build av1C");
+        let av1c_box = mp4_box(b"av1C", &av1c_record);
+
+        let mut av01_payload = vec![0u8; 78];
+        av01_payload.extend_from_slice(&av1c_box);
+        let av01_box = mp4_box(b"av01", &av01_payload);
+
+        let mut stsd_payload = vec![0u8; 4]; // version + flags
+        stsd_payload.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
+        stsd_payload.extend_from_slice(&av01_box);
+        let stsd_box = mp4_box(b"stsd", &stsd_payload);
+        let stbl_box = mp4_box(b"stbl", &stsd_box);
+        let minf_box = mp4_box(b"minf", &stbl_box);
+        let mdia_box = mp4_box(b"mdia", &minf_box);
+        let trak_box = mp4_box(b"trak", &mdia_box);
+        let moov_box = mp4_box(b"moov", &trak_box);
+        let ftyp_box = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isomav01mp41");
+
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&ftyp_box);
+        mp4.extend_from_slice(&moov_box);
+
+        let parsed = parse_bitstream(&mp4).expect("AV1 ISO-BMFF MP4 parses");
+        match parsed {
+            ParsedBitstream::Av1(stream) => {
+                let header = stream.sequence_header.expect("MP4 av1C carries sequence header");
+                assert_eq!(header.width, 1920);
+                assert_eq!(header.height, 1080);
+                assert_eq!(header.bit_depth, 10);
+            }
+            ParsedBitstream::Hevc(_) => panic!("expected AV1 from av01 MP4"),
+        }
+
+        // An ISO-BMFF file with only ftyp (or an H.264 avc1 track) is rejected cleanly.
+        assert!(parse_bitstream(&ftyp_box).is_err());
     }
 }

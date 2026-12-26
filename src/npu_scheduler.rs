@@ -1709,6 +1709,324 @@ impl Scheduler {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The operation surface
+// ---------------------------------------------------------------------------
+
+/// The workload scheduler operation: the CLI and the serve bridge drive it
+/// to report how the machine places compute across its accelerators.
+///
+/// The input names the representative plane the scheduler is asked to place;
+/// every field is optional:
+/// * `action` — "schedule" (the default) or "status". A schedule call places
+///   one representative job and reports where it lands under the saved
+///   preference and under every engine the router holds; a status call
+///   reports the machine as it stands, without placing a job.
+/// * `width`, `height` — the plane size in pixels; 1920 by 1080 by default.
+/// * `channels` — the plane's channels; 3 by default.
+/// * `preferred` — "auto" (the default; the saved accelerator setting),
+///   "npu", "gpu" or "cpu".
+///
+const WORKLOAD_SCHEDULER_FIELDS: [&str; 5] = [
+    "action",
+    "width",
+    "height",
+    "channels",
+    "preferred",
+];
+
+fn scheduler_text<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> R<Option<&'a str>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+fn scheduler_positive_u32(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> R<Option<u32>> {
+    match map.get(key) {
+        None => Ok(None),
+        Some(serde_json::Value::Number(num)) => {
+            let raw = num
+                .as_u64()
+                .ok_or_else(|| format!("{key} must be a positive integer"))?;
+            if raw == 0 {
+                return Err(format!("{key} must be at least 1"));
+            }
+            let parsed = u32::try_from(raw)
+                .map_err(|_| format!("{key} exceeds 32-bit geometry"))?;
+            Ok(Some(parsed))
+        }
+        Some(_) => Err(format!("{key} must be a positive integer")),
+    }
+}
+
+/// Validate persisted `workload_scheduler` defaults against the strict saved
+/// field allowlist and lowercase accelerator modes.
+pub fn validate_defaults(map: &serde_json::Map<String, serde_json::Value>) -> R<()> {
+    const SAVED_FIELDS: [&str; 4] = ["width", "height", "channels", "preferred"];
+    for key in map.keys() {
+        if !SAVED_FIELDS.contains(&key.as_str()) {
+            return Err(format!("workload_scheduler: unknown field {key:?}"));
+        }
+    }
+    let _ = scheduler_positive_u32(map, "width")?;
+    let _ = scheduler_positive_u32(map, "height")?;
+    let _ = scheduler_positive_u32(map, "channels")?;
+    match scheduler_text(map, "preferred")? {
+        None | Some("auto" | "npu" | "gpu" | "cpu") => Ok(()),
+        Some(other) => Err(format!("Unknown accelerator {other:?}")),
+    }
+}
+
+/// The report carries the accelerators the operating system exposes, the
+/// compute and signal paths the platform reports, the saved scheduler
+/// configuration, and — for a schedule call — the placement of the
+/// representative job, so the queue across NPU, GPU and CPU is visible.
+pub fn operation(input: &serde_json::Value) -> R<serde_json::Value> {
+    let map = input
+        .as_object()
+        .ok_or_else(|| "workload_scheduler: expected a JSON object".to_string())?;
+    for key in map.keys() {
+        if !WORKLOAD_SCHEDULER_FIELDS.contains(&key.as_str()) {
+            return Err(format!("workload_scheduler: unknown field {key:?}"));
+        }
+    }
+    let action = match scheduler_text(map, "action")? {
+        None | Some("schedule") => "schedule",
+        Some("status") => "status",
+        Some(other) => return Err(format!("Unknown action {other:?}")),
+    };
+    let width = scheduler_positive_u32(map, "width")?.unwrap_or(1920);
+    let height = scheduler_positive_u32(map, "height")?.unwrap_or(1080);
+    let channels = scheduler_positive_u32(map, "channels")?.unwrap_or(3);
+    let saved = crate::overrides::accelerator_options()?;
+    let requested = match scheduler_text(map, "preferred")? {
+        None | Some("auto") => match saved.0.as_str() {
+            "npu" => "npu",
+            "gpu" => "gpu",
+            "cpu" => "cpu",
+            _ => "auto",
+        },
+        Some("npu") => "npu",
+        Some("gpu") => "gpu",
+        Some("cpu") => "cpu",
+        Some(other) => return Err(format!("Unknown accelerator {other:?}")),
+    };
+    let (tile, halo) = scheduler_geometry(saved.1, saved.2, width, height)?;
+    let policy = crate::memory_budget::shared_policy();
+    let system_ceiling = policy.system_ceiling();
+    let report = disc_os_ffi::compute::probe();
+    let signal = disc_os_ffi::signal::probe();
+    let accelerators = disc_os_ffi::accel::accelerators();
+    let capacity = policy.capacity;
+    let mut out = serde_json::json!({
+        "operation": "workload_scheduler",
+        "action": action,
+        "requested": requested,
+        "configuration": {
+            "tile": tile.width,
+            "halo": halo,
+            "budget_ms": saved.3,
+        },
+        "devices": {
+            "accelerators": accelerators
+                .iter()
+                .map(|accelerator| serde_json::json!({
+                    "kind": accelerator.device.kind.label(),
+                    "name": accelerator.device.name,
+                    "device_bytes": accelerator.device_bytes,
+                    "shared_bytes": accelerator.shared_bytes,
+                    "unified": accelerator.unified,
+                    "compute": accelerator.compute,
+                    "preference": match accelerator.preference {
+                        disc_os_ffi::accel::ComputePreference::HighPerformance => "high_performance",
+                        disc_os_ffi::accel::ComputePreference::MinimumPower => "minimum_power",
+                        disc_os_ffi::accel::ComputePreference::Unspecified => "unspecified",
+                    },
+                    "ml_engines": accelerator.ml.as_ref().map_or(0, |ml| ml.engines.len() as u64),
+                }))
+                .collect::<Vec<_>>(),
+            "compute": {
+                "adapters": report.adapters,
+                "device_count": report.devices.len() as u64,
+                "npu": report.npu.as_ref().err().cloned(),
+                "gpu": report.gpu.as_ref().err().cloned(),
+                "direct_ml": report.direct_ml.as_ref().err().cloned(),
+            },
+            "dsp": {
+                "request": signal.request,
+                "file": signal.file.as_ref().err().cloned(),
+                "library": signal.library.as_ref().err().cloned(),
+                "shell": signal.shell.as_ref().err().cloned(),
+                "session": signal.session.as_ref().err().cloned(),
+                "queue": signal.queue.as_ref().err().cloned(),
+                "transport": signal.transport.as_ref().err().cloned(),
+                "unsigned": signal.unsigned.as_ref().err().cloned(),
+            },
+        },
+        "workload": {
+            "width": width,
+            "height": height,
+            "channels": channels,
+            "format": ElementFormat::Float16.label(),
+        },
+        "budget": {
+            "mode": policy.mode.key(),
+            "system_total_bytes": capacity.system_total,
+            "system_available_bytes": capacity.system_available,
+            "system_ceiling_bytes": system_ceiling,
+        },
+    });
+    if action == "status" {
+        return Ok(out);
+    }
+    let gpu_engine = graphics_engine();
+    let mut profiles = Vec::new();
+    if report.npu.is_ok() {
+        profiles.push(DeviceProfile::accelerator(
+            Engine::HexagonNpu,
+            FORMAT_INT8,
+            accelerators
+                .iter()
+                .find(|accelerator| accelerator.device.kind == disc_os_ffi::accel::Kind::Npu)
+                .map_or(0, |accelerator| accelerator.device_bytes),
+            accelerators.iter().any(|accelerator| accelerator.unified),
+        ));
+    }
+    if report.gpu.is_ok() {
+        profiles.push(DeviceProfile::accelerator(
+            gpu_engine,
+            FORMAT_FLOAT16,
+            accelerators
+                .iter()
+                .find(|accelerator| accelerator.device.kind == disc_os_ffi::accel::Kind::Gpu)
+                .map_or(0, |accelerator| accelerator.device_bytes),
+            accelerators.iter().any(|accelerator| accelerator.unified),
+        ));
+    }
+    profiles.push(DeviceProfile::cpu());
+    let scheduler = Scheduler::new(ComputeRouter::new(profiles, policy), tile, halo);
+    let spec = TensorSpec::new(
+        TensorShape::new(vec![channels, width, height]),
+        QuantizationDescriptor::float16(),
+    );
+    let preferred = match requested {
+        "npu" => Some(Engine::HexagonNpu),
+        "gpu" => Some(gpu_engine),
+        "cpu" => Some(Engine::Cpu),
+        _ => None,
+    };
+    let request = ComputeRequest {
+        id: 0,
+        input: spec.clone(),
+        output: spec,
+        max_batch: 1,
+        preferred,
+    };
+    let decision = scheduler
+        .router()
+        .route(&request)
+        .map_err(|error| error.to_string())?;
+    let plan = scheduler
+        .plan(&request)
+        .map_err(|error| error.to_string())?;
+    let mut placements = Vec::new();
+    for engine in [Engine::HexagonNpu, gpu_engine, Engine::Cpu] {
+        let placed = ComputeRequest {
+            id: 0,
+            input: request.input.clone(),
+            output: request.output.clone(),
+            max_batch: 1,
+            preferred: Some(engine),
+        };
+        let placement_decision = match scheduler.router().route(&placed) {
+            Ok(decision) => decision,
+            Err(error) => {
+                placements.push(serde_json::json!({
+                    "preferred": engine.label(),
+                    "placed": false,
+                    "error": error.to_string(),
+                }));
+                continue;
+            }
+        };
+        let placement_plan = scheduler
+            .plan(&placed)
+            .map_err(|error| error.to_string())?;
+        placements.push(serde_json::json!({
+            "preferred": engine.label(),
+            "placed": true,
+            "engine": placement_decision.engine.label(),
+            "batch": placement_decision.batch,
+            "total_dispatches": placement_plan.total_dispatches,
+            "preferred_honored": placement_decision.engine == engine,
+            "skipped": placement_decision
+                .skipped
+                .iter()
+                .map(|skipped| serde_json::json!({
+                    "engine": skipped.engine.label(),
+                    "reason": skipped.reason.label(),
+                }))
+                .collect::<Vec<_>>(),
+        }));
+    }
+    let honored = preferred.is_some_and(|pref| pref == decision.engine);
+    out["selected"] = serde_json::json!(decision.engine.label());
+    out["schedule"] = serde_json::json!({
+        "engine": plan.engine.label(),
+        "batch": plan.batch,
+        "per_sample_bytes": plan.per_sample_bytes,
+        "budget_bytes": plan.budget_bytes,
+        "tiles": {
+            "slices": plan.tiles.slices,
+            "columns": plan.tiles.columns,
+            "rows": plan.tiles.rows,
+            "tiles_per_sample": plan.tiles.tiles_per_sample,
+            "tile": {
+                "width": plan.tiles.tile.width,
+                "height": plan.tiles.tile.height,
+            },
+            "halo": plan.tiles.halo,
+        },
+        "total_dispatches": plan.total_dispatches,
+        "relocated": plan.relocated.map(|relocation| serde_json::json!({
+            "from": relocation.from.label(),
+            "to": relocation.to.label(),
+            "cause": format!("{:?}", relocation.cause),
+        })),
+        "preferred_honored": honored,
+        "skipped": decision
+            .skipped
+            .iter()
+            .map(|skipped| serde_json::json!({
+                "engine": skipped.engine.label(),
+                "reason": skipped.reason.label(),
+            }))
+            .collect::<Vec<_>>(),
+        "describe": plan.describe(),
+    });
+    out["placements"] = serde_json::json!(placements);
+    Ok(out)
+}
+
+/// The tile and halo the scheduler plans with, clamped to the plane.
+fn scheduler_geometry(tile: usize, halo: usize, width: u32, height: u32) -> R<(TileShape, u32)> {
+    let tile = TileShape::new(
+        tile.min(width as usize) as u32,
+        tile.min(height as usize) as u32,
+    )?;
+    let halo = u32::try_from(halo.min(width.max(height) as usize))
+        .map_err(|_| "halo exceeds scheduler geometry".to_string())?;
+    Ok((tile, halo))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3181,5 +3499,118 @@ mod tests {
             }
         }
         assert!(!product.contains("extern crate"));
+    }
+
+    #[test]
+    fn scheduler_respects_standard_performance_and_yolo_policies() {
+        let host = MemoryCapacity::new(128 << 30, 120 << 30, 0, 0, false);
+        let tile = TileShape::new(256, 256).unwrap();
+
+        // ~90.5 GiB per-sample workload (3 x 90000 x 90000 FP16 input+output = 97.2 GB):
+        // refused by Standard (64 GiB), admitted by Performance (126 GiB) and YOLO (unbounded).
+        let mid_spec = TensorSpec::new(
+            TensorShape::new(vec![3, 90_000, 90_000]),
+            QuantizationDescriptor::float16(),
+        );
+        let mid_req = ComputeRequest {
+            id: 1,
+            input: mid_spec.clone(),
+            output: mid_spec,
+            max_batch: 1,
+            preferred: None,
+        };
+
+        // 480 GB per-sample workload (3 x 200000 x 200000 FP16 input+output):
+        // refused by Standard and Performance, admitted by YOLO.
+        let huge_spec = TensorSpec::new(
+            TensorShape::new(vec![3, 200_000, 200_000]),
+            QuantizationDescriptor::float16(),
+        );
+        let huge_req = ComputeRequest {
+            id: 2,
+            input: huge_spec.clone(),
+            output: huge_spec,
+            max_batch: 1,
+            preferred: None,
+        };
+
+        let std_sched = Scheduler::new(
+            ComputeRouter::new(vec![DeviceProfile::cpu()], BudgetPolicy::new(ResourceMode::Standard, host)),
+            tile,
+            4,
+        );
+        assert!(std_sched.plan(&mid_req).is_err(), "Standard 50% ceiling must refuse mid workload");
+        let std_huge = std_sched.plan(&huge_req).unwrap_err().to_string();
+        assert!(std_huge.contains("over budget"), "{std_huge}");
+
+        let perf_sched = Scheduler::new(
+            ComputeRouter::new(vec![DeviceProfile::cpu()], BudgetPolicy::new(ResourceMode::Performance, host)),
+            tile,
+            4,
+        );
+        let perf_mid = perf_sched.plan(&mid_req).expect("Performance must admit mid workload");
+        assert_eq!(perf_mid.engine, Engine::Cpu);
+        assert!(perf_sched.plan(&huge_req).is_err(), "Performance ceiling must still refuse 480 GB workload");
+
+        let yolo_sched = Scheduler::new(
+            ComputeRouter::new(vec![DeviceProfile::cpu()], BudgetPolicy::new(ResourceMode::Yolo, host)),
+            tile,
+            4,
+        );
+        let yolo_mid = yolo_sched.plan(&mid_req).expect("YOLO must admit mid workload");
+        assert_eq!(yolo_mid.engine, Engine::Cpu);
+        let yolo_huge = yolo_sched.plan(&huge_req).expect("YOLO must admit 200000x200000 workload");
+        assert_eq!(yolo_huge.engine, Engine::Cpu);
+        assert_eq!(yolo_huge.budget_bytes, crate::memory_budget::UNBOUNDED_CEILING);
+        assert!(yolo_huge.total_dispatches > 0);
+    }
+
+    #[test]
+    fn validate_defaults_and_operation_refuse_null_action_and_invalid_fields() {
+        let null_action = operation(&serde_json::json!({ "action": null })).unwrap_err();
+        assert!(null_action.contains("action must be a string"), "{null_action}");
+
+        let ok_empty = serde_json::Map::new();
+        validate_defaults(&ok_empty).expect("empty defaults are valid");
+        for pref in ["auto", "npu", "gpu", "cpu"] {
+            let valid = serde_json::json!({
+                "width": 640,
+                "height": 360,
+                "channels": 3,
+                "preferred": pref,
+            });
+            validate_defaults(valid.as_object().unwrap()).expect("valid defaults pass");
+        }
+
+        for bad in [
+            serde_json::json!({ "bogus": 1 }),
+            serde_json::json!({ "action": "status" }),
+            serde_json::json!({ "mode": "YOLO" }),
+            serde_json::json!({ "ceiling_bytes": "abc" }),
+            serde_json::json!({ "tile_width": -1 }),
+            serde_json::json!({ "width": "abc" }),
+            serde_json::json!({ "width": 0 }),
+            serde_json::json!({ "width": -1 }),
+            serde_json::json!({ "width": null }),
+            serde_json::json!({ "height": "abc" }),
+            serde_json::json!({ "height": 0 }),
+            serde_json::json!({ "height": null }),
+            serde_json::json!({ "channels": 0 }),
+            serde_json::json!({ "channels": -1 }),
+            serde_json::json!({ "channels": null }),
+            serde_json::json!({ "preferred": "CPU" }),
+            serde_json::json!({ "preferred": "NPU" }),
+            serde_json::json!({ "preferred": "GPU" }),
+            serde_json::json!({ "preferred": "AUTO" }),
+            serde_json::json!({ "preferred": "YOLO" }),
+            serde_json::json!({ "preferred": "dsp" }),
+            serde_json::json!({ "preferred": 123 }),
+            serde_json::json!({ "preferred": null }),
+        ] {
+            assert!(
+                validate_defaults(bad.as_object().unwrap()).is_err(),
+                "expected validate_defaults to reject {bad}"
+            );
+        }
     }
 }

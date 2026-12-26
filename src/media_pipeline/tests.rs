@@ -288,12 +288,13 @@ fn the_pipeline_never_starts_an_external_media_program() {
 fn the_pipeline_holds_no_way_to_start_a_program() {
     // Every file of the pipeline is read at compile time, so this check
     // cannot be fooled by a program that is added later.
-    let sources: [(&str, &str); 26] = [
+    let sources: [(&str, &str); 32] = [
         ("media_pipeline.rs", include_str!("../media_pipeline.rs")),
         ("aac.rs", include_str!("aac.rs")),
         ("aac_lc.rs", include_str!("aac_lc.rs")),
         ("ac3.rs", include_str!("ac3.rs")),
         ("analysis.rs", include_str!("analysis.rs")),
+        ("audio_sync.rs", include_str!("audio_sync.rs")),
         ("cleanup.rs", include_str!("cleanup.rs")),
         ("color.rs", include_str!("color.rs")),
         ("compute.rs", include_str!("compute.rs")),
@@ -304,9 +305,12 @@ fn the_pipeline_holds_no_way_to_start_a_program() {
         ("h264_deblock.rs", include_str!("h264_deblock.rs")),
         ("legacy.rs", include_str!("legacy.rs")),
         ("metadata.rs", include_str!("metadata.rs")),
+        ("mkv.rs", include_str!("mkv.rs")),
+        ("mp2.rs", include_str!("mp2.rs")),
         ("mp4.rs", include_str!("mp4.rs")),
         ("mpeg2.rs", include_str!("mpeg2.rs")),
         ("mux.rs", include_str!("mux.rs")),
+        ("opus_celt.rs", include_str!("opus_celt.rs")),
         ("picture_clock.rs", include_str!("picture_clock.rs")),
         ("profile.rs", include_str!("profile.rs")),
         ("ps.rs", include_str!("ps.rs")),
@@ -315,6 +319,8 @@ fn the_pipeline_holds_no_way_to_start_a_program() {
         ("source.rs", include_str!("source.rs")),
         ("transport.rs", include_str!("transport.rs")),
         ("types.rs", include_str!("types.rs")),
+        ("vorbis.rs", include_str!("vorbis.rs")),
+        ("vp8.rs", include_str!("vp8.rs")),
     ];
     for (name, source) in sources {
         // Naming the process a scratch directory belongs to is not starting a
@@ -415,4 +421,22 @@ fn a_picture_the_layout_does_not_describe_is_handed_over_unchanged() {
     assert_eq!(y, luma, "the luma is not touched");
     assert_eq!(u, cb, "the chroma is not touched");
     assert_eq!(v, cr, "the chroma is not touched");
+}
+
+#[test]
+fn mixed_ntsc_field_clock_produces_exact_zero_drift_durations() {
+    // Reproduce Pan's Labyrinth Section 2 cadence: 29.97i (2 fields/pic) followed
+    // by 23.976p soft-telecine (2,3,2,3 fields/pic).
+    let mut fields = Vec::new();
+    fields.extend(std::iter::repeat(2u8).take(120));
+    for i in 0..120 {
+        fields.push(if i % 2 == 0 { 2 } else { 3 });
+    }
+    let durs = super::build_mixed_ntsc_durations_120k(&fields);
+    assert_eq!(durs.len(), fields.len());
+    assert!(durs[..120].iter().all(|&d| d == 4004), "29.97 runs must be exact 4004 ticks");
+    assert!(durs[120..].iter().all(|&d| d == 5005), "23.976 soft-telecine runs must be exact 5005 ticks");
+    let total_ticks: u64 = durs.iter().map(|&d| u64::from(d)).sum();
+    let expected_ticks: u64 = fields.iter().map(|&f| u64::from(f) * 2002).sum();
+    assert_eq!(total_ticks, expected_ticks, "exact zero cumulative drift");
 }

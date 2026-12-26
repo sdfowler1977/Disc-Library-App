@@ -140,6 +140,10 @@ impl AacBitWriter {
         }
     }
 
+    fn bit_len(&self) -> usize {
+        self.bytes.len() * 8 + usize::from(self.bits)
+    }
+
     fn into_bytes(mut self) -> Vec<u8> {
         while self.bits != 0 {
             self.write_bit(false);
@@ -227,6 +231,108 @@ struct QuantizedChannel {
     quants: [i32; 1024],
 }
 
+fn evaluate_quantize(mdct: &[f64; 1024], base_sf: i32, min_sf: i32) -> (QuantizedChannel, usize) {
+    let mut quants = [0i32; 1024];
+    let mut sfb_cb = [0u8; 49];
+    let mut sfb_sf = [0u8; 49];
+    let mut max_sfb = 0usize;
+    let mut spectral_bits = 0usize;
+
+    for sfb in 0..49 {
+        let start = SWB_OFFSET_1024_48[sfb];
+        let end = SWB_OFFSET_1024_48[sfb + 1];
+        let mut band_peak = 0.0f64;
+        for &x in &mdct[start..end] {
+            band_peak = band_peak.max(x.abs());
+        }
+        if band_peak < 1e-3 {
+            continue;
+        }
+        let hf_bump = if sfb >= 36 { 4 } else if sfb >= 28 { 2 } else { 0 };
+        let sf = (base_sf + hf_bump).clamp(min_sf, 235);
+        let scale = 2.0f64.powf(-0.25 * f64::from(sf - 100));
+
+        let mut any_nz = false;
+        for k in start..end {
+            let mag = (mdct[k].abs() * scale).powf(0.75);
+            let q = (mag + 0.4054).floor() as i32;
+            let q_clamped = q.min(8191);
+            if q_clamped != 0 {
+                quants[k] = if mdct[k] < 0.0 { -q_clamped } else { q_clamped };
+                any_nz = true;
+            }
+        }
+        if any_nz {
+            sfb_cb[sfb] = 11; // ESC_HCB
+            sfb_sf[sfb] = sf as u8;
+            max_sfb = sfb + 1;
+            let mut k = start;
+            while k < end {
+                let ax = quants[k].unsigned_abs().min(8191);
+                let ay = quants[k + 1].unsigned_abs().min(8191);
+                let cx = ax.min(16) as usize;
+                let cy = ay.min(16) as usize;
+                spectral_bits += usize::from(CB11_BITS[cx * 17 + cy]);
+                if cx != 0 {
+                    spectral_bits += 1;
+                }
+                if cy != 0 {
+                    spectral_bits += 1;
+                }
+                if cx == 16 {
+                    let msb = 31 - ax.leading_zeros();
+                    let n = (msb - 4) as usize;
+                    spectral_bits += n + 1 + n + 4;
+                }
+                if cy == 16 {
+                    let msb = 31 - ay.leading_zeros();
+                    let n = (msb - 4) as usize;
+                    spectral_bits += n + 1 + n + 4;
+                }
+                k += 2;
+            }
+        }
+    }
+
+    let first_sf = (0..max_sfb)
+        .find(|&s| sfb_cb[s] != 0)
+        .map(|s| sfb_sf[s])
+        .unwrap_or(base_sf.clamp(0, 255) as u8);
+
+    // Exact ICS header + section_data + scale_factor_data + spectral_data bit count
+    let mut total_bits = 8 + 11 + 3 + spectral_bits;
+    let mut i = 0usize;
+    while i < max_sfb {
+        let cb = sfb_cb[i];
+        let mut len = 1usize;
+        while i + len < max_sfb && sfb_cb[i + len] == cb {
+            len += 1;
+        }
+        total_bits += 4 + (len / 31 + 1) * 5;
+        i += len;
+    }
+    let mut prev_sf = i32::from(first_sf);
+    for sfb in 0..max_sfb {
+        if sfb_cb[sfb] != 0 {
+            let sf = i32::from(sfb_sf[sfb]);
+            let delta = (sf - prev_sf).clamp(-60, 60);
+            total_bits += usize::from(SF_BITS[(delta + 60) as usize]);
+            prev_sf += delta;
+        }
+    }
+
+    (
+        QuantizedChannel {
+            max_sfb,
+            global_gain: first_sf,
+            sfb_cb,
+            sfb_sf,
+            quants,
+        },
+        total_bits,
+    )
+}
+
 fn quantize_channel(mdct: &[f64; 1024], target_bits: usize) -> QuantizedChannel {
     let mut peak = 0.0f64;
     for &x in mdct.iter() {
@@ -244,99 +350,22 @@ fn quantize_channel(mdct: &[f64; 1024], target_bits: usize) -> QuantizedChannel 
 
     let min_sf = (100.0 + 4.0 * (peak / (2048.0f64.powf(4.0 / 3.0))).log2())
         .ceil()
-        .clamp(60.0, 220.0) as i32;
+        .clamp(60.0, 225.0) as i32;
 
-    let start_sf = if target_bits >= 3200 {
-        min_sf.max(108)
-    } else if target_bits >= 2000 {
-        min_sf.max(118)
-    } else {
-        min_sf.max(128)
-    };
-
-    let mut base_sf = start_sf;
-    let mut best = QuantizedChannel {
-        max_sfb: 0,
-        global_gain: base_sf.clamp(0, 255) as u8,
-        sfb_cb: [0; 49],
-        sfb_sf: [0; 49],
-        quants: [0; 1024],
-    };
-
-    for _iter in 0..6 {
-        let mut quants = [0i32; 1024];
-        let mut sfb_cb = [0u8; 49];
-        let mut sfb_sf = [0u8; 49];
-        let mut max_sfb = 0usize;
-        let mut est_bits = 48usize;
-
-        for sfb in 0..49 {
-            let start = SWB_OFFSET_1024_48[sfb];
-            let end = SWB_OFFSET_1024_48[sfb + 1];
-            let mut band_peak = 0.0f64;
-            for &x in &mdct[start..end] {
-                band_peak = band_peak.max(x.abs());
-            }
-            if band_peak < 1e-3 {
-                continue;
-            }
-            let hf_bump = if sfb >= 36 { 4 } else if sfb >= 28 { 2 } else { 0 };
-            let sf = (base_sf + hf_bump).clamp(min_sf, 235);
-            let scale = 2.0f64.powf(-0.25 * f64::from(sf - 100));
-
-            let mut any_nz = false;
-            for k in start..end {
-                let mag = (mdct[k].abs() * scale).powf(0.75);
-                let q = (mag + 0.4054).floor() as i32;
-                let q_clamped = q.min(8191);
-                if q_clamped != 0 {
-                    quants[k] = if mdct[k] < 0.0 { -q_clamped } else { q_clamped };
-                    any_nz = true;
-                }
-            }
-            if any_nz {
-                sfb_cb[sfb] = 11; // ESC_HCB
-                sfb_sf[sfb] = sf as u8;
-                max_sfb = sfb + 1;
-                let mut k = start;
-                while k < end {
-                    let ax = quants[k].unsigned_abs().min(16) as usize;
-                    let ay = quants[k + 1].unsigned_abs().min(16) as usize;
-                    est_bits += usize::from(CB11_BITS[ax * 17 + ay]);
-                    if ax != 0 {
-                        est_bits += 1;
-                    }
-                    if ay != 0 {
-                        est_bits += 1;
-                    }
-                    if ax == 16 {
-                        est_bits += 14;
-                    }
-                    if ay == 16 {
-                        est_bits += 14;
-                    }
-                    k += 2;
-                }
-            }
+    // Binary search [min_sf, 235] for the smallest scalefactor (highest spectral fidelity)
+    // whose exact ICS bit count fits within `target_bits`.
+    let mut lo = min_sf;
+    let mut hi = 235i32;
+    let (mut best, _) = evaluate_quantize(mdct, hi, min_sf);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let (qc, bits) = evaluate_quantize(mdct, mid, min_sf);
+        if bits <= target_bits {
+            best = qc;
+            hi = mid - 1;
+        } else {
+            lo = mid + 1;
         }
-
-        let first_sf = (0..max_sfb)
-            .find(|&s| sfb_cb[s] != 0)
-            .map(|s| sfb_sf[s])
-            .unwrap_or(base_sf.clamp(0, 255) as u8);
-
-        best = QuantizedChannel {
-            max_sfb,
-            global_gain: first_sf,
-            sfb_cb,
-            sfb_sf,
-            quants,
-        };
-
-        if est_bits <= target_bits || base_sf >= 225 {
-            break;
-        }
-        base_sf = (base_sf + 6).min(225);
     }
 
     best
@@ -458,7 +487,47 @@ fn write_lfe(bw: &mut AacBitWriter, tag: u32, qc: &QuantizedChannel) {
     write_ics(bw, qc, false, qc.max_sfb);
 }
 
-/// Encode one 1024-sample frame of interleaved PCM using overlap-add MDCT state prev_pcm.
+/// Pad an AAC raw_data_block up to `target_frame_bytes` using ISO/IEC 14496-3 §4.4.2.7
+/// `ID_FIL` (`EXT_FILL` `0x00` and `EXT_FILL_DATA` `0x10` + `0xA5` fill bytes) before `ID_END`.
+fn write_aac_fill_to_target(bw: &mut AacBitWriter, target_frame_bytes: usize) {
+    let min_bytes = (bw.bit_len() + 3).div_ceil(8);
+    if target_frame_bytes <= min_bytes {
+        return;
+    }
+    let mut rem_bits = target_frame_bytes * 8 - (bw.bit_len() + 3);
+    while rem_bits >= 7 {
+        if rem_bits >= 15 + 15 * 8 {
+            let cnt = ((rem_bits - 15) / 8).min(269);
+            bw.write_bits(6, 3); // ID_FIL
+            bw.write_bits(15, 4); // count = 15 (escape)
+            bw.write_bits((cnt - 14) as u32, 8); // esc_count
+            bw.write_bits(0x10, 8); // EXT_FILL_DATA (0b0001) | fill_nibble (0b0000)
+            for _ in 1..cnt {
+                bw.write_bits(0xA5, 8); // ISO 14496-3 Table 4.57 fill_byte (10100101)
+            }
+            rem_bits -= 15 + 8 * cnt;
+        } else if rem_bits >= 7 + 8 {
+            let cnt = ((rem_bits - 7) / 8).min(14);
+            bw.write_bits(6, 3); // ID_FIL
+            bw.write_bits(cnt as u32, 4);
+            if cnt == 1 {
+                bw.write_bits(0x00, 8); // EXT_FILL (0b0000) | fill_nibble (0b0000)
+            } else {
+                bw.write_bits(0x10, 8); // EXT_FILL_DATA (0b0001) | fill_nibble (0b0000)
+                for _ in 1..cnt {
+                    bw.write_bits(0xA5, 8);
+                }
+            }
+            rem_bits -= 7 + 8 * cnt;
+        } else {
+            bw.write_bits(6, 3); // ID_FIL
+            bw.write_bits(0, 4); // count = 0
+            rem_bits -= 7;
+        }
+    }
+}
+
+/// Encode one 1024-sample frame of interleaved PCM using overlap-add MDCT state `prev_pcm`.
 pub(crate) fn encode_aac_lc_frame(
     chunk: &[i16],
     prev_pcm: &mut [[f64; 1024]],
@@ -467,11 +536,23 @@ pub(crate) fn encode_aac_lc_frame(
     bitrate_kbps: u32,
 ) -> Vec<u8> {
     let sr = sample_rate.max(8_000) as usize;
-    // The configured bitrate passes through: the old 64 kbps frame floor and
-    // the 400-bit per-channel floor were artificial and silently rewrote every
-    // lower choice. Only the division guards stay.
     let total_frame_bits = ((bitrate_kbps as usize) * 1000 * 1024) / sr;
-    let per_ch_bits = total_frame_bits / channels.max(1);
+    encode_aac_lc_frame_with_target_bits(chunk, prev_pcm, channels, total_frame_bits)
+}
+
+/// Encode one 1024-sample AAC-LC frame targeting `total_frame_bits` (with ISO 14496-3 `ID_FIL`
+/// CBR/ABR padding when spectral coding uses fewer bits than `total_frame_bits`).
+pub(crate) fn encode_aac_lc_frame_with_target_bits(
+    chunk: &[i16],
+    prev_pcm: &mut [[f64; 1024]],
+    channels: usize,
+    total_frame_bits: usize,
+) -> Vec<u8> {
+    let target_frame_bytes = total_frame_bits / 8;
+    let element_overhead = 16 * channels.max(1);
+    let per_ch_bits = total_frame_bits
+        .saturating_sub(element_overhead)
+        / channels.max(1);
 
     let mut qcs = Vec::with_capacity(channels);
     for c in 0..channels {
@@ -489,6 +570,26 @@ pub(crate) fn encode_aac_lc_frame(
         1 => {
             write_sce(&mut bw, 0, &qcs[0]);
         }
+        2 => {
+            write_cpe(&mut bw, 0, &qcs[0], &qcs[1]);
+        }
+        3 => {
+            // ISO 14496-3 3.0: C (SCE), L/R (CPE)
+            write_sce(&mut bw, 0, &qcs[2]);
+            write_cpe(&mut bw, 0, &qcs[0], &qcs[1]);
+        }
+        4 => {
+            // ISO 14496-3 4.0: C (SCE 0), L/R (CPE 0), Cs (SCE 1)
+            write_sce(&mut bw, 0, &qcs[2]);
+            write_cpe(&mut bw, 0, &qcs[0], &qcs[1]);
+            write_sce(&mut bw, 1, &qcs[3]);
+        }
+        5 => {
+            // ISO 14496-3 5.0: C (SCE), L/R (CPE 0), Ls/Rs (CPE 1)
+            write_sce(&mut bw, 0, &qcs[2]);
+            write_cpe(&mut bw, 0, &qcs[0], &qcs[1]);
+            write_cpe(&mut bw, 1, &qcs[3], &qcs[4]);
+        }
         6 => {
             // ISO 14496-3 5.1 channel order: C (SCE), L/R (CPE 0), Ls/Rs (CPE 1), LFE
             write_sce(&mut bw, 0, &qcs[2]);
@@ -496,10 +597,19 @@ pub(crate) fn encode_aac_lc_frame(
             write_cpe(&mut bw, 1, &qcs[4], &qcs[5]);
             write_lfe(&mut bw, 0, &qcs[3]);
         }
+        8 => {
+            // ISO 14496-3 7.1 channel order: C (SCE), L/R (CPE 0), Ls/Rs (CPE 1), Lb/Rb (CPE 2), LFE
+            write_sce(&mut bw, 0, &qcs[2]);
+            write_cpe(&mut bw, 0, &qcs[0], &qcs[1]);
+            write_cpe(&mut bw, 1, &qcs[6], &qcs[7]);
+            write_cpe(&mut bw, 2, &qcs[4], &qcs[5]);
+            write_lfe(&mut bw, 0, &qcs[3]);
+        }
         _ => {
             write_cpe(&mut bw, 0, &qcs[0], &qcs[1]);
         }
     }
+    write_aac_fill_to_target(&mut bw, target_frame_bytes);
     bw.write_bits(7, 3); // ID_END
     bw.into_bytes()
 }
@@ -583,11 +693,206 @@ mod tests {
         assert_eq!(at_64, frame(64));
     }
 }
-/// Reader for the long-window AAC-LC stream produced by this encoder.
-/// Unsupported coding tools must not be mistaken for empty bands.
-struct AudioBits<'a> {
-    bytes: &'a [u8],
-    bit: usize,
+/// ISO/IEC 14496-3 Tables 4.111–4.122 long-window (1024-line) scale-factor band offsets.
+const SWB_OFFSET_1024_96: [usize; 42] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 108, 120, 132,
+    144, 156, 172, 188, 212, 240, 276, 320, 384, 448, 512, 576, 640, 704, 768, 832, 896, 960,
+    1024,
+];
+const SWB_OFFSET_1024_64: [usize; 48] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 100, 112, 124, 140,
+    156, 172, 192, 216, 240, 268, 304, 344, 384, 424, 464, 504, 544, 584, 624, 664, 704, 744,
+    784, 824, 864, 904, 944, 984, 1024,
+];
+const SWB_OFFSET_1024_32: [usize; 52] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 88, 96, 108, 120, 132, 144, 160,
+    176, 196, 216, 240, 264, 292, 320, 352, 384, 416, 448, 480, 512, 544, 576, 608, 640, 672,
+    704, 736, 768, 800, 832, 864, 896, 928, 960, 992, 1024,
+];
+const SWB_OFFSET_1024_24: [usize; 48] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 52, 60, 68, 76, 84, 92, 100, 108, 116, 124, 136,
+    148, 160, 172, 188, 204, 220, 240, 260, 284, 308, 336, 364, 396, 432, 468, 508, 552, 600,
+    652, 704, 768, 832, 896, 960, 1024,
+];
+const SWB_OFFSET_1024_16: [usize; 44] = [
+    0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 100, 112, 124, 136, 148, 160, 172, 184, 196,
+    212, 228, 244, 260, 280, 300, 320, 344, 368, 396, 424, 456, 492, 532, 572, 616, 664, 716,
+    772, 832, 896, 960, 1024,
+];
+const SWB_OFFSET_1024_8: [usize; 41] = [
+    0, 12, 24, 36, 48, 60, 72, 84, 96, 108, 120, 132, 144, 156, 172, 188, 204, 220, 236, 252,
+    268, 288, 308, 328, 348, 372, 396, 420, 448, 476, 508, 544, 580, 620, 664, 712, 764, 820,
+    880, 944, 1024,
+];
+
+/// ISO/IEC 14496-3 Tables 4.111–4.122 short-window (128-line) scale-factor band offsets.
+const SWB_OFFSET_128_96: [usize; 13] = [0, 4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 92, 128];
+const SWB_OFFSET_128_48: [usize; 15] = [0, 4, 8, 12, 16, 20, 28, 36, 44, 56, 68, 80, 96, 112, 128];
+const SWB_OFFSET_128_24: [usize; 16] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 36, 44, 52, 64, 76, 92, 108, 128,
+];
+const SWB_OFFSET_128_16: [usize; 16] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 60, 72, 88, 108, 128,
+];
+
+/// ISO/IEC 14496-3 Tables 4.A.2–4.A.11 spectral Huffman codebooks 1–10.
+const CB1_CODE: [u16; 81] = [
+    2040, 497, 2045, 1013, 104, 1008, 2039, 492, 2037, 1009, 114, 1012, 116, 17, 118, 491, 108,
+    1014, 2044, 481, 2033, 496, 97, 502, 2034, 490, 2043, 498, 105, 493, 119, 23, 111, 486, 100,
+    485, 103, 21, 98, 18, 0, 20, 101, 22, 109, 489, 99, 484, 107, 19, 113, 483, 112, 499, 2046,
+    487, 2035, 495, 96, 494, 2032, 482, 2042, 1011, 106, 488, 117, 16, 115, 500, 110, 1015, 2038,
+    480, 2041, 1010, 102, 501, 2047, 503, 2036,
+];
+const CB1_BITS: [u8; 81] = [
+    11, 9, 11, 10, 7, 10, 11, 9, 11, 10, 7, 10, 7, 5, 7, 9, 7, 10, 11, 9, 11, 9, 7, 9, 11, 9, 11,
+    9, 7, 9, 7, 5, 7, 9, 7, 9, 7, 5, 7, 5, 1, 5, 7, 5, 7, 9, 7, 9, 7, 5, 7, 9, 7, 9, 11, 9, 11, 9,
+    7, 9, 11, 9, 11, 10, 7, 9, 7, 5, 7, 9, 7, 10, 11, 9, 11, 10, 7, 9, 11, 9, 11,
+];
+const CB2_CODE: [u16; 81] = [
+    499, 111, 509, 235, 35, 234, 503, 232, 506, 242, 45, 112, 32, 6, 43, 110, 40, 233, 505, 102,
+    248, 231, 27, 241, 500, 107, 501, 236, 42, 108, 44, 10, 39, 103, 26, 245, 36, 8, 31, 9, 0, 7,
+    29, 11, 48, 239, 28, 100, 30, 12, 41, 243, 47, 240, 508, 113, 498, 244, 33, 230, 247, 104,
+    504, 238, 34, 101, 49, 2, 38, 237, 37, 106, 507, 114, 510, 105, 46, 246, 511, 109, 502,
+];
+const CB2_BITS: [u8; 81] = [
+    9, 7, 9, 8, 6, 8, 9, 8, 9, 8, 6, 7, 6, 5, 6, 7, 6, 8, 9, 7, 8, 8, 6, 8, 9, 7, 9, 8, 6, 7, 6,
+    5, 6, 7, 6, 8, 6, 5, 6, 5, 3, 5, 6, 5, 6, 8, 6, 7, 6, 5, 6, 8, 6, 8, 9, 7, 9, 8, 6, 8, 8, 7,
+    9, 8, 6, 7, 6, 4, 6, 8, 6, 7, 9, 7, 9, 7, 6, 8, 9, 7, 9,
+];
+const CB3_CODE: [u16; 81] = [
+    0, 9, 239, 11, 25, 240, 491, 486, 1010, 10, 53, 495, 52, 55, 489, 493, 487, 1011, 494, 1005,
+    8186, 492, 498, 2041, 2040, 1016, 4088, 8, 56, 1014, 54, 117, 1009, 1003, 1004, 4084, 24,
+    118, 2036, 57, 116, 1007, 499, 500, 2038, 488, 1002, 8188, 242, 497, 4091, 1013, 2035, 4092,
+    238, 1015, 32766, 496, 2037, 32765, 8187, 16378, 65535, 241, 1008, 16380, 490, 1006, 16379,
+    4086, 4090, 32764, 2034, 4085, 65534, 1012, 2039, 32763, 4087, 4089, 32762,
+];
+const CB3_BITS: [u8; 81] = [
+    1, 4, 8, 4, 5, 8, 9, 9, 10, 4, 6, 9, 6, 6, 9, 9, 9, 10, 9, 10, 13, 9, 9, 11, 11, 10, 12, 4, 6,
+    10, 6, 7, 10, 10, 10, 12, 5, 7, 11, 6, 7, 10, 9, 9, 11, 9, 10, 13, 8, 9, 12, 10, 11, 12, 8,
+    10, 15, 9, 11, 15, 13, 14, 16, 8, 10, 14, 9, 10, 14, 12, 12, 15, 11, 12, 16, 10, 11, 15, 12,
+    12, 15,
+];
+const CB4_CODE: [u16; 81] = [
+    7, 22, 246, 24, 8, 239, 495, 243, 2040, 25, 23, 237, 21, 1, 226, 240, 112, 1008, 494, 241,
+    2042, 238, 228, 1010, 2038, 1007, 2045, 5, 20, 242, 9, 4, 229, 244, 232, 1012, 6, 2, 231, 3,
+    0, 107, 227, 105, 499, 235, 230, 1014, 110, 106, 500, 1004, 496, 1017, 245, 236, 2043, 234,
+    111, 1015, 2041, 1011, 4095, 233, 109, 1016, 108, 104, 501, 1006, 498, 2036, 2039, 1009,
+    4094, 1005, 497, 2037, 2046, 1013, 2044,
+];
+const CB4_BITS: [u8; 81] = [
+    4, 5, 8, 5, 4, 8, 9, 8, 11, 5, 5, 8, 5, 4, 8, 8, 7, 10, 9, 8, 11, 8, 8, 10, 11, 10, 11, 4, 5,
+    8, 4, 4, 8, 8, 8, 10, 4, 4, 8, 4, 4, 7, 8, 7, 9, 8, 8, 10, 7, 7, 9, 10, 9, 10, 8, 8, 11, 8, 7,
+    10, 11, 10, 12, 8, 7, 10, 7, 7, 9, 10, 9, 11, 11, 10, 12, 10, 9, 11, 11, 10, 11,
+];
+const CB5_CODE: [u16; 81] = [
+    8191, 4087, 2036, 2024, 1009, 2030, 2041, 4088, 8189, 4093, 2033, 1000, 488, 240, 492, 1006,
+    2034, 4090, 4084, 1007, 498, 232, 112, 236, 496, 1002, 2035, 2027, 491, 234, 26, 8, 25, 238,
+    495, 2029, 1008, 242, 115, 11, 0, 10, 113, 243, 2025, 2031, 494, 239, 24, 9, 27, 235, 489,
+    2028, 2038, 1003, 499, 237, 114, 233, 497, 1005, 2039, 4086, 2032, 1001, 493, 241, 490, 1004,
+    2040, 4089, 8188, 4092, 4085, 2026, 1011, 1010, 2037, 4091, 8190,
+];
+const CB5_BITS: [u8; 81] = [
+    13, 12, 11, 11, 10, 11, 11, 12, 13, 12, 11, 10, 9, 8, 9, 10, 11, 12, 12, 10, 9, 8, 7, 8, 9,
+    10, 11, 11, 9, 8, 5, 4, 5, 8, 9, 11, 10, 8, 7, 4, 1, 4, 7, 8, 11, 11, 9, 8, 5, 4, 5, 8, 9, 11,
+    11, 10, 9, 8, 7, 8, 9, 10, 11, 12, 11, 10, 9, 8, 9, 10, 11, 12, 13, 12, 12, 11, 10, 10, 11,
+    12, 13,
+];
+const CB6_CODE: [u16; 81] = [
+    2046, 1021, 497, 491, 500, 490, 496, 1020, 2045, 1014, 485, 234, 108, 113, 104, 240, 486,
+    1015, 499, 239, 50, 39, 40, 38, 49, 235, 503, 488, 111, 46, 8, 4, 6, 41, 107, 494, 495, 114,
+    45, 2, 0, 3, 47, 115, 506, 487, 110, 43, 7, 1, 5, 44, 109, 492, 505, 238, 48, 36, 42, 37, 51,
+    236, 498, 1016, 484, 237, 106, 112, 105, 116, 241, 1018, 2047, 1017, 502, 493, 504, 489, 501,
+    1019, 2044,
+];
+const CB6_BITS: [u8; 81] = [
+    11, 10, 9, 9, 9, 9, 9, 10, 11, 10, 9, 8, 7, 7, 7, 8, 9, 10, 9, 8, 6, 6, 6, 6, 6, 8, 9, 9, 7,
+    6, 4, 4, 4, 6, 7, 9, 9, 7, 6, 4, 4, 4, 6, 7, 9, 9, 7, 6, 4, 4, 4, 6, 7, 9, 9, 8, 6, 6, 6, 6,
+    6, 8, 9, 10, 9, 8, 7, 7, 7, 7, 8, 10, 11, 10, 9, 9, 9, 9, 9, 10, 11,
+];
+const CB7_CODE: [u16; 64] = [
+    0, 5, 55, 116, 242, 491, 1005, 2039, 4, 12, 53, 113, 236, 238, 494, 501, 54, 52, 114, 234,
+    241, 489, 499, 1013, 115, 112, 235, 240, 497, 496, 1004, 1018, 243, 237, 488, 495, 1007,
+    1009, 1017, 2043, 493, 239, 490, 498, 1011, 1016, 2041, 2044, 1006, 492, 500, 1012, 1015,
+    2040, 4093, 4094, 2038, 1008, 1010, 1014, 2042, 2045, 4092, 4095,
+];
+const CB7_BITS: [u8; 64] = [
+    1, 3, 6, 7, 8, 9, 10, 11, 3, 4, 6, 7, 8, 8, 9, 9, 6, 6, 7, 8, 8, 9, 9, 10, 7, 7, 8, 8, 9, 9,
+    10, 10, 8, 8, 9, 9, 10, 10, 10, 11, 9, 8, 9, 9, 10, 10, 11, 11, 10, 9, 9, 10, 10, 11, 12, 12,
+    11, 10, 10, 10, 11, 11, 12, 12,
+];
+const CB8_CODE: [u16; 64] = [
+    14, 5, 16, 48, 111, 241, 506, 1022, 3, 0, 4, 18, 44, 106, 117, 248, 15, 2, 6, 20, 46, 105,
+    114, 245, 47, 17, 19, 42, 50, 108, 236, 250, 113, 43, 45, 49, 109, 112, 242, 505, 239, 104,
+    51, 107, 110, 238, 249, 1020, 504, 116, 115, 237, 240, 246, 502, 509, 1021, 243, 244, 247,
+    503, 507, 508, 1023,
+];
+const CB8_BITS: [u8; 64] = [
+    5, 4, 5, 6, 7, 8, 9, 10, 4, 3, 4, 5, 6, 7, 7, 8, 5, 4, 4, 5, 6, 7, 7, 8, 6, 5, 5, 6, 6, 7, 8,
+    8, 7, 6, 6, 6, 7, 7, 8, 9, 8, 7, 6, 7, 7, 8, 8, 10, 9, 7, 7, 8, 8, 8, 9, 9, 10, 8, 8, 8, 9, 9,
+    9, 10,
+];
+const CB9_CODE: [u16; 169] = [
+    0, 5, 55, 231, 478, 974, 985, 1992, 1997, 4040, 4061, 8164, 8172, 4, 12, 53, 114, 234, 237,
+    482, 977, 979, 992, 2008, 4047, 4053, 54, 52, 113, 232, 236, 481, 975, 989, 987, 2000, 4039,
+    4052, 4068, 230, 112, 233, 477, 483, 978, 988, 1996, 1994, 2014, 4056, 4074, 8155, 479, 235,
+    476, 486, 981, 990, 1995, 2013, 2012, 4045, 4066, 4071, 8161, 976, 480, 484, 982, 1989, 2001,
+    2011, 4050, 2016, 4057, 4075, 8163, 8169, 1988, 485, 983, 1990, 1999, 2010, 4043, 4058, 4067,
+    4073, 8166, 8179, 8183, 2003, 984, 993, 2004, 2009, 4051, 4062, 8157, 8153, 8162, 8170, 8177,
+    8182, 2002, 980, 986, 1991, 2007, 2018, 4046, 4059, 8152, 8174, 16368, 8180, 16370, 2017,
+    991, 1993, 2006, 4042, 4048, 4069, 4070, 8171, 8175, 16371, 16372, 16373, 4064, 1998, 2005,
+    4038, 4049, 4065, 8160, 8168, 8176, 16369, 16376, 16374, 32764, 4072, 2015, 4041, 4055, 4060,
+    8156, 8159, 8173, 8181, 16377, 16379, 32765, 32766, 8167, 4044, 4054, 4063, 8158, 8154, 8165,
+    8178, 16378, 16375, 16380, 16381, 32767,
+];
+const CB9_BITS: [u8; 169] = [
+    1, 3, 6, 8, 9, 10, 10, 11, 11, 12, 12, 13, 13, 3, 4, 6, 7, 8, 8, 9, 10, 10, 10, 11, 12, 12, 6,
+    6, 7, 8, 8, 9, 10, 10, 10, 11, 12, 12, 12, 8, 7, 8, 9, 9, 10, 10, 11, 11, 11, 12, 12, 13, 9, 8,
+    9, 9, 10, 10, 11, 11, 11, 12, 12, 12, 13, 10, 9, 9, 10, 11, 11, 11, 12, 11, 12, 12, 13, 13, 11,
+    9, 10, 11, 11, 11, 12, 12, 12, 12, 13, 13, 13, 11, 10, 10, 11, 11, 12, 12, 13, 13, 13, 13, 13,
+    13, 11, 10, 10, 11, 11, 11, 12, 12, 13, 13, 14, 13, 14, 11, 10, 11, 11, 12, 12, 12, 12, 13, 13,
+    14, 14, 14, 12, 11, 11, 12, 12, 12, 13, 13, 13, 14, 14, 14, 15, 12, 11, 12, 12, 12, 13, 13, 13,
+    13, 14, 14, 15, 15, 13, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15,
+];
+const CB10_CODE: [u16; 169] = [
+    34, 8, 29, 38, 95, 211, 463, 976, 983, 1005, 2032, 2038, 4093, 7, 0, 1, 9, 32, 84, 96, 213,
+    220, 468, 973, 990, 2023, 28, 2, 6, 12, 30, 40, 91, 205, 217, 462, 476, 985, 1009, 37, 11, 10,
+    13, 36, 87, 97, 204, 221, 460, 478, 979, 999, 93, 33, 31, 35, 39, 89, 100, 216, 223, 466, 482,
+    989, 1006, 209, 85, 41, 86, 88, 98, 206, 224, 226, 474, 980, 995, 2027, 457, 94, 90, 92, 99,
+    202, 218, 455, 458, 480, 987, 1000, 2028, 483, 210, 203, 208, 215, 219, 454, 469, 472, 970,
+    986, 2026, 2033, 481, 212, 207, 214, 222, 225, 464, 470, 977, 981, 1010, 2030, 2043, 1001, 461,
+    456, 459, 465, 471, 479, 975, 992, 1007, 2022, 2040, 4090, 1003, 477, 467, 473, 475, 978, 972,
+    988, 1002, 2029, 2035, 2041, 4089, 2034, 974, 484, 971, 984, 982, 994, 997, 2024, 2036, 2037,
+    2039, 4091, 2042, 1004, 991, 993, 996, 998, 1008, 2025, 2031, 4088, 4094, 4092, 4095,
+];
+const CB10_BITS: [u8; 169] = [
+    6, 5, 6, 6, 7, 8, 9, 10, 10, 10, 11, 11, 12, 5, 4, 4, 5, 6, 7, 7, 8, 8, 9, 10, 10, 11, 6, 4, 5,
+    5, 6, 6, 7, 8, 8, 9, 9, 10, 10, 6, 5, 5, 5, 6, 7, 7, 8, 8, 9, 9, 10, 10, 7, 6, 6, 6, 6, 7, 7,
+    8, 8, 9, 9, 10, 10, 8, 7, 6, 7, 7, 7, 8, 8, 8, 9, 10, 10, 11, 9, 7, 7, 7, 7, 8, 8, 9, 9, 9, 10,
+    10, 11, 9, 8, 8, 8, 8, 8, 9, 9, 9, 10, 10, 11, 11, 9, 8, 8, 8, 8, 8, 9, 9, 10, 10, 10, 11, 11,
+    10, 9, 9, 9, 9, 9, 9, 10, 10, 10, 11, 11, 12, 10, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 12,
+    11, 10, 9, 10, 10, 10, 10, 10, 11, 11, 11, 11, 12, 11, 10, 10, 10, 10, 10, 10, 11, 11, 12, 12,
+    12, 12,
+];
+
+/// Return `(swb_long, swb_short, tns_max_bands_long, tns_max_bands_short)` per ISO/IEC 14496-3.
+fn swb_tables_for_rate(sample_rate: u32) -> (&'static [usize], &'static [usize], usize, usize) {
+    if sample_rate >= 76_100 {
+        (&SWB_OFFSET_1024_96, &SWB_OFFSET_128_96, 31, 9)
+    } else if sample_rate >= 56_000 {
+        (&SWB_OFFSET_1024_64, &SWB_OFFSET_128_96, 34, 10)
+    } else if sample_rate >= 46_050 {
+        (&SWB_OFFSET_1024_48, &SWB_OFFSET_128_48, 40, 14)
+    } else if sample_rate >= 38_050 {
+        (&SWB_OFFSET_1024_48, &SWB_OFFSET_128_48, 42, 14)
+    } else if sample_rate >= 28_000 {
+        (&SWB_OFFSET_1024_32, &SWB_OFFSET_128_48, 51, 14)
+    } else if sample_rate >= 19_025 {
+        (&SWB_OFFSET_1024_24, &SWB_OFFSET_128_24, 46, 14)
+    } else if sample_rate >= 9_512 {
+        (&SWB_OFFSET_1024_16, &SWB_OFFSET_128_16, 42, 14)
+    } else {
+        (&SWB_OFFSET_1024_8, &SWB_OFFSET_128_16, 39, 14)
+    }
 }
 
 struct Prefixes(Vec<[i32; 2]>);
@@ -614,28 +919,115 @@ impl Prefixes {
     }
 }
 
+struct AacTables {
+    sf: Prefixes,
+    cb: [Prefixes; 11],
+    sine_long: [f64; 1024],
+    kbd_long: [f64; 1024],
+    sine_short: [f64; 128],
+    kbd_short: [f64; 128],
+}
+
+fn bessel_i0(x: f64) -> f64 {
+    let mut sum = 1.0f64;
+    let mut term = 1.0f64;
+    let hx = x * 0.5;
+    for k in 1..=25 {
+        term *= (hx / k as f64) * (hx / k as f64);
+        sum += term;
+    }
+    sum
+}
+
+fn build_kbd_half(half_n: usize, alpha: f64) -> Vec<f64> {
+    let mut w = vec![0.0f64; half_n + 1];
+    let mut sum = 0.0f64;
+    let denom = bessel_i0(PI * alpha);
+    for (n, slot) in w.iter_mut().enumerate().take(half_n + 1) {
+        let t = (2.0 * n as f64) / half_n as f64 - 1.0;
+        let arg = PI * alpha * (1.0 - t * t).max(0.0).sqrt();
+        sum += bessel_i0(arg) / denom;
+        *slot = sum;
+    }
+    let total = w[half_n];
+    (0..half_n).map(|n| (w[n] / total).sqrt()).collect()
+}
+
+fn tables() -> &'static AacTables {
+    static TABLES: std::sync::OnceLock<AacTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut sine_long = [0.0f64; 1024];
+        for (i, s) in sine_long.iter_mut().enumerate() {
+            *s = (PI * (i as f64 + 0.5) / 2048.0).sin();
+        }
+        let mut sine_short = [0.0f64; 128];
+        for (i, s) in sine_short.iter_mut().enumerate() {
+            *s = (PI * (i as f64 + 0.5) / 256.0).sin();
+        }
+        let kbd_l = build_kbd_half(1024, 4.0);
+        let kbd_s = build_kbd_half(128, 6.0);
+        let mut kbd_long = [0.0f64; 1024];
+        kbd_long.copy_from_slice(&kbd_l);
+        let mut kbd_short = [0.0f64; 128];
+        kbd_short.copy_from_slice(&kbd_s);
+        AacTables {
+            sf: Prefixes::new(&SF_CODE, &SF_BITS),
+            cb: [
+                Prefixes::new(&CB1_CODE, &CB1_BITS),
+                Prefixes::new(&CB2_CODE, &CB2_BITS),
+                Prefixes::new(&CB3_CODE, &CB3_BITS),
+                Prefixes::new(&CB4_CODE, &CB4_BITS),
+                Prefixes::new(&CB5_CODE, &CB5_BITS),
+                Prefixes::new(&CB6_CODE, &CB6_BITS),
+                Prefixes::new(&CB7_CODE, &CB7_BITS),
+                Prefixes::new(&CB8_CODE, &CB8_BITS),
+                Prefixes::new(&CB9_CODE, &CB9_BITS),
+                Prefixes::new(&CB10_CODE, &CB10_BITS),
+                Prefixes::new(&CB11_CODE, &CB11_BITS),
+            ],
+            sine_long,
+            kbd_long,
+            sine_short,
+            kbd_short,
+        }
+    })
+}
+
+/// Bitstream reader for ISO/IEC 14496-3 AAC-LC raw data blocks.
+struct AudioBits<'a> {
+    bytes: &'a [u8],
+    bit: usize,
+}
+
 impl AudioBits<'_> {
     fn take(&mut self, width: usize) -> Result<u32, String> {
-        let mut value = 0;
+        let mut value = 0u32;
         for _ in 0..width {
             let byte = self
                 .bytes
-                .get(self.bit / 8)
+                .get(self.bit >> 3)
                 .ok_or("Truncated AAC access unit")?;
-            value = (value << 1) | u32::from(byte >> (7 - self.bit % 8) & 1);
+            value = (value << 1) | u32::from((byte >> (7 - (self.bit & 7))) & 1);
             self.bit += 1;
         }
         Ok(value)
     }
 
     fn symbol(&mut self, tree: &Prefixes) -> Result<usize, String> {
-        let mut at = 0;
+        let mut at = 0usize;
         loop {
             match tree.0[at][self.take(1)? as usize] {
                 0 => return Err("Invalid AAC prefix".into()),
                 leaf if leaf < 0 => return Ok((-leaf - 1) as usize),
                 next => at = next as usize,
             }
+        }
+    }
+
+    fn byte_align(&mut self) {
+        let rem = self.bit & 7;
+        if rem != 0 {
+            self.bit += 8 - rem;
         }
     }
 
@@ -648,144 +1040,896 @@ impl AudioBits<'_> {
                 .and_then(|value| value.checked_sub(1))
                 .ok_or("Invalid AAC fill length")?;
         }
+        if count > 0 {
+            let first = self.take(8)?;
+            let ext_type = first >> 4;
+            // ISO/IEC 14496-3 Table 4.109: EXT_SBR_DATA (0xD) and EXT_SBR_DATA_CRC (0xE)
+            // carry implicit SBR (and embedded PS) that an AAC-LC decoder would drop.
+            if ext_type == 0x0D || ext_type == 0x0E {
+                return Err("Only AAC-LC audio is decodable".into());
+            }
+            for _ in 1..count {
+                self.take(8)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn skip_dse(&mut self) -> Result<(), String> {
+        let _tag = self.take(4)?;
+        let align = self.take(1)? != 0;
+        let mut count = self.take(8)? as usize;
+        if count == 255 {
+            count += self.take(8)? as usize;
+        }
+        if align {
+            self.byte_align();
+        }
         for _ in 0..count {
             self.take(8)?;
         }
         Ok(())
     }
 
-    fn bands(&mut self) -> Result<usize, String> {
-        let reserved = self.take(1)?;
-        let sequence = self.take(2)?;
-        let shape = self.take(1)?;
-        if reserved != 0 || sequence != 0 || shape != 0 {
-            return Err(format!(
-                "Unsupported AAC window sequence {sequence}, shape {shape}, reserved {reserved}"
-            ));
+    fn skip_pce(&mut self) -> Result<(), String> {
+        let _tag = self.take(4)?;
+        let _object_type = self.take(2)?;
+        let _freq_index = self.take(4)?;
+        let num_front = self.take(4)? as usize;
+        let num_side = self.take(4)? as usize;
+        let num_back = self.take(4)? as usize;
+        let num_lfe = self.take(2)? as usize;
+        let num_assoc = self.take(3)? as usize;
+        let num_cc = self.take(4)? as usize;
+        if self.take(1)? != 0 {
+            let _ = self.take(4)?;
         }
-        let bands = self.take(6)? as usize;
-        if bands >= SWB_OFFSET_1024_48.len() || self.take(1)? != 0 {
-            return Err("Invalid AAC bands or unsupported predictor".into());
+        if self.take(1)? != 0 {
+            let _ = self.take(4)?;
         }
-        Ok(bands)
+        if self.take(1)? != 0 {
+            let _ = self.take(3)?;
+        }
+        for _ in 0..(num_front + num_side + num_back) {
+            let _ = self.take(5)?;
+        }
+        for _ in 0..(num_lfe + num_assoc) {
+            let _ = self.take(4)?;
+        }
+        for _ in 0..num_cc {
+            let _ = self.take(5)?;
+        }
+        self.byte_align();
+        let comment_bytes = self.take(8)? as usize;
+        for _ in 0..comment_bytes {
+            let _ = self.take(8)?;
+        }
+        Ok(())
     }
+}
 
-    fn spectral(&mut self, shared: Option<usize>) -> Result<[f64; 1024], String> {
-        static SCALE: std::sync::OnceLock<Prefixes> = std::sync::OnceLock::new();
-        static PAIRS: std::sync::OnceLock<Prefixes> = std::sync::OnceLock::new();
-        let scale = SCALE.get_or_init(|| Prefixes::new(&SF_CODE, &SF_BITS));
-        let pairs = PAIRS.get_or_init(|| Prefixes::new(&CB11_CODE, &CB11_BITS));
-        let mut gain = self.take(8)? as i32;
-        let bands = match shared {
-            Some(n) => n,
-            None => self.bands()?,
-        };
-        let mut factors = vec![0.0; bands];
-        let mut start = 0;
-        while start < bands {
-            let book = self.take(4)?;
-            if !matches!(book, 0 | 11) {
-                return Err(format!("Unsupported AAC codebook {book}"));
+#[derive(Clone)]
+struct IcsInfo {
+    window_sequence: u8,
+    window_shape: u8,
+    max_sfb: usize,
+    num_window_groups: usize,
+    group_len: [usize; 8],
+}
+
+#[derive(Clone, Default)]
+struct TnsFilter {
+    length: usize,
+    order: usize,
+    direction: bool,
+    lpc: [f64; 21],
+}
+
+#[derive(Clone, Default)]
+struct TnsData {
+    present: bool,
+    filters: Vec<Vec<TnsFilter>>,
+}
+
+struct IcsChannel {
+    info: IcsInfo,
+    sfb_cb: [[u8; 64]; 8],
+    is_pos: [[i32; 64]; 8],
+    spec: [f64; 1024],
+    tns: TnsData,
+}
+
+fn read_ics_info(
+    br: &mut AudioBits<'_>,
+    swb_long: &[usize],
+    swb_short: &[usize],
+) -> Result<IcsInfo, String> {
+    let reserved = br.take(1)?;
+    if reserved != 0 {
+        return Err("Invalid AAC ICS reserved bit".into());
+    }
+    let window_sequence = br.take(2)? as u8;
+    let window_shape = br.take(1)? as u8;
+    let mut group_len = [0usize; 8];
+    let (max_sfb, num_window_groups) = if window_sequence == 2 {
+        let msfb = br.take(4)? as usize;
+        if msfb >= swb_short.len() {
+            return Err("Invalid AAC short max_sfb".into());
+        }
+        let grouping = br.take(7)?;
+        let mut g = 0usize;
+        group_len[0] = 1;
+        for bit in (0..7).rev() {
+            if ((grouping >> bit) & 1) != 0 {
+                group_len[g] += 1;
+            } else {
+                g += 1;
+                group_len[g] = 1;
             }
-            let mut end = start;
-            loop {
-                let length = self.take(5)? as usize;
-                end += length;
-                if end > bands {
-                    return Err("AAC section exceeds band count".into());
+        }
+        (msfb, g + 1)
+    } else {
+        let msfb = br.take(6)? as usize;
+        if msfb >= swb_long.len() {
+            return Err("Invalid AAC long max_sfb".into());
+        }
+        if br.take(1)? != 0 {
+            return Err("AAC main-profile predictor is not supported".into());
+        }
+        group_len[0] = 1;
+        (msfb, 1)
+    };
+    Ok(IcsInfo {
+        window_sequence,
+        window_shape,
+        max_sfb,
+        num_window_groups,
+        group_len,
+    })
+}
+
+fn read_tns_data(br: &mut AudioBits<'_>, info: &IcsInfo) -> Result<TnsData, String> {
+    let is_short = info.window_sequence == 2;
+    let n_wins = if is_short { 8 } else { 1 };
+    let n_filt_bits = if is_short { 1 } else { 2 };
+    let len_bits = if is_short { 4 } else { 6 };
+    let order_bits = if is_short { 3 } else { 5 };
+
+    let mut filters = Vec::with_capacity(n_wins);
+    for _ in 0..n_wins {
+        let n_filt = br.take(n_filt_bits)? as usize;
+        let mut w_filts = Vec::with_capacity(n_filt);
+        if n_filt > 0 {
+            let coef_res = br.take(1)? as usize;
+            let res_bits = if coef_res != 0 { 4 } else { 3 };
+            for _ in 0..n_filt {
+                let length = br.take(len_bits)? as usize;
+                let order = br.take(order_bits)? as usize;
+                if order > 20 {
+                    return Err("Invalid AAC TNS filter order".into());
                 }
-                if length != 31 {
+                let mut f = TnsFilter {
+                    length,
+                    order,
+                    direction: false,
+                    lpc: [0.0; 21],
+                };
+                if order > 0 {
+                    f.direction = br.take(1)? != 0;
+                    let compress = br.take(1)? as usize;
+                    let cbits = res_bits - compress;
+                    let s_mask = 1u32 << (cbits - 1);
+                    let neg_bias = 1i32 << cbits;
+                    let iqfac = ((1 << (res_bits - 1)) as f64 - 0.5) / (PI * 0.5);
+                    let iqfac_m = ((1 << (res_bits - 1)) as f64 + 0.5) / (PI * 0.5);
+                    let mut k_coef = [0.0f64; 21];
+                    for k_slot in k_coef.iter_mut().take(order + 1).skip(1) {
+                        let raw = br.take(cbits)?;
+                        let signed = if (raw & s_mask) != 0 {
+                            raw as i32 - neg_bias
+                        } else {
+                            raw as i32
+                        };
+                        let q = if signed >= 0 { iqfac } else { iqfac_m };
+                        *k_slot = (f64::from(signed) / q).sin();
+                    }
+                    let mut a = [0.0f64; 21];
+                    let mut b = [0.0f64; 21];
+                    for m in 1..=order {
+                        for i in 1..m {
+                            b[i] = a[i] + k_coef[m] * a[m - i];
+                        }
+                        a[1..m].copy_from_slice(&b[1..m]);
+                        a[m] = k_coef[m];
+                    }
+                    f.lpc = a;
+                }
+                w_filts.push(f);
+            }
+        }
+        filters.push(w_filts);
+    }
+    Ok(TnsData {
+        present: true,
+        filters,
+    })
+}
+
+fn apply_tns(
+    ch: &mut IcsChannel,
+    swb_long: &[usize],
+    swb_short: &[usize],
+    tns_max_long: usize,
+    tns_max_short: usize,
+) {
+    if !ch.tns.present {
+        return;
+    }
+    let is_short = ch.info.window_sequence == 2;
+    let swb = if is_short { swb_short } else { swb_long };
+    let num_swb = swb.len() - 1;
+    let tns_max_bands = if is_short { tns_max_short } else { tns_max_long };
+    let n_wins = if is_short { 8 } else { 1 };
+    let win_size = if is_short { 128 } else { 1024 };
+
+    for w in 0..n_wins {
+        let mut bottom = num_swb;
+        for f in &ch.tns.filters[w] {
+            let top = bottom;
+            bottom = bottom.saturating_sub(f.length);
+            if f.order == 0 {
+                continue;
+            }
+            let start_sfb = bottom.min(tns_max_bands).min(ch.info.max_sfb);
+            let end_sfb = top.min(tns_max_bands).min(ch.info.max_sfb);
+            if end_sfb <= start_sfb {
+                continue;
+            }
+            let start = swb[start_sfb];
+            let end = swb[end_sfb];
+            if end <= start {
+                continue;
+            }
+            let slice = &mut ch.spec[w * win_size..(w + 1) * win_size];
+            let mut state = [0.0f64; 20];
+            if !f.direction {
+                for slot in slice.iter_mut().take(end).skip(start) {
+                    let mut y = *slot;
+                    for j in 0..f.order {
+                        y -= f.lpc[j + 1] * state[j];
+                    }
+                    for j in (1..f.order).rev() {
+                        state[j] = state[j - 1];
+                    }
+                    state[0] = y;
+                    *slot = y;
+                }
+            } else {
+                for idx in (start..end).rev() {
+                    let mut y = slice[idx];
+                    for j in 0..f.order {
+                        y -= f.lpc[j + 1] * state[j];
+                    }
+                    for j in (1..f.order).rev() {
+                        state[j] = state[j - 1];
+                    }
+                    state[0] = y;
+                    slice[idx] = y;
+                }
+            }
+        }
+    }
+}
+
+fn read_ics(
+    br: &mut AudioBits<'_>,
+    shared: Option<&IcsInfo>,
+    swb_long: &[usize],
+    swb_short: &[usize],
+    rng: &mut u32,
+) -> Result<IcsChannel, String> {
+    let tab = tables();
+    let global_gain = br.take(8)? as i32;
+    let info = match shared {
+        Some(i) => i.clone(),
+        None => read_ics_info(br, swb_long, swb_short)?,
+    };
+    let is_short = info.window_sequence == 2;
+    let sect_bits = if is_short { 3 } else { 5 };
+    let sect_esc = (1usize << sect_bits) - 1;
+
+    let mut sfb_cb = [[0u8; 64]; 8];
+    for sfb_row in sfb_cb.iter_mut().take(info.num_window_groups) {
+        let mut sfb = 0usize;
+        while sfb < info.max_sfb {
+            let cb = br.take(4)? as u8;
+            let mut len = 0usize;
+            loop {
+                let inc = br.take(sect_bits)? as usize;
+                len += inc;
+                if inc != sect_esc {
                     break;
                 }
             }
-            if start == end {
-                return Err("Empty AAC section".into());
+            if len == 0 || sfb + len > info.max_sfb {
+                return Err("AAC section exceeds band count".into());
             }
-            if book == 11 {
-                factors[start..end].fill(1.0);
-            }
-            start = end;
+            sfb_row[sfb..sfb + len].fill(cb);
+            sfb += len;
         }
-        for factor in &mut factors {
-            if *factor != 0.0 {
-                gain += self.symbol(scale)? as i32 - 60;
-                if !(0..=255).contains(&gain) {
-                    return Err("Invalid AAC scale factor".into());
+    }
+
+    let mut sf_val = [[0i32; 64]; 8];
+    let mut is_pos = [[0i32; 64]; 8];
+    let mut noise_nrg = [[0i32; 64]; 8];
+    let mut cur_sf = global_gain;
+    let mut cur_is = 0i32;
+    let mut cur_pns = global_gain - 90;
+    let mut first_pns = true;
+    for g in 0..info.num_window_groups {
+        for sfb in 0..info.max_sfb {
+            let cb = sfb_cb[g][sfb];
+            match cb {
+                0 => {}
+                14 | 15 => {
+                    let dpcm = br.symbol(&tab.sf)? as i32 - 60;
+                    cur_is += dpcm;
+                    is_pos[g][sfb] = cur_is;
                 }
-                *factor = 2.0f64.powf(f64::from(gain - 100) * 0.25);
+                13 => {
+                    if first_pns {
+                        first_pns = false;
+                        cur_pns += br.take(9)? as i32 - 256;
+                    } else {
+                        cur_pns += br.symbol(&tab.sf)? as i32 - 60;
+                    }
+                    noise_nrg[g][sfb] = cur_pns;
+                }
+                1..=11 => {
+                    cur_sf += br.symbol(&tab.sf)? as i32 - 60;
+                    if !(0..=255).contains(&cur_sf) {
+                        return Err("Invalid AAC scale factor".into());
+                    }
+                    sf_val[g][sfb] = cur_sf;
+                }
+                _ => return Err(format!("Unsupported AAC codebook {cb}")),
             }
         }
-        if self.take(3)? != 0 {
-            return Err("Unsupported AAC pulse, noise shaping or gain control".into());
+    }
+
+    let mut pulses: Vec<(usize, i32)> = Vec::new();
+    if br.take(1)? != 0 {
+        if is_short {
+            return Err("AAC pulse data invalid in short sequence".into());
         }
-        let mut spectrum = [0.0; 1024];
-        for (band, factor) in factors.into_iter().enumerate() {
-            if factor == 0.0 {
+        let n_pulse = br.take(2)? as usize + 1;
+        let start_sfb = br.take(6)? as usize;
+        if start_sfb >= swb_long.len() - 1 {
+            return Err("Invalid AAC pulse start_sfb".into());
+        }
+        let mut pos = swb_long[start_sfb];
+        for _ in 0..n_pulse {
+            pos += br.take(5)? as usize;
+            let amp = br.take(4)? as i32;
+            if pos < 1024 {
+                pulses.push((pos, amp));
+            }
+        }
+    }
+
+    let tns = if br.take(1)? != 0 {
+        read_tns_data(br, &info)?
+    } else {
+        TnsData::default()
+    };
+
+    if br.take(1)? != 0 {
+        return Err("AAC SSR gain control is not supported".into());
+    }
+
+    let swb = if is_short { swb_short } else { swb_long };
+    let win_size = if is_short { 128 } else { 1024 };
+    let mut quants = [0i32; 1024];
+    let mut spec = [0.0f64; 1024];
+    let mut win_start = 0usize;
+
+    for g in 0..info.num_window_groups {
+        let glen = info.group_len[g];
+        for sfb in 0..info.max_sfb {
+            let cb = sfb_cb[g][sfb];
+            let lo = swb[sfb];
+            let hi = swb[sfb + 1];
+            if cb == 0 || cb == 14 || cb == 15 {
                 continue;
             }
-            let line = SWB_OFFSET_1024_48[band]..SWB_OFFSET_1024_48[band + 1];
-            for pair in spectrum[line].chunks_exact_mut(2) {
-                let index = self.symbol(pairs)?;
-                let values = [index / 17, index % 17];
-                let negative = [
-                    values[0] != 0 && self.take(1)? != 0,
-                    values[1] != 0 && self.take(1)? != 0,
-                ];
-                for k in 0..2 {
-                    let mut magnitude = values[k] as u32;
-                    if magnitude == 16 {
-                        let mut width = 4;
-                        while self.take(1)? != 0 {
-                            width += 1;
-                            if width > 12 {
-                                return Err("Invalid AAC escape coefficient".into());
+            if cb == 13 {
+                let energy = 2.0f64.powf(0.25 * f64::from(noise_nrg[g][sfb]));
+                for w in 0..glen {
+                    let base = (win_start + w) * win_size;
+                    let mut sum_sq = 0.0f64;
+                    for k in lo..hi {
+                        *rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let n = ((*rng as i32) as f64) / (i32::MAX as f64);
+                        spec[base + k] = n;
+                        sum_sq += n * n;
+                    }
+                    let scale = if sum_sq > 1e-12 {
+                        energy / sum_sq.sqrt()
+                    } else {
+                        0.0
+                    };
+                    for k in lo..hi {
+                        spec[base + k] *= scale;
+                    }
+                }
+                continue;
+            }
+            let tree = &tab.cb[usize::from(cb) - 1];
+            let dim = if cb <= 4 { 4usize } else { 2usize };
+            let signed = matches!(cb, 1 | 2 | 5 | 6);
+            let step = match cb {
+                1..=4 => 3usize,
+                5 | 6 => 9usize,
+                7 | 8 => 8usize,
+                9 | 10 => 13usize,
+                _ => 17usize,
+            };
+            let off = match cb {
+                1 | 2 => 1i32,
+                5 | 6 => 4i32,
+                _ => 0i32,
+            };
+            for w in 0..glen {
+                let base = (win_start + w) * win_size;
+                let mut k = lo;
+                while k < hi {
+                    let idx = br.symbol(tree)?;
+                    if dim == 4 {
+                        let mut vals = [
+                            (idx / 27) as i32 - off,
+                            ((idx / 9) % 3) as i32 - off,
+                            ((idx / 3) % 3) as i32 - off,
+                            (idx % 3) as i32 - off,
+                        ];
+                        if !signed {
+                            for v in &mut vals {
+                                if *v != 0 && br.take(1)? != 0 {
+                                    *v = -*v;
+                                }
                             }
                         }
-                        magnitude = (1 << width) + self.take(width)?;
+                        quants[base + k..base + k + 4].copy_from_slice(&vals);
+                        k += 4;
+                    } else {
+                        let mut v0 = (idx / step) as i32 - off;
+                        let mut v1 = (idx % step) as i32 - off;
+                        let s0 = if !signed && v0 != 0 {
+                            br.take(1)? != 0
+                        } else {
+                            false
+                        };
+                        let s1 = if !signed && v1 != 0 {
+                            br.take(1)? != 0
+                        } else {
+                            false
+                        };
+                        if cb == 11 {
+                            for val in [&mut v0, &mut v1] {
+                                if *val == 16 {
+                                    let mut w_bits = 4usize;
+                                    while br.take(1)? != 0 {
+                                        w_bits += 1;
+                                        if w_bits > 15 {
+                                            return Err("Invalid AAC escape coefficient".into());
+                                        }
+                                    }
+                                    *val = ((1u32 << w_bits) + br.take(w_bits)?) as i32;
+                                }
+                            }
+                        }
+                        if s0 {
+                            v0 = -v0;
+                        }
+                        if s1 {
+                            v1 = -v1;
+                        }
+                        quants[base + k] = v0;
+                        quants[base + k + 1] = v1;
+                        k += 2;
                     }
-                    let value = f64::from(magnitude).powf(4.0 / 3.0) * factor;
-                    pair[k] = if negative[k] { -value } else { value };
                 }
             }
         }
-        Ok(spectrum)
+        win_start += glen;
+    }
+
+    for (pos, amp) in pulses {
+        if quants[pos] > 0 {
+            quants[pos] += amp;
+        } else {
+            quants[pos] -= amp;
+        }
+    }
+
+    let mut win_start = 0usize;
+    for g in 0..info.num_window_groups {
+        let glen = info.group_len[g];
+        for sfb in 0..info.max_sfb {
+            let cb = sfb_cb[g][sfb];
+            if !(1..=11).contains(&cb) {
+                continue;
+            }
+            let gain = 2.0f64.powf(0.25 * f64::from(sf_val[g][sfb] - 100));
+            let lo = swb[sfb];
+            let hi = swb[sfb + 1];
+            for w in 0..glen {
+                let base = (win_start + w) * win_size;
+                for k in lo..hi {
+                    let q = quants[base + k];
+                    if q != 0 {
+                        let mag = f64::from(q.unsigned_abs()).powf(4.0 / 3.0) * gain;
+                        spec[base + k] = if q < 0 { -mag } else { mag };
+                    }
+                }
+            }
+        }
+        win_start += glen;
+    }
+
+    Ok(IcsChannel {
+        info,
+        sfb_cb,
+        is_pos,
+        spec,
+        tns,
+    })
+}
+
+fn skip_cce(
+    br: &mut AudioBits<'_>,
+    swb_long: &[usize],
+    swb_short: &[usize],
+    rng: &mut u32,
+) -> Result<(), String> {
+    let tab = tables();
+    let _tag = br.take(4)?;
+    let ind_sw = br.take(1)? != 0;
+    let num_coupled = br.take(3)? as usize;
+    let mut gain_lists = 0usize;
+    for _ in 0..=num_coupled {
+        gain_lists += 1;
+        let is_cpe = br.take(1)? != 0;
+        let _target_tag = br.take(4)?;
+        if is_cpe {
+            let cc_l = br.take(1)? != 0;
+            let cc_r = br.take(1)? != 0;
+            if cc_l && cc_r {
+                gain_lists += 1;
+            }
+        }
+    }
+    let _cc_domain = br.take(1)?;
+    let _gain_sign = br.take(1)?;
+    let _gain_scale = br.take(2)?;
+    let cce_ics = read_ics(br, None, swb_long, swb_short, rng)?;
+    for _ in 1..gain_lists {
+        let cge = if ind_sw { true } else { br.take(1)? != 0 };
+        if cge {
+            let _ = br.symbol(&tab.sf)?;
+        } else {
+            for g in 0..cce_ics.info.num_window_groups {
+                for sfb in 0..cce_ics.info.max_sfb {
+                    if cce_ics.sfb_cb[g][sfb] != 0 {
+                        let _ = br.symbol(&tab.sf)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// In-place radix-2 Cooley-Tukey complex FFT of length 256.
+fn fft_256(re: &mut [f64; 256], im: &mut [f64; 256]) {
+    let n = 256usize;
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let ang = -2.0 * PI / (len as f64);
+        let wlen_re = ang.cos();
+        let wlen_im = ang.sin();
+        let mut i = 0usize;
+        while i < n {
+            let mut w_re = 1.0f64;
+            let mut w_im = 0.0f64;
+            for k in 0..half {
+                let u_re = re[i + k];
+                let u_im = im[i + k];
+                let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
+                let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
+                re[i + k] = u_re + v_re;
+                im[i + k] = u_im + v_im;
+                re[i + k + half] = u_re - v_re;
+                im[i + k + half] = u_im - v_im;
+                let next_re = w_re * wlen_re - w_im * wlen_im;
+                w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_re;
+            }
+            i += len;
+        }
+        len <<= 1;
     }
 }
 
-fn synthesis(spectrum: &[f64; 1024], overlap: &mut [f64; 1024], out: &mut [f32], channels: usize) {
-    let mut re = [0.0; 2048];
-    let mut im = [0.0; 2048];
-    for (k, value) in spectrum.iter().enumerate() {
+fn imdct_2048(spec: &[f64; 1024]) -> [f64; 2048] {
+    let mut re = [0.0f64; 2048];
+    let mut im = [0.0f64; 2048];
+    for (k, &v) in spec.iter().enumerate() {
         let (s, c) = (-PI * 512.5 * (k as f64 + 0.5) / 1024.0).sin_cos();
-        re[k] = value * c;
-        im[k] = value * s;
+        re[k] = v * c;
+        im[k] = v * s;
     }
     fft_2048(&mut re, &mut im);
+    let mut out = [0.0f64; 2048];
     for n in 0..2048 {
         let (s, c) = (PI * n as f64 / 2048.0).sin_cos();
-        let win = (PI * (n as f64 + 0.5) / 2048.0).sin();
-        let value = (re[n] * c + im[n] * s) * win / (1024.0 * 32768.0);
-        if n < 1024 {
-            out[n * channels] = (value + overlap[n]) as f32;
-        } else {
-            overlap[n - 1024] = value;
+        out[n] = (re[n] * c + im[n] * s) / (1024.0 * 32768.0);
+    }
+    out
+}
+
+fn imdct_256(spec: &[f64]) -> [f64; 256] {
+    let mut re = [0.0f64; 256];
+    let mut im = [0.0f64; 256];
+    for (k, &v) in spec.iter().take(128).enumerate() {
+        let (s, c) = (-PI * 64.5 * (k as f64 + 0.5) / 128.0).sin_cos();
+        re[k] = v * c;
+        im[k] = v * s;
+    }
+    fft_256(&mut re, &mut im);
+    let mut out = [0.0f64; 256];
+    for n in 0..256 {
+        let (s, c) = (PI * n as f64 / 256.0).sin_cos();
+        out[n] = (re[n] * c + im[n] * s) / (128.0 * 32768.0);
+    }
+    out
+}
+
+#[derive(Clone)]
+struct ChannelState {
+    overlap: [f64; 1024],
+    prev_shape: u8,
+}
+
+impl Default for ChannelState {
+    fn default() -> Self {
+        Self {
+            overlap: [0.0; 1024],
+            prev_shape: 0,
         }
     }
 }
 
-pub(crate) fn decode_audio(samples: &[Vec<u8>], channels: usize) -> Result<Vec<f32>, String> {
+fn filterbank(ch: &IcsChannel, state: &mut ChannelState, out: &mut [f32], channels: usize) {
+    let tab = tables();
+    let prev_long = if state.prev_shape == 1 {
+        &tab.kbd_long
+    } else {
+        &tab.sine_long
+    };
+    let cur_long = if ch.info.window_shape == 1 {
+        &tab.kbd_long
+    } else {
+        &tab.sine_long
+    };
+    let prev_short = if state.prev_shape == 1 {
+        &tab.kbd_short
+    } else {
+        &tab.sine_short
+    };
+    let cur_short = if ch.info.window_shape == 1 {
+        &tab.kbd_short
+    } else {
+        &tab.sine_short
+    };
+
+    let mut time = [0.0f64; 2048];
+    match ch.info.window_sequence {
+        0 => {
+            // ONLY_LONG_SEQUENCE
+            let raw = imdct_2048(&ch.spec);
+            for n in 0..1024 {
+                time[n] = raw[n] * prev_long[n];
+                time[1024 + n] = raw[1024 + n] * cur_long[1023 - n];
+            }
+        }
+        1 => {
+            // LONG_START_SEQUENCE
+            let raw = imdct_2048(&ch.spec);
+            for n in 0..1024 {
+                time[n] = raw[n] * prev_long[n];
+            }
+            time[1024..1472].copy_from_slice(&raw[1024..1472]);
+            for n in 0..128 {
+                time[1472 + n] = raw[1472 + n] * cur_short[127 - n];
+            }
+        }
+        2 => {
+            // EIGHT_SHORT_SEQUENCE
+            for w in 0..8 {
+                let raw = imdct_256(&ch.spec[w * 128..(w + 1) * 128]);
+                let left_w = if w == 0 { prev_short } else { cur_short };
+                let base = 448 + w * 128;
+                for n in 0..128 {
+                    time[base + n] += raw[n] * left_w[n];
+                    time[base + 128 + n] += raw[128 + n] * cur_short[127 - n];
+                }
+            }
+        }
+        _ => {
+            // LONG_STOP_SEQUENCE
+            let raw = imdct_2048(&ch.spec);
+            for n in 0..128 {
+                time[448 + n] = raw[448 + n] * prev_short[n];
+            }
+            time[576..1024].copy_from_slice(&raw[576..1024]);
+            for n in 0..1024 {
+                time[1024 + n] = raw[1024 + n] * cur_long[1023 - n];
+            }
+        }
+    }
+
+    for n in 0..1024 {
+        out[n * channels] = (time[n] + state.overlap[n]).clamp(-1.0, 1.0) as f32;
+        state.overlap[n] = time[1024 + n];
+    }
+    state.prev_shape = ch.info.window_shape;
+}
+
+/// Validate an ISO/IEC 14496-3 AudioSpecificConfig and return `(sample_rate, channels)`
+/// only when it describes plain AAC-LC (AOT 2, 1024-sample frames) without SBR or PS.
+pub fn validate_aac_lc_config(config: &[u8]) -> Result<(u32, u16), String> {
+    const AAC_SAMPLE_RATES: [u32; 13] = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8_000, 7_350,
+    ];
+    fn read_bits(bytes: &[u8], bit: &mut usize, count: usize) -> Option<u32> {
+        if bit.checked_add(count)? > bytes.len().checked_mul(8)? {
+            return None;
+        }
+        let mut value = 0u32;
+        for _ in 0..count {
+            let b = bytes[*bit >> 3];
+            value = (value << 1) | u32::from((b >> (7 - (*bit & 7))) & 1);
+            *bit += 1;
+        }
+        Some(value)
+    }
+
+    if config.len() < 2 {
+        return Err("Truncated AAC configuration".into());
+    }
+    let mut bit = 0usize;
+    let mut aot = read_bits(config, &mut bit, 5).ok_or("Truncated AAC configuration")?;
+    if aot == 31 {
+        aot = 32 + read_bits(config, &mut bit, 6).ok_or("Truncated AAC configuration")?;
+    }
+    if aot != 2 {
+        return Err("Only AAC-LC audio is decodable".into());
+    }
+    let freq_idx = read_bits(config, &mut bit, 4).ok_or("Truncated AAC configuration")?;
+    let rate = if freq_idx == 15 {
+        let explicit = read_bits(config, &mut bit, 24).ok_or("Truncated AAC configuration")?;
+        if explicit == 0 {
+            return Err("Unsupported AAC sample rate".into());
+        }
+        explicit
+    } else {
+        AAC_SAMPLE_RATES
+            .get(freq_idx as usize)
+            .copied()
+            .ok_or("Unsupported AAC sample rate")?
+    };
+    let ch_cfg = read_bits(config, &mut bit, 4).ok_or("Truncated AAC configuration")?;
+    let channels = match ch_cfg {
+        n @ 1..=6 => n as u16,
+        7 => 8,
+        _ => return Err("Unsupported AAC channel layout".into()),
+    };
+    let total_bits = config.len() * 8;
+    if total_bits >= bit + 3 {
+        let frame_length_flag =
+            read_bits(config, &mut bit, 1).ok_or("Truncated AAC configuration")?;
+        if frame_length_flag != 0 {
+            return Err("Unsupported AAC frame length".into());
+        }
+        let depends_on_core_coder =
+            read_bits(config, &mut bit, 1).ok_or("Truncated AAC configuration")?;
+        if depends_on_core_coder != 0 {
+            let _ = read_bits(config, &mut bit, 14).ok_or("Truncated AAC configuration")?;
+        }
+        let extension_flag =
+            read_bits(config, &mut bit, 1).ok_or("Truncated AAC configuration")?;
+        if extension_flag != 0 {
+            let _extension_flag3 =
+                read_bits(config, &mut bit, 1).ok_or("Truncated AAC configuration")?;
+        }
+    }
+    if total_bits >= bit + 16 {
+        let sync_ext = read_bits(config, &mut bit, 11).ok_or("Truncated AAC configuration")?;
+        if sync_ext == 0x2b7 {
+            let ext_aot = read_bits(config, &mut bit, 5).ok_or("Truncated AAC configuration")?;
+            if ext_aot == 5 {
+                let sbr_present =
+                    read_bits(config, &mut bit, 1).ok_or("Truncated AAC configuration")?;
+                if sbr_present != 0 {
+                    return Err("Only AAC-LC audio is decodable".into());
+                }
+                if total_bits >= bit + 12 {
+                    let sync_ext2 =
+                        read_bits(config, &mut bit, 11).ok_or("Truncated AAC configuration")?;
+                    if sync_ext2 == 0x548 {
+                        let ps_present =
+                            read_bits(config, &mut bit, 1).ok_or("Truncated AAC configuration")?;
+                        if ps_present != 0 {
+                            return Err("Only AAC-LC audio is decodable".into());
+                        }
+                    }
+                }
+            } else {
+                return Err("Only AAC-LC audio is decodable".into());
+            }
+        } else if sync_ext == 0x548
+            && total_bits > bit
+            && read_bits(config, &mut bit, 1).ok_or("Truncated AAC configuration")? != 0
+        {
+            return Err("Only AAC-LC audio is decodable".into());
+        }
+    }
+    Ok((rate, channels))
+}
+
+pub fn decode_audio(samples: &[Vec<u8>], channels: usize) -> Result<Vec<f32>, String> {
+    decode_audio_with_rate(samples, channels, 48_000)
+}
+
+pub fn decode_audio_with_rate(
+    samples: &[Vec<u8>],
+    channels: usize,
+    sample_rate: u32,
+) -> Result<Vec<f32>, String> {
     let layout: &[usize] = match channels {
         1 => &[0],
         2 => &[0, 1],
+        3 => &[2, 0, 1],
+        4 => &[2, 0, 1, 3],
+        5 => &[2, 0, 1, 3, 4],
         6 => &[2, 0, 1, 4, 5, 3],
+        7 => &[2, 0, 1, 4, 5, 6, 3],
+        8 => &[2, 0, 1, 6, 7, 4, 5, 3],
         _ => return Err("Unsupported AAC channel layout".into()),
     };
     if samples.is_empty() {
         return Err("Empty AAC track".into());
     }
-    let mut overlap = vec![[0.0; 1024]; channels];
-    let mut output = Vec::new();
+    let (swb_long, swb_short, tns_max_long, tns_max_short) = swb_tables_for_rate(sample_rate);
+    let mut states = vec![ChannelState::default(); channels];
+    let mut rng = 0x1234_5678u32;
     let stride = 1024 * channels;
+    let mut output = Vec::new();
     output
         .try_reserve_exact(
             samples
@@ -794,47 +1938,129 @@ pub(crate) fn decode_audio(samples: &[Vec<u8>], channels: usize) -> Result<Vec<f
                 .ok_or("AAC length overflow")?,
         )
         .map_err(|_| "Unable to allocate AAC samples")?;
+
     for bytes in samples {
         let mut reader = AudioBits { bytes, bit: 0 };
         let offset = output.len();
         output.resize(offset + stride, 0.0);
-        let mut channel = 0;
+        let mut ch_idx = 0usize;
         loop {
             let element = reader.take(3)?;
-            if element == 7 {
-                break;
-            }
-            if element == 6 {
-                reader.skip_fill()?;
-                continue;
-            }
-            if !matches!(element, 0 | 1 | 3) {
-                return Err(format!("Unsupported AAC element {element}"));
-            }
-            reader.take(4)?;
-            let pair = element == 1;
-            let common = if pair && reader.take(1)? != 0 {
-                let bands = reader.bands()?;
-                if reader.take(2)? != 0 {
-                    return Err("Unsupported mid-side AAC".into());
+            match element {
+                7 => break,
+                6 => reader.skip_fill()?,
+                5 => reader.skip_pce()?,
+                4 => reader.skip_dse()?,
+                2 => skip_cce(&mut reader, swb_long, swb_short, &mut rng)?,
+                0 | 3 => {
+                    let _tag = reader.take(4)?;
+                    let mut ch = read_ics(&mut reader, None, swb_long, swb_short, &mut rng)?;
+                    apply_tns(&mut ch, swb_long, swb_short, tns_max_long, tns_max_short);
+                    let dst = *layout.get(ch_idx).ok_or("Excess AAC channels")?;
+                    filterbank(&ch, &mut states[dst], &mut output[offset + dst..], channels);
+                    ch_idx += 1;
                 }
-                Some(bands)
-            } else {
-                None
-            };
-            for _ in 0..if pair { 2 } else { 1 } {
-                let index = *layout.get(channel).ok_or("Excess AAC channels")?;
-                synthesis(
-                    &reader.spectral(common)?,
-                    &mut overlap[index],
-                    &mut output[offset + index..],
-                    channels,
-                );
-                channel += 1;
+                1 => {
+                    let _tag = reader.take(4)?;
+                    let common = reader.take(1)? != 0;
+                    let mut shared_info = None;
+                    let mut ms_mode = 0u32;
+                    let mut ms_used = [[false; 64]; 8];
+                    if common {
+                        let info = read_ics_info(&mut reader, swb_long, swb_short)?;
+                        ms_mode = reader.take(2)?;
+                        if ms_mode == 1 {
+                            for (g, ms_row) in ms_used.iter_mut().enumerate().take(info.num_window_groups) {
+                                for slot in ms_row.iter_mut().take(info.max_sfb) {
+                                    *slot = reader.take(1)? != 0;
+                                }
+                                let _ = g;
+                            }
+                        } else if ms_mode == 2 {
+                            for ms_row in ms_used.iter_mut().take(info.num_window_groups) {
+                                ms_row[..info.max_sfb].fill(true);
+                            }
+                        }
+                        shared_info = Some(info);
+                    }
+                    let mut left = read_ics(
+                        &mut reader,
+                        shared_info.as_ref(),
+                        swb_long,
+                        swb_short,
+                        &mut rng,
+                    )?;
+                    let mut right = read_ics(
+                        &mut reader,
+                        shared_info.as_ref(),
+                        swb_long,
+                        swb_short,
+                        &mut rng,
+                    )?;
+
+                    if common {
+                        let is_short = left.info.window_sequence == 2;
+                        let swb = if is_short { swb_short } else { swb_long };
+                        let win_size = if is_short { 128 } else { 1024 };
+                        let mut win_start = 0usize;
+                        for g in 0..left.info.num_window_groups {
+                            let glen = left.info.group_len[g];
+                            for sfb in 0..left.info.max_sfb {
+                                let rcb = right.sfb_cb[g][sfb];
+                                let lo = swb[sfb];
+                                let hi = swb[sfb + 1];
+                                if rcb == 14 || rcb == 15 {
+                                    let sign = if (rcb == 15) ^ (ms_mode == 1 && ms_used[g][sfb]) {
+                                        -1.0
+                                    } else {
+                                        1.0
+                                    };
+                                    let scale = sign
+                                        * 2.0f64.powf(-0.25 * f64::from(right.is_pos[g][sfb]));
+                                    for w in 0..glen {
+                                        let base = (win_start + w) * win_size;
+                                        for k in lo..hi {
+                                            right.spec[base + k] = left.spec[base + k] * scale;
+                                        }
+                                    }
+                                } else if ms_used[g][sfb]
+                                    && left.sfb_cb[g][sfb] != 13
+                                    && rcb != 13
+                                {
+                                    for w in 0..glen {
+                                        let base = (win_start + w) * win_size;
+                                        for k in lo..hi {
+                                            let m = left.spec[base + k];
+                                            let s = right.spec[base + k];
+                                            left.spec[base + k] = m + s;
+                                            right.spec[base + k] = m - s;
+                                        }
+                                    }
+                                }
+                            }
+                            win_start += glen;
+                        }
+                    }
+
+                    apply_tns(&mut left, swb_long, swb_short, tns_max_long, tns_max_short);
+                    apply_tns(&mut right, swb_long, swb_short, tns_max_long, tns_max_short);
+                    let dst_l = *layout.get(ch_idx).ok_or("Excess AAC channels")?;
+                    let dst_r = *layout.get(ch_idx + 1).ok_or("Excess AAC channels")?;
+                    filterbank(&left, &mut states[dst_l], &mut output[offset + dst_l..], channels);
+                    filterbank(&right, &mut states[dst_r], &mut output[offset + dst_r..], channels);
+                    ch_idx += 2;
+                }
+                other => return Err(format!("Unsupported AAC element {other}")),
             }
         }
-        if channel != channels {
-            return Err("Incomplete AAC channel layout".into());
+        if ch_idx != channels {
+            if ch_idx == 1 && channels == 2 {
+                for n in 0..1024 {
+                    output[offset + n * 2 + 1] = output[offset + n * 2];
+                }
+            } else {
+                return Err("Incomplete AAC channel layout".into());
+            }
         }
     }
     Ok(output)
@@ -887,4 +2113,60 @@ fn fill_element_preserves_following_audio_bits() {
 
     let mut truncated = AudioBits { bytes: &[0xff], bit: 3 };
     assert!(truncated.skip_fill().is_err());
+
+    // Implicit SBR extension payloads (EXT_SBR_DATA = 0xD, EXT_SBR_DATA_CRC = 0xE) must be rejected.
+    for sbr_byte in [0xd0u32, 0xe0u32] {
+        let mut sbr = AacBitWriter::new();
+        sbr.write_bits(6, 3);
+        sbr.write_bits(2, 4);
+        sbr.write_bits(sbr_byte, 8);
+        sbr.write_bits(0x00, 8);
+        sbr.write_bits(7, 3);
+        let bytes = sbr.into_bytes();
+        let mut reader = AudioBits { bytes: &bytes, bit: 0 };
+        assert_eq!(reader.take(3).unwrap(), 6);
+        assert_eq!(
+            reader.skip_fill().unwrap_err(),
+            "Only AAC-LC audio is decodable"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn validate_aac_lc_config_accepts_lc_and_rejects_sbr_ps_and_main() {
+    // Plain 2-byte AAC-LC configs.
+    assert_eq!(validate_aac_lc_config(&[0x11, 0x90]).unwrap(), (48_000, 2));
+    assert_eq!(validate_aac_lc_config(&[0x11, 0x88]).unwrap(), (48_000, 1));
+    assert_eq!(validate_aac_lc_config(&[0x12, 0x10]).unwrap(), (44_100, 2));
+    assert_eq!(validate_aac_lc_config(&[0x12, 0x08]).unwrap(), (44_100, 1));
+    // AAC-LC with explicit backward-compatible extension declaring SBR absent (sbrPresentFlag=0).
+    assert_eq!(
+        validate_aac_lc_config(&[0x12, 0x10, 0x56, 0xe5, 0x00]).unwrap(),
+        (44_100, 2)
+    );
+    // Explicit hierarchical HE-AAC (AOT 5) and HE-AAC with PS (AOT 29) must be rejected.
+    assert_eq!(
+        validate_aac_lc_config(&[0x2b, 0x92, 0x08, 0x00]).unwrap_err(),
+        "Only AAC-LC audio is decodable"
+    );
+    assert_eq!(
+        validate_aac_lc_config(&[0xeb, 0x8a, 0x08, 0x00]).unwrap_err(),
+        "Only AAC-LC audio is decodable"
+    );
+    // Explicit backward-compatible SBR (0x2b7 + extAOT=5 + sbrPresentFlag=1) must be rejected,
+    // both with extensionFlag=0 and with extensionFlag=1 (which adds 1-bit extensionFlag3).
+    assert_eq!(
+        validate_aac_lc_config(&[0x13, 0x90, 0x56, 0xe5, 0xa0]).unwrap_err(),
+        "Only AAC-LC audio is decodable"
+    );
+    assert_eq!(
+        validate_aac_lc_config(&[0x13, 0x91, 0x2b, 0x72, 0xd0]).unwrap_err(),
+        "Only AAC-LC audio is decodable"
+    );
+    // AAC Main (AOT 1) must be rejected.
+    assert_eq!(
+        validate_aac_lc_config(&[0x0a, 0x10, 0x56, 0xe5, 0x00]).unwrap_err(),
+        "Only AAC-LC audio is decodable"
+    );
 }

@@ -1563,6 +1563,384 @@ pub fn plan(request: PlanRequest) -> EncodePlan {
     EncodePlan { attempts, profile }
 }
 
+// ---------------------------------------------------------------------------
+// The operation surface
+// ---------------------------------------------------------------------------
+
+/// The module result alias.
+pub type R<T> = Result<T, String>;
+
+/// What the user asked the encoder negotiation to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NegotiationAction {
+    /// Work out the encoder the machine drives for the delivery settings.
+    Plan,
+    /// Work it out again, because the encoder telemetry widget asked for it.
+    Renegotiate,
+}
+
+impl NegotiationAction {
+    /// The action's name, as the widget command spells it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Renegotiate => "renegotiate",
+        }
+    }
+}
+
+/// The delivery settings one encoder negotiation works from.
+#[derive(Debug, Clone, Copy)]
+pub struct TuningInput {
+    /// What the user asked the negotiation to do.
+    pub action: NegotiationAction,
+    /// The codec the product asks for first.
+    pub codec: VideoCodec,
+    /// Whether the hardware encoder is preferred.
+    pub hardware: bool,
+    /// The quality step the user picked.
+    pub step: RateStep,
+    /// The picture the delivery encodes.
+    pub format: PictureFormat,
+    /// The rate the software encoder is given when the hardware path is
+    /// refused.
+    pub software_bitrate_kbps: u32,
+}
+
+/// The saved delivery settings the negotiation seeds from.
+///
+/// The caller reads them from the saved settings; the module stays plain and
+/// names no store of its own.
+#[derive(Debug, Clone, Copy)]
+pub struct SavedDelivery {
+    /// The saved output height in pixels; zero means the source height.
+    pub output_height: u32,
+    /// The saved video bitrate in kilobits a second.
+    pub bitrate_kbps: u32,
+}
+
+/// The negotiated encoder: the plan, the codec the machine codes with, and
+/// every change the codec negotiation had to make.
+pub struct NegotiatedTuning {
+    /// The settings the negotiation worked from.
+    pub input: TuningInput,
+    /// The encoders the plan holds, in the order they are tried.
+    pub plan: EncodePlan,
+    /// The codec and picture format the machine's encoder will use.
+    pub codec: NegotiatedCodec,
+}
+
+const HW_ENCODER_TUNING_FIELDS: [&str; 8] = [
+    "action",
+    "codec",
+    "hardware",
+    "quality",
+    "width",
+    "height",
+    "frame_rate",
+    "bitrate_kbps",
+];
+
+fn tuning_text<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> R<Option<&'a str>> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(format!("{key} must be a string")),
+    }
+}
+
+fn tuning_bool(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> R<Option<bool>> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(format!("{key} must be a boolean")),
+    }
+}
+
+fn tuning_positive_u32(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> R<Option<u32>> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(number)) => {
+            let raw = number
+                .as_u64()
+                .ok_or_else(|| format!("{key} must be a positive integer"))?;
+            if raw == 0 {
+                return Err(format!("{key} must be at least 1"));
+            }
+            let val = u32::try_from(raw)
+                .map_err(|_| format!("{key} exceeds 32-bit range"))?;
+            Ok(Some(val))
+        }
+        Some(_) => Err(format!("{key} must be a positive integer")),
+    }
+}
+
+/// Read the delivery settings one encoder negotiation works from.
+///
+/// The saved output height and video bitrate seed the picture and the rate
+/// when the input does not name them; every field can be named explicitly.
+pub fn read_tuning_input(input: &serde_json::Value, saved: &SavedDelivery) -> R<TuningInput> {
+    let map = input
+        .as_object()
+        .ok_or_else(|| "hw_encoder_tuning: expected a JSON object".to_string())?;
+    let action = match tuning_text(map, "action")? {
+        None | Some("plan") => NegotiationAction::Plan,
+        Some("renegotiate") => NegotiationAction::Renegotiate,
+        Some(other) => return Err(format!("Unknown action {other:?}")),
+    };
+    let codec = match tuning_text(map, "codec")? {
+        None | Some("auto") => VideoCodec::Hevc,
+        Some("h264") => VideoCodec::H264,
+        Some("hevc") => VideoCodec::Hevc,
+        Some("av1") => VideoCodec::Av1,
+        Some(other) => return Err(format!("Unknown codec {other:?}")),
+    };
+    let hardware = tuning_bool(map, "hardware")?.unwrap_or(true);
+    let step = match tuning_text(map, "quality")? {
+        None | Some("normal") | Some("standard") => RateStep::Standard,
+        Some("high") => RateStep::High,
+        Some("maximum") => RateStep::Maximum,
+        Some(other) => return Err(format!("Unknown quality step {other:?}")),
+    };
+    let height = match tuning_positive_u32(map, "height")? {
+        Some(height) => height,
+        None => {
+            if saved.output_height > 0 {
+                saved.output_height
+            } else {
+                1080
+            }
+        }
+    };
+    let width = match tuning_positive_u32(map, "width")? {
+        Some(width) => width,
+        None => ((u64::from(height) * 16 / 9).max(1)).min(u64::from(u32::MAX)) as u32,
+    };
+    let frame_rate = tuning_positive_u32(map, "frame_rate")?.unwrap_or(25);
+    let software_bitrate_kbps = tuning_positive_u32(map, "bitrate_kbps")?
+        .unwrap_or_else(|| saved.bitrate_kbps.max(1));
+    Ok(TuningInput {
+        action,
+        codec,
+        hardware,
+        step,
+        format: PictureFormat::new(width, height, frame_rate),
+        software_bitrate_kbps,
+    })
+}
+
+/// Negotiate the encoder the machine drives for one set of delivery settings.
+///
+/// The plan works out which encoders are tried and what rate each is given;
+/// the codec negotiation works out the codec and picture format the machine's
+/// encoder will actually use, against the families the caller reports.
+pub fn negotiate_tuning(input: &TuningInput, families: &[CodecSupport]) -> R<NegotiatedTuning> {
+    let platform = EncoderPlatform::host();
+    let capabilities = HardwareCapabilities::for_platform(platform);
+    let plan = plan(PlanRequest {
+        platform,
+        format: input.format,
+        step: input.step,
+        hardware_preferred: input.hardware,
+        software_bitrate_kbps: input.software_bitrate_kbps,
+        capabilities: &capabilities,
+    });
+    let negotiated = negotiate_codec(
+        &CodecProfile {
+            codec: input.codec,
+            bit_depth: input.codec.default_bit_depth(),
+            rate_control: plan.profile().rate.mode,
+            lookahead_frames: 0,
+            hardware: input.hardware,
+        },
+        families,
+    );
+    Ok(NegotiatedTuning {
+        input: *input,
+        plan,
+        codec: negotiated,
+    })
+}
+
+/// The hardware encoder tuning operation: the CLI and the serve bridge drive
+/// it to report the encoder the machine drives for the current delivery
+/// settings.
+///
+/// The input names the delivery settings the negotiation works from; every
+/// field is optional and the saved settings seed the ones that are omitted:
+/// * `action` — "plan" (the default) or "renegotiate", the command the
+///   encoder telemetry widget sends.
+/// * `codec` — "auto" (the default; the high efficiency codec the product
+///   asks for first), "h264", "hevc" or "av1".
+/// * `hardware` — whether the hardware encoder is preferred; true by default.
+/// * `quality` — "normal" (the default), "high" or "maximum".
+/// * `width`, `height` — the picture size; the saved output height at
+///   sixteen by nine when omitted.
+/// * `frame_rate` — the picture rate; 25 by default.
+/// * `bitrate_kbps` — the rate the software encoder is given; the saved
+///   video bitrate when omitted.
+///
+/// The caller supplies the saved delivery settings and the encoder families
+/// the machine reports, so the module names no store and no platform path of
+/// its own.
+pub fn operation(
+    input: &serde_json::Value,
+    saved: &SavedDelivery,
+    families: &[CodecSupport],
+) -> R<serde_json::Value> {
+    let map = input
+        .as_object()
+        .ok_or_else(|| "hw_encoder_tuning: expected a JSON object".to_string())?;
+    for key in map.keys() {
+        if !HW_ENCODER_TUNING_FIELDS.contains(&key.as_str()) {
+            return Err(format!("hw_encoder_tuning: unknown field {key:?}"));
+        }
+    }
+    let tuning = negotiate_tuning(&read_tuning_input(input, saved)?, families)?;
+    let input = &tuning.input;
+    let profile = tuning.plan.profile();
+    let rate = serde_json::json!({
+        "mode": mode_label(profile.rate.mode),
+        "target_bitrate_kbps": profile.rate.target_bitrate_kbps,
+        "max_bitrate_kbps": profile.rate.max_bitrate_kbps,
+        "buffer_size_kbits": profile.rate.buffer_size_kbits,
+        "min_quantizer": profile.rate.min_quantizer,
+        "max_quantizer": profile.rate.max_quantizer,
+    });
+    let gop = serde_json::json!({
+        "keyframe_interval_frames": profile.gop.keyframe_interval_frames,
+        "max_b_frames": profile.gop.max_b_frames,
+        "reference_frames": profile.gop.reference_frames,
+        "scene_cut_keyframes": profile.gop.scene_cut_keyframes,
+    });
+    let codec = serde_json::json!({
+        "codec": tuning.codec.codec.label(),
+        "pixel_format": tuning.codec.pixel_format.label(),
+        "bit_depth": tuning.codec.bit_depth,
+        "hardware": tuning.codec.hardware,
+        "rate_control": mode_label(tuning.codec.rate_control),
+        "lookahead_frames": tuning.codec.lookahead_frames,
+        "adjustments": tuning
+            .codec
+            .adjustments
+            .iter()
+            .map(|adjustment| serde_json::json!({
+                "kind": adjustment_kind(adjustment),
+                "detail": adjustment.describe(),
+            }))
+            .collect::<Vec<_>>(),
+    });
+    let attempts = tuning
+        .plan
+        .attempts
+        .iter()
+        .map(|attempt| serde_json::json!({
+            "hardware": attempt.hardware,
+            "bitrate_kbps": attempt.bitrate_kbps,
+        }))
+        .collect::<Vec<_>>();
+    let adjustments = profile
+        .adjustments
+        .iter()
+        .map(|adjustment| serde_json::json!({
+            "kind": platform_adjustment_kind(adjustment),
+            "detail": platform_adjustment_describe(adjustment),
+        }))
+        .collect::<Vec<_>>();
+    Ok(serde_json::json!({
+        "operation": "hw_encoder_tuning",
+        "action": input.action.name(),
+        "platform": profile.platform.label(),
+        "accepted": profile.accepted,
+        "hardware_preferred": input.hardware,
+        "picture": {
+            "width": input.format.width,
+            "height": input.format.height,
+            "frames_per_second": input.format.frames_per_second,
+        },
+        "quality_step": input.step.name(),
+        "codec_request": input.codec.label(),
+        "software_bitrate_kbps": input.software_bitrate_kbps,
+        "attempts": attempts,
+        "codec": codec,
+        "rate": rate,
+        "picture_group": gop,
+        "adjustments": adjustments,
+    }))
+}
+
+/// The codec adjustment's kind, for the report.
+fn adjustment_kind(adjustment: &CodecAdjustment) -> &'static str {
+    match adjustment {
+        CodecAdjustment::Codec { .. } => "codec",
+        CodecAdjustment::BitDepth { .. } => "bit_depth",
+        CodecAdjustment::RateControl { .. } => "rate_control",
+        CodecAdjustment::Lookahead { .. } => "lookahead",
+        CodecAdjustment::CarryPath { .. } => "carry_path",
+        CodecAdjustment::SoftwarePath => "software_path",
+    }
+}
+
+/// The platform adjustment's kind, for the report.
+fn platform_adjustment_kind(adjustment: &Adjustment) -> &'static str {
+    match adjustment {
+        Adjustment::PictureTooWide { .. } => "picture_too_wide",
+        Adjustment::PictureTooTall { .. } => "picture_too_tall",
+        Adjustment::PictureRateTooFast { .. } => "picture_rate_too_fast",
+        Adjustment::RateControlMode { .. } => "rate_control_mode",
+        Adjustment::BFrames { .. } => "b_frames",
+        Adjustment::ReferenceFrames { .. } => "reference_frames",
+        Adjustment::KeyframeInterval { .. } => "keyframe_interval",
+        Adjustment::ColourRange => "colour_range",
+        Adjustment::ColourDescription => "colour_description",
+        Adjustment::QuantizerRange { .. } => "quantizer_range",
+    }
+}
+
+/// The platform adjustment in one line, for the report the user reads.
+fn platform_adjustment_describe(adjustment: &Adjustment) -> String {
+    match adjustment {
+        Adjustment::PictureTooWide { asked, allowed } => {
+            format!("{} pixels wide was asked for, {} pixels are taken", asked, allowed)
+        }
+        Adjustment::PictureTooTall { asked, allowed } => {
+            format!("{} pixels tall was asked for, {} pixels are taken", asked, allowed)
+        }
+        Adjustment::PictureRateTooFast { asked, allowed } => {
+            format!("{} pictures a second were asked for, {} are taken", asked, allowed)
+        }
+        Adjustment::RateControlMode { asked, allowed } => format!(
+            "{} rate control was asked for, {} is used",
+            mode_label(*asked),
+            mode_label(*allowed)
+        ),
+        Adjustment::BFrames { asked, allowed } => {
+            format!("{} bi-directional pictures were asked for, {} are accepted", asked, allowed)
+        }
+        Adjustment::ReferenceFrames { asked, allowed } => {
+            format!("{} reference pictures were asked for, {} are accepted", asked, allowed)
+        }
+        Adjustment::KeyframeInterval { asked } => {
+            format!("the key picture interval of {} pictures was dropped", asked)
+        }
+        Adjustment::ColourRange => "the colour range was narrowed to the limited range".into(),
+        Adjustment::ColourDescription => "the family does not carry a colour description".into(),
+        Adjustment::QuantizerRange { asked, allowed } => format!(
+            "the quantizer range {}-{} was narrowed to {}-{}",
+            asked.0, asked.1, allowed.0, allowed.1
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::sync::{Arc, Mutex};
+use crate::recording_pause::{self, PauseController, PauseStatus};
 use crate::replay_buffer::ReplayBuffer;
 use super::studio::recorder::LiveCaptureControl;
 
@@ -59,6 +60,7 @@ pub struct CaptureSummary {
 pub struct CaptureHandle {
     mode: EngineMode,
     inner: Inner,
+    pause: Arc<Mutex<PauseController>>,
 }
 
 enum Inner {
@@ -88,13 +90,28 @@ impl CaptureHandle {
         }
     }
 
+    /// The pause controller shared by this capture's recording sink.
+    pub fn pause_controller(&self) -> Arc<Mutex<PauseController>> {
+        self.pause.clone()
+    }
+
+    /// The current recording pause state and timing.
+    pub fn pause_status(&self) -> R<PauseStatus> {
+        self.pause
+            .lock()
+            .map_err(|_| "The recording pause lock failed".to_string())
+            .map(|controller| controller.status())
+    }
+
     /// Stop the capture and collect what it produced.
     pub fn stop(self) -> R<CaptureSummary> {
-        match self.inner {
+        let CaptureHandle { mode, inner, pause } = self;
+        recording_pause::clear_active(&pause);
+        match inner {
             Inner::Basic(handle) => {
                 let summary: BasicSummary = handle.stop()?;
                 Ok(CaptureSummary {
-                    mode: EngineMode::Basic,
+                    mode,
                     output: summary.output,
                     frames: summary.frames,
                     duration_ms: summary.duration_ms,
@@ -104,7 +121,7 @@ impl CaptureHandle {
             Inner::Studio(handle) => {
                 let summary: StudioSummary = handle.stop()?;
                 Ok(CaptureSummary {
-                    mode: EngineMode::Studio,
+                    mode,
                     output: summary.output,
                     frames: summary.frames,
                     duration_ms: summary.duration_ms,
@@ -135,25 +152,25 @@ pub fn start_capture_with_replay(
     replay: Option<Arc<Mutex<ReplayBuffer>>>,
     control: Option<Arc<Mutex<LiveCaptureControl>>>,
 ) -> R<CaptureHandle> {
-    match mode {
-        EngineMode::Basic => Ok(CaptureHandle {
-            mode,
-            inner: Inner::Basic(super::basic::start_basic_capture(
-                settings,
-                out_dir.to_path_buf(),
-            )?),
-        }),
-        EngineMode::Studio => Ok(CaptureHandle {
-            mode,
-            inner: Inner::Studio(recorder::start_studio_capture_with_replay(
-                settings,
-                out_dir.to_path_buf(),
-                name,
-                replay,
-                control,
-            )?),
-        }),
-    }
+    let pause = Arc::new(Mutex::new(PauseController::new()));
+    let inner = match mode {
+        EngineMode::Basic => Inner::Basic(super::basic::start_basic_capture_with_pause(
+            settings,
+            out_dir.to_path_buf(),
+            Some(pause.clone()),
+        )?),
+        EngineMode::Studio => Inner::Studio(recorder::start_studio_capture_with_pause(
+            settings,
+            out_dir.to_path_buf(),
+            name,
+            replay,
+            control,
+            Some(pause.clone()),
+        )?),
+    };
+    let handle = CaptureHandle { mode, inner, pause };
+    recording_pause::register_active(&handle.pause);
+    Ok(handle)
 }
 
 #[cfg(test)]
@@ -170,25 +187,20 @@ mod tests {
 
     #[test]
     fn a_capture_reports_the_mode_it_ran() {
-        // Neither mode can record on a platform without a video encoder, so
-        // the entry point refuses honestly - and refuses before it claims
-        // to have started anything.
         let settings = EngineSettings::default();
-        let dir = std::env::temp_dir().join("capture-engine-mode");
+        let dir = std::env::temp_dir().join(format!("capture-engine-mode-{}", std::process::id()));
         let outcome = start_capture(EngineMode::Basic, &settings, &dir, "mode");
-        #[cfg(not(windows))]
-        {
-            let error = outcome.err().expect("no encoder on this platform");
+        if super::super::basic::recording_supported() {
+            let handle = outcome.expect("the capture starts when a display is present");
+            assert_eq!(handle.mode(), EngineMode::Basic);
+            let _ = handle.stop();
+        } else {
+            let error = outcome.err().expect("no display on this headless platform");
             assert!(
-                error.contains("Windows") || error.contains("encoder"),
+                error.contains("display") || error.contains("Windows") || error.contains("encoder"),
                 "unexpected error: {error}"
             );
         }
-        #[cfg(windows)]
-        {
-            let handle = outcome.expect("the capture starts");
-            assert_eq!(handle.mode(), EngineMode::Basic);
-            let _ = handle.stop();
-        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
