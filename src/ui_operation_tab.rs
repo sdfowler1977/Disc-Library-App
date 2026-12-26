@@ -3983,12 +3983,48 @@ fn format_ab_compare_lines(response: &OperationValue) -> Vec<String> {
     }
     push_wrapped(&mut lines, header);
 
-    if response["mismatch"] == true {
-        push_wrapped(&mut lines, format!("Cadence or length mismatch · {} reference · {} alignment",
-            response["reference"].as_str().unwrap_or("first"),response["alignment"].as_str().unwrap_or("frame")));
+    if response["dimension_mismatch"] == true {
+        let fw = response["first"]["width"].as_u64().unwrap_or(0);
+        let fh = response["first"]["height"].as_u64().unwrap_or(0);
+        let sw = response["second"]["width"].as_u64().unwrap_or(0);
+        let sh = response["second"]["height"].as_u64().unwrap_or(0);
+        let rw = response["dimension_alignment"]["reference_dimensions"][0]
+            .as_u64()
+            .unwrap_or(width);
+        let rh = response["dimension_alignment"]["reference_dimensions"][1]
+            .as_u64()
+            .unwrap_or(height);
+        let resampled = response["dimension_alignment"]["resampled_input"]
+            .as_str()
+            .unwrap_or("second");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Dimension mismatch: {fw}x{fh} vs {sw}x{sh} (resampled {resampled} to {rw}x{rh} via Lanczos-3) · {} reference",
+                response["reference"].as_str().unwrap_or("first")
+            ),
+        );
+    }
+    if response["timing_mismatch"] == true
+        || (response["mismatch"] == true && response["dimension_mismatch"] != true)
+    {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Cadence or length mismatch · {} reference · {} alignment",
+                response["reference"].as_str().unwrap_or("first"),
+                response["alignment"].as_str().unwrap_or("frame")
+            ),
+        );
     }
     if response["metrics"]["samples"].is_string() {
-        push_wrapped(&mut lines, "Source samples measured at full precision · SSIM on luma · 8-bit RGB view".to_owned());
+        let display = response["metrics"]["display"]
+            .as_str()
+            .unwrap_or("8-bit RGB");
+        push_wrapped(
+            &mut lines,
+            format!("Source samples measured at full precision · SSIM on luma · {display} view"),
+        );
     }
     if !output.is_empty() {
         push_wrapped(&mut lines, format!("Output: {output}"));
@@ -5379,7 +5415,18 @@ impl App {
         self.btn(c, x, 140, 184, 36, "op:ab:reference", &format!("Reference: {reference}"), 0);
         self.btn(c, x + 194, 140, 184, 36, "op:ab:alignment", &format!("Align by: {alignment}"), 0);
         if let Some(pair) = &self.operation.ab_pair {
-            let status = if pair.mismatch { "Cadence or length mismatch" } else { "Sources aligned" };
+            let (fw, fh) = pair.first_dimensions;
+            let (sw, sh) = pair.second_dimensions;
+            let status = match (pair.dimension_mismatch, pair.timing_mismatch) {
+                (true, true) => {
+                    format!("Dimension ({fw}x{fh} vs {sw}x{sh}) & timing mismatch")
+                }
+                (true, false) => {
+                    format!("Dimension mismatch ({fw}x{fh} vs {sw}x{sh}, resampled)")
+                }
+                (false, true) => "Cadence or length mismatch".to_owned(),
+                (false, false) => "Sources aligned".to_owned(),
+            };
             let (a,b)=if reference=="Second" {(pair.second_index,pair.index)}else{(pair.index,pair.second_index)};
             let units=if pair.frames==1 {"pair"} else {"pairs"};
             c.txt(x + 390, 148, w - x - 410,
@@ -11771,6 +11818,49 @@ mod operation_tests {
         assert!(
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "ab_compare must not dump raw JSON: {lines:?}"
+        );
+
+        // Verify explicit dimension mismatch and 16-bit display formatting.
+        let mismatch_resp = serde_json::json!({
+            "mode": "difference",
+            "format": "png",
+            "width": 24,
+            "height": 16,
+            "frames": 1,
+            "difference_gain": 1.0,
+            "reference": "first",
+            "alignment": "frame",
+            "mismatch": true,
+            "dimension_mismatch": true,
+            "timing_mismatch": false,
+            "dimension_alignment": {
+                "matched": false,
+                "reference": "first",
+                "reference_dimensions": [24, 16],
+                "first_dimensions": [24, 16],
+                "second_dimensions": [36, 24],
+                "resampled_input": "second",
+                "resampler": "lanczos3"
+            },
+            "output": "diff16.png",
+            "first": {"path": "a.png", "width": 24, "height": 16, "frames": 1},
+            "second": {"path": "b.png", "width": 36, "height": 24, "frames": 1},
+            "metrics": {
+                "samples": "unassociated source RGB and nonopaque alpha, normalized to 0..255",
+                "display": "16-bit RGB",
+                "frames_compared": 1,
+                "identical_frames": 0
+            }
+        });
+        let mismatch_lines = format_ab_compare_lines(&mismatch_resp);
+        let joined = mismatch_lines.join("\n");
+        assert!(
+            joined.contains("Dimension mismatch: 24x16 vs 36x24"),
+            "GUI lines must explicitly surface dimension mismatch: {joined}"
+        );
+        assert!(
+            joined.contains("16-bit RGB view"),
+            "GUI lines must reflect 16-bit display depth: {joined}"
         );
         assert!(
             lines.iter().all(|l| l.chars().count() <= 108),

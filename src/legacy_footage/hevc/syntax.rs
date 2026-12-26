@@ -315,6 +315,12 @@ pub(super) struct HevcSps {
     pub(super) crop_right: usize,
     pub(super) crop_top: usize,
     pub(super) crop_bottom: usize,
+    pub(super) bit_depth_luma: u8,
+    pub(super) bit_depth_chroma: u8,
+    pub(super) color_primaries: Option<u8>,
+    pub(super) transfer_characteristics: Option<u8>,
+    pub(super) matrix_coefficients: Option<u8>,
+    pub(super) full_range: bool,
     pub(super) log2_max_poc_lsb: u8,
     pub(super) max_num_reorder_pics: usize,
     pub(super) log2_min_cb_size: u8,
@@ -483,7 +489,15 @@ fn reduce_ratio(num: u64, den: u64) -> Option<(u32, u32)> {
     ))
 }
 
-fn parse_vui_frame_rate(r: &mut RbspReader<'_>) -> R<Option<(u32, u32)>> {
+struct VuiParsed {
+    frame_rate: Option<(u32, u32)>,
+    color_primaries: Option<u8>,
+    transfer_characteristics: Option<u8>,
+    matrix_coefficients: Option<u8>,
+    full_range: bool,
+}
+
+fn parse_vui(r: &mut RbspReader<'_>) -> R<VuiParsed> {
     if r.bit()? {
         let aspect_idc = r.bits(8)?;
         if aspect_idc == 255 {
@@ -493,10 +507,17 @@ fn parse_vui_frame_rate(r: &mut RbspReader<'_>) -> R<Option<(u32, u32)>> {
     if r.bit()? {
         r.skip(1)?;
     }
+    let mut color_primaries = None;
+    let mut transfer_characteristics = None;
+    let mut matrix_coefficients = None;
+    let mut full_range = false;
     if r.bit()? {
-        r.skip(4)?;
+        r.skip(3)?; // video_format
+        full_range = r.bit()?;
         if r.bit()? {
-            r.skip(24)?;
+            color_primaries = Some(r.bits(8)? as u8);
+            transfer_characteristics = Some(r.bits(8)? as u8);
+            matrix_coefficients = Some(r.bits(8)? as u8);
         }
     }
     if r.bit()? {
@@ -510,15 +531,23 @@ fn parse_vui_frame_rate(r: &mut RbspReader<'_>) -> R<Option<(u32, u32)>> {
         }
     }
     let timing_present = r.bit()?;
-    if timing_present {
+    let frame_rate = if timing_present {
         let num_units = u64::from(r.bits(32)?);
         let time_scale = u64::from(r.bits(32)?);
         let poc_prop = r.bit()?;
         let ticks_per_pic = if poc_prop { u64::from(r.ue()?) + 1 } else { 1 };
         let units = num_units.saturating_mul(ticks_per_pic);
-        return Ok(reduce_ratio(time_scale, units));
-    }
-    Ok(None)
+        reduce_ratio(time_scale, units)
+    } else {
+        None
+    };
+    Ok(VuiParsed {
+        frame_rate,
+        color_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        full_range,
+    })
 }
 
 pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
@@ -556,13 +585,15 @@ pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
     };
     let bit_depth_luma_minus8 = r.ue()?;
     let bit_depth_chroma_minus8 = r.ue()?;
-    if bit_depth_luma_minus8 != 0 || bit_depth_chroma_minus8 != 0 {
+    if bit_depth_luma_minus8 > 4 || bit_depth_chroma_minus8 > 4 {
         return Err(format!(
-            "HEVC Main 8-bit decoder does not support bit depth {}/{}",
+            "HEVC decoder supports 8..=12-bit luma/chroma, got {}/{}",
             bit_depth_luma_minus8 + 8,
             bit_depth_chroma_minus8 + 8
         ));
     }
+    let bit_depth_luma = (bit_depth_luma_minus8 + 8) as u8;
+    let bit_depth_chroma = (bit_depth_chroma_minus8 + 8) as u8;
     let log2_max_poc_lsb = (r.ue()? + 4) as u8;
     if !(4..=16).contains(&log2_max_poc_lsb) {
         return Err("HEVC log2_max_pic_order_cnt_lsb out of range".to_owned());
@@ -644,10 +675,16 @@ pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
     }
     let temporal_mvp_enabled = r.bit()?;
     let strong_intra_smoothing_enabled = r.bit()?;
-    let frame_rate = if r.bit()? {
-        parse_vui_frame_rate(&mut r)?
+    let vui = if r.bit()? {
+        parse_vui(&mut r)?
     } else {
-        None
+        VuiParsed {
+            frame_rate: None,
+            color_primaries: None,
+            transfer_characteristics: None,
+            matrix_coefficients: None,
+            full_range: false,
+        }
     };
 
     let ctb_size = 1usize << log2_ctb_size;
@@ -664,6 +701,12 @@ pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
         crop_right,
         crop_top,
         crop_bottom,
+        bit_depth_luma,
+        bit_depth_chroma,
+        color_primaries: vui.color_primaries,
+        transfer_characteristics: vui.transfer_characteristics,
+        matrix_coefficients: vui.matrix_coefficients,
+        full_range: vui.full_range,
         log2_max_poc_lsb,
         max_num_reorder_pics,
         log2_min_cb_size,
@@ -688,7 +731,7 @@ pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
         used_by_curr_pic_lt_sps,
         temporal_mvp_enabled,
         strong_intra_smoothing_enabled,
-        frame_rate,
+        frame_rate: vui.frame_rate,
         ctb_width: width.div_ceil(ctb_size),
         ctb_height: height.div_ceil(ctb_size),
         min_cb_width: width / min_cb_size,
@@ -857,10 +900,14 @@ fn parse_pred_weight_table(
     slice_type: u8,
     num_l0: usize,
     num_l1: usize,
+    bit_depth_luma: u8,
+    bit_depth_chroma: u8,
 ) -> R<PredWeightTable> {
     let luma_denom = r.ue()? as u8;
     let delta_chroma_denom = r.se()?;
     let chroma_denom = (i32::from(luma_denom) + delta_chroma_denom).clamp(0, 7) as u8;
+    let luma_shift = u32::from(bit_depth_luma.saturating_sub(8));
+    let chroma_shift = u32::from(bit_depth_chroma.saturating_sub(8));
     let mut t = PredWeightTable {
         luma_log2_denom: luma_denom,
         chroma_log2_denom: chroma_denom,
@@ -881,7 +928,7 @@ fn parse_pred_weight_table(
         for i in 0..n {
             if luma_flags[i] {
                 let dw = r.se()?;
-                let off = r.se()?;
+                let off = r.se()? << luma_shift;
                 t.luma[list][i] = WeightParam {
                     weighted: true,
                     weight: (1 << luma_denom) + dw,
@@ -899,7 +946,7 @@ fn parse_pred_weight_table(
                     let dw = r.se()?;
                     let doff = r.se()?;
                     let w = (1 << chroma_denom) + dw;
-                    let off = (128 + doff - ((128 * w) >> chroma_denom)).clamp(-128, 127);
+                    let off = (128 + doff - ((128 * w) >> chroma_denom)).clamp(-128, 127) << chroma_shift;
                     t.chroma[list][i][c] = WeightParam {
                         weighted: true,
                         weight: w,
@@ -1102,6 +1149,8 @@ pub(super) fn parse_slice_header(
                     slice_type,
                     num_ref_idx_l0_active,
                     num_ref_idx_l1_active,
+                    sps.bit_depth_luma,
+                    sps.bit_depth_chroma,
                 )?;
             }
             let five_minus = r.ue()? as usize;

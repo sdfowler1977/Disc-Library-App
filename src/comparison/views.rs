@@ -254,6 +254,8 @@ fn render_comparison_with_delta(
     precomputed_delta: Option<&[f32]>,
 ) -> R<Frame> {
     let wide = first.precise.is_some() || second.precise.is_some();
+    let out_bit_depth = first.bit_depth.max(second.bit_depth);
+    let out_matrix = first.color_matrix.or(second.color_matrix);
     match mode {
         "side_by_side" => {
             let width = first
@@ -286,6 +288,8 @@ fn render_comparison_with_delta(
                 render_row,
             )?;
             let mut out = Frame::new(width, height, rgb);
+            out.bit_depth = out_bit_depth;
+            out.color_matrix = out_matrix;
             if wide {
                 let precise_budget =
                     budget.with_reserved(out.rgb.capacity() as u64, "side_by_side display RGB")?;
@@ -341,6 +345,8 @@ fn render_comparison_with_delta(
                 render_row,
             )?;
             let mut out = Frame::new(first.width, first.height, rgb);
+            out.bit_depth = out_bit_depth;
+            out.color_matrix = out_matrix;
             if wide {
                 let precise_budget = budget
                     .with_reserved(out.rgb.capacity() as u64, "split_vertical display RGB")?;
@@ -399,6 +405,8 @@ fn render_comparison_with_delta(
                 render_row,
             )?;
             let mut out = Frame::new(first.width, first.height, rgb);
+            out.bit_depth = out_bit_depth;
+            out.color_matrix = out_matrix;
             if wide {
                 let precise_budget = budget
                     .with_reserved(out.rgb.capacity() as u64, "split_horizontal display RGB")?;
@@ -480,6 +488,8 @@ fn render_comparison_with_delta(
                 render_row,
             )?;
             let mut out = Frame::new(first.width, first.height, rgb);
+            out.bit_depth = out_bit_depth;
+            out.color_matrix = out_matrix;
             if wide {
                 let precise_budget = budget
                     .with_reserved(out.rgb.capacity() as u64, "difference display RGB")?;
@@ -557,6 +567,8 @@ fn render_comparison_with_delta(
                 render_row,
             )?;
             let mut out = Frame::new(first.width, first.height, rgb);
+            out.bit_depth = out_bit_depth;
+            out.color_matrix = out_matrix;
             if wide {
                 let precise_budget =
                     budget.with_reserved(out.rgb.capacity() as u64, "heatmap display RGB")?;

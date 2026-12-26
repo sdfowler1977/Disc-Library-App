@@ -80,6 +80,8 @@ mod media_pipeline {
     pub mod ac3;
     #[path = "../../src/media_pipeline/analysis.rs"]
     pub mod analysis;
+    #[path = "../../src/media_pipeline/av1.rs"]
+    pub mod av1;
     #[path = "../../src/media_pipeline/cleanup.rs"]
     pub mod cleanup;
     #[path = "../../src/media_pipeline/color.rs"]

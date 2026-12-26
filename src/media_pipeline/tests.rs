@@ -288,13 +288,14 @@ fn the_pipeline_never_starts_an_external_media_program() {
 fn the_pipeline_holds_no_way_to_start_a_program() {
     // Every file of the pipeline is read at compile time, so this check
     // cannot be fooled by a program that is added later.
-    let sources: [(&str, &str); 34] = [
+    let sources: [(&str, &str); 36] = [
         ("media_pipeline.rs", include_str!("../media_pipeline.rs")),
         ("aac.rs", include_str!("aac.rs")),
         ("aac_lc.rs", include_str!("aac_lc.rs")),
         ("ac3.rs", include_str!("ac3.rs")),
         ("analysis.rs", include_str!("analysis.rs")),
         ("audio_sync.rs", include_str!("audio_sync.rs")),
+        ("av1.rs", include_str!("av1.rs")),
         ("cleanup.rs", include_str!("cleanup.rs")),
         ("color.rs", include_str!("color.rs")),
         ("compute.rs", include_str!("compute.rs")),
@@ -319,6 +320,7 @@ fn the_pipeline_holds_no_way_to_start_a_program() {
         ("quality.rs", include_str!("quality.rs")),
         ("scale.rs", include_str!("scale.rs")),
         ("source.rs", include_str!("source.rs")),
+        ("topology.rs", include_str!("topology.rs")),
         ("transport.rs", include_str!("transport.rs")),
         ("types.rs", include_str!("types.rs")),
         ("vorbis.rs", include_str!("vorbis.rs")),

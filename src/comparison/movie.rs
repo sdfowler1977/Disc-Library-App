@@ -427,7 +427,17 @@ fn load_movie(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
     let track = &tracks[video_ordinal];
     if !matches!(
         track.codec.as_str(),
-        "avc1" | "avc3" | "hvc1" | "hev1" | "apcn" | "apch" | "apcs" | "apco"
+        "avc1"
+            | "avc3"
+            | "hvc1"
+            | "hev1"
+            | "av01"
+            | "apcn"
+            | "apch"
+            | "apcs"
+            | "apco"
+            | "ap4h"
+            | "ap4x"
     ) {
         return Err(format!("Video codec {} is not decodable", track.codec));
     }
@@ -522,12 +532,18 @@ fn load_movie(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
         u32::try_from(total_ticks / divisor)
             .map_err(|_| "Movie cadence exceeds supported range")?,
     );
-    let is_prores = matches!(track.codec.as_str(), "apcn" | "apch" | "apcs" | "apco");
-    let mut out = if is_prores {
-        LoadedInput::video_precise(path, w, h, fps)?
-    } else {
-        LoadedInput::video(path, w, h, fps)?
+    let is_prores = matches!(
+        track.codec.as_str(),
+        "apcn" | "apch" | "apcs" | "apco" | "ap4h" | "ap4x"
+    );
+    let is_av1 = track.codec == "av01";
+    let container_color = VideoColorSpec {
+        primaries: track.color_primaries,
+        transfer: track.transfer_characteristics,
+        matrix: track.matrix_coefficients,
+        full_range: track.full_range,
     };
+    let mut out: Option<LoadedInput> = None;
     let index_bytes = (samples.capacity() * std::mem::size_of::<MovieSample>()) as u64;
     let base = budget.with_reserved(
         parser_bound
@@ -537,11 +553,14 @@ fn load_movie(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
         "movie metadata",
     )?;
     let mut decoder = if is_prores {
-        VideoDecoder::prores()
+        VideoDecoder::prores(container_color)
+    } else if is_av1 {
+        VideoDecoder::av1(&track.avcc_record, container_color, &base)?
     } else {
         VideoDecoder::new(
             matches!(track.codec.as_str(), "hvc1" | "hev1"),
             &track.avcc_record,
+            container_color,
             &base,
         )?
     };
@@ -574,8 +593,9 @@ fn load_movie(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
         times.push((ns, i));
     }
     let hevc = matches!(track.codec.as_str(), "hvc1" | "hev1");
+    let display_order_decoder = hevc || is_av1;
     let ordered = times.windows(2).all(|w| w[0] <= w[1]);
-    if hevc {
+    if display_order_decoder {
         times.sort_unstable_by_key(|x| *x);
     }
     let mut emitted = 0usize;
@@ -598,9 +618,8 @@ fn load_movie(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
             .map_err(|e| e.to_string())?;
         file.read_exact(&mut sample).map_err(|e| e.to_string())?;
         let push_budget = live.with_reserved(sample.capacity() as u64, "movie sample")?;
-        if is_prores {
-            let decoded = crate::media_pipeline::prores::decode_frame_rgba16(&sample)?;
-            if decoded.width != w || decoded.height != h || decoded.rgb24.len() != frame_bytes {
+        decoder.push(&sample, &push_budget, |pic, b| {
+            if pic.width != w || pic.height != h || pic.rgb24.len() != frame_bytes {
                 return Err("Movie picture dimensions differ from track".into());
             }
             let stamp = times
@@ -608,32 +627,16 @@ fn load_movie(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
                 .ok_or("Movie decoder emitted excess pictures")?
                 .0;
             emitted += 1;
-            let live_dec = push_budget.with_reserved(
-                (decoded.rgb24.capacity() + decoded.rgba16.capacity() * 8) as u64,
-                "ProRes decoded high-depth picture",
-            )?;
-            out.push_timed_picture_precise(&decoded.rgb24, &decoded.rgba16, stamp, &live_dec)?;
-        } else {
-            decoder.push(&sample, &push_budget, |fw, fh, rgb, b| {
-                if fw != w || fh != h || rgb.len() != frame_bytes {
-                    return Err("Movie picture dimensions differ from track".into());
-                }
-                let stamp = times
-                    .get(emitted)
-                    .ok_or("Movie decoder emitted excess pictures")?
-                    .0;
-                emitted += 1;
-                out.push_timed_picture(rgb, stamp, b)
-            })?;
-        }
+            video_output_picture(&mut out, path, pic, fps, Some(stamp), b)
+        })?;
     }
     let flush_budget = base.with_reserved(
         sample.capacity() as u64 + times.capacity() as u64 * 16,
         "movie decoder flush",
     )?;
     flush_budget.check(decoder.resident_bytes(), "movie decoder flush")?;
-    decoder.flush(&flush_budget, |fw, fh, rgb, b| {
-        if fw != w || fh != h || rgb.len() != frame_bytes {
+    decoder.flush(&flush_budget, |pic, b| {
+        if pic.width != w || pic.height != h || pic.rgb24.len() != frame_bytes {
             return Err("Movie picture dimensions differ from track".into());
         }
         let stamp = times
@@ -641,13 +644,14 @@ fn load_movie(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
             .ok_or("Movie decoder emitted excess pictures")?
             .0;
         emitted += 1;
-        out.push_timed_picture(rgb, stamp, b)
+        video_output_picture(&mut out, path, pic, fps, Some(stamp), b)
     })?;
+    let mut out = out.ok_or("Movie decoder returned an incomplete picture sequence")?;
     if out.meta.frames != samples.len() {
         return Err("Movie decoder returned an incomplete picture sequence".into());
     }
-    // AVC emits decode order. HEVC emits display order from its reorder buffer.
-    if !hevc && !ordered {
+    // AVC emits decode order. HEVC and AV1 emit display order.
+    if !display_order_decoder && !ordered {
         drop(decoder);
         times.sort_unstable_by_key(|x| *x);
         flush_budget.check(frame_bytes as u64, "movie presentation reorder")?;
@@ -710,6 +714,8 @@ mod movie_tests {
             timed: true,
             count: 2,
             mismatch: true,
+            dimension_mismatch: true,
+            timing_mismatch: true,
         };
         assert_eq!(
             pair.reference_interval(1).unwrap(),

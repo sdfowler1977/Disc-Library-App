@@ -354,16 +354,36 @@ fn stage_still(
     frame: &Frame,
     budget: &BudgetGuard,
 ) -> R<TempFileGuard> {
-    let stage_budget = budget.with_reserved(frame.rgb.len() as u64, "still output frame")?;
+    let high_depth_png =
+        matches!(format, OutputFormat::Png) && frame.bit_depth > 8 && frame.precise.is_some();
+    let resident_bytes = if high_depth_png {
+        frame.resident()
+    } else {
+        frame.rgb.len() as u64
+    };
+    let stage_budget = budget.with_reserved(resident_bytes, "still output frame")?;
     let bytes = match format {
         OutputFormat::Png => {
-            encode_png_with_budget(frame.width, frame.height, &frame.rgb, &stage_budget)?
+            if high_depth_png {
+                let exact = frame.precise.as_deref().unwrap();
+                let include_alpha = exact.iter().any(|px| px[3] != u16::MAX);
+                encode_png16_with_budget(
+                    frame.width,
+                    frame.height,
+                    exact,
+                    include_alpha,
+                    &stage_budget,
+                )?
+            } else {
+                encode_png_with_budget(frame.width, frame.height, &frame.rgb, &stage_budget)?
+            }
         }
         OutputFormat::Bmp => {
             encode_bmp_with_budget(frame.width, frame.height, &frame.rgb, &stage_budget)?
         }
         OutputFormat::Video(_) => unreachable!("the still path never carries a video"),
     };
+    stage_budget.check_disk(bytes.len() as u64, "staged still output")?;
     write_bytes_staged(path, &bytes)
 }
 

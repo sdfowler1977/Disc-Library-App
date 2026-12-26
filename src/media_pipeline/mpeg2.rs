@@ -898,6 +898,9 @@ pub struct SequenceInfo {
     pub aspect: VideoAspect,
     pub frame_rate_num: u32,
     pub frame_rate_den: u32,
+    pub color_primaries: Option<u8>,
+    pub transfer_characteristics: Option<u8>,
+    pub matrix_coefficients: Option<u8>,
 }
 
 /// The frame rates MPEG-2 can signal, as numerator and denominator.
@@ -965,6 +968,9 @@ impl Sequence {
                 aspect,
                 frame_rate_num,
                 frame_rate_den,
+                color_primaries: None,
+                transfer_characteristics: None,
+                matrix_coefficients: None,
             },
             progressive: true,
             matrices: [intra, inter],
@@ -985,6 +991,19 @@ impl Sequence {
         b.skip(9)?;
         self.info.frame_rate_num *= 1 + b.bits(2)?;
         self.info.frame_rate_den *= 1 + b.bits(5)?;
+        Ok(())
+    }
+    fn display_extension(&mut self, b: &mut BitReader) -> VideoResult<()> {
+        let _video_format = b.bits(3)?;
+        let colour_description = b.bit()? != 0;
+        if colour_description {
+            let primaries = b.bits(8)? as u8;
+            let transfer = b.bits(8)? as u8;
+            let matrix = b.bits(8)? as u8;
+            self.info.color_primaries = Some(primaries);
+            self.info.transfer_characteristics = Some(transfer);
+            self.info.matrix_coefficients = Some(matrix);
+        }
         Ok(())
     }
     fn size(&self) -> VideoResult<(usize, usize)> {
@@ -1786,6 +1805,9 @@ impl Decoder {
                         1 if !extended => {
                             seq.extension(&mut b)?;
                             extended = true
+                        }
+                        2 => {
+                            let _ = seq.display_extension(&mut b);
                         }
                         3 => {
                             // Table 7-5 assigns both 4:2:0 components the luma
@@ -3205,6 +3227,9 @@ mod tests {
                 aspect: VideoAspect::Ratio4x3,
                 frame_rate_num: 25,
                 frame_rate_den: 1,
+                color_primaries: None,
+                transfer_characteristics: None,
+                matrix_coefficients: None,
             },
             progressive: true,
             matrices: [[16; 64]; 2],

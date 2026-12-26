@@ -6,6 +6,10 @@ pub(crate) struct PreviewPair {
     pub first: Vec<u32>,
     pub second: Vec<u32>,
     pub mismatch: bool,
+    pub dimension_mismatch: bool,
+    pub timing_mismatch: bool,
+    pub first_dimensions: (usize, usize),
+    pub second_dimensions: (usize, usize),
     pub index: usize,
     pub second_index: usize,
 }
@@ -78,6 +82,11 @@ pub(crate) fn preview(input: &Value, index: usize) -> R<PreviewPair> {
                 })?;
                 Ok(out)
             };
+            let (first_meta, second_meta) = if sources.reverse {
+                (&sources.b.meta, &sources.a.meta)
+            } else {
+                (&sources.a.meta, &sources.b.meta)
+            };
             Ok(PreviewPair {
                 first: display(a)?,
                 second: display(b)?,
@@ -88,6 +97,10 @@ pub(crate) fn preview(input: &Value, index: usize) -> R<PreviewPair> {
                 frames: sources.count,
                 fps: meta.fps.unwrap_or(STILL_VIDEO_FPS),
                 mismatch: sources.mismatch,
+                dimension_mismatch: sources.dimension_mismatch,
+                timing_mismatch: sources.timing_mismatch,
+                first_dimensions: (first_meta.width, first_meta.height),
+                second_dimensions: (second_meta.width, second_meta.height),
             })
         })
     })

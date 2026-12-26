@@ -120,6 +120,11 @@ impl ProResProfile {
         }
     }
 
+    /// True for any decodable ProRes FourCC (422 family + 4444 / 4444 XQ).
+    pub fn is_prores_fourcc(tag: &[u8; 4]) -> bool {
+        matches!(tag, b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" | b"ap4x")
+    }
+
     pub const fn compressor_name(self) -> &'static str {
         match self {
             Self::Proxy => "ProRes 422 Proxy",
@@ -185,6 +190,138 @@ impl Default for ProResColorInfo {
             interlace_mode: 0,
         }
     }
+}
+
+/// Resolve ITU-T H.273 matrix coefficients `(Kr, Kb)` for ProRes YCbCr conversion.
+/// When `matrix == 2` (Unspecified) or `0` (not set in header), uses `fallback_matrix`
+/// when provided and specified, otherwise derives BT.709 for HD/UHD (`>= 720p`) or BT.601 for SD.
+pub fn resolve_prores_matrix(
+    header_matrix: u8,
+    fallback_matrix: Option<u8>,
+    width: usize,
+    height: usize,
+) -> u8 {
+    if header_matrix != 0 && header_matrix != 2 {
+        return header_matrix;
+    }
+    if let Some(m) = fallback_matrix {
+        if m != 0 && m != 2 {
+            return m;
+        }
+    }
+    if height >= 720 || width >= 1280 {
+        1 // BT.709
+    } else {
+        6 // BT.601
+    }
+}
+
+fn matrix_kr_kb(matrix: u8) -> (f64, f64) {
+    match matrix {
+        1 => (0.2126, 0.0722),  // ITU-R BT.709
+        4 => (0.30, 0.11),      // FCC
+        5 | 6 => (0.299, 0.114), // ITU-R BT.601 (BT.470BG / SMPTE 170M)
+        7 => (0.212, 0.087),    // SMPTE 240M
+        9 | 10 => (0.2627, 0.0593), // ITU-R BT.2020
+        _ => (0.2126, 0.0722),
+    }
+}
+
+/// Zero-allocation parsed SMPTE RDD 36 ProRes frame header for pre-decode
+/// memory and dimension admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProResFrameHeader {
+    pub width: usize,
+    pub height: usize,
+    pub chroma_format: u8,
+    pub bitstream_version: u8,
+    pub alpha_channel_type: u8,
+    pub color: ProResColorInfo,
+    pub declared_size: usize,
+}
+
+/// Inspect a ProRes `icpf` frame header without allocating any decode buffers.
+pub fn inspect_prores_header(frame: &[u8]) -> R<ProResFrameHeader> {
+    if frame.len() < 28 {
+        return Err("ProRes frame is too short".into());
+    }
+    let declared_size = u32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize;
+    if &frame[4..8] != b"icpf" {
+        return Err("ProRes frame missing 'icpf' atom signature".into());
+    }
+    if declared_size > frame.len() || declared_size < 28 {
+        return Err(format!(
+            "ProRes frame declared size {declared_size} exceeds buffer {}",
+            frame.len()
+        ));
+    }
+    let hdr_size = u16::from_be_bytes(frame[8..10].try_into().unwrap()) as usize;
+    if hdr_size < 20 || 8 + hdr_size > declared_size {
+        return Err("ProRes frame header size out of bounds".into());
+    }
+    let bitstream_version = frame[11];
+    let w = u16::from_be_bytes(frame[16..18].try_into().unwrap()) as usize;
+    let h = u16::from_be_bytes(frame[18..20].try_into().unwrap()) as usize;
+    if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 {
+        return Err("ProRes frame has invalid dimensions".into());
+    }
+    let flags = frame[20];
+    let chroma_format = (flags >> 6) & 3;
+    if !matches!(chroma_format, 2 | 3) {
+        return Err(format!("Unsupported ProRes chroma_format {chroma_format}"));
+    }
+    let interlace_mode = (flags >> 2) & 3;
+    let color = ProResColorInfo {
+        primaries: frame[22],
+        transfer: frame[23],
+        matrix: frame[24],
+        interlace_mode,
+    };
+    let alpha_channel_type = frame[25] & 0x0f;
+    Ok(ProResFrameHeader {
+        width: w,
+        height: h,
+        chroma_format,
+        bitstream_version,
+        alpha_channel_type,
+        color,
+        declared_size,
+    })
+}
+
+/// Compute the conservative peak heap bytes required to decode one ProRes frame
+/// into 10/12-bit planes plus 16-bit RGBA and 8-bit RGB views.
+pub fn prores_decode_working_bytes(hdr: &ProResFrameHeader) -> R<u64> {
+    let pixels = (hdr.width as u64)
+        .checked_mul(hdr.height as u64)
+        .ok_or("ProRes frame dimensions overflow")?;
+    let cw = if hdr.chroma_format == 3 {
+        hdr.width as u64
+    } else {
+        (hdr.width / 2) as u64
+    };
+    let chroma_samples = cw
+        .checked_mul(hdr.height as u64)
+        .ok_or("ProRes chroma plane dimensions overflow")?;
+    // y10 (2 B/px) + cb10 (2 B/ch) + cr10 (2 B/ch) + rgba16 (8 B/px) + rgb24 (3 B/px)
+    let y_bytes = pixels.checked_mul(2).ok_or("ProRes luma plane overflow")?;
+    let c_bytes = chroma_samples
+        .checked_mul(4)
+        .ok_or("ProRes chroma planes overflow")?;
+    let rgb_bytes = pixels
+        .checked_mul(11)
+        .ok_or("ProRes RGB output size overflow")?;
+    let mb_w = (hdr.width.div_ceil(16)) as u64;
+    let mb_h = (hdr.height.div_ceil(16)) as u64;
+    let slice_overhead = mb_w
+        .saturating_mul(mb_h)
+        .saturating_mul(std::mem::size_of::<usize>() as u64)
+        .saturating_add(8 * 12 * 64 * 4);
+    y_bytes
+        .checked_add(c_bytes)
+        .and_then(|n| n.checked_add(rgb_bytes))
+        .and_then(|n| n.checked_add(slice_overhead))
+        .ok_or_else(|| "ProRes working memory size overflows".into())
 }
 
 /// Map SMPTE RDD 36 quantization index `1..=224` to linear `qscale`.
@@ -610,7 +747,11 @@ impl ProResEncoder {
             ));
         }
         let cw = w / 2;
-        let bt709 = self.color.matrix != 6;
+        let resolved_matrix = resolve_prores_matrix(self.color.matrix, None, w, h);
+        let (kr, kb) = matrix_kr_kb(resolved_matrix);
+        let kg = 1.0 - kr - kb;
+        let cb_div = 2.0 * (1.0 - kb);
+        let cr_div = 2.0 * (1.0 - kr);
         let mut y10 = vec![64u16; w * h];
         let mut cb10 = vec![512u16; cw * h];
         let mut cr10 = vec![512u16; cw * h];
@@ -618,15 +759,11 @@ impl ProResEncoder {
             let r = f64::from(r16) / 65535.0;
             let g = f64::from(g16) / 65535.0;
             let b = f64::from(b16) / 65535.0;
-            let (y_f, cb_f, cr_f) = if bt709 {
-                let yv = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                (yv, (b - yv) / 1.8556, (r - yv) / 1.5748)
-            } else {
-                let yv = 0.299 * r + 0.587 * g + 0.114 * b;
-                (yv, (b - yv) / 1.772, (r - yv) / 1.402)
-            };
+            let yv = kr * r + kg * g + kb * b;
+            let cb_f = (b - yv) / cb_div;
+            let cr_f = (r - yv) / cr_div;
             (
-                (64.0 + y_f * 876.0).clamp(4.0, 1019.0),
+                (64.0 + yv * 876.0).clamp(4.0, 1019.0),
                 (512.0 + cb_f * 896.0).clamp(4.0, 1019.0),
                 (512.0 + cr_f * 896.0).clamp(4.0, 1019.0),
             )
@@ -841,11 +978,12 @@ impl ProResEncoder {
     }
 }
 
-/// Decoded SMPTE RDD 36 ProRes 422 frame.
+/// Decoded SMPTE RDD 36 ProRes 422 / 4444 frame.
 #[derive(Clone, Debug)]
 pub struct DecodedProResFrame {
     pub width: usize,
     pub height: usize,
+    pub chroma_format: u8,
     pub color: ProResColorInfo,
     pub y10: Vec<u16>,
     pub cb10: Vec<u16>,
@@ -853,12 +991,13 @@ pub struct DecodedProResFrame {
 }
 
 impl DecodedProResFrame {
-    /// Convert 10-bit 4:2:2 decoded planes to 8-bit 4:2:0 for PSNR / comparison tests.
+    /// Convert 10-bit 4:2:2 / 4:4:4 decoded planes to 8-bit 4:2:0 for PSNR / comparison tests.
     pub fn to_yuv420p_8bit(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let w = self.width;
         let h = self.height;
         let cw = w / 2;
         let ch = h / 2;
+        let src_cw = if self.chroma_format == 3 { w } else { cw };
         let y8: Vec<u8> = self.y10.iter().map(|&v| ((v + 2) >> 2).min(255) as u8).collect();
         let mut u8v = vec![128u8; cw * ch];
         let mut v8v = vec![128u8; cw * ch];
@@ -866,8 +1005,9 @@ impl DecodedProResFrame {
             let r0 = (r * 2).min(h - 1);
             let r1 = (r * 2 + 1).min(h - 1);
             for c in 0..cw {
-                let u_avg = (u32::from(self.cb10[r0 * cw + c]) + u32::from(self.cb10[r1 * cw + c]) + 1) / 2;
-                let v_avg = (u32::from(self.cr10[r0 * cw + c]) + u32::from(self.cr10[r1 * cw + c]) + 1) / 2;
+                let sc = if self.chroma_format == 3 { (c * 2).min(w - 1) } else { c };
+                let u_avg = (u32::from(self.cb10[r0 * src_cw + sc]) + u32::from(self.cb10[r1 * src_cw + sc]) + 1) / 2;
+                let v_avg = (u32::from(self.cr10[r0 * src_cw + sc]) + u32::from(self.cr10[r1 * src_cw + sc]) + 1) / 2;
                 u8v[r * cw + c] = ((u_avg + 2) >> 2).min(255) as u8;
                 v8v[r * cw + c] = ((v_avg + 2) >> 2).min(255) as u8;
             }
@@ -876,13 +1016,14 @@ impl DecodedProResFrame {
     }
 }
 
-/// Decoded SMPTE RDD 36 ProRes 422 frame preserving full 10-bit planes and
+/// Decoded SMPTE RDD 36 ProRes 422 / 4444 frame preserving full 10-bit/12-bit planes and
 /// 16-bit RGBA pixels (alongside an 8-bit RGB preview view).
 #[derive(Clone, Debug)]
 pub struct DecodedProResFrame16 {
     pub width: usize,
     pub height: usize,
     pub chroma_format: u8,
+    pub resolved_matrix: u8,
     pub color: ProResColorInfo,
     pub y10: Vec<u16>,
     pub cb10: Vec<u16>,
@@ -891,14 +1032,30 @@ pub struct DecodedProResFrame16 {
     pub rgba16: Vec<[u16; 4]>,
 }
 
-/// Decode one SMPTE RDD 36 ProRes 422 frame directly into 10-bit planes and
+/// Decode one SMPTE RDD 36 ProRes 422 / 4444 frame directly into 10-bit planes and
 /// 16-bit RGBA without quantizing through an 8-bit intermediate.
 pub fn decode_frame_rgba16(data: &[u8]) -> R<DecodedProResFrame16> {
+    decode_frame_rgba16_with_color(data, None)
+}
+
+/// Decode one SMPTE RDD 36 ProRes frame honoring its frame-header colour matrix
+/// (or `fallback_matrix` from container `colr`/`Colour` metadata when header matrix is unspecified).
+pub fn decode_frame_rgba16_with_color(
+    data: &[u8],
+    fallback_matrix: Option<u8>,
+) -> R<DecodedProResFrame16> {
     let dec = decode_prores_frame(data)?;
     let w = dec.width;
     let h = dec.height;
-    let cw = w / 2;
-    let bt709 = dec.color.matrix != 6;
+    let is_444 = dec.chroma_format == 3;
+    let cw = if is_444 { w } else { w / 2 };
+    let resolved_matrix = resolve_prores_matrix(dec.color.matrix, fallback_matrix, w, h);
+    let (kr, kb) = matrix_kr_kb(resolved_matrix);
+    let kg = 1.0 - kr - kb;
+    let r_cr = 2.0 * (1.0 - kr);
+    let g_cb = 2.0 * kb * (1.0 - kb) / kg;
+    let g_cr = 2.0 * kr * (1.0 - kr) / kg;
+    let b_cb = 2.0 * (1.0 - kb);
     let mut rgba16 = vec![[0u16, 0, 0, u16::MAX]; w * h];
     let mut rgb24 = vec![0u8; w * h * 3];
     for row in 0..h {
@@ -906,36 +1063,33 @@ pub fn decode_frame_rgba16(data: &[u8]) -> R<DecodedProResFrame16> {
         let c_off = row * cw;
         for col in 0..w {
             let y_f = (f64::from(dec.y10[r_off + col]) - 64.0) / 876.0;
-            let c_idx = (col / 2).min(cw.saturating_sub(1));
+            let c_idx = if is_444 {
+                col
+            } else {
+                (col / 2).min(cw.saturating_sub(1))
+            };
             let cb_f = (f64::from(dec.cb10[c_off + c_idx]) - 512.0) / 896.0;
             let cr_f = (f64::from(dec.cr10[c_off + c_idx]) - 512.0) / 896.0;
-            let (r, g, b) = if bt709 {
-                (
-                    (y_f + 1.5748 * cr_f).clamp(0.0, 1.0),
-                    (y_f - 0.187324 * cb_f - 0.468124 * cr_f).clamp(0.0, 1.0),
-                    (y_f + 1.8556 * cb_f).clamp(0.0, 1.0),
-                )
-            } else {
-                (
-                    (y_f + 1.402 * cr_f).clamp(0.0, 1.0),
-                    (y_f - 0.344136 * cb_f - 0.714136 * cr_f).clamp(0.0, 1.0),
-                    (y_f + 1.772 * cb_f).clamp(0.0, 1.0),
-                )
-            };
+            let (r, g, b) = (
+                (y_f + r_cr * cr_f).clamp(0.0, 1.0),
+                (y_f - g_cb * cb_f - g_cr * cr_f).clamp(0.0, 1.0),
+                (y_f + b_cb * cb_f).clamp(0.0, 1.0),
+            );
             let r16 = (r * 65535.0).round().clamp(0.0, 65535.0) as u16;
             let g16 = (g * 65535.0).round().clamp(0.0, 65535.0) as u16;
             let b16 = (b * 65535.0).round().clamp(0.0, 65535.0) as u16;
             let idx = r_off + col;
             rgba16[idx] = [r16, g16, b16, u16::MAX];
-            rgb24[idx * 3] = (r16 >> 8) as u8;
-            rgb24[idx * 3 + 1] = (g16 >> 8) as u8;
-            rgb24[idx * 3 + 2] = (b16 >> 8) as u8;
+            rgb24[idx * 3] = ((u32::from(r16) * 255 + 32768) / 65535) as u8;
+            rgb24[idx * 3 + 1] = ((u32::from(g16) * 255 + 32768) / 65535) as u8;
+            rgb24[idx * 3 + 2] = ((u32::from(b16) * 255 + 32768) / 65535) as u8;
         }
     }
     Ok(DecodedProResFrame16 {
         width: w,
         height: h,
-        chroma_format: 2,
+        chroma_format: dec.chroma_format,
+        resolved_matrix,
         color: dec.color,
         y10: dec.y10,
         cb10: dec.cb10,
@@ -945,47 +1099,21 @@ pub fn decode_frame_rgba16(data: &[u8]) -> R<DecodedProResFrame16> {
     })
 }
 
-/// Decode one SMPTE RDD 36 ProRes 422 frame into an RGB view (and 16-bit RGBA).
+/// Decode one SMPTE RDD 36 ProRes 422 / 4444 frame into an RGB view (and 16-bit RGBA).
 pub fn decode_frame_rgb24(data: &[u8]) -> R<DecodedProResFrame16> {
     decode_frame_rgba16(data)
 }
 
-/// Pure-Rust SMPTE RDD 36 ProRes 422 decoder (verifies frame container, headers, slices, and pixels).
+/// Pure-Rust SMPTE RDD 36 ProRes 422 / 4444 decoder (verifies frame container, headers, slices, and pixels).
 pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
-    if frame.len() < 28 {
-        return Err("ProRes frame is too short".into());
-    }
-    let declared_size = u32::from_be_bytes(frame[0..4].try_into().unwrap()) as usize;
-    if &frame[4..8] != b"icpf" {
-        return Err("ProRes frame missing 'icpf' atom signature".into());
-    }
-    if declared_size > frame.len() || declared_size < 28 {
-        return Err(format!(
-            "ProRes frame declared size {declared_size} exceeds buffer {}",
-            frame.len()
-        ));
-    }
+    let hdr = inspect_prores_header(frame)?;
+    let declared_size = hdr.declared_size;
     let hdr_size = u16::from_be_bytes(frame[8..10].try_into().unwrap()) as usize;
-    if hdr_size < 20 || 8 + hdr_size > declared_size {
-        return Err("ProRes frame header size out of bounds".into());
-    }
-    let w = u16::from_be_bytes(frame[16..18].try_into().unwrap()) as usize;
-    let h = u16::from_be_bytes(frame[18..20].try_into().unwrap()) as usize;
-    if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 {
-        return Err("ProRes frame has invalid dimensions".into());
-    }
-    let flags = frame[20];
-    let chroma_format = (flags >> 6) & 3;
-    if chroma_format != 2 {
-        return Err(format!("Unsupported ProRes chroma_format {chroma_format}"));
-    }
-    let interlace_mode = (flags >> 2) & 3;
-    let color = ProResColorInfo {
-        primaries: frame[22],
-        transfer: frame[23],
-        matrix: frame[24],
-        interlace_mode,
-    };
+    let w = hdr.width;
+    let h = hdr.height;
+    let chroma_format = hdr.chroma_format;
+    let is_444 = chroma_format == 3;
+    let color = hdr.color;
     let qflags = frame[27];
     let mut off = 28usize;
     let luma_qmat: [u8; 64] = if (qflags & 0x02) != 0 {
@@ -1034,7 +1162,7 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
         return Err("ProRes slice count does not match frame macroblock grid".into());
     }
 
-    let cw = w / 2;
+    let cw = if is_444 { w } else { w / 2 };
     let mut y10 = vec![0u16; w * h];
     let mut cb10 = vec![512u16; cw * h];
     let mut cr10 = vec![512u16; cw * h];
@@ -1056,16 +1184,22 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
             let qscale = qidx_to_qscale(s[1]);
             let y_len = u16::from_be_bytes(s[2..4].try_into().unwrap()) as usize;
             let cb_len = u16::from_be_bytes(s[4..6].try_into().unwrap()) as usize;
-            if sh_size + y_len + cb_len > sz {
+            let cr_len = if sh_size >= 8 {
+                u16::from_be_bytes(s[6..8].try_into().unwrap()) as usize
+            } else {
+                sz.saturating_sub(sh_size + y_len + cb_len)
+            };
+            if sh_size + y_len + cb_len + cr_len > sz {
                 return Err("ProRes slice component sizes overflow slice".into());
             }
             let y_data = &s[sh_size..sh_size + y_len];
             let cb_data = &s[sh_size + y_len..sh_size + y_len + cb_len];
-            let cr_data = &s[sh_size + y_len + cb_len..];
+            let cr_data = &s[sh_size + y_len + cb_len..sh_size + y_len + cb_len + cr_len];
 
+            let c_blocks_per_mb = if is_444 { 4 } else { 2 };
             let y_qblocks = decode_slice_plane(y_data, sw * 4)?;
-            let cb_qblocks = decode_slice_plane(cb_data, sw * 2)?;
-            let cr_qblocks = decode_slice_plane(cr_data, sw * 2)?;
+            let cb_qblocks = decode_slice_plane(cb_data, sw * c_blocks_per_mb)?;
+            let cr_qblocks = decode_slice_plane(cr_data, sw * c_blocks_per_mb)?;
 
             let dequant_idct = |qb: &[i32; 64], qmat: &[u8; 64]| -> [i16; 64] {
                 let mut dct = [0i32; 64];
@@ -1094,22 +1228,43 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
                         }
                     }
                 }
-                let cbx = (mb_x + dm) * 8;
-                for (bi, &oy) in [0usize, 8usize].iter().enumerate() {
-                    let u_px = dequant_idct(&cb_qblocks[dm * 2 + bi], &chroma_qmat);
-                    let v_px = dequant_idct(&cr_qblocks[dm * 2 + bi], &chroma_qmat);
-                    for r in 0..8 {
-                        let py = by + oy + r;
-                        if py >= h {
-                            continue;
-                        }
-                        for c in 0..8 {
-                            let px = cbx + c;
-                            if px >= cw {
+                if is_444 {
+                    for (bi, &(ox, oy)) in [(0, 0), (8, 0), (0, 8), (8, 8)].iter().enumerate() {
+                        let u_px = dequant_idct(&cb_qblocks[dm * 4 + bi], &chroma_qmat);
+                        let v_px = dequant_idct(&cr_qblocks[dm * 4 + bi], &chroma_qmat);
+                        for r in 0..8 {
+                            let py = by + oy + r;
+                            if py >= h {
                                 continue;
                             }
-                            cb10[py * cw + px] = (u_px[r * 8 + c] + 512).clamp(0, 1023) as u16;
-                            cr10[py * cw + px] = (v_px[r * 8 + c] + 512).clamp(0, 1023) as u16;
+                            for c in 0..8 {
+                                let px = bx + ox + c;
+                                if px >= cw {
+                                    continue;
+                                }
+                                cb10[py * cw + px] = (u_px[r * 8 + c] + 512).clamp(0, 1023) as u16;
+                                cr10[py * cw + px] = (v_px[r * 8 + c] + 512).clamp(0, 1023) as u16;
+                            }
+                        }
+                    }
+                } else {
+                    let cbx = (mb_x + dm) * 8;
+                    for (bi, &oy) in [0usize, 8usize].iter().enumerate() {
+                        let u_px = dequant_idct(&cb_qblocks[dm * 2 + bi], &chroma_qmat);
+                        let v_px = dequant_idct(&cr_qblocks[dm * 2 + bi], &chroma_qmat);
+                        for r in 0..8 {
+                            let py = by + oy + r;
+                            if py >= h {
+                                continue;
+                            }
+                            for c in 0..8 {
+                                let px = cbx + c;
+                                if px >= cw {
+                                    continue;
+                                }
+                                cb10[py * cw + px] = (u_px[r * 8 + c] + 512).clamp(0, 1023) as u16;
+                                cr10[py * cw + px] = (v_px[r * 8 + c] + 512).clamp(0, 1023) as u16;
+                            }
                         }
                     }
                 }
@@ -1121,6 +1276,7 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
     Ok(DecodedProResFrame {
         width: w,
         height: h,
+        chroma_format,
         color,
         y10,
         cb10,
@@ -1228,5 +1384,56 @@ mod tests {
             right_y > left_y,
             "10-bit ProRes HQ must preserve sub-8-bit luminance step: left={left_y}, right={right_y}"
         );
+    }
+
+    #[test]
+    fn prores_header_inspection_working_bytes_and_bt601_bt709_bt2020_matrices() {
+        let (w, h) = (32usize, 16usize);
+        // Saturated teal/greenish YUV where BT.601 vs BT.709 vs BT.2020 produce visibly distinct RGB!
+        let y = vec![145u8; w * h];
+        let u = vec![54u8; (w / 2) * (h / 2)];
+        let v = vec![34u8; (w / 2) * (h / 2)];
+
+        let mut packets = Vec::new();
+        for (prim, trc, mat) in [(6u8, 6u8, 6u8), (1, 1, 1), (9, 14, 9)] {
+            let mut enc = ProResEncoder::new(w, h, ProResProfile::Hq).with_color(ProResColorInfo {
+                primaries: prim,
+                transfer: trc,
+                matrix: mat,
+                interlace_mode: 0,
+            });
+            packets.push((mat, enc.encode_yuv420p(&y, &u, &v)));
+        }
+
+        let mut decoded_rgb = Vec::new();
+        for (mat, packet) in &packets {
+            let hdr = inspect_prores_header(packet).expect("inspect header");
+            assert_eq!((hdr.width, hdr.height, hdr.color.matrix), (w, h, *mat));
+            let work = prores_decode_working_bytes(&hdr).expect("working bytes");
+            assert!(
+                work >= (w * h * 15) as u64,
+                "working bytes {work} must account for y10/cb10/cr10 + rgb24 + rgba16"
+            );
+            let dec = decode_frame_rgba16_with_color(packet, None).expect("decode with color");
+            assert_eq!(dec.resolved_matrix, *mat);
+            let px = dec.rgba16[4 * w + 4];
+            decoded_rgb.push((*mat, px));
+        }
+        // Green channel must differ distinctly across BT.601 vs BT.709 vs BT.2020
+        assert_ne!(decoded_rgb[0].1[1], decoded_rgb[1].1[1], "BT.601 vs BT.709 green must differ");
+        assert_ne!(decoded_rgb[1].1[1], decoded_rgb[2].1[1], "BT.709 vs BT.2020 green must differ");
+
+        // Unspecified header matrix (2) must honor container fallback matrix (9 = BT.2020).
+        let mut enc_unspec =
+            ProResEncoder::new(w, h, ProResProfile::Hq).with_color(ProResColorInfo {
+                primaries: 2,
+                transfer: 2,
+                matrix: 2,
+                interlace_mode: 0,
+            });
+        let unspec_pkt = enc_unspec.encode_yuv420p(&y, &u, &v);
+        let dec_fallback = decode_frame_rgba16_with_color(&unspec_pkt, Some(9)).unwrap();
+        assert_eq!(dec_fallback.resolved_matrix, 9);
+        assert_eq!(dec_fallback.rgba16[4 * w + 4], decoded_rgb[2].1);
     }
 }

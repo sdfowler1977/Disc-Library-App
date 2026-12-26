@@ -9446,6 +9446,10 @@ struct SpsData {
     cpb_removal_delay_bits: u8,
     dpb_output_delay_bits: u8,
     pic_struct_present: bool,
+    color_primaries: Option<u8>,
+    transfer_characteristics: Option<u8>,
+    matrix_coefficients: Option<u8>,
+    full_range: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -9612,8 +9616,16 @@ fn parse_sps_rbsp(rbsp: &[u8]) -> Result<SpsData, String> {
     if sub_w >= coded_w || sub_h >= coded_h {
         return Err("invalid H.264 frame cropping offsets".into());
     }
-    let (cpb_dpb_delays_present, cpb_removal_delay_bits, dpb_output_delay_bits, pic_struct_present) =
-        parse_sps_vui(&mut br).unwrap_or((false, 24, 24, false));
+    let (
+        cpb_dpb_delays_present,
+        cpb_removal_delay_bits,
+        dpb_output_delay_bits,
+        pic_struct_present,
+        color_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        full_range,
+    ) = parse_sps_vui(&mut br).unwrap_or((false, 24, 24, false, None, None, None, false));
     let mut scale4x4 = [[16u8; 16]; 6];
     for i in 0..6 {
         scale4x4[i] = zz_to_raster_4x4(&scale4x4_zz[i]);
@@ -9650,6 +9662,10 @@ fn parse_sps_rbsp(rbsp: &[u8]) -> Result<SpsData, String> {
         cpb_removal_delay_bits,
         dpb_output_delay_bits,
         pic_struct_present,
+        color_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        full_range,
     })
 }
 
@@ -9669,9 +9685,12 @@ fn parse_hrd_delays(br: &mut BitReader<'_>) -> Option<(u8, u8)> {
     Some((cpb_bits, dpb_bits))
 }
 
-fn parse_sps_vui(br: &mut BitReader<'_>) -> Option<(bool, u8, u8, bool)> {
+#[allow(clippy::type_complexity)]
+fn parse_sps_vui(
+    br: &mut BitReader<'_>,
+) -> Option<(bool, u8, u8, bool, Option<u8>, Option<u8>, Option<u8>, bool)> {
     if br.read_bit().ok()? == 0 {
-        return Some((false, 24, 24, false));
+        return Some((false, 24, 24, false, None, None, None, false));
     }
     if br.read_bit().ok()? != 0 {
         let idc = br.read_bits(8).ok()?;
@@ -9683,13 +9702,17 @@ fn parse_sps_vui(br: &mut BitReader<'_>) -> Option<(bool, u8, u8, bool)> {
     if br.read_bit().ok()? != 0 {
         let _ = br.read_bit().ok()?;
     }
+    let mut color_primaries = None;
+    let mut transfer_characteristics = None;
+    let mut matrix_coefficients = None;
+    let mut full_range = false;
     if br.read_bit().ok()? != 0 {
         let _ = br.read_bits(3).ok()?;
-        let _ = br.read_bit().ok()?;
+        full_range = br.read_bit().ok()? != 0;
         if br.read_bit().ok()? != 0 {
-            let _ = br.read_bits(8).ok()?;
-            let _ = br.read_bits(8).ok()?;
-            let _ = br.read_bits(8).ok()?;
+            color_primaries = Some(br.read_bits(8).ok()? as u8);
+            transfer_characteristics = Some(br.read_bits(8).ok()? as u8);
+            matrix_coefficients = Some(br.read_bits(8).ok()? as u8);
         }
     }
     if br.read_bit().ok()? != 0 {
@@ -9715,7 +9738,16 @@ fn parse_sps_vui(br: &mut BitReader<'_>) -> Option<(bool, u8, u8, bool)> {
         let _ = br.read_bit().ok()?;
     }
     let pic_struct_present = br.read_bit().ok()? != 0;
-    Some((nal_hrd || vcl_hrd, cpb_bits, dpb_bits, pic_struct_present))
+    Some((
+        nal_hrd || vcl_hrd,
+        cpb_bits,
+        dpb_bits,
+        pic_struct_present,
+        color_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        full_range,
+    ))
 }
 
 fn parse_sei_pic_struct(rbsp: &[u8], sps: &SpsData) -> Option<u8> {
@@ -14389,6 +14421,28 @@ impl BaselineH264Decoder {
             bytes += (y.capacity() + u.capacity() + v.capacity()) as u64;
         }
         bytes
+    }
+
+    /// Return the VUI colour metadata signalled by the active SPS:
+    /// `(colour_primaries, transfer_characteristics, matrix_coefficients, full_range)`.
+    pub fn active_color(&self) -> (Option<u8>, Option<u8>, Option<u8>, bool) {
+        if let Some(Some(sps)) = self.sps_list.get(self.active_sps_id) {
+            return (
+                sps.color_primaries,
+                sps.transfer_characteristics,
+                sps.matrix_coefficients,
+                sps.full_range,
+            );
+        }
+        if let Some(sps) = self.sps_list.iter().flatten().next() {
+            return (
+                sps.color_primaries,
+                sps.transfer_characteristics,
+                sps.matrix_coefficients,
+                sps.full_range,
+            );
+        }
+        (None, None, None, false)
     }
 
     /// Called before constructing the first picture workspace, including

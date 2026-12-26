@@ -1,13 +1,25 @@
 // The sink retains reconstruction/reference planes, conversion and motion
 // scratch, plus container sample tables. Budget the padded block geometry,
 // not the visible crop. MP4 finalization also uses a 1 MiB transfer buffer.
-fn encoder_residency(width: usize, height: usize, count: usize) -> R<u64> {
+fn encoder_residency(
+    width: usize,
+    height: usize,
+    count: usize,
+    video_codec: RecordingVideoCodec,
+) -> R<u64> {
     let blocks = width
         .div_ceil(16)
         .checked_mul(height.div_ceil(16))
         .ok_or("Encoder size overflow")?;
+    let bytes_per_block = if video_codec.prores_profile().is_some() {
+        // ProRes 10-bit 4:2:2 retains RGBA16 input (8 B/px), 10-bit Y/Cb/Cr planes (4 B/px),
+        // DCT/slice buffers, and coded frame staging (4 B/px).
+        16 * 16 * 80
+    } else {
+        16 * 16 * 64
+    };
     let working = blocks
-        .checked_mul(16 * 16 * 64)
+        .checked_mul(bytes_per_block)
         .ok_or("Encoder workspace overflow")?;
     let tables = count
         .checked_mul(256)
@@ -20,7 +32,16 @@ fn encoder_residency(width: usize, height: usize, count: usize) -> R<u64> {
 }
 
 fn portable_input(meta: &InputMeta, role: &str) -> Value {
-    json!({"role":role,"width":meta.width,"height":meta.height,"frames":meta.frames,"fps":meta.fps})
+    json!({
+        "role": role,
+        "width": meta.width,
+        "height": meta.height,
+        "frames": meta.frames,
+        "fps": meta.fps,
+        "bit_depth": meta.bit_depth,
+        "color_matrix": meta.color_matrix,
+        "full_range": meta.full_range,
+    })
 }
 
 fn write_json(file: &mut std::fs::File, value: &Value) -> R<()> {
@@ -50,6 +71,31 @@ fn export(
     let b = &sources.b.meta;
     let (first, second) = if sources.reverse { (b, a) } else { (a, b) };
     let reference = if sources.reverse { "second" } else { "first" };
+    let resampled_input = if sources.dimension_mismatch {
+        Some(if sources.reverse { "first" } else { "second" })
+    } else {
+        None
+    };
+    let dimension_alignment = json!({
+        "matched": !sources.dimension_mismatch,
+        "reference": reference,
+        "reference_dimensions": [a.width, a.height],
+        "first_dimensions": [first.width, first.height],
+        "second_dimensions": [second.width, second.height],
+        "resampled_input": resampled_input,
+        "resampler": if sources.dimension_mismatch { json!("lanczos3") } else { Value::Null },
+    });
+    let max_input_bit_depth = a.bit_depth.max(b.bit_depth);
+    let output_bit_depth: u8 = match &format {
+        OutputFormat::Png if max_input_bit_depth > 8 => 16,
+        OutputFormat::Video(_) if video_encode.video_codec.prores_profile().is_some() => 10,
+        _ => 8,
+    };
+    let display_label = match &format {
+        OutputFormat::Png if output_bit_depth == 16 => "16-bit RGB",
+        OutputFormat::Video(_) if output_bit_depth == 10 => "10-bit ProRes",
+        _ => "8-bit RGB",
+    };
     let alignment = input
         .get("alignment")
         .and_then(Value::as_str)
@@ -73,7 +119,7 @@ fn export(
             return Err(format!("The comparison canvas {width}x{height} cannot be muxed; the container needs dimensions of at least {MIN_VIDEO_EDGE}x{MIN_VIDEO_EDGE}"));
         }
         let work = budget.with_reserved(
-            encoder_residency(w, h, sources.count)?,
+            encoder_residency(w, h, sources.count, video_encode.video_codec)?,
             "video encoder and container",
         )?;
         work.check(
@@ -107,6 +153,19 @@ fn export(
         }
         options.preset = video_encode.preset.clone();
         options.profile = video_encode.profile.clone();
+        if let Some(m) = a.matrix_coefficients {
+            options.matrix_coefficients = u16::from(m);
+            options.write_colr_nclx = true;
+        }
+        if let Some(p) = a.color_primaries {
+            options.color_primaries = u16::from(p);
+        }
+        if let Some(t) = a.transfer_characteristics {
+            options.transfer_characteristics = u16::from(t);
+        }
+        if let Some(fr) = a.full_range {
+            options.full_range = fr;
+        }
         video_cfr = options.cfr;
         sink = Some(ContainerMediaSink::create_with_file(
             guard.path(),
@@ -122,6 +181,8 @@ fn export(
         let (guard, mut file) = reserve_temp_sibling(&path)?;
         let heading = json!({"operation":"ab_compare","mode":mode,"split_ratio":split_ratio,"difference_gain":gain,
             "alignment":alignment,"reference":reference,"mismatch":sources.mismatch,
+            "dimension_mismatch":sources.dimension_mismatch,"timing_mismatch":sources.timing_mismatch,
+            "dimension_alignment":dimension_alignment,"output_bit_depth":output_bit_depth,
             "first":portable_input(first,"first"),"second":portable_input(second,"second"),"frames_compared":sources.count});
         // Emit the object incrementally. At most one frame's statistics exist
         // at once, irrespective of the selected resource mode or clip length.
@@ -138,8 +199,8 @@ fn export(
     };
 
     let mut totals = Aggregate::default();
-    let resident = (sources.a.resident().max(a.rgb_len()? as u64))
-        .saturating_add(sources.b.resident().max(b.rgb_len()? as u64));
+    let resident = (sources.a.resident().max(a.frame_resident_bytes()?))
+        .saturating_add(sources.b.resident().max(b.frame_resident_bytes()?));
     let batch = choose_stream_batch_size(
         &topology,
         &work,
@@ -236,7 +297,11 @@ fn export(
     } else {
         staged_output
     };
-    let aggregate = totals.json();
+    let aggregate = totals.json_with_context(
+        display_label,
+        !sources.dimension_mismatch,
+        resampled_input,
+    );
     let staged_sidecar = if let Some((path, guard, mut file)) = metrics_file {
         file.write_all(b"],\"aggregate\":")
             .map_err(|e| e.to_string())?;
@@ -255,7 +320,11 @@ fn export(
         "output":absolute.display().to_string(),
         "format":match &format {OutputFormat::Png=>"png",OutputFormat::Bmp=>"bmp",OutputFormat::Video(c)=>c.key()},
         "width":out_w,"height":out_h,"frames":sources.count,"mode":mode,"split_ratio":split_ratio,"difference_gain":gain,
-        "reference":reference,"alignment":alignment,"mismatch":sources.mismatch,"first":input_json(first),"second":input_json(second),
+        "output_bit_depth":output_bit_depth,
+        "reference":reference,"alignment":alignment,"mismatch":sources.mismatch,
+        "dimension_mismatch":sources.dimension_mismatch,"timing_mismatch":sources.timing_mismatch,
+        "dimension_alignment":dimension_alignment,
+        "first":input_json(first),"second":input_json(second),
         "metrics":aggregate,"metrics_path":committed_sidecar,
         "execution":{"cpu_workers":ROW_WORKERS.with(|n|n.get()),"cpu_cores":topology.cpu_cores,
             "simd_isa":active_simd_isa(),

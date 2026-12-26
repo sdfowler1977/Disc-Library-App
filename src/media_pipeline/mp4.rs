@@ -1856,6 +1856,10 @@ pub struct Mp4Track {
     pub channels: u16,
     pub avcc_record: Vec<u8>,
     pub field_order: Option<(u8, u8)>,
+    pub color_primaries: Option<u8>,
+    pub transfer_characteristics: Option<u8>,
+    pub matrix_coefficients: Option<u8>,
+    pub full_range: Option<bool>,
     pub audio_specific_config: [u8; 2],
     pub audio_specific_config_raw: Vec<u8>,
     pub alac_cookie: Vec<u8>,
@@ -2734,6 +2738,10 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         height,
         avcc_record,
         field_order,
+        color_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        full_range,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
@@ -2928,6 +2936,10 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         channels,
         avcc_record,
         field_order,
+        color_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        full_range,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
@@ -2980,12 +2992,17 @@ fn sample_offsets(
 }
 
 /// Read the sample description of a track.
+#[allow(clippy::type_complexity)]
 type StsdInfo = (
     String,
     u32,
     u32,
     Vec<u8>,
     Option<(u8, u8)>,
+    Option<u8>,
+    Option<u8>,
+    Option<u8>,
+    Option<bool>,
     [u8; 2],
     Vec<u8>,
     Vec<u8>,
@@ -3006,6 +3023,10 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
     let mut height = 0u32;
     let mut avcc_record = Vec::new();
     let mut field_order = None;
+    let mut color_primaries = None;
+    let mut transfer_characteristics = None;
+    let mut matrix_coefficients = None;
+    let mut full_range = None;
     let mut audio_specific_config = [0u8; 2];
     let mut audio_specific_config_raw = Vec::new();
     let mut alac_cookie = Vec::new();
@@ -3019,6 +3040,7 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
             | b"avc3"
             | b"hvc1"
             | b"hev1"
+            | b"av01"
             | b"mp4v"
             | b"m2v1"
             | b"mp2v"
@@ -3032,10 +3054,35 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         body.get(..28)?;
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
-        if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1") {
-            let config_box = if matches!(&code, b"hvc1" | b"hev1") { b"hvcC" } else { b"avcC" };
+        if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01") {
+            let config_box = if matches!(&code, b"hvc1" | b"hev1") {
+                b"hvcC"
+            } else if &code == b"av01" {
+                b"av1C"
+            } else {
+                b"avcC"
+            };
             if let Some(config) = find_child_box(body, 78, config_box) {
                 avcc_record = config.to_vec();
+            }
+        }
+        if let Some(colr) = find_child_box(body, 78, b"colr") {
+            if colr.len() >= 10 && matches!(&colr[0..4], b"nclx" | b"nclc") {
+                let p = u16::from_be_bytes([colr[4], colr[5]]);
+                let tr = u16::from_be_bytes([colr[6], colr[7]]);
+                let m = u16::from_be_bytes([colr[8], colr[9]]);
+                if let Ok(v) = u8::try_from(p) {
+                    color_primaries = Some(v);
+                }
+                if let Ok(v) = u8::try_from(tr) {
+                    transfer_characteristics = Some(v);
+                }
+                if let Ok(v) = u8::try_from(m) {
+                    matrix_coefficients = Some(v);
+                }
+                if &colr[0..4] == b"nclx" && colr.len() >= 11 {
+                    full_range = Some((colr[10] & 0x80) != 0);
+                }
             }
         }
         if let Some(fiel) = find_child_box(body, 78, b"fiel") {
@@ -3155,6 +3202,10 @@ fn read_stsd(stsd: &[u8]) -> Option<StsdInfo> {
         height,
         avcc_record,
         field_order,
+        color_primaries,
+        transfer_characteristics,
+        matrix_coefficients,
+        full_range,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,

@@ -138,12 +138,14 @@ fn scale_frame(
         v.round()
     };
     let mut result = Frame::new(w, h, budget.alloc_zeroed(pixels * 3, "Lanczos RGB output")?);
+    result.bit_depth = source.bit_depth;
+    result.color_matrix = source.color_matrix;
     if wide {
         let mut exact = reserved_vec(pixels, "Lanczos RGBA output")?;
         exact.resize(pixels, [0u16; 4]);
         rows_mut(&mut exact, w, parallel, |dy, row| {
             for (dx, pixel) in row.iter_mut().enumerate() {
-                *pixel = std::array::from_fn(|c| value(dy, dx, c) as u16);
+                *pixel = std::array::from_fn(|c| value(dy, dx, c).clamp(0.0, 65535.0) as u16);
             }
         })?;
         result.precise = Some(exact);
@@ -153,7 +155,7 @@ fn scale_frame(
             *dst = if let Some(exact) = &result.precise {
                 scale_u16_to_u8(exact[dy * w + i / 3][i % 3])
             } else {
-                value(dy, i / 3, i % 3) as u8
+                value(dy, i / 3, i % 3).clamp(0.0, 255.0) as u8
             };
         }
     })?;

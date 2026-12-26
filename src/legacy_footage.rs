@@ -700,6 +700,11 @@ pub(crate) struct MkvTrack {
     language: [u8; 3],
     name: String,
     default_track: bool,
+    pub(crate) color_primaries: Option<u8>,
+    pub(crate) transfer_characteristics: Option<u8>,
+    pub(crate) matrix_coefficients: Option<u8>,
+    pub(crate) color_range: Option<u8>,
+    pub(crate) bits_per_channel: Option<u8>,
 }
 pub(crate) fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
     let mut t = MkvTrack {
@@ -751,6 +756,37 @@ pub(crate) fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
                 match id {
                     0xB0 => t.width = ebml_uint(value)? as usize,
                     0xBA => t.height = ebml_uint(value)? as usize,
+                    0x55B0 => elements(value, 0, value.len(), |cid, cval| {
+                        match cid {
+                            0x55B1 => {
+                                if let Ok(v) = u8::try_from(ebml_uint(cval)?) {
+                                    t.matrix_coefficients = Some(v);
+                                }
+                            }
+                            0x55B2 => {
+                                if let Ok(v) = u8::try_from(ebml_uint(cval)?) {
+                                    t.bits_per_channel = Some(v);
+                                }
+                            }
+                            0x55B9 => {
+                                if let Ok(v) = u8::try_from(ebml_uint(cval)?) {
+                                    t.color_range = Some(v);
+                                }
+                            }
+                            0x55BA => {
+                                if let Ok(v) = u8::try_from(ebml_uint(cval)?) {
+                                    t.transfer_characteristics = Some(v);
+                                }
+                            }
+                            0x55BB => {
+                                if let Ok(v) = u8::try_from(ebml_uint(cval)?) {
+                                    t.color_primaries = Some(v);
+                                }
+                            }
+                            _ => {}
+                        }
+                        Ok(())
+                    })?,
                     _ => {}
                 }
                 Ok(())

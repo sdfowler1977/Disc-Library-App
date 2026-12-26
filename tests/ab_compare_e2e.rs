@@ -2885,4 +2885,164 @@ fn ab_compare_truthful_profiles_lossless_abr_presets_and_10bit_high_depth_export
         cmp_back["metrics"]["max_delta"].as_u64().unwrap_or(0) > 0,
         "decoded 10-bit ProRes MOVs must retain non-zero high-depth delta: {cmp_back}"
     );
+    // Output PNG of a >8-bit comparison must also be 16-bit PNG (no 8-bit cap!).
+    assert_eq!(cmp_back["output_bit_depth"], 16);
+    let diff_png_bytes = fs::read(dir.join("hi16_prores_diff.png")).unwrap();
+    assert_eq!(diff_png_bytes[24], 16, "10-bit ProRes diff PNG must be 16-bit");
+}
+
+#[test]
+fn p1_fixes_dimension_mismatch_yuv_matrix_high_depth_av1_and_prores_budget_e2e() {
+    let temp = scratch_dir("p1-five-defects-e2e");
+    let dir = temp.path();
+
+    // 1. Dimension mismatch explicitly surfaced in CLI JSON and .metrics.json sidecar.
+    let img_a = dir.join("dim_a_24x16.png");
+    let img_b = dir.join("dim_b_36x24.png");
+    fs::write(&img_a, make_png(24, 16, &vec![90u8; 24 * 16 * 3])).unwrap();
+    fs::write(&img_b, make_png(36, 24, &vec![90u8; 36 * 24 * 3])).unwrap();
+    let dim_out = dir.join("dim_diff.png");
+    let dim_res = comparison(
+        &img_a,
+        &img_b,
+        &dim_out,
+        json!({"mode": "difference", "metrics": true}),
+    );
+    assert_eq!(dim_res["mismatch"], true);
+    assert_eq!(dim_res["dimension_mismatch"], true);
+    assert_eq!(dim_res["timing_mismatch"], false);
+    assert_eq!(dim_res["dimension_alignment"]["matched"], false);
+    assert_eq!(dim_res["dimension_alignment"]["reference_dimensions"], json!([24, 16]));
+    assert_eq!(dim_res["dimension_alignment"]["second_dimensions"], json!([36, 24]));
+    assert_eq!(dim_res["dimension_alignment"]["resampled_input"], "second");
+    assert_eq!(dim_res["dimension_alignment"]["resampler"], "lanczos3");
+    let sidecar: Value =
+        serde_json::from_slice(&fs::read(dir.join("dim_diff.metrics.json")).unwrap()).unwrap();
+    assert_eq!(sidecar["dimension_mismatch"], true);
+    assert_eq!(sidecar["dimension_alignment"]["matched"], false);
+
+    // 2 + 3 + 4. AV1 decode/compare (10-bit BT.709 vs BT.2020 + 12-bit sub-8-bit precision) via IVF & raw OBU!
+    let (w, h) = (16usize, 16usize);
+    let y10 = vec![580u16; w * h];
+    let u10 = vec![216u16; (w / 2) * (h / 2)];
+    let v10 = vec![136u16; (w / 2) * (h / 2)];
+    let cfg_709 = disc_library::media_pipeline::av1::Av1EncodeConfig {
+        width: w,
+        height: h,
+        bit_depth: 10,
+        subsampling_x: true,
+        subsampling_y: true,
+        monochrome: false,
+        color_primaries: 1,
+        transfer_characteristics: 1,
+        matrix_coefficients: 1,
+        full_range: false,
+        base_q_idx: 0,
+        frame_rate: Some((25, 1)),
+    };
+    let mut cfg_2020 = cfg_709.clone();
+    cfg_2020.color_primaries = 9;
+    cfg_2020.transfer_characteristics = 14;
+    cfg_2020.matrix_coefficients = 9;
+
+    let (_av1c_709, s_709) = disc_library::media_pipeline::av1::encode_av1_stream(
+        &cfg_709,
+        &[(y10.clone(), u10.clone(), v10.clone())],
+    )
+    .unwrap();
+    let (_av1c_2020, s_2020) = disc_library::media_pipeline::av1::encode_av1_stream(
+        &cfg_2020,
+        &[(y10, u10, v10)],
+    )
+    .unwrap();
+
+    let ivf_709 = dir.join("av1_709.ivf");
+    let obu_709 = dir.join("av1_709.av1");
+    let ivf_2020 = dir.join("av1_2020.ivf");
+    fs::write(
+        &ivf_709,
+        disc_library::media_pipeline::av1::write_ivf(w, h, 25, 1, &s_709).unwrap(),
+    )
+    .unwrap();
+    fs::write(&obu_709, &s_709[0]).unwrap();
+    fs::write(
+        &ivf_2020,
+        disc_library::media_pipeline::av1::write_ivf(w, h, 25, 1, &s_2020).unwrap(),
+    )
+    .unwrap();
+
+    // Same 10-bit BT.709 AV1 via IVF vs raw .av1 OBU must match bit-exact at 10-bit depth!
+    let av1_same = comparison(
+        &ivf_709,
+        &obu_709,
+        &dir.join("av1_same.png"),
+        json!({"mode": "difference"}),
+    );
+    assert_eq!(av1_same["first"]["bit_depth"], 10);
+    assert_eq!(av1_same["first"]["color_matrix"], "bt709");
+    assert_eq!(av1_same["output_bit_depth"], 16);
+    assert_eq!(av1_same["metrics"]["identical_frames"], 1);
+    assert_eq!(av1_same["metrics"]["max_delta_u16"], 0);
+
+    // Same coded YUV under BT.709 vs BT.2020 MUST differ (proving YUV matrix is NOT hardcoded)!
+    let av1_mat_diff = comparison(
+        &ivf_709,
+        &ivf_2020,
+        &dir.join("av1_mat_diff.png"),
+        json!({"mode": "difference"}),
+    );
+    assert_eq!(av1_mat_diff["first"]["color_matrix"], "bt709");
+    assert_eq!(av1_mat_diff["second"]["color_matrix"], "bt2020_ncl");
+    assert_eq!(
+        av1_mat_diff["metrics"]["identical_frames"], 0,
+        "BT.709 vs BT.2020 with identical YUV must produce distinct RGB: {av1_mat_diff}"
+    );
+    assert!(
+        av1_mat_diff["metrics"]["max_delta"].as_u64().unwrap() >= 3,
+        "BT.709 vs BT.2020 matrix delta should be clearly non-zero: {av1_mat_diff}"
+    );
+    let mat_diff_png = fs::read(dir.join("av1_mat_diff.png")).unwrap();
+    assert_eq!(mat_diff_png[24], 16, "10-bit AV1 comparison PNG output must be 16-bit");
+
+    // 5. ProRes MOV staging respects Standard memory/disk budget when tightly capped and succeeds in YOLO.
+    let prores_src = dir.join("prores_budget_src.png");
+    fs::write(&prores_src, make_png(64, 64, &vec![128u8; 64 * 64 * 3])).unwrap();
+    let prores_mov = dir.join("prores_budget.mov");
+    let _ = comparison(
+        &prores_src,
+        &prores_src,
+        &prores_mov,
+        json!({"mode": "split_vertical", "video_codec": "prores_hq", "cfr": true}),
+    );
+    // Configure a 64 KiB Standard ceiling: well above the tiny ~2 KB ProRes MOV header/sample
+    // bytes, yet below the ~70 KiB ProRes 64x64 decode working set (y10/cb10/cr10 + rgb24 + rgba16).
+    run_json(dir, &["--settings-set", "memory_budget.mode=standard"]);
+    run_json(dir, &["--settings-set", "memory_budget.ceiling_bytes=65536"]);
+    let tight_out = dir.join("prores_tight.png");
+    let tight_req = json!({
+        "source": prores_mov,
+        "second": prores_mov,
+        "output": tight_out,
+        "mode": "difference",
+    })
+    .to_string();
+    let err = run_refused(dir, &["--ab-compare", &tight_req]);
+    assert!(
+        err.contains("ProRes frame decode") || err.contains("budget ceiling"),
+        "expected ProRes budget ceiling refusal, got: {err}"
+    );
+    assert!(!tight_out.exists());
+
+    // Passing --yolo lifts the ProRes budget cap and completes cleanly.
+    let yolo_out = dir.join("prores_yolo.png");
+    let yolo_req = json!({
+        "source": prores_mov,
+        "second": prores_mov,
+        "output": yolo_out,
+        "mode": "difference",
+    })
+    .to_string();
+    let yolo_res = run_json(dir, &["--yolo", "--ab-compare", &yolo_req]);
+    assert_eq!(yolo_res["metrics"]["identical_frames"], 1);
+    assert_eq!(yolo_res["output_bit_depth"], 16);
 }

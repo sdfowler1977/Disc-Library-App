@@ -241,19 +241,25 @@ fn load_legacy_video(
                         })?;
                     } else if matches!(&codec, b"H264" | b"AVC1" | b"avc1") {
                         if avc.is_none() {
-                            avc = Some(VideoDecoder::new(false, private, &input_budget)?);
+                            avc = Some(VideoDecoder::new(
+                                false,
+                                private,
+                                VideoColorSpec::default(),
+                                &input_budget,
+                            )?);
                         }
                         avc.as_mut().ok_or("ASF AVC decoder is missing")?.push(
                             sample,
                             &input_budget,
-                            |w, h, rgb, working| {
-                                if output.is_none() {
-                                    output = Some(LoadedInput::video(path, w, h, (25, 1))?);
-                                }
-                                output
-                                    .as_mut()
-                                    .ok_or("ASF spool is missing")?
-                                    .push_timed_picture(rgb, time_ns, working)
+                            |pic, working| {
+                                video_output_picture(
+                                    &mut output,
+                                    path,
+                                    pic,
+                                    (25, 1),
+                                    Some(time_ns),
+                                    working,
+                                )
                             },
                         )?;
                     } else if (codec == *b"DIB " || compression == 0) && matches!(depth, 24 | 32) {
@@ -514,7 +520,12 @@ fn load_avi_video(
         &[]
     };
     let mut avcc = if avc && config.first() == Some(&1) {
-        Some(VideoDecoder::new(false, config, budget)?)
+        Some(VideoDecoder::new(
+            false,
+            config,
+            VideoColorSpec::default(),
+            budget,
+        )?)
     } else {
         None
     };
@@ -594,10 +605,13 @@ fn load_avi_video(
                 decoder.push(
                     &packet,
                     &budget.with_reserved(packet.capacity() as u64, "AVI AVC packet")?,
-                    |w, h, rgb, working| {
-                        video_output(&mut output, path, w, h, fps)?.push_timed_picture(
-                            rgb,
-                            legacy_time(picture_index, fps)?,
+                    |pic, working| {
+                        video_output_picture(
+                            &mut output,
+                            path,
+                            pic,
+                            fps,
+                            Some(legacy_time(picture_index, fps)?),
                             working,
                         )?;
                         picture_index += 1;

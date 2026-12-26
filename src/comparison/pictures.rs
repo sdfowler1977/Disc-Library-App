@@ -7,6 +7,8 @@ struct Frame {
     rgb: Vec<u8>,
     // Display quantization is independent of the samples used for measurement.
     precise: Option<Vec<[u16; 4]>>,
+    bit_depth: u8,
+    color_matrix: Option<u8>,
 }
 impl Frame {
     fn new(width: usize, height: usize, rgb: Vec<u8>) -> Self {
@@ -15,6 +17,8 @@ impl Frame {
             height,
             rgb,
             precise: None,
+            bit_depth: 8,
+            color_matrix: None,
         }
     }
     fn sample(&self, i: usize) -> [u16; 4] {
@@ -42,6 +46,12 @@ struct InputMeta {
     frames: usize,
     fps: Option<(u32, u32)>,
     presentation_end_ns: Option<u64>,
+    bit_depth: u8,
+    color_primaries: Option<u8>,
+    transfer_characteristics: Option<u8>,
+    matrix_coefficients: Option<u8>,
+    color_matrix: Option<String>,
+    full_range: Option<bool>,
 }
 impl InputMeta {
     fn rgb_len(&self) -> R<usize> {
@@ -57,6 +67,14 @@ impl InputMeta {
             .and_then(|n| n.checked_mul(8))
             .filter(|&n| n > 0)
             .ok_or_else(|| "Invalid precise picture size".into())
+    }
+    fn frame_resident_bytes(&self) -> R<u64> {
+        let rgb = self.rgb_len()? as u64;
+        if self.bit_depth > 8 {
+            Ok(rgb.saturating_add(self.precise_bytes()? as u64))
+        } else {
+            Ok(rgb)
+        }
     }
     fn frame_time(&self, index: usize) -> R<u64> {
         let (n, d) = self.fps.unwrap_or(STILL_VIDEO_FPS);
@@ -77,6 +95,7 @@ enum Pictures {
         file: std::fs::File,
         _guard: TempFileGuard,
         precise: bool,
+        staged_bytes: u64,
     },
 }
 struct LoadedInput {
@@ -105,6 +124,12 @@ impl LoadedInput {
             frames: 0,
             fps: Some(fps),
             presentation_end_ns: None,
+            bit_depth: if precise { 10 } else { 8 },
+            color_primaries: None,
+            transfer_characteristics: None,
+            matrix_coefficients: None,
+            color_matrix: None,
+            full_range: None,
         };
         meta.rgb_len()?;
         if precise {
@@ -118,8 +143,41 @@ impl LoadedInput {
                 file,
                 _guard: guard,
                 precise,
+                staged_bytes: 0,
             },
         })
+    }
+    fn staged_bytes(&self) -> u64 {
+        match &self.pictures {
+            Pictures::Still(_) => 0,
+            Pictures::Video { staged_bytes, .. } => *staged_bytes,
+        }
+    }
+    fn set_color_info(
+        &mut self,
+        bit_depth: u8,
+        primaries: Option<u8>,
+        transfer: Option<u8>,
+        matrix: Option<u8>,
+        matrix_name: Option<String>,
+        full_range: Option<bool>,
+    ) {
+        self.meta.bit_depth = self.meta.bit_depth.max(bit_depth);
+        if self.meta.color_primaries.is_none() {
+            self.meta.color_primaries = primaries;
+        }
+        if self.meta.transfer_characteristics.is_none() {
+            self.meta.transfer_characteristics = transfer;
+        }
+        if self.meta.matrix_coefficients.is_none() {
+            self.meta.matrix_coefficients = matrix;
+        }
+        if self.meta.color_matrix.is_none() {
+            self.meta.color_matrix = matrix_name;
+        }
+        if self.meta.full_range.is_none() {
+            self.meta.full_range = full_range;
+        }
     }
     fn push_picture(&mut self, rgb: &[u8], budget: &BudgetGuard) -> R<()> {
         self.push_timed_picture(rgb, self.meta.frame_time(self.meta.frames)?, budget)
@@ -137,20 +195,34 @@ impl LoadedInput {
             budget,
         )
     }
-    fn push_timed_picture(&mut self, rgb: &[u8], time_ns: u64, _budget: &BudgetGuard) -> R<()> {
+    fn push_timed_picture(&mut self, rgb: &[u8], time_ns: u64, budget: &BudgetGuard) -> R<()> {
         check_cancelled()?;
         if rgb.len() != self.meta.rgb_len()? {
             return Err("Decoded picture size mismatch".into());
         }
-        let Pictures::Video { file, precise, .. } = &mut self.pictures else {
+        let record_bytes = 8u64
+            .checked_add(rgb.len() as u64)
+            .ok_or("Comparison picture spool size overflow")?;
+        let Pictures::Video {
+            file,
+            precise,
+            staged_bytes,
+            ..
+        } = &mut self.pictures
+        else {
             return Err("Expected a clip".into());
         };
         if *precise {
             return Err("Precise video clip requires 16-bit samples".into());
         }
+        let next_staged = staged_bytes
+            .checked_add(record_bytes)
+            .ok_or("Comparison picture spool size overflow")?;
+        budget.check_disk(next_staged, "comparison picture spool")?;
         file.write_all(&time_ns.to_le_bytes())
             .and_then(|_| file.write_all(rgb))
             .map_err(|e| format!("Cannot stage comparison picture: {e}"))?;
+        *staged_bytes = next_staged;
         self.meta.frames = self
             .meta
             .frames
@@ -163,7 +235,7 @@ impl LoadedInput {
         rgb: &[u8],
         rgba16: &[[u16; 4]],
         time_ns: u64,
-        _budget: &BudgetGuard,
+        budget: &BudgetGuard,
     ) -> R<()> {
         check_cancelled()?;
         let expected_px = self
@@ -171,26 +243,53 @@ impl LoadedInput {
             .width
             .checked_mul(self.meta.height)
             .ok_or("Picture pixel count overflow")?;
+        let precise_bytes = expected_px
+            .checked_mul(8)
+            .ok_or("Precise picture byte size overflow")?;
         if rgb.len() != self.meta.rgb_len()? || rgba16.len() != expected_px {
             return Err("Decoded precise picture size mismatch".into());
         }
-        let Pictures::Video { file, precise, .. } = &mut self.pictures else {
+        let record_bytes = 8u64
+            .checked_add(rgb.len() as u64)
+            .and_then(|n| n.checked_add(precise_bytes as u64))
+            .ok_or("Precise comparison picture spool size overflow")?;
+        let Pictures::Video {
+            file,
+            precise,
+            staged_bytes,
+            ..
+        } = &mut self.pictures
+        else {
             return Err("Expected a clip".into());
         };
         if !*precise {
             return Err("Standard 8-bit video clip cannot store precise plane".into());
         }
-        let mut raw = Vec::with_capacity(expected_px * 8);
-        for &[r, g, b, a] in rgba16 {
-            raw.extend_from_slice(&r.to_le_bytes());
-            raw.extend_from_slice(&g.to_le_bytes());
-            raw.extend_from_slice(&b.to_le_bytes());
-            raw.extend_from_slice(&a.to_le_bytes());
-        }
+        let next_staged = staged_bytes
+            .checked_add(record_bytes)
+            .ok_or("Precise comparison picture spool size overflow")?;
+        budget.check_disk(next_staged, "precise comparison picture spool")?;
+        // Stream 16-bit RGBA samples in fixed bounded chunks instead of an
+        // unbudgeted full-frame temporary allocation.
+        const CHUNK_PIXELS: usize = 4096;
+        let chunk_bytes = expected_px.min(CHUNK_PIXELS) * 8;
+        let mut raw = budget.alloc_vec_u8(chunk_bytes, "precise picture staging buffer")?;
         file.write_all(&time_ns.to_le_bytes())
             .and_then(|_| file.write_all(rgb))
-            .and_then(|_| file.write_all(&raw))
             .map_err(|e| format!("Cannot stage precise comparison picture: {e}"))?;
+        for chunk in rgba16.chunks(CHUNK_PIXELS) {
+            check_cancelled()?;
+            raw.clear();
+            for &[r, g, b, a] in chunk {
+                raw.extend_from_slice(&r.to_le_bytes());
+                raw.extend_from_slice(&g.to_le_bytes());
+                raw.extend_from_slice(&b.to_le_bytes());
+                raw.extend_from_slice(&a.to_le_bytes());
+            }
+            file.write_all(&raw)
+                .map_err(|e| format!("Cannot stage precise comparison picture: {e}"))?;
+        }
+        *staged_bytes = next_staged;
         self.meta.frames = self
             .meta
             .frames
@@ -203,6 +302,8 @@ impl LoadedInput {
             return Err("Picture order length mismatch".into());
         }
         let is_precise = matches!(self.pictures, Pictures::Video { precise: true, .. });
+        let reorder_budget =
+            budget.with_reserved_disk(self.staged_bytes(), "presentation reorder spool")?;
         let mut sorted = Self::video_with_precision(
             &self.meta.path,
             self.meta.width,
@@ -210,16 +311,22 @@ impl LoadedInput {
             self.meta.fps.unwrap_or(STILL_VIDEO_FPS),
             is_precise,
         )?;
+        sorted.meta.bit_depth = self.meta.bit_depth;
+        sorted.meta.color_primaries = self.meta.color_primaries;
+        sorted.meta.transfer_characteristics = self.meta.transfer_characteristics;
+        sorted.meta.matrix_coefficients = self.meta.matrix_coefficients;
+        sorted.meta.color_matrix = self.meta.color_matrix.clone();
+        sorted.meta.full_range = self.meta.full_range;
         let mut last = 0;
         for &(time, index) in order {
             if time < last {
                 return Err("Invalid presentation order".into());
             }
-            let frame = self.picture(index, budget)?;
+            let frame = self.picture(index, &reorder_budget)?;
             if let Some(exact) = &frame.precise {
-                sorted.push_timed_picture_precise(&frame.rgb, exact, time, budget)?;
+                sorted.push_timed_picture_precise(&frame.rgb, exact, time, &reorder_budget)?;
             } else {
-                sorted.push_timed_picture(&frame.rgb, time, budget)?;
+                sorted.push_timed_picture(&frame.rgb, time, &reorder_budget)?;
             }
             last = time;
         }
@@ -294,22 +401,31 @@ impl LoadedInput {
                     .and_then(|_| stream.read_exact(&mut rgb))
                     .map_err(|e| format!("Cannot read comparison picture: {e}"))?;
                 let mut frame = Frame::new(self.meta.width, self.meta.height, rgb);
+                frame.bit_depth = self.meta.bit_depth;
+                frame.color_matrix = self.meta.matrix_coefficients;
                 if *precise {
                     let pbytes = self.meta.precise_bytes()?;
                     let pbudget = budget.with_reserved(frame.rgb.capacity() as u64, "video RGB")?;
-                    let mut raw = pbudget.alloc_zeroed(pbytes, "precise video picture bytes")?;
-                    stream
-                        .read_exact(&mut raw)
-                        .map_err(|e| format!("Cannot read precise comparison picture: {e}"))?;
+                    pbudget.check(pbytes as u64, "precise video picture")?;
                     let pixels = self.meta.width * self.meta.height;
                     let mut exact = reserved_vec(pixels, "precise video picture")?;
-                    for chunk in raw.chunks_exact(8) {
-                        exact.push([
-                            u16::from_le_bytes([chunk[0], chunk[1]]),
-                            u16::from_le_bytes([chunk[2], chunk[3]]),
-                            u16::from_le_bytes([chunk[4], chunk[5]]),
-                            u16::from_le_bytes([chunk[6], chunk[7]]),
-                        ]);
+                    let mut buf = [0u8; 8192];
+                    let mut remaining = pbytes;
+                    while remaining > 0 {
+                        check_cancelled()?;
+                        let take = remaining.min(buf.len());
+                        stream
+                            .read_exact(&mut buf[..take])
+                            .map_err(|e| format!("Cannot read precise comparison picture: {e}"))?;
+                        for chunk in buf[..take].chunks_exact(8) {
+                            exact.push([
+                                u16::from_le_bytes([chunk[0], chunk[1]]),
+                                u16::from_le_bytes([chunk[2], chunk[3]]),
+                                u16::from_le_bytes([chunk[4], chunk[5]]),
+                                u16::from_le_bytes([chunk[6], chunk[7]]),
+                            ]);
+                        }
+                        remaining -= take;
                     }
                     frame.precise = Some(exact);
                 }
@@ -347,6 +463,8 @@ struct Sources {
     timed: bool,
     count: usize,
     mismatch: bool,
+    dimension_mismatch: bool,
+    timing_mismatch: bool,
 }
 impl Sources {
     fn open(input: &Value, budget: &BudgetGuard) -> R<Self> {
@@ -376,10 +494,10 @@ impl Sources {
             std::mem::swap(&mut a_path, &mut b_path);
         }
         let a = load_input(&a_path, budget)?;
-        let b = load_input(
-            &b_path,
-            &budget.with_reserved(a.resident(), "first comparison input")?,
-        )?;
+        let b_budget = budget
+            .with_reserved(a.resident(), "first comparison input")?
+            .with_reserved_disk(a.staged_bytes(), "first comparison spool")?;
+        let b = load_input(&b_path, &b_budget)?;
         if a.meta.frames == 0 || b.meta.frames == 0 {
             return Err("No common decodable pictures".into());
         }
@@ -393,7 +511,8 @@ impl Sources {
         if count == 0 {
             return Err("No common presentation time".into());
         }
-        let mismatch = a.meta.frames != b.meta.frames
+        let dimension_mismatch = (a.meta.width, a.meta.height) != (b.meta.width, b.meta.height);
+        let timing_mismatch = a.meta.frames != b.meta.frames
             || match (a.meta.fps, b.meta.fps) {
                 (Some((x, y)), Some((u, v))) => {
                     u64::from(x) * u64::from(v) != u64::from(u) * u64::from(y)
@@ -403,6 +522,7 @@ impl Sources {
                 (None, None) => false,
                 _ => true,
             };
+        let mismatch = dimension_mismatch || timing_mismatch;
         Ok(Self {
             a,
             b,
@@ -410,6 +530,8 @@ impl Sources {
             timed,
             count,
             mismatch,
+            dimension_mismatch,
+            timing_mismatch,
         })
     }
     fn paired_index(&self, index: usize) -> R<usize> {
@@ -495,6 +617,8 @@ mod alignment_tests {
             timed: true,
             count: 4,
             mismatch: true,
+            dimension_mismatch: false,
+            timing_mismatch: true,
         };
         for (i, expected) in [0, 0, 0, 1].into_iter().enumerate() {
             sources

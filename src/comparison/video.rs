@@ -7,41 +7,371 @@ use std::fs::File as VideoFile;
 include!("movie.rs");
 include!("legacy.rs");
 
-fn video_rgb(w: usize, h: usize, y: &[u8], u: &[u8], v: &[u8], budget: &BudgetGuard) -> R<Vec<u8>> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VideoColorSpec {
+    primaries: Option<u8>,
+    transfer: Option<u8>,
+    matrix: Option<u8>,
+    full_range: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResolvedVideoColor {
+    primaries: Option<u8>,
+    transfer: Option<u8>,
+    matrix: u8,
+    full_range: bool,
+}
+
+impl ResolvedVideoColor {
+    fn resolve(
+        bitstream: VideoColorSpec,
+        container: VideoColorSpec,
+        width: usize,
+        height: usize,
+    ) -> Self {
+        let pick = |a: Option<u8>, b: Option<u8>| -> Option<u8> {
+            a.filter(|&v| v != 2).or_else(|| b.filter(|&v| v != 2))
+        };
+        let matrix = pick(bitstream.matrix, container.matrix).unwrap_or_else(|| {
+            if width >= 1280 || height >= 720 {
+                1
+            } else {
+                6
+            }
+        });
+        let primaries = pick(bitstream.primaries, container.primaries);
+        let transfer = pick(bitstream.transfer, container.transfer);
+        let full_range = bitstream
+            .full_range
+            .or(container.full_range)
+            .unwrap_or(matrix == 0);
+        Self {
+            primaries,
+            transfer,
+            matrix,
+            full_range,
+        }
+    }
+
+    fn matrix_name(self) -> &'static str {
+        match self.matrix {
+            0 => "identity_gbr",
+            1 => "bt709",
+            4 => "fcc",
+            5 => "bt470bg",
+            6 => "bt601",
+            7 => "smpte240m",
+            8 => "ycgco",
+            9 => "bt2020_ncl",
+            10 => "bt2020_cl",
+            _ => "bt601",
+        }
+    }
+
+    fn kr_kb(self) -> (f64, f64) {
+        match self.matrix {
+            1 => (0.2126, 0.0722),
+            4 => (0.30, 0.11),
+            5 | 6 => (0.299, 0.114),
+            7 => (0.212, 0.087),
+            9 | 10 => (0.2627, 0.0593),
+            _ => (0.299, 0.114),
+        }
+    }
+}
+
+struct DecodedPicture {
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    color: ResolvedVideoColor,
+    rgb24: Vec<u8>,
+    rgba16: Option<Vec<[u16; 4]>>,
+}
+
+#[inline]
+fn yuv_sample_to_rgb_norm(
+    yv: f64,
+    uv: f64,
+    vv: f64,
+    y_max: f64,
+    c_max: f64,
+    y_scale: f64,
+    c_scale: f64,
+    c_mid: f64,
+    color: ResolvedVideoColor,
+    r_v: f64,
+    g_u: f64,
+    g_v: f64,
+    b_u: f64,
+) -> (f64, f64, f64) {
+    match color.matrix {
+        0 => (vv / c_max, yv / y_max, uv / c_max),
+        8 => {
+            let yn = if color.full_range {
+                yv / y_max
+            } else {
+                (yv - 16.0 * y_scale) / (219.0 * y_scale)
+            };
+            let cg = if color.full_range {
+                (uv - c_mid) / c_max
+            } else {
+                (uv - c_mid) / (224.0 * c_scale)
+            };
+            let co = if color.full_range {
+                (vv - c_mid) / c_max
+            } else {
+                (vv - c_mid) / (224.0 * c_scale)
+            };
+            let tmp = yn - cg;
+            (tmp + co, yn + cg, tmp - co)
+        }
+        _ => {
+            let yn = if color.full_range {
+                yv / y_max
+            } else {
+                (yv - 16.0 * y_scale) / (219.0 * y_scale)
+            };
+            let un = if color.full_range {
+                (uv - c_mid) / c_max
+            } else {
+                (uv - c_mid) / (224.0 * c_scale)
+            };
+            let vn = if color.full_range {
+                (vv - c_mid) / c_max
+            } else {
+                (vv - c_mid) / (224.0 * c_scale)
+            };
+            (yn + r_v * vn, yn + g_u * un + g_v * vn, yn + b_u * un)
+        }
+    }
+}
+
+fn video_rgb(
+    w: usize,
+    h: usize,
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    color: ResolvedVideoColor,
+    budget: &BudgetGuard,
+) -> R<Vec<u8>> {
     let pixels = w
         .checked_mul(h)
         .ok_or("Video picture dimensions overflow")?;
-    if w == 0
-        || h == 0
-        || w % 2 != 0
-        || h % 2 != 0
-        || y.len() < pixels
-        || u.len() < pixels / 4
-        || v.len() < pixels / 4
-    {
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    let chroma_len = cw.checked_mul(ch).ok_or("Video chroma dimensions overflow")?;
+    if w == 0 || h == 0 || y.len() < pixels || u.len() < chroma_len || v.len() < chroma_len {
         return Err("Invalid planar video picture".into());
     }
     let mut rgb = budget.alloc_zeroed(
         pixels.checked_mul(3).ok_or("Video RGB size overflow")?,
         "video RGB picture",
     )?;
+    let (kr, kb) = color.kr_kb();
+    let kg = 1.0 - kr - kb;
+    let r_v = 2.0 * (1.0 - kr);
+    let b_u = 2.0 * (1.0 - kb);
+    let g_u = -2.0 * kb * (1.0 - kb) / kg;
+    let g_v = -2.0 * kr * (1.0 - kr) / kg;
     rows_mut(
         &mut rgb,
         w * 3,
         pixels >= PARALLEL_ROW_PIXEL_THRESHOLD,
         |row, line| {
+            let cy = (row / 2) * cw;
             for (x, dst) in line.chunks_exact_mut(3).enumerate() {
-                let chroma = (row / 2) * (w / 2) + x / 2;
-                let luma = (i32::from(y[row * w + x]) - 16) * 298 + 128;
-                let blue = i32::from(u[chroma]) - 128;
-                let red = i32::from(v[chroma]) - 128;
-                dst[0] = ((luma + red * 409) >> 8).clamp(0, 255) as u8;
-                dst[1] = ((luma - blue * 100 - red * 208) >> 8).clamp(0, 255) as u8;
-                dst[2] = ((luma + blue * 516) >> 8).clamp(0, 255) as u8;
+                let chroma = cy + x / 2;
+                let (rn, gn, bn) = yuv_sample_to_rgb_norm(
+                    f64::from(y[row * w + x]),
+                    f64::from(u[chroma]),
+                    f64::from(v[chroma]),
+                    255.0,
+                    255.0,
+                    1.0,
+                    1.0,
+                    128.0,
+                    color,
+                    r_v,
+                    g_u,
+                    g_v,
+                    b_u,
+                );
+                dst[0] = (rn.clamp(0.0, 1.0) * 255.0).round() as u8;
+                dst[1] = (gn.clamp(0.0, 1.0) * 255.0).round() as u8;
+                dst[2] = (bn.clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         },
     )?;
     Ok(rgb)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn yuv_u16_to_decoded_picture(
+    w: usize,
+    h: usize,
+    y: &[u16],
+    u: &[u16],
+    v: &[u16],
+    bit_depth: u8,
+    subsampling_x: bool,
+    subsampling_y: bool,
+    monochrome: bool,
+    color: ResolvedVideoColor,
+    budget: &BudgetGuard,
+) -> R<DecodedPicture> {
+    let pixels = w
+        .checked_mul(h)
+        .ok_or("Video picture dimensions overflow")?;
+    let sx = usize::from(subsampling_x);
+    let sy = usize::from(subsampling_y);
+    let cw = w.div_ceil(1 << sx);
+    let ch = h.div_ceil(1 << sy);
+    let chroma_len = cw.checked_mul(ch).ok_or("Video chroma dimensions overflow")?;
+    if w == 0
+        || h == 0
+        || y.len() < pixels
+        || (!monochrome && (u.len() < chroma_len || v.len() < chroma_len))
+    {
+        return Err("Invalid high-depth planar video picture".into());
+    }
+    let bd = bit_depth.clamp(8, 16);
+    let high_depth = bd > 8;
+    let rgb_len = pixels.checked_mul(3).ok_or("Video RGB size overflow")?;
+    let mut rgb24 = budget.alloc_zeroed(rgb_len, "video RGB picture")?;
+    let mut rgba16 = if high_depth {
+        let pbudget = budget.with_reserved(rgb24.capacity() as u64, "video RGB picture")?;
+        Some(alloc_precise_buffer(
+            pixels,
+            &pbudget,
+            "high-depth video RGBA16 picture",
+        )?)
+    } else {
+        None
+    };
+
+    let scale = f64::from(1u32 << (bd - 8));
+    let max_val = f64::from((1u32 << bd) - 1);
+    let mid_val = f64::from(1u32 << (bd - 1));
+    let (kr, kb) = color.kr_kb();
+    let kg = 1.0 - kr - kb;
+    let r_v = 2.0 * (1.0 - kr);
+    let b_u = 2.0 * (1.0 - kb);
+    let g_u = -2.0 * kb * (1.0 - kb) / kg;
+    let g_v = -2.0 * kr * (1.0 - kr) / kg;
+
+    if let Some(ref mut exact) = rgba16 {
+        rows_mut(
+            exact,
+            w,
+            pixels >= PARALLEL_ROW_PIXEL_THRESHOLD,
+            |row, dst_row| {
+                let cy = (row >> sy) * cw;
+                for (x, dst) in dst_row.iter_mut().enumerate() {
+                    let yv = f64::from(y[row * w + x]);
+                    let (uv, vv) = if monochrome {
+                        (mid_val, mid_val)
+                    } else {
+                        let c = cy + (x >> sx);
+                        (f64::from(u[c]), f64::from(v[c]))
+                    };
+                    let (rn, gn, bn) = yuv_sample_to_rgb_norm(
+                        yv, uv, vv, max_val, max_val, scale, scale, mid_val, color, r_v, g_u, g_v,
+                        b_u,
+                    );
+                    *dst = [
+                        (rn.clamp(0.0, 1.0) * 65535.0).round() as u16,
+                        (gn.clamp(0.0, 1.0) * 65535.0).round() as u16,
+                        (bn.clamp(0.0, 1.0) * 65535.0).round() as u16,
+                        u16::MAX,
+                    ];
+                }
+            },
+        )?;
+        rows_mut(
+            &mut rgb24,
+            w * 3,
+            pixels >= PARALLEL_ROW_PIXEL_THRESHOLD,
+            |row, line| {
+                let base = row * w;
+                for (x, dst) in line.chunks_exact_mut(3).enumerate() {
+                    let px = exact[base + x];
+                    dst[0] = scale_u16_to_u8(px[0]);
+                    dst[1] = scale_u16_to_u8(px[1]);
+                    dst[2] = scale_u16_to_u8(px[2]);
+                }
+            },
+        )?;
+    } else {
+        rows_mut(
+            &mut rgb24,
+            w * 3,
+            pixels >= PARALLEL_ROW_PIXEL_THRESHOLD,
+            |row, line| {
+                let cy = (row >> sy) * cw;
+                for (x, dst) in line.chunks_exact_mut(3).enumerate() {
+                    let yv = f64::from(y[row * w + x]);
+                    let (uv, vv) = if monochrome {
+                        (mid_val, mid_val)
+                    } else {
+                        let c = cy + (x >> sx);
+                        (f64::from(u[c]), f64::from(v[c]))
+                    };
+                    let (rn, gn, bn) = yuv_sample_to_rgb_norm(
+                        yv, uv, vv, max_val, max_val, scale, scale, mid_val, color, r_v, g_u, g_v,
+                        b_u,
+                    );
+                    dst[0] = (rn.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dst[1] = (gn.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dst[2] = (bn.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            },
+        )?;
+    }
+
+    Ok(DecodedPicture {
+        width: w,
+        height: h,
+        bit_depth: bd,
+        color,
+        rgb24,
+        rgba16,
+    })
+}
+
+fn video_output_picture(
+    output: &mut Option<LoadedInput>,
+    path: &Path,
+    pic: &DecodedPicture,
+    fps: (u32, u32),
+    time_ns: Option<u64>,
+    budget: &BudgetGuard,
+) -> R<()> {
+    if output.is_none() {
+        let mut created =
+            LoadedInput::video_with_precision(path, pic.width, pic.height, fps, pic.rgba16.is_some())?;
+        created.set_color_info(
+            pic.bit_depth,
+            pic.color.primaries,
+            pic.color.transfer,
+            Some(pic.color.matrix),
+            Some(pic.color.matrix_name().to_owned()),
+            Some(pic.color.full_range),
+        );
+        *output = Some(created);
+    }
+    let out = output.as_mut().ok_or("Missing video picture spool")?;
+    if (out.meta.width, out.meta.height) != (pic.width, pic.height) {
+        return Err("Picture dimensions change within the source".into());
+    }
+    match (&pic.rgba16, time_ns) {
+        (Some(exact), Some(ts)) => out.push_timed_picture_precise(&pic.rgb24, exact, ts, budget),
+        (Some(exact), None) => out.push_picture_precise(&pic.rgb24, exact, budget),
+        (None, Some(ts)) => out.push_timed_picture(&pic.rgb24, ts, budget),
+        (None, None) => out.push_picture(&pic.rgb24, budget),
+    }
 }
 
 struct MpegVideo {
@@ -61,6 +391,22 @@ impl MpegVideo {
 
     fn resident_bytes(&self) -> u64 {
         self.retained + self.reader.input_bytes() as u64
+    }
+
+    fn resolved_color(&self) -> Option<ResolvedVideoColor> {
+        self.geometry.map(|info| {
+            ResolvedVideoColor::resolve(
+                VideoColorSpec {
+                    primaries: info.color_primaries,
+                    transfer: info.transfer_characteristics,
+                    matrix: info.matrix_coefficients,
+                    full_range: Some(false),
+                },
+                VideoColorSpec::default(),
+                info.width,
+                info.height,
+            )
+        })
     }
 
     fn feed(
@@ -105,6 +451,17 @@ impl MpegVideo {
                 break;
             }
             let info = self.geometry.ok_or("MPEG picture has no sequence clock")?;
+            let color = ResolvedVideoColor::resolve(
+                VideoColorSpec {
+                    primaries: info.color_primaries,
+                    transfer: info.transfer_characteristics,
+                    matrix: info.matrix_coefficients,
+                    full_range: Some(false),
+                },
+                VideoColorSpec::default(),
+                info.width,
+                info.height,
+            );
             let output_bytes = pictures
                 .iter()
                 .map(|p| (p.y.capacity() + p.cb.capacity() + p.cr.capacity()) as u64)
@@ -114,7 +471,7 @@ impl MpegVideo {
                 "MPEG references and display pictures",
             )?;
             for p in pictures {
-                let rgb = video_rgb(p.width, p.height, &p.y, &p.cb, &p.cr, &live)?;
+                let rgb = video_rgb(p.width, p.height, &p.y, &p.cb, &p.cr, color, &live)?;
                 emit(
                     p.width,
                     p.height,
@@ -133,12 +490,29 @@ impl MpegVideo {
 const HEVC_PARAMETERS: u64 = 1024 * 1024;
 
 enum VideoDecoder {
-    Avc(AvcPictures),
-    Hevc(HevcPictures),
-    ProRes,
+    Avc {
+        dec: Box<AvcPictures>,
+        container_color: VideoColorSpec,
+    },
+    Hevc {
+        dec: Box<HevcPictures>,
+        container_color: VideoColorSpec,
+    },
+    ProRes {
+        container_color: VideoColorSpec,
+    },
+    Av1 {
+        dec: Box<crate::media_pipeline::av1::Av1Decoder>,
+        container_color: VideoColorSpec,
+    },
 }
 impl VideoDecoder {
-    fn new(hevc: bool, config: &[u8], budget: &BudgetGuard) -> R<Self> {
+    fn new(
+        hevc: bool,
+        config: &[u8],
+        container_color: VideoColorSpec,
+        budget: &BudgetGuard,
+    ) -> R<Self> {
         check_cancelled()?;
         let config_bytes = (config.len() as u64).saturating_mul(16);
         if hevc {
@@ -146,27 +520,50 @@ impl VideoDecoder {
                 HEVC_PARAMETERS.saturating_add(config_bytes),
                 "HEVC configuration",
             )?;
-            let mut reader = HevcPictures::new();
+            let mut reader = Box::new(HevcPictures::new());
             reader.configuration(config)?;
-            Ok(Self::Hevc(reader))
+            Ok(Self::Hevc {
+                dec: reader,
+                container_color,
+            })
         } else {
             budget.check(
                 AvcPictures::parameter_bytes().saturating_add(config_bytes),
                 "AVC configuration",
             )?;
-            Ok(Self::Avc(AvcPictures::from_avcc(config)?))
+            Ok(Self::Avc {
+                dec: Box::new(AvcPictures::from_avcc(config)?),
+                container_color,
+            })
         }
     }
 
-    fn prores() -> Self {
-        Self::ProRes
+    fn prores(container_color: VideoColorSpec) -> Self {
+        Self::ProRes { container_color }
+    }
+
+    fn av1(config: &[u8], container_color: VideoColorSpec, budget: &BudgetGuard) -> R<Self> {
+        check_cancelled()?;
+        budget.check(
+            64 * 1024 + (config.len() as u64).saturating_mul(8),
+            "AV1 configuration",
+        )?;
+        let mut dec = Box::new(crate::media_pipeline::av1::Av1Decoder::new());
+        if !config.is_empty() {
+            dec.load_av1c(config)?;
+        }
+        Ok(Self::Av1 {
+            dec,
+            container_color,
+        })
     }
 
     fn resident_bytes(&self) -> u64 {
         match self {
-            Self::Avc(d) => d.resident_bytes(),
-            Self::Hevc(d) => HEVC_PARAMETERS.saturating_add(d.picture_bytes()),
-            Self::ProRes => 0,
+            Self::Avc { dec, .. } => dec.resident_bytes(),
+            Self::Hevc { dec, .. } => HEVC_PARAMETERS.saturating_add(dec.picture_bytes()),
+            Self::ProRes { .. } => 0,
+            Self::Av1 { dec, .. } => dec.resident_bytes(),
         }
     }
 
@@ -174,16 +571,22 @@ impl VideoDecoder {
         &mut self,
         sample: &[u8],
         budget: &BudgetGuard,
-        mut emit: impl FnMut(usize, usize, &[u8], &BudgetGuard) -> R<()>,
+        mut emit: impl FnMut(&DecodedPicture, &BudgetGuard) -> R<()>,
     ) -> R<()> {
         check_cancelled()?;
         match self {
-            Self::Avc(dec) => {
+            Self::Avc {
+                dec,
+                container_color,
+            } => {
                 let (frame, _, _, _) =
                     dec.decode_admitted(sample, false, |n| budget.check(n, "AVC coded picture"))?;
-                avc_display(dec, &frame, budget, emit)
+                avc_display(dec, &frame, *container_color, budget, emit)
             }
-            Self::Hevc(dec) => {
+            Self::Hevc {
+                dec,
+                container_color,
+            } => {
                 let mut rest = sample;
                 let field = dec.length_size();
                 if !(1..=4).contains(&field) {
@@ -196,18 +599,92 @@ impl VideoDecoder {
                         .iter()
                         .fold(0usize, |n, b| (n << 8) | usize::from(*b));
                     let nal = rest.get(field..field + size).ok_or("Truncated HEVC NAL")?;
-                    hevc_nal(dec, nal, budget, &mut emit)?;
+                    hevc_nal(dec, nal, *container_color, budget, &mut emit)?;
                     rest = &rest[field + size..];
                 }
                 Ok(())
             }
-            Self::ProRes => {
-                let decoded = crate::media_pipeline::prores::decode_frame_rgb24(sample)?;
-                let live = budget.with_reserved(
-                    decoded.rgb24.capacity() as u64,
-                    "ProRes decoded RGB picture",
+            Self::ProRes { container_color } => {
+                let hdr = crate::media_pipeline::prores::inspect_prores_header(sample)?;
+                let work_bytes = crate::media_pipeline::prores::prores_decode_working_bytes(&hdr)?;
+                budget.check(work_bytes, "ProRes frame decode")?;
+                let decoded = crate::media_pipeline::prores::decode_frame_rgba16_with_color(
+                    sample,
+                    container_color.matrix,
                 )?;
-                emit(decoded.width, decoded.height, &decoded.rgb24, &live)
+                let color = ResolvedVideoColor {
+                    primaries: container_color.primaries.or_else(|| {
+                        (hdr.color.primaries != 0 && hdr.color.primaries != 2)
+                            .then_some(hdr.color.primaries)
+                    }),
+                    transfer: container_color.transfer.or_else(|| {
+                        (hdr.color.transfer != 0 && hdr.color.transfer != 2)
+                            .then_some(hdr.color.transfer)
+                    }),
+                    matrix: decoded.resolved_matrix,
+                    full_range: false,
+                };
+                let pic = DecodedPicture {
+                    width: decoded.width,
+                    height: decoded.height,
+                    bit_depth: if hdr.chroma_format == 3 { 12 } else { 10 },
+                    color,
+                    rgb24: decoded.rgb24,
+                    rgba16: Some(decoded.rgba16),
+                };
+                let live_bytes = pic.rgb24.capacity()
+                    + pic.rgba16.as_ref().map_or(0, |v| v.capacity() * 8);
+                let live = budget.with_reserved(
+                    live_bytes as u64,
+                    "ProRes decoded high-depth picture",
+                )?;
+                emit(&pic, &live)
+            }
+            Self::Av1 {
+                dec,
+                container_color,
+            } => {
+                let container = *container_color;
+                dec.decode_temporal_unit(
+                    sample,
+                    |bytes| budget.check(bytes, "AV1 frame decode"),
+                    |frame| {
+                        let color = ResolvedVideoColor::resolve(
+                            VideoColorSpec {
+                                primaries: frame.color_primaries,
+                                transfer: frame.transfer_characteristics,
+                                matrix: frame.matrix_coefficients,
+                                full_range: Some(frame.full_range),
+                            },
+                            container,
+                            frame.width,
+                            frame.height,
+                        );
+                        let frame_bytes =
+                            ((frame.y.capacity() + frame.u.capacity() + frame.v.capacity()) * 2)
+                                as u64;
+                        let conv_budget =
+                            budget.with_reserved(frame_bytes, "AV1 decoded YUV planes")?;
+                        let pic = yuv_u16_to_decoded_picture(
+                            frame.width,
+                            frame.height,
+                            &frame.y,
+                            &frame.u,
+                            &frame.v,
+                            frame.bit_depth,
+                            frame.subsampling_x,
+                            frame.subsampling_y,
+                            frame.monochrome,
+                            color,
+                            &conv_budget,
+                        )?;
+                        let pic_bytes = pic.rgb24.capacity()
+                            + pic.rgba16.as_ref().map_or(0, |v| v.capacity() * 8);
+                        let live = conv_budget
+                            .with_reserved(pic_bytes as u64, "AV1 decoded RGB picture")?;
+                        emit(&pic, &live)
+                    },
+                )
             }
         }
     }
@@ -215,25 +692,88 @@ impl VideoDecoder {
     fn flush(
         &mut self,
         budget: &BudgetGuard,
-        mut emit: impl FnMut(usize, usize, &[u8], &BudgetGuard) -> R<()>,
+        mut emit: impl FnMut(&DecodedPicture, &BudgetGuard) -> R<()>,
     ) -> R<()> {
         check_cancelled()?;
-        if let Self::Hevc(reader) = self {
+        if let Self::Hevc {
+            dec: reader,
+            container_color,
+        } = self
+        {
+            let container = *container_color;
             let live = budget.with_reserved(
                 HEVC_PARAMETERS.saturating_add(reader.picture_bytes()),
                 "HEVC display queue",
             )?;
-            reader.finish(|w, h, rgb| emit(w, h, rgb, &live))?;
+            reader.finish_decoded(|frame| hevc_frame_emit(frame, container, &live, &mut emit))?;
         }
         Ok(())
     }
 }
 
+fn hevc_frame_emit(
+    frame: crate::legacy_footage::hevc::dec::DecodedHevcFrame,
+    container_color: VideoColorSpec,
+    budget: &BudgetGuard,
+    emit: &mut impl FnMut(&DecodedPicture, &BudgetGuard) -> R<()>,
+) -> R<()> {
+    let color = ResolvedVideoColor::resolve(
+        VideoColorSpec {
+            primaries: frame.color_primaries,
+            transfer: frame.transfer_characteristics,
+            matrix: frame.matrix_coefficients,
+            full_range: Some(frame.full_range),
+        },
+        container_color,
+        frame.width,
+        frame.height,
+    );
+    let pic = if let (Some(y16), Some(u16p), Some(v16p)) =
+        (frame.y16.as_deref(), frame.u16.as_deref(), frame.v16.as_deref())
+    {
+        yuv_u16_to_decoded_picture(
+            frame.width,
+            frame.height,
+            y16,
+            u16p,
+            v16p,
+            frame.bit_depth_luma,
+            true,
+            true,
+            false,
+            color,
+            budget,
+        )?
+    } else {
+        let rgb24 = video_rgb(
+            frame.width,
+            frame.height,
+            &frame.y,
+            &frame.u,
+            &frame.v,
+            color,
+            budget,
+        )?;
+        DecodedPicture {
+            width: frame.width,
+            height: frame.height,
+            bit_depth: 8,
+            color,
+            rgb24,
+            rgba16: None,
+        }
+    };
+    let pic_bytes = pic.rgb24.capacity() + pic.rgba16.as_ref().map_or(0, |v| v.capacity() * 8);
+    let live = budget.with_reserved(pic_bytes as u64, "HEVC RGB picture")?;
+    emit(&pic, &live)
+}
+
 fn hevc_nal(
     dec: &mut HevcPictures,
     nal: &[u8],
+    container_color: VideoColorSpec,
     budget: &BudgetGuard,
-    mut emit: impl FnMut(usize, usize, &[u8], &BudgetGuard) -> R<()>,
+    emit: &mut impl FnMut(&DecodedPicture, &BudgetGuard) -> R<()>,
 ) -> R<()> {
     check_cancelled()?;
     // The unescaped slice and its byte-position map coexist with the NAL.
@@ -244,34 +784,52 @@ fn hevc_nal(
             .saturating_add(bytes),
         "HEVC coded picture",
     )?;
-    dec.nal(nal, |w, h, rgb| emit(w, h, rgb, &live))
+    dec.nal_decoded(nal, |frame| hevc_frame_emit(frame, container_color, &live, emit))
 }
 
 fn avc_display(
     dec: &AvcPictures,
     frame: &crate::media_pipeline::h264::DecodedYuvFrame,
+    container_color: VideoColorSpec,
     budget: &BudgetGuard,
-    mut emit: impl FnMut(usize, usize, &[u8], &BudgetGuard) -> R<()>,
+    mut emit: impl FnMut(&DecodedPicture, &BudgetGuard) -> R<()>,
 ) -> R<()> {
     let planes = frame.y.capacity() + frame.u.capacity() + frame.v.capacity();
     let live = budget.with_reserved(
         dec.resident_bytes().saturating_add(planes as u64),
         "AVC reference pictures",
     )?;
-    let rgb = video_rgb(
+    let (p, t, m, fr) = dec.active_color();
+    let color = ResolvedVideoColor::resolve(
+        VideoColorSpec {
+            primaries: p,
+            transfer: t,
+            matrix: m,
+            full_range: Some(fr),
+        },
+        container_color,
+        frame.width,
+        frame.height,
+    );
+    let rgb24 = video_rgb(
         frame.width,
         frame.height,
         &frame.y,
         &frame.u,
         &frame.v,
+        color,
         &live,
     )?;
-    emit(
-        frame.width,
-        frame.height,
-        &rgb,
-        &live.with_reserved(rgb.capacity() as u64, "AVC RGB picture")?,
-    )
+    let rgb_cap = rgb24.capacity() as u64;
+    let pic = DecodedPicture {
+        width: frame.width,
+        height: frame.height,
+        bit_depth: 8,
+        color,
+        rgb24,
+        rgba16: None,
+    };
+    emit(&pic, &live.with_reserved(rgb_cap, "AVC RGB picture")?)
 }
 
 fn video_output<'a>(
@@ -360,6 +918,9 @@ fn load_video(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
     if head.starts_with(b"RIFF") && &head[8..12] == b"AVI " {
         return load_avi_video(path, &mut file, len, budget);
     }
+    if n >= 12 && &head[..4] == b"DKIF" && &head[8..12] == b"AV01" {
+        return load_ivf_video(path, &mut file, len, budget);
+    }
     if let Some(kind) = crate::media_pipeline::legacy::detect(&head[..n]) {
         if kind == Legacy::Flv {
             return load_flash_video(path, &mut file, len, budget);
@@ -382,6 +943,12 @@ fn load_video(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
         return load_program_video(path, budget);
     }
     if !head[..n].windows(4).any(|w| w == [0, 0, 1, 0xb3]) {
+        if path.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("av1") || ext.eq_ignore_ascii_case("obu")
+        }) || looks_like_av1_obu(&head[..n])
+        {
+            return load_elementary_av1(path, &mut file, len, budget);
+        }
         // Some movie writers put a private or padding box before ftyp.
         // Keep the same extension-assisted lookup as the footage reader,
         // using the budgeted box reader to validate the file.
@@ -416,7 +983,158 @@ fn load_video(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
             },
         )?;
     }
+    if let (Some(ref mut out), Some(color)) = (&mut output, decoder.resolved_color()) {
+        out.set_color_info(
+            8,
+            color.primaries,
+            color.transfer,
+            Some(color.matrix),
+            Some(color.matrix_name().to_owned()),
+            Some(color.full_range),
+        );
+    }
     output.ok_or_else(|| "No decodable MPEG pictures".into())
+}
+
+fn looks_like_av1_obu(head: &[u8]) -> bool {
+    if head.len() < 4 || head[0] & 0x80 != 0 {
+        return false;
+    }
+    let mut pos = 0usize;
+    // Allow optional leading OBU_TEMPORAL_DELIMITER
+    if head[0] == 0x12 && head.get(1) == Some(&0x00) {
+        pos = 2;
+    }
+    let Some(&b) = head.get(pos) else {
+        return false;
+    };
+    if b & 0x80 != 0 || ((b >> 3) & 0x0F) != crate::media_pipeline::av1::OBU_SEQUENCE_HEADER {
+        return false;
+    }
+    let has_ext = (b & 0x04) != 0;
+    let has_sz = (b & 0x02) != 0;
+    let mut p = pos + 1 + usize::from(has_ext);
+    if !has_sz || p >= head.len() {
+        return false;
+    }
+    let Ok((sz, used)) = crate::media_pipeline::av1::read_leb128(&head[p..]) else {
+        return false;
+    };
+    p += used;
+    let Some(payload) = head.get(p..p.saturating_add(sz as usize)) else {
+        return false;
+    };
+    crate::media_pipeline::av1::parse_sequence_header_payload(payload).is_ok()
+}
+
+fn load_ivf_video(
+    path: &Path,
+    file: &mut VideoFile,
+    len: u64,
+    budget: &BudgetGuard,
+) -> R<LoadedInput> {
+    let header_bytes = video_bytes(file, 0, len.min(64), budget)?;
+    let hdr = crate::media_pipeline::av1::parse_ivf_header(&header_bytes)?;
+    let fps = (hdr.timebase_den.max(1), hdr.timebase_num.max(1));
+    let mut decoder = VideoDecoder::av1(&[], VideoColorSpec::default(), budget)?;
+    let mut clock = VideoClock::default();
+    let mut output = None;
+    let mut pos = hdr.header_size as u64;
+    let mut frame_hdr = [0u8; 12];
+    while pos + 12 <= len {
+        check_cancelled()?;
+        video_read_at(file, pos, &mut frame_hdr)?;
+        let size = u64::from(u32::from_le_bytes(frame_hdr[0..4].try_into().unwrap()));
+        let pts = u64::from_le_bytes(frame_hdr[4..12].try_into().unwrap());
+        pos += 12;
+        let next = pos
+            .checked_add(size)
+            .filter(|&end| end <= len)
+            .ok_or("Truncated IVF AV1 frame")?;
+        let live_base = budget.with_reserved(
+            clock.bytes().saturating_add(decoder.resident_bytes()),
+            "IVF AV1 decoder and clock",
+        )?;
+        let packet = video_bytes(file, pos, size, &live_base)?;
+        pos = next;
+        let pts_ns = i128::from(pts)
+            .checked_mul(i128::from(fps.1))
+            .and_then(|v| v.checked_mul(1_000_000_000))
+            .ok_or("IVF presentation timestamp overflow")?
+            / i128::from(fps.0);
+        let push_budget = live_base.with_reserved(packet.capacity() as u64, "IVF AV1 packet")?;
+        decoder.push(&packet, &push_budget, |pic, b| {
+            if pic.width != hdr.width || pic.height != hdr.height {
+                return Err("IVF AV1 picture dimensions differ from file header".into());
+            }
+            clock.stamp(pts_ns, b)?;
+            video_output_picture(&mut output, path, pic, fps, None, b)
+        })?;
+    }
+    drop(decoder);
+    let out = output.ok_or("IVF file contains no decodable AV1 pictures")?;
+    if clock.0.len() == out.meta.frames && clock.0.len() > 1 {
+        clock.finish(out, true, budget)
+    } else {
+        Ok(out)
+    }
+}
+
+fn load_elementary_av1(
+    path: &Path,
+    file: &mut VideoFile,
+    len: u64,
+    budget: &BudgetGuard,
+) -> R<LoadedInput> {
+    let data = video_bytes(file, 0, len, budget)?;
+    let live = budget.with_reserved(data.capacity() as u64, "elementary AV1 stream")?;
+    let fps = crate::media_pipeline::av1::iter_obus(&data)?
+        .into_iter()
+        .find(|obu| obu.obu_type == crate::media_pipeline::av1::OBU_SEQUENCE_HEADER)
+        .and_then(|obu| crate::media_pipeline::av1::parse_sequence_header_payload(obu.payload).ok())
+        .and_then(|seq| seq.frame_rate)
+        .unwrap_or(STILL_VIDEO_FPS);
+    let mut decoder = crate::media_pipeline::av1::Av1Decoder::new();
+    let mut output = None;
+    decoder.decode_temporal_unit(
+        &data,
+        |bytes| live.check(bytes, "elementary AV1 decode"),
+        |frame| {
+            let color = ResolvedVideoColor::resolve(
+                VideoColorSpec {
+                    primaries: frame.color_primaries,
+                    transfer: frame.transfer_characteristics,
+                    matrix: frame.matrix_coefficients,
+                    full_range: Some(frame.full_range),
+                },
+                VideoColorSpec::default(),
+                frame.width,
+                frame.height,
+            );
+            let frame_bytes =
+                ((frame.y.capacity() + frame.u.capacity() + frame.v.capacity()) * 2) as u64;
+            let conv_budget = live.with_reserved(frame_bytes, "elementary AV1 YUV planes")?;
+            let pic = yuv_u16_to_decoded_picture(
+                frame.width,
+                frame.height,
+                &frame.y,
+                &frame.u,
+                &frame.v,
+                frame.bit_depth,
+                frame.subsampling_x,
+                frame.subsampling_y,
+                frame.monochrome,
+                color,
+                &conv_budget,
+            )?;
+            let pic_bytes =
+                pic.rgb24.capacity() + pic.rgba16.as_ref().map_or(0, |v| v.capacity() * 8);
+            let push_budget =
+                conv_budget.with_reserved(pic_bytes as u64, "elementary AV1 RGB picture")?;
+            video_output_picture(&mut output, path, &pic, fps, None, &push_budget)
+        },
+    )?;
+    output.ok_or_else(|| "No decodable AV1 pictures in elementary stream".into())
 }
 
 fn load_program_video(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
@@ -576,6 +1294,7 @@ fn load_flash_video(
                 decoder = Some(VideoDecoder::new(
                     false,
                     &bytes[5..],
+                    VideoColorSpec::default(),
                     &live.with_reserved(clock.bytes(), "FLV clock")?,
                 )?);
             }
@@ -601,9 +1320,7 @@ fn load_flash_video(
                 decoder.push(
                     &bytes[5..],
                     &live.with_reserved(clock.bytes(), "FLV clock")?,
-                    |w, h, rgb, b| {
-                        video_output(&mut output, path, w, h, STILL_VIDEO_FPS)?.push_picture(rgb, b)
-                    },
+                    |pic, b| video_output_picture(&mut output, path, pic, STILL_VIDEO_FPS, None, b),
                 )?;
             }
             2 => {}
@@ -767,19 +1484,26 @@ fn load_matroska_video(
         return Err("Matroska timestamp scale is zero".into());
     }
     let hevc = track.codec == "V_MPEGH/ISO/HEVC";
+    let av1 = track.codec == "V_AV1";
+    let container_color = VideoColorSpec {
+        primaries: track.color_primaries,
+        transfer: track.transfer_characteristics,
+        matrix: track.matrix_coefficients,
+        full_range: track.color_range.map(|r| r == 2),
+    };
     let base = budget.with_reserved(track_bytes, "Matroska video track")?;
     let mut decoder = match track.codec.as_str() {
-        "V_MPEG4/ISO/AVC" => VideoDecoder::new(false, &track.private, &base)?,
-        "V_MPEGH/ISO/HEVC" => VideoDecoder::new(true, &track.private, &base)?,
+        "V_MPEG4/ISO/AVC" => VideoDecoder::new(false, &track.private, container_color, &base)?,
+        "V_MPEGH/ISO/HEVC" => VideoDecoder::new(true, &track.private, container_color, &base)?,
+        "V_AV1" => VideoDecoder::av1(&track.private, container_color, &base)?,
         "V_QUICKTIME"
             if track
                 .private
                 .get(4..8)
                 .and_then(|s| <[u8; 4]>::try_from(s).ok())
-                .and_then(|tag| crate::media_pipeline::prores::ProResProfile::from_fourcc(&tag))
-                .is_some() =>
+                .is_some_and(|tag| crate::media_pipeline::prores::ProResProfile::is_prores_fourcc(&tag)) =>
         {
-            VideoDecoder::prores()
+            VideoDecoder::prores(container_color)
         }
         _ => return Err(format!("Unsupported Matroska video codec {}", track.codec)),
     };
@@ -790,7 +1514,6 @@ fn load_matroska_video(
     } else {
         video_rate(2, track.default_duration)?
     };
-    let is_prores = matches!(decoder, VideoDecoder::ProRes);
     video_elements(file, root, |file, seg| {
         if seg.id != 0x18538067 {
             return Ok(());
@@ -879,37 +1602,11 @@ fn load_matroska_video(
                             .ok_or("Matroska timestamp overflow")?,
                         &live.with_reserved(decoder.resident_bytes(), "Matroska decoder")?,
                     )?;
-                    if is_prores {
-                        let decoded = crate::media_pipeline::prores::decode_frame_rgba16(part)?;
-                        let live_dec = live.with_reserved(
-                            clock.bytes().saturating_add(
-                                (decoded.rgb24.capacity() + decoded.rgba16.capacity() * 8) as u64,
-                            ),
-                            "Matroska ProRes high-depth picture",
-                        )?;
-                        let target = match &mut output {
-                            Some(existing) => existing,
-                            None => {
-                                output = Some(LoadedInput::video_precise(
-                                    path,
-                                    decoded.width,
-                                    decoded.height,
-                                    nominal,
-                                )?);
-                                output.as_mut().unwrap()
-                            }
-                        };
-                        target.push_picture_precise(&decoded.rgb24, &decoded.rgba16, &live_dec)?;
-                    } else {
-                        decoder.push(
-                            part,
-                            &live.with_reserved(clock.bytes(), "Matroska clock")?,
-                            |w, h, rgb, b| {
-                                video_output(&mut output, path, w, h, nominal)?
-                                    .push_picture(rgb, b)
-                            },
-                        )?;
-                    }
+                    decoder.push(
+                        part,
+                        &live.with_reserved(clock.bytes(), "Matroska clock")?,
+                        |pic, b| video_output_picture(&mut output, path, pic, nominal, None, b),
+                    )?;
                 }
                 Ok(())
             })
@@ -917,10 +1614,10 @@ fn load_matroska_video(
     })?;
     decoder.flush(
         &base.with_reserved(clock.bytes(), "Matroska clock")?,
-        |w, h, rgb, b| video_output(&mut output, path, w, h, nominal)?.push_picture(rgb, b),
+        |pic, b| video_output_picture(&mut output, path, pic, nominal, None, b),
     )?;
     drop(decoder);
-    clock.finish(output.ok_or("No Matroska pictures")?, hevc, &base)
+    clock.finish(output.ok_or("No Matroska pictures")?, hevc || av1, &base)
 }
 
 // Retain a single incomplete Annex B NAL. A start code may itself cross a
@@ -1020,9 +1717,9 @@ fn load_elementary_hevc(path: &Path, file: &mut VideoFile, budget: &BudgetGuard)
             budget,
             |nal, _, live| {
                 let fps = reader.frame_rate();
-                hevc_nal(&mut reader, nal, live, |w, h, rgb, b| {
+                hevc_nal(&mut reader, nal, VideoColorSpec::default(), live, &mut |pic, b| {
                     let fps = fps.ok_or("HEVC sequence has no VUI timing")?;
-                    video_output(&mut output, path, w, h, fps)?.push_picture(rgb, b)
+                    video_output_picture(&mut output, path, pic, fps, None, b)
                 })
             },
         )?;
@@ -1038,8 +1735,11 @@ fn load_elementary_hevc(path: &Path, file: &mut VideoFile, budget: &BudgetGuard)
         HEVC_PARAMETERS.saturating_add(reader.picture_bytes()),
         "HEVC display queue",
     )?;
-    reader
-        .finish(|w, h, rgb| video_output(&mut output, path, w, h, fps)?.push_picture(rgb, &live))?;
+    reader.finish_decoded(|frame| {
+        hevc_frame_emit(frame, VideoColorSpec::default(), &live, &mut |pic, b| {
+            video_output_picture(&mut output, path, pic, fps, None, b)
+        })
+    })?;
     output.ok_or_else(|| "No HEVC pictures".into())
 }
 
@@ -1190,8 +1890,8 @@ impl AvcAccess {
             self.clock.bytes() + self.poc_order.bytes(),
             "AVC presentation index",
         )?;
-        avc_display(dec, &frame, &live, |w, h, rgb, b| {
-            video_output(&mut self.output, path, w, h, STILL_VIDEO_FPS)?.push_picture(rgb, b)
+        avc_display(dec, &frame, VideoColorSpec::default(), &live, |pic, b| {
+            video_output_picture(&mut self.output, path, pic, STILL_VIDEO_FPS, None, b)
         })
     }
 }

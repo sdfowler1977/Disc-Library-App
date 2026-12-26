@@ -217,16 +217,33 @@ struct BudgetGuard {
     mode: ResourceMode,
     ceiling_bytes: u64,
     reserved_bytes: u64,
+    disk_ceiling_bytes: u64,
+    reserved_disk_bytes: u64,
+}
+
+fn default_disk_ceiling(mode: ResourceMode, ram_ceiling: u64) -> u64 {
+    if mode.is_yolo() || ram_ceiling == UNBOUNDED_CEILING {
+        return UNBOUNDED_CEILING;
+    }
+    let multiplier = match mode {
+        ResourceMode::Standard => 4u64,
+        ResourceMode::Performance => 8u64,
+        ResourceMode::Yolo => return UNBOUNDED_CEILING,
+    };
+    ram_ceiling.saturating_mul(multiplier)
 }
 
 impl BudgetGuard {
     #[cfg(test)]
     fn active() -> Self {
         let shared = crate::memory_budget::shared_policy();
+        let ceiling_bytes = shared.system_ceiling();
         Self {
             mode: shared.mode,
-            ceiling_bytes: shared.system_ceiling(),
+            ceiling_bytes,
             reserved_bytes: 0,
+            disk_ceiling_bytes: default_disk_ceiling(shared.mode, ceiling_bytes),
+            reserved_disk_bytes: 0,
         }
     }
 
@@ -236,10 +253,13 @@ impl BudgetGuard {
             MemoryPolicy::Performance => ResourceMode::Performance,
             MemoryPolicy::Yolo => ResourceMode::Yolo,
         };
+        let ceiling_bytes = topology.memory.resident_ceiling_bytes;
         Self {
             mode,
-            ceiling_bytes: topology.memory.resident_ceiling_bytes,
+            ceiling_bytes,
             reserved_bytes: 0,
+            disk_ceiling_bytes: default_disk_ceiling(mode, ceiling_bytes),
+            reserved_disk_bytes: 0,
         }
     }
 
@@ -249,7 +269,15 @@ impl BudgetGuard {
             mode,
             ceiling_bytes,
             reserved_bytes: 0,
+            disk_ceiling_bytes: default_disk_ceiling(mode, ceiling_bytes),
+            reserved_disk_bytes: 0,
         }
+    }
+
+    #[cfg(test)]
+    fn with_disk_ceiling(mut self, disk_ceiling_bytes: u64) -> Self {
+        self.disk_ceiling_bytes = disk_ceiling_bytes;
+        self
     }
 
     fn with_reserved(&self, additional_bytes: u64, context: &str) -> R<Self> {
@@ -258,6 +286,19 @@ impl BudgetGuard {
             mode: self.mode,
             ceiling_bytes: self.ceiling_bytes,
             reserved_bytes: self.reserved_bytes.saturating_add(additional_bytes),
+            disk_ceiling_bytes: self.disk_ceiling_bytes,
+            reserved_disk_bytes: self.reserved_disk_bytes,
+        })
+    }
+
+    fn with_reserved_disk(&self, additional_disk_bytes: u64, context: &str) -> R<Self> {
+        self.check_disk(additional_disk_bytes, context)?;
+        Ok(Self {
+            mode: self.mode,
+            ceiling_bytes: self.ceiling_bytes,
+            reserved_bytes: self.reserved_bytes,
+            disk_ceiling_bytes: self.disk_ceiling_bytes,
+            reserved_disk_bytes: self.reserved_disk_bytes.saturating_add(additional_disk_bytes),
         })
     }
 
@@ -271,6 +312,21 @@ impl BudgetGuard {
                 "ab_compare {context} requires {total_bytes} bytes, exceeding active {} memory budget ceiling of {} bytes",
                 self.mode.label(),
                 self.ceiling_bytes
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_disk(&self, required_disk_bytes: u64, context: &str) -> R<()> {
+        if self.mode.is_yolo() || self.disk_ceiling_bytes == UNBOUNDED_CEILING {
+            return Ok(());
+        }
+        let total_bytes = self.reserved_disk_bytes.saturating_add(required_disk_bytes);
+        if total_bytes > self.disk_ceiling_bytes {
+            return Err(format!(
+                "ab_compare {context} requires {total_bytes} bytes on disk, exceeding active {} disk staging budget ceiling of {} bytes",
+                self.mode.label(),
+                self.disk_ceiling_bytes
             ));
         }
         Ok(())
@@ -373,11 +429,22 @@ include!("comparison/inspection.rs");
 include!("comparison/export.rs");
 include!("comparison/video.rs");
 /// Compute the exact serialized byte size of a still output image.
-fn still_encode_bytes(format: &OutputFormat, width: usize, height: usize) -> R<u64> {
+fn still_encode_bytes_for(
+    format: &OutputFormat,
+    width: usize,
+    height: usize,
+    high_depth: bool,
+    include_alpha: bool,
+) -> R<u64> {
     match format {
         OutputFormat::Png => {
+            let bytes_per_pixel = if high_depth {
+                if include_alpha { 8 } else { 6 }
+            } else {
+                3
+            };
             let row_bytes = width
-                .checked_mul(3)
+                .checked_mul(bytes_per_pixel)
                 .and_then(|n| n.checked_add(1))
                 .ok_or_else(|| "PNG output row stride overflows".to_string())?;
             let raw_len = height
@@ -423,6 +490,155 @@ fn still_encode_bytes(format: &OutputFormat, width: usize, height: usize) -> R<u
     }
 }
 
+#[cfg(test)]
+fn still_encode_bytes(format: &OutputFormat, width: usize, height: usize) -> R<u64> {
+    still_encode_bytes_for(format, width, height, false, false)
+}
+
+/// Write top-down 16-bit RGB48 or RGBA64 directly into a single budget-checked
+/// PNG buffer without 8-bit quantization.
+fn encode_png16_with_budget(
+    width: usize,
+    height: usize,
+    rgba16: &[[u16; 4]],
+    include_alpha: bool,
+    budget: &BudgetGuard,
+) -> R<Vec<u8>> {
+    let w32 = u32::try_from(width).map_err(|_| "PNG output width overflows u32".to_string())?;
+    let h32 = u32::try_from(height).map_err(|_| "PNG output height overflows u32".to_string())?;
+    let expected_px = width
+        .checked_mul(height)
+        .ok_or_else(|| "PNG output pixel count overflows".to_string())?;
+    if rgba16.len() != expected_px {
+        return Err("PNG 16-bit output buffer length mismatch".into());
+    }
+    let total_len =
+        still_encode_bytes_for(&OutputFormat::Png, width, height, true, include_alpha)? as usize;
+    let channels = if include_alpha { 4usize } else { 3usize };
+    let row_bytes = width * channels * 2;
+    let raw_len = height * (row_bytes + 1);
+    let num_blocks = if raw_len == 0 {
+        1
+    } else {
+        raw_len.div_ceil(65_535)
+    };
+    let idat_len = 2 + raw_len + num_blocks * 5 + 4;
+
+    let mut out = budget.alloc_vec_u8(total_len, "PNG 16-bit output encode")?;
+    let mut row_buf = budget
+        .with_reserved(total_len as u64, "PNG 16-bit output encode")?
+        .alloc_zeroed(row_bytes, "PNG 16-bit row scratch")?;
+    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+
+    // IHDR: bit_depth = 16, color_type = 2 (RGB) or 6 (RGBA)
+    out.extend_from_slice(&13u32.to_be_bytes());
+    let ihdr_body_start = out.len();
+    out.extend_from_slice(b"IHDR");
+    out.extend_from_slice(&w32.to_be_bytes());
+    out.extend_from_slice(&h32.to_be_bytes());
+    out.extend_from_slice(&[16, if include_alpha { 6 } else { 2 }, 0, 0, 0]);
+    let ihdr_crc = crc32(&out[ihdr_body_start..]);
+    out.extend_from_slice(&ihdr_crc.to_be_bytes());
+
+    // IDAT
+    out.extend_from_slice(&(idat_len as u32).to_be_bytes());
+    let idat_body_start = out.len();
+    out.extend_from_slice(b"IDAT");
+    out.extend_from_slice(&[0x78, 0x01]);
+
+    const MAX_BLOCK: usize = 65_535;
+    let mut remaining = raw_len;
+    let mut block_left = 0usize;
+    let mut adler_a = 1u32;
+    let mut adler_b = 0u32;
+    let mut adler_run = 0usize;
+
+    let push_slice = |out: &mut Vec<u8>,
+                      mut slice: &[u8],
+                      remaining: &mut usize,
+                      block_left: &mut usize,
+                      adler_a: &mut u32,
+                      adler_b: &mut u32,
+                      adler_run: &mut usize| {
+        while !slice.is_empty() {
+            if *block_left == 0 {
+                let take = (*remaining).min(MAX_BLOCK);
+                let is_final = take == *remaining;
+                out.push(if is_final { 1 } else { 0 });
+                let len16 = take as u16;
+                out.extend_from_slice(&len16.to_le_bytes());
+                out.extend_from_slice(&(!len16).to_le_bytes());
+                *block_left = take;
+            }
+            let take = slice.len().min(*block_left);
+            let part = &slice[..take];
+            out.extend_from_slice(part);
+            for &byte in part {
+                *adler_a += byte as u32;
+                *adler_b += *adler_a;
+                *adler_run += 1;
+                if *adler_run == 5552 {
+                    *adler_a %= 65521;
+                    *adler_b %= 65521;
+                    *adler_run = 0;
+                }
+            }
+            slice = &slice[take..];
+            *remaining -= take;
+            *block_left -= take;
+        }
+    };
+
+    if raw_len == 0 {
+        out.extend_from_slice(&[1, 0, 0, 0xFF, 0xFF]);
+    } else {
+        for y in 0..height {
+            check_cancelled()?;
+            push_slice(
+                &mut out,
+                &[0u8],
+                &mut remaining,
+                &mut block_left,
+                &mut adler_a,
+                &mut adler_b,
+                &mut adler_run,
+            );
+            let row_px = &rgba16[y * width..(y + 1) * width];
+            for (x, px) in row_px.iter().enumerate() {
+                let off = x * channels * 2;
+                row_buf[off..off + 2].copy_from_slice(&px[0].to_be_bytes());
+                row_buf[off + 2..off + 4].copy_from_slice(&px[1].to_be_bytes());
+                row_buf[off + 4..off + 6].copy_from_slice(&px[2].to_be_bytes());
+                if include_alpha {
+                    row_buf[off + 6..off + 8].copy_from_slice(&px[3].to_be_bytes());
+                }
+            }
+            push_slice(
+                &mut out,
+                &row_buf,
+                &mut remaining,
+                &mut block_left,
+                &mut adler_a,
+                &mut adler_b,
+                &mut adler_run,
+            );
+        }
+    }
+    adler_a %= 65521;
+    adler_b %= 65521;
+    let checksum = (adler_b << 16) | adler_a;
+    out.extend_from_slice(&checksum.to_be_bytes());
+    let idat_crc = crc32(&out[idat_body_start..]);
+    out.extend_from_slice(&idat_crc.to_be_bytes());
+
+    // IEND
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(b"IEND");
+    out.extend_from_slice(&crc32(b"IEND").to_be_bytes());
+    debug_assert_eq!(out.len(), total_len);
+    Ok(out)
+}
+
 /// Write top-down 24-bit RGB directly into a single budget-checked PNG buffer
 /// with stored RFC 1951 deflate blocks, Adler-32, and chunk CRC-32 checksums.
 fn encode_png_with_budget(
@@ -440,7 +656,7 @@ fn encode_png_with_budget(
     if rgb.len() != expected_rgb {
         return Err("PNG output RGB buffer length mismatch".into());
     }
-    let total_len = still_encode_bytes(&OutputFormat::Png, width, height)? as usize;
+    let total_len = still_encode_bytes_for(&OutputFormat::Png, width, height, false, false)? as usize;
     let row_rgb_len = width * 3;
     let raw_len = height * (row_rgb_len + 1);
     let num_blocks = if raw_len == 0 {
@@ -563,7 +779,7 @@ fn encode_bmp_with_budget(
 ) -> R<Vec<u8>> {
     let w32 = i32::try_from(width).map_err(|_| "BMP output width overflows i32".to_string())?;
     let h32 = i32::try_from(height).map_err(|_| "BMP output height overflows i32".to_string())?;
-    let total_size = still_encode_bytes(&OutputFormat::Bmp, width, height)? as usize;
+    let total_size = still_encode_bytes_for(&OutputFormat::Bmp, width, height, false, false)? as usize;
     let image_size = total_size - 54;
     let stride = if height == 0 { 0 } else { image_size / height };
     let mut out = budget.alloc_zeroed(total_size, "BMP output encode")?;
@@ -672,6 +888,12 @@ fn load_input(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
             frames: 1,
             fps: None,
             presentation_end_ns: None,
+            bit_depth: frame.bit_depth,
+            color_primaries: None,
+            transfer_characteristics: None,
+            matrix_coefficients: None,
+            color_matrix: None,
+            full_range: Some(true),
         };
         return Ok(LoadedInput {
             meta,
@@ -694,6 +916,12 @@ fn load_input(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
             frames: 1,
             fps: None,
             presentation_end_ns: None,
+            bit_depth: frame.bit_depth,
+            color_primaries: None,
+            transfer_characteristics: None,
+            matrix_coefficients: None,
+            color_matrix: None,
+            full_range: Some(true),
         };
         return Ok(LoadedInput {
             meta,
@@ -756,6 +984,7 @@ fn load_input(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
     let is_avi = head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"AVI ";
     let is_flv = head.len() >= 4 && &head[..4] == b"FLV\x01";
     let has_flv_sig = head.len() >= 3 && &head[..3] == b"FLV";
+    let is_ivf = head.len() >= 12 && &head[..4] == b"DKIF";
 
     if is_ts && !matches!(ext.as_deref(), Some("ts" | "m2ts" | "mts" | "m2t")) {
         return Err(format!(
@@ -792,6 +1021,12 @@ fn load_input(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
             path.display()
         ));
     }
+    if is_ivf && !matches!(ext.as_deref(), Some("ivf")) {
+        return Err(format!(
+            "{}: input carries IVF video data, which contradicts its file extension",
+            path.display()
+        ));
+    }
 
     match ext.as_deref() {
         Some("ts" | "m2ts" | "mts" | "m2t") if !is_ts => {
@@ -821,6 +1056,12 @@ fn load_input(path: &Path, budget: &BudgetGuard) -> R<LoadedInput> {
         Some("flv") if !is_flv => {
             return Err(format!(
                 "{}: file carries an .flv extension without FLV container headers",
+                path.display()
+            ));
+        }
+        Some("ivf") if !is_ivf => {
+            return Err(format!(
+                "{}: file carries an .ivf extension without IVF container headers",
                 path.display()
             ));
         }
@@ -877,6 +1118,9 @@ fn input_json(meta: &InputMeta) -> Value {
         "width": meta.width,
         "height": meta.height,
         "frames": meta.frames,
+        "bit_depth": meta.bit_depth,
+        "color_matrix": meta.color_matrix,
+        "full_range": meta.full_range,
         "fps": match meta.fps {
             Some((num, den)) => json!([num, den]),
             None => Value::Null,
@@ -1755,5 +1999,584 @@ mod tests {
             err.contains("FDICT") || err.contains("preset dictionary"),
             "{err}"
         );
+    }
+
+    fn test_mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn build_av1_mp4(
+        width: u16,
+        height: u16,
+        av1c: &[u8],
+        samples: &[Vec<u8>],
+        color_nclx: Option<(u16, u16, u16, bool)>,
+    ) -> Vec<u8> {
+        let mut ftyp_body = Vec::new();
+        ftyp_body.extend_from_slice(b"isom");
+        ftyp_body.extend_from_slice(&0x200u32.to_be_bytes());
+        ftyp_body.extend_from_slice(b"isomav01mp41");
+        let ftyp = test_mp4_box(b"ftyp", &ftyp_body);
+
+        let mut mdat_body = Vec::new();
+        let mut sizes = Vec::with_capacity(samples.len());
+        for s in samples {
+            sizes.push(s.len() as u32);
+            mdat_body.extend_from_slice(s);
+        }
+        let mdat = test_mp4_box(b"mdat", &mdat_body);
+
+        // Build av01 sample entry (78 bytes header + av1C + optional colr)
+        let mut entry = vec![0u8; 78];
+        entry[6..8].copy_from_slice(&1u16.to_be_bytes()); // data_ref_idx
+        entry[24..26].copy_from_slice(&width.to_be_bytes());
+        entry[26..28].copy_from_slice(&height.to_be_bytes());
+        entry[28..32].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+        entry[32..36].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+        entry[40..42].copy_from_slice(&1u16.to_be_bytes());
+        entry[74..76].copy_from_slice(&24u16.to_be_bytes());
+        entry[76..78].copy_from_slice(&0xFFFFu16.to_be_bytes());
+        entry.extend_from_slice(&test_mp4_box(b"av1C", av1c));
+        if let Some((prim, trc, mat, full)) = color_nclx {
+            let mut colr = Vec::with_capacity(11);
+            colr.extend_from_slice(b"nclx");
+            colr.extend_from_slice(&prim.to_be_bytes());
+            colr.extend_from_slice(&trc.to_be_bytes());
+            colr.extend_from_slice(&mat.to_be_bytes());
+            colr.push(if full { 0x80 } else { 0x00 });
+            entry.extend_from_slice(&test_mp4_box(b"colr", &colr));
+        }
+        let av01_box = test_mp4_box(b"av01", &entry);
+        let mut stsd_body = vec![0u8; 8];
+        stsd_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsd_body.extend_from_slice(&av01_box);
+        let stsd = test_mp4_box(b"stsd", &stsd_body);
+
+        let mut stts_body = vec![0u8; 8];
+        stts_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stts_body.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+        stts_body.extend_from_slice(&1000u32.to_be_bytes());
+        let stts = test_mp4_box(b"stts", &stts_body);
+
+        let mut stsc_body = vec![0u8; 8];
+        stsc_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsc_body.extend_from_slice(&1u32.to_be_bytes());
+        stsc_body.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+        stsc_body.extend_from_slice(&1u32.to_be_bytes());
+        let stsc = test_mp4_box(b"stsc", &stsc_body);
+
+        let mut stsz_body = vec![0u8; 12];
+        stsz_body[8..12].copy_from_slice(&(samples.len() as u32).to_be_bytes());
+        for sz in &sizes {
+            stsz_body.extend_from_slice(&sz.to_be_bytes());
+        }
+        let stsz = test_mp4_box(b"stsz", &stsz_body);
+
+        let mdat_data_offset = (ftyp.len() + 8) as u32;
+        let mut stco_body = vec![0u8; 8];
+        stco_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stco_body.extend_from_slice(&mdat_data_offset.to_be_bytes());
+        let stco = test_mp4_box(b"stco", &stco_body);
+
+        let stbl = test_mp4_box(b"stbl", &[stsd, stts, stsc, stsz, stco].concat());
+        let minf = test_mp4_box(b"minf", &stbl);
+        let mut mdhd_body = vec![0u8; 24];
+        mdhd_body[12..16].copy_from_slice(&25_000u32.to_be_bytes());
+        mdhd_body[16..20].copy_from_slice(&((samples.len() as u32) * 1000).to_be_bytes());
+        let mdhd = test_mp4_box(b"mdhd", &mdhd_body);
+        let mut hdlr_body = vec![0u8; 24];
+        hdlr_body[8..12].copy_from_slice(b"vide");
+        let hdlr = test_mp4_box(b"hdlr", &hdlr_body);
+        let mdia = test_mp4_box(b"mdia", &[mdhd, hdlr, minf].concat());
+        let mut tkhd_body = vec![0u8; 84];
+        tkhd_body[3] = 3;
+        tkhd_body[12..16].copy_from_slice(&1u32.to_be_bytes());
+        let tkhd = test_mp4_box(b"tkhd", &tkhd_body);
+        let trak = test_mp4_box(b"trak", &[tkhd, mdia].concat());
+        let mut mvhd_body = vec![0u8; 100];
+        mvhd_body[12..16].copy_from_slice(&25_000u32.to_be_bytes());
+        let mvhd = test_mp4_box(b"mvhd", &mvhd_body);
+        let moov = test_mp4_box(b"moov", &[mvhd, trak].concat());
+        [ftyp, mdat, moov].concat()
+    }
+
+    fn ebml_vint_size(val: usize) -> Vec<u8> {
+        if val < 127 {
+            vec![(val as u8) | 0x80]
+        } else if val < 16383 {
+            let v = (val as u16) | 0x4000;
+            v.to_be_bytes().to_vec()
+        } else {
+            let v = (val as u32) | 0x1000_0000;
+            v.to_be_bytes().to_vec()
+        }
+    }
+
+    fn ebml_el(id: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&ebml_vint_size(body.len()));
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn build_av1_mkv(
+        width: u16,
+        height: u16,
+        av1c: &[u8],
+        samples: &[Vec<u8>],
+        colour_matrix: Option<u8>,
+    ) -> Vec<u8> {
+        let ebml_hdr = ebml_el(
+            &[0x1A, 0x45, 0xDF, 0xA3],
+            &ebml_el(&[0x42, 0x82], b"matroska"),
+        );
+        let info = ebml_el(
+            &[0x15, 0x49, 0xA9, 0x66],
+            &ebml_el(&[0x2A, 0xD7, 0xB1], &1_000_000u32.to_be_bytes()),
+        );
+        let mut video_body = Vec::new();
+        video_body.extend_from_slice(&ebml_el(&[0xB0], &width.to_be_bytes()));
+        video_body.extend_from_slice(&ebml_el(&[0xBA], &height.to_be_bytes()));
+        if let Some(m) = colour_matrix {
+            let colour = ebml_el(&[0x55, 0xB0], &ebml_el(&[0x55, 0xB1], &[m]));
+            video_body.extend_from_slice(&colour);
+        }
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&ebml_el(&[0xD7], &[1])); // TrackNumber = 1
+        entry.extend_from_slice(&ebml_el(&[0x83], &[1])); // TrackType = video
+        entry.extend_from_slice(&ebml_el(&[0x86], b"V_AV1")); // CodecID
+        entry.extend_from_slice(&ebml_el(&[0x63, 0xA2], av1c)); // CodecPrivate
+        entry.extend_from_slice(&ebml_el(&[0x23, 0xE3, 0x83], &40_000_000u32.to_be_bytes()));
+        entry.extend_from_slice(&ebml_el(&[0xE0], &video_body));
+        let tracks = ebml_el(&[0x16, 0x54, 0xAE, 0x6B], &ebml_el(&[0xAE], &entry));
+
+        let mut cluster_body = ebml_el(&[0xE7], &[0]);
+        for (i, sample) in samples.iter().enumerate() {
+            let mut sb = Vec::with_capacity(4 + sample.len());
+            sb.push(0x81); // track 1
+            sb.extend_from_slice(&((i as i16) * 40).to_be_bytes());
+            sb.push(0x80); // keyframe
+            sb.extend_from_slice(sample);
+            cluster_body.extend_from_slice(&ebml_el(&[0xA3], &sb));
+        }
+        let cluster = ebml_el(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body);
+        let segment = ebml_el(
+            &[0x18, 0x53, 0x80, 0x67],
+            &[info, tracks, cluster].concat(),
+        );
+        [ebml_hdr, segment].concat()
+    }
+
+    #[test]
+    fn dimension_mismatch_is_explicitly_surfaced_in_response_sidecar_and_preview() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("ab-dim-mismatch");
+        let a = dir.path.join("a_24x16.png");
+        let b = dir.path.join("b_36x24.png");
+        let out = dir.path.join("diff.png");
+        std::fs::write(
+            &a,
+            encode_png_with_budget(24, 16, &vec![100u8; 24 * 16 * 3], &BudgetGuard::active())
+                .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &b,
+            encode_png_with_budget(36, 24, &vec![100u8; 36 * 24 * 3], &BudgetGuard::active())
+                .unwrap(),
+        )
+        .unwrap();
+
+        let req = json!({
+            "source": a,
+            "second": b,
+            "output": out,
+            "mode": "difference",
+            "metrics": true,
+        });
+        let resp = operation(&req).expect("cross-resolution compare succeeds");
+        assert_eq!(resp["mismatch"], true);
+        assert_eq!(resp["dimension_mismatch"], true);
+        assert_eq!(resp["timing_mismatch"], false);
+        assert_eq!(resp["dimension_alignment"]["matched"], false);
+        assert_eq!(resp["dimension_alignment"]["reference"], "first");
+        assert_eq!(resp["dimension_alignment"]["reference_dimensions"], json!([24, 16]));
+        assert_eq!(resp["dimension_alignment"]["first_dimensions"], json!([24, 16]));
+        assert_eq!(resp["dimension_alignment"]["second_dimensions"], json!([36, 24]));
+        assert_eq!(resp["dimension_alignment"]["resampled_input"], "second");
+        assert_eq!(resp["dimension_alignment"]["resampler"], "lanczos3");
+        assert_eq!(resp["metrics"]["dimensions_matched"], false);
+        assert_eq!(resp["metrics"]["resampled_input"], "second");
+
+        // Sidecar metrics.json must carry the exact same dimension mismatch disclosure.
+        let sidecar: Value = serde_json::from_slice(
+            &std::fs::read(resp["metrics_path"].as_str().unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sidecar["mismatch"], true);
+        assert_eq!(sidecar["dimension_mismatch"], true);
+        assert_eq!(sidecar["timing_mismatch"], false);
+        assert_eq!(sidecar["dimension_alignment"]["matched"], false);
+        assert_eq!(sidecar["dimension_alignment"]["resampled_input"], "second");
+
+        // PreviewPair must also surface dimension mismatch explicitly.
+        let pair = preview(&req, 0).expect("preview succeeds");
+        assert!(pair.mismatch);
+        assert!(pair.dimension_mismatch);
+        assert!(!pair.timing_mismatch);
+        assert_eq!(pair.first_dimensions, (24, 16));
+        assert_eq!(pair.second_dimensions, (36, 24));
+
+        // Switching reference to "second" flips resampled_input to "first".
+        let out_rev = dir.path.join("diff_rev.png");
+        let resp_rev = operation(&json!({
+            "source": a,
+            "second": b,
+            "output": out_rev,
+            "mode": "difference",
+            "reference": "second",
+        }))
+        .expect("reversed reference succeeds");
+        assert_eq!(resp_rev["dimension_mismatch"], true);
+        assert_eq!(resp_rev["dimension_alignment"]["reference_dimensions"], json!([36, 24]));
+        assert_eq!(resp_rev["dimension_alignment"]["resampled_input"], "first");
+
+        // Matching dimensions report clean matched alignment.
+        let out_same = dir.path.join("diff_same.png");
+        let resp_same = operation(&json!({
+            "source": a,
+            "second": a,
+            "output": out_same,
+            "mode": "difference",
+        }))
+        .expect("same-dimension compare succeeds");
+        assert_eq!(resp_same["mismatch"], false);
+        assert_eq!(resp_same["dimension_mismatch"], false);
+        assert_eq!(resp_same["dimension_alignment"]["matched"], true);
+        assert!(resp_same["dimension_alignment"]["resampled_input"].is_null());
+    }
+
+    #[test]
+    fn yuv_color_matrix_metadata_drives_bt601_bt709_and_bt2020_decoding() {
+        let budget = BudgetGuard::with_ceiling(ResourceMode::Standard, 16 << 20);
+        let (w, h) = (16usize, 16usize);
+        let y = vec![145u16; w * h];
+        let u = vec![54u16; (w / 2) * (h / 2)];
+        let v = vec![34u16; (w / 2) * (h / 2)];
+
+        let mut samples_by_matrix = Vec::new();
+        for (prim, trc, mat, expected_name) in [
+            (6u8, 6u8, 6u8, "bt601"),
+            (1u8, 1u8, 1u8, "bt709"),
+            (9u8, 14u8, 9u8, "bt2020_ncl"),
+        ] {
+            let cfg = crate::media_pipeline::av1::Av1EncodeConfig {
+                width: w,
+                height: h,
+                bit_depth: 8,
+                subsampling_x: true,
+                subsampling_y: true,
+                monochrome: false,
+                color_primaries: prim,
+                transfer_characteristics: trc,
+                matrix_coefficients: mat,
+                full_range: false,
+                base_q_idx: 0,
+                frame_rate: Some((25, 1)),
+            };
+            let (av1c, samples) =
+                crate::media_pipeline::av1::encode_av1_stream(&cfg, &[(y.clone(), u.clone(), v.clone())])
+                    .unwrap();
+            let mut dec = VideoDecoder::av1(&av1c, VideoColorSpec::default(), &budget).unwrap();
+            let mut rgb = None;
+            dec.push(&samples[0], &budget, |pic, _| {
+                assert_eq!(pic.color.matrix, mat);
+                assert_eq!(pic.color.matrix_name(), expected_name);
+                rgb = Some([pic.rgb24[0], pic.rgb24[1], pic.rgb24[2]]);
+                Ok(())
+            })
+            .unwrap();
+            samples_by_matrix.push((mat, rgb.unwrap()));
+        }
+        // Same coded YUV under BT.601 vs BT.709 vs BT.2020 must produce distinct green channels.
+        assert_ne!(
+            samples_by_matrix[0].1[1], samples_by_matrix[1].1[1],
+            "BT.601 vs BT.709 must not use a hardcoded matrix: {samples_by_matrix:?}"
+        );
+        assert_ne!(
+            samples_by_matrix[1].1[1], samples_by_matrix[2].1[1],
+            "BT.709 vs BT.2020 must not use a hardcoded matrix: {samples_by_matrix:?}"
+        );
+
+        // Container colr fallback must override unspecified (2) bitstream matrix.
+        let cfg_unspec = crate::media_pipeline::av1::Av1EncodeConfig {
+            width: w,
+            height: h,
+            bit_depth: 8,
+            subsampling_x: true,
+            subsampling_y: true,
+            monochrome: false,
+            color_primaries: 2,
+            transfer_characteristics: 2,
+            matrix_coefficients: 2,
+            full_range: false,
+            base_q_idx: 0,
+            frame_rate: Some((25, 1)),
+        };
+        let (av1c_u, samples_u) = crate::media_pipeline::av1::encode_av1_stream(
+            &cfg_unspec,
+            &[(y, u, v)],
+        )
+        .unwrap();
+        let mut dec_fb = VideoDecoder::av1(
+            &av1c_u,
+            VideoColorSpec {
+                primaries: Some(9),
+                transfer: Some(14),
+                matrix: Some(9),
+                full_range: Some(false),
+            },
+            &budget,
+        )
+        .unwrap();
+        let mut fb_rgb = None;
+        dec_fb
+            .push(&samples_u[0], &budget, |pic, _| {
+                assert_eq!(pic.color.matrix, 9);
+                fb_rgb = Some([pic.rgb24[0], pic.rgb24[1], pic.rgb24[2]]);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(fb_rgb.unwrap(), samples_by_matrix[2].1);
+    }
+
+    #[test]
+    fn high_depth_16bit_png_and_12bit_av1_output_16bit_png_without_8bit_cap() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("ab-high-depth-png16");
+        let budget = BudgetGuard::active();
+
+        // Both 32770 and 33020 quantize to 8-bit 128!
+        let px_a = vec![[32770u16, 32770, 32770, u16::MAX]; 16 * 16];
+        let px_b = vec![[33020u16, 33020, 33020, u16::MAX]; 16 * 16];
+        let path_a = dir.path.join("a16.png");
+        let path_b = dir.path.join("b16.png");
+        std::fs::write(&path_a, encode_png16_with_budget(16, 16, &px_a, false, &budget).unwrap())
+            .unwrap();
+        std::fs::write(&path_b, encode_png16_with_budget(16, 16, &px_b, false, &budget).unwrap())
+            .unwrap();
+
+        let out_sbs = dir.path.join("sbs16.png");
+        let resp = operation(&json!({
+            "source": path_a,
+            "second": path_b,
+            "output": out_sbs,
+            "mode": "side_by_side",
+        }))
+        .expect("16-bit PNG side_by_side succeeds");
+        assert_eq!(resp["output_bit_depth"], 16);
+        assert_eq!(resp["first"]["bit_depth"], 16);
+        assert_eq!(resp["metrics"]["display"], "16-bit RGB");
+        assert_eq!(resp["metrics"]["max_delta_u16"], 250);
+
+        // Read back the output PNG and confirm its IHDR is genuinely 16-bit AND exact u16 samples survived!
+        let out_bytes = std::fs::read(&out_sbs).unwrap();
+        assert_eq!(out_bytes[24], 16, "output PNG IHDR bit_depth must be 16 (no 8-bit cap)");
+        let readback = decode_png(&out_bytes).expect("16-bit output PNG decodes");
+        assert_eq!(readback.bit_depth, 16);
+        let exact = readback.precise.as_ref().expect("16-bit readback has precise plane");
+        assert_eq!(exact[0][0], 32770, "left half preserved exact u16 sample 32770");
+        assert_eq!(exact[16][0], 33020, "right half preserved exact u16 sample 33020");
+
+        let out_diff = dir.path.join("diff16.png");
+        operation(&json!({
+            "source": path_a,
+            "second": path_b,
+            "output": out_diff,
+            "mode": "difference",
+        }))
+        .expect("16-bit PNG difference succeeds");
+        let diff_rb = decode_png(&std::fs::read(&out_diff).unwrap()).unwrap();
+        assert_eq!(diff_rb.bit_depth, 16);
+        assert_eq!(diff_rb.precise.as_ref().unwrap()[0][0], 250);
+    }
+
+    #[test]
+    fn av1_decodes_and_compares_across_ivf_raw_obu_mp4_and_mkv() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("ab-av1-containers");
+        let (w, h) = (16usize, 16usize);
+        // 12-bit BT.2020 AV1 with sub-8-bit luminance difference (2048 vs 2056 in 12-bit!)
+        let cfg = crate::media_pipeline::av1::Av1EncodeConfig {
+            width: w,
+            height: h,
+            bit_depth: 12,
+            subsampling_x: true,
+            subsampling_y: true,
+            monochrome: false,
+            color_primaries: 9,
+            transfer_characteristics: 14,
+            matrix_coefficients: 9,
+            full_range: false,
+            base_q_idx: 0,
+            frame_rate: Some((25, 1)),
+        };
+        let frame_a = (vec![2048u16; w * h], vec![2048u16; 64], vec![2048u16; 64]);
+        let frame_b = (vec![2056u16; w * h], vec![2048u16; 64], vec![2048u16; 64]);
+        let (av1c_a, samples_a) =
+            crate::media_pipeline::av1::encode_av1_stream(&cfg, &[frame_a]).unwrap();
+        let (av1c_b, samples_b) =
+            crate::media_pipeline::av1::encode_av1_stream(&cfg, &[frame_b]).unwrap();
+
+        let ivf_a = dir.path.join("a12.ivf");
+        let ivf_b = dir.path.join("b12.ivf");
+        let obu_a = dir.path.join("a12.av1");
+        let mp4_a = dir.path.join("a12.mp4");
+        let mkv_a = dir.path.join("a12.mkv");
+        let mkv_b = dir.path.join("b12.mkv");
+
+        std::fs::write(
+            &ivf_a,
+            crate::media_pipeline::av1::write_ivf(w, h, 25, 1, &samples_a).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &ivf_b,
+            crate::media_pipeline::av1::write_ivf(w, h, 25, 1, &samples_b).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(&obu_a, &samples_a[0]).unwrap();
+        std::fs::write(
+            &mp4_a,
+            build_av1_mp4(w as u16, h as u16, &av1c_a, &samples_a, Some((9, 14, 9, false))),
+        )
+        .unwrap();
+        std::fs::write(
+            &mkv_a,
+            build_av1_mkv(w as u16, h as u16, &av1c_a, &samples_a, Some(9)),
+        )
+        .unwrap();
+        std::fs::write(
+            &mkv_b,
+            build_av1_mkv(w as u16, h as u16, &av1c_b, &samples_b, Some(9)),
+        )
+        .unwrap();
+
+        // Cross-container identical compare: MP4 AV1 vs MKV AV1 vs IVF AV1 vs raw .av1 OBU!
+        for (tag, left, right) in [
+            ("mp4_vs_mkv", &mp4_a, &mkv_a),
+            ("ivf_vs_obu", &ivf_a, &obu_a),
+            ("mp4_vs_ivf", &mp4_a, &ivf_a),
+        ] {
+            let out = dir.path.join(format!("{tag}.png"));
+            let resp = operation(&json!({
+                "source": left,
+                "second": right,
+                "output": out,
+                "mode": "difference",
+            }))
+            .unwrap_or_else(|e| panic!("AV1 {tag} compare failed: {e}"));
+            assert_eq!(resp["first"]["bit_depth"], 12, "{tag}: {resp}");
+            assert_eq!(resp["second"]["bit_depth"], 12, "{tag}: {resp}");
+            assert_eq!(resp["first"]["color_matrix"], "bt2020_ncl", "{tag}: {resp}");
+            assert_eq!(resp["output_bit_depth"], 16, "{tag}: {resp}");
+            assert_eq!(resp["metrics"]["identical_frames"], 1, "{tag}: {resp}");
+            assert_eq!(resp["metrics"]["max_delta_u16"], 0, "{tag}: {resp}");
+        }
+
+        // Sub-8-bit difference in 12-bit AV1 (IVF A vs MKV B) MUST survive without 8-bit cap!
+        let diff_out = dir.path.join("av1_12bit_diff.png");
+        let diff_resp = operation(&json!({
+            "source": ivf_a,
+            "second": mkv_b,
+            "output": diff_out,
+            "mode": "difference",
+        }))
+        .expect("12-bit AV1 cross-container diff succeeds");
+        assert_eq!(diff_resp["metrics"]["identical_frames"], 0);
+        assert!(
+            diff_resp["metrics"]["max_delta_u16"].as_u64().unwrap() > 0,
+            "12-bit AV1 sub-8-bit difference must survive: {diff_resp}"
+        );
+
+        // Spoofed IVF magic under .mp4 extension must be refused.
+        let spoof = dir.path.join("spoof.mp4");
+        std::fs::copy(&ivf_a, &spoof).unwrap();
+        let err = operation(&json!({
+            "source": spoof,
+            "second": ivf_a,
+            "output": dir.path.join("spoof_out.png"),
+        }))
+        .expect_err("IVF bytes under .mp4 extension must be refused");
+        assert!(err.contains("IVF") && err.contains("contradicts"), "{err}");
+    }
+
+    #[test]
+    fn prores_staging_enforces_both_memory_and_disk_budgets_and_yolo_lifts_caps() {
+        let (w, h) = (64usize, 64usize);
+        let mut enc = crate::media_pipeline::prores::ProResEncoder::new(
+            w,
+            h,
+            crate::media_pipeline::prores::ProResProfile::Hq,
+        );
+        let rgba16 = vec![[32768u16, 20000, 40000, u16::MAX]; w * h];
+        let packet = enc.encode_rgba16(&rgba16).expect("encode ProRes HQ frame");
+        let hdr = crate::media_pipeline::prores::inspect_prores_header(&packet).unwrap();
+        let work_bytes = crate::media_pipeline::prores::prores_decode_working_bytes(&hdr).unwrap();
+
+        // 1. Pre-decode memory budget check refuses BEFORE decoding when RAM ceiling is below work_bytes.
+        let tight_ram = BudgetGuard::with_ceiling(ResourceMode::Standard, work_bytes - 1);
+        let mut dec = VideoDecoder::prores(VideoColorSpec::default());
+        let err = dec
+            .push(&packet, &tight_ram, |_, _| Ok(()))
+            .expect_err("ProRes decode must be refused before allocation when RAM ceiling is too small");
+        assert!(
+            err.contains("ProRes frame decode") && err.contains("memory budget ceiling"),
+            "{err}"
+        );
+
+        // 2. Disk staging budget check enforces ProRes spool size (8 + 3*px + 8*px per frame).
+        let one_record = 8u64 + (w * h * 11) as u64;
+        let disk_budget = BudgetGuard::with_ceiling(ResourceMode::Standard, 16 << 20)
+            .with_disk_ceiling(one_record + 64);
+        let mut spool = LoadedInput::video_precise(Path::new("prores.mov"), w, h, (25, 1)).unwrap();
+        let mut decoded_rgb = Vec::new();
+        let mut decoded_rgba16 = Vec::new();
+        dec.push(&packet, &disk_budget, |pic, b| {
+            decoded_rgb = pic.rgb24.clone();
+            decoded_rgba16 = pic.rgba16.clone().unwrap();
+            spool.push_timed_picture_precise(&pic.rgb24, pic.rgba16.as_ref().unwrap(), 0, b)
+        })
+        .expect("first ProRes frame fits inside disk staging budget");
+        assert_eq!(spool.meta.frames, 1);
+        assert_eq!(spool.staged_bytes(), one_record);
+
+        // Second ProRes frame must be refused BEFORE writing to disk!
+        let err = spool
+            .push_timed_picture_precise(&decoded_rgb, &decoded_rgba16, 40_000_000, &disk_budget)
+            .expect_err("second ProRes frame must exceed disk staging budget ceiling");
+        assert!(err.contains("disk staging budget ceiling"), "{err}");
+        assert_eq!(spool.meta.frames, 1, "refused frame must not increment frame count");
+        assert_eq!(spool.staged_bytes(), one_record);
+
+        // 3. Staging chunk scratch buffer is RAM-budget-checked too (no unchecked Vec::with_capacity).
+        let tiny_chunk_ram = BudgetGuard::with_ceiling(ResourceMode::Standard, 1024)
+            .with_disk_ceiling(one_record * 4);
+        let err = spool
+            .push_timed_picture_precise(&decoded_rgb, &decoded_rgba16, 40_000_000, &tiny_chunk_ram)
+            .expect_err("precise staging scratch buffer must obey RAM budget");
+        assert!(err.contains("memory budget ceiling"), "{err}");
+
+        // 4. YOLO mode lifts both RAM and disk staging caps cleanly.
+        let yolo = BudgetGuard::with_ceiling(ResourceMode::Yolo, 128).with_disk_ceiling(128);
+        dec.push(&packet, &yolo, |pic, b| {
+            spool.push_timed_picture_precise(&pic.rgb24, pic.rgba16.as_ref().unwrap(), 40_000_000, b)
+        })
+        .expect("YOLO mode lifts ProRes memory and disk staging caps");
+        assert_eq!(spool.meta.frames, 2);
     }
 }

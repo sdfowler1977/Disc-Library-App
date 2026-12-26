@@ -1032,6 +1032,7 @@ fn decode_png_with_budget(bytes: &[u8], budget: &BudgetGuard) -> R<Frame> {
     }
     let mut frame = Frame::new(width, height, rgb);
     frame.precise = precise;
+    frame.bit_depth = bit_depth;
     Ok(frame)
 }
 
@@ -1289,6 +1290,15 @@ fn decode_bmp_with_budget(bytes: &[u8], budget: &BudgetGuard) -> R<Frame> {
     }
     let mut frame = Frame::new(width, height, rgb);
     frame.precise = precise;
+    frame.bit_depth = masks
+        .map(|(rm, gm, bm, _)| {
+            [rm.max_val, gm.max_val, bm.max_val]
+                .into_iter()
+                .map(|m| m.trailing_ones() as u8)
+                .max()
+                .unwrap_or(8)
+        })
+        .unwrap_or(8);
     Ok(frame)
 }
 

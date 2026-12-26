@@ -27,7 +27,7 @@ use crate::hevc_av1::{
 
 type R<T> = Result<T, String>;
 
-/// Decoded 8-bit 4:2:0 HEVC picture after conformance cropping.
+/// Decoded 4:2:0 HEVC picture (8-bit, 10-bit, or 12-bit) after conformance cropping.
 #[derive(Clone)]
 pub struct DecodedHevcFrame {
     pub width: usize,
@@ -35,6 +35,15 @@ pub struct DecodedHevcFrame {
     pub y: Vec<u8>,
     pub u: Vec<u8>,
     pub v: Vec<u8>,
+    pub bit_depth_luma: u8,
+    pub bit_depth_chroma: u8,
+    pub y16: Option<Vec<u16>>,
+    pub u16: Option<Vec<u16>>,
+    pub v16: Option<Vec<u16>>,
+    pub color_primaries: Option<u8>,
+    pub transfer_characteristics: Option<u8>,
+    pub matrix_coefficients: Option<u8>,
+    pub full_range: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -292,9 +301,15 @@ struct DpbPicture {
     crop_right: usize,
     crop_top: usize,
     crop_bottom: usize,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
+    bit_depth_luma: u8,
+    bit_depth_chroma: u8,
+    color_primaries: Option<u8>,
+    transfer_characteristics: Option<u8>,
+    matrix_coefficients: Option<u8>,
+    full_range: bool,
+    y: Vec<u16>,
+    u: Vec<u16>,
+    v: Vec<u16>,
     /// 16x16-grid motion vectors for Temporal MVP.
     mv_16: Vec<MvField>,
     mv_w16: usize,
@@ -310,28 +325,75 @@ impl DpbPicture {
         let cw = self.width / 2;
         let dcw = dw / 2;
         let dch = dh / 2;
-        let mut y = picture_storage(dw * dh)?;
+        let high_depth = self.bit_depth_luma > 8 || self.bit_depth_chroma > 8;
+        let shift_y = u32::from(self.bit_depth_luma.saturating_sub(8));
+        let shift_c = u32::from(self.bit_depth_chroma.saturating_sub(8));
+        let round_y = if shift_y > 0 { 1u32 << (shift_y - 1) } else { 0 };
+        let round_c = if shift_c > 0 { 1u32 << (shift_c - 1) } else { 0 };
+        let mut y8 = picture_storage(dw * dh)?;
+        let mut y16 = if high_depth {
+            Some(picture_storage(dw * dh)?)
+        } else {
+            None
+        };
         for row in 0..dh {
             let sy = self.crop_top + row;
             let start = sy * self.width + self.crop_left;
-            y.extend_from_slice(&self.y[start..start + dw]);
+            let slice = &self.y[start..start + dw];
+            if let Some(ref mut dst16) = y16 {
+                dst16.extend_from_slice(slice);
+            }
+            for &s in slice {
+                y8.push(((u32::from(s) + round_y) >> shift_y).min(255) as u8);
+            }
         }
-        let mut u = picture_storage(dcw * dch)?;
-        let mut v = picture_storage(dcw * dch)?;
+        let mut u8v = picture_storage(dcw * dch)?;
+        let mut v8v = picture_storage(dcw * dch)?;
+        let mut u16v = if high_depth {
+            Some(picture_storage(dcw * dch)?)
+        } else {
+            None
+        };
+        let mut v16v = if high_depth {
+            Some(picture_storage(dcw * dch)?)
+        } else {
+            None
+        };
         let cl = self.crop_left / 2;
         let ct = self.crop_top / 2;
         for row in 0..dch {
             let sy = ct + row;
             let start = sy * cw + cl;
-            u.extend_from_slice(&self.u[start..start + dcw]);
-            v.extend_from_slice(&self.v[start..start + dcw]);
+            let us = &self.u[start..start + dcw];
+            let vs = &self.v[start..start + dcw];
+            if let Some(ref mut dst16) = u16v {
+                dst16.extend_from_slice(us);
+            }
+            if let Some(ref mut dst16) = v16v {
+                dst16.extend_from_slice(vs);
+            }
+            for &s in us {
+                u8v.push(((u32::from(s) + round_c) >> shift_c).min(255) as u8);
+            }
+            for &s in vs {
+                v8v.push(((u32::from(s) + round_c) >> shift_c).min(255) as u8);
+            }
         }
         Ok(DecodedHevcFrame {
             width: dw,
             height: dh,
-            y,
-            u,
-            v,
+            y: y8,
+            u: u8v,
+            v: v8v,
+            bit_depth_luma: self.bit_depth_luma,
+            bit_depth_chroma: self.bit_depth_chroma,
+            y16,
+            u16: u16v,
+            v16: v16v,
+            color_primaries: self.color_primaries,
+            transfer_characteristics: self.transfer_characteristics,
+            matrix_coefficients: self.matrix_coefficients,
+            full_range: self.full_range,
         })
     }
 }
@@ -345,9 +407,9 @@ struct ActivePicture {
     pps: HevcPps,
     poc: i32,
     pic_output_flag: bool,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
+    y: Vec<u16>,
+    u: Vec<u16>,
+    v: Vec<u16>,
     // Per-CTB maps
     ctb_tile_id: Vec<u16>,
     ctb_slice_addr: Vec<u32>,
@@ -431,10 +493,12 @@ impl ActivePicture {
         let bh4 = sps.height / 4;
         let cnt4 = bw4 * bh4;
 
+        let mid_y = 1u16 << (sps.bit_depth_luma - 1);
+        let mid_c = 1u16 << (sps.bit_depth_chroma - 1);
         Ok(Self {
-            y: picture_values(128u8, sps.width * sps.height)?,
-            u: picture_values(128u8, (sps.width / 2) * (sps.height / 2))?,
-            v: picture_values(128u8, (sps.width / 2) * (sps.height / 2))?,
+            y: picture_values(mid_y, sps.width * sps.height)?,
+            u: picture_values(mid_c, (sps.width / 2) * (sps.height / 2))?,
+            v: picture_values(mid_c, (sps.width / 2) * (sps.height / 2))?,
             ctb_tile_id,
             ctb_slice_addr: picture_values(u32::MAX, ctb_cnt)?,
             ctb_ts_to_rs,
@@ -522,7 +586,8 @@ impl ActivePicture {
 
     fn set_cu_qp_map(&mut self, x0: usize, y0: usize, cb_size: usize, qp: i32) {
         let step = 1usize << self.sps.log2_min_cb_size;
-        let qp8 = qp.clamp(0, 51) as i8;
+        let min_qp = -6 * i32::from(self.sps.bit_depth_luma - 8);
+        let qp8 = qp.clamp(min_qp, 51) as i8;
         let mut y = y0;
         while y < (y0 + cb_size).min(self.sps.height) {
             let mut x = x0;
@@ -584,6 +649,12 @@ impl ActivePicture {
             crop_right: self.sps.crop_right,
             crop_top: self.sps.crop_top,
             crop_bottom: self.sps.crop_bottom,
+            bit_depth_luma: self.sps.bit_depth_luma,
+            bit_depth_chroma: self.sps.bit_depth_chroma,
+            color_primaries: self.sps.color_primaries,
+            transfer_characteristics: self.sps.transfer_characteristics,
+            matrix_coefficients: self.sps.matrix_coefficients,
+            full_range: self.sps.full_range,
             y: self.y,
             u: self.u,
             v: self.v,
@@ -620,20 +691,21 @@ pub(super) struct HevcMainDecoder {
 impl HevcMainDecoder {
     pub(super) fn picture_bytes(&self) -> u64 {
         // Full coded rectangles, including any conformance crop. Reference
-        // pictures have their own luma/chroma, motion and reorder storage.
+        // pictures have their own u16 luma/chroma, motion and reorder storage.
         let mut bytes = 0u64;
         for p in &self.dpb {
-            bytes += (p.y.capacity() + p.u.capacity() + p.v.capacity()
+            bytes += ((p.y.capacity() + p.u.capacity() + p.v.capacity()) * 2
                 + p.mv_16.capacity() * std::mem::size_of::<MvField>()) as u64;
             if p.output_needed {
-                bytes += (p.width * p.height * 3 / 2) as u64;
+                let high = p.bit_depth_luma > 8 || p.bit_depth_chroma > 8;
+                bytes += (p.width * p.height * if high { 9 } else { 3 } / 2) as u64;
             }
         }
         let pixels = self.sps_map.iter().flatten().chain(self.active.iter().map(|a| &a.sps))
             .map(|s| (s.width * s.height) as u64).max().unwrap_or(0);
         // Active and incoming picture maps, slice scratch, filtering planes,
         // cropped copies and the packed display frame can coexist at IDR.
-        bytes.saturating_add(pixels.saturating_mul(28))
+        bytes.saturating_add(pixels.saturating_mul(36))
     }
 
     pub(super) fn new() -> Self {
@@ -1242,10 +1314,16 @@ fn decode_sao_ctu(
         if ti == 0 {
             continue;
         }
-        // For 8-bit HEVC, cMax for sao_offset_abs is (1 << (min(8, 10) - 5)) - 1 = 7.
+        // Per ITU-T H.265 Clause 9.3.3.2: cMax for sao_offset_abs is (1 << (min(bitDepth, 10) - 5)) - 1.
+        let comp_bd = if c_idx == 0 {
+            pic.sps.bit_depth_luma
+        } else {
+            pic.sps.bit_depth_chroma
+        };
+        let c_max = (1usize << (comp_bd.min(10) - 5)) - 1;
         let mut abs_off = [0i8; 4];
         for item in &mut abs_off {
-            *item = cabac.decode_tu_bypass(7) as i8;
+            *item = cabac.decode_tu_bypass(c_max) as i8;
         }
         if ti == 1 {
             // Band offset
@@ -1610,32 +1688,47 @@ fn decode_coding_unit(
         {
             let bypass_lf = transquant_bypass || pic.sps.pcm_loop_filter_disabled;
             fill_cu_metadata(pic, hdr, x0, y0, cb_size, cqt_depth, false, true, bypass_lf);
-            let mut pos = cabac.pcm_aligned_byte_pos();
-            let shift_y = 8u8.saturating_sub(pic.sps.pcm_bit_depth_luma);
-            let shift_c = 8u8.saturating_sub(pic.sps.pcm_bit_depth_chroma);
+            let mut bit_pos = cabac.pcm_aligned_byte_pos() * 8;
+            let read_pcm_bits = |data: &[u8], bpos: &mut usize, count: u8, fallback: u16| -> u16 {
+                let mut val = 0u16;
+                for _ in 0..count {
+                    let byte = data.get(*bpos / 8).copied();
+                    let bit = match byte {
+                        Some(b) => u16::from((b >> (7 - (*bpos & 7))) & 1),
+                        None => return fallback,
+                    };
+                    val = (val << 1) | bit;
+                    *bpos += 1;
+                }
+                val
+            };
+            let pcm_bd_y = pic.sps.pcm_bit_depth_luma;
+            let pcm_bd_c = pic.sps.pcm_bit_depth_chroma;
+            let shift_y = pic.sps.bit_depth_luma.saturating_sub(pcm_bd_y);
+            let shift_c = pic.sps.bit_depth_chroma.saturating_sub(pcm_bd_c);
+            let mid_y = 1u16 << (pic.sps.bit_depth_luma - 1);
+            let mid_c = 1u16 << (pic.sps.bit_depth_chroma - 1);
             for y in 0..cb_size {
                 for x in 0..cb_size {
-                    let b = cabac.data.get(pos).copied().unwrap_or(128) << shift_y;
-                    pos += 1;
-                    pic.y[(y0 + y) * pic.sps.width + (x0 + x)] = b;
+                    let s = read_pcm_bits(cabac.data, &mut bit_pos, pcm_bd_y, mid_y >> shift_y) << shift_y;
+                    pic.y[(y0 + y) * pic.sps.width + (x0 + x)] = s;
                 }
             }
             let cw = pic.sps.width / 2;
             let half = cb_size / 2;
             for y in 0..half {
                 for x in 0..half {
-                    let b = cabac.data.get(pos).copied().unwrap_or(128) << shift_c;
-                    pos += 1;
-                    pic.u[(y0 / 2 + y) * cw + (x0 / 2 + x)] = b;
+                    let s = read_pcm_bits(cabac.data, &mut bit_pos, pcm_bd_c, mid_c >> shift_c) << shift_c;
+                    pic.u[(y0 / 2 + y) * cw + (x0 / 2 + x)] = s;
                 }
             }
             for y in 0..half {
                 for x in 0..half {
-                    let b = cabac.data.get(pos).copied().unwrap_or(128) << shift_c;
-                    pos += 1;
-                    pic.v[(y0 / 2 + y) * cw + (x0 / 2 + x)] = b;
+                    let s = read_pcm_bits(cabac.data, &mut bit_pos, pcm_bd_c, mid_c >> shift_c) << shift_c;
+                    pic.v[(y0 / 2 + y) * cw + (x0 / 2 + x)] = s;
                 }
             }
+            let pos = bit_pos.div_ceil(8);
             cabac.reinit_arithmetic(pos);
             pic.set_cu_qp_map(x0, y0, cb_size, 0);
             mark_pu_edges(pic, x0, y0, cb_size, cb_size);
@@ -2443,6 +2536,8 @@ fn apply_inter_pu(
     let weighted = (hdr.slice_type == SLICE_P && pic.pps.weighted_pred)
         || (hdr.slice_type == SLICE_B && pic.pps.weighted_bipred);
 
+    let bd_y = pic.sps.bit_depth_luma;
+    let bd_c = pic.sps.bit_depth_chroma;
     if mv.pred_l0 && mv.pred_l1 {
         let r0 = mv.ref_idx_l0.max(0) as usize;
         let r1 = mv.ref_idx_l1.max(0) as usize;
@@ -2452,19 +2547,19 @@ fn apply_inter_pu(
 
         let mut p0 = vec![0i32; bw * bh];
         let mut p1 = vec![0i32; bw * bh];
-        mc_luma_pred(&ref0.y, w, h, x0, y0, bw, bh, mv.mv_l0[0], mv.mv_l0[1], &mut p0);
-        mc_luma_pred(&ref1.y, w, h, x0, y0, bw, bh, mv.mv_l1[0], mv.mv_l1[1], &mut p1);
-        write_bi_pred(&mut pic.y, w, x0, y0, bw, bh, &p0, &p1, weighted, &hdr.pred_weight, r0, r1, 0);
+        mc_luma_pred(&ref0.y, w, h, x0, y0, bw, bh, mv.mv_l0[0], mv.mv_l0[1], bd_y, &mut p0);
+        mc_luma_pred(&ref1.y, w, h, x0, y0, bw, bh, mv.mv_l1[0], mv.mv_l1[1], bd_y, &mut p1);
+        write_bi_pred(&mut pic.y, w, x0, y0, bw, bh, &p0, &p1, weighted, &hdr.pred_weight, r0, r1, 0, bd_y);
 
         let mut cp0 = vec![0i32; cbw * cbh];
         let mut cp1 = vec![0i32; cbw * cbh];
-        mc_chroma_pred(&ref0.u, cw, ch, cx0, cy0, cbw, cbh, mv.mv_l0[0], mv.mv_l0[1], &mut cp0);
-        mc_chroma_pred(&ref1.u, cw, ch, cx0, cy0, cbw, cbh, mv.mv_l1[0], mv.mv_l1[1], &mut cp1);
-        write_bi_pred(&mut pic.u, cw, cx0, cy0, cbw, cbh, &cp0, &cp1, weighted, &hdr.pred_weight, r0, r1, 1);
+        mc_chroma_pred(&ref0.u, cw, ch, cx0, cy0, cbw, cbh, mv.mv_l0[0], mv.mv_l0[1], bd_c, &mut cp0);
+        mc_chroma_pred(&ref1.u, cw, ch, cx0, cy0, cbw, cbh, mv.mv_l1[0], mv.mv_l1[1], bd_c, &mut cp1);
+        write_bi_pred(&mut pic.u, cw, cx0, cy0, cbw, cbh, &cp0, &cp1, weighted, &hdr.pred_weight, r0, r1, 1, bd_c);
 
-        mc_chroma_pred(&ref0.v, cw, ch, cx0, cy0, cbw, cbh, mv.mv_l0[0], mv.mv_l0[1], &mut cp0);
-        mc_chroma_pred(&ref1.v, cw, ch, cx0, cy0, cbw, cbh, mv.mv_l1[0], mv.mv_l1[1], &mut cp1);
-        write_bi_pred(&mut pic.v, cw, cx0, cy0, cbw, cbh, &cp0, &cp1, weighted, &hdr.pred_weight, r0, r1, 2);
+        mc_chroma_pred(&ref0.v, cw, ch, cx0, cy0, cbw, cbh, mv.mv_l0[0], mv.mv_l0[1], bd_c, &mut cp0);
+        mc_chroma_pred(&ref1.v, cw, ch, cx0, cy0, cbw, cbh, mv.mv_l1[0], mv.mv_l1[1], bd_c, &mut cp1);
+        write_bi_pred(&mut pic.v, cw, cx0, cy0, cbw, cbh, &cp0, &cp1, weighted, &hdr.pred_weight, r0, r1, 2, bd_c);
     } else if mv.pred_l0 || mv.pred_l1 {
         let (list, r_idx, mvec) = if mv.pred_l0 {
             (0usize, mv.ref_idx_l0.max(0) as usize, mv.mv_l0)
@@ -2475,15 +2570,15 @@ fn apply_inter_pu(
         let ref_pic = &dpb[d_idx];
 
         let mut p = vec![0i32; bw * bh];
-        mc_luma_pred(&ref_pic.y, w, h, x0, y0, bw, bh, mvec[0], mvec[1], &mut p);
-        write_uni_pred(&mut pic.y, w, x0, y0, bw, bh, &p, weighted, &hdr.pred_weight, list, r_idx, 0);
+        mc_luma_pred(&ref_pic.y, w, h, x0, y0, bw, bh, mvec[0], mvec[1], bd_y, &mut p);
+        write_uni_pred(&mut pic.y, w, x0, y0, bw, bh, &p, weighted, &hdr.pred_weight, list, r_idx, 0, bd_y);
 
         let mut cp = vec![0i32; cbw * cbh];
-        mc_chroma_pred(&ref_pic.u, cw, ch, cx0, cy0, cbw, cbh, mvec[0], mvec[1], &mut cp);
-        write_uni_pred(&mut pic.u, cw, cx0, cy0, cbw, cbh, &cp, weighted, &hdr.pred_weight, list, r_idx, 1);
+        mc_chroma_pred(&ref_pic.u, cw, ch, cx0, cy0, cbw, cbh, mvec[0], mvec[1], bd_c, &mut cp);
+        write_uni_pred(&mut pic.u, cw, cx0, cy0, cbw, cbh, &cp, weighted, &hdr.pred_weight, list, r_idx, 1, bd_c);
 
-        mc_chroma_pred(&ref_pic.v, cw, ch, cx0, cy0, cbw, cbh, mvec[0], mvec[1], &mut cp);
-        write_uni_pred(&mut pic.v, cw, cx0, cy0, cbw, cbh, &cp, weighted, &hdr.pred_weight, list, r_idx, 2);
+        mc_chroma_pred(&ref_pic.v, cw, ch, cx0, cy0, cbw, cbh, mvec[0], mvec[1], bd_c, &mut cp);
+        write_uni_pred(&mut pic.v, cw, cx0, cy0, cbw, cbh, &cp, weighted, &hdr.pred_weight, list, r_idx, 2, bd_c);
     }
 }
 
@@ -2590,7 +2685,8 @@ fn decode_transform_tree(
             let qx = if pic.qg_x != usize::MAX { pic.qg_x } else { x0 };
             let qy = if pic.qg_y != usize::MAX { pic.qg_y } else { y0 };
             let qpy_pred = pic.qpy_pred(qx, qy);
-            pic.cur_qp_y = (qpy_pred + delta).rem_euclid(52);
+            let qp_bd_off_y = 6 * i32::from(pic.sps.bit_depth_luma - 8);
+            pic.cur_qp_y = (qpy_pred + delta + qp_bd_off_y).rem_euclid(52 + qp_bd_off_y) - qp_bd_off_y;
             pic.prev_qp_y = pic.cur_qp_y;
             pic.qg_qp_delta_coded = true;
         }
@@ -2623,8 +2719,9 @@ fn decode_transform_tree(
                 let i4 = (uy >> 2) * bw4 + (ux >> 2);
                 dec4[i4] && (!cip || intra4[i4])
             };
+            let bd_y = pic.sps.bit_depth_luma;
             intra_predict_block(
-                &mut pic.y, w, w, h, x0, y0, log2_tb, luma_mode, true, strong, &avail_fn,
+                &mut pic.y, w, w, h, x0, y0, log2_tb, luma_mode, true, strong, bd_y, &avail_fn,
             );
         }
 
@@ -2641,10 +2738,11 @@ fn decode_transform_tree(
                 transquant_bypass,
             )?;
             let w = pic.sps.width;
+            let max_y = (1i32 << pic.sps.bit_depth_luma) - 1;
             for y in 0..n {
                 let row = &mut pic.y[(y0 + y) * w + x0..(y0 + y) * w + x0 + n];
                 for x in 0..n {
-                    row[x] = (i32::from(row[x]) + i32::from(res[y * n + x])).clamp(0, 255) as u8;
+                    row[x] = (i32::from(row[x]) + i32::from(res[y * n + x])).clamp(0, max_y) as u16;
                 }
             }
             let mut y4 = y0;
@@ -2699,15 +2797,17 @@ fn decode_transform_tree(
                     let i4 = (uy >> 2) * bw4 + (ux >> 2);
                     dec4[i4] && (!cip || intra4[i4])
                 };
+                let bd_c = pic.sps.bit_depth_chroma;
                 intra_predict_block(
-                    &mut pic.u, cw, cw, ch, cx0, cy0, log2_c, intra_chroma_mode, false, false, &avail_c,
+                    &mut pic.u, cw, cw, ch, cx0, cy0, log2_c, intra_chroma_mode, false, false, bd_c, &avail_c,
                 );
                 intra_predict_block(
-                    &mut pic.v, cw, cw, ch, cx0, cy0, log2_c, intra_chroma_mode, false, false, &avail_c,
+                    &mut pic.v, cw, cw, ch, cx0, cy0, log2_c, intra_chroma_mode, false, false, bd_c, &avail_c,
                 );
             }
 
             let scan_c = select_scan_idx(is_intra, log2_c, 1, intra_chroma_mode);
+            let max_c = (1i32 << pic.sps.bit_depth_chroma) - 1;
             if tu_cbf_cb {
                 let res = decode_residual_block(
                     pic, hdr, cabac, log2_c, 1, scan_c, is_intra, transquant_bypass,
@@ -2715,7 +2815,7 @@ fn decode_transform_tree(
                 for y in 0..nc {
                     let row = &mut pic.u[(cy0 + y) * cw + cx0..(cy0 + y) * cw + cx0 + nc];
                     for x in 0..nc {
-                        row[x] = (i32::from(row[x]) + i32::from(res[y * nc + x])).clamp(0, 255) as u8;
+                        row[x] = (i32::from(row[x]) + i32::from(res[y * nc + x])).clamp(0, max_c) as u16;
                     }
                 }
             }
@@ -2726,7 +2826,7 @@ fn decode_transform_tree(
                 for y in 0..nc {
                     let row = &mut pic.v[(cy0 + y) * cw + cx0..(cy0 + y) * cw + cx0 + nc];
                     for x in 0..nc {
-                        row[x] = (i32::from(row[x]) + i32::from(res[y * nc + x])).clamp(0, 255) as u8;
+                        row[x] = (i32::from(row[x]) + i32::from(res[y * nc + x])).clamp(0, max_c) as u16;
                     }
                 }
             }
@@ -2873,17 +2973,27 @@ fn decode_residual_block(
         }
     }
 
-    // Derive QP and scaling list parameters for this TU
-    let qp = if c_idx == 0 {
-        pic.cur_qp_y.clamp(0, 51)
-    } else if c_idx == 1 {
-        map_chroma_qp_420(pic.cur_qp_y + pic.pps.cb_qp_offset + hdr.slice_cb_qp_offset)
+    // Derive QP and scaling list parameters for this TU (ITU-T H.265 Clause 8.6.1 / 8.6.3)
+    let bit_depth = if c_idx == 0 {
+        pic.sps.bit_depth_luma
     } else {
-        map_chroma_qp_420(pic.cur_qp_y + pic.pps.cr_qp_offset + hdr.slice_cr_qp_offset)
+        pic.sps.bit_depth_chroma
+    };
+    let qp_bd_offset = 6 * i32::from(bit_depth - 8);
+    let qp = if c_idx == 0 {
+        (pic.cur_qp_y + qp_bd_offset).clamp(0, 51 + qp_bd_offset)
+    } else if c_idx == 1 {
+        let qpi = (pic.cur_qp_y + pic.pps.cb_qp_offset + hdr.slice_cb_qp_offset)
+            .clamp(-qp_bd_offset, 57);
+        (if qpi < 0 { qpi } else { map_chroma_qp_420(qpi) } + qp_bd_offset).clamp(0, 51 + qp_bd_offset)
+    } else {
+        let qpi = (pic.cur_qp_y + pic.pps.cr_qp_offset + hdr.slice_cr_qp_offset)
+            .clamp(-qp_bd_offset, 57);
+        (if qpi < 0 { qpi } else { map_chroma_qp_420(qpi) } + qp_bd_offset).clamp(0, 51 + qp_bd_offset)
     };
     let qp_div6 = (qp / 6) as u32;
     let scale_m = LEVEL_SCALE[(qp % 6) as usize];
-    let bd_shift = log2_tb + 3; // BitDepth(8) + log2_tb - 5
+    let bd_shift = usize::from(bit_depth) + log2_tb - 5;
     let bd_add = 1i64 << (bd_shift - 1);
     let matrix_id = (if is_intra { 0 } else { 3 }) + c_idx;
     let sl = if pic.pps.scaling_list_present {
@@ -3085,7 +3195,7 @@ fn decode_residual_block(
 
     if !transquant_bypass {
         let use_dst4 = is_intra && c_idx == 0 && log2_tb == 2;
-        inverse_transform_2d(&mut coeffs, log2_tb, use_dst4, transform_skip);
+        inverse_transform_2d(&mut coeffs, log2_tb, use_dst4, transform_skip, bit_depth);
     }
     Ok(coeffs)
 }

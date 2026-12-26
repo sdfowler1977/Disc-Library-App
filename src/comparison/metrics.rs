@@ -59,19 +59,30 @@ fn ssim_working_bytes(width: usize, height: usize) -> R<u64> {
         .ok_or_else(|| "SSIM working buffer size overflows".to_string())
 }
 
+fn luma_weights(color_matrix: Option<u8>) -> (f64, f64, f64) {
+    match color_matrix {
+        Some(1) => (0.2126, 0.7152, 0.0722),       // BT.709
+        Some(4) => (0.30, 0.59, 0.11),             // FCC
+        Some(7) => (0.212, 0.701, 0.087),          // SMPTE 240M
+        Some(9 | 10) => (0.2627, 0.6780, 0.0593),  // BT.2020
+        _ => (0.299, 0.587, 0.114),                // BT.601 / RGB still default
+    }
+}
+
 fn luma_plane(frame: &Frame, budget: &BudgetGuard, parallel_rows: bool) -> R<Vec<f64>> {
     let width = frame.width;
     let height = frame.height;
     let pixels = width
         .checked_mul(height)
         .ok_or_else(|| "SSIM luma plane dimensions overflow".to_string())?;
+    let (kr, kg, kb) = luma_weights(frame.color_matrix);
     let mut out = budget.alloc_f64(pixels, "SSIM luma plane")?;
     rows_mut(&mut out, width, parallel_rows, |y, row| {
         for (x, value) in row.iter_mut().enumerate() {
             let [r, g, b, _] = frame.sample(y * width + x);
-            *value = 0.299 * (r as f64 / 257.0)
-                + 0.587 * (g as f64 / 257.0)
-                + 0.114 * (b as f64 / 257.0);
+            *value = kr * (r as f64 / 257.0)
+                + kg * (g as f64 / 257.0)
+                + kb * (b as f64 / 257.0);
         }
     })?;
     Ok(out)
@@ -504,7 +515,12 @@ impl Aggregate {
         self.alpha |= m.alpha;
         self.changed += m.changed_pixels as u128;
     }
-    fn json(&self) -> Value {
+    fn json_with_context(
+        &self,
+        display_label: &str,
+        dimensions_matched: bool,
+        resampled_input: Option<&str>,
+    ) -> Value {
         let n = self.count as f64;
         json!({"frames_compared":self.count,"identical_frames":self.count-self.finite,
             "mean_mse":self.mse/n,"mean_rmse":self.rmse/n,"mean_ssim":self.ssim/n,
@@ -512,7 +528,8 @@ impl Aggregate {
             "finite_psnr_frames":self.finite,"max_delta":u32::from(self.peak).div_ceil(257),
             "max_delta_u16":self.peak, "alpha_included":self.alpha,"changed_pixels":self.changed,
             "worst_frame":self.worst,"worst_mse":self.worst_mse,
+            "dimensions_matched":dimensions_matched,"resampled_input":resampled_input,
             "samples":"unassociated source RGB and nonopaque alpha, normalized to 0..255",
-            "ssim_plane":"source luma","display":"8-bit RGB","max_delta_unit":"8-bit steps rounded up"})
+            "ssim_plane":"source luma","display":display_label,"max_delta_unit":"8-bit steps rounded up"})
     }
 }
