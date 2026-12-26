@@ -354,7 +354,7 @@ impl Serve {
             address.starts_with("http://127.0.0.1:"),
             "the server printed {address:?}"
         );
-        let key_path = data.join("harness-v2.key");
+        let key_path = data.join("server.key");
         let deadline = Instant::now() + Duration::from_secs(30);
         let key = loop {
             if let Ok(text) = fs::read_to_string(&key_path) {
