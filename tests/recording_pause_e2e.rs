@@ -28,6 +28,8 @@ use std::{
 pub mod memory_budget;
 #[path = "../src/overrides.rs"]
 pub mod overrides;
+#[path = "../src/hw_encoder_tuning.rs"]
+pub mod hw_encoder_tuning;
 
 pub mod media_pipeline {
     #[path = "../../src/media_pipeline/aac.rs"]
@@ -44,6 +46,8 @@ pub mod media_pipeline {
     pub mod compute;
     #[path = "../../src/media_pipeline/containers.rs"]
     pub mod containers;
+    #[path = "../../src/media_pipeline/ffv1.rs"]
+    pub mod ffv1;
     #[path = "../../src/media_pipeline/h264.rs"]
     pub mod h264;
     #[path = "../../src/media_pipeline/h264_cabac.rs"]

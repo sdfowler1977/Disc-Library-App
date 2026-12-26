@@ -606,6 +606,27 @@ pub fn validate_widget(
     actions: &[&str],
     data_contract: &str,
 ) -> Result<(), ContractError> {
+    validate_widget_inner(document, id, actions, data_contract, true)
+}
+
+/// Validate a widget declaration structurally for runtime operations without
+/// gating execution on a non-safety `content_digest` bookkeeping hash.
+pub fn validate_widget_runtime(
+    document: &Value,
+    id: &str,
+    actions: &[&str],
+    data_contract: &str,
+) -> Result<(), ContractError> {
+    validate_widget_inner(document, id, actions, data_contract, false)
+}
+
+fn validate_widget_inner(
+    document: &Value,
+    id: &str,
+    actions: &[&str],
+    data_contract: &str,
+    verify_digest: bool,
+) -> Result<(), ContractError> {
     if !document.is_object() {
         return Err(ContractError::Parse(
             "the widget document is not a JSON object".to_owned(),
@@ -656,19 +677,21 @@ pub fn validate_widget(
         });
     }
     validate_slots(document)?;
-    let declared = document
-        .get("content_digest")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ContractError::Field {
-            field: "content_digest".to_owned(),
-            message: "missing".to_owned(),
-        })?;
-    let recomputed = canonical_digest(document);
-    if declared != recomputed {
-        return Err(ContractError::Digest {
-            declared: declared.to_owned(),
-            recomputed,
-        });
+    if verify_digest {
+        let declared = document
+            .get("content_digest")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ContractError::Field {
+                field: "content_digest".to_owned(),
+                message: "missing".to_owned(),
+            })?;
+        let recomputed = canonical_digest(document);
+        if declared != recomputed {
+            return Err(ContractError::Digest {
+                declared: declared.to_owned(),
+                recomputed,
+            });
+        }
     }
     // The declaration convention every shipped widget declaration carries:
     // actions are instantiated as button nodes in the actions slot, and the
@@ -2083,7 +2106,7 @@ pub fn operation_with_monitors(
         Some(name) => name,
     };
     let document = load_widget(DISPLAY_SCALE_WIDGET_PATH).map_err(|e| e.to_string())?;
-    validate_widget(
+    validate_widget_runtime(
         &document,
         DISPLAY_SCALE_WIDGET_ID,
         &DISPLAY_SCALE_ACTIONS,

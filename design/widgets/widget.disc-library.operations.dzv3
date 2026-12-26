@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:d1232f6b0866cdf1444dc3b09463609a1445f2fc7776550cdbe1d618aba91be0",
+  "content_digest": "sha256:7c80777310837e44327457520081f4a782885426355d80e2ae76da55f1eb34c5",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -41,7 +41,7 @@
     "capture_stop": {"label":"Recording stop","fields":["output:path"]},
     "scene_new": {"label":"Scene","fields":["name:text","width:uint","height:uint"]},
     "scene_switch": {"label":"Live scene","fields":["scene:text"]},
-    "source_switch": {"label":"Live source","fields":["kind:choice:srt|media|camera|screen","source_id:text","layer:text","scene:text"]},
+    "source_switch": {"label":"Live source","fields":["kind:choice:screen|window|game|camera|microphone|audio_input|audio_output|app_audio|media|image|slideshow|text|scene|group|sdi|color|srt|network_stream|whep_stream","source_id:text","layer:text","scene:text"]},
     "audio_mute": {"label":"Track mute","fields":["track:uint","mute:bool"]},
     "audio_gain": {"label":"Track gain","fields":["track:uint","gain_db:float"]},
     "studio_status": {"label":"Studio status","fields":["track_offset:uint"]},
@@ -122,6 +122,21 @@
       "label": "WHEP studio viewer",
       "actions": ["start", "stop", "status", "sessions", "connect", "disconnect"],
       "fields": ["name:text", "url:text", "http_port:uint", "bind:text", "token:secret", "yolo:bool"]
+    },
+    "radio_hub": {
+      "label": "Internet radio",
+      "actions": ["status", "catalog_list", "catalog_search", "station_add", "station_remove", "station_favorite", "record_stream", "record_parallel", "wishlist_list", "wishlist_add", "wishlist_remove", "schedule_list", "schedule_add", "schedule_remove", "schedule_run"],
+      "fields": ["id:text", "station_id:text", "name:text", "stream_url:text", "genre:text", "country:text", "query:text", "output_dir:path", "output_format:choice:source|mp3|flac|wav|m4a|m4b|ogg", "split_songs:bool", "skip_ads:bool", "duration_seconds:uint", "artist:text", "title:text", "recurrence:choice:once|daily|weekly"]
+    },
+    "podcast_hub": {
+      "label": "Podcasts",
+      "actions": ["status", "list", "subscribe", "unsubscribe", "refresh", "episodes", "search", "download", "scheduled_sync"],
+      "fields": ["id:text", "feed_url:text", "guid:text", "query:text", "output_dir:path", "output_format:choice:source|mp3|flac|wav|m4a|m4b|ogg", "auto_download:bool", "keep_latest:uint", "refresh_interval_minutes:uint"]
+    },
+    "audiobook_hub": {
+      "label": "Audiobooks",
+      "actions": ["status", "analyze_chapters", "split", "package_m4b"],
+      "fields": ["source:path", "output:path", "output_dir:path", "output_format:choice:m4b|m4a|flac|wav|mp3|ogg|alac|aiff", "book_title:text", "author:text", "narrator:text", "silence_threshold_db:float", "min_silence_seconds:float"]
     }
   }
 }

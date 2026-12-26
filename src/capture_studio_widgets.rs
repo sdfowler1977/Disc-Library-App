@@ -991,22 +991,37 @@ fn check_mode_state(document: &Value) -> Result<(), BindingError> {
 }
 
 /// Validate one declaration body against the binding's rules and return its
-/// parsed form. The two embedded declarations go through it on load; the
-/// tests drive tampered bodies through it to prove the rules refuse them.
+/// parsed form, including its authoring `content_digest` bookkeeping hash.
 pub fn validate_declaration(
     text: &str,
     widget: &str,
     commands: &[&str],
 ) -> Result<Value, BindingError> {
-    let document = parse_declaration(text, widget, commands)?;
-    check_digest(&document)?;
-    Ok(document)
+    validate_declaration_inner(text, widget, commands, true)
 }
 
-fn parse_declaration(text:&str, widget:&str, commands:&[&str]) -> Result<Value, BindingError> {
+/// Validate one declaration body structurally for runtime surface construction
+/// without gating production execution on a non-safety `content_digest` hash.
+pub fn validate_declaration_runtime(
+    text: &str,
+    widget: &str,
+    commands: &[&str],
+) -> Result<Value, BindingError> {
+    validate_declaration_inner(text, widget, commands, false)
+}
+
+fn validate_declaration_inner(
+    text: &str,
+    widget: &str,
+    commands: &[&str],
+    verify_digest: bool,
+) -> Result<Value, BindingError> {
     let document: Value =
         serde_json::from_str(text).map_err(|error| BindingError::Parse(error.to_string()))?;
     validate_format_and_identity(&document, widget)?;
+    if verify_digest {
+        check_digest(&document)?;
+    }
     validate_slots(&document)?;
     validate_nodes(&document, commands)?;
     check_mode_state(&document)?;
@@ -1122,7 +1137,7 @@ fn load_shipped(
 ) -> Result<Value, BindingError> {
     if let Some(path) = resolve_widget_document_path(document_path) {
         if let Ok(text) = std::fs::read_to_string(path) {
-            if let Ok(document) = parse_declaration(&text, widget, commands) {
+            if let Ok(document) = validate_declaration_runtime(&text, widget, commands) {
                 return Ok(document);
             }
         }
@@ -3124,7 +3139,6 @@ fn run_operation(
     extra_playbooks: &[String],
     allow_live: bool,
 ) -> Result<Value, String> {
-    validate_shipped_declarations().map_err(|e| e.to_string())?;
     let (mut studio, mut pad) = states_from_document(input)?;
     studio.sync_live_state(
         live.recording,

@@ -46,7 +46,6 @@ mod imp {
             flags: u32,
             tmpl: Handle,
         ) -> Handle;
-        fn CloseHandle(h: Handle) -> i32;
         fn DeviceIoControl(
             h: Handle,
             code: u32,
@@ -67,6 +66,7 @@ mod imp {
         ) -> i32;
         fn GetFileSizeEx(h: Handle, size: *mut i64) -> i32;
     }
+    use crate::win_kernel::CloseHandle;
 
     fn wide(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
@@ -131,7 +131,7 @@ mod imp {
             let more = ok == 0 && err.raw_os_error() == Some(234); // ERROR_MORE_DATA
             if ok == 0 && !more {
                 // SAFETY: h is a valid handle owned by this function.
-                unsafe { CloseHandle(h) };
+                unsafe { CloseHandle(h as *mut std::ffi::c_void) };
                 return Err(err);
             }
             if (returned as usize) < 16 {
@@ -157,7 +157,7 @@ mod imp {
             start_vcn = prev_vcn;
         }
         // SAFETY: h is a valid handle owned by this function.
-        unsafe { CloseHandle(h) };
+        unsafe { CloseHandle(h as *mut std::ffi::c_void) };
         Ok(extents)
     }
 
@@ -206,7 +206,7 @@ mod imp {
         };
         let err = io::Error::last_os_error();
         // SAFETY: h is a valid handle owned by this function.
-        unsafe { CloseHandle(h) };
+        unsafe { CloseHandle(h as *mut std::ffi::c_void) };
         if ok == 0 {
             return Err(err);
         }
@@ -225,7 +225,7 @@ mod imp {
         fn drop(&mut self) {
             if self.handle != INVALID_HANDLE_VALUE {
                 // SAFETY: self.handle is a valid Win32 handle owned by self.
-                unsafe { CloseHandle(self.handle) };
+                unsafe { CloseHandle(self.handle as *mut std::ffi::c_void) };
             }
         }
     }
