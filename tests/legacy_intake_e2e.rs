@@ -130,25 +130,21 @@ impl Server {
     fn start(data: &Path) -> Self {
         seed_settings(data);
         let port = free_port();
-        let mut child = command(data, &["--serve", &port.to_string()])
+        let child = command(data, &["--serve", &port.to_string()])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
             .spawn()
             .expect("the server starts");
-        let mut stdout = BufReader::new(child.stdout.take().expect("the server prints its address"));
+        // Own the child before checking startup so a failed assertion also stops it.
+        let mut server = Server { port, key: String::new(), child };
+        let mut stdout = BufReader::new(server.child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
         stdout.read_line(&mut line).expect("the address line arrives");
-        let address = line.trim().to_string();
-        if !address.starts_with("http://127.0.0.1:") {
-            let mut err = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = stderr.read_to_string(&mut err);
-            }
-            panic!("the server did not serve on loopback: {address:?} {err}");
-        }
-        let key = fs::read_to_string(data.join("harness-v2.key"))
-            .expect("the bearer key exists once the server starts");
-        Server { port, key: key.trim().to_string(), child }
+        assert_eq!(line.trim(), format!("http://127.0.0.1:{port}/mcp"));
+        server.key = fs::read_to_string(data.join("server.key"))
+            .expect("the bearer key exists once the server starts")
+            .trim()
+            .to_owned();
+        server
     }
 
     fn post(&self, body: &Value) -> (u16, Value) {
