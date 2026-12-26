@@ -759,7 +759,16 @@ fn the_served_request_surface_carries_the_same_catalog_as_the_command_line() {
         json!(false),
         "library_catalog schema enforces strict fields"
     );
-    for prop in ["input", "action", "root", "source", "destination", "file_name", "directory"] {
+    for prop in [
+        "input",
+        "action",
+        "root",
+        "source",
+        "destination",
+        "file_name",
+        "directory",
+        "digest",
+    ] {
         assert!(
             lib_tool["inputSchema"]["properties"].get(prop).is_some(),
             "library_catalog MCP schema missing property {prop}: {lib_tool}"
@@ -813,6 +822,84 @@ fn the_served_request_surface_carries_the_same_catalog_as_the_command_line() {
     scratch.cleanup();
 }
 
+/// The scan takes the digest field on every surface and honours it: the
+/// saved default asks for a digest of every file, and a scan that switches
+/// the digest off takes none, which only holds when the request-level field
+/// reaches the module instead of being refused by the engine's allowlist.
+#[test]
+fn the_scan_digest_field_is_accepted_and_honoured_on_every_surface() {
+    let scratch = Scratch::new();
+    library_tree(&scratch.library);
+    let mut server = LiveServer::start(&scratch.data);
+
+    let scanned = server.call(OPERATION, json!({
+        "action": "scan",
+        "root": scratch.library.display().to_string(),
+        "digest": false,
+    }));
+    assert_eq!(scanned["scan"]["added"], 7);
+    assert_eq!(scanned["scan"]["digests_taken"], 0, "the served scan honoured digest:false over the saved default");
+
+    // The command line reaches the same module through the same allowlist.
+    let again = scratch.operation(json!({
+        "action": "scan",
+        "root": scratch.library.display().to_string(),
+        "digest": false,
+    }));
+    assert_eq!(again["scan"]["added"], 0);
+    assert_eq!(again["scan"]["digests_taken"], 0, "the command line scan honoured digest:false");
+
+    // Explicit null inherits the saved default (digest_content = true) on every surface.
+    let cli_null = scratch.operation(json!({
+        "action": "scan",
+        "root": scratch.library.display().to_string(),
+        "digest": null,
+    }));
+    assert_eq!(cli_null["scan"]["digests_taken"], 7, "CLI scan with digest:null inherits saved default");
+
+    // Non-boolean, non-null digest values must be rejected identically on CLI,
+    // direct MCP, MCP object envelope, and MCP JSON-string envelope (P1-4 parity).
+    for bad_digest in [
+        json!("false"),
+        json!("true"),
+        json!(0),
+        json!(1),
+        json!([]),
+        json!({}),
+    ] {
+        let payload = json!({
+            "action": "scan",
+            "root": scratch.library.display().to_string(),
+            "digest": bad_digest,
+        });
+        let cli_err = scratch.operation_error(payload.clone());
+        assert!(
+            cli_err.to_ascii_lowercase().contains("digest"),
+            "CLI must reject non-boolean digest {bad_digest}: {cli_err}"
+        );
+        server.call_error(OPERATION, payload.clone());
+        server.call_error(OPERATION, json!({"input": payload.clone()}));
+        server.call_error(OPERATION, json!({"input": payload.to_string()}));
+    }
+
+    // `digest` is only allowed on `scan`, never on report/status/recover/save.
+    for non_scan in ["report", "status", "recover"] {
+        let payload = json!({"action": non_scan, "digest": false});
+        scratch.operation_error(payload.clone());
+        server.call_error(OPERATION, payload.clone());
+        server.call_error(OPERATION, json!({"input": payload}));
+    }
+
+    // Scoped-failure isolation: valid status and scan still succeed immediately after refusals.
+    let status = server.call_direct(OPERATION, json!({"action": "status"}));
+    assert_eq!(status["catalog"]["entries"], 7);
+    let cli_status = scratch.operation(json!({"action": "status"}));
+    assert_eq!(cli_status["catalog"]["entries"], 7);
+
+    server.stop();
+    scratch.cleanup();
+}
+
 /// A real served process speaking the product's own request protocol.
 struct LiveServer {
     data: PathBuf,
@@ -852,7 +939,7 @@ impl LiveServer {
             .to_owned();
         assert!(endpoint.contains("127.0.0.1"), "the endpoint is local");
         assert!(endpoint.contains(&port.to_string()));
-        let key_path = data.join("harness-v2.key");
+        let key_path = data.join("server.key");
         let mut key = String::new();
         for _ in 0..200 {
             if let Ok(text) = fs::read_to_string(&key_path) {

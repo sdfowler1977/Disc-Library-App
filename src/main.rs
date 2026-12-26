@@ -6,6 +6,7 @@ mod restore_presets;
 mod upscale_rust;
 mod ai_providers;
 mod unified_pipeline;
+mod audio_io;
 #[allow(dead_code)]
 mod audio_mastering;
 mod autopilot;
@@ -30,19 +31,18 @@ mod command;
 mod content_match;
 mod crash_safe_mp4;
 mod container_recording;
-mod recording_pause;
 mod dazzle_queue_widgets;
-#[allow(dead_code)] mod dazzle_restore_widgets;
+#[allow(dead_code)] mod restore_widgets;
 #[allow(dead_code)] mod disc_optical;
 mod drive_health;
 #[allow(dead_code)] mod legacy_intake;
 mod drive_watcher;
-#[allow(dead_code)] mod overrides;
+pub use disc_library::overrides;
 mod css;
 #[allow(dead_code)] mod aacs;
 mod dvd_reader;
 #[allow(dead_code)] mod dvd_subtitles;
-#[allow(dead_code)] mod pgs_subtitles;
+pub use disc_library::pgs_subtitles;
 mod library;
 mod library_catalog;
 #[allow(dead_code)] mod mp4_mux;
@@ -65,6 +65,7 @@ mod delivery_profiles;
 mod detail;
 mod detail_reconstruct;
 mod engine_cli;
+mod streaming_backend;
 mod disc;
 mod bdmv_reader;
 mod disc_identity;
@@ -86,6 +87,9 @@ mod reliability;
 #[allow(dead_code)] mod dazzle_catalog_widgets;
 mod net;
 mod network_delivery;
+mod output_projector;
+mod projector_feed;
+mod projector_window;
 #[allow(dead_code)] mod npu_scheduler;
 #[allow(dead_code)] mod accel_kernels;
 mod paint;
@@ -100,11 +104,11 @@ mod vhs_tbc;
 mod grain_dither;
 mod footage;
 mod legacy_footage;
+mod captions_operation;
 mod edit;
 mod sound;
 mod picture;
 mod render;
-mod stream;
 mod playback;
 mod overlay_removal;
 #[allow(dead_code)] mod dvd_remote;
@@ -115,11 +119,11 @@ mod picture_clock;
 #[allow(dead_code)] mod preview_viewport;
 mod dazzle_viewport;
 mod queue;
-#[allow(dead_code)] mod serve_controls;
-use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, settings_registry, transport_srt};
+mod serve_controls;
+use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, transport_srt};
 use disc_library::{dazzle_scaling_widgets, memory_budget};
-use disc_library::{streaming_outputs, dazzle_hdr_replay_widgets, dazzle_monitor_picker, dazzle_studio_mixer_widgets, dazzle_studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, media_organizer, motion_graphics, audio_restoration, render_queue, tape_audio};
+use disc_library::{streaming_outputs, dazzle_monitor_picker, dazzle_studio_mixer_widgets, scene_transitions, timeline_edl, multicam_sync, quality_guard};
+use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, disc_mastering, render_queue, scene_collections, captions_engine, tape_audio};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/container_input.rs"]
@@ -153,6 +157,12 @@ fn main() {
         if let Err(e) = bridge::headless(port.map(u64::from)) {
             eprintln!("{e}");
             std::process::exit(1)
+        }
+        // The projectors that asked for their layout to be saved keep it
+        // when the server stops.
+        if output_projector::has_session_activity() {
+            output_projector::save_layouts_on_exit();
+            output_projector::close_all_native_windows_on_exit();
         }
         return;
     }
@@ -287,10 +297,6 @@ fn main() {
     if a.get(1).is_some_and(|s| s == "--legacy-intake")
         && !a.get(2).is_some_and(|s| s.trim_start().starts_with('{'))
     {
-        if let Err(e) = dazzle_restore_widgets::validate_shipped_restore_declarations() {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
         let text = legacy_intake::cli(&a).unwrap_or_default();
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
             if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
@@ -371,10 +377,6 @@ fn main() {
         && a[1] == "--vhs-restore"
         && !a.get(2).is_some_and(|s| s.trim_start().starts_with('{'))
     {
-        if let Err(e) = dazzle_restore_widgets::validate_shipped_restore_declarations() {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
         match vhs_restore::run(&a[1..]) {
             Ok(s) => println!("{s}"),
             Err(e) => {
@@ -383,10 +385,6 @@ fn main() {
             }
         }
     } else if a.len() > 1 && a[1] == "--vhs-calibrate" {
-        if let Err(e) = dazzle_restore_widgets::validate_shipped_restore_declarations() {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
         let answer = match a.get(2) {
             Some(value) if value.trim_start().starts_with('{') => {
                 crate::engine_cli::operation_arguments("vhs_calibration", &a[2..]).and_then(
@@ -406,16 +404,26 @@ fn main() {
             }
         }
     } else if a.len() > 1 {
-        match command::cli(&a) {
+        let result = command::cli(&a);
+        // Only persist/close projector layouts if this CLI process actually
+        // opened, restored, or mutated projector sessions; unrelated commands
+        // and read-only queries never touch output_projector.json.
+        if output_projector::has_session_activity() {
+            output_projector::save_layouts_on_exit();
+            output_projector::close_all_native_windows_on_exit();
+        }
+        match result {
             Ok(s) => println!("{s}"),
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1)
             }
         }
-    } else if let Err(e) = ui::run(None, None, "") {
-        eprintln!("{e}");
-        std::process::exit(1);
+    } else {
+        if let Err(e) = ui::run(None, None, "") {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
     }
 }
 #[cfg(test)]

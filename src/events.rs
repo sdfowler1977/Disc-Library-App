@@ -1,14 +1,4 @@
 pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) -> R<()> {
-    crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
-        .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-    crate::dazzle_studio_shell::validate_shipped_studio_shell()
-        .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
-    crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
-        .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
-    crate::dazzle_monitor_picker::validate_shipped_declaration()
-        .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
-    crate::dazzle_scaling_widgets::validate_shipped_scaling_declarations()
-        .map_err(|e| format!("the shipped display scale widget declarations drifted: {e}"))?;
     let startup_target = crate::engine_cli::gui_layout_target()?;
     let win = start_scaled(
         snapshot.is_some(),
@@ -44,7 +34,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             a.page = Page::Connections;
             a.adv_open = true;
             // Hover over the "Planner runner" row (first row of the Connections Advanced panel).
-            let top = (750 - 636) / 2;
+            let top = (750 - App::connections_advanced_height()) / 2;
             a.hover = (300, top + 66 + 20);
         } else if screen == "advanced-library" {
             let settings = Shelves::load(std::path::Path::new(&a.cfg.dest));
@@ -154,6 +144,8 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         c.save_snapshot(p, screen);
         return Ok(());
     }
+    disc_os_ffi::fs::install_shutdown_handler();
+    crate::output_projector::restore_saved_layouts();
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || loop {
         if tx.send(drives()).is_err() {
@@ -351,6 +343,12 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                 }
             }
         }
+        if disc_os_ffi::fs::shutdown_requested() {
+            for j in &a.jobs {
+                j.stop.store(true, Ordering::Relaxed);
+            }
+            break;
+        }
         if QUIT.swap(false, Ordering::Relaxed) {
             if !a.jobs.iter().any(|j|j.active() && !j.external)||confirm(win,"Stop jobs started here and close Disc Library? Background workers will continue."){
  for j in &a.jobs{j.stop.store(true,Ordering::Relaxed)}
@@ -429,6 +427,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         } else {
             16
         }));
+    }
+    if crate::output_projector::has_session_activity() {
+        crate::output_projector::save_layouts_on_exit();
+        crate::output_projector::close_all_native_windows_on_exit();
     }
     Ok(())
 }

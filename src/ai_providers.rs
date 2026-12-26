@@ -23,11 +23,18 @@ use crate::disc::R;
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+static PROVIDERS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum accepted answer size from a peer.
 const MAX_REPLY: usize = 16 * 1024 * 1024;
@@ -229,13 +236,30 @@ impl OAuthToken {
             .ok_or("The token file has no access token")?;
         let refresh = v["refresh_token"].as_str().filter(|s| !s.is_empty());
         let token_type = v["token_type"].as_str().unwrap_or("Bearer").to_owned();
-        let expires_at = v["expires_at"].as_u64();
+        let expires_at = v["expires_at"]
+            .as_u64()
+            .or_else(|| v["expires_in"].as_u64().map(|secs| now().saturating_add(secs)));
         Ok(Self {
             access: Secret::new(access),
             refresh: refresh.map(Secret::new),
             token_type,
             expires_at,
         })
+    }
+
+    /// Serialize the token for atomic persistence back to `providers.json` or
+    /// its configured `token_file`. Never called for reports or logs.
+    pub fn to_json(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert("access_token".to_owned(), json!(self.access.expose()));
+        if let Some(refresh) = &self.refresh {
+            map.insert("refresh_token".to_owned(), json!(refresh.expose()));
+        }
+        map.insert("token_type".to_owned(), json!(self.token_type));
+        if let Some(expires_at) = self.expires_at {
+            map.insert("expires_at".to_owned(), json!(expires_at));
+        }
+        Value::Object(map)
     }
 
     /// A token is refreshed a minute before it expires.
@@ -383,8 +407,13 @@ impl Provider {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
-        if let Some(token) = self.auth.bearer() {
-            out.push(("Authorization".to_owned(), format!("Bearer {token}")));
+        if let Some(value) = self.auth.bearer() {
+            let header = match &self.auth {
+                Auth::ApiKey(_) => format!("Bearer {value}"),
+                Auth::OAuth(_) => value,
+                Auth::None => unreachable!(),
+            };
+            out.push(("Authorization".to_owned(), header));
         }
         out
     }
@@ -431,13 +460,25 @@ impl Provider {
                 Ok(self.envelope_request(envelope))
             }
             ProviderKind::A2a => {
+                let mut parts = vec![json!({"kind": "text", "text": task.text()})];
+                if let Some(image) = &task.image {
+                    let (mime, bytes) = split_data_uri(image);
+                    parts.push(json!({
+                        "kind": "file",
+                        "file": {
+                            "mimeType": mime,
+                            "bytes": bytes,
+                        }
+                    }));
+                }
                 let envelope = rpc(
                     1,
                     "message/send",
                     json!({"message": {
+                        "kind": "message",
                         "role": "user",
                         "messageId": task.message_id(),
-                        "parts": [{"kind": "text", "text": task.text()}],
+                        "parts": parts,
                     }}),
                 );
                 Ok(self.envelope_request(envelope))
@@ -483,6 +524,33 @@ impl Provider {
         let body = transport.send(self, &request)?;
         parse_reply(self.kind, &body)
     }
+
+    /// Ask the peer and read its answer, aborting cleanly if `cancel` fires.
+    pub fn call_cancellable(
+        &self,
+        task: &Task,
+        transport: &dyn Transport,
+        cancel: &AtomicBool,
+    ) -> R<Reply> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        let request = self.request(task)?;
+        let body = transport.send_cancellable(self, &request, cancel)?;
+        parse_reply(self.kind, &body)
+    }
+}
+
+fn split_data_uri(image: &str) -> (&str, &str) {
+    if let Some(rest) = image.strip_prefix("data:") {
+        if let Some((meta, payload)) = rest.split_once(',') {
+            let mime = meta.split(';').next().unwrap_or("image/png").trim();
+            if !mime.is_empty() && !payload.is_empty() {
+                return (mime, payload);
+            }
+        }
+    }
+    ("image/png", image)
 }
 
 /// Compare protocol revisions. Both dotted numbers and dated revisions are
@@ -744,6 +812,17 @@ fn string_list(value: &Value, path: &[&str]) -> Vec<String> {
 /// A way to reach a peer.
 pub trait Transport {
     fn send(&self, provider: &Provider, request: &Request) -> R<Vec<u8>>;
+    fn send_cancellable(
+        &self,
+        provider: &Provider,
+        request: &Request,
+        cancel: &AtomicBool,
+    ) -> R<Vec<u8>> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        self.send(provider, request)
+    }
 }
 
 /// Split an endpoint into its parts.
@@ -783,6 +862,19 @@ pub struct HttpTransport;
 
 impl Transport for HttpTransport {
     fn send(&self, provider: &Provider, request: &Request) -> R<Vec<u8>> {
+        let never = AtomicBool::new(false);
+        self.send_cancellable(provider, request, &never)
+    }
+
+    fn send_cancellable(
+        &self,
+        provider: &Provider,
+        request: &Request,
+        cancel: &AtomicBool,
+    ) -> R<Vec<u8>> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
         let (scheme, host, port, base) = match &provider.endpoint {
             Endpoint::Http { url, .. } => split_url(url)?,
             Endpoint::Stdio { .. } => {
@@ -795,39 +887,61 @@ impl Transport for HttpTransport {
         }
         path.push_str(request.path.trim_start_matches('/'));
         if scheme == "https" {
-            return encrypted_call(&host, port, &path, request);
+            return encrypted_call_cancellable(&host, port, &path, request, cancel);
         }
-        http_call(&host, port, &path, request)
+        http_call_cancellable(&host, port, &path, request, cancel)
     }
 }
 
 /// One request over the operating system encrypted transport. The peer
-/// certificate is verified by the operating system, and the connection and
-/// answer are bounded exactly as the plain transport bounds them.
-fn encrypted_call(host: &str, port: u16, path: &str, request: &Request) -> R<Vec<u8>> {
+/// certificate is verified by the operating system, the connection and answer
+/// are bounded exactly as the plain transport bounds them, and `cancel` aborts
+/// in-flight encrypted calls promptly.
+fn encrypted_call_cancellable(
+    host: &str,
+    port: u16,
+    path: &str,
+    request: &Request,
+    cancel: &AtomicBool,
+) -> R<Vec<u8>> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
     let headers: Vec<(&str, &str)> = request
         .headers
         .iter()
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
-    let reply = disc_os_ffi::tls_http::send(&disc_os_ffi::tls_http::Request {
-        verb: &request.verb,
-        host,
-        port,
-        path,
-        headers: &headers,
-        body: &request.body,
-        connect_timeout: CONNECT_TIMEOUT,
-        timeout: PEER_TIMEOUT,
-        max_reply: MAX_REPLY,
-    })?;
+    let reply = disc_os_ffi::tls_http::send_cancellable(
+        &disc_os_ffi::tls_http::Request {
+            verb: &request.verb,
+            host,
+            port,
+            path,
+            headers: &headers,
+            body: &request.body,
+            connect_timeout: CONNECT_TIMEOUT,
+            timeout: PEER_TIMEOUT,
+            max_reply: MAX_REPLY,
+        },
+        cancel,
+    )?;
     if !(200..300).contains(&reply.code) {
         return Err(format!("The peer answered with HTTP {}", reply.code));
     }
     Ok(reply.body)
 }
 
-fn http_call(host: &str, port: u16, path: &str, request: &Request) -> R<Vec<u8>> {
+fn http_call_cancellable(
+    host: &str,
+    port: u16,
+    path: &str,
+    request: &Request,
+    cancel: &AtomicBool,
+) -> R<Vec<u8>> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
     let addresses = (host, port)
         .to_socket_addrs()
         .map_err(|e| format!("Cannot reach the endpoint: {e}"))?;
@@ -838,7 +952,7 @@ fn http_call(host: &str, port: u16, path: &str, request: &Request) -> R<Vec<u8>>
     let mut socket = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
         .map_err(|e| format!("Cannot reach the endpoint: {e}"))?;
     socket
-        .set_read_timeout(Some(PEER_TIMEOUT))
+        .set_read_timeout(Some(Duration::from_millis(50)))
         .map_err(|e| e.to_string())?;
     socket
         .set_write_timeout(Some(Duration::from_secs(30)))
@@ -861,10 +975,29 @@ fn http_call(host: &str, port: u16, path: &str, request: &Request) -> R<Vec<u8>>
         .write_all(&request.body)
         .map_err(|e| e.to_string())?;
     let mut raw = Vec::new();
-    (&mut socket)
-        .take(MAX_REPLY as u64)
-        .read_to_end(&mut raw)
-        .map_err(|e| e.to_string())?;
+    let mut chunk = [0u8; 8192];
+    let deadline = Instant::now() + PEER_TIMEOUT;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("Timed out waiting for the peer answer".into());
+        }
+        let remaining = MAX_REPLY.saturating_sub(raw.len());
+        if remaining == 0 {
+            break;
+        }
+        let want = chunk.len().min(remaining);
+        match socket.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut response = httparse::Response::new(&mut headers);
     let httparse::Status::Complete(offset) = response.parse(&raw).map_err(|e| e.to_string())?
@@ -1325,6 +1458,21 @@ pub fn refresh_token(
     token: &OAuthToken,
     transport: &dyn Transport,
 ) -> R<OAuthToken> {
+    let never = AtomicBool::new(false);
+    refresh_token_cancellable(provider, token, transport, &never)
+}
+
+/// Refresh an expired bearer token through the configured token endpoint while
+/// honoring `cancel`.
+pub fn refresh_token_cancellable(
+    provider: &Provider,
+    token: &OAuthToken,
+    transport: &dyn Transport,
+    cancel: &AtomicBool,
+) -> R<OAuthToken> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
     let url = provider
         .oauth
         .token_url
@@ -1366,9 +1514,99 @@ pub fn refresh_token(
         url,
         path: String::new(),
     };
-    let answer = transport.send(&peer, &request)?;
+    let answer = transport.send_cancellable(&peer, &request, cancel)?;
     let value: Value = serde_json::from_slice(&answer).map_err(|e| e.to_string())?;
     OAuthToken::parse(&value)
+}
+
+/// Write `bytes` atomically to `path` via a unique sibling temporary file with
+/// restrictive permissions on Unix so refreshed OAuth credentials are never
+/// truncated or left world-readable.
+fn write_atomic_secret(path: &Path, bytes: &[u8]) -> R<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+    let seq = TEMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("providers.json");
+    let tmp = parent.join(format!(".{stem}.tmp.{}.{}", std::process::id(), seq));
+    let write_res = (|| -> R<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("Cannot create {}: {e}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(bytes)
+            .map_err(|e| format!("Cannot write {}: {e}", tmp.display()))?;
+        let _ = file.sync_all();
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        #[cfg(windows)]
+        {
+            let _ = err;
+            let _ = fs::remove_file(path);
+            if let Err(err2) = fs::rename(&tmp, path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("Cannot replace {}: {err2}", path.display()));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("Cannot replace {}: {err}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Atomically persist a refreshed OAuth token back to `config_path` (updating
+/// either the provider's external `token_file` or its inline `token` object in
+/// `providers.json`) so rotating single-use refresh tokens survive across
+/// subsequent requests and process restarts.
+pub fn persist_oauth_token(
+    config_path: &Path,
+    provider_id: &str,
+    fresh: &OAuthToken,
+) -> R<()> {
+    let _guard = PROVIDERS_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let text = fs::read_to_string(config_path)
+        .map_err(|e| format!("Cannot read {}: {e}", config_path.display()))?;
+    let mut doc: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("Cannot parse {}: {e}", config_path.display()))?;
+    let providers = doc["providers"]
+        .as_array_mut()
+        .ok_or("The provider file has no provider list")?;
+    let entry = providers
+        .iter_mut()
+        .find(|item| item["id"].as_str() == Some(provider_id))
+        .ok_or_else(|| format!("Provider {provider_id} is not present in {}", config_path.display()))?;
+    let base = config_path.parent().unwrap_or_else(|| Path::new("."));
+    if let Some(file) = entry["token_file"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+    {
+        let token_path = base.join(file);
+        let serialized = serde_json::to_vec_pretty(&fresh.to_json())
+            .map_err(|e| e.to_string())?;
+        return write_atomic_secret(&token_path, &serialized);
+    }
+    entry["token"] = fresh.to_json();
+    let serialized = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+    write_atomic_secret(config_path, &serialized)
 }
 
 fn encode_form(value: &str) -> String {
@@ -1431,10 +1669,18 @@ pub fn cli(a: &[String], config: &Path) -> Option<String> {
         index += 1;
     }
     if let Some(question) = question {
-        return Some(ask_peer(&registry, capability, &question, context, tool, session));
+        return Some(ask_peer(
+            &registry,
+            config,
+            capability,
+            &question,
+            context,
+            tool,
+            session,
+        ));
     }
     if refresh {
-        return Some(refresh_peer(&registry));
+        return Some(refresh_peer(&registry, config));
     }
     Some(registry.report().to_string())
 }
@@ -1442,13 +1688,14 @@ pub fn cli(a: &[String], config: &Path) -> Option<String> {
 /// Ask the chosen peer and report its answer.
 fn ask_peer(
     registry: &Registry,
+    config: &Path,
     capability: Capability,
     question: &str,
     context: Option<String>,
     tool: Option<String>,
     session: Option<String>,
 ) -> String {
-    let plan = match registry.select(capability) {
+    let mut plan = match registry.select(capability) {
         Selection::Ready(plan) => plan,
         Selection::Unavailable { reason, note } => {
             return json!({"ok": false, "reason": reason.name(), "note": note}).to_string()
@@ -1468,6 +1715,27 @@ fn ask_peer(
         Endpoint::Http { .. } => Box::new(HttpTransport),
         Endpoint::Stdio { .. } => Box::new(StdioTransport::new()),
     };
+    if let Auth::OAuth(ref token) = plan.primary.auth {
+        if token.expired(now()) {
+            match refresh_token(&plan.primary, token, transport.as_ref()) {
+                Ok(mut fresh) => {
+                    if fresh.refresh.is_none() {
+                        fresh.refresh = token.refresh.clone();
+                    }
+                    let _ = persist_oauth_token(config, &plan.primary.id, &fresh);
+                    plan.primary.auth = Auth::OAuth(fresh);
+                }
+                Err(error) => {
+                    return json!({
+                        "ok": false,
+                        "provider": plan.primary.id,
+                        "error": format!("OAuth token refresh failed: {error}"),
+                    })
+                    .to_string();
+                }
+            }
+        }
+    }
     match plan.primary.call(&task, transport.as_ref()) {
         Ok(reply) => json!({
             "ok": true,
@@ -1486,8 +1754,9 @@ fn ask_peer(
     }
 }
 
-/// Refresh the bearer token of the first peer that needs one.
-fn refresh_peer(registry: &Registry) -> String {
+/// Refresh the bearer token of the first peer that needs one and persist the
+/// refreshed token atomically back to `config`.
+fn refresh_peer(registry: &Registry, config: &Path) -> String {
     let mut found = None;
     for provider in &registry.providers {
         if provider.enabled {
@@ -1514,13 +1783,26 @@ fn refresh_peer(registry: &Registry) -> String {
         Endpoint::Stdio { .. } => Box::new(StdioTransport::new()),
     };
     match refresh_token(&provider, &token, transport.as_ref()) {
-        Ok(fresh) => json!({
-            "ok": true,
-            "provider": provider.id,
-            "refreshed": true,
-            "expires_at": fresh.expires_at,
-        })
-        .to_string(),
+        Ok(mut fresh) => {
+            if fresh.refresh.is_none() {
+                fresh.refresh = token.refresh.clone();
+            }
+            if let Err(error) = persist_oauth_token(config, &provider.id, &fresh) {
+                return json!({
+                    "ok": false,
+                    "provider": provider.id,
+                    "error": error,
+                })
+                .to_string();
+            }
+            json!({
+                "ok": true,
+                "provider": provider.id,
+                "refreshed": true,
+                "expires_at": fresh.expires_at,
+            })
+            .to_string()
+        }
         Err(error) => json!({
             "ok": false,
             "provider": provider.id,
@@ -1533,6 +1815,151 @@ fn refresh_peer(registry: &Registry) -> String {
 /// Where the registry file lives inside the application folder.
 pub fn config_path(app: &Path) -> PathBuf {
     app.join("providers.json")
+}
+
+/// Answer a plain-text or multimodal goal through the configured registry,
+/// selecting `Capability::Vision` when an image is attached, refreshing
+/// expired OAuth tokens before dispatch (and persisting refreshed tokens
+/// atomically back to `config_path` or its provider's `token_file` when
+/// supplied), binding MCP tool or ACP session shapes automatically, and
+/// honouring cancellation cleanly.
+pub fn answer_cancellable(
+    registry: &Registry,
+    config_path: Option<&Path>,
+    goal: &str,
+    context: &str,
+    image: Option<&str>,
+    cancel: &AtomicBool,
+) -> R<String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
+    let need = if image.is_some() {
+        Capability::Vision
+    } else {
+        Capability::Text
+    };
+    let plan = match registry.select(need) {
+        Selection::Ready(plan) => plan,
+        Selection::Unavailable { reason, note } => {
+            return Err(format!("{} ({})", note, reason.name()))
+        }
+    };
+    let mut last = String::from("No configured AI answered");
+    for mut provider in std::iter::once(plan.primary).chain(plan.fallback) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        if provider.kind == ProviderKind::Workflow {
+            last = format!(
+                "Provider {} requires a node graph and cannot answer plain prompts",
+                provider.id
+            );
+            continue;
+        }
+        let transport: Box<dyn Transport> = match provider.endpoint {
+            Endpoint::Http { .. } => Box::new(HttpTransport),
+            Endpoint::Stdio { .. } => Box::new(StdioTransport::new()),
+        };
+        if let Auth::OAuth(ref token) = provider.auth {
+            if token.expired(now()) {
+                match refresh_token_cancellable(&provider, token, transport.as_ref(), cancel) {
+                    Ok(mut fresh) => {
+                        if fresh.refresh.is_none() {
+                            fresh.refresh = token.refresh.clone();
+                        }
+                        if let Some(path) = config_path {
+                            if let Err(err) = persist_oauth_token(path, &provider.id, &fresh) {
+                                eprintln!(
+                                    "Warning: could not persist refreshed OAuth token for {}: {err}",
+                                    provider.id
+                                );
+                            }
+                        }
+                        provider.auth = Auth::OAuth(fresh);
+                    }
+                    Err(e) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err("Cancelled".into());
+                        }
+                        last = format!("OAuth token refresh failed for {}: {e}", provider.id);
+                        continue;
+                    }
+                }
+            }
+        }
+        let mut task = Task::new(goal);
+        if !context.is_empty() {
+            task = task.with_context(context);
+        }
+        if let Some(img) = image {
+            task.image = Some(img.to_owned());
+        }
+        match provider.kind {
+            ProviderKind::Mcp => {
+                let tool_name = provider.model.as_deref().unwrap_or("answer");
+                let mut args = json!({"goal": goal});
+                if !context.is_empty() {
+                    args["context"] = json!(context);
+                }
+                if let Some(img) = image {
+                    args["image"] = json!(img);
+                }
+                task = task.with_tool(tool_name, args);
+            }
+            ProviderKind::Acp => {
+                let init_req = provider.envelope_request(rpc(
+                    1,
+                    "initialize",
+                    json!({
+                        "protocolVersion": "1",
+                        "clientInfo": {"name": "disc-library", "version": crate::net::VERSION},
+                    }),
+                ));
+                if let Err(e) = transport.send_cancellable(&provider, &init_req, cancel) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Cancelled".into());
+                    }
+                    last = e;
+                    continue;
+                }
+                let new_req = provider.envelope_request(rpc(2, "session/new", json!({})));
+                let opened = match transport.send_cancellable(&provider, &new_req, cancel) {
+                    Ok(raw) => serde_json::from_slice::<Value>(&raw).map_err(|e| e.to_string()),
+                    Err(e) => Err(e),
+                };
+                match opened.and_then(|v| {
+                    v["result"]["sessionId"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .ok_or_else(|| "ACP peer returned no sessionId".to_owned())
+                }) {
+                    Ok(sid) => {
+                        task = task.with_session(&sid);
+                    }
+                    Err(e) => {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err("Cancelled".into());
+                        }
+                        last = e;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        match provider.call_cancellable(&task, transport.as_ref(), cancel) {
+            Ok(reply) => return Ok(reply.text),
+            Err(message) => {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Cancelled".into());
+                }
+                last = message;
+            }
+        }
+    }
+    Err(last)
 }
 
 #[cfg(test)]
@@ -2155,6 +2582,172 @@ mod tests {
         assert_eq!(report["ai_enabled"], false);
         assert_eq!(report["configured"], 0);
         assert!(cli(&["disc-library".to_owned()], &path).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn oauth_refresh_persists_rotating_tokens_to_providers_json_and_token_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "providers-oauth-persist-{}-{}",
+            std::process::id(),
+            now()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = config_path(&dir);
+
+        // Local mock server enforcing single-use rotating refresh tokens:
+        // - refresh-1 -> access-2 + refresh-2 (rejects refresh-1 if reused)
+        // - refresh-2 -> access-3 + refresh-3
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let refresh_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refresh_count_srv = refresh_count.clone();
+        let server_handle = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut next_refresh = "refresh-1".to_owned();
+            let mut active_access = "expired-1".to_owned();
+            let mut gen = 1u64;
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = vec![0u8; 8192];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                        let first_line = req.lines().next().unwrap_or("");
+                        let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+                        let (status, resp_body) = if first_line.starts_with("POST /token ") {
+                            let expected = format!("refresh_token={next_refresh}");
+                            if body.contains(&expected) {
+                                gen += 1;
+                                refresh_count_srv.fetch_add(1, Ordering::Relaxed);
+                                active_access = format!("access-{gen}");
+                                next_refresh = format!("refresh-{gen}");
+                                (
+                                    "200 OK",
+                                    json!({
+                                        "access_token": active_access,
+                                        "refresh_token": next_refresh,
+                                        "token_type": "Bearer",
+                                        "expires_at": now() + 3600
+                                    })
+                                    .to_string(),
+                                )
+                            } else {
+                                ("400 Bad Request", r#"{"error":"invalid_grant"}"#.to_owned())
+                            }
+                        } else if first_line.starts_with("POST /prompt ") {
+                            let expected_auth = format!("Authorization: Bearer {active_access}");
+                            if req.contains(&expected_auth) {
+                                ("200 OK", json!({"text": format!("ok-{active_access}")}).to_string())
+                            } else {
+                                ("401 Unauthorized", r#"{"error":"stale_token"}"#.to_owned())
+                            }
+                        } else {
+                            ("404 Not Found", "{}".to_owned())
+                        };
+                        let reply = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        // Part 1: inline `token` inside providers.json
+        let initial_doc = json!({
+            "enabled": true,
+            "providers": [{
+                "id": "rot-oauth",
+                "kind": "oauth",
+                "url": format!("http://127.0.0.1:{port}"),
+                "path": "/prompt",
+                "token_url": format!("http://127.0.0.1:{port}/token"),
+                "capabilities": ["text"],
+                "token": {
+                    "access_token": "expired-1",
+                    "refresh_token": "refresh-1",
+                    "token_type": "Bearer",
+                    "expires_at": 10
+                }
+            }]
+        });
+        std::fs::write(&cfg_path, serde_json::to_vec_pretty(&initial_doc).unwrap()).unwrap();
+
+        let never = AtomicBool::new(false);
+        let reg1 = Registry::read(&cfg_path).unwrap();
+        let ans1 = answer_cancellable(&reg1, Some(&cfg_path), "hello", "", None, &never).unwrap();
+        assert_eq!(ans1, "ok-access-2");
+        assert_eq!(refresh_count.load(Ordering::Relaxed), 1);
+
+        // Verify refreshed rotating tokens were persisted atomically back to providers.json.
+        let disk1: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(disk1["providers"][0]["token"]["access_token"], "access-2");
+        assert_eq!(disk1["providers"][0]["token"]["refresh_token"], "refresh-2");
+
+        // Second request re-reads providers.json from disk and reuses access-2 without burning refresh-1.
+        let reg2 = Registry::read(&cfg_path).unwrap();
+        let ans2 = answer_cancellable(&reg2, Some(&cfg_path), "hello2", "", None, &never).unwrap();
+        assert_eq!(ans2, "ok-access-2");
+        assert_eq!(refresh_count.load(Ordering::Relaxed), 1);
+
+        // Force expiration again -> must rotate using persisted refresh-2 -> access-3 / refresh-3.
+        let mut expired_again = disk1;
+        expired_again["providers"][0]["token"]["expires_at"] = json!(10);
+        std::fs::write(&cfg_path, serde_json::to_vec_pretty(&expired_again).unwrap()).unwrap();
+        let reg3 = Registry::read(&cfg_path).unwrap();
+        let ans3 = answer_cancellable(&reg3, Some(&cfg_path), "hello3", "", None, &never).unwrap();
+        assert_eq!(ans3, "ok-access-3");
+        assert_eq!(refresh_count.load(Ordering::Relaxed), 2);
+        let disk3: Value = serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(disk3["providers"][0]["token"]["access_token"], "access-3");
+        assert_eq!(disk3["providers"][0]["token"]["refresh_token"], "refresh-3");
+
+        // Part 2: external `token_file` updates the referenced file without inlining the secret.
+        let tok_file = dir.join("oauth.token.json");
+        std::fs::write(
+            &tok_file,
+            r#"{"access_token":"old","refresh_token":"r-old","expires_at":10}"#,
+        )
+        .unwrap();
+        let file_doc = json!({
+            "enabled": true,
+            "providers": [{
+                "id": "ext-oauth",
+                "kind": "oauth",
+                "url": format!("http://127.0.0.1:{port}"),
+                "token_file": "oauth.token.json",
+                "capabilities": ["text"]
+            }]
+        });
+        std::fs::write(&cfg_path, serde_json::to_vec_pretty(&file_doc).unwrap()).unwrap();
+        let updated = OAuthToken::parse(&json!({
+            "access_token": "new-file-access",
+            "refresh_token": "new-file-refresh",
+            "expires_in": 1800
+        }))
+        .unwrap();
+        persist_oauth_token(&cfg_path, "ext-oauth", &updated).unwrap();
+        let saved_tok: Value =
+            serde_json::from_str(&std::fs::read_to_string(&tok_file).unwrap()).unwrap();
+        assert_eq!(saved_tok["access_token"], "new-file-access");
+        assert_eq!(saved_tok["refresh_token"], "new-file-refresh");
+        assert!(saved_tok["expires_at"].as_u64().unwrap() > now());
+        let saved_cfg: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(saved_cfg["providers"][0]["token_file"], "oauth.token.json");
+        assert!(saved_cfg["providers"][0].get("token").is_none());
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = server_handle.join();
         std::fs::remove_dir_all(&dir).ok();
     }
 }

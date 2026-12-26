@@ -115,7 +115,7 @@ pub const VHS_RESTORE_COMMANDS: [&str; 8] = [
 pub fn restore_presets_declaration() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        design_widgets::parse(
+        design_widgets::parse_runtime(
             RESTORE_PRESETS_SOURCE,
             &design_widgets::WIDGET,
             design_widgets::WIDGET_CATALOG,
@@ -129,7 +129,7 @@ pub fn restore_presets_declaration() -> &'static Declaration {
 pub fn vhs_restore_declaration() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        design_widgets::parse(
+        design_widgets::parse_runtime(
             VHS_RESTORE_SOURCE,
             &design_widgets::WIDGET,
             design_widgets::WIDGET_CATALOG,
@@ -1196,7 +1196,7 @@ mod tests {
     fn the_module_carries_no_unsafe_code() {
         // The check covers the product code only: the tests below carry the
         // word inside their own literals, and a literal is not code.
-        let source = include_str!("dazzle_restore_widgets.rs");
+        let source = include_str!("restore_widgets.rs");
         let product = source
             .split_once("#[cfg(test)]")
             .map_or(source, |(head, _)| head);
@@ -1212,5 +1212,33 @@ mod tests {
     #[test]
     fn shipped_restore_page_and_widget_declarations_are_embedded_and_valid() {
         validate_shipped_restore_declarations().expect("embedded restore .dzv3 declarations valid");
+    }
+
+    #[test]
+    fn runtime_restore_declarations_load_without_bookkeeping_digest() {
+        for source in [RESTORE_PRESETS_SOURCE, VHS_RESTORE_SOURCE] {
+            let mut doc: Value = serde_json::from_str(source).expect("valid JSON");
+            doc.as_object_mut().unwrap().remove("content_digest");
+            let stripped = serde_json::to_string(&doc).expect("serialize");
+            let parsed = design_widgets::parse_runtime(
+                &stripped,
+                &design_widgets::WIDGET,
+                design_widgets::WIDGET_CATALOG,
+                "widget",
+            )
+            .expect("runtime parse must not gate on absent content_digest");
+            assert!(!parsed.nodes.is_empty());
+
+            doc["content_digest"] = json!("sha256:0000000000000000000000000000000000000000000000000000000000000000");
+            let stale = serde_json::to_string(&doc).expect("serialize");
+            let parsed_stale = design_widgets::parse_runtime(
+                &stale,
+                &design_widgets::WIDGET,
+                design_widgets::WIDGET_CATALOG,
+                "widget",
+            )
+            .expect("runtime parse must not gate on stale content_digest");
+            assert_eq!(parsed_stale.id, parsed.id);
+        }
     }
 }

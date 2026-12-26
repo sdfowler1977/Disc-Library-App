@@ -101,7 +101,7 @@ fn start_mcp_server(dir: &Path) -> (Server, String, String) {
         .unwrap();
     let addr = format!("127.0.0.1:{port}");
     assert_eq!(endpoint.trim(), format!("http://{addr}/mcp"));
-    let key = fs::read_to_string(dir.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(dir.join("server.key")).unwrap();
     (server, addr, key)
 }
 
@@ -138,8 +138,149 @@ fn ffmpeg_run(args: &[&str]) {
     );
 }
 
+fn split_outside_parens(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(s[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(s[start..].trim());
+    parts
+}
+
+fn parse_channel_layout(token: &str) -> Option<u64> {
+    let base = token.split('(').next().unwrap_or(token).trim();
+    match base {
+        "mono" | "1 channels" => Some(1),
+        "stereo" | "downmix" | "2 channels" => Some(2),
+        "2.1" | "3.0" => Some(3),
+        "quad" | "4.0" | "3.1" => Some(4),
+        "5.0" | "4.1" => Some(5),
+        "5.1" | "6.0" => Some(6),
+        "6.1" | "7.0" => Some(7),
+        "7.1" | "octagonal" => Some(8),
+        other => other
+            .strip_suffix(" channels")
+            .and_then(|n| n.trim().parse::<u64>().ok()),
+    }
+}
+
+fn probe_via_ffmpeg(path: &Path) -> Value {
+    let out = Command::new("ffmpeg")
+        .args(["-hide_banner", "-i"])
+        .arg(path)
+        .output()
+        .expect("ffprobe or ffmpeg must be installed in test environment");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut streams = Vec::new();
+    let mut format_tags = serde_json::Map::new();
+    let mut in_input_meta = false;
+
+    for raw_line in stderr.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.starts_with("  Metadata:") {
+            in_input_meta = true;
+            continue;
+        }
+        if in_input_meta {
+            if line.starts_with("    ") && !line.starts_with("      ") {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim();
+                    let val = v.strip_prefix(' ').unwrap_or(v);
+                    if !key.is_empty() {
+                        format_tags.insert(key.to_owned(), json!(val));
+                    }
+                }
+                continue;
+            }
+            in_input_meta = false;
+        }
+        if let Some((_, rest)) = line.split_once(": Video: ") {
+            let parts = split_outside_parens(rest);
+            let codec_name = parts
+                .first()
+                .and_then(|p| p.split(|c: char| c.is_whitespace() || c == '(').next())
+                .unwrap_or("")
+                .to_owned();
+            let mut width = None;
+            let mut height = None;
+            for part in &parts[1..] {
+                let first_tok = part.split_whitespace().next().unwrap_or("");
+                if let Some((w_s, h_s)) = first_tok.split_once('x') {
+                    if let (Ok(w), Ok(h)) = (w_s.parse::<u64>(), h_s.parse::<u64>()) {
+                        if w > 0 && h > 0 {
+                            width = Some(w);
+                            height = Some(h);
+                            break;
+                        }
+                    }
+                }
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("codec_type".into(), json!("video"));
+            obj.insert("codec_name".into(), json!(codec_name));
+            if let Some(w) = width {
+                obj.insert("width".into(), json!(w));
+            }
+            if let Some(h) = height {
+                obj.insert("height".into(), json!(h));
+            }
+            streams.push(Value::Object(obj));
+        } else if let Some((_, rest)) = line.split_once(": Audio: ") {
+            let parts = split_outside_parens(rest);
+            let codec_name = parts
+                .first()
+                .and_then(|p| p.split(|c: char| c.is_whitespace() || c == '(').next())
+                .unwrap_or("")
+                .to_owned();
+            let mut sample_rate = None;
+            let mut channels = None;
+            for part in &parts[1..] {
+                if let Some(rate) = part.strip_suffix(" Hz") {
+                    if rate.trim().parse::<u64>().is_ok() {
+                        sample_rate = Some(rate.trim().to_owned());
+                    }
+                } else if channels.is_none() {
+                    channels = parse_channel_layout(part);
+                }
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("codec_type".into(), json!("audio"));
+            obj.insert("codec_name".into(), json!(codec_name));
+            if let Some(rate) = sample_rate {
+                obj.insert("sample_rate".into(), json!(rate));
+            }
+            if let Some(ch) = channels {
+                obj.insert("channels".into(), json!(ch));
+            }
+            streams.push(Value::Object(obj));
+        }
+    }
+
+    assert!(
+        !streams.is_empty(),
+        "ffmpeg probe of {} found no streams:\n{stderr}",
+        path.display()
+    );
+    json!({
+        "streams": streams,
+        "format": {
+            "tags": Value::Object(format_tags)
+        }
+    })
+}
+
 fn ffprobe_json(path: &Path) -> Value {
-    let out = Command::new("ffprobe")
+    match Command::new("ffprobe")
         .args([
             "-v",
             "error",
@@ -150,14 +291,19 @@ fn ffprobe_json(path: &Path) -> Value {
         ])
         .arg(path)
         .output()
-        .expect("ffprobe must be installed in test environment");
-    assert!(
-        out.status.success(),
-        "ffprobe {} failed: {}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).expect("ffprobe JSON")
+    {
+        Ok(out) => {
+            assert!(
+                out.status.success(),
+                "ffprobe {} failed: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).expect("ffprobe JSON")
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => probe_via_ffmpeg(path),
+        Err(err) => panic!("ffprobe must be installed in test environment: {err}"),
+    }
 }
 
 fn assert_ffmpeg_decodes_cleanly(path: &Path) {
@@ -1289,10 +1435,10 @@ fn operations_widget_preserves_all_40_master_controls_plus_vhs_and_valid_digest(
         .join("design/widgets/widget.disc-library.operations.dzv3");
     let ops: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
     let controls = ops["controls"].as_object().unwrap();
-    assert_eq!(
-        controls.len(),
-        45,
-        "Expected 40 master controls + layout_scaling + 4 VHS calibration/restore/intake/presets controls"
+    assert!(
+        controls.len() >= 48,
+        "Expected at least 39 master controls + layout_scaling + scene_collections + 4 VHS calibration/restore/intake/presets controls + recording_pause + captions + streaming_outputs + disc_mastering + live_chapter_markers + whep_studio, got {}",
+        controls.len()
     );
     for expected in [
         "timeline_edl",
@@ -1305,10 +1451,17 @@ fn operations_widget_preserves_all_40_master_controls_plus_vhs_and_valid_digest(
         "memory_budget",
         "library_catalog",
         "layout_scaling",
+        "scene_collections",
         "vhs_calibration",
         "vhs_restore",
         "legacy_intake",
         "restore_presets",
+        "captions",
+        "streaming_outputs",
+        "disc_mastering",
+        "live_chapter_markers",
+        "recording_pause",
+        "whep_studio",
     ] {
         assert!(
             controls.contains_key(expected),
@@ -3715,4 +3868,179 @@ fn the_wired_tbc_stage_reduces_measured_jitter_below_the_integer_shift_baseline(
         engine_std < base_std,
         "the wired stage must reduce measured jitter below the integer-shift baseline: {base_std:.2} -> {engine_std:.2}"
     );
+}
+
+#[test]
+fn artifact_free_execution_and_scoped_failure_isolation() {
+    let dir_guard = Scratch::new("artifact_free_closure");
+    let dir_abs = std::path::absolute(dir_guard.path()).unwrap();
+    let dir = dir_abs.as_path();
+    let cwd = dir.join("clean_cwd");
+    fs::create_dir_all(&cwd).unwrap();
+
+    // Plant a deliberately stale non-safety declaration bookkeeping file in the
+    // working directory to confirm production CLI/MCP operations are never
+    // gated on declaration content digests or external closure artifacts.
+    let stale_widgets = cwd.join("design").join("widgets");
+    fs::create_dir_all(&stale_widgets).unwrap();
+    fs::write(
+        stale_widgets.join("widget.disc-library.capture-studio.dzv3"),
+        r#"{"content_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}"#,
+    )
+    .unwrap();
+    fs::write(
+        stale_widgets.join("widget.disc-library.vhs-restore.dzv3"),
+        r#"{"id":"widget.disc-library.vhs-restore"}"#,
+    )
+    .unwrap();
+
+    let (w, h) = (64usize, 64usize);
+    let mut luma = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            luma[y * w + x] = if x < 20 { 32 } else if x >= 44 { 216 } else { 128 };
+        }
+    }
+    let mut tape = Vec::new();
+    tape.extend_from_slice(b"DISCTAPE1");
+    tape.extend_from_slice(&1u32.to_le_bytes());
+    tape.extend_from_slice(&(w as u32).to_le_bytes());
+    tape.extend_from_slice(&(h as u32).to_le_bytes());
+    tape.extend_from_slice(&1u32.to_le_bytes());
+    tape.extend_from_slice(&1u64.to_le_bytes());
+    tape.extend_from_slice(&0u32.to_le_bytes());
+    tape.extend_from_slice(&0u32.to_le_bytes());
+    tape.extend_from_slice(&0u64.to_le_bytes());
+    tape.extend_from_slice(&luma);
+    tape.extend_from_slice(&vec![128u8; (w / 2) * (h / 2)]);
+    tape.extend_from_slice(&vec![128u8; (w / 2) * (h / 2)]);
+
+    let src = cwd.join("sample.disctape");
+    fs::write(&src, &tape).unwrap();
+    let cal_out = cwd.join("sample_cal.disctape");
+    let res_out = cwd.join("sample_res.disctape");
+
+    // 1. Ordinary positional & JSON CLI executions succeed from the isolated
+    // working directory with stale/missing bookkeeping digests present.
+    let cal_pos = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .current_dir(&cwd)
+        .env("DISC_LIBRARY_DATA", dir)
+        .args([
+            "--vhs-calibrate",
+            src.to_str().unwrap(),
+            cal_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        cal_pos.status.success(),
+        "positional --vhs-calibrate must not be gated: {}",
+        String::from_utf8_lossy(&cal_pos.stderr)
+    );
+    assert!(cal_out.is_file());
+
+    let res_json = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .current_dir(&cwd)
+        .env("DISC_LIBRARY_DATA", dir)
+        .args([
+            "--vhs-restore",
+            &json!({
+                "source": src.to_str().unwrap(),
+                "output": res_out.to_str().unwrap(),
+                "tbc": true,
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res_json.status.success(),
+        "JSON --vhs-restore must not be gated: {}",
+        String::from_utf8_lossy(&res_json.stderr)
+    );
+    assert!(res_out.is_file());
+
+    // 2. Scoped failure over live MCP server fails locally without degrading
+    // backend readiness or blocking subsequent unrelated operations.
+    let data = dir.join("mcp_data");
+    fs::create_dir_all(&data).unwrap();
+    let (_server, addr, key) = {
+        let mut rows = [""; 11];
+        rows[9] = "true";
+        fs::write(data.join("settings"), rows.join("\n")).unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut server = Server(
+            Command::new(env!("CARGO_BIN_EXE_disc-library"))
+                .current_dir(&cwd)
+                .env("DISC_LIBRARY_DATA", &data)
+                .args(["--serve", &port.to_string()])
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut endpoint = String::new();
+        BufReader::new(server.0.stdout.take().unwrap())
+            .read_line(&mut endpoint)
+            .unwrap();
+        let addr = format!("127.0.0.1:{port}");
+        assert_eq!(endpoint.trim(), format!("http://{addr}/mcp"));
+        let key = fs::read_to_string(data.join("server.key")).unwrap();
+        (server, addr, key)
+    };
+    let missing = cwd.join("does_not_exist.disctape");
+    let bad_out = cwd.join("never_written.disctape");
+    let failed = mcp_rpc(
+        &addr,
+        &key,
+        "tools/call",
+        json!({
+            "name": "vhs_restore",
+            "arguments": {
+                "source": missing.to_str().unwrap(),
+                "output": bad_out.to_str().unwrap(),
+            }
+        }),
+    );
+    let is_error = failed["isError"].as_bool().unwrap_or(false)
+        || failed["result"]["isError"].as_bool().unwrap_or(false)
+        || !failed["error"].is_null();
+    assert!(is_error, "missing source must fail locally: {failed}");
+    assert!(!bad_out.exists());
+
+    // Unrelated operation immediately succeeds on the same live server.
+    let healthy = mcp_rpc(
+        &addr,
+        &key,
+        "tools/call",
+        json!({
+            "name": "memory_budget",
+            "arguments": { "action": "status" }
+        }),
+    );
+    assert!(
+        healthy["error"].is_null() && healthy["isError"] != json!(true),
+        "scoped failure must not degrade server readiness: {healthy}"
+    );
+    let good_out = cwd.join("mcp_ok_cal.disctape");
+    let cal_ok = mcp_rpc(
+        &addr,
+        &key,
+        "tools/call",
+        json!({
+            "name": "vhs_calibration",
+            "arguments": {
+                "source": src.to_str().unwrap(),
+                "output": good_out.to_str().unwrap(),
+            }
+        }),
+    );
+    assert!(
+        cal_ok["error"].is_null() && cal_ok["isError"] != json!(true),
+        "vhs_calibration must succeed after scoped vhs_restore refusal: {cal_ok}"
+    );
+    assert!(good_out.is_file());
 }

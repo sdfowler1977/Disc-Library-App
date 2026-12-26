@@ -123,7 +123,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:a8fdb689dbb3aa04369c059da484862c130aa15515f6b775f94c34751e057d74",
+  "content_digest": "sha256:17833090d39fc691eb29cef4cc83a582023e06591a449ad3eb91c30da4075ce1",
   "data_contracts": [
     "product.mode",
     "studio.workspace",
@@ -878,6 +878,72 @@
         },
         "slot": "actions",
         "stable_id": "0d5bda7d-ae88-5367-beb3-e1936c3f5e7f",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.pro-studio-workspace.actions.chapter_marker",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 28,
+          "minimum_width_dip": 120,
+          "order": 11,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "pro:chapter_marker",
+          "label": "Add Chapter Marker"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Drop a chapter marker on the recording that is running.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Add Chapter Marker",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "df1fce46-099e-4db2-a784-38721f286d2f",
+        "type": "component.v3.control.button",
+        "widget_class": "button"
+      },
+      {
+        "children": [],
+        "id": "widget.disc-library.pro-studio-workspace.actions.split_recording",
+        "layout": {
+          "container_queries": "required",
+          "minimum_height_dip": 28,
+          "minimum_width_dip": 120,
+          "order": 12,
+          "overflow": "clip",
+          "placement": "fill",
+          "slot": "actions",
+          "translation_expansion_percent": 100
+        },
+        "properties": {
+          "command": "pro:split_recording",
+          "label": "Split Recording"
+        },
+        "semantics": {
+          "chart_or_scene_alternative": "not_applicable",
+          "description": "Split the recording that is running at its current position.",
+          "focusable": true,
+          "keyboard_operation": "complete",
+          "name": "Split Recording",
+          "non_drag_alternative": "required",
+          "protected": false,
+          "role": "button",
+          "status_announcements": "required"
+        },
+        "slot": "actions",
+        "stable_id": "4132692d-2d15-4ae1-8afa-665d4545684a",
         "type": "component.v3.control.button",
         "widget_class": "button"
       }

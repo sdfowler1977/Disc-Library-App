@@ -13,7 +13,7 @@
 
 use crate::disc::{Io, R};
 use crate::media_pipeline::cleanup::{
-    compensate_with_workers, measure_motion_with_workers, MOTION_BLOCK, MOTION_RANGE,
+    compensate_with_gate, measure_motion_with_cap, MOTION_BLOCK, MOTION_RANGE,
 };
 use serde_json::{json, Value};
 use std::{path::Path, thread};
@@ -1416,7 +1416,7 @@ impl TemporalDenoise {
         }
         let strength = strength.clamp(0.0, 1.0);
         let weight = strength / (1.0 + strength);
-        let field = measure_motion_with_workers(
+        let field = measure_motion_with_cap(
             src,
             &self.previous,
             self.width,
@@ -1424,8 +1424,9 @@ impl TemporalDenoise {
             MOTION_BLOCK,
             MOTION_RANGE,
             bands,
+            24.0,
         );
-        compensate_with_workers(
+        compensate_with_gate(
             src,
             &self.previous,
             &field,
@@ -1433,6 +1434,8 @@ impl TemporalDenoise {
             self.height,
             weight,
             bands,
+            14.0,
+            26.0,
             out,
         );
         self.previous.copy_from_slice(out);
