@@ -80,19 +80,18 @@
     "capture.source.selection",
     "capture.dpi.framing"
   ],
-  "content_digest": "sha256:651245157e7cb0c21297a76b05c26427290e251d0b6ef6087f10038e45f3203b",
+  "content_digest": "sha256:55212a4cd5f802219a69294559c2e53ec67b586834ae90152dec18e24cb8e9b6",
   "data_contracts": [
     "capture.monitor.focus",
     "capture.crop.bounds"
   ],
   "declaration_kind": "widget",
   "description": "The controls that pick the monitors or window a capture focuses on and the area the capture crops.",
-  "format": "dazzle.source.v3",
+  "format": "disc-library.widget",
   "host_contract": {
     "caller_owned": true,
-    "format": "dazzle.universal-host.v1",
-    "host_id": "host.dazzle.universal",
-    "host_version": "1.0.0",
+    "format": "disc-library.host",
+    "host_id": "host.disc-library",
     "slot_catalog": {
       "catalog": "slot_catalog.widget",
       "ownership": "widget_owned",
@@ -121,10 +120,9 @@
     "visible_focus_min_dip": 2
   },
   "migration": {
-    "migration_policy": "native_v3_preserve_stable_ids",
+    "migration_policy": "preserve_stable_ids",
     "replacement": "none",
-    "source_format": "dazzle.source.v3",
-    "source_schema": 3
+    "source_format": "disc-library.widget"
   },
   "object_tree": {
     "children": [
@@ -167,7 +165,7 @@
         },
         "slot": "decoration",
         "stable_id": "7dbd3735-a08d-4b0b-9bbb-2218712cb3a7",
-        "type": "component.v3.layout.group",
+        "type": "component.layout.group",
         "widget_class": "panel"
       },
       {
@@ -207,7 +205,7 @@
             },
             "slot": "content",
             "stable_id": "84695f61-1f84-4ff7-b88d-c6ea5f607999",
-            "type": "component.v3.control.toggle",
+            "type": "component.control.toggle",
             "widget_class": "toggle"
           },
           {
@@ -245,7 +243,7 @@
             },
             "slot": "content",
             "stable_id": "0ea7e74f-47ca-4145-bb7f-232cb70d8d76",
-            "type": "component.v3.control.toggle",
+            "type": "component.control.toggle",
             "widget_class": "toggle"
           },
           {
@@ -284,7 +282,7 @@
             },
             "slot": "content",
             "stable_id": "a5b4882e-95af-48ae-b466-15172fb72e56",
-            "type": "component.v3.control.toggle",
+            "type": "component.control.toggle",
             "widget_class": "toggle"
           },
           {
@@ -326,7 +324,7 @@
             },
             "slot": "content",
             "stable_id": "3e71b48c-94d1-4a76-87f2-6d5d1a904e11",
-            "type": "component.v3.control.list",
+            "type": "component.control.list",
             "widget_class": "list"
           }
         ],
@@ -366,7 +364,7 @@
         },
         "slot": "content",
         "stable_id": "9a0cfc28-0c32-4cd7-aca3-5ed244c3b737",
-        "type": "component.v3.layout.group",
+        "type": "component.layout.group",
         "widget_class": "group"
       },
       {
@@ -408,7 +406,7 @@
             },
             "slot": "content",
             "stable_id": "5c14f8a2-631b-42e9-9d25-83b0f4721c6a",
-            "type": "component.v3.control.list",
+            "type": "component.control.list",
             "widget_class": "list"
           },
           {
@@ -447,7 +445,7 @@
             },
             "slot": "content",
             "stable_id": "74b29e31-18c4-4f08-a61e-92c84d5b30f2",
-            "type": "component.v3.control.selector",
+            "type": "component.control.selector",
             "widget_class": "selector"
           }
         ],
@@ -482,7 +480,7 @@
         },
         "slot": "content",
         "stable_id": "c8234a19-5f72-4d3c-94b1-208f71a6e9d3",
-        "type": "component.v3.layout.group",
+        "type": "component.layout.group",
         "widget_class": "group"
       },
       {
@@ -523,7 +521,7 @@
             },
             "slot": "content",
             "stable_id": "e19a3d47-82f0-46bc-9e35-4176cb8204a8",
-            "type": "component.v3.control.text_input",
+            "type": "component.control.text_input",
             "widget_class": "text_input"
           },
           {
@@ -562,7 +560,7 @@
             },
             "slot": "content",
             "stable_id": "9f04b7c2-3d18-48e5-b5a2-7c9012fe4d81",
-            "type": "component.v3.control.switch",
+            "type": "component.control.switch",
             "widget_class": "switch"
           },
           {
@@ -599,7 +597,7 @@
             },
             "slot": "content",
             "stable_id": "4b62e910-7c45-4319-8a6f-1e5398d0b7c4",
-            "type": "component.v3.control.toggle",
+            "type": "component.control.toggle",
             "widget_class": "toggle"
           },
           {
@@ -636,7 +634,7 @@
             },
             "slot": "content",
             "stable_id": "6d83a154-2b79-4c8e-91f3-50a7c62e89b5",
-            "type": "component.v3.control.toggle",
+            "type": "component.control.toggle",
             "widget_class": "toggle"
           }
         ],
@@ -670,7 +668,7 @@
         },
         "slot": "content",
         "stable_id": "17a94c63-8e21-4b5f-a392-84d16f305b29",
-        "type": "component.v3.layout.group",
+        "type": "component.layout.group",
         "widget_class": "group"
       },
       {
@@ -710,7 +708,7 @@
             },
             "slot": "content",
             "stable_id": "258d040b-7951-4227-b810-3753bab9557f",
-            "type": "component.v3.overlay.crop_rectangle",
+            "type": "component.overlay.crop_rectangle",
             "widget_class": "overlay"
           }
         ],
@@ -744,7 +742,7 @@
         },
         "slot": "content",
         "stable_id": "ff60d9fc-e4ac-4daa-8ee0-e5e735f18eb7",
-        "type": "component.v3.layout.group",
+        "type": "component.layout.group",
         "widget_class": "group"
       },
       {
@@ -785,7 +783,7 @@
             },
             "slot": "content",
             "stable_id": "13c806b6-8bbd-40d2-af31-91dfc47c0d10",
-            "type": "component.v3.control.switch",
+            "type": "component.control.switch",
             "widget_class": "switch"
           },
           {
@@ -823,7 +821,7 @@
             },
             "slot": "content",
             "stable_id": "0b1e31a0-f58b-4157-9239-0e3cdbf4c8c1",
-            "type": "component.v3.control.stepper",
+            "type": "component.control.stepper",
             "widget_class": "stepper"
           }
         ],
@@ -857,7 +855,7 @@
         },
         "slot": "content",
         "stable_id": "ad9b3050-71d8-44ff-9f02-c39cc9e59861",
-        "type": "component.v3.layout.group",
+        "type": "component.layout.group",
         "widget_class": "group"
       },
       {
@@ -902,7 +900,7 @@
         },
         "slot": "status",
         "stable_id": "0cefde6e-37f3-4007-83c2-945b40e76503",
-        "type": "component.v3.feedback.state_surface",
+        "type": "component.feedback.state_surface",
         "widget_class": "state_surface"
       },
       {
@@ -939,7 +937,7 @@
         },
         "slot": "actions",
         "stable_id": "b2d32129-c887-4c26-885d-f1a5ea6255b2",
-        "type": "component.v3.control.button",
+        "type": "component.control.button",
         "widget_class": "button"
       },
       {
@@ -977,7 +975,7 @@
         },
         "slot": "actions",
         "stable_id": "dd3e45d4-7206-4e1f-a906-4a89b6302d2f",
-        "type": "component.v3.control.button",
+        "type": "component.control.button",
         "widget_class": "button"
       },
       {
@@ -1013,7 +1011,7 @@
         },
         "slot": "actions",
         "stable_id": "8a41e270-5c19-49d3-b247-3f809c164a5d",
-        "type": "component.v3.control.button",
+        "type": "component.control.button",
         "widget_class": "button"
       },
       {
@@ -1049,7 +1047,7 @@
         },
         "slot": "actions",
         "stable_id": "2c95f183-7d4b-4e62-89a1-6b340e72c9f0",
-        "type": "component.v3.control.button",
+        "type": "component.control.button",
         "widget_class": "button"
       },
       {
@@ -1085,7 +1083,7 @@
         },
         "slot": "actions",
         "stable_id": "f360d492-1a8c-47b5-9c38-04e18b537a2e",
-        "type": "component.v3.control.button",
+        "type": "component.control.button",
         "widget_class": "button"
       }
     ],
@@ -1118,7 +1116,7 @@
     },
     "slot": "root",
     "stable_id": "e4076551-f816-4608-bacc-d8f9ee4ea765",
-    "type": "component.v3.layout.group",
+    "type": "component.layout.group",
     "widget_class": "widget"
   },
   "slots": [
@@ -1184,8 +1182,8 @@
     "effective_date": "2026-08-26",
     "id": "universal-template-minimum",
     "normative": true,
-    "reference": "/home/shawn/Downloads/UNIVERSAL_TEMPLATE_MINIMUM.md",
-    "revision": "SOTA Baseline 8.0",
+    "reference": "product-ui-contract",
+    "revision": "current",
     "runtime_authority": false
   },
   "state_matrix": [

@@ -1432,7 +1432,7 @@ fn real_mp4_and_dv_avi_preserve_all_audio_tracks_through_calibration_and_restore
 #[test]
 fn operations_widget_preserves_all_39_master_controls_plus_vhs_and_valid_digest() {
     let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.dzv3");
+        .join("design/widgets/widget.disc-library.operations.widget.json");
     let ops: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
     let controls = ops["controls"].as_object().unwrap();
     assert!(
@@ -2276,7 +2276,7 @@ fn mcp_tools_list_schemas_dzv3_sources_parity_and_delay_limit_minimum() {
     assert_eq!(intake_props["sources"]["items"]["type"], "string");
 
     let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.dzv3");
+        .join("design/widgets/widget.disc-library.operations.widget.json");
     let ops: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
     let intake_fields: Vec<&str> = ops["controls"]["legacy_intake"]["fields"]
         .as_array()

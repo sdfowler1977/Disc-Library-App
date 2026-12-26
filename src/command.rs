@@ -719,7 +719,7 @@ fn shipped_widget_declarations() {
     crate::dazzle_studio_shell::validate_shipped_studio_shell().unwrap();
     crate::dazzle_hdr_replay_widgets::validate_shipped_declarations().unwrap();
     crate::dazzle_codec_widgets::validate_shipped_codec_declarations().unwrap();
-    crate::dazzle_monitor_picker::validate_shipped_declaration().unwrap();
+    crate::capture_monitor_picker::validate_shipped_declaration().unwrap();
     crate::dazzle_restore_widgets::validate_shipped_restore_declarations().unwrap();
     crate::dazzle_scaling_widgets::validate_shipped_scaling_declarations().unwrap();
 }

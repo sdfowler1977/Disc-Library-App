@@ -204,7 +204,6 @@ fn create(
         Ok((win, scale))
     })
 }
-#[cfg(test)]
 pub fn start(hidden: bool) -> H {
     { create("Disc Library", hidden, false, None) }
         .unwrap_or_else(|e| {

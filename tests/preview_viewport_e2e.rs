@@ -14,17 +14,61 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-fn workspace(name: &str) -> PathBuf {
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("the clock is after the epoch")
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!(
-        "preview-viewport-{name}-{}-{stamp}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&path).expect("the scratch directory is created");
-    path
+struct TempWorkspace(PathBuf);
+
+impl TempWorkspace {
+    fn new(name: &str) -> Self {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock is after the epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "preview-viewport-{name}-{}-{stamp}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).expect("the scratch directory is created");
+        Self(path)
+    }
+
+    fn join<P: AsRef<Path>>(&self, path: P) -> PathBuf {
+        self.0.join(path)
+    }
+}
+
+impl std::ops::Deref for TempWorkspace {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for TempWorkspace {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::ffi::OsStr> for TempWorkspace {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.0.as_os_str()
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        for _ in 0..12 {
+            match fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+            }
+        }
+    }
+}
+
+fn workspace(name: &str) -> TempWorkspace {
+    TempWorkspace::new(name)
 }
 
 fn binary() -> &'static str {
@@ -394,6 +438,9 @@ fn the_five_settings_are_registered_and_read_at_run_time() {
         ("preview_viewport.split_compare_ratio", "number"),
         ("preview_viewport.zoom_step_percent", "whole number"),
         ("preview_viewport.checkerboard_alpha", "switch"),
+        ("preview_viewport.resampler", "text"),
+        ("preview_viewport.tone_map", "text"),
+        ("preview_viewport.accelerator", "text"),
     ] {
         let described = cli_json(&data, &["--settings-get", key]);
         assert_eq!(described["key"], key);
@@ -451,7 +498,7 @@ fn preview_viewport_is_served_over_rpc_and_its_widget_entry_self_verifies() {
 
     // Check the actual operation inventory without freezing the size of the catalog.
     let widget_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.dzv3");
+        .join("design/widgets/widget.disc-library.operations.widget.json");
     let widget: Value =
         serde_json::from_str(&fs::read_to_string(&widget_path).expect("the widget reads")).unwrap();
     let control = widget["controls"]["preview_viewport"]
@@ -464,7 +511,8 @@ fn preview_viewport_is_served_over_rpc_and_its_widget_entry_self_verifies() {
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert_eq!(actions, ["inspect", "transform", "compare", "guides"]);
+    assert_eq!(actions, ["inspect", "transform", "compare", "guides", "scopes"]);
+    assert_eq!(widget["format"], "disc-library.widget");
     assert!(control["fields"].as_array().unwrap().len() >= 4);
     for &(name, _, _) in disc_library::settings_registry::OPERATIONS {
         assert!(widget["controls"][name].is_object(), "missing {name}");
@@ -536,7 +584,7 @@ fn local_sessions_share_the_viewport_and_recover_from_scoped_failures() {
     // A stale optional sidecar in the working directory must not affect the
     // local operation, any listener, or another command on the same listener.
     fs::write(
-        widgets.join("widget.disc-library.capture-monitor-picker.dzv3"),
+        widgets.join("widget.disc-library.capture-monitor-picker.widget.json"),
         br#"{"content_digest":"stale"}"#,
     )
     .unwrap();
@@ -796,5 +844,374 @@ fn large_rasters_keep_exact_rows_and_honor_the_current_memory_mode() {
         &root,
         json!({"action":"compare", "source_a":source, "source_b":source}),
     );
-    assert_eq!(report["metrics"], json!({"mae":0.0,"psnr_db":null}));
+    assert_eq!(report["metrics"]["mae"], 0.0);
+    assert!(report["metrics"]["psnr_db"].is_null());
+    assert_eq!(report["metrics"]["ssim"], 1.0);
+}
+
+fn write_solid_mp4(path: &Path, width: usize, height: usize, frames_yuv: &[(u8, u8, u8)]) {
+    use disc_library::media_pipeline::{
+        compute::ComputeTopology,
+        h264::RealH264Encoder,
+        mp4::Mp4Writer,
+        types::{MediaTags, MemoryPolicy},
+    };
+    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut enc = RealH264Encoder::new(width, height, 24, 1000);
+    let mut writer =
+        Mp4Writer::create(path, width as u32, height as u32, 24, &MediaTags::default(), &[])
+            .expect("create MP4 writer");
+    writer.set_picture_rate(24, 1).expect("set picture rate");
+    writer.set_video_config(enc.avcc_record());
+    for (i, &(y_val, u_val, v_val)) in frames_yuv.iter().enumerate() {
+        let y = vec![y_val; width * height];
+        let u = vec![u_val; (width / 2) * (height / 2)];
+        let v = vec![v_val; (width / 2) * (height / 2)];
+        let (encoded, _) = enc.encode_yuv420p(&topo, &y, &u, &v, i as u64, i == 0);
+        writer
+            .write_video_sample(&encoded.avcc_sample, encoded.keyframe)
+            .expect("write video sample");
+    }
+    writer.finish().expect("finish MP4");
+}
+
+#[test]
+fn media_pipeline_mp4_and_mpeg2_frames_carry_timing_color_and_scopes() {
+    let root = workspace("media-pipeline");
+    let data = root.join("data");
+    fs::create_dir_all(&data).expect("data directory");
+
+    let mp4_path = root.join("clip.mp4");
+    write_solid_mp4(&mp4_path, 32, 16, &[(60, 128, 128), (150, 128, 128), (220, 128, 128)]);
+
+    // Inspect frame 2 via explicit index and frame 1 via SMPTE timecode.
+    let inspected = operation(
+        &data,
+        json!({"action": "inspect", "source": mp4_path, "frame": 2, "include_scopes": true}),
+    );
+    assert_eq!(inspected["media"]["kind"], "video");
+    assert_eq!(inspected["media"]["container"], "mp4");
+    assert_eq!(inspected["media"]["codec"], "h264");
+    assert_eq!(inspected["media"]["frame_count"], 3);
+    assert_eq!(inspected["media"]["frame_index"], 2);
+    assert_eq!(inspected["media"]["timecode"], "00:00:00:02");
+    assert_eq!(inspected["media"]["fps"], json!([24, 1]));
+    assert!(inspected["color"]["space"].is_string());
+    assert!(inspected["scopes"]["waveform"]["statistics"]["mean_ire"].as_f64().is_some());
+    assert!(inspected["execution"]["selected"].is_string());
+
+    let by_tc = operation(
+        &data,
+        json!({"action": "inspect", "source": mp4_path, "timecode": "00:00:00:01"}),
+    );
+    assert_eq!(by_tc["media"]["frame_index"], 1);
+    assert_eq!(by_tc["media"]["timecode"], "00:00:00:01");
+
+    // Transform an MP4 frame into a real PNG output with Lanczos scaling.
+    let png_out = root.join("mp4_frame.png");
+    let transformed = operation(
+        &data,
+        json!({
+            "action": "transform",
+            "source": mp4_path,
+            "frame": 2,
+            "output": png_out,
+            "width": 64,
+            "height": 32,
+            "resampler": "lanczos",
+            "show_safe_guides": false
+        }),
+    );
+    assert_eq!(transformed["format"], "png");
+    assert_eq!(transformed["media"]["container"], "mp4");
+    let png_bytes = fs::read(&png_out).expect("PNG output written");
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // Compare frame 0 vs frame 2 of the same MP4 video in difference mode.
+    let diff_out = root.join("mp4_diff.png");
+    let compared = operation(
+        &data,
+        json!({
+            "action": "compare",
+            "source_a": mp4_path,
+            "source_b": mp4_path,
+            "frame_a": 0,
+            "frame_b": 2,
+            "compare_mode": "difference",
+            "output": diff_out,
+            "show_safe_guides": false
+        }),
+    );
+    assert_eq!(compared["compare_mode"], "difference");
+    assert!(compared["metrics"]["mae"].as_f64().unwrap() > 10.0);
+    assert!(compared["metrics"]["ssim"].as_f64().unwrap() < 0.99);
+    assert!(diff_out.is_file());
+
+    // Scopes action on a real MPEG-2 elementary stream decoded through media_pipeline.
+    let mpeg2_path = root.join("clip.m2v");
+    let mpeg2_bytes = disc_library::media_pipeline::mpeg2::generate_mpeg2_clip(
+        &disc_library::media_pipeline::mpeg2::Mpeg2ClipSpec {
+            width: 32,
+            height: 16,
+            aspect: disc_library::media_pipeline::mpeg2::VideoAspect::Ratio16x9,
+            frame_count: 2,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 160,
+        },
+    );
+    fs::write(&mpeg2_path, mpeg2_bytes).expect("write MPEG-2 clip");
+    let scopes = operation(
+        &data,
+        json!({"action": "scopes", "source": mpeg2_path, "frame": 1}),
+    );
+    assert_eq!(scopes["action"], "scopes");
+    assert_eq!(scopes["media"]["container"], "mpeg2_es");
+    assert_eq!(scopes["media"]["codec"], "mpeg2video");
+    assert_eq!(scopes["media"]["frame_index"], 1);
+    assert_eq!(scopes["scopes"]["precision_bits"], 16);
+    assert_eq!(scopes["scopes"]["histogram"]["bins"], 256);
+    assert!(scopes["scopes"]["parade"]["red"]["mean_16"].as_f64().is_some());
+}
+
+#[test]
+fn alpha_checkerboard_composites_real_transparency_and_preserves_16bit_hdr() {
+    use disc_library::preview_media_io::{encode_png_rgba, ColorMetadata, FrameData, MediaMetadata};
+    let root = workspace("alpha-hdr");
+    let data = root.join("data");
+    fs::create_dir_all(&data).expect("data directory");
+
+    // 16x8 RGBA16 PNG:
+    // - (0, 0) fully transparent (alpha = 0) -> dark checkerboard cell [64,64,64]
+    // - (8, 0) fully transparent (alpha = 0) -> light checkerboard cell [128,128,128]
+    // - (1, 0) 50% semi-transparent red (r=65535, g=0, b=0, a=32768) over dark cell [64,64,64] -> [160,32,32]
+    // - (2, 0) 100% opaque blue (r=0, g=0, b=65535, a=65535) -> [0,0,255]
+    let w = 16u32;
+    let h = 8u32;
+    let mut rgba16 = vec![0u16; (w * h * 4) as usize];
+    // (1, 0) semi-transparent red
+    rgba16[4] = 65_535;
+    rgba16[7] = 32_768;
+    // (2, 0) opaque blue with non-8-bit 16-bit green nuance (12345)
+    rgba16[9] = 12_345;
+    rgba16[10] = 65_535;
+    rgba16[11] = 65_535;
+    let src_frame = FrameData::from_rgba16(
+        w,
+        h,
+        rgba16,
+        16,
+        true,
+        ColorMetadata::default(),
+        MediaMetadata {
+            container: "png".into(),
+            bit_depth: 16,
+            channels: 4,
+            has_alpha: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let alpha_png = root.join("alpha16.png");
+    fs::write(&alpha_png, encode_png_rgba(&src_frame, 16)).unwrap();
+
+    // Checkerboard ON composites alpha over the 8x8 checkerboard inside the image!
+    let comp_ppm = root.join("alpha_checked.ppm");
+    let res = operation(
+        &data,
+        json!({
+            "action": "transform",
+            "source": alpha_png,
+            "output": comp_ppm,
+            "checkerboard_alpha": true,
+            "show_safe_guides": false,
+            "output_bit_depth": "8"
+        }),
+    );
+    assert_eq!(res["picture"]["has_alpha"], true);
+    assert_eq!(res["picture"]["bit_depth"], 16);
+    let raw = fs::read(&comp_ppm).unwrap();
+    let hdr = b"P6\n16 8\n255\n";
+    let raster = &raw[hdr.len()..];
+    assert_eq!(&raster[0..3], &[64, 64, 64], "alpha=0 in cell (0,0) shows dark checkerboard");
+    assert_eq!(&raster[8 * 3..8 * 3 + 3], &[128, 128, 128], "alpha=0 in cell (1,0) shows light checkerboard");
+    let semi = &raster[3..6];
+    assert!((semi[0] as i32 - 160).abs() <= 1 && (semi[1] as i32 - 32).abs() <= 1 && (semi[2] as i32 - 32).abs() <= 1,
+        "50% red over dark checkerboard expected ~[160,32,32], got {semi:?}");
+    assert_eq!(raster[2 * 3 + 2], 255, "opaque blue channel preserved");
+
+    // Checkerboard OFF + 16-bit PAM output preserves full 16-bit precision & alpha!
+    let pam_out = root.join("preserved16.pam");
+    let res16 = operation(
+        &data,
+        json!({
+            "action": "transform",
+            "source": alpha_png,
+            "output": pam_out,
+            "checkerboard_alpha": false,
+            "show_safe_guides": false,
+            "output_bit_depth": "16"
+        }),
+    );
+    assert_eq!(res16["format"], "pam");
+    assert_eq!(res16["output_bit_depth"], 16);
+    let reread = disc_library::preview_viewport::read_source_frame(
+        &pam_out,
+        &disc_library::preview_viewport::FrameSelector::default(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(reread.bit_depth, 16);
+    assert!(reread.has_alpha);
+    assert_eq!(reread.rgba16[3], 0, "pixel (0,0) kept alpha=0");
+    assert_eq!(reread.rgba16[7], 32_768, "pixel (1,0) kept 16-bit alpha=32768");
+    assert_eq!(reread.rgba16[9], 12_345, "pixel (2,0) kept exact 16-bit sample 12345");
+
+    // HDR PQ BT.2020 16-bit PNG -> BT.709 SDR tone mapping via hdr_color::ToneMapper::Bt2390.
+    let mut hdr_color = ColorMetadata {
+        space: "bt2020".into(),
+        transfer: "pq".into(),
+        primaries: "bt2020".into(),
+        matrix: "rgb".into(),
+        range: "full".into(),
+        hdr: true,
+        content_peak_nits: 1000.0,
+        display_peak_nits: 1000.0,
+        target_space: "bt2020".into(),
+        target_transfer: "pq".into(),
+        ..Default::default()
+    };
+    hdr_color.max_cll = Some(1000);
+    let hdr_frame = FrameData::from_rgba16(
+        4,
+        4,
+        vec![49_151, 32_768, 16_384, 65_535].repeat(16),
+        16,
+        false,
+        hdr_color,
+        MediaMetadata {
+            container: "png".into(),
+            bit_depth: 16,
+            channels: 4,
+            has_alpha: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hdr_png = root.join("hdr_pq.png");
+    fs::write(&hdr_png, encode_png_rgba(&hdr_frame, 16)).unwrap();
+    let hdr_mapped = operation(
+        &data,
+        json!({
+            "action": "transform",
+            "source": hdr_png,
+            "tone_map": "bt2390",
+            "target_color_space": "bt709",
+            "display_peak_nits": 100.0,
+            "show_safe_guides": false
+        }),
+    );
+    assert_eq!(hdr_mapped["color"]["hdr"], true);
+    assert_eq!(hdr_mapped["color"]["tone_mapped"], true);
+    assert_eq!(hdr_mapped["color"]["tone_map"], "bt2390");
+    assert_eq!(hdr_mapped["color"]["target_space"], "bt709");
+}
+
+#[test]
+fn mismatched_dimensions_align_and_accelerators_report_measured_execution() {
+    let root = workspace("align-accel");
+    let data = root.join("data");
+    fs::create_dir_all(&data).expect("data directory");
+    let small = root.join("small.ppm");
+    let large = root.join("large.ppm");
+    ppm(&small, 16, 8, [200, 40, 20]);
+    ppm(&large, 32, 16, [20, 40, 200]);
+
+    // Compare mismatched inputs cleanly using compare_align + side_by_side PNG output.
+    let sbs_out = root.join("sbs.png");
+    let cmp = operation(
+        &data,
+        json!({
+            "action": "compare",
+            "source_a": small,
+            "source_b": large,
+            "compare_align": "match_a",
+            "compare_mode": "side_by_side",
+            "output": sbs_out,
+            "show_safe_guides": false
+        }),
+    );
+    assert_eq!(cmp["compare_align"], "match_a");
+    assert_eq!(cmp["compare_mode"], "side_by_side");
+    assert_eq!(cmp["picture"]["width"], 32);
+    assert_eq!(cmp["picture"]["height"], 8);
+    assert!(cmp["metrics"]["ssim"].as_f64().is_some());
+    assert!(sbs_out.is_file());
+
+    // Verify measured execution receipt across auto, simd, and deterministic cpu scalar paths.
+    let simd_out = root.join("scaled_simd.ppm");
+    let cpu_out = root.join("scaled_cpu.ppm");
+    let auto_res = operation(
+        &data,
+        json!({
+            "action": "transform",
+            "source": small,
+            "width": 32,
+            "height": 16,
+            "resampler": "lanczos",
+            "accelerator": "auto",
+            "show_safe_guides": false
+        }),
+    );
+    let simd_res = operation(
+        &data,
+        json!({
+            "action": "transform",
+            "source": small,
+            "output": simd_out,
+            "width": 24,
+            "height": 12,
+            "resampler": "bicubic",
+            "accelerator": "simd",
+            "show_safe_guides": false
+        }),
+    );
+    let cpu_res = operation(
+        &data,
+        json!({
+            "action": "transform",
+            "source": small,
+            "output": cpu_out,
+            "width": 24,
+            "height": 12,
+            "resampler": "bicubic",
+            "accelerator": "cpu",
+            "show_safe_guides": false
+        }),
+    );
+    assert!(auto_res["execution"]["selected"].is_string());
+    assert!(auto_res["execution"]["cpu_isa"].as_array().is_some_and(|a| !a.is_empty()));
+    assert!(auto_res["execution"]["resident_bytes"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(cpu_res["execution"]["selected"], "cpu_scalar");
+    assert_eq!(
+        fs::read(&simd_out).unwrap(),
+        fs::read(&cpu_out).unwrap(),
+        "SIMD and scalar resamplers must produce bit-identical output"
+    );
+    assert!(simd_res["execution"]["workers"].as_u64().unwrap_or(0) >= 1);
+}
+
+#[test]
+fn temp_workspace_cleans_up_on_drop() {
+    let dir_path = {
+        let ws = workspace("cleanup-check");
+        fs::write(ws.join("marker.txt"), b"scratch").unwrap();
+        assert!(ws.exists());
+        ws.to_path_buf()
+    };
+    assert!(
+        !dir_path.exists(),
+        "TempWorkspace must remove its scratch directory on drop: {}",
+        dir_path.display()
+    );
 }

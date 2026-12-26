@@ -175,12 +175,22 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         dirty = true
                     }
                     cursor(ix.is_some());
+                    if msg.id == 0x200 && a.preview_pointer_drag(&c, a.hover.0, a.hover.1) {
+                        dirty = true;
+                    }
                     if msg.id == 0x201 {
-                        down = ix.and_then(|i| a.hits.get(i)).map(|h| h.action.clone());
-                        down_pt = a.hover;
+                        if a.preview_pointer_press(&c, a.hover.0, a.hover.1) {
+                            down = None;
+                            dirty = true;
+                        } else {
+                            down = ix.and_then(|i| a.hits.get(i)).map(|h| h.action.clone());
+                            down_pt = a.hover;
+                        }
                     }
                     if msg.id == 0x202 {
-                        if down.as_deref() == Some("cap_overlay_preview")
+                        if a.preview_pointer_release() {
+                            dirty = true;
+                        } else if down.as_deref() == Some("cap_overlay_preview")
                             && ((a.hover.0 - down_pt.0).abs() >= 4
                                 || (a.hover.1 - down_pt.1).abs() >= 4)
                         {
@@ -292,6 +302,8 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                                         a.focus.wrapping_add(1) % len
                                     }
                                 }
+                                37 if a.preview_view_command("pv:step_back") => {}
+                                39 if a.preview_view_command("pv:step_forward") => {}
                                 13 | 32 if a.focus < a.hits.len() => {
                                     hit = Some(a.focus);
                                 }

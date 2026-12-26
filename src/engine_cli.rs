@@ -4891,11 +4891,12 @@ pub fn help() -> String {
 --render-queue watch_status
 --render-queue watch_stop
 --render-queue status   '{"id":1}'
---preview-viewport inspect '{"source":"picture.ppm"}'
---preview-viewport transform '{"source":"picture.ppm","output":"preview.ppm","width":1280,"height":720,"fit":"fill"}'
---preview-viewport compare '{"source_a":"before.ppm","source_b":"after.ppm","compare_mode":"wipe","split_ratio":0.4}'
+--preview-viewport inspect '{"source":"clip.mp4","frame":0}'
+--preview-viewport transform '{"source":"clip.mp4","output":"preview.png","width":1280,"height":720,"fit":"fit","resampler":"lanczos"}'
+--preview-viewport compare '{"source_a":"before.mp4","source_b":"after.mp4","compare_mode":"split","compare_align":"match_a","split_ratio":0.5}'
 --preview-viewport guides '{"width":1920,"height":1080}'
-Preview settings: preview_viewport.default_fit_mode, preview_viewport.show_safe_guides, preview_viewport.split_compare_ratio, preview_viewport.zoom_step_percent, preview_viewport.checkerboard_alpha.
+--preview-viewport scopes '{"source":"clip.mp4","frame":0}'
+Preview settings: preview_viewport.default_fit_mode, preview_viewport.show_safe_guides, preview_viewport.split_compare_ratio, preview_viewport.zoom_step_percent, preview_viewport.checkerboard_alpha, preview_viewport.resampler, preview_viewport.tone_map, preview_viewport.accelerator.
 --render-queue cancel   '{"id":1}'
 --captions report       '{"source":"captions.srt"}'
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'

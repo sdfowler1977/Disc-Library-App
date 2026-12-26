@@ -16,7 +16,7 @@
 //! through the shared `studio.json` settings registry under the command-line,
 //! environment, configuration and GUI precedence the product holds.
 
-use crate::dazzle_monitor_picker as picker;
+use crate::capture_monitor_picker as picker;
 use crate::disc::R;
 use crate::screen_capture::basic::display_bounds_are_physical;
 use crate::screen_capture::config::MonitorFocus;

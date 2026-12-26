@@ -887,7 +887,7 @@ fn settings_persist_and_are_honored_by_cli_rpc_and_gui_contract() {
     // scene_collections fields, and action choices the UI and RPC share.
     let widget_text = fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("design/widgets/widget.disc-library.operations.dzv3"),
+            .join("design/widgets/widget.disc-library.operations.widget.json"),
     )
     .unwrap();
     let widget: Value = serde_json::from_str(&widget_text).unwrap();

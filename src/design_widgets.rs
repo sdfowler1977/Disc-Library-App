@@ -1,7 +1,7 @@
-//! The Dazzle widget declarations this program renders.
+//! The widget declarations this program renders.
 //!
 //! Every viewport and widget the program draws is declared once, in a
-//! `.dzv3` file under `design/widgets/`, and that file is the only place its
+//! declaration file under `design/widgets/`, and that file is the only place its
 //! geometry, its slot inventory and its labels live. Both declarations are
 //! compiled into the binary with `include_str!`, so a change to a declaration
 //! is a change to the program and a declaration the program cannot read fails
@@ -21,17 +21,19 @@ use std::sync::OnceLock;
 
 /// The preview viewport declaration, compiled into the binary.
 pub const VIEWPORT_SOURCE: &str =
-    include_str!("../design/widgets/viewport.disc-library.preview.dzv3");
+    include_str!("../design/widgets/viewport.disc-library.preview.widget.json");
 /// The serve controls declaration, compiled into the binary.
 pub const SERVE_SOURCE: &str =
     include_str!("../design/widgets/widget.disc-library.serve.dzv3");
 
-/// The source format every declaration this program reads carries.
-pub const SOURCE_FORMAT: &str = "dazzle.source.v3";
+/// The neutral source format every shipped declaration carries.
+pub const SOURCE_FORMAT: &str = "disc-library.widget";
+/// Bounded migration support for reading legacy declarations.
+const LEGACY_SOURCE_FORMAT: &str = "dazzle.source.v3";
 /// The slot catalog schema version every declaration this program reads carries.
 pub const CATALOG_SCHEMA_VERSION: i32 = 2;
 
-/// One slot a Dazzle slot catalog declares.
+/// One slot a widget slot catalog declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CatalogSlot {
     /// Slot name the declaration binds its children to.
@@ -328,7 +330,11 @@ pub fn read_declaration(
     }
     let object = &value;
     let id = required(object, "id")?;
-    check(object.get("format").and_then(Value::as_str) == Some(SOURCE_FORMAT), &format!("{id} declares format {:?}, not {SOURCE_FORMAT}", object.get("format")))?;
+    let format = object.get("format").and_then(Value::as_str);
+    check(
+        format == Some(SOURCE_FORMAT) || format == Some(LEGACY_SOURCE_FORMAT),
+        &format!("{id} declares format {:?}, not {SOURCE_FORMAT}", object.get("format")),
+    )?;
     check(object.get("declaration_kind").and_then(Value::as_str) == Some("widget"), &format!("{id} is not declared as a widget"))?;
     check(object.get("surface_class").and_then(Value::as_str) == Some(surface_class), &format!("{id} declares surface class {:?}, not {surface_class}", object.get("surface_class")))?;
 
@@ -797,7 +803,7 @@ mod tests {
                 }
                 assert!(!node.id.is_empty());
                 assert!(
-                    node.kind.starts_with("component.v3.") || node.kind.starts_with("resource.")
+                    node.kind.starts_with("component.") || node.kind.starts_with("resource.")
                 );
             }
         }

@@ -1,10 +1,10 @@
 {
-  "format": "dazzle.source.v3",
+  "format": "disc-library.widget",
   "declaration_kind": "widget",
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:9986f1c12bdfddd71da74ac19654d37dd6f370b0a563a97b9b99a67db64a3299",
+  "content_digest": "sha256:63126bfa75f274fbd53ee970437652e43746a77289d26558ed3401299e831ca7",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -55,8 +55,8 @@
     "disc_identify": {"label":"Disc identity","fields":["path:path","volume_label:text"]},
     "preview_viewport": {
       "label": "Preview viewport",
-      "actions": ["inspect", "transform", "compare", "guides"],
-      "fields": ["source:path", "source_a:path", "source_b:path", "output:path", "width:uint", "height:uint", "fit:choice:fit|fill|actual|aspect", "zoom:float", "zoom_steps:int", "pan_x:int", "pan_y:int", "compare_mode:choice:split|wipe", "split_ratio:float"]
+      "actions": ["inspect", "transform", "compare", "guides", "scopes"],
+      "fields": ["source:path", "source_a:path", "source_b:path", "output:path", "width:uint", "height:uint", "frame:uint", "time_ms:uint", "timecode:text", "frame_a:uint", "frame_b:uint", "time_a_ms:uint", "time_b_ms:uint", "fit:choice:fit|fill|actual|aspect", "resampler:choice:lanczos|bicubic|bilinear|nearest", "zoom:float", "zoom_steps:int", "pan_x:int", "pan_y:int", "compare_mode:choice:split|wipe|side_by_side|difference|overlay", "compare_align:choice:strict|match_a|match_b|fit|fill", "split_ratio:float", "tone_map:choice:auto|bt2390|hable|reinhard|none", "target_color_space:choice:source|bt709|srgb|bt2020|display_p3", "display_peak_nits:float", "output_bit_depth:choice:auto|8|16", "accelerator:choice:auto|gpu|npu|simd|cpu", "include_scopes:bool"]
     },
     "render_queue": {
       "label": "Render queue",

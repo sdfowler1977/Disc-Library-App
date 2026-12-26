@@ -45,7 +45,6 @@ pub fn cursor(hand: bool) {
 pub fn display_bounds_are_physical() -> bool {
     true
 }
-#[cfg(test)]
 pub fn start(hidden: bool) -> H {
     ffi::co_initialize_apartment();
     ffi::set_per_monitor_dpi_aware();

@@ -13,7 +13,7 @@ pub mod denoise_grain;
 pub mod streaming_outputs;
 pub mod dazzle_capture_studio_widgets;
 pub mod dazzle_hdr_replay_widgets;
-pub mod dazzle_monitor_picker;
+pub mod capture_monitor_picker;
 pub mod dazzle_scaling_widgets;
 pub mod dazzle_studio_mixer_widgets;
 pub mod dazzle_studio_shell;
@@ -37,6 +37,8 @@ pub mod captions_engine;
 pub mod disc_mastering;
 pub mod disc_filesystem;
 pub mod hevc_av1;
+pub mod hdr_color;
+pub mod color_scopes;
 pub mod overrides;
 pub mod pgs_subtitles;
 #[path = "legacy_footage"]
@@ -139,6 +141,7 @@ pub mod native;
 pub mod snapshot_png;
 pub mod paint;
 pub mod design_widgets;
+pub mod preview_media_io;
 pub mod preview_viewport;
 pub mod stream_ingest;
 #[path = "dvd_nav/title_set.rs"]

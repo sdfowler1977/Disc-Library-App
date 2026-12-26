@@ -771,7 +771,7 @@ fn provenance_unknown_fields_settings_validation_and_operations_widget_contract(
 
     // 4. Wired disc_mastering control is present in operations.dzv3 and digest self-verifies.
     let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.dzv3");
+        .join("design/widgets/widget.disc-library.operations.widget.json");
     let ops: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
     assert!(
         ops["controls"].get("disc_mastering").is_some(),

@@ -16,23 +16,32 @@ use std::fmt;
 /// The declaration of the capture monitor picker, embedded from the design
 /// tree so the binding and the widget can never drift apart.
 pub const DECLARATION: &str =
-    include_str!("../design/widgets/widget.disc-library.capture-monitor-picker.dzv3");
+    include_str!("../design/widgets/widget.disc-library.capture-monitor-picker.widget.json");
 
 /// The relative path of the shipped declaration inside `design/widgets`.
 pub const DOCUMENT_PATH: &str =
-    concat!("design", "/widgets/widget.disc-library.capture-monitor-picker.dzv3");
+    concat!("design", "/widgets/widget.disc-library.capture-monitor-picker.widget.json");
 
 /// The identifier of the widget this module binds.
 pub const WIDGET_ID: &str = "widget.disc-library.capture-monitor-picker";
 
-/// The source format every declaration in the design tree carries.
-const SOURCE_FORMAT: &str = "dazzle.source.v3";
+/// The neutral source format every shipped declaration carries.
+const SOURCE_FORMAT: &str = "disc-library.widget";
 
-/// The host contract format the universal host carries.
-const HOST_FORMAT: &str = "dazzle.universal-host.v1";
+/// Bounded migration support for reading legacy user declarations.
+const LEGACY_SOURCE_FORMAT: &str = "dazzle.source.v3";
 
-/// The universal host identifier every declaration names.
-const HOST_ID: &str = "host.dazzle.universal";
+/// The neutral host contract format the host carries.
+const HOST_FORMAT: &str = "disc-library.host";
+
+/// Bounded migration support for reading legacy host contract declarations.
+const LEGACY_HOST_FORMAT: &str = "dazzle.universal-host.v1";
+
+/// The neutral host identifier every shipped declaration names.
+const HOST_ID: &str = "host.disc-library";
+
+/// Bounded migration support for reading legacy host identifiers.
+const LEGACY_HOST_ID: &str = "host.dazzle.universal";
 
 /// The name of the widget slot catalog.
 const CATALOG_NAME: &str = "slot_catalog.widget";
@@ -768,7 +777,7 @@ const USER_TEXT_KEYS: [&str; 13] = [
 /// One validated node from the widget declaration's object tree, carrying
 /// its slot, component kind, widget class, layout order, action command,
 /// child indices, and typed text/number/boolean properties so the live UI
-/// renders directly from the `.dzv3` declaration without hardcoded drift.
+/// renders directly from the widget declaration without hardcoded drift.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeclaredNode {
     pub id: String,
@@ -814,19 +823,19 @@ pub struct Declaration {
     pub actions: Vec<String>,
     /// The data contracts the widget consumes.
     pub data_contracts: Vec<String>,
-    /// Every node of the validated `.dzv3` object tree in walk order.
+    /// Every node of the validated widget object tree in walk order.
     pub nodes: Vec<DeclaredNode>,
-    /// Every `_dip` and `_percent` layout token declared in the `.dzv3`.
+    /// Every `_dip` and `_percent` layout token declared in the widget.
     pub tokens: BTreeMap<String, i64>,
 }
 
 impl Declaration {
-    /// Look up one declared node by its stable `.dzv3` node identifier.
+    /// Look up one declared node by its stable widget node identifier.
     pub fn node(&self, id: &str) -> Option<&DeclaredNode> {
         self.nodes.iter().find(|n| n.id == id)
     }
 
-    /// Direct children of the root node bound to `slot`, sorted by `.dzv3` order.
+    /// Direct children of the root node bound to `slot`, sorted by declared order.
     pub fn slot_children(&self, slot: &str) -> Vec<&DeclaredNode> {
         let Some(root) = self.nodes.first() else {
             return Vec::new();
@@ -841,7 +850,7 @@ impl Declaration {
         items
     }
 
-    /// Direct children of `parent`, sorted by `.dzv3` order.
+    /// Direct children of `parent`, sorted by declared order.
     pub fn children_of<'a>(&'a self, parent: &DeclaredNode) -> Vec<&'a DeclaredNode> {
         let mut items: Vec<&DeclaredNode> = parent
             .children
@@ -928,8 +937,9 @@ fn read_source(source: &str, authoring: bool) -> Result<Declaration, BindingErro
         .as_object()
         .ok_or_else(|| BindingError::Parse("the declaration is not an object".to_owned()))?;
     let id = required_text(object, "id", "the declaration")?;
+    let format = object.get("format").and_then(Value::as_str);
     check(
-        object.get("format").and_then(Value::as_str) == Some(SOURCE_FORMAT),
+        format == Some(SOURCE_FORMAT) || format == Some(LEGACY_SOURCE_FORMAT),
         BindingError::Field(format!("{id} declares a format that is not {SOURCE_FORMAT}")),
     )?;
     check(
@@ -1163,14 +1173,16 @@ fn check_host_contract(object: &BTreeMap<String, Value>, id: &str) -> Result<(),
             "{id} and its host contract disagree on the surface identity"
         )),
     )?;
+    let host_format = host.get("format").and_then(Value::as_str);
     check(
-        host.get("format").and_then(Value::as_str) == Some(HOST_FORMAT),
+        host_format == Some(HOST_FORMAT) || host_format == Some(LEGACY_HOST_FORMAT),
         BindingError::Field(format!(
             "{id} carries a host format that is not {HOST_FORMAT}"
         )),
     )?;
+    let host_id = host.get("host_id").and_then(Value::as_str);
     check(
-        host.get("host_id").and_then(Value::as_str) == Some(HOST_ID),
+        host_id == Some(HOST_ID) || host_id == Some(LEGACY_HOST_ID),
         BindingError::Field(format!("{id} names a host that is not {HOST_ID}")),
     )?;
     let catalog = host
@@ -1326,7 +1338,7 @@ fn build(tree: &Value, walk: &mut TreeWalk) -> Result<usize, BindingError> {
     let slot = required_text(node, "slot", &id)?;
     let kind = required_text(node, "type", &id)?;
     check(
-        kind.starts_with("component.v3.") || kind.starts_with("resource."),
+        kind.starts_with("component.") || kind.starts_with("resource."),
         BindingError::Field(format!(
             "{id} is typed {kind}, which is not a product component or resource"
         )),
@@ -1577,7 +1589,7 @@ fn check_commands(walk: &TreeWalk, id: &str) -> Result<Vec<String>, BindingError
             continue;
         };
         check(
-            node.kind == "component.v3.control.button",
+            node.kind == "component.control.button" || node.kind == "component.v3.control.button",
             BindingError::Field(format!(
                 "{id} carries the command {command} on the node {}, which is not a button",
                 node.id
@@ -1659,7 +1671,7 @@ fn check_root(node: &WalkedNode, id: &str) -> Result<(), BindingError> {
         )),
     )?;
     check(
-        node.kind == "component.v3.layout.group",
+        node.kind == "component.layout.group" || node.kind == "component.v3.layout.group",
         BindingError::Field(format!(
             "the root of {id} is typed {}, not a layout group",
             node.kind
@@ -2838,7 +2850,7 @@ mod tests {
             ]
         );
         // Every shipped picker control, overlay, status surface, and action button
-        // is declared in the .dzv3 object tree with its live runtime binding.
+        // is declared in the widget object tree with its live runtime binding.
         for (node_id, expected_binding) in [
             ("control.disc-library.capture-monitor-picker.display-list", "cap_mon"),
             ("control.disc-library.capture-monitor-picker.source-list", "cap_src"),
@@ -2998,7 +3010,7 @@ mod tests {
             .unwrap()
             .insert(
                 "type".to_owned(),
-                Value::Text("component.v3.control.button".to_owned()),
+                Value::Text("component.control.button".to_owned()),
             );
         reseal(&mut document);
         let error = validate_source(&canonical(&document)).expect_err("the root is refused");

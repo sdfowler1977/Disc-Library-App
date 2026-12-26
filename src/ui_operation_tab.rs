@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 const OPERATION_WIDGET: &str =
-    include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+    include_str!("../design/widgets/widget.disc-library.operations.widget.json");
 fn operation_widget() -> &'static OperationValue {
     static DECLARATION: OnceLock<OperationValue> = OnceLock::new();
     DECLARATION.get_or_init(|| {
@@ -59,6 +59,16 @@ struct OperationFrame {
     height: usize,
     channels: usize,
     pixels: Vec<u8>,
+}
+struct OperationPreviewBundle {
+    frame: OperationFrame,
+    picture: crate::preview_viewport::Picture,
+    before_xrgb: Option<Vec<u32>>,
+    after_xrgb: Option<Vec<u32>>,
+    rendered_xrgb: Vec<u32>,
+    source_path: Option<PathBuf>,
+    split_ratio: f64,
+    meta_line: String,
 }
 fn list_columns(kind: &str, key: &str) -> Vec<(&'static str, &'static str)> {
     widget_list(kind, "fields")
@@ -3891,9 +3901,27 @@ fn viewport_lines(response: &OperationValue) -> Vec<String> {
     let area = response.get("viewport").unwrap_or(&response["picture"]);
     let action = response["action"].as_str().unwrap_or_default();
     lines.push(format!("Preview · {action} · {} × {} px", area["width"], area["height"]));
+    if let Some(media) = response.get("media") {
+        let container = media["container"].as_str().unwrap_or_default().to_uppercase();
+        let codec = media["codec"].as_str().unwrap_or_default();
+        let depth = media["bit_depth"].as_u64().unwrap_or(8);
+        let tc = media["timecode"].as_str().unwrap_or("00:00:00:00");
+        let frames = media["frame_count"].as_u64().unwrap_or(1);
+        let idx = media["frame_index"].as_u64().unwrap_or(0);
+        lines.push(format!("{container} ({codec}, {depth}-bit) · frame {}/{frames} · {tc}", idx + 1));
+    }
+    if let Some(color) = response.get("color") {
+        let space = color["space"].as_str().unwrap_or("srgb");
+        let transfer = color["transfer"].as_str().unwrap_or("srgb");
+        let range = color["range"].as_str().unwrap_or("full");
+        let hdr = if color["hdr"].as_bool().unwrap_or(false) { "HDR" } else { "SDR" };
+        let tm = color["tone_map"].as_str().unwrap_or("none");
+        lines.push(format!("Colour · {hdr} {space}/{transfer} ({range}) · tone map {tm}"));
+    }
     if let Some(framing) = response.get("framing") {
         let pan = &framing["pan"];
-        lines.push(format!("{} · {}% zoom · pan {}, {} px",
+        let resampler = framing["resampler"].as_str().unwrap_or("lanczos");
+        lines.push(format!("{} · {}% zoom · pan {}, {} px · {resampler}",
             framing["fit"].as_str().unwrap_or_default(), framing["zoom"], pan["x"], pan["y"]));
     }
     if let Some(mae) = response["metrics"]["mae"].as_f64() {
@@ -3902,26 +3930,53 @@ fn viewport_lines(response: &OperationValue) -> Vec<String> {
             None if mae == 0.0 => "identical".to_owned(),
             None => "unavailable".to_owned(),
         };
-        lines.push(format!("{} at {} px · MAE {mae:.3} · PSNR {psnr}",
+        let ssim = response["metrics"]["ssim"]
+            .as_f64()
+            .map(|s| format!(" · SSIM {s:.4}"))
+            .unwrap_or_default();
+        lines.push(format!("{} at {} px · MAE {mae:.3} · PSNR {psnr}{ssim}",
             response["compare_mode"].as_str().unwrap_or_default(), response["split"]["x"]));
+    }
+    if let Some(scopes) = response.get("scopes") {
+        let wf = &scopes["waveform"]["statistics"];
+        let vs = &scopes["vectorscope"];
+        if let (Some(lo), Some(hi), Some(hue)) = (
+            wf["low_ire"].as_f64(),
+            wf["high_ire"].as_f64(),
+            vs["dominant_hue_deg"].as_f64(),
+        ) {
+            lines.push(format!(
+                "Scopes · 16-bit luma {lo:.1}–{hi:.1} IRE · hue {hue:.1}° · excursions {}",
+                vs["gamut_excursions"].as_u64().unwrap_or(0)
+            ));
+        }
+    }
+    if let Some(exec) = response.get("execution") {
+        let sel = exec["selected"].as_str().unwrap_or("cpu");
+        let workers = exec["workers"].as_u64().unwrap_or(1);
+        let us = exec["elapsed_us"].as_u64().unwrap_or(0);
+        lines.push(format!("Compute · {sel} · {workers} workers · {us} µs"));
     }
     if let Some(path) = response["output"].as_str() {
         push_wrapped(&mut lines, format!("Output · {path}"));
     }
-    let guides = response.get("guides").unwrap_or(&response["safe_guides"]);
-    let mut rectangle = |label: &str, rect: &OperationValue| {
-        lines.push(format!("{label} · {} × {} at {}, {}",
-            rect["width"], rect["height"], rect["x"], rect["y"]));
-    };
-    rectangle("Title safe", &guides["title_safe"]);
-    rectangle("Action safe", &guides["action_safe"]);
-    if action == "guides" {
-        rectangle("16:9 matte", &guides["mattes"]["sixteen_by_nine"]);
-        rectangle("4:3 matte", &guides["mattes"]["four_by_three"]);
-        lines.push(format!("Thirds · vertical {} and {} · horizontal {} and {}",
-            guides["thirds"]["vertical"][0], guides["thirds"]["vertical"][1],
-            guides["thirds"]["horizontal"][0], guides["thirds"]["horizontal"][1]));
-        lines.push(format!("Crosshair · {}, {}", guides["crosshair"]["x"], guides["crosshair"]["y"]));
+    if let Some(guides) = response.get("guides").or_else(|| response.get("safe_guides")) {
+        if guides["title_safe"].is_object() {
+            let mut rectangle = |label: &str, rect: &OperationValue| {
+                lines.push(format!("{label} · {} × {} at {}, {}",
+                    rect["width"], rect["height"], rect["x"], rect["y"]));
+            };
+            rectangle("Title safe", &guides["title_safe"]);
+            rectangle("Action safe", &guides["action_safe"]);
+            if action == "guides" {
+                rectangle("16:9 matte", &guides["mattes"]["sixteen_by_nine"]);
+                rectangle("4:3 matte", &guides["mattes"]["four_by_three"]);
+                lines.push(format!("Thirds · vertical {} and {} · horizontal {} and {}",
+                    guides["thirds"]["vertical"][0], guides["thirds"]["vertical"][1],
+                    guides["thirds"]["horizontal"][0], guides["thirds"]["horizontal"][1]));
+                lines.push(format!("Crosshair · {}, {}", guides["crosshair"]["x"], guides["crosshair"]["y"]));
+            }
+        }
     }
     lines
 }
@@ -4280,6 +4335,13 @@ struct OperationPanel {
     picture_result: Option<Receiver<OperationFrame>>,
     picture_frame: Option<OperationFrame>,
     picture_open: bool,
+    preview_bundle_rx: Option<Receiver<OperationPreviewBundle>>,
+    preview_view: crate::preview_viewport::PreviewView,
+    preview_before: Option<Vec<u32>>,
+    preview_after: Option<Vec<u32>>,
+    preview_rendered: Option<Vec<u32>>,
+    preview_source: Option<PathBuf>,
+    preview_meta: String,
     previewing: bool,
     receiver: Option<Receiver<Result<OperationValue, String>>>,
     progress_rx: Option<Receiver<crate::disc_mastering::MasteringProgress>>,
@@ -4325,6 +4387,15 @@ impl Default for OperationPanel {
             picture_result: None,
             picture_frame: None,
             picture_open: false,
+            preview_bundle_rx: None,
+            preview_view: crate::preview_viewport::PreviewView::new(
+                crate::preview_viewport::Rect::new(48, 152, 1104, 494),
+            ),
+            preview_before: None,
+            preview_after: None,
+            preview_rendered: None,
+            preview_source: None,
+            preview_meta: String::new(),
             previewing: false,
             receiver: None,
             progress_rx: None,
@@ -5376,6 +5447,10 @@ impl App {
         if let Some(value) = key.strip_prefix("op:kind:") {
             self.operation.picture_frame = None;
             self.operation.picture_open = false;
+            self.operation.preview_rendered = None;
+            self.operation.preview_before = None;
+            self.operation.preview_after = None;
+            self.operation.preview_bundle_rx = None;
             let operations = operation_names();
             let (index, selected) = operations
                 .into_iter()
@@ -5907,6 +5982,10 @@ impl App {
             self.operation.progress_rx = None;
             self.operation.picture_frame = None;
             self.operation.picture_open = false;
+            self.operation.preview_rendered = None;
+            self.operation.preview_before = None;
+            self.operation.preview_after = None;
+            self.operation.preview_bundle_rx = None;
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
                 Err(e) => {
@@ -5934,24 +6013,57 @@ impl App {
                     let _ = tx.send(result);
                 });
             } else if name == "preview_viewport" {
-                let (frame_tx, frame_rx) = mpsc::channel();
-                self.operation.picture_result = Some(frame_rx);
+                let (bundle_tx, bundle_rx) = mpsc::channel();
+                self.operation.preview_bundle_rx = Some(bundle_rx);
+                self.operation.picture_result = None;
                 thread::spawn(move || {
                     let result = crate::engine_cli::operation_input(&name, &payload, true)
                         .and_then(|input| {
                             crate::engine_cli::sync_memory_budget_settings()?;
-                            crate::preview_viewport::operation_with_frame(&input)
-                        })
-                        .map(|(receipt, picture)| {
-                            if let Some(frame) = picture {
-                                let _ = frame_tx.send(OperationFrame {
-                                    width: frame.width as usize,
-                                    height: frame.height as usize,
-                                    channels: 3,
-                                    pixels: frame.rgb,
+                            let source_path = input
+                                .get("source")
+                                .or_else(|| input.get("source_a"))
+                                .and_then(OperationValue::as_str)
+                                .map(PathBuf::from);
+                            let split_ratio = input
+                                .get("split_ratio")
+                                .or_else(|| input.get("split_compare_ratio"))
+                                .and_then(OperationValue::as_f64)
+                                .unwrap_or(0.5);
+                            let out = crate::preview_viewport::operation_with_views(&input)?;
+                            if let Some(frame) = out.rendered {
+                                let rendered_xrgb = frame.to_xrgb();
+                                let before_xrgb = out.before.as_ref().map(|f| f.to_xrgb());
+                                let after_xrgb = out.after.as_ref().map(|f| f.to_xrgb());
+                                let picture = frame.media.to_picture(frame.width, frame.height);
+                                let meta_line = format!(
+                                    "{} ({}, {}-bit) · {} × {} · frame {}/{} · {}",
+                                    frame.media.container.to_uppercase(),
+                                    frame.media.codec,
+                                    frame.bit_depth,
+                                    frame.width,
+                                    frame.height,
+                                    frame.media.frame_index + 1,
+                                    frame.media.frame_count.max(1),
+                                    frame.media.timecode
+                                );
+                                let _ = bundle_tx.send(OperationPreviewBundle {
+                                    frame: OperationFrame {
+                                        width: frame.width as usize,
+                                        height: frame.height as usize,
+                                        channels: 3,
+                                        pixels: frame.rgb,
+                                    },
+                                    picture,
+                                    before_xrgb,
+                                    after_xrgb,
+                                    rendered_xrgb,
+                                    source_path,
+                                    split_ratio,
+                                    meta_line,
                                 });
                             }
-                            receipt
+                            Ok(out.receipt)
                         });
                     let _ = tx.send(result);
                 });
@@ -6104,7 +6216,20 @@ impl App {
                     self.pro_collections_synced = None;
                 }
                 self.operation.progress_rx = None;
-                if let Some(frames) = self.operation.picture_result.take() {
+                if let Some(bundles) = self.operation.preview_bundle_rx.take() {
+                    if let Ok(bundle) = bundles.try_recv() {
+                        self.operation.picture_frame = Some(bundle.frame);
+                        self.operation.picture_open = true;
+                        self.operation.preview_view.set_picture(bundle.picture);
+                        self.operation.preview_view.comparison.enabled = false;
+                        self.operation.preview_view.comparison.divider = bundle.split_ratio;
+                        self.operation.preview_before = bundle.before_xrgb;
+                        self.operation.preview_after = bundle.after_xrgb;
+                        self.operation.preview_rendered = Some(bundle.rendered_xrgb);
+                        self.operation.preview_source = bundle.source_path;
+                        self.operation.preview_meta = bundle.meta_line;
+                    }
+                } else if let Some(frames) = self.operation.picture_result.take() {
                     self.operation.picture_frame = frames.try_recv().ok();
                     self.operation.picture_open = self.operation.picture_frame.is_some();
                 }
@@ -6177,6 +6302,47 @@ impl App {
         let width = w - 48;
         c.panel(x, 64, width, h - 100, 6, PANEL, LINE);
         if self.operation.picture_open {
+            if self.operation.kind == "preview_viewport"
+                && self.operation.picture_frame.is_some()
+                && self.operation.preview_rendered.is_some()
+            {
+                self.operation.preview_view.viewport.area =
+                    crate::preview_viewport::Rect::new(x + 24, 152, width - 48, h - 256);
+                let (before_slice, after_slice) = if self.operation.preview_view.comparison.enabled {
+                    (
+                        self.operation
+                            .preview_before
+                            .as_deref()
+                            .or(self.operation.preview_rendered.as_deref()),
+                        self.operation
+                            .preview_after
+                            .as_deref()
+                            .or(self.operation.preview_rendered.as_deref()),
+                    )
+                } else {
+                    (self.operation.preview_rendered.as_deref(), None)
+                };
+                let regions = self
+                    .operation
+                    .preview_view
+                    .draw(c, before_slice, after_slice);
+                for (control, rect) in regions {
+                    let key = match control {
+                        crate::preview_viewport::Control::StepBack => "pv:step_back",
+                        crate::preview_viewport::Control::StepForward => "pv:step_forward",
+                        crate::preview_viewport::Control::Compare => "pv:compare",
+                        crate::preview_viewport::Control::Scrub => "pv:scrub",
+                        crate::preview_viewport::Control::Split => "pv:split",
+                    };
+                    self.hit(c, rect.x, rect.y, rect.w, rect.h, key);
+                }
+                c.txt(x + 24, 96, width - 200, "Preview viewport", 22, true, WHITE);
+                if !self.operation.preview_meta.is_empty() {
+                    c.txt(x + 24, 126, width - 200, &self.operation.preview_meta, 12, false, SOFT);
+                }
+                self.btn(c, x + width - 140, 102, 116, 38, "op:menu-close", "Back", 0);
+                return;
+            }
             if let Some(frame) = &self.operation.picture_frame {
                 let scale = (c.px(width - 48) as f64 / frame.width as f64)
                     .min(c.px(h - 248) as f64 / frame.height as f64);
@@ -6196,8 +6362,7 @@ impl App {
                         }
                     }
                 }
-                let title = if self.operation.kind == "preview_viewport" { "Preview viewport" } else { "DVD menu" };
-                c.txt(x + 24, 107, width - 200, title, 22, true, WHITE);
+                c.txt(x + 24, 107, width - 200, "DVD menu", 22, true, WHITE);
                 self.btn(c, x + width - 140, 102, 116, 38, "op:menu-close", "Back", 0);
                 return;
             }
@@ -6380,10 +6545,11 @@ impl App {
             width - 48,
             if self.operation.kind == "preview_viewport" {
                 match self.operation.action {
-                    "compare" => "Choose two PPM pictures of equal size. Leave output blank to compare on screen.",
-                    "transform" => "Choose a PPM picture. Leave output blank to preview without saving.",
-                    "guides" => "Choose a PPM picture or enter width and height to calculate guide positions.",
-                    _ => "Choose a PPM picture or enter width and height to inspect framing.",
+                    "compare" => "Choose two videos or pictures (MP4, MKV, MPEG-2, PNG, PAM, PPM, BMP). Set compare align to match different sizes.",
+                    "transform" => "Choose a video or picture (MP4, MKV, MPEG-2, PNG, PAM, PPM, BMP). Leave output blank for interactive preview.",
+                    "guides" => "Choose a video or picture, or enter width and height to calculate broadcast safe-area guides.",
+                    "scopes" => "Choose a video or picture to measure 16-bit RGB parade, luma waveform, vectorscope and histogram.",
+                    _ => "Choose a video or picture, or enter width and height to inspect framing, colour and timing metadata.",
                 }
             } else {
                 "Choose an operation. Run it now or add a step for the next render or recording."
@@ -6453,6 +6619,7 @@ impl App {
                 ("preview_viewport", "transform") => "Transform",
                 ("preview_viewport", "compare") => "Compare",
                 ("preview_viewport", "guides") => "Guides",
+                ("preview_viewport", "scopes") => "Scopes",
                 ("output_projector", "targets") => "Targets",
                 ("output_projector", "open") => "Open",
                 ("output_projector", "render_frame") => "Render frame",
@@ -6632,6 +6799,12 @@ impl App {
                 let label = match (self.operation.kind, key) {
                     ("preview_viewport", "fit") => "Framing".to_owned(),
                     ("preview_viewport", "compare_mode") => "Comparison".to_owned(),
+                    ("preview_viewport", "compare_align") => "Dimension align".to_owned(),
+                    ("preview_viewport", "resampler") => "Resampler".to_owned(),
+                    ("preview_viewport", "tone_map") => "HDR tone map".to_owned(),
+                    ("preview_viewport", "target_color_space") => "Target colour".to_owned(),
+                    ("preview_viewport", "output_bit_depth") => "Output depth".to_owned(),
+                    ("preview_viewport", "accelerator") => "Accelerator".to_owned(),
                     _ => key.replace('_', " "),
                 };
                 c.txt(fx, fy, col, &label, 14, true, SOFT);
@@ -6739,17 +6912,25 @@ impl App {
             } else {
                 let label = if self.operation.kind == "preview_viewport" {
                     match key {
-                        "source" => "Source PPM",
-                        "source_a" => "Before PPM",
-                        "source_b" => "After PPM",
-                        "output" => "New PPM output (optional)",
+                        "source" => "Source media or image",
+                        "source_a" => "Before media or image",
+                        "source_b" => "After media or image",
+                        "output" => "Output (.png, .pam, .ppm, .bmp)",
                         "width" => "Width (px)",
                         "height" => "Height (px)",
+                        "frame" => "Frame index",
+                        "time_ms" => "Time (ms)",
+                        "timecode" => "Timecode (HH:MM:SS:FF)",
+                        "frame_a" => "Before frame index",
+                        "frame_b" => "After frame index",
+                        "time_a_ms" => "Before time (ms)",
+                        "time_b_ms" => "After time (ms)",
                         "pan_x" => "Horizontal pan (px)",
                         "pan_y" => "Vertical pan (px)",
                         "zoom" => "Zoom (%)",
                         "zoom_steps" => "Zoom steps",
                         "split_ratio" => "Split position (0–1)",
+                        "display_peak_nits" => "Display peak (nits)",
                         _ => key,
                     }.replace('_', " ")
                 } else if self.operation.action == "menu_picture" {
@@ -8314,6 +8495,81 @@ mod operation_tests {
         let report = app.operation.last_response.as_ref().expect(&app.operation.result);
         assert_eq!(report["guides"]["crosshair"]["x"], 8);
         assert!(viewport_lines(report).iter().any(|line| line.contains("4:3 matte")));
+    }
+
+    #[test]
+    fn preview_view_is_wired_interactively_into_preview_and_operations_pages() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("preview-view-wired");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        // 1. Page::Preview binds PreviewView transport, scrub, step and split controls live.
+        app.page = Page::Preview;
+        app.preview_view.set_picture(crate::preview_viewport::Picture {
+            size: crate::preview_viewport::Size::new(320, 180),
+            pixel_aspect: (1, 1),
+            duration_ms: 1_000,
+            cadence: crate::preview_viewport::Cadence::from_parts(24, 1),
+        });
+        let f0 = vec![0x0010_2030u32; 320 * 180];
+        let f1 = vec![0x00a0_2010u32; 320 * 180];
+        app.preview_frames.push((0, f0, None));
+        app.preview_frames.push((42, f1, None));
+        app.draw(&mut canvas);
+        for hit_key in ["pv:step_back", "pv:step_forward", "pv:compare", "pv:scrub"] {
+            assert!(
+                app.hits.iter().any(|h| h.action == hit_key),
+                "Page::Preview missing interactive PreviewView hit {hit_key}"
+            );
+        }
+        let row = app.preview_view.row(&canvas);
+        assert!(app.preview_pointer_press(&canvas, row.forward.x + 4, row.forward.y + 4));
+        assert!(app.preview_pointer_release());
+        assert_eq!(app.preview_view.transport.position.frame, 1);
+        assert!(app.paused, "stepping pauses live playback");
+
+        // Scrub by pointer press -> drag -> release.
+        let mid_x = row.bar.x + row.bar.w / 2;
+        assert!(app.preview_pointer_press(&canvas, mid_x, row.bar.y + 2));
+        assert!(app.preview_view.transport.position.frame >= 10);
+        assert!(app.preview_pointer_drag(&canvas, row.bar.x + 2, row.bar.y + 2));
+        assert_eq!(app.preview_view.transport.position.frame, 0);
+        assert!(app.preview_pointer_release());
+
+        // Toggle comparison split and drag the divider handle.
+        assert!(!app.preview_view.comparison.enabled);
+        assert!(app.preview_pointer_press(&canvas, row.compare.x + 4, row.compare.y + 4));
+        assert!(app.preview_pointer_release());
+        assert!(app.preview_view.comparison.enabled);
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "pv:split"));
+        let placed = app.preview_view.place(&canvas);
+        let handle = app.preview_view.comparison.handle(placed.rect);
+        assert!(app.preview_pointer_press(&canvas, handle.x + 2, handle.y + 2));
+        assert!(app.preview_pointer_drag(&canvas, placed.rect.x + placed.rect.w / 4, handle.y + 2));
+        assert!((app.preview_view.comparison.divider - 0.25).abs() < 0.03);
+        assert!(app.preview_pointer_release());
+
+        // 2. Page::Operations routes preview_viewport compare output through PreviewView too.
+        let red = data.path.join("before.ppm");
+        let blue = data.path.join("after.ppm");
+        fs::write(&red, [b"P6\n16 8\n255\n".to_vec(), [255u8, 0, 0].repeat(128)].concat()).unwrap();
+        fs::write(&blue, [b"P6\n16 8\n255\n".to_vec(), [0u8, 0, 255].repeat(128)].concat()).unwrap();
+        app.action("operations_page").unwrap();
+        app.action("op:kind:preview_viewport").unwrap();
+        app.action("op:action:compare").unwrap();
+        app.action("op:field:source_a").unwrap();
+        app.input(red.to_str().unwrap());
+        app.action("op:field:source_b").unwrap();
+        app.input(blue.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.picture_open);
+        assert!(app.hits.iter().any(|h| h.action == "pv:compare"));
+        let ops_row = app.operation.preview_view.row(&canvas);
+        assert!(app.preview_pointer_press(&canvas, ops_row.compare.x + 4, ops_row.compare.y + 4));
+        assert!(app.preview_pointer_release());
+        assert!(app.operation.preview_view.comparison.enabled);
     }
 
     #[test]

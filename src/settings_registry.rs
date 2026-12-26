@@ -3763,7 +3763,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "preview_viewport",
-        "Preview viewport framing, safe-area guides, compare and transform (action inspect|transform|compare|guides, source, source_a, source_b, output, fit, zoom, pan_x, pan_y)",
+        "Preview viewport media/image framing, colour management, alpha compositing, safe-area guides, compare and broadcast scopes (action inspect|transform|compare|guides|scopes, source, source_a, source_b, output, frame, time_ms, timecode, fit, resampler, zoom, pan_x, pan_y, compare_mode, compare_align, tone_map, accelerator)",
         r#"{}"#,
     ),
     (
@@ -3987,11 +3987,41 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "preview_viewport.checkerboard_alpha",
-        "Render transparency as a checkerboard behind the framed picture",
+        "Composite transparent alpha and uncovered pixels over a checkerboard grid",
         ValueType::Bool,
         Unit::None,
         SettingValue::Bool(false),
         Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.resampler",
+        "Default resampling filter for preview viewport scaling",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("lanczos".into()),
+        Rule::Choice(&["lanczos", "bicubic", "bilinear", "nearest"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.tone_map",
+        "Default HDR tone mapping policy for preview viewport display conversion",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "bt2390", "hable", "reinhard", "none"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "preview_viewport.accelerator",
+        "Compute accelerator preference for preview viewport processing with deterministic CPU fallback",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "gpu", "npu", "simd", "cpu"]),
         BOTH_MODES,
         1,
     ));

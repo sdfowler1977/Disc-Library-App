@@ -10,6 +10,7 @@ pub mod dvd_css_io;
 pub mod fs;
 pub mod optical_burn;
 pub mod signal;
+pub mod simd_kernels;
 pub mod tls_http;
 pub mod tray_win;
 pub mod umask;

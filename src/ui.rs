@@ -66,6 +66,14 @@ struct App {
     status: String,
     stream: Option<Video>,
     viewport: crate::dazzle_viewport::ViewportBridge,
+    /// Interactive preview transport, scrub bar, frame stepping and before/after split view.
+    preview_view: crate::preview_viewport::PreviewView,
+    /// Bounded timeline frame cache `(ms, before_xrgb, after_xrgb)` feeding `preview_view`.
+    preview_frames: Vec<(i64, Vec<u32>, Option<Vec<u32>>)>,
+    /// Active media file path shown in `Page::Preview` for on-demand frame seek/step.
+    preview_source: Option<PathBuf>,
+    /// Active interactive viewport control being dragged (scrub playhead or split divider).
+    preview_dragging: Option<crate::preview_viewport::Control>,
     /// The crop a peer proposed for the picture on the surface.
     crop: Option<Receiver<crate::smart_crop::CaptureBounds>>,
     paused: bool,
@@ -106,9 +114,9 @@ struct App {
     /// The region the assistant proposed for the chosen source, as scope-relative x,y,w,h text.
     cap_ai_text: String,
     /// Capture controls bound from the installed or embedded layout.
-    cap_picker_decl: crate::dazzle_monitor_picker::Declaration,
+    cap_picker_decl: crate::capture_monitor_picker::Declaration,
     /// Live monitor picker widget state (`focus`, `crop`, `assist`).
-    cap_picker: crate::dazzle_monitor_picker::PickerState,
+    cap_picker: crate::capture_monitor_picker::PickerState,
     /// Whether DPI-aware physical-pixel framing is enabled in the Capture tab.
     cap_dpi_framing: bool,
     /// Capture region mode (`Manual` or `Ai`) in the Capture tab.
@@ -255,7 +263,7 @@ impl App {
         let cap_displays = crate::capture_select::list_displays();
         let cap_picks = vec![false; cap_displays.len()];
         let cap_windows = crate::capture_select::list_windows();
-        let cap_picker_decl = crate::dazzle_monitor_picker::picker_layout()
+        let cap_picker_decl = crate::capture_monitor_picker::picker_layout()
             .map_err(|e| format!("Cannot read the monitor picker layout: {e}"))?;
         let mut jobs = history();
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
@@ -287,6 +295,12 @@ impl App {
             status: "Select a movie folder to get started.".into(),
             stream: None,
             viewport: crate::dazzle_viewport::ViewportBridge::new(),
+            preview_view: crate::preview_viewport::PreviewView::new(
+                crate::preview_viewport::Rect::new(0, 0, 640, 360),
+            ),
+            preview_frames: Vec::new(),
+            preview_source: None,
+            preview_dragging: None,
             crop: None,
             paused: false,
             ms: 0,
@@ -323,7 +337,7 @@ impl App {
             cap_region_text: String::new(),
             cap_ai_text: String::new(),
             cap_picker_decl,
-            cap_picker: crate::dazzle_monitor_picker::PickerState::default(),
+            cap_picker: crate::capture_monitor_picker::PickerState::default(),
             cap_dpi_framing: true,
             cap_region_mode: crate::capture_select::RegionMode::Manual,
             cap_display_page: 0,
@@ -869,21 +883,42 @@ impl App {
             if let Some(rx) = &self.stream {
                 match rx.try_recv() {
                     Ok(Ok((buf, size, ms))) => {
+                        let xrgb: Vec<u32> = buf
+                            .iter()
+                            .map(|&p| ((p & 0xff) << 16) | (p & 0xff00) | ((p >> 16) & 0xff))
+                            .collect();
                         self.viewport.publish_program(
                             buf,
                             crate::preview_viewport::Size::new(size.0, size.1),
                             ms,
                         );
-                        self.ms = ms;
+                        if self.preview_view.viewport.size.is_empty() {
+                            self.preview_view.viewport.size =
+                                crate::preview_viewport::Size::new(size.0, size.1);
+                        }
+                        let ms_u64 = ms.max(0) as u64;
+                        if ms_u64 > self.preview_view.transport.duration_ms {
+                            self.preview_view.transport.duration_ms = ms_u64;
+                        }
+                        if self.preview_frames.len() >= 240 {
+                            self.preview_frames.remove(0);
+                        }
+                        self.preview_frames.push((ms, xrgb, None));
+                        if !self.preview_view.transport.scrubbing {
+                            self.preview_view.transport.seek_ms(ms_u64);
+                            self.ms = ms;
+                        }
                         change = true
                     }
                     Ok(Err(e)) => {
                         self.prev_error = e;
+                        self.preview_view.message = self.prev_error.clone();
                         self.stream = None;
                         change = true
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         self.stream = None;
+                        self.preview_view.transport.pause();
                         change = true
                     }
                     _ => {}
@@ -929,8 +964,35 @@ impl App {
         };
         self.prev_error.clear();
         self.viewport.clear();
+        self.preview_frames.clear();
+        self.preview_source = Some(path.clone());
+        self.preview_dragging = None;
         self.paused = false;
         self.ms = 0;
+        // Probe native picture geometry, exact rational cadence and duration so
+        // the interactive PreviewView transport and scrub bar reflect the real clip.
+        let probed = crate::media_pipeline::profile::profile(&path).ok();
+        let picture = match probed {
+            Some(ref prof) => {
+                let (fn_, fd_) = prof.frame_rate.unwrap_or((24, 1));
+                let par = prof.pixel_aspect.unwrap_or((1, 1));
+                let dur_ms = prof
+                    .duration
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .map(|d| (d * 1000.0).round() as u64)
+                    .unwrap_or(0);
+                crate::preview_viewport::Picture {
+                    size: crate::preview_viewport::Size::new(prof.width, prof.height),
+                    pixel_aspect: par,
+                    duration_ms: dur_ms,
+                    cadence: crate::preview_viewport::Cadence::from_parts(fn_, fd_),
+                }
+            }
+            None => crate::preview_viewport::Picture::empty(),
+        };
+        self.preview_view.set_picture(picture);
+        self.preview_view.message = "Opening video…".into();
+        self.preview_view.transport.play();
         // The picture carries the colour of the source it was made with and
         // the surface shows the range it can reach, so the preview measures
         // the tone map it needs before the first picture arrives.
@@ -985,6 +1047,199 @@ impl App {
                 let _ = tx.send(Err(e));
             }
         });
+    }
+
+    /// Look up the nearest decoded `(before, after)` XRGB frames for the active
+    /// `PreviewView` playhead timestamp, decoding on demand from `preview_source`
+    /// when a user scrubs or steps to a frame outside the cached ring.
+    fn sync_preview_frame_to_transport(&mut self) {
+        let target_ms = self.preview_view.transport.position.ms as i64;
+        self.ms = target_ms;
+        let target_frame = self.preview_view.transport.position.frame;
+        if let Some(path) = self.preview_source.clone() {
+            let have_close = self
+                .preview_frames
+                .iter()
+                .any(|(ms, _, _)| (ms - target_ms).abs() <= 20);
+            if !have_close {
+                let sel = crate::preview_viewport::FrameSelector {
+                    frame: Some(target_frame),
+                    time_ms: None,
+                    timecode: None,
+                };
+                if let Ok(decoded) = crate::preview_viewport::read_source_frame(&path, &sel, 0) {
+                    let xrgb = decoded.to_xrgb();
+                    if self.preview_view.viewport.size.is_empty() {
+                        self.preview_view.viewport.size =
+                            crate::preview_viewport::Size::new(decoded.width, decoded.height);
+                    }
+                    let ms = decoded.media.time_ms as i64;
+                    self.ms = ms;
+                    if self.preview_frames.len() >= 240 {
+                        self.preview_frames.remove(0);
+                    }
+                    self.preview_frames.push((ms, xrgb, None));
+                }
+            }
+        }
+    }
+
+    /// Reload the active Operations `PreviewView` frame when stepping/scrubbing a video source.
+    fn sync_operation_preview_frame(&mut self) {
+        let Some(path) = self.operation.preview_source.clone() else {
+            return;
+        };
+        let sel = crate::preview_viewport::FrameSelector {
+            frame: Some(self.operation.preview_view.transport.position.frame),
+            time_ms: None,
+            timecode: None,
+        };
+        if let Ok(decoded) = crate::preview_viewport::read_source_frame(&path, &sel, 0) {
+            let xrgb = decoded.to_xrgb();
+            self.operation.preview_meta = format!(
+                "{} · {} × {} · frame {}/{} · {}",
+                decoded.media.container.to_uppercase(),
+                decoded.width,
+                decoded.height,
+                decoded.media.frame_index + 1,
+                decoded.media.frame_count.max(1),
+                decoded.media.timecode
+            );
+            self.operation.picture_frame = Some(OperationFrame {
+                width: decoded.width as usize,
+                height: decoded.height as usize,
+                channels: 3,
+                pixels: decoded.rgb,
+            });
+            self.operation.preview_before = Some(xrgb.clone());
+            self.operation.preview_rendered = Some(xrgb);
+        }
+    }
+
+    /// Forward a pointer press to whichever interactive `PreviewView` is currently active.
+    pub(crate) fn preview_pointer_press(&mut self, c: &Canvas, x: i32, y: i32) -> bool {
+        if self.page == Page::Preview {
+            if let Some(ctrl) = self.preview_view.press(c, x, y) {
+                self.preview_dragging = Some(ctrl);
+                match ctrl {
+                    crate::preview_viewport::Control::StepBack
+                    | crate::preview_viewport::Control::StepForward
+                    | crate::preview_viewport::Control::Scrub => {
+                        self.paused = true;
+                        self.sync_preview_frame_to_transport();
+                    }
+                    _ => {}
+                }
+                return true;
+            }
+        } else if self.page == Page::Operations
+            && self.operation.picture_open
+            && self.operation.kind == "preview_viewport"
+        {
+            if let Some(ctrl) = self.operation.preview_view.press(c, x, y) {
+                self.preview_dragging = Some(ctrl);
+                match ctrl {
+                    crate::preview_viewport::Control::StepBack
+                    | crate::preview_viewport::Control::StepForward
+                    | crate::preview_viewport::Control::Scrub => {
+                        self.sync_operation_preview_frame();
+                    }
+                    _ => {}
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Forward a pointer drag while scrubbing or moving the split comparison divider.
+    pub(crate) fn preview_pointer_drag(&mut self, c: &Canvas, x: i32, y: i32) -> bool {
+        if self.preview_dragging.is_none() {
+            return false;
+        }
+        if self.page == Page::Preview {
+            if let Some(ctrl) = self.preview_view.drag(c, x, y) {
+                if ctrl == crate::preview_viewport::Control::Scrub {
+                    self.paused = true;
+                    self.sync_preview_frame_to_transport();
+                }
+                return true;
+            }
+        } else if self.page == Page::Operations
+            && self.operation.picture_open
+            && self.operation.kind == "preview_viewport"
+        {
+            if let Some(ctrl) = self.operation.preview_view.drag(c, x, y) {
+                if ctrl == crate::preview_viewport::Control::Scrub {
+                    self.sync_operation_preview_frame();
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Forward a pointer release to finish scrubbing, dragging, or a handled viewport button press.
+    pub(crate) fn preview_pointer_release(&mut self) -> bool {
+        if self.preview_dragging.take().is_none() {
+            return false;
+        }
+        if self.page == Page::Preview {
+            let _ = self.preview_view.release();
+        } else if self.page == Page::Operations
+            && self.operation.picture_open
+            && self.operation.kind == "preview_viewport"
+        {
+            let _ = self.operation.preview_view.release();
+        }
+        true
+    }
+
+    /// Keyboard / button command dispatch for the active `PreviewView` transport.
+    fn preview_view_command(&mut self, cmd: &str) -> bool {
+        let on_ops = self.page == Page::Operations
+            && self.operation.picture_open
+            && self.operation.kind == "preview_viewport";
+        if self.page != Page::Preview && !on_ops {
+            return false;
+        }
+        match cmd {
+            "pv:step_back" => {
+                if on_ops {
+                    self.operation.preview_view.transport.pause();
+                    self.operation.preview_view.transport.step(-1);
+                    self.sync_operation_preview_frame();
+                } else {
+                    self.paused = true;
+                    self.preview_view.transport.pause();
+                    self.preview_view.transport.step(-1);
+                    self.sync_preview_frame_to_transport();
+                }
+                true
+            }
+            "pv:step_forward" => {
+                if on_ops {
+                    self.operation.preview_view.transport.pause();
+                    self.operation.preview_view.transport.step(1);
+                    self.sync_operation_preview_frame();
+                } else {
+                    self.paused = true;
+                    self.preview_view.transport.pause();
+                    self.preview_view.transport.step(1);
+                    self.sync_preview_frame_to_transport();
+                }
+                true
+            }
+            "pv:compare" => {
+                if on_ops {
+                    self.operation.preview_view.comparison.toggle();
+                } else {
+                    self.preview_view.comparison.toggle();
+                }
+                true
+            }
+            _ => false,
+        }
     }
     /// The displays the desktop is made of.
     ///
@@ -3364,7 +3619,7 @@ mod ui_tests {
         // The monitor picker uses its declared control tree.
         assert_eq!(
             a.cap_picker_decl.id,
-            crate::dazzle_monitor_picker::WIDGET_ID,
+            crate::capture_monitor_picker::WIDGET_ID,
             "Capture tab must validate and bind monitor picker declaration"
         );
 
@@ -3461,7 +3716,7 @@ mod ui_tests {
         assert!(a.cap_picks[2]);
         assert_eq!(
             a.cap_picker.focus,
-            crate::dazzle_monitor_picker::Focus::Single(2)
+            crate::capture_monitor_picker::Focus::Single(2)
         );
         // DPI framing toggle changes physical readout (1920x1080 -> 1280x720) and persists to studio.json.
         assert!(a.cap_crop_line().contains("1920x1080"), "{}", a.cap_crop_line());
@@ -3472,7 +3727,7 @@ mod ui_tests {
         assert!(a.cap_dpi_framing);
 
         // Live region mode switch and declared assist-toggle / assist-share controls
-        // drive PickerState::{assist, max_shrink_percent} via dazzle_monitor_picker::set_assist
+        // drive PickerState::{assist, max_shrink_percent} via capture_monitor_picker::set_assist
         // and persist to studio.json.
         assert!(!a.cap_picker.assist);
         assert_eq!(a.cap_picker.max_shrink_percent, 50);
@@ -3504,7 +3759,7 @@ mod ui_tests {
         assert!(home().join("studio.json").is_file());
         assert!(!home().join("capture-settings.json").exists());
 
-        // Apply crop & Reset crop wire directly through dazzle_monitor_picker::{set_crop, reset_crop}.
+        // Apply crop & Reset crop wire directly through capture_monitor_picker::{set_crop, reset_crop}.
         a.cap_region_text = "11,21,401,301".into();
         a.action("cap_crop_apply").unwrap();
         let applied_crop = a.cap_picker.crop.expect("set_crop populated PickerState::crop");
@@ -3551,12 +3806,12 @@ mod ui_tests {
             a.action("cap_assist_toggle").unwrap();
             assert!(!a.cap_picker.assist);
             let (_, det_src) = a.propose_crop_for_frame(&resolved, &frame).unwrap();
-            assert_eq!(det_src, crate::dazzle_monitor_picker::DecisionSource::Deterministic);
+            assert_eq!(det_src, crate::capture_monitor_picker::DecisionSource::Deterministic);
             // With assist-toggle back on, the adviser refines within max_shrink_percent.
             a.action("cap_assist_toggle").unwrap();
             assert!(a.cap_picker.assist);
             let (proposed, ref_src) = a.propose_crop_for_frame(&resolved, &frame).unwrap();
-            assert_eq!(ref_src, crate::dazzle_monitor_picker::DecisionSource::Refined);
+            assert_eq!(ref_src, crate::capture_monitor_picker::DecisionSource::Refined);
             // Scope-relative: left=80, top=60 (NOT 1920+80 or -1920+80!).
             assert_eq!(proposed.left, 80);
             assert_eq!(proposed.top, 60);

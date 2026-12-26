@@ -2,7 +2,7 @@
 //! scrub and seek transport, frame stepping and the before/after split view.
 //!
 //! The viewport is declared once, in
-//! `design/widgets/viewport.disc-library.preview.dzv3`, and that declaration is
+//! `design/widgets/viewport.disc-library.preview.widget.json`, and that declaration is
 //! what fixes its geometry, its controls and its labels: the numbers and the
 //! control inventory below are read from it, never restated here. The Preview
 //! page keeps one [`PreviewView`], forwards pointer events to it and paints
@@ -11,12 +11,22 @@
 //! window and is sampled at the display resolution when the scale changes.
 
 use crate::design_widgets;
+use crate::hdr_color::{ColourSpace, PictureSettings, ToneMapper, TransferFunction};
 use crate::native::Canvas;
 use crate::paint::{CYAN, LINE, MUTED, SOFT, WHITE};
+pub use crate::preview_media_io::{
+    decode_preview_timeline, format_smpte_timecode, parse_smpte_timecode, read_source_frame,
+    ColorMetadata, FrameData, FrameSelector, MediaMetadata, OutputFormat,
+};
+use crate::preview_media_io::{checked_u16_buffer, rgba16_to_rgb8, write_output_frame};
+use disc_os_ffi::simd_kernels::{
+    active_vector_backend, composite_over_opaque_bg_rgba16, detected_cpu_isa, diff_metrics_rgba16,
+    resample_horizontal_rgba_f32, resample_vertical_rgba_f32, RowDiffAccum,
+};
 use serde_json::{json, Value};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::Instant;
 
 /// Colour behind the picture while no frame has arrived.
 const BACKDROP: u32 = 0x03070c;
@@ -1043,18 +1053,8 @@ impl PreviewView {
 }
 
 // ---------------------------------------------------------------------------
-// The headless operation
+// The headless and desktop preview operation
 // ---------------------------------------------------------------------------
-
-/// One picture the operation sampled from disk.
-pub struct FrameData {
-    /// The picture width in pixels.
-    pub width: u32,
-    /// The picture height in pixels.
-    pub height: u32,
-    /// The picture samples, row major, three bytes per pixel.
-    pub rgb: Vec<u8>,
-}
 
 /// A pixel offset in viewport or frame coordinates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1101,6 +1101,18 @@ pub struct GuideSet {
     pub matte_four_by_three: Rect,
 }
 
+/// Complete output of one preview viewport run for interactive desktop surfaces.
+pub struct PreviewOperationOutput {
+    /// Structured JSON report returned to CLI/RPC/UI callers.
+    pub receipt: Value,
+    /// Final rendered viewport frame (for `transform` and `compare`).
+    pub rendered: Option<FrameData>,
+    /// Source / untouched comparison frame (when available for split comparison).
+    pub before: Option<FrameData>,
+    /// Processed / second comparison frame (when available for split comparison).
+    pub after: Option<FrameData>,
+}
+
 /// The settings and request fields one operation run resolves up front.
 struct RunSettings {
     /// The framing a request that names none applies.
@@ -1111,16 +1123,39 @@ struct RunSettings {
     split_ratio: f64,
     /// The percentage one zoom step adds or removes.
     zoom_step: i64,
-    /// Whether a rendered preview paints the checkerboard behind uncovered
-    /// pixels.
+    /// Whether a rendered preview composites transparent and uncovered pixels over a checkerboard.
     checkerboard: bool,
+    /// Default scaling filter (`lanczos`, `bicubic`, `bilinear`, `nearest`).
+    resampler: String,
+    /// Default HDR tone mapping policy (`auto`, `bt2390`, `hable`, `reinhard`, `none`).
+    tone_map: String,
+    /// Default compute accelerator preference (`auto`, `gpu`, `npu`, `simd`, `cpu`).
+    accelerator: String,
 }
 
 /// The framing modes the viewport offers.
 const FIT_MODES: [&str; 4] = ["fit", "fill", "actual", "aspect"];
 
+/// The resampling filters the viewport offers.
+const RESAMPLERS: [&str; 4] = ["lanczos", "bicubic", "bilinear", "nearest"];
+
 /// The compare presentations.
-const COMPARE_MODES: [&str; 2] = ["split", "wipe"];
+const COMPARE_MODES: [&str; 5] = ["split", "wipe", "side_by_side", "difference", "overlay"];
+
+/// How compare handles inputs with different dimensions.
+const COMPARE_ALIGNS: [&str; 5] = ["strict", "match_a", "match_b", "fit", "fill"];
+
+/// Tone mapping modes for HDR-to-SDR / display conversion.
+const TONE_MAP_MODES: [&str; 5] = ["auto", "bt2390", "hable", "reinhard", "none"];
+
+/// Target display colour spaces.
+const TARGET_COLOR_SPACES: [&str; 5] = ["source", "bt709", "srgb", "bt2020", "display_p3"];
+
+/// Output bit depth choices.
+const OUTPUT_BIT_DEPTHS: [&str; 3] = ["auto", "8", "16"];
+
+/// Accelerator selection choices.
+const ACCELERATORS: [&str; 5] = ["auto", "gpu", "npu", "simd", "cpu"];
 
 /// Request fields used by each action, shared with the Operations panel.
 pub fn accepts_field(action: &str, key: &str) -> bool {
@@ -1130,12 +1165,29 @@ pub fn accepts_field(action: &str, key: &str) -> bool {
         | "show_safe_guides"
         | "split_compare_ratio"
         | "zoom_step_percent"
-        | "checkerboard_alpha" => true,
-        "source" | "width" | "height" => matches!(action, "inspect" | "transform" | "guides"),
+        | "checkerboard_alpha"
+        | "resampler"
+        | "tone_map"
+        | "target_color_space"
+        | "display_peak_nits"
+        | "output_bit_depth"
+        | "accelerator"
+        | "include_scopes" => true,
+        "source" | "width" | "height" | "frame" | "time_ms" | "timecode" => {
+            matches!(action, "inspect" | "transform" | "guides" | "scopes")
+        }
         "fit" | "zoom" | "zoom_steps" | "pan_x" | "pan_y" => {
             matches!(action, "inspect" | "transform")
         }
-        "source_a" | "source_b" | "compare_mode" | "split_ratio" => action == "compare",
+        "source_a"
+        | "source_b"
+        | "compare_mode"
+        | "compare_align"
+        | "split_ratio"
+        | "frame_a"
+        | "frame_b"
+        | "time_a_ms"
+        | "time_b_ms" => action == "compare",
         "output" => matches!(action, "transform" | "compare"),
         _ => false,
     }
@@ -1174,6 +1226,9 @@ fn validate_parameters(input: &Value) -> Result<RunSettings, String> {
         split_ratio: field_float(input, "split_compare_ratio", 0.5)?,
         zoom_step: field_int(input, "zoom_step_percent", 25)?,
         checkerboard: field_bool(input, "checkerboard_alpha", false)?,
+        resampler: field_text(input, "resampler", "lanczos")?,
+        tone_map: field_text(input, "tone_map", "auto")?,
+        accelerator: field_text(input, "accelerator", "auto")?,
     };
     for key in ["fit", "default_fit_mode"] {
         let fit = field_text(input, key, "fit")?;
@@ -1181,10 +1236,36 @@ fn validate_parameters(input: &Value) -> Result<RunSettings, String> {
             return Err(format!("Unknown framing {fit:?} for {key}"));
         }
     }
+    if !RESAMPLERS.contains(&settings.resampler.as_str()) {
+        return Err(format!("Unknown resampler {:?}", settings.resampler));
+    }
     let mode = field_text(input, "compare_mode", "split")?;
     if !COMPARE_MODES.contains(&mode.as_str()) {
         return Err(format!("Unknown compare mode {mode:?}"));
     }
+    let align = field_text(input, "compare_align", "strict")?;
+    if !COMPARE_ALIGNS.contains(&align.as_str()) {
+        return Err(format!("Unknown compare_align {align:?}"));
+    }
+    if !TONE_MAP_MODES.contains(&settings.tone_map.as_str()) {
+        return Err(format!("Unknown tone_map {:?}", settings.tone_map));
+    }
+    let target_cs = field_text(input, "target_color_space", "source")?;
+    if !TARGET_COLOR_SPACES.contains(&target_cs.as_str()) {
+        return Err(format!("Unknown target_color_space {target_cs:?}"));
+    }
+    let depth = field_text_or_uint(input, "output_bit_depth", "auto")?;
+    if !OUTPUT_BIT_DEPTHS.contains(&depth.as_str()) {
+        return Err(format!("Unknown output_bit_depth {depth:?}"));
+    }
+    if !ACCELERATORS.contains(&settings.accelerator.as_str()) {
+        return Err(format!("Unknown accelerator {:?}", settings.accelerator));
+    }
+    let display_peak = field_float(input, "display_peak_nits", 100.0)?;
+    if !display_peak.is_finite() || display_peak < 10.0 || display_peak > 10_000.0 {
+        return Err("The display_peak_nits must be between 10 and 10000".into());
+    }
+    field_bool(input, "include_scopes", false)?;
     for key in ["split_ratio", "split_compare_ratio"] {
         if !(0.0..=1.0).contains(&field_float(input, key, 0.5)?) {
             return Err(format!("The {key} must be a fraction from 0 to 1"));
@@ -1200,144 +1281,199 @@ fn validate_parameters(input: &Value) -> Result<RunSettings, String> {
     for key in ["pan_x", "pan_y", "zoom_steps"] {
         field_int(input, key, 0)?;
     }
+    for key in ["frame", "time_ms", "frame_a", "frame_b", "time_a_ms", "time_b_ms"] {
+        if input.get(key).is_some() {
+            field_u64(input, key)?;
+        }
+    }
+    if let Some(tc) = input.get("timecode") {
+        let s = tc
+            .as_str()
+            .ok_or_else(|| format!("The timecode must be a string, got {tc}"))?;
+        if !s.trim().is_empty() {
+            parse_smpte_timecode(s, (24, 1))?;
+        }
+    }
     Ok(settings)
 }
 
-/// The checkerboard cell size in pixels and the two grey levels it
-/// alternates between.
+/// The checkerboard cell size in pixels and the two grey levels it alternates between.
 const CHECKERBOARD_CELL: u32 = 8;
 const CHECKERBOARD_DARK: u8 = 64;
 const CHECKERBOARD_LIGHT: u8 = 128;
 
-/// The guide overlay colours: title safe yellow, action safe white.
-const TITLE_SAFE_COLOR: [u8; 3] = [255, 255, 0];
-const ACTION_SAFE_COLOR: [u8; 3] = [255, 255, 255];
+/// The guide overlay colours: title safe yellow, action safe white (16-bit full scale).
+const TITLE_SAFE_COLOR16: [u16; 3] = [65_535, 65_535, 0];
+const ACTION_SAFE_COLOR16: [u16; 3] = [65_535, 65_535, 65_535];
 
-fn ppm_token<'a>(bytes: &'a [u8], at: &mut usize) -> Result<&'a str, String> {
-    while *at < bytes.len() {
-        if bytes[*at] == b'#' {
-            while *at < bytes.len() && bytes[*at] != b'\n' {
-                *at += 1;
-            }
-        } else if bytes[*at].is_ascii_whitespace() {
-            *at += 1;
-        } else {
-            break;
+/// Measured compute execution receipt for R4/R16/R20 transparency.
+#[derive(Clone, Debug)]
+struct ExecutionReceipt {
+    requested: String,
+    selected: String,
+    device_name: String,
+    device_class: String,
+    cpu_isa: Vec<&'static str>,
+    workers: usize,
+    unified_memory: bool,
+    resident_bytes: u64,
+    transfer_bytes: u64,
+    memory_mode: String,
+    precision: String,
+    elapsed_us: Option<u64>,
+    fallback: Option<(String, String)>,
+    discovered: Vec<Value>,
+}
+
+impl ExecutionReceipt {
+    fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "requested": self.requested,
+            "selected": self.selected,
+            "device_name": self.device_name,
+            "device_class": self.device_class,
+            "cpu_isa": self.cpu_isa,
+            "workers": self.workers,
+            "unified_memory": self.unified_memory,
+            "resident_bytes": self.resident_bytes,
+            "transfer_bytes": self.transfer_bytes,
+            "memory_mode": self.memory_mode,
+            "precision": self.precision,
+            "fallback": self.fallback.as_ref().map(|(from, reason)| json!({
+                "from": from,
+                "reason": reason,
+            })),
+            "discovered_accelerators": self.discovered,
+        });
+        if let Some(us) = self.elapsed_us {
+            obj["elapsed_us"] = json!(us);
         }
+        obj
     }
-    let start = *at;
-    while *at < bytes.len() && !bytes[*at].is_ascii_whitespace() {
-        *at += 1;
-    }
-    if start == *at {
-        return Err("Truncated PPM header".into());
-    }
-    std::str::from_utf8(&bytes[start..*at]).map_err(|e| e.to_string())
 }
 
-/// Account for source pixels that stay resident during a comparison or render.
-fn picture_buffer(len: usize, resident: usize) -> Result<Vec<u8>, String> {
-    let needed = len.checked_add(resident).ok_or("Picture size overflow")?;
-    let budget = crate::memory_budget::shared_status();
-    if !budget.mode.is_yolo() && needed as u64 > budget.headroom_system {
-        return Err(format!(
-            "Preview needs {needed} bytes, exceeding the available memory budget"
-        ));
-    }
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(len)
-        .map_err(|e| format!("Cannot allocate preview: {e}"))?;
-    bytes.resize(len, 0);
-    Ok(bytes)
+fn discover_accelerators_snapshot() -> (Vec<disc_os_ffi::accel::Accelerator>, Vec<Value>) {
+    static CACHED: OnceLock<Vec<disc_os_ffi::accel::Accelerator>> = OnceLock::new();
+    let accels = CACHED.get_or_init(|| {
+        let mut found = disc_os_ffi::accel::accelerators();
+        if found.is_empty() {
+            let unified = cfg!(target_arch = "aarch64");
+            for dev in disc_os_ffi::accel::probe() {
+                found.push(disc_os_ffi::accel::Accelerator {
+                    compute: dev.kind == disc_os_ffi::accel::Kind::Gpu,
+                    device: dev,
+                    vendor_id: 0,
+                    device_id: 0,
+                    device_bytes: 0,
+                    shared_bytes: 0,
+                    unified,
+                    preference: disc_os_ffi::accel::ComputePreference::Unspecified,
+                    ml: None,
+                });
+            }
+            if !found.iter().any(|a| a.device.kind == disc_os_ffi::accel::Kind::Gpu) {
+                let report = disc_os_ffi::compute::probe_gpu_only();
+                for d in report.devices {
+                    let kind = if d.backend == "npu" {
+                        disc_os_ffi::accel::Kind::Npu
+                    } else if d.backend == "gpu" {
+                        disc_os_ffi::accel::Kind::Gpu
+                    } else {
+                        continue;
+                    };
+                    if found.iter().any(|existing| existing.device.name == d.name) {
+                        continue;
+                    }
+                    found.push(disc_os_ffi::accel::Accelerator {
+                        compute: kind == disc_os_ffi::accel::Kind::Gpu,
+                        device: disc_os_ffi::accel::Device {
+                            kind,
+                            name: d.name,
+                            path: d.id,
+                        },
+                        vendor_id: 0,
+                        device_id: 0,
+                        device_bytes: d.dedicated_bytes.unwrap_or(0),
+                        shared_bytes: d.shared_bytes.unwrap_or(0),
+                        unified: unified || d.dedicated_bytes.unwrap_or(0) == 0,
+                        preference: disc_os_ffi::accel::ComputePreference::HighPerformance,
+                        ml: None,
+                    });
+                }
+            }
+        }
+        found.sort_by(|a, b| {
+            (a.device.kind.label(), &a.device.name, &a.device.path)
+                .cmp(&(b.device.kind.label(), &b.device.name, &b.device.path))
+        });
+        found
+    });
+    let json_list = accels
+        .iter()
+        .map(|a| {
+            json!({
+                "kind": a.device.kind.label().to_ascii_lowercase(),
+                "name": a.device.name,
+                "path": a.device.path,
+                "unified": a.unified,
+                "compute": a.compute,
+                "device_bytes": a.device_bytes,
+                "shared_bytes": a.shared_bytes,
+                "ml_engines": a.ml.as_ref().map(|m| m.engines.len()).unwrap_or(0),
+            })
+        })
+        .collect();
+    (accels.clone(), json_list)
 }
 
-fn read_ppm(path: &Path, resident: usize) -> Result<FrameData, String> {
-    let io_error = |e: std::io::Error| format!("{}: {e}", path.display());
-    let mut file = std::fs::File::open(path).map_err(io_error)?;
-    let metadata = file.metadata().map_err(io_error)?;
-    if !metadata.is_file() {
-        return Err(format!("Expected a picture file at {}", path.display()));
-    }
-    let mut bytes = picture_buffer(
-        usize::try_from(metadata.len()).map_err(|_| "Picture file is too large")?,
-        resident,
-    )?;
-    file.read_exact(&mut bytes).map_err(io_error)?;
-    let mut at = 0;
-    if ppm_token(&bytes, &mut at)? != "P6" {
-        return Err(format!(
-            "{}: only binary P6 PPM is supported",
-            path.display()
-        ));
-    }
-    let width = ppm_token(&bytes, &mut at)?
-        .parse::<u32>()
-        .map_err(|_| format!("{}: invalid picture width", path.display()))?;
-    let height = ppm_token(&bytes, &mut at)?
-        .parse::<u32>()
-        .map_err(|_| format!("{}: invalid picture height", path.display()))?;
-    if ppm_token(&bytes, &mut at)? != "255" {
-        return Err(format!("{}: only 8-bit PPM is supported", path.display()));
-    }
-    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
-        return Err(format!("{}: invalid picture dimensions", path.display()));
-    }
-    let len = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(3))
-        .ok_or_else(|| format!("{}: the picture is too large", path.display()))?;
-    if bytes.get(at).is_none_or(|b| !b.is_ascii_whitespace()) {
-        return Err(format!("{}: invalid PPM data separator", path.display()));
-    }
-    // Treat CRLF as one separator only when both bytes precede the raster.
-    // A first sample of space, newline or '#' is picture data.
-    if bytes[at..].starts_with(b"\r\n") && bytes.len() - at - 2 == len {
-        at += 2;
+fn memory_mode_label() -> String {
+    let status = crate::memory_budget::shared_status();
+    if status.mode.is_yolo() {
+        "yolo".to_owned()
+    } else if status.mode == crate::memory_budget::ResourceMode::Performance {
+        "performance".to_owned()
     } else {
-        at += 1;
+        "standard".to_owned()
     }
-    if bytes.len() - at != len {
-        return Err(format!("{}: PPM pixel count mismatch", path.display()));
-    }
-    bytes.copy_within(at.., 0);
-    bytes.truncate(len);
-    Ok(FrameData {
-        width,
-        height,
-        rgb: bytes,
-    })
 }
 
-/// Write one binary P6 PPM picture. The file is created, never overwritten:
-/// a rendered preview is a new receipt, like every other picture this
-/// program writes.
-fn write_ppm(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(), String> {
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    let result = write!(file, "P6\n{width} {height}\n255\n")
-        .and_then(|_| file.write_all(rgb))
-        .and_then(|_| file.sync_all());
-    if let Err(error) = result {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return Err(format!("{}: {error}", path.display()));
+fn make_cpu_receipt(
+    requested: &str,
+    workers: usize,
+    resident_bytes: u64,
+    elapsed_us: Option<u64>,
+    fallback: Option<(String, String)>,
+    accels: &[disc_os_ffi::accel::Accelerator],
+    discovered: Vec<Value>,
+) -> ExecutionReceipt {
+    let allow_simd = requested != "cpu";
+    let selected = active_vector_backend(allow_simd);
+    let device_class = if selected == "cpu_scalar" {
+        "cpu"
+    } else {
+        "cpu_vector"
+    };
+    let unified = cfg!(target_arch = "aarch64") || accels.iter().any(|a| a.unified);
+    ExecutionReceipt {
+        requested: requested.to_owned(),
+        selected: selected.to_owned(),
+        device_name: format!("Host CPU ({workers} threads, {selected})"),
+        device_class: device_class.to_owned(),
+        cpu_isa: detected_cpu_isa(),
+        workers,
+        unified_memory: unified,
+        resident_bytes,
+        transfer_bytes: 0,
+        memory_mode: memory_mode_label(),
+        precision: "rgba16_f64".to_owned(),
+        elapsed_us,
+        fallback,
+        discovered,
     }
-    Ok(())
 }
 
 /// Compute the framing one transform applies: where the picture lands inside
 /// the viewport and which picture pixels the viewport exposes.
-///
-/// `fit` contains the picture, `fill` covers the viewport, `actual` renders
-/// one viewport pixel per picture pixel at the given zoom, and `aspect`
-/// fits the picture width to the viewport width. Zoom scales every framing
-/// and pan shifts the centred placement; both clamp so the placement stays
-/// anchored to the viewport: a picture larger than the viewport never leaves
-/// it, a smaller one never leaves the viewport.
 fn frame(area: Size, picture: Size, fit: &str, zoom: f64, pan: Offset) -> Result<Framing, String> {
     if !FIT_MODES.contains(&fit) {
         return Err(format!(
@@ -1419,109 +1555,719 @@ fn frame(area: Size, picture: Size, fit: &str, zoom: f64, pan: Offset) -> Result
     })
 }
 
-/// Split a raster into disjoint row bands on the shared CPU pool. Each band
-/// owns its pixels for the entire job, and reductions stay in row order.
-fn row_bands<T: Send>(
-    rgb: &mut [u8],
+/// Split any mutable row-major slice into disjoint row bands on the shared CPU pool.
+fn row_bands_generic<E: Send, T: Send>(
+    slice: &mut [E],
     stride: usize,
-    work: impl Fn(usize, &mut [u8]) -> T + Sync,
-) -> Vec<T> {
+    work: impl Fn(usize, &mut [E]) -> T + Sync,
+) -> (Vec<T>, usize) {
     use std::sync::Mutex;
-    let rows = rgb.len() / stride;
+    if stride == 0 || slice.is_empty() {
+        return (Vec::new(), 1);
+    }
+    let rows = slice.len() / stride;
     let count = crate::memory_budget::host_cpu_cores().min(rows).max(1);
     if count == 1 {
-        return vec![work(0, rgb)];
+        return (vec![work(0, slice)], 1);
     }
     let height = rows.div_ceil(count);
-    let bands: Vec<_> = rgb
+    let bands: Vec<_> = slice
         .chunks_mut(height * stride)
         .map(|pixels| Mutex::new((pixels, None)))
         .collect();
-    crate::media_pipeline::compute::parallel_for(bands.len(), |i| {
+    let workers = bands.len();
+    crate::media_pipeline::compute::parallel_for(workers, |i| {
         let mut band = bands[i].lock().unwrap();
         band.1 = Some(work(i * height, band.0));
     });
-    bands
+    let out = bands
         .into_iter()
         .map(|band| band.into_inner().unwrap().1.unwrap())
-        .collect()
+        .collect();
+    (out, workers)
 }
 
-fn render_framed(
+/// Apply HDR tone mapping and/or colour space conversion via [`crate::hdr_color`]
+/// across the multicore CPU pool while preserving exact 16-bit alpha.
+fn apply_color_management(
+    picture: &FrameData,
+    tone_map_mode: &str,
+    target_color_space: &str,
+    display_peak_nits: f64,
+) -> Result<FrameData, String> {
+    let should_tone_map = picture.color.hdr && tone_map_mode != "none";
+    let should_convert_space = target_color_space != "source"
+        && target_color_space != picture.color.space;
+    if !should_tone_map && !should_convert_space {
+        return Ok(picture.clone());
+    }
+    let mapper = match tone_map_mode {
+        "hable" => ToneMapper::Hable,
+        "reinhard" => ToneMapper::Reinhard { white_point: 1.0 },
+        _ => ToneMapper::Bt2390,
+    };
+    let source_settings = picture.color.to_picture_settings();
+    let (target_space_name, target_transfer_name, target_settings) = match target_color_space {
+        "bt2020" => (
+            "bt2020",
+            if picture.color.transfer == "hlg" { "hlg" } else if picture.color.transfer == "pq" { "pq" } else { "bt709" },
+            PictureSettings {
+                space: ColourSpace::WideGamut,
+                transfer: match picture.color.transfer.as_str() {
+                    "pq" => TransferFunction::PerceptualQuantiser,
+                    "hlg" => TransferFunction::HybridLogarithmic,
+                    _ => TransferFunction::HighDefinition,
+                },
+                content_peak: display_peak_nits,
+                display_peak: display_peak_nits,
+                white: if picture.color.hdr { 203.0 } else { 100.0 },
+            },
+        ),
+        "display_p3" => (
+            "display_p3",
+            "srgb",
+            PictureSettings {
+                space: ColourSpace::HighDefinition,
+                transfer: TransferFunction::HighDefinition,
+                content_peak: display_peak_nits,
+                display_peak: display_peak_nits,
+                white: 100.0,
+            },
+        ),
+        "bt709" => (
+            "bt709",
+            "bt709",
+            PictureSettings {
+                space: ColourSpace::HighDefinition,
+                transfer: TransferFunction::HighDefinition,
+                content_peak: display_peak_nits,
+                display_peak: display_peak_nits,
+                white: 100.0,
+            },
+        ),
+        _ => (
+            "srgb",
+            "srgb",
+            PictureSettings {
+                space: ColourSpace::HighDefinition,
+                transfer: TransferFunction::HighDefinition,
+                content_peak: display_peak_nits,
+                display_peak: display_peak_nits,
+                white: 100.0,
+            },
+        ),
+    };
+
+    let mut out_rgba16 = checked_u16_buffer(
+        picture.rgba16.len(),
+        picture.rgba16.len() * std::mem::size_of::<u16>(),
+    )?;
+    let stride = (picture.width as usize) * 4;
+    let src_ref = &picture.rgba16;
+    let (results, _) = row_bands_generic(&mut out_rgba16, stride, |start_row, band| {
+        let rows = band.len() / stride;
+        let mut f32_buf = vec![0.0f32; (picture.width as usize) * 3];
+        for r in 0..rows {
+            let src_row = &src_ref[(start_row + r) * stride..(start_row + r + 1) * stride];
+            let dst_row = &mut band[r * stride..(r + 1) * stride];
+            for (col, px) in src_row.chunks_exact(4).enumerate() {
+                f32_buf[col * 3] = f32::from(px[0]) / 65_535.0;
+                f32_buf[col * 3 + 1] = f32::from(px[1]) / 65_535.0;
+                f32_buf[col * 3 + 2] = f32::from(px[2]) / 65_535.0;
+            }
+            let mapped = crate::hdr_color::convert_picture(
+                &f32_buf,
+                source_settings,
+                target_settings,
+                mapper,
+            )?;
+            for col in 0..picture.width as usize {
+                let d = col * 4;
+                dst_row[d] = (mapped[col * 3].clamp(0.0, 1.0) * 65_535.0).round() as u16;
+                dst_row[d + 1] = (mapped[col * 3 + 1].clamp(0.0, 1.0) * 65_535.0).round() as u16;
+                dst_row[d + 2] = (mapped[col * 3 + 2].clamp(0.0, 1.0) * 65_535.0).round() as u16;
+                dst_row[d + 3] = src_row[d + 3];
+            }
+        }
+        Ok::<(), String>(())
+    });
+    for res in results {
+        res?;
+    }
+
+    let mut color = picture.color.clone();
+    color.tone_mapped = true;
+    color.tone_map = match mapper {
+        ToneMapper::Bt2390 => "bt2390",
+        ToneMapper::Hable => "hable",
+        ToneMapper::Reinhard { .. } => "reinhard",
+    }
+    .to_owned();
+    color.display_peak_nits = display_peak_nits;
+    color.target_space = target_space_name.to_owned();
+    color.target_transfer = target_transfer_name.to_owned();
+    FrameData::from_rgba16(
+        picture.width,
+        picture.height,
+        out_rgba16,
+        picture.bit_depth,
+        picture.has_alpha,
+        color,
+        picture.media.clone(),
+    )
+}
+
+/// Filter weight kernel for high-precision resampling.
+fn filter_weight(resampler: &str, x: f32) -> f32 {
+    let ax = x.abs();
+    match resampler {
+        "nearest" => if ax <= 0.5 { 1.0 } else { 0.0 },
+        "bilinear" => (1.0 - ax).max(0.0),
+        "bicubic" => {
+            if ax < 1.0 {
+                let x2 = ax * ax;
+                1.5 * x2 * ax - 2.5 * x2 + 1.0
+            } else if ax < 2.0 {
+                let x2 = ax * ax;
+                -0.5 * x2 * ax + 2.5 * x2 - 4.0 * ax + 2.0
+            } else {
+                0.0
+            }
+        }
+        _ => {
+            // Lanczos-3
+            if ax < 3.0 {
+                let pi = std::f32::consts::PI;
+                let s1 = if ax < 1e-4 { 1.0 } else { (pi * ax).sin() / (pi * ax) };
+                let t = ax / 3.0;
+                let s2 = if t < 1e-4 { 1.0 } else { (pi * t).sin() / (pi * t) };
+                s1 * s2
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+fn filter_radius(resampler: &str) -> usize {
+    match resampler {
+        "nearest" => 0,
+        "bilinear" => 1,
+        "bicubic" => 2,
+        _ => 3,
+    }
+}
+
+struct TapPlan {
+    count: usize,
+    indices: Vec<u32>,
+    weights: Vec<f32>,
+}
+
+fn build_tap_plan(resampler: &str, src_len: usize, dst_len: usize) -> TapPlan {
+    let max_i = src_len.saturating_sub(1);
+    let scale = src_len as f32 / dst_len.max(1) as f32;
+    let base_radius = filter_radius(resampler);
+    if base_radius == 0 {
+        let mut indices = Vec::with_capacity(dst_len);
+        let weights = vec![1.0f32; dst_len];
+        for d in 0..dst_len {
+            let sx = ((d as u64) * (src_len as u64) / (dst_len.max(1) as u64))
+                .min(max_i as u64) as u32;
+            indices.push(sx);
+        }
+        return TapPlan {
+            count: 1,
+            indices,
+            weights,
+        };
+    }
+    // Expand kernel support cleanly when downscaling to prevent aliasing.
+    let support_scale = scale.max(1.0);
+    let radius = ((base_radius as f32) * support_scale).ceil() as usize;
+    let radius = radius.min(12);
+    let count = radius * 2 + 1;
+    let mut indices = vec![0u32; dst_len * count];
+    let mut weights = vec![0.0f32; dst_len * count];
+    let mut row_w = vec![0.0f32; count];
+
+    for d in 0..dst_len {
+        let center = (d as f32 + 0.5) * scale - 0.5;
+        let base = center.floor() as isize;
+        let mut sum = 0.0f32;
+        for (slot, offset) in (-(radius as isize)..=(radius as isize)).enumerate() {
+            let sample = base + offset;
+            let dist = (sample as f32 - center) / support_scale;
+            let w = filter_weight(resampler, dist);
+            indices[d * count + slot] = sample.clamp(0, max_i as isize) as u32;
+            row_w[slot] = w;
+            sum += w;
+        }
+        if sum.abs() > 1e-6 {
+            for w in &mut row_w {
+                *w /= sum;
+            }
+        } else {
+            let nearest = center.round().clamp(0.0, max_i as f32) as u32;
+            for slot in 0..count {
+                indices[d * count + slot] = nearest;
+                row_w[slot] = 0.0;
+            }
+            row_w[0] = 1.0;
+        }
+        weights[d * count..(d + 1) * count].copy_from_slice(&row_w);
+    }
+    TapPlan {
+        count,
+        indices,
+        weights,
+    }
+}
+
+/// Resample one full RGBA16 picture to `dst_w x dst_h` using hardware GPU/NPU
+/// dispatch when eligible, or runtime-dispatched multicore SIMD/CPU kernels with
+/// premultiplied alpha so transparent edges never pick up dark halos.
+fn resample_rgba16(
+    picture: &FrameData,
+    dst_w: u32,
+    dst_h: u32,
+    resampler: &str,
+    requested_accel: &str,
+    resident_bytes: usize,
+) -> Result<(Vec<u16>, ExecutionReceipt), String> {
+    let started = Instant::now();
+    let (accels, discovered) = discover_accelerators_snapshot();
+    let sw = picture.width as usize;
+    let sh = picture.height as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+
+    // 1:1 identity fast path: exact copy preserves every bit without ringing.
+    if sw == dw && sh == dh {
+        let out = picture.rgba16.clone();
+        let bytes = (out.len() * 2) as u64;
+        let receipt = make_cpu_receipt(
+            requested_accel,
+            1,
+            bytes + resident_bytes as u64,
+            Some(started.elapsed().as_micros() as u64),
+            None,
+            &accels,
+            discovered,
+        );
+        return Ok((out, receipt));
+    }
+
+    // Check eligibility for real OS GPU/NPU hardware tile dispatch (`disc_os_ffi::compute::dispatch`).
+    let int_scale = if dw % sw == 0 && dh % sh == 0 && dw / sw == dh / sh {
+        let s = dw / sw;
+        if (2..=4).contains(&s) { Some(s) } else { None }
+    } else {
+        None
+    };
+
+    let mut fallback: Option<(String, String)> = None;
+    if let Some(scale) = int_scale {
+        let wants_hw = matches!(requested_accel, "auto" | "gpu" | "npu");
+        if wants_hw && resampler != "nearest" {
+            let mut accels_live = accels.clone();
+            let mut discovered_live = discovered.clone();
+            if requested_accel == "npu"
+                && !accels_live
+                    .iter()
+                    .any(|a| a.device.kind == disc_os_ffi::accel::Kind::Npu)
+            {
+                let full_probe = disc_os_ffi::compute::probe();
+                for d in full_probe.devices {
+                    if d.backend == "npu" {
+                        let accel = disc_os_ffi::accel::Accelerator {
+                            compute: true,
+                            device: disc_os_ffi::accel::Device {
+                                kind: disc_os_ffi::accel::Kind::Npu,
+                                name: d.name.clone(),
+                                path: d.id.clone(),
+                            },
+                            vendor_id: 0,
+                            device_id: 0,
+                            device_bytes: d.dedicated_bytes.unwrap_or(0),
+                            shared_bytes: d.shared_bytes.unwrap_or(0),
+                            unified: cfg!(target_arch = "aarch64")
+                                || d.dedicated_bytes.unwrap_or(0) == 0,
+                            preference: disc_os_ffi::accel::ComputePreference::HighPerformance,
+                            ml: None,
+                        };
+                        discovered_live.push(json!({
+                            "kind": "npu",
+                            "name": accel.device.name,
+                            "path": accel.device.path,
+                            "unified": accel.unified,
+                            "compute": true,
+                            "device_bytes": accel.device_bytes,
+                            "shared_bytes": accel.shared_bytes,
+                            "ml_engines": 1,
+                        }));
+                        accels_live.push(accel);
+                    }
+                }
+            }
+            let gpu_dev = accels_live
+                .iter()
+                .find(|a| a.device.kind == disc_os_ffi::accel::Kind::Gpu && a.compute);
+            let npu_dev = accels_live
+                .iter()
+                .find(|a| a.device.kind == disc_os_ffi::accel::Kind::Npu);
+            let chosen = match requested_accel {
+                "npu" => npu_dev.map(|d| (true, d)),
+                "gpu" => gpu_dev.map(|d| (false, d)),
+                _ => gpu_dev.map(|d| (false, d)).or_else(|| npu_dev.map(|d| (true, d))),
+            };
+            if let Some((use_npu, device)) = chosen {
+                let plane_pixels = sw * sh;
+                let dst_pixels = dw * dh;
+                let hw_resident = (plane_pixels * 4 + dst_pixels * 4) * 4 + resident_bytes;
+                let budget = crate::memory_budget::shared_status();
+                if budget.mode.is_yolo() || (hw_resident as u64) <= budget.headroom_system {
+                    let channels = if picture.has_alpha { 4 } else { 3 };
+                    let mut planes_out: Vec<Vec<f32>> = Vec::with_capacity(channels);
+                    let mut hw_err: Option<String> = None;
+                    let _npu_scope = if use_npu {
+                        Some(disc_os_ffi::compute::npu_session_scope())
+                    } else {
+                        None
+                    };
+                    for ch in 0..channels {
+                        let plane: Vec<f32> = picture
+                            .rgba16
+                            .chunks_exact(4)
+                            .map(|px| {
+                                let v = f32::from(px[ch]) / 65_535.0;
+                                if picture.has_alpha && ch < 3 {
+                                    v * (f32::from(px[3]) / 65_535.0)
+                                } else {
+                                    v
+                                }
+                            })
+                            .collect();
+                        match disc_os_ffi::compute::dispatch(use_npu, &plane, sw, sh, scale) {
+                            Ok(up) if up.len() == dst_pixels && up.iter().all(|v| v.is_finite()) => {
+                                planes_out.push(up);
+                            }
+                            Ok(_) => {
+                                hw_err = Some("Accelerator returned malformed or non-finite tile".into());
+                                break;
+                            }
+                            Err(err) => {
+                                hw_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    if hw_err.is_none() && planes_out.len() == channels {
+                        let mut out = checked_u16_buffer(dst_pixels * 4, resident_bytes)?;
+                        for i in 0..dst_pixels {
+                            let a_f = if picture.has_alpha {
+                                planes_out[3][i].clamp(0.0, 1.0)
+                            } else {
+                                1.0
+                            };
+                            let (r_f, g_f, b_f) = if picture.has_alpha && a_f > 1e-6 {
+                                (
+                                    (planes_out[0][i] / a_f).clamp(0.0, 1.0),
+                                    (planes_out[1][i] / a_f).clamp(0.0, 1.0),
+                                    (planes_out[2][i] / a_f).clamp(0.0, 1.0),
+                                )
+                            } else if picture.has_alpha {
+                                (0.0, 0.0, 0.0)
+                            } else {
+                                (
+                                    planes_out[0][i].clamp(0.0, 1.0),
+                                    planes_out[1][i].clamp(0.0, 1.0),
+                                    planes_out[2][i].clamp(0.0, 1.0),
+                                )
+                            };
+                            let base = i * 4;
+                            out[base] = (r_f * 65_535.0).round() as u16;
+                            out[base + 1] = (g_f * 65_535.0).round() as u16;
+                            out[base + 2] = (b_f * 65_535.0).round() as u16;
+                            out[base + 3] = (a_f * 65_535.0).round() as u16;
+                        }
+                        let transfer = if device.unified {
+                            0
+                        } else {
+                            ((plane_pixels + dst_pixels) * channels * 4) as u64
+                        };
+                        let receipt = ExecutionReceipt {
+                            requested: requested_accel.to_owned(),
+                            selected: if use_npu { "npu_htp" } else { "gpu_directml" }.to_owned(),
+                            device_name: device.device.name.clone(),
+                            device_class: device.device.kind.label().to_ascii_lowercase(),
+                            cpu_isa: detected_cpu_isa(),
+                            workers: 1,
+                            unified_memory: device.unified,
+                            resident_bytes: hw_resident as u64,
+                            transfer_bytes: transfer,
+                            memory_mode: memory_mode_label(),
+                            precision: "rgba16_f32_hw".to_owned(),
+                            elapsed_us: Some(started.elapsed().as_micros() as u64),
+                            fallback: None,
+                            discovered: discovered_live,
+                        };
+                        return Ok((out, receipt));
+                    } else if let Some(reason) = hw_err {
+                        fallback = Some((
+                            if use_npu { "npu" } else { "gpu" }.to_owned(),
+                            reason,
+                        ));
+                    }
+                } else {
+                    fallback = Some((
+                        if use_npu { "npu" } else { "gpu" }.to_owned(),
+                        "Hardware float working set exceeds active memory budget".to_owned(),
+                    ));
+                }
+            } else if matches!(requested_accel, "gpu" | "npu") {
+                fallback = Some((
+                    requested_accel.to_owned(),
+                    format!("No compatible {requested_accel} compute adapter discovered"),
+                ));
+            }
+        }
+    } else if matches!(requested_accel, "gpu" | "npu") {
+        fallback = Some((
+            requested_accel.to_owned(),
+            "Fractional scaling uses runtime-dispatched multicore SIMD resampler".to_owned(),
+        ));
+    }
+
+    // Runtime-dispatched multicore SIMD/CPU separable premultiplied-alpha resampling.
+    let allow_simd = requested_accel != "cpu";
+    let h_plan = build_tap_plan(resampler, sw, dw);
+    let v_plan = build_tap_plan(resampler, sh, dh);
+
+    // Horizontal pass into `sh x dw` premultiplied RGBA f32 buffer.
+    let horiz_samples = sh
+        .checked_mul(dw)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or("Resampler intermediate buffer overflow")?;
+    let horiz_bytes = horiz_samples
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or("Resampler intermediate buffer overflow")?;
+    let out_samples = dw
+        .checked_mul(dh)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or("Resampler output buffer overflow")?;
+    let mut out_rgba16 = checked_u16_buffer(out_samples, resident_bytes.saturating_add(horiz_bytes))?;
+    let mut horiz = vec![0.0f32; horiz_samples];
+    let src_rgba = &picture.rgba16;
+    let has_alpha = picture.has_alpha;
+
+    let (_, h_workers) = row_bands_generic(&mut horiz, dw * 4, |start_row, band| {
+        let rows = band.len() / (dw * 4);
+        let mut src_f = vec![0.0f32; sw * 4];
+        for r in 0..rows {
+            let sy = start_row + r;
+            let src_row = &src_rgba[sy * sw * 4..(sy + 1) * sw * 4];
+            for col in 0..sw {
+                let s = col * 4;
+                let a = if has_alpha {
+                    f32::from(src_row[s + 3]) / 65_535.0
+                } else {
+                    1.0
+                };
+                src_f[s] = (f32::from(src_row[s]) / 65_535.0) * a;
+                src_f[s + 1] = (f32::from(src_row[s + 1]) / 65_535.0) * a;
+                src_f[s + 2] = (f32::from(src_row[s + 2]) / 65_535.0) * a;
+                src_f[s + 3] = a;
+            }
+            let dst_row = &mut band[r * dw * 4..(r + 1) * dw * 4];
+            resample_horizontal_rgba_f32(
+                &src_f,
+                sw,
+                dst_row,
+                h_plan.count,
+                &h_plan.indices,
+                &h_plan.weights,
+                allow_simd,
+            );
+        }
+    });
+
+    // Vertical pass into final `dh x dw` unpremultiplied RGBA16 buffer.
+    let horiz_ref = &horiz;
+    let (_, v_workers) = row_bands_generic(&mut out_rgba16, dw * 4, |start_row, band| {
+        let rows = band.len() / (dw * 4);
+        let mut dst_f = vec![0.0f32; dw * 4];
+        let mut row_slices: Vec<&[f32]> = Vec::with_capacity(v_plan.count);
+        for r in 0..rows {
+            let dy = start_row + r;
+            let tap_base = dy * v_plan.count;
+            row_slices.clear();
+            for t in 0..v_plan.count {
+                let sy = (v_plan.indices[tap_base + t] as usize).min(sh - 1);
+                row_slices.push(&horiz_ref[sy * dw * 4..(sy + 1) * dw * 4]);
+            }
+            let weights = &v_plan.weights[tap_base..tap_base + v_plan.count];
+            resample_vertical_rgba_f32(&row_slices, weights, &mut dst_f, allow_simd);
+            let out_row = &mut band[r * dw * 4..(r + 1) * dw * 4];
+            for col in 0..dw {
+                let c = col * 4;
+                let a = dst_f[c + 3].clamp(0.0, 1.0);
+                let (rv, gv, bv) = if has_alpha && a > 1e-6 {
+                    (
+                        (dst_f[c] / a).clamp(0.0, 1.0),
+                        (dst_f[c + 1] / a).clamp(0.0, 1.0),
+                        (dst_f[c + 2] / a).clamp(0.0, 1.0),
+                    )
+                } else if has_alpha {
+                    (0.0, 0.0, 0.0)
+                } else {
+                    (
+                        dst_f[c].clamp(0.0, 1.0),
+                        dst_f[c + 1].clamp(0.0, 1.0),
+                        dst_f[c + 2].clamp(0.0, 1.0),
+                    )
+                };
+                out_row[c] = (rv * 65_535.0).round() as u16;
+                out_row[c + 1] = (gv * 65_535.0).round() as u16;
+                out_row[c + 2] = (bv * 65_535.0).round() as u16;
+                out_row[c + 3] = if has_alpha {
+                    (a * 65_535.0).round() as u16
+                } else {
+                    65_535
+                };
+            }
+        }
+    });
+
+    let total_resident = (resident_bytes + horiz_bytes + out_rgba16.len() * 2) as u64;
+    let receipt = make_cpu_receipt(
+        requested_accel,
+        h_workers.max(v_workers),
+        total_resident,
+        Some(started.elapsed().as_micros() as u64),
+        fallback,
+        &accels,
+        discovered,
+    );
+    Ok((out_rgba16, receipt))
+}
+
+/// Render a framed viewport at full 16-bit RGBA precision with true Porter-Duff
+/// Source-Over alpha compositing over checkerboard (when enabled) or transparent/black matte.
+fn render_framed_rgba16(
     area: Size,
     picture: &FrameData,
     framing: &Framing,
     checkerboard: bool,
-) -> Result<Vec<u8>, String> {
-    let stride = (area.width as usize)
-        .checked_mul(3)
-        .ok_or("Viewport width overflow")?;
-    let len = stride
-        .checked_mul(area.height as usize)
-        .ok_or("Viewport size overflow")?;
-    let mut rgb = picture_buffer(len, picture.rgb.capacity())?;
+    resampler: &str,
+    requested_accel: &str,
+) -> Result<(Vec<u16>, ExecutionReceipt), String> {
     let rect = framing.rect;
-    row_bands(&mut rgb, stride, |start, band| {
-        for (row, pixels) in band.chunks_exact_mut(stride).enumerate() {
-            let y = (start + row) as i32;
-            for (x, pixel) in pixels.chunks_exact_mut(3).enumerate() {
-                if rect.contains(x as i32, y) {
-                    let sx = ((x as i64 - rect.x as i64) * picture.width as i64 / rect.w as i64)
-                        as usize;
-                    let sy = ((y as i64 - rect.y as i64) * picture.height as i64 / rect.h as i64)
-                        as usize;
-                    let from = (sy * picture.width as usize + sx) * 3;
-                    pixel.copy_from_slice(&picture.rgb[from..from + 3]);
-                } else if checkerboard {
+    let aw = area.width as usize;
+    let ah = area.height as usize;
+    let out_samples = aw
+        .checked_mul(ah)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or("Viewport size overflow")?;
+    let pic_bytes = picture.rgba16.len() * 2;
+    let mut out_rgba16 = checked_u16_buffer(out_samples, pic_bytes)?;
+
+    // Resample picture into its framed pixel dimensions (or keep exact 1:1).
+    let (scaled_rgba, receipt) = resample_rgba16(
+        picture,
+        rect.w.max(1) as u32,
+        rect.h.max(1) as u32,
+        resampler,
+        requested_accel,
+        pic_bytes,
+    )?;
+
+    let allow_simd = requested_accel != "cpu";
+    let scaled_w = rect.w.max(1) as usize;
+    let dark16 = u16::from(CHECKERBOARD_DARK) * 257;
+    let light16 = u16::from(CHECKERBOARD_LIGHT) * 257;
+
+    // Composite framed image onto viewport with real 16-bit alpha over checkerboard or matte.
+    row_bands_generic(&mut out_rgba16, aw * 4, |start_row, band| {
+        let rows = band.len() / (aw * 4);
+        let mut src_row_buf = vec![0u16; aw * 4];
+        let mut bg_row_buf = vec![0u16; aw * 3];
+        for r in 0..rows {
+            let y = (start_row + r) as i32;
+            let dst_row = &mut band[r * aw * 4..(r + 1) * aw * 4];
+            let inside_y = y >= rect.y && y < rect.bottom();
+            let sy = if inside_y { (y - rect.y) as usize } else { 0 };
+
+            if checkerboard {
+                for x in 0..aw {
                     let parity = (x as u32 / CHECKERBOARD_CELL + y as u32 / CHECKERBOARD_CELL) % 2;
-                    pixel.fill(if parity == 0 {
-                        CHECKERBOARD_DARK
+                    let c = if parity == 0 { dark16 } else { light16 };
+                    let b = x * 3;
+                    bg_row_buf[b] = c;
+                    bg_row_buf[b + 1] = c;
+                    bg_row_buf[b + 2] = c;
+                    let s = x * 4;
+                    if inside_y && (x as i32) >= rect.x && (x as i32) < rect.right() {
+                        let sx = (x as i32 - rect.x) as usize;
+                        let from = (sy * scaled_w + sx) * 4;
+                        src_row_buf[s..s + 4].copy_from_slice(&scaled_rgba[from..from + 4]);
                     } else {
-                        CHECKERBOARD_LIGHT
-                    });
+                        src_row_buf[s..s + 4].copy_from_slice(&[0, 0, 0, 0]);
+                    }
+                }
+                composite_over_opaque_bg_rgba16(&src_row_buf, &bg_row_buf, dst_row, allow_simd);
+            } else {
+                for x in 0..aw {
+                    let d = x * 4;
+                    if inside_y && (x as i32) >= rect.x && (x as i32) < rect.right() {
+                        let sx = (x as i32 - rect.x) as usize;
+                        let from = (sy * scaled_w + sx) * 4;
+                        dst_row[d..d + 4].copy_from_slice(&scaled_rgba[from..from + 4]);
+                    } else {
+                        dst_row[d..d + 4].copy_from_slice(&[0, 0, 0, 0]);
+                    }
                 }
             }
         }
     });
-    Ok(rgb)
+
+    Ok((out_rgba16, receipt))
 }
 
-/// Draw the safe area guides over a rendered frame: the title safe
-/// rectangle in yellow and the action safe rectangle in white, one pixel
-/// wide and clipped to the frame.
-fn draw_safe_guides(rgb: &mut [u8], area: Size, guides: &GuideSet) {
-    let put = |rgb: &mut [u8], x: i64, y: i64, color: [u8; 3]| {
+/// Draw the safe area guides over a rendered 16-bit RGBA frame: title-safe
+/// yellow and action-safe white, one pixel wide and clipped to the frame.
+fn draw_safe_guides_rgba16(rgba16: &mut [u16], area: Size, guides: &GuideSet) {
+    let put = |buf: &mut [u16], x: i64, y: i64, color: [u16; 3]| {
         if x < 0 || y < 0 || x >= area.width as i64 || y >= area.height as i64 {
             return;
         }
-        let index = ((y * area.width as i64 + x) as usize) * 3;
-        rgb[index] = color[0];
-        rgb[index + 1] = color[1];
-        rgb[index + 2] = color[2];
+        let index = ((y * area.width as i64 + x) as usize) * 4;
+        buf[index] = color[0];
+        buf[index + 1] = color[1];
+        buf[index + 2] = color[2];
+        buf[index + 3] = 65_535;
     };
-    let outline = |rgb: &mut [u8], rect: Rect, color: [u8; 3]| {
+    let outline = |buf: &mut [u16], rect: Rect, color: [u16; 3]| {
         let (x0, y0) = (rect.x as i64, rect.y as i64);
         let (x1, y1) = (
             rect.x as i64 + rect.w as i64 - 1,
             rect.y as i64 + rect.h as i64 - 1,
         );
         for x in x0..=x1 {
-            put(rgb, x, y0, color);
-            put(rgb, x, y1, color);
+            put(buf, x, y0, color);
+            put(buf, x, y1, color);
         }
         for y in (y0 + 1)..y1 {
-            put(rgb, x0, y, color);
-            put(rgb, x1, y, color);
+            put(buf, x0, y, color);
+            put(buf, x1, y, color);
         }
     };
-    outline(rgb, guides.title_safe, TITLE_SAFE_COLOR);
-    outline(rgb, guides.action_safe, ACTION_SAFE_COLOR);
+    outline(rgba16, guides.title_safe, TITLE_SAFE_COLOR16);
+    outline(rgba16, guides.action_safe, ACTION_SAFE_COLOR16);
 }
 
-/// Compute the broadcast guides for a frame of the given size: the title
-/// safe and action safe rectangles, the rule of thirds lines, the centre
-/// crosshair, and the largest sixteen by nine and four by three mattes
-/// centred in the frame.
+/// Compute the broadcast guides for a frame of the given size: title-safe,
+/// action-safe, rule-of-thirds lines, centre crosshair, and 16:9 / 4:3 mattes.
 pub fn guides_for(width: u32, height: u32) -> GuideSet {
     let (w, h) = (width as f64, height as f64);
     let centered = |mw: f64, mh: f64| {
@@ -1553,51 +2299,348 @@ pub fn guides_for(width: u32, height: u32) -> GuideSet {
     }
 }
 
-/// Measure every original sample before replacing the selected side in place.
-/// Integer sums keep the result independent of the host's worker count.
-fn compare_pixels(
-    before: &mut FrameData,
-    after: &FrameData,
-    split_x: u32,
-    wipe: bool,
-) -> (f64, f64) {
-    let stride = before.width as usize * 3;
-    let split = split_x as usize * 3;
-    let totals = row_bands(&mut before.rgb, stride, |start, band| {
-        let mut absolute = 0u128;
-        let mut squared = 0u128;
-        for (row, left) in band.chunks_exact_mut(stride).enumerate() {
-            let offset = (start + row) * stride;
-            let right = &after.rgb[offset..offset + stride];
-            for (a, b) in left.iter().zip(right) {
-                let delta = a.abs_diff(*b) as u128;
-                absolute += delta;
-                squared += delta * delta;
+/// Compute 16-bit broadcast scopes (RGB parade, luma waveform, vectorscope,
+/// histogram) using [`crate::color_scopes`] across the multicore CPU pool.
+fn scopes_report(picture: &FrameData) -> Result<Value, String> {
+    let frame = picture.to_scopes_frame()?;
+    let workers = crate::memory_budget::host_cpu_cores();
+    let parade = crate::color_scopes::measure_parade(&frame, workers);
+    let waveform = crate::color_scopes::measure_waveform(&frame, workers);
+    let vectorscope = crate::color_scopes::measure_vectorscope(&frame, 32, workers)?;
+    let histogram = crate::color_scopes::measure_histogram(&frame, 256, workers)?;
+
+    let stat_json = |s: crate::color_scopes::ScopeStatistics| {
+        let out_pct = if s.count > 0 {
+            ((s.below + s.above) as f64 / s.count as f64) * 100.0
+        } else {
+            0.0
+        };
+        json!({
+            "count": s.count,
+            "low_16": s.low,
+            "high_16": s.high,
+            "mean_16": s.mean,
+            "median_16": s.median,
+            "low_ire": (f64::from(s.low) / 65_535.0) * 100.0,
+            "high_ire": (f64::from(s.high) / 65_535.0) * 100.0,
+            "mean_ire": (s.mean / 65_535.0) * 100.0,
+            "below_legal": s.below,
+            "above_legal": s.above,
+            "out_of_range_percent": out_pct,
+        })
+    };
+    let peak_bin = |bins: &[u64]| -> usize {
+        bins.iter()
+            .enumerate()
+            .max_by_key(|&(_, count)| count)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0)
+    };
+    Ok(json!({
+        "precision_bits": 16,
+        "parade": {
+            "red": stat_json(parade.red.statistics),
+            "green": stat_json(parade.green.statistics),
+            "blue": stat_json(parade.blue.statistics),
+        },
+        "waveform": {
+            "columns": waveform.traces.len(),
+            "statistics": stat_json(waveform.statistics),
+        },
+        "vectorscope": {
+            "cells": vectorscope.cells,
+            "dominant_hue_deg": vectorscope.statistics.hue,
+            "mean_chroma": vectorscope.statistics.chroma,
+            "peak_chroma": vectorscope.statistics.peak,
+            "gamut_excursions": vectorscope.statistics.outside,
+        },
+        "histogram": {
+            "bins": histogram.bins,
+            "red_peak_bin": peak_bin(&histogram.red),
+            "green_peak_bin": peak_bin(&histogram.green),
+            "blue_peak_bin": peak_bin(&histogram.blue),
+            "luma_peak_bin": peak_bin(&histogram.luma),
+        },
+    }))
+}
+
+/// Compute luminance SSIM over 8x8 blocks (exact 1.0 for identical images).
+fn compute_ssim_rgba16(a: &[u16], b: &[u16], width: usize, height: usize) -> f64 {
+    let luma = |px: &[u16]| {
+        (0.2126 * f64::from(px[0]) + 0.7152 * f64::from(px[1]) + 0.0722 * f64::from(px[2]))
+            / 65_535.0
+    };
+    const C1: f64 = 0.01 * 0.01;
+    const C2: f64 = 0.03 * 0.03;
+    let bx = width.div_ceil(8).max(1);
+    let by = height.div_ceil(8).max(1);
+    let mut sum = 0.0f64;
+    let mut blocks = 0usize;
+    for gy in 0..by {
+        let y0 = gy * 8;
+        let y1 = (y0 + 8).min(height);
+        for gx in 0..bx {
+            let x0 = gx * 8;
+            let x1 = (x0 + 8).min(width);
+            let mut vals_a = Vec::with_capacity(64);
+            let mut vals_b = Vec::with_capacity(64);
+            let (mut sa, mut sb) = (0.0, 0.0);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = (y * width + x) * 4;
+                    let la = luma(&a[i..i + 4]);
+                    let lb = luma(&b[i..i + 4]);
+                    vals_a.push(la);
+                    vals_b.push(lb);
+                    sa += la;
+                    sb += lb;
+                }
             }
-            if wipe {
-                left[..split].copy_from_slice(&right[..split]);
-            } else {
-                left[split..].copy_from_slice(&right[split..]);
+            let n = vals_a.len() as f64;
+            if n > 0.0 {
+                let ma = sa / n;
+                let mb = sb / n;
+                let (mut va, mut vb, mut cov) = (0.0, 0.0, 0.0);
+                for (&la, &lb) in vals_a.iter().zip(vals_b.iter()) {
+                    let da = la - ma;
+                    let db = lb - mb;
+                    va += da * da;
+                    vb += db * db;
+                    cov += da * db;
+                }
+                va /= n;
+                vb /= n;
+                cov /= n;
+                let num = (2.0 * ma * mb + C1) * (2.0 * cov + C2);
+                let den = (ma * ma + mb * mb + C1) * (va + vb + C2);
+                sum += if den > 0.0 { (num / den).clamp(-1.0, 1.0) } else { 1.0 };
+                blocks += 1;
             }
         }
-        (absolute, squared)
+    }
+    if blocks > 0 { sum / blocks as f64 } else { 1.0 }
+}
+
+/// Measure 16-bit & 8-bit comparison metrics via runtime-dispatched SIMD across
+/// the multicore CPU pool, then compose the requested comparison presentation.
+fn compare_and_compose(
+    before: &FrameData,
+    after: &FrameData,
+    mode: &str,
+    ratio: f64,
+    requested_accel: &str,
+) -> Result<(FrameData, Value, u32, ExecutionReceipt), String> {
+    let started = Instant::now();
+    let (accels, discovered) = discover_accelerators_snapshot();
+    let allow_simd = requested_accel != "cpu";
+    let w = before.width as usize;
+    let h = before.height as usize;
+    let stride = w * 4;
+    let before_rgba = &before.rgba16;
+    let after_rgba = &after.rgba16;
+
+    // Parallel row-band metric accumulation using runtime-dispatched SIMD kernels.
+    let mut row_scratch = vec![0u8; h];
+    let (partials, metric_workers) = row_bands_generic(&mut row_scratch, 1, |start_row, band| {
+        let mut acc = RowDiffAccum::default();
+        for r in 0..band.len() {
+            let row = start_row + r;
+            let part = diff_metrics_rgba16(
+                &before_rgba[row * stride..(row + 1) * stride],
+                &after_rgba[row * stride..(row + 1) * stride],
+                allow_simd,
+            );
+            acc.abs_sum_16 += part.abs_sum_16;
+            acc.sq_sum_16 += part.sq_sum_16;
+            acc.abs_sum_8 += part.abs_sum_8;
+            acc.sq_sum_8 += part.sq_sum_8;
+            acc.max_delta_16 = acc.max_delta_16.max(part.max_delta_16);
+            acc.changed_pixels += part.changed_pixels;
+        }
+        acc
     });
-    let (absolute, squared) = totals
-        .into_iter()
-        .fold((0, 0), |(a, b), (x, y)| (a + x, b + y));
-    let samples = before.rgb.len() as f64;
-    let mse = squared as f64 / samples;
-    // An exact match has infinite PSNR, represented by null in JSON.
-    (
-        absolute as f64 / samples,
-        10.0 * (255.0 * 255.0 / mse).log10(),
-    )
+    let mut total = RowDiffAccum::default();
+    for p in partials {
+        total.abs_sum_16 += p.abs_sum_16;
+        total.sq_sum_16 += p.sq_sum_16;
+        total.abs_sum_8 += p.abs_sum_8;
+        total.sq_sum_8 += p.sq_sum_8;
+        total.max_delta_16 = total.max_delta_16.max(p.max_delta_16);
+        total.changed_pixels += p.changed_pixels;
+    }
+    let samples = (w * h * 3) as f64;
+    let pixels = (w * h) as f64;
+    let mae_8 = total.abs_sum_8 as f64 / samples;
+    let mae_16 = total.abs_sum_16 as f64 / samples;
+    let mse_8 = total.sq_sum_8 as f64 / samples;
+    let mse_16 = total.sq_sum_16 as f64 / samples;
+    let rmse_8 = mse_8.sqrt();
+    let psnr_db = if total.sq_sum_16 == 0 {
+        f64::INFINITY
+    } else {
+        10.0 * (65_535.0 * 65_535.0 / mse_16).log10()
+    };
+    let ssim = if total.sq_sum_16 == 0 {
+        1.0
+    } else {
+        compute_ssim_rgba16(before_rgba, after_rgba, w, h)
+    };
+    let changed_pct = if pixels > 0.0 {
+        (total.changed_pixels as f64 / pixels) * 100.0
+    } else {
+        0.0
+    };
+
+    let (out_w, out_h, split_x, out_rgba) = match mode {
+        "side_by_side" => {
+            let combined_w = before
+                .width
+                .checked_add(after.width)
+                .ok_or("Side-by-side comparison width overflow")?;
+            let mut out = checked_u16_buffer(
+                (combined_w as usize) * h * 4,
+                (before_rgba.len() + after_rgba.len()) * 2,
+            )?;
+            let out_stride = (combined_w as usize) * 4;
+            row_bands_generic(&mut out, out_stride, |start_row, band| {
+                let rows = band.len() / out_stride;
+                for r in 0..rows {
+                    let row = start_row + r;
+                    let dst = &mut band[r * out_stride..(r + 1) * out_stride];
+                    dst[..stride].copy_from_slice(&before_rgba[row * stride..(row + 1) * stride]);
+                    dst[stride..].copy_from_slice(&after_rgba[row * stride..(row + 1) * stride]);
+                }
+            });
+            (combined_w, before.height, before.width, out)
+        }
+        "difference" => {
+            let mut out = checked_u16_buffer(
+                before_rgba.len(),
+                (before_rgba.len() + after_rgba.len()) * 2,
+            )?;
+            row_bands_generic(&mut out, stride, |start_row, band| {
+                let rows = band.len() / stride;
+                for r in 0..rows {
+                    let row = start_row + r;
+                    let a_row = &before_rgba[row * stride..(row + 1) * stride];
+                    let b_row = &after_rgba[row * stride..(row + 1) * stride];
+                    let dst = &mut band[r * stride..(r + 1) * stride];
+                    for col in 0..w {
+                        let i = col * 4;
+                        for ch in 0..3 {
+                            let d = u32::from(a_row[i + ch].abs_diff(b_row[i + ch])) * 4;
+                            dst[i + ch] = d.min(65_535) as u16;
+                        }
+                        dst[i + 3] = 65_535;
+                    }
+                }
+            });
+            (before.width, before.height, (ratio * before.width as f64).round() as u32, out)
+        }
+        "overlay" => {
+            let alpha_b = ratio.clamp(0.0, 1.0);
+            let alpha_a = 1.0 - alpha_b;
+            let mut out = checked_u16_buffer(
+                before_rgba.len(),
+                (before_rgba.len() + after_rgba.len()) * 2,
+            )?;
+            row_bands_generic(&mut out, stride, |start_row, band| {
+                let rows = band.len() / stride;
+                for r in 0..rows {
+                    let row = start_row + r;
+                    let a_row = &before_rgba[row * stride..(row + 1) * stride];
+                    let b_row = &after_rgba[row * stride..(row + 1) * stride];
+                    let dst = &mut band[r * stride..(r + 1) * stride];
+                    for col in 0..w {
+                        let i = col * 4;
+                        for ch in 0..4 {
+                            dst[i + ch] = (f64::from(a_row[i + ch]) * alpha_a
+                                + f64::from(b_row[i + ch]) * alpha_b)
+                                .round()
+                                .clamp(0.0, 65_535.0) as u16;
+                        }
+                    }
+                }
+            });
+            (before.width, before.height, (ratio * before.width as f64).round() as u32, out)
+        }
+        _ => {
+            let wipe = mode == "wipe";
+            let split_x = (ratio * before.width as f64).round() as u32;
+            let split = (split_x as usize).min(w) * 4;
+            let mut out = checked_u16_buffer(
+                before_rgba.len(),
+                (before_rgba.len() + after_rgba.len()) * 2,
+            )?;
+            row_bands_generic(&mut out, stride, |start_row, band| {
+                let rows = band.len() / stride;
+                for r in 0..rows {
+                    let row = start_row + r;
+                    let a_row = &before_rgba[row * stride..(row + 1) * stride];
+                    let b_row = &after_rgba[row * stride..(row + 1) * stride];
+                    let dst = &mut band[r * stride..(r + 1) * stride];
+                    if wipe {
+                        dst[..split].copy_from_slice(&b_row[..split]);
+                        dst[split..].copy_from_slice(&a_row[split..]);
+                    } else {
+                        dst[..split].copy_from_slice(&a_row[..split]);
+                        dst[split..].copy_from_slice(&b_row[split..]);
+                    }
+                }
+            });
+            (before.width, before.height, split_x, out)
+        }
+    };
+
+    let mut media = before.media.clone();
+    media.has_alpha = before.has_alpha || after.has_alpha;
+    let frame = FrameData::from_rgba16(
+        out_w,
+        out_h,
+        out_rgba,
+        before.bit_depth.max(after.bit_depth),
+        media.has_alpha,
+        before.color.clone(),
+        media,
+    )?;
+    let metrics = json!({
+        "mae": mae_8,
+        "mae_16bit": mae_16,
+        "rmse": rmse_8,
+        "psnr_db": psnr_db,
+        "ssim": ssim,
+        "max_delta_16bit": total.max_delta_16,
+        "changed_pixels_percent": changed_pct,
+    });
+    let resident = ((before_rgba.len() + after_rgba.len() + frame.rgba16.len()) * 2) as u64;
+    let receipt = make_cpu_receipt(
+        requested_accel,
+        metric_workers,
+        resident,
+        Some(started.elapsed().as_micros() as u64),
+        None,
+        &accels,
+        discovered,
+    );
+    Ok((frame, metrics, split_x, receipt))
 }
 
 fn field_text(input: &Value, key: &str, default: &str) -> Result<String, String> {
     match input.get(key) {
         None | Some(Value::Null) => Ok(default.to_owned()),
         Some(Value::String(text)) => Ok(text.clone()),
+        Some(other) => Err(format!("The {key} must be a string, got {other}")),
+    }
+}
+
+fn field_text_or_uint(input: &Value, key: &str, default: &str) -> Result<String, String> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(default.to_owned()),
+        Some(Value::String(text)) => Ok(text.clone()),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|v| v.to_string())
+            .ok_or_else(|| format!("The {key} must be auto, 8, or 16")),
         Some(other) => Err(format!("The {key} must be a string, got {other}")),
     }
 }
@@ -1643,6 +2686,20 @@ fn field_int(input: &Value, key: &str, default: i64) -> Result<i64, String> {
     }
 }
 
+fn field_u64(input: &Value, key: &str) -> Result<u64, String> {
+    match input.get(key) {
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .ok_or_else(|| format!("The {key} must be a non-negative whole number")),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("The {key} must be a non-negative whole number, got {text:?}")),
+        Some(other) => Err(format!("The {key} must be a non-negative whole number, got {other}")),
+        None => Err(format!("The {key} is required")),
+    }
+}
+
 fn field_uint(input: &Value, key: &str) -> Result<u32, String> {
     match input.get(key) {
         Some(Value::Number(number)) => number
@@ -1679,18 +2736,36 @@ fn required_path(input: &Value, key: &str) -> Result<PathBuf, String> {
     option_path(input, key)?.ok_or_else(|| format!("The {key} is required"))
 }
 
-/// The output path a request carries, validated: a rendered preview is a
-/// PPM picture and nothing else.
-fn output_path(input: &Value) -> Result<Option<PathBuf>, String> {
+fn selector_from_input(input: &Value, frame_key: &str, time_key: &str) -> Result<FrameSelector, String> {
+    let frame = if input.get(frame_key).is_some() {
+        Some(field_u64(input, frame_key)?)
+    } else {
+        None
+    };
+    let time_ms = if input.get(time_key).is_some() {
+        Some(field_u64(input, time_key)?)
+    } else {
+        None
+    };
+    let timecode = match input.get("timecode") {
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_owned()),
+        _ => None,
+    };
+    Ok(FrameSelector {
+        frame,
+        time_ms,
+        timecode,
+    })
+}
+
+/// Validate an optional output path (`.ppm`, `.pam`, `.png`, or `.bmp`).
+fn output_path(input: &Value) -> Result<Option<(PathBuf, OutputFormat)>, String> {
     match option_path(input, "output")? {
         None => Ok(None),
-        Some(path) => match path.extension().and_then(|e| e.to_str()) {
-            Some(extension) if extension.eq_ignore_ascii_case("ppm") => Ok(Some(path)),
-            Some(extension) => Err(format!(
-                "The preview output must have a .ppm extension, got .{extension}"
-            )),
-            None => Err("The preview output must have a .ppm extension".into()),
-        },
+        Some(path) => {
+            let fmt = OutputFormat::from_path(&path)?;
+            Ok(Some((path, fmt)))
+        }
     }
 }
 
@@ -1729,11 +2804,12 @@ fn settings_json(settings: &RunSettings) -> Value {
         "split_compare_ratio": settings.split_ratio,
         "zoom_step_percent": settings.zoom_step,
         "checkerboard_alpha": settings.checkerboard,
+        "resampler": settings.resampler,
+        "tone_map": settings.tone_map,
+        "accelerator": settings.accelerator,
     })
 }
 
-/// The viewport size, framing, zoom and pan one request asks for, with the
-/// settings it falls back to.
 fn framing_request(input: &Value, settings: &RunSettings) -> Result<(String, f64, Offset), String> {
     let fit = field_text(input, "fit", &settings.default_fit)?;
     let zoom = field_float(input, "zoom", 100.0)?;
@@ -1746,8 +2822,6 @@ fn framing_request(input: &Value, settings: &RunSettings) -> Result<(String, f64
     Ok((fit, zoom, pan))
 }
 
-/// The viewport area one request frames into: the size it names, or the size
-/// of the picture it samples.
 fn viewport_area(input: &Value, picture: Option<&FrameData>, what: &str) -> Result<Size, String> {
     let (width, height) = match (input.get("width"), input.get("height")) {
         (Some(_), Some(_)) => (field_uint(input, "width")?, field_uint(input, "height")?),
@@ -1770,10 +2844,12 @@ fn viewport_area(input: &Value, picture: Option<&FrameData>, what: &str) -> Resu
     Ok(Size { width, height })
 }
 
-fn inspect(input: &Value, settings: &RunSettings) -> Result<Value, String> {
+fn inspect(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutput, String> {
+    let (accels, discovered) = discover_accelerators_snapshot();
     let source = option_path(input, "source")?;
+    let selector = selector_from_input(input, "frame", "time_ms")?;
     let picture = match &source {
-        Some(path) => Some(read_ppm(path, 0)?),
+        Some(path) => Some(read_source_frame(path, &selector, 0)?),
         None => None,
     };
     let area = viewport_area(input, picture.as_ref(), "inspect")?;
@@ -1787,6 +2863,20 @@ fn inspect(input: &Value, settings: &RunSettings) -> Result<Value, String> {
     let (fit, zoom, pan) = framing_request(input, settings)?;
     let framing = frame(area, picture_size, &fit, zoom, pan)?;
     let guides = guides_for(area.width, area.height);
+    let include_scopes = field_bool(input, "include_scopes", false)?;
+    let resident = picture
+        .as_ref()
+        .map(|p| (p.rgba16.len() * 2) as u64)
+        .unwrap_or(0);
+    let exec = make_cpu_receipt(
+        &settings.accelerator,
+        1,
+        resident,
+        None,
+        None,
+        &accels,
+        discovered,
+    );
     let mut result = json!({
         "action": "inspect",
         "viewport": {
@@ -1804,6 +2894,7 @@ fn inspect(input: &Value, settings: &RunSettings) -> Result<Value, String> {
             "scale": [framing.scale.0, framing.scale.1],
             "rect": rect_json(framing.rect),
             "source_rect": rect_json(framing.source_rect),
+            "resampler": settings.resampler,
         },
         "safe_guides": {
             "title_safe": rect_json(guides.title_safe),
@@ -1814,46 +2905,89 @@ fn inspect(input: &Value, settings: &RunSettings) -> Result<Value, String> {
             "x": (settings.split_ratio * area.width as f64).round() as i32,
         },
         "settings": settings_json(settings),
+        "execution": exec.to_json(),
     });
     if let Some(picture) = &picture {
         result["picture"] = json!({
             "width": picture.width,
             "height": picture.height,
+            "bit_depth": picture.bit_depth,
+            "has_alpha": picture.has_alpha,
         });
+        result["media"] = picture.media.to_json();
+        result["color"] = picture.color.to_json();
+        if include_scopes {
+            result["scopes"] = scopes_report(picture)?;
+        }
     }
-    Ok(result)
+    Ok(PreviewOperationOutput {
+        receipt: result,
+        rendered: None,
+        before: picture,
+        after: None,
+    })
 }
 
-fn transform(input: &Value, settings: &RunSettings) -> Result<(Value, FrameData), String> {
+fn transform(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutput, String> {
     let source = required_path(input, "source")?;
-    let picture = read_ppm(&source, 0)?;
-    let area = viewport_area(input, Some(&picture), "transform")?;
+    let selector = selector_from_input(input, "frame", "time_ms")?;
+    let raw_picture = read_source_frame(&source, &selector, 0)?;
+    let target_cs = field_text(input, "target_color_space", "source")?;
+    let display_peak = field_float(input, "display_peak_nits", 100.0)?;
+    let managed_picture = apply_color_management(
+        &raw_picture,
+        &settings.tone_map,
+        &target_cs,
+        display_peak,
+    )?;
+    let area = viewport_area(input, Some(&managed_picture), "transform")?;
     let (fit, zoom, pan) = framing_request(input, settings)?;
     let framing = frame(
         area,
         Size {
-            width: picture.width,
-            height: picture.height,
+            width: managed_picture.width,
+            height: managed_picture.height,
         },
         &fit,
         zoom,
         pan,
     )?;
     let guides = guides_for(area.width, area.height);
-    let mut rgb = render_framed(area, &picture, &framing, settings.checkerboard)?;
+    let (mut rgba16, exec) = render_framed_rgba16(
+        area,
+        &managed_picture,
+        &framing,
+        settings.checkerboard,
+        &settings.resampler,
+        &settings.accelerator,
+    )?;
     if settings.show_guides {
-        draw_safe_guides(&mut rgb, area, &guides);
+        draw_safe_guides_rgba16(&mut rgba16, area, &guides);
     }
-    let result = json!({
+    let out_frame = FrameData::from_rgba16(
+        area.width,
+        area.height,
+        rgba16,
+        managed_picture.bit_depth,
+        managed_picture.has_alpha && !settings.checkerboard,
+        managed_picture.color.clone(),
+        managed_picture.media.clone(),
+    )?;
+    let include_scopes = field_bool(input, "include_scopes", false)?;
+    let mut result = json!({
         "action": "transform",
         "viewport": {
             "width": area.width,
             "height": area.height,
         },
         "picture": {
-            "width": picture.width,
-            "height": picture.height,
+            "width": managed_picture.width,
+            "height": managed_picture.height,
+            "bit_depth": managed_picture.bit_depth,
+            "has_alpha": managed_picture.has_alpha,
         },
+        "media": managed_picture.media.to_json(),
+        "color": managed_picture.color.to_json(),
         "framing": {
             "fit": fit,
             "zoom": zoom,
@@ -1864,89 +2998,205 @@ fn transform(input: &Value, settings: &RunSettings) -> Result<(Value, FrameData)
             "scale": [framing.scale.0, framing.scale.1],
             "rect": rect_json(framing.rect),
             "source_rect": rect_json(framing.source_rect),
+            "resampler": settings.resampler,
         },
         "safe_guides": {
             "title_safe": rect_json(guides.title_safe),
             "action_safe": rect_json(guides.action_safe),
         },
         "settings": settings_json(settings),
+        "execution": exec.to_json(),
         "frames": 1,
     });
-    Ok((
-        result,
-        FrameData {
-            width: area.width,
-            height: area.height,
-            rgb,
-        },
-    ))
+    if include_scopes {
+        result["scopes"] = scopes_report(&out_frame)?;
+    }
+    // Prepare aligned before/after frames when the raw picture was tone-mapped or scaled.
+    let before_view = if raw_picture.width == area.width && raw_picture.height == area.height {
+        Some(raw_picture)
+    } else {
+        let (before_rgba, _) = render_framed_rgba16(
+            area,
+            &raw_picture,
+            &framing,
+            settings.checkerboard,
+            &settings.resampler,
+            &settings.accelerator,
+        )?;
+        FrameData::from_rgba16(
+            area.width,
+            area.height,
+            before_rgba,
+            raw_picture.bit_depth,
+            raw_picture.has_alpha && !settings.checkerboard,
+            raw_picture.color.clone(),
+            raw_picture.media.clone(),
+        )
+        .ok()
+    };
+    let after_view = Some(out_frame.clone());
+    Ok(PreviewOperationOutput {
+        receipt: result,
+        rendered: Some(out_frame),
+        before: before_view,
+        after: after_view,
+    })
 }
 
-fn compare(input: &Value, settings: &RunSettings) -> Result<(Value, FrameData), String> {
+fn align_frame_for_compare(
+    source: &FrameData,
+    target: Size,
+    fit_mode: &str,
+    settings: &RunSettings,
+) -> Result<FrameData, String> {
+    if source.width == target.width && source.height == target.height {
+        return Ok(source.clone());
+    }
+    let framing = frame(
+        target,
+        Size::new(source.width, source.height),
+        fit_mode,
+        100.0,
+        Offset { x: 0, y: 0 },
+    )?;
+    let (rgba16, _) = render_framed_rgba16(
+        target,
+        source,
+        &framing,
+        settings.checkerboard,
+        &settings.resampler,
+        &settings.accelerator,
+    )?;
+    FrameData::from_rgba16(
+        target.width,
+        target.height,
+        rgba16,
+        source.bit_depth,
+        source.has_alpha && !settings.checkerboard,
+        source.color.clone(),
+        source.media.clone(),
+    )
+}
+
+fn compare(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutput, String> {
     let before_path = required_path(input, "source_a")?;
     let after_path = required_path(input, "source_b")?;
-    let mut before = read_ppm(&before_path, 0)?;
-    let after = read_ppm(&after_path, before.rgb.capacity())?;
-    if before.width != after.width || before.height != after.height {
-        return Err(format!(
-            "The two pictures must have the same dimensions: {}x{} and {}x{}",
-            before.width, before.height, after.width, after.height
-        ));
-    }
-    let area = Size {
-        width: before.width,
-        height: before.height,
+    let sel_a = selector_from_input(input, "frame_a", "time_a_ms")?;
+    let sel_b = selector_from_input(input, "frame_b", "time_b_ms")?;
+    let target_cs = field_text(input, "target_color_space", "source")?;
+    let display_peak = field_float(input, "display_peak_nits", 100.0)?;
+    let raw_before = read_source_frame(&before_path, &sel_a, 0)?;
+    let raw_after = read_source_frame(&after_path, &sel_b, raw_before.rgba16.len() * 2)?;
+    let before_managed = apply_color_management(&raw_before, &settings.tone_map, &target_cs, display_peak)?;
+    let after_managed = apply_color_management(&raw_after, &settings.tone_map, &target_cs, display_peak)?;
+
+    let align = field_text(input, "compare_align", "strict")?;
+    let (before_aligned, after_aligned) = if before_managed.width == after_managed.width
+        && before_managed.height == after_managed.height
+    {
+        (before_managed, after_managed)
+    } else {
+        match align.as_str() {
+            "strict" => {
+                return Err(format!(
+                    "The two pictures must have the same dimensions: {}x{} and {}x{} (set compare_align to match_a, match_b, fit, or fill to rescale)",
+                    before_managed.width, before_managed.height, after_managed.width, after_managed.height
+                ));
+            }
+            "match_a" => {
+                let t = Size::new(before_managed.width, before_managed.height);
+                let aligned_b = align_frame_for_compare(&after_managed, t, "fit", settings)?;
+                (before_managed, aligned_b)
+            }
+            "match_b" => {
+                let t = Size::new(after_managed.width, after_managed.height);
+                let aligned_a = align_frame_for_compare(&before_managed, t, "fit", settings)?;
+                (aligned_a, after_managed)
+            }
+            fit_mode => {
+                let t = Size::new(
+                    before_managed.width.max(after_managed.width),
+                    before_managed.height.max(after_managed.height),
+                );
+                let aligned_a = align_frame_for_compare(&before_managed, t, fit_mode, settings)?;
+                let aligned_b = align_frame_for_compare(&after_managed, t, fit_mode, settings)?;
+                (aligned_a, aligned_b)
+            }
+        }
     };
+
     let mode = field_text(input, "compare_mode", "split")?;
     let ratio = field_float(input, "split_ratio", settings.split_ratio)?;
-    let split_x = (ratio * area.width as f64).round() as u32;
-    let (mae, psnr) = compare_pixels(&mut before, &after, split_x, mode == "wipe");
-    let mut rgb = before.rgb;
+    let (mut composed, metrics, split_x, exec) = compare_and_compose(
+        &before_aligned,
+        &after_aligned,
+        &mode,
+        ratio,
+        &settings.accelerator,
+    )?;
+    let area = Size::new(composed.width, composed.height);
     let guides = guides_for(area.width, area.height);
     if settings.show_guides {
-        draw_safe_guides(&mut rgb, area, &guides);
+        draw_safe_guides_rgba16(&mut composed.rgba16, area, &guides);
+        composed.rgb = rgba16_to_rgb8(&composed.rgba16);
     }
-    let result = json!({
+    let include_scopes = field_bool(input, "include_scopes", false)?;
+    let mut result = json!({
         "action": "compare",
         "compare_mode": mode,
+        "compare_align": align,
         "picture": {
             "width": area.width,
             "height": area.height,
+            "bit_depth": composed.bit_depth,
+            "has_alpha": composed.has_alpha,
+        },
+        "source_a": {
+            "width": raw_before.width,
+            "height": raw_before.height,
+            "media": raw_before.media.to_json(),
+            "color": before_aligned.color.to_json(),
+        },
+        "source_b": {
+            "width": raw_after.width,
+            "height": raw_after.height,
+            "media": raw_after.media.to_json(),
+            "color": after_aligned.color.to_json(),
         },
         "split": {
             "ratio": ratio,
             "x": split_x,
         },
-        "metrics": {
-            "mae": mae,
-            "psnr_db": psnr,
-        },
+        "metrics": metrics,
         "safe_guides": {
             "title_safe": rect_json(guides.title_safe),
             "action_safe": rect_json(guides.action_safe),
         },
         "settings": settings_json(settings),
+        "execution": exec.to_json(),
         "frames": 1,
     });
-    Ok((
-        result,
-        FrameData {
-            width: area.width,
-            height: area.height,
-            rgb,
-        },
-    ))
+    if include_scopes {
+        result["scopes"] = scopes_report(&composed)?;
+    }
+    Ok(PreviewOperationOutput {
+        receipt: result,
+        rendered: Some(composed),
+        before: Some(before_aligned),
+        after: Some(after_aligned),
+    })
 }
 
-fn guides_action(input: &Value) -> Result<Value, String> {
+fn guides_action(input: &Value) -> Result<PreviewOperationOutput, String> {
     let source = option_path(input, "source")?;
+    let selector = selector_from_input(input, "frame", "time_ms")?;
     let picture = match &source {
-        Some(path) => Some(read_ppm(path, 0)?),
+        Some(path) => Some(read_source_frame(path, &selector, 0)?),
         None => None,
     };
     let area = viewport_area(input, picture.as_ref(), "guides")?;
     let guides = guides_for(area.width, area.height);
-    Ok(json!({
+    let mut receipt = json!({
         "action": "guides",
         "picture": {
             "width": area.width,
@@ -1954,26 +3204,86 @@ fn guides_action(input: &Value) -> Result<Value, String> {
         },
         "guides": guides_json(&guides),
         "frames": 1,
-    }))
+    });
+    if let Some(p) = &picture {
+        receipt["media"] = p.media.to_json();
+        receipt["color"] = p.color.to_json();
+    }
+    Ok(PreviewOperationOutput {
+        receipt,
+        rendered: None,
+        before: picture,
+        after: None,
+    })
 }
 
-/// Run the preview viewport operation: inspect the viewport geometry, frame
-/// a picture into it, compare two pictures across a divider, or compute the
-/// broadcast guides. Every action works on real picture data sampled from
-/// disk, and every `preview_viewport.*` setting the operation honours is
-/// resolved by the dispatcher - environment override, saved value, built in
-/// default - into the input before this runs.
+fn scopes_action(input: &Value, settings: &RunSettings) -> Result<PreviewOperationOutput, String> {
+    let started = Instant::now();
+    let (accels, discovered) = discover_accelerators_snapshot();
+    let source = required_path(input, "source")?;
+    let selector = selector_from_input(input, "frame", "time_ms")?;
+    let raw = read_source_frame(&source, &selector, 0)?;
+    let target_cs = field_text(input, "target_color_space", "source")?;
+    let display_peak = field_float(input, "display_peak_nits", 100.0)?;
+    let picture = apply_color_management(&raw, &settings.tone_map, &target_cs, display_peak)?;
+    let scopes = scopes_report(&picture)?;
+    let workers = crate::memory_budget::host_cpu_cores();
+    let exec = make_cpu_receipt(
+        &settings.accelerator,
+        workers,
+        (picture.rgba16.len() * 2) as u64,
+        Some(started.elapsed().as_micros() as u64),
+        None,
+        &accels,
+        discovered,
+    );
+    let receipt = json!({
+        "action": "scopes",
+        "picture": {
+            "width": picture.width,
+            "height": picture.height,
+            "bit_depth": picture.bit_depth,
+            "has_alpha": picture.has_alpha,
+        },
+        "media": picture.media.to_json(),
+        "color": picture.color.to_json(),
+        "scopes": scopes,
+        "settings": settings_json(settings),
+        "execution": exec.to_json(),
+        "frames": 1,
+    });
+    Ok(PreviewOperationOutput {
+        receipt,
+        rendered: None,
+        before: Some(picture),
+        after: None,
+    })
+}
+
+/// Run the preview viewport operation: inspect media/picture framing & metadata,
+/// render colour-managed scaled previews with true alpha compositing, compare
+/// pictures or video frames across multiple presentation modes, calculate
+/// broadcast safe-area guides, or measure 16-bit broadcast colour scopes.
 pub fn operation(input: &Value) -> Result<Value, String> {
-    operation_with_frame(input).map(|(result, _)| result)
+    operation_with_views(input).map(|out| out.receipt)
 }
 
 /// Keep rendered samples for the desktop without rereading an output or
-/// requiring a scratch picture when the user only wants a preview.
+/// requiring a scratch file when the user only wants a preview.
 pub fn operation_with_frame(input: &Value) -> Result<(Value, Option<FrameData>), String> {
+    operation_with_views(input).map(|out| (out.receipt, out.rendered))
+}
+
+/// Run the preview viewport operation and also preserve aligned `before` and
+/// `after` frames so native interactive [`PreviewView`] surfaces can scrub and
+/// split-compare directly.
+pub fn operation_with_views(input: &Value) -> Result<PreviewOperationOutput, String> {
     let action = field_text(input, "action", "inspect")?;
     let action = action.trim();
-    if !matches!(action, "inspect" | "transform" | "compare" | "guides") {
-        return Err(format!("Unknown preview viewport action {action:?}: expected inspect, transform, compare or guides"));
+    if !matches!(action, "inspect" | "transform" | "compare" | "guides" | "scopes") {
+        return Err(format!(
+            "Unknown preview viewport action {action:?}: expected inspect, transform, compare, guides or scopes"
+        ));
     }
     let fields = input
         .as_object()
@@ -1987,20 +3297,28 @@ pub fn operation_with_frame(input: &Value) -> Result<(Value, Option<FrameData>),
     }
     let settings = validate_parameters(input)?;
     let output = output_path(input)?;
-    let (mut result, picture) = match action {
-        "inspect" => return inspect(input, &settings).map(|result| (result, None)),
-        "guides" => return guides_action(input).map(|result| (result, None)),
+    let mut out = match action {
+        "inspect" => return inspect(input, &settings),
+        "guides" => return guides_action(input),
+        "scopes" => return scopes_action(input, &settings),
         "transform" => transform(input, &settings)?,
         "compare" => compare(input, &settings)?,
         _ => unreachable!(),
     };
-    result["guides_drawn"] = json!(settings.show_guides);
-    if let Some(path) = output {
-        write_ppm(&path, picture.width, picture.height, &picture.rgb)?;
-        result["output"] = json!(path);
-        result["format"] = json!("ppm");
+    out.receipt["guides_drawn"] = json!(settings.show_guides);
+    if let (Some((path, _)), Some(picture)) = (output, out.rendered.as_ref()) {
+        let depth_pref = field_text_or_uint(input, "output_bit_depth", "auto")?;
+        let out_depth = match depth_pref.as_str() {
+            "16" => 16u8,
+            "8" => 8u8,
+            _ => if picture.bit_depth > 8 { 16 } else { 8 },
+        };
+        let written_fmt = write_output_frame(&path, picture, out_depth)?;
+        out.receipt["output"] = json!(path);
+        out.receipt["format"] = json!(written_fmt.label());
+        out.receipt["output_bit_depth"] = json!(out_depth);
     }
-    Ok((result, Some(picture)))
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2477,5 +3795,18 @@ mod tests {
             Some(Control::Compare)
         );
         assert!(!view.comparison.enabled);
+    }
+
+    #[test]
+    fn smpte_timecode_round_trips_integer_and_drop_frame_rates() {
+        for fps in [(24, 1), (25, 1), (30, 1), (30_000, 1_001), (60_000, 1_001)] {
+            for frame in [0u64, 1, 23, 29, 1798, 1799, 1800, 1801, 18_000] {
+                let tc = format_smpte_timecode(frame, fps);
+                let back = parse_smpte_timecode(&tc, fps).expect("valid timecode");
+                assert_eq!(back, frame, "fps={fps:?} frame={frame} tc={tc}");
+            }
+        }
+        assert!(format_smpte_timecode(1800, (30_000, 1_001)).contains(';'));
+        assert!(parse_smpte_timecode("not-a-timecode", (24, 1)).is_err());
     }
 }
