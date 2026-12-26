@@ -1187,6 +1187,7 @@ pub fn spawn_loopback_whip_server(
         let srv_ecdhe = P256KeyPair::generate();
         let cookie = b"whipcookie123456";
         let mut sent_hvr = false;
+        let mut received_handshakes = std::collections::HashSet::new();
         let mut video_rtp_packets = Vec::new();
         let mut audio_rtp_packets = Vec::new();
         // Keep the receiver alive through the other simultaneous handshakes
@@ -1225,6 +1226,13 @@ pub fn spawn_loopback_whip_server(
             for rec in parse_dtls(pkt) {
                 if rec.ct == 22 && rec.epoch == 0 && rec.payload.len() >= 12 {
                     let hs_type = rec.payload[0];
+                    // The client retransmits while the loopback peer is busy.
+                    // Each handshake message belongs in the transcript once,
+                    // even when its retransmission uses a new record number.
+                    let sequence = u16::from_be_bytes([rec.payload[4], rec.payload[5]]);
+                    if !received_handshakes.insert((hs_type, sequence)) {
+                        continue;
+                    }
                     let body = &rec.payload[12..];
                     if hs_type == 1 {
                         client_random.copy_from_slice(&body[2..34]);
