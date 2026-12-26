@@ -119,7 +119,7 @@ mod picture_clock;
 #[allow(dead_code)] mod preview_viewport;
 mod dazzle_viewport;
 mod queue;
-#[allow(dead_code)] mod serve_controls;
+mod serve_controls;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, transport_srt};
 use disc_library::{dazzle_scaling_widgets, memory_budget};
 use disc_library::{streaming_outputs, dazzle_hdr_replay_widgets, dazzle_monitor_picker, dazzle_studio_mixer_widgets, dazzle_studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
