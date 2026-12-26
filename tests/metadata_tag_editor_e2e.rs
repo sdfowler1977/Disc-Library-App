@@ -2406,7 +2406,7 @@ fn served_rpc_serves_metadata_tag_editor() {
     let key = {
         let mut key = String::new();
         for _ in 0..100 {
-            if let Ok(text) = fs::read_to_string(dir.join("harness-v2.key")) {
+            if let Ok(text) = fs::read_to_string(dir.join("server.key")) {
                 if !text.trim().is_empty() {
                     key = text.trim().to_owned();
                     break;
@@ -2773,7 +2773,7 @@ fn cli_and_rpc_saved_null_language_default_allows_wav_and_mp4_writes() {
     let key = {
         let mut key = String::new();
         for _ in 0..100 {
-            if let Ok(text) = fs::read_to_string(dir.join("harness-v2.key")) {
+            if let Ok(text) = fs::read_to_string(dir.join("server.key")) {
                 if !text.trim().is_empty() {
                     key = text.trim().to_owned();
                     break;
@@ -3150,7 +3150,7 @@ fn cli_and_rpc_saved_non_null_container_defaults_allow_unsupported_containers() 
     let key = {
         let mut key = String::new();
         for _ in 0..100 {
-            if let Ok(text) = fs::read_to_string(dir.join("harness-v2.key")) {
+            if let Ok(text) = fs::read_to_string(dir.join("server.key")) {
                 if !text.trim().is_empty() {
                     key = text.trim().to_owned();
                     break;

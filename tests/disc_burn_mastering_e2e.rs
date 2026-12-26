@@ -133,7 +133,7 @@ impl RpcServer {
             .read_line(&mut ready)
             .unwrap();
         assert!(ready.contains("/mcp"), "unexpected --serve banner: {ready}");
-        let token = fs::read_to_string(data.join("harness-v2.key"))
+        let token = fs::read_to_string(data.join("server.key"))
             .unwrap()
             .trim()
             .to_owned();
