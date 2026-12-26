@@ -1315,13 +1315,14 @@ fn validate_strict_operation_fields(
                 "library_catalog",
                 allowed,
             )?;
-            if action == "scan" {
-                if let Some(digest) = fields.get("digest") {
-                    if !digest.is_boolean() {
-                        return Err("The catalog digest field must be true or false.".into());
-                    }
+            if let Some(digest) = fields.get("digest") {
+                if !digest.is_boolean() && !digest.is_null() {
+                    return Err("The catalog digest field must be true or false.".into());
                 }
             }
+        }
+        "output_projector" => {
+            crate::output_projector::validate_request_fields(fields)?;
         }
         "audio_track_splitter" => {
             let action = match fields.get("action") {
@@ -4937,6 +4938,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "network_delivery"
             | "memory_budget"
             | "metadata_tag_editor"
+            | "output_projector"
             | "audio_track_splitter"
             | "restore_presets"
             | "recording_pause"
@@ -5417,6 +5419,9 @@ fn operation_defaults_inner(
             }
         }
     }
+    if name == "output_projector" {
+        crate::output_projector::validate_persisted_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "layout_scaling" {
         crate::dazzle_scaling_widgets::validate_layout_scaling_input(
             &Value::Object(values.clone()),
@@ -5637,6 +5642,7 @@ fn operation_input_with_saved(
         "network_delivery"
             | "memory_budget"
             | "library_catalog"
+            | "output_projector"
             | "audio_track_splitter"
             | "restore_presets"
             | "recording_pause"
@@ -5661,6 +5667,15 @@ fn operation_input_with_saved(
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("deliver")
+            .to_owned()
+    } else {
+        String::new()
+    };
+    let output_projector_action = if name == "output_projector" {
+        explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("status")
             .to_owned()
     } else {
         String::new()
@@ -5780,6 +5795,9 @@ fn operation_input_with_saved(
                     fields.insert(k, v);
                 }
             }
+        } else if name == "output_projector" && output_projector_action == "configure" {
+            // `configure` writes only the settings explicitly supplied in this request;
+            // prior persisted defaults must never masquerade as newly configured fields.
         } else {
             fields.extend(saved_map);
         }
@@ -5791,6 +5809,7 @@ fn operation_input_with_saved(
         "audio_track_splitter" => Some("audio_track_splitter."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
@@ -5834,9 +5853,13 @@ fn operation_input_with_saved(
                     continue;
                 }
             }
+            // A field the request names itself is left alone. On the GUI path
+            // the request has already been merged into `fields`, so a field the
+            // panel carries is recognised there instead.
             if explicit.contains_key(field)
                 || named_request_keys.iter().any(|named| named == field)
                 || field == "passphrase_file"
+                || (name == "output_projector" && fields.contains_key(field))
             {
                 continue;
             }
@@ -5865,6 +5888,7 @@ fn operation_input_with_saved(
                 None if origin == Origin::BuiltInDefault
                     && (fields.contains_key(field)
                         || saved.to_json() == ""
+                        || name == "output_projector"
                         || (name == "network_delivery" && field == "chunk_bytes")
                         || (restore_presets_geometry_or_omitted && field == "default_preset")) =>
                 {
@@ -6273,6 +6297,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "drive_watch" => drive_watch_operation(&x),
         "disc_identify" => disc_identify_operation(&x),
         "network_delivery" => network_delivery_operation(&x),
+        "output_projector" => crate::output_projector::operation(&x),
         "memory_budget" => memory_budget_operation(&x),
         "audio_track_splitter" => {
             sync_memory_budget_settings()?;

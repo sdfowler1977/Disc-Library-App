@@ -527,6 +527,16 @@ pub enum Rule {
     Mpeg1Layer3Bitrate,
     /// A number of zero or more.
     NonNegative,
+    /// A whole number inside a fixed range, where the range names a fact
+    /// about what carries the value.
+    BoundedInt {
+        /// The smallest value the setting accepts.
+        min: i64,
+        /// The largest value the setting accepts.
+        max: i64,
+    },
+    /// A display the host reports, named by its index.
+    MonitorIndex,
     /// A picture size: larger than zero and even, because the frame is
     /// carried on a 4:2:0 grid.
     PictureSize,
@@ -630,6 +640,26 @@ impl Rule {
                     Err("the value must be a finite number of zero or more".to_owned())
                 }
                 _ => Ok(()),
+            },
+            Rule::BoundedInt { min, max } => match value {
+                SettingValue::Int(v) if *v < *min => Err(format!(
+                    "the value must be at least {min}"
+                )),
+                SettingValue::Int(v) if *v > *max => Err(format!(
+                    "the value must not exceed {max}"
+                )),
+                _ => Ok(()),
+            },
+            Rule::MonitorIndex => match value {
+                SettingValue::Int(index) => {
+                    let displays = crate::projector_limits::live_display_count();
+                    if crate::projector_limits::monitor_index_binds(*index, displays) {
+                        Ok(())
+                    } else {
+                        Err(crate::projector_limits::monitor_index_refusal(*index, displays))
+                    }
+                }
+                _ => Err("the value must be a whole number".to_owned()),
             },
             Rule::PictureSize => match value {
                 SettingValue::Int(v) if *v <= 0 => {
@@ -1057,6 +1087,19 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::PositiveU32 | Rule::NonNegativeU32 => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(i64::from(u32::MAX)),
             quantity: "a 32-bit unsigned count",
+        },
+        Rule::BoundedInt { min, max } => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(*max),
+            quantity: match *min {
+                0 => "the value the host carries",
+                _ => "the range the renderer carries",
+            },
+        },
+        Rule::MonitorIndex => UpperBound::PhysicalMaximum {
+            value: SettingValue::Int(
+                crate::projector_limits::live_display_count().saturating_sub(1) as i64,
+            ),
+            quantity: "the displays the host reports",
         },
         Rule::LayoutScalePreference => UpperBound::PhysicalMaximum {
             value: SettingValue::Float(8.0),
@@ -3664,6 +3707,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "output_projector",
+        "Fullscreen and windowed output projectors (targets, open, render_frame, configure, close, close_all, status; source, monitor, mode, style, x, y, width, height, output, source_path, badge, safe_guides)",
+        r#"{}"#,
+    ),
+    (
         "memory_budget",
         "Runtime memory budget (status, configure, policy, reserve, ceiling, load, unload, touch; mode, ceiling_bytes, reserve_bytes, name, system_bytes, accelerator_bytes)",
         r#"{}"#,
@@ -4941,6 +4989,94 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         3,
     ));
+    // The output projectors: the mode and flags a projector opens with and
+    // the geometry a windowed projector is created at.
+    entries.push(descriptor(
+        "output_projector.default_mode",
+        "Default projector mode",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("fullscreen".into()),
+        Rule::Choice(&["fullscreen", "windowed"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "output_projector.always_on_top",
+        "Keep projectors above every other window",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "output_projector.save_projectors_on_exit",
+        "Save the open projector layouts when the program exits",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "output_projector.hide_cursor",
+        "Hide the cursor over the projector",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "output_projector.preserve_aspect_ratio",
+        "Frame the source without changing its aspect ratio",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "output_projector.default_monitor",
+        "Default monitor index a fullscreen projector binds to",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::MonitorIndex,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "output_projector.default_window_width",
+        "Default windowed projector width in pixels",
+        ValueType::Int,
+        Unit::Pixels,
+        SettingValue::Int(1280),
+        Rule::BoundedInt {
+            min: 1,
+            max: crate::projector_limits::MAX_PICTURE_EDGE,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "output_projector.default_window_height",
+        "Default windowed projector height in pixels",
+        ValueType::Int,
+        Unit::Pixels,
+        SettingValue::Int(720),
+        Rule::BoundedInt {
+            min: 1,
+            max: crate::projector_limits::MAX_PICTURE_EDGE,
+        },
+        BOTH_MODES,
+        1,
+    ));
 }
 
 /// Group any registered setting key into its Settings tab category.
@@ -4985,6 +5121,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("daemon.")
         || key.starts_with("memory_budget.")
         || key.starts_with("network_delivery.")
+        || key.starts_with("output_projector.")
     {
         "disc_tape_compute"
     } else {
