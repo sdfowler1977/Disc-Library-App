@@ -19,6 +19,16 @@ const BIN: &str = env!("CARGO_BIN_EXE_disc-library");
 
 static SCRATCH: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(unix)]
+fn link_file(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(windows)]
+fn link_file(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::windows::fs::symlink_file(target, link)
+}
+
 /// A unique scratch directory in the system temp area so running tests never
 /// dirties the git working tree.
 fn scratch_dir(tag: &str) -> PathBuf {
@@ -1247,7 +1257,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     let link_path = data.join("link.bmp");
     let link_target = data.join("link-target.bmp");
     fs::write(&link_target, b"the bytes that must survive").expect("the target writes");
-    std::os::unix::fs::symlink(&link_target, &link_path).expect("the link creates");
+    link_file(&link_target, &link_path).expect("the link creates");
     let refusal = run_cli_failure(
         &data,
         "--output-projector",
@@ -1272,7 +1282,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
 
     // A link that names nothing is refused as well.
     let dangling = data.join("dangling.bmp");
-    std::os::unix::fs::symlink(data.join("nowhere.bmp"), &dangling).expect("the link creates");
+    link_file(&data.join("nowhere.bmp"), &dangling).expect("the link creates");
     let refusal = run_cli_failure(
         &data,
         "--output-projector",
@@ -1323,6 +1333,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
 // The projector owns a window on the display server
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_server_owns_a_native_projector_window() {
     // The projector window is a real window on the display server, and the

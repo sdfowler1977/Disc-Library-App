@@ -7285,6 +7285,8 @@ struct SpsData {
     pic_struct_present: bool,
     vui_full_range: Option<bool>,
     vui_matrix_coefficients: Option<u8>,
+    vui_primaries: Option<u8>,
+    vui_transfer: Option<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -7488,6 +7490,8 @@ fn parse_sps_rbsp(rbsp: &[u8]) -> Result<SpsData, String> {
         pic_struct_present: vui.pic_struct_present,
         vui_full_range: vui.full_range,
         vui_matrix_coefficients: vui.matrix_coefficients,
+        vui_primaries: vui.primaries,
+        vui_transfer: vui.transfer,
     })
 }
 
@@ -7498,6 +7502,8 @@ struct SpsVuiInfo {
     pic_struct_present: bool,
     full_range: Option<bool>,
     matrix_coefficients: Option<u8>,
+    primaries: Option<u8>,
+    transfer: Option<u8>,
 }
 
 impl Default for SpsVuiInfo {
@@ -7509,6 +7515,8 @@ impl Default for SpsVuiInfo {
             pic_struct_present: false,
             full_range: None,
             matrix_coefficients: None,
+            primaries: None,
+            transfer: None,
         }
     }
 }
@@ -7571,12 +7579,13 @@ fn parse_sps_vui(br: &mut BitReader<'_>) -> SpsVuiInfo {
             return info;
         };
         if colour_desc_present != 0 {
-            if br.read_bits(8).is_err() || br.read_bits(8).is_err() {
-                return info;
-            }
+            let Ok(primaries) = br.read_bits(8) else { return info; };
+            let Ok(transfer) = br.read_bits(8) else { return info; };
             let Ok(matrix_coeffs) = br.read_bits(8) else {
                 return info;
             };
+            info.primaries = Some(primaries as u8);
+            info.transfer = Some(transfer as u8);
             info.matrix_coefficients = Some(matrix_coeffs as u8);
         }
     }
@@ -12232,6 +12241,20 @@ impl BaselineH264Decoder {
                     .flatten()
                     .find_map(|sps| sps.vui_matrix_coefficients)
             })
+    }
+
+    /// Colour primaries signalled in the active SPS VUI, if present.
+    pub fn vui_primaries(&self) -> Option<u8> {
+        self.sps_list.get(self.active_sps_id).and_then(|s| s.as_ref())
+            .and_then(|sps| sps.vui_primaries)
+            .or_else(|| self.sps_list.iter().flatten().find_map(|sps| sps.vui_primaries))
+    }
+
+    /// Transfer characteristics signalled in the active SPS VUI, if present.
+    pub fn vui_transfer(&self) -> Option<u8> {
+        self.sps_list.get(self.active_sps_id).and_then(|s| s.as_ref())
+            .and_then(|sps| sps.vui_transfer)
+            .or_else(|| self.sps_list.iter().flatten().find_map(|sps| sps.vui_transfer))
     }
 
     /// `video_full_range_flag` signalled in the active SPS VUI, if present.

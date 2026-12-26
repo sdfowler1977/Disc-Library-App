@@ -3803,7 +3803,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "color_scopes",
-        "Colour grading, cube look up tables and picture scopes across MP4/MOV/MKV video and PNG/JPEG/BMP/PPM pictures (measure, grade or export_lut; source, output, report, frame, timestamp_ms, timestamp_seconds, lut, lut_edge, lut_intensity, workers, scopes, vectorscope_cells, histogram_bins, the shadow, midtone and highlight wheels, pivot, curve_points, keys)",
+        "Colour grading, cube look up tables and picture scopes across MP4/MOV/MKV video and PNG/JPEG/BMP/PPM pictures (measure, grade or export_lut; source, output, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, lut, lut_edge, lut_intensity, workers, scopes, vectorscope_cells, histogram_bins, the shadow, midtone and highlight wheels, pivot, curve_points, keys)",
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
     ),
 ];

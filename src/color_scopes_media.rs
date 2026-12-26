@@ -5,9 +5,9 @@
 //! waveform, chroma vectorscope, and RGB/luma histogram scope images.
 
 use super::{
-    difference_signals, frame_bytes_for, reserve_budget, try_zeroed_vec, unit, ChannelParade,
+    difference_signals_with_weights, frame_bytes_for, reserve_budget, try_zeroed_vec, unit, ChannelParade,
     Frame, Histogram, Parade, Waveform, Vectorscope, CHROMA_EDGE, EIGHT_BIT_LEVELS,
-    EIGHT_BIT_SCALE, PEAK, R, VIDEO_HIGH, VIDEO_LOW,
+    EIGHT_BIT_SCALE, PEAK, R, VIDEO_HIGH, VIDEO_LOW, BudgetLease,
 };
 use std::path::Path;
 
@@ -22,8 +22,16 @@ pub(super) fn decode_still_bytes(
     path: &Path,
     bytes: &[u8],
 ) -> R<Option<(Frame, &'static str)>> {
+    decode_still_bytes_with_alpha(path, bytes, false)
+}
+
+pub(super) fn decode_still_bytes_with_alpha(
+    path: &Path,
+    bytes: &[u8],
+    preserve: bool,
+) -> R<Option<(Frame, &'static str)>> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return decode_png(path, bytes).map(|frame| Some((frame, "png")));
+        return decode_png_with_alpha(path, bytes, preserve).map(|frame| Some((frame, "png")));
     }
     if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
         return decode_jpeg(path, bytes).map(|frame| Some((frame, "jpeg")));
@@ -150,6 +158,11 @@ pub(super) fn decode_ppm(path: &Path, bytes: &[u8]) -> R<Frame> {
             red,
             green,
             blue,
+            depth: 16,
+            alpha: None,
+            primaries: None,
+            transfer: None,
+            matrix: None,
         })
     } else {
         let mut red = try_zeroed_vec(pixels, 0u8, "the eight-bit red plane")?;
@@ -165,22 +178,29 @@ pub(super) fn decode_ppm(path: &Path, bytes: &[u8]) -> R<Frame> {
 }
 
 pub(super) fn encode_ppm(frame: &Frame) -> R<Vec<u8>> {
-    let (red, green, blue) = frame.to_eight_bit();
+    let deep = frame.depth > 8;
     let total = frame
         .width
         .checked_mul(frame.height)
-        .and_then(|n| n.checked_mul(3))
+        .and_then(|n| n.checked_mul(if deep { 6 } else { 3 }))
         .and_then(|n| n.checked_add(64))
         .ok_or("PPM output size overflows")?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(total)
         .map_err(|e| format!("Could not allocate PPM output buffer: {e}"))?;
-    bytes.extend_from_slice(format!("P6\n{} {}\n255\n", frame.width, frame.height).as_bytes());
-    for idx in 0..frame.width * frame.height {
-        bytes.push(red[idx]);
-        bytes.push(green[idx]);
-        bytes.push(blue[idx]);
+    bytes.extend_from_slice(format!("P6\n{} {}\n{}\n", frame.width, frame.height, if deep { 65535 } else { 255 }).as_bytes());
+    if deep {
+        for idx in 0..frame.width * frame.height {
+            for plane in [&frame.red, &frame.green, &frame.blue] {
+                bytes.extend_from_slice(&plane[idx].to_be_bytes());
+            }
+        }
+    } else {
+        let (red, green, blue) = frame.to_eight_bit();
+        for idx in 0..frame.width * frame.height {
+            bytes.extend_from_slice(&[red[idx], green[idx], blue[idx]]);
+        }
     }
     Ok(bytes)
 }
@@ -405,20 +425,27 @@ fn zlib_compress_fixed(raw: &[u8]) -> Vec<u8> {
     zlib
 }
 
-/// Encodes `frame` as a deterministic, metadata-free 8-bit RGB PNG.
+/// Encodes RGB or straight-alpha RGBA with the frame's source precision.
 pub(super) fn encode_png(frame: &Frame) -> R<Vec<u8>> {
     let w = u32::try_from(frame.width).map_err(|_| "PNG width exceeds 32-bit range")?;
     let h = u32::try_from(frame.height).map_err(|_| "PNG height exceeds 32-bit range")?;
+    let deep = frame.depth > 8;
+    let alpha = frame.alpha.as_deref();
+    if alpha.is_some_and(|plane| plane.len() != frame.width * frame.height) {
+        return Err("PNG alpha plane does not match picture geometry".into());
+    }
+    let channels = if alpha.is_some() { 4usize } else { 3usize };
+    let bytes_per_sample = if deep { 2usize } else { 1usize };
+    let bpp = channels * bytes_per_sample;
     let row_bytes = frame
         .width
-        .checked_mul(3)
+        .checked_mul(bpp)
         .and_then(|n| n.checked_add(1))
         .ok_or("PNG row size overflows")?;
     let raw_len = row_bytes
         .checked_mul(frame.height)
         .ok_or("PNG image size overflows")?;
     let _lease = reserve_budget(raw_len as u64)?;
-    let (red, green, blue) = frame.to_eight_bit();
     let mut raw = Vec::new();
     raw.try_reserve_exact(raw_len)
         .map_err(|e| format!("Could not allocate PNG scanlines: {e}"))?;
@@ -426,12 +453,21 @@ pub(super) fn encode_png(frame: &Frame) -> R<Vec<u8>> {
         // Filter 1 (Sub) gives crisp horizontal compression on scope graticules and traces.
         raw.push(1);
         let row_start = y * frame.width;
-        let mut prev = [0u8; 3];
+        let mut prev = [0u8; 8];
         for x in 0..frame.width {
-            let cur = [red[row_start + x], green[row_start + x], blue[row_start + x]];
-            raw.push(cur[0].wrapping_sub(prev[0]));
-            raw.push(cur[1].wrapping_sub(prev[1]));
-            raw.push(cur[2].wrapping_sub(prev[2]));
+            let idx = row_start + x;
+            let values = [frame.red[idx], frame.green[idx], frame.blue[idx], alpha.map_or(PEAK, |a| a[idx])];
+            let mut cur = [0u8; 8];
+            for (channel, sample) in values[..channels].iter().enumerate() {
+                if deep {
+                    cur[channel * 2..channel * 2 + 2].copy_from_slice(&sample.to_be_bytes());
+                } else {
+                    cur[channel] = ((u32::from(*sample) + 128) / 257) as u8;
+                }
+            }
+            for byte in 0..bpp {
+                raw.push(cur[byte].wrapping_sub(prev[byte]));
+            }
             prev = cur;
         }
     }
@@ -441,9 +477,16 @@ pub(super) fn encode_png(frame: &Frame) -> R<Vec<u8>> {
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&w.to_be_bytes());
     ihdr[4..8].copy_from_slice(&h.to_be_bytes());
-    ihdr[8] = 8; // 8-bit depth
-    ihdr[9] = 2; // RGB truecolour
+    ihdr[8] = if deep { 16 } else { 8 };
+    ihdr[9] = if alpha.is_some() { 6 } else { 2 };
     png_chunk(&mut out, b"IHDR", &ihdr);
+    // The input matrix converts YUV to RGB. The PNG now holds RGB,
+    // which always uses identity matrix and full range in cICP.
+    if frame.primaries.is_some() || frame.transfer.is_some() {
+        let primaries = u8::try_from(frame.primaries.unwrap_or(2)).map_err(|_| "PNG cICP primaries exceed byte range")?;
+        let transfer = u8::try_from(frame.transfer.unwrap_or(2)).map_err(|_| "PNG cICP transfer exceeds byte range")?;
+        png_chunk(&mut out, b"cICP", &[primaries, transfer, 0, 1]);
+    }
     png_chunk(&mut out, b"IDAT", &compressed);
     png_chunk(&mut out, b"IEND", &[]);
     Ok(out)
@@ -822,6 +865,10 @@ fn premultiply_u16(sample: u16, alpha: u16) -> u16 {
 }
 
 pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
+    decode_png_with_alpha(path, bytes, false)
+}
+
+fn decode_png_with_alpha(path: &Path, bytes: &[u8], preserve: bool) -> R<Frame> {
     if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err(format!("The PNG at {} lacks a valid PNG signature", path.display()));
     }
@@ -829,6 +876,7 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
     let mut header: Option<(usize, usize, u8, u8, u8)> = None;
     let mut palette: Vec<[u8; 3]> = Vec::new();
     let mut trns: Option<Vec<u8>> = None;
+    let mut cicp: Option<[u8; 4]> = None;
     let mut idat = Vec::new();
     let mut seen_iend = false;
 
@@ -926,6 +974,12 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
             b"tRNS" => {
                 trns = Some(chunk_data.to_vec());
             }
+            b"cICP" => {
+                if len != 4 || cicp.is_some() {
+                    return Err(format!("Invalid PNG cICP chunk in {}", path.display()));
+                }
+                cicp = Some(chunk_data.try_into().unwrap());
+            }
             b"IDAT" => idat.extend_from_slice(chunk_data),
             b"IEND" => {
                 seen_iend = true;
@@ -1014,6 +1068,17 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
 
     let inflated = zlib_decompress(&idat, expected_raw)?;
     let mut frame = Frame::new(width, height)?;
+    frame.depth = bit_depth;
+    if let Some([primaries, transfer, matrix, range]) = cicp {
+        if matrix == 0 && range == 1 {
+            frame.primaries = Some(u16::from(primaries));
+            frame.transfer = Some(u16::from(transfer));
+            frame.matrix = Some(0);
+        }
+    }
+    if preserve && (matches!(color_type, 4 | 6) || trns.is_some()) {
+        frame.alpha = Some(try_zeroed_vec(pixels, PEAK, "the alpha plane")?);
+    }
     let mut cursor = 0usize;
 
     for (p_idx, &(x0, y0, dx, dy)) in passes.iter().enumerate() {
@@ -1039,7 +1104,7 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
                                 && u16::from_be_bytes([t[2], t[3]]) == u16::from(row[o + 1])
                                 && u16::from_be_bytes([t[4], t[5]]) == u16::from(row[o + 2])
                         });
-                        if key_match {
+                        if key_match && !preserve {
                             [0, 0, 0]
                         } else {
                             [
@@ -1053,9 +1118,9 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
                         let o = px * 4;
                         let a = u16::from(row[o + 3]) * EIGHT_BIT_SCALE;
                         [
-                            premultiply_u16(u16::from(row[o]) * EIGHT_BIT_SCALE, a),
-                            premultiply_u16(u16::from(row[o + 1]) * EIGHT_BIT_SCALE, a),
-                            premultiply_u16(u16::from(row[o + 2]) * EIGHT_BIT_SCALE, a),
+                            if preserve { u16::from(row[o]) * EIGHT_BIT_SCALE } else { premultiply_u16(u16::from(row[o]) * EIGHT_BIT_SCALE, a) },
+                            if preserve { u16::from(row[o + 1]) * EIGHT_BIT_SCALE } else { premultiply_u16(u16::from(row[o + 1]) * EIGHT_BIT_SCALE, a) },
+                            if preserve { u16::from(row[o + 2]) * EIGHT_BIT_SCALE } else { premultiply_u16(u16::from(row[o + 2]) * EIGHT_BIT_SCALE, a) },
                         ]
                     }
                     (2, 16) => {
@@ -1069,7 +1134,7 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
                                 && u16::from_be_bytes([t[2], t[3]]) == g
                                 && u16::from_be_bytes([t[4], t[5]]) == b
                         });
-                        if key_match {
+                        if key_match && !preserve {
                             [0, 0, 0]
                         } else {
                             [r, g, b]
@@ -1079,9 +1144,9 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
                         let o = px * 8;
                         let a = u16::from_be_bytes([row[o + 6], row[o + 7]]);
                         [
-                            premultiply_u16(u16::from_be_bytes([row[o], row[o + 1]]), a),
-                            premultiply_u16(u16::from_be_bytes([row[o + 2], row[o + 3]]), a),
-                            premultiply_u16(u16::from_be_bytes([row[o + 4], row[o + 5]]), a),
+                            if preserve { u16::from_be_bytes([row[o], row[o + 1]]) } else { premultiply_u16(u16::from_be_bytes([row[o], row[o + 1]]), a) },
+                            if preserve { u16::from_be_bytes([row[o + 2], row[o + 3]]) } else { premultiply_u16(u16::from_be_bytes([row[o + 2], row[o + 3]]), a) },
+                            if preserve { u16::from_be_bytes([row[o + 4], row[o + 5]]) } else { premultiply_u16(u16::from_be_bytes([row[o + 4], row[o + 5]]), a) },
                         ]
                     }
                     (0, 8) => {
@@ -1089,7 +1154,7 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
                         let key_match = trns.as_deref().is_some_and(|t| {
                             t.len() >= 2 && u16::from_be_bytes([t[0], t[1]]) == u16::from(raw)
                         });
-                        if key_match {
+                        if key_match && !preserve {
                             [0, 0, 0]
                         } else {
                             let g = u16::from(raw) * EIGHT_BIT_SCALE;
@@ -1099,7 +1164,7 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
                     (4, 8) => {
                         let o = px * 2;
                         let a = u16::from(row[o + 1]) * EIGHT_BIT_SCALE;
-                        let g = premultiply_u16(u16::from(row[o]) * EIGHT_BIT_SCALE, a);
+                        let g = if preserve { u16::from(row[o]) * EIGHT_BIT_SCALE } else { premultiply_u16(u16::from(row[o]) * EIGHT_BIT_SCALE, a) };
                         [g, g, g]
                     }
                     (0, 16) => {
@@ -1108,7 +1173,7 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
                         let key_match = trns.as_deref().is_some_and(|t| {
                             t.len() >= 2 && u16::from_be_bytes([t[0], t[1]]) == raw
                         });
-                        if key_match {
+                        if key_match && !preserve {
                             [0, 0, 0]
                         } else {
                             [raw, raw, raw]
@@ -1117,7 +1182,7 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
                     (4, 16) => {
                         let o = px * 4;
                         let a = u16::from_be_bytes([row[o + 2], row[o + 3]]);
-                        let g = premultiply_u16(u16::from_be_bytes([row[o], row[o + 1]]), a);
+                        let g = if preserve { u16::from_be_bytes([row[o], row[o + 1]]) } else { premultiply_u16(u16::from_be_bytes([row[o], row[o + 1]]), a) };
                         [g, g, g]
                     }
                     (0, depth) => {
@@ -1128,7 +1193,7 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
                         let key_match = trns.as_deref().is_some_and(|t| {
                             t.len() >= 2 && u16::from_be_bytes([t[0], t[1]]) == u16::from(val)
                         });
-                        if key_match {
+                        if key_match && !preserve {
                             [0, 0, 0]
                         } else {
                             let g = (u32::from(val) * 65_535 / u32::from(mask)) as u16;
@@ -1153,14 +1218,46 @@ pub(super) fn decode_png(path: &Path, bytes: &[u8]) -> R<Frame> {
                                 .unwrap_or(255),
                         ) * EIGHT_BIT_SCALE;
                         [
-                            premultiply_u16(u16::from(entry[0]) * EIGHT_BIT_SCALE, a),
-                            premultiply_u16(u16::from(entry[1]) * EIGHT_BIT_SCALE, a),
-                            premultiply_u16(u16::from(entry[2]) * EIGHT_BIT_SCALE, a),
+                            if preserve { u16::from(entry[0]) * EIGHT_BIT_SCALE } else { premultiply_u16(u16::from(entry[0]) * EIGHT_BIT_SCALE, a) },
+                            if preserve { u16::from(entry[1]) * EIGHT_BIT_SCALE } else { premultiply_u16(u16::from(entry[1]) * EIGHT_BIT_SCALE, a) },
+                            if preserve { u16::from(entry[2]) * EIGHT_BIT_SCALE } else { premultiply_u16(u16::from(entry[2]) * EIGHT_BIT_SCALE, a) },
                         ]
                     }
                     _ => unreachable!(),
                 };
                 frame.set(dst_x, dst_y, rgb16);
+                if let Some(alpha) = frame.alpha.as_mut() {
+                    let a = match (color_type, bit_depth) {
+                        (6, 8) => u16::from(row[px * 4 + 3]) * EIGHT_BIT_SCALE,
+                        (6, 16) => u16::from_be_bytes([row[px * 8 + 6], row[px * 8 + 7]]),
+                        (4, 8) => u16::from(row[px * 2 + 1]) * EIGHT_BIT_SCALE,
+                        (4, 16) => u16::from_be_bytes([row[px * 4 + 2], row[px * 4 + 3]]),
+                        (2, 8) => if trns.as_deref().is_some_and(|t| t.len() == 6 && (0..3).all(|c| u16::from_be_bytes([t[c*2], t[c*2+1]]) == u16::from(row[px*3+c]))) { 0 } else { PEAK },
+                        (2, 16) => if trns.as_deref().is_some_and(|t| t.len() == 6 && (0..3).all(|c| t[c*2..c*2+2] == row[px*6+c*2..px*6+c*2+2])) { 0 } else { PEAK },
+                        (0, depth) => {
+                            let sample = if depth == 16 {
+                                u16::from_be_bytes([row[px * 2], row[px * 2 + 1]])
+                            } else if depth == 8 {
+                                u16::from(row[px])
+                            } else {
+                                let per_byte = (8 / depth) as usize;
+                                let shift = 8 - depth * ((px % per_byte) as u8 + 1);
+                                u16::from((row[px / per_byte] >> shift) & ((1 << depth) - 1))
+                            };
+                            if trns.as_deref().is_some_and(|t| t.len() == 2 && u16::from_be_bytes([t[0], t[1]]) == sample) { 0 } else { PEAK }
+                        }
+                        (3, depth) => {
+                            let idx = if depth == 8 { row[px] as usize } else {
+                                let per_byte = (8 / depth) as usize;
+                                let shift = 8 - depth * ((px % per_byte) as u8 + 1);
+                                ((row[px / per_byte] >> shift) & ((1 << depth) - 1)) as usize
+                            };
+                            u16::from(trns.as_deref().and_then(|t| t.get(idx).copied()).unwrap_or(255)) * EIGHT_BIT_SCALE
+                        }
+                        _ => PEAK,
+                    };
+                    alpha[dst_y * width + dst_x] = a;
+                }
             }
         }
     }
@@ -2555,6 +2652,7 @@ struct ScopeCanvas {
     red: Vec<u8>,
     green: Vec<u8>,
     blue: Vec<u8>,
+    _lease: BudgetLease,
 }
 
 impl ScopeCanvas {
@@ -2562,13 +2660,14 @@ impl ScopeCanvas {
         let pixels = width
             .checked_mul(height)
             .ok_or("Scope canvas dimensions overflow")?;
-        let _lease = reserve_budget((pixels as u64).saturating_mul(3))?;
+        let lease = reserve_budget((pixels as u64).saturating_mul(3))?;
         Ok(Self {
             width,
             height,
             red: try_zeroed_vec(pixels, BG_COLOR[0], "scope red canvas")?,
             green: try_zeroed_vec(pixels, BG_COLOR[1], "scope green canvas")?,
             blue: try_zeroed_vec(pixels, BG_COLOR[2], "scope blue canvas")?,
+            _lease: lease,
         })
     }
 
@@ -2824,7 +2923,7 @@ fn draw_parade_panel(
         };
         canvas.stroke_rect(sub, GRID_COLOR);
         draw_vertical_scale_graticule(canvas, sub);
-        canvas.draw_text(sub.x + 4, tile.y + 8, tag, *color);
+        canvas.draw_text(sub.x + sub.w.saturating_sub(10), sub.y + 4, tag, *color);
         render_plane_density_into(
             canvas,
             sub,
@@ -2848,9 +2947,16 @@ fn draw_waveform_panel(
     canvas.fill_rect(tile, PANEL_BG);
     canvas.stroke_rect(tile, BORDER_COLOR);
     canvas.draw_text(tile.x + 12, tile.y + 8, "LUMA WAVEFORM", LABEL_COLOR);
-    canvas.draw_text(tile.x + 8, tile.y + 22, "100", LABEL_COLOR);
-    canvas.draw_text(tile.x + 14, tile.y + tile.h / 2, "50", LABEL_COLOR);
-    canvas.draw_text(tile.x + 20, tile.y + tile.h - 18, "0", LABEL_COLOR);
+    if let Some(transfer @ (16 | 18)) = frame.transfer {
+        canvas.draw_text(tile.x + 12, tile.y + 22, &format!("{:.0}", super::display_nits(1.0, transfer)), LABEL_COLOR);
+        canvas.draw_text(tile.x + 12, tile.y + tile.h / 2, &format!("{:.0}", super::display_nits(0.5, transfer)), LABEL_COLOR);
+        canvas.draw_text(tile.x + 20, tile.y + tile.h - 18, "0", LABEL_COLOR);
+        canvas.draw_text(tile.x + tile.w.saturating_sub(42), tile.y + 8, "NITS", LABEL_COLOR);
+    } else {
+        canvas.draw_text(tile.x + 8, tile.y + 22, "100", LABEL_COLOR);
+        canvas.draw_text(tile.x + 14, tile.y + tile.h / 2, "50", LABEL_COLOR);
+        canvas.draw_text(tile.x + 20, tile.y + tile.h - 18, "0", LABEL_COLOR);
+    }
 
     let plot = ScopeRect {
         x: tile.x + 34,
@@ -2921,7 +3027,7 @@ fn draw_vectorscope_panel(
         }
     }
 
-    // Standard BT.709 primary & secondary target reticles.
+    // Targets follow the same matrix coefficients used by the measured cells.
     for (sample, label, tint) in [
         ([PEAK, 0, 0], "R", [220, 82, 82]),
         ([PEAK, PEAK, 0], "Y", [215, 205, 80]),
@@ -2930,7 +3036,7 @@ fn draw_vectorscope_panel(
         ([0, 0, PEAK], "B", [92, 145, 240]),
         ([PEAK, 0, PEAK], "M", [215, 96, 215]),
     ] {
-        let [cb, cr] = difference_signals(sample);
+        let [cb, cr] = difference_signals_with_weights(sample, frame.weights());
         let nx = ((cb + CHROMA_EDGE) / (2.0 * CHROMA_EDGE)).clamp(0.0, 1.0);
         let ny = (1.0 - (cr + CHROMA_EDGE) / (2.0 * CHROMA_EDGE)).clamp(0.0, 1.0);
         let tx = plot.x + (nx * (side - 1) as f64).round() as usize;
@@ -2981,7 +3087,7 @@ fn draw_vectorscope_panel(
     // Also plot exact per-sample chroma coordinates for crisp phosphor localization.
     for sy in 0..frame.height {
         for sx in 0..frame.width {
-            let [cb, cr] = difference_signals(frame.sample(sx, sy));
+            let [cb, cr] = difference_signals_with_weights(frame.sample(sx, sy), frame.weights());
             let nx = ((cb + CHROMA_EDGE) / (2.0 * CHROMA_EDGE)).clamp(0.0, 1.0);
             let ny = (1.0 - (cr + CHROMA_EDGE) / (2.0 * CHROMA_EDGE)).clamp(0.0, 1.0);
             let px = (nx * (side - 1) as f64).round() as usize;

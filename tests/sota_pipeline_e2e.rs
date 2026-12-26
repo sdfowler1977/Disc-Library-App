@@ -3528,6 +3528,9 @@ mod mp4_mux;
 #[cfg(windows)]
 #[path = "../src/replay_buffer.rs"]
 mod replay_buffer;
+#[cfg(windows)]
+#[path = "../src/streaming_backend.rs"]
+mod streaming_backend;
 // The planner's full tree reaches the queue, playback and provider stack,
 // which this standalone harness does not carry. The weights lookup the
 // quality module needs is copied verbatim from the source file.
@@ -3583,6 +3586,23 @@ mod queue {
     pub fn home() -> std::path::PathBuf {
         std::env::temp_dir().join("disc-library-sota-e2e-capture-data")
     }
+
+    #[cfg(windows)]
+    pub struct Config {
+        pub device: String,
+    }
+
+    #[cfg(windows)]
+    impl Config {
+        pub fn load() -> Self {
+            let device = std::fs::read_to_string(home().join("settings"))
+                .ok()
+                .and_then(|text| text.lines().nth(12).map(str::to_owned))
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "cpu".to_owned());
+            Self { device }
+        }
+    }
 }
 
 pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
@@ -3630,6 +3650,21 @@ mod legacy_footage;
 mod footage;
 
 mod engine_cli {
+    #[cfg(windows)]
+    pub fn settings_command(args: &[String]) -> Result<String, String> {
+        use disc_library::settings_registry::{cli_dispatch, view_to_json, CliOutcome};
+        let mut registry = runtime_settings()?;
+        match cli_dispatch(args, &mut registry) {
+            CliOutcome::Set(row) => {
+                registry.set_user(row.key, row.value.clone()).map_err(|e| e.to_string())?;
+                save_studio_settings(&registry)?;
+                Ok(view_to_json(&row).to_string())
+            }
+            CliOutcome::Failed(error) => Err(error),
+            _ => Err("Expected a settings update".to_owned()),
+        }
+    }
+
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {
         let path = crate::queue::home().join("studio.json");
         if path.is_file() {

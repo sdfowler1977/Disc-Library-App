@@ -263,10 +263,7 @@ fn empty_pipeline_leaves_the_picture_alone() {
 
     // A solid picture is a picture too, and the empty pipeline leaves a
     // picture that carries one value in every sample alone as well.
-    let mut solid = Frame::new(16, 8).expect("a picture");
-    for plane in [&mut solid.red, &mut solid.green, &mut solid.blue] {
-        plane.iter_mut().for_each(|sample| *sample = 0x8000);
-    }
+    let solid = Frame::solid(16, 8, 0x8000).expect("a picture");
     let graded = GradingPipeline::neutral()
         .apply(&solid, 4)
         .expect("the pipeline runs");
@@ -2039,12 +2036,60 @@ fn huge_histogram_bins_and_vectorscope_cells_are_refused_cleanly_and_budget_is_e
     let mut ledger = memory_budget::ResidencyLedger::new(policy);
     color_scopes::charge_ledger(&mut ledger, "color_scopes:fit", 512)
         .expect("512 bytes fits under 1024-byte ceiling");
+    ledger.pin("color_scopes:fit");
+    assert!(color_scopes::charge_ledger(&mut ledger, "concurrent", 513).is_err());
+    assert_eq!(ledger.resident_system(), 512);
+    assert!(ledger.unload("color_scopes:fit"));
+    color_scopes::charge_ledger(&mut ledger, "concurrent", 513).unwrap();
     let refusal = color_scopes::charge_ledger(&mut ledger, "color_scopes:over", 4096)
         .expect_err("4096 bytes must be refused by 1024-byte ceiling");
     assert!(
         refusal.contains("4096") && refusal.contains("1024"),
         "budget refusal must report needed and allowed bytes: {refusal}"
     );
+}
+
+#[test]
+fn cancellation_and_competing_publishers_leave_only_whole_files() {
+    let dir = ScratchDir::new("publication");
+    let source = dir.path().join("bars.ppm");
+    let output = dir.path().join("grade.ppm");
+    let report = dir.path().join("grade.json");
+    write_plain_picture(&source, &test_picture());
+    let request = json!({"action":"grade", "source":source, "output":output, "report":report});
+    let staged = || std::fs::read_dir(dir.path()).unwrap()
+        .flatten().filter(|f| f.path().extension().is_some_and(|e| e == "part")).count();
+
+    // Cancel after writing both files, just before committing the primary.
+    let result = color_scopes::grade_with_cancel(&request, &|| staged() == 2);
+    assert!(result.unwrap_err().contains("cancelled"));
+    assert!(!output.exists() && !report.exists());
+    assert_eq!(staged(), 0);
+
+    let result = color_scopes::grade_with_cancel(&request, &|| {
+        if staged() == 2 {
+            std::fs::write(&output, b"prior output").unwrap();
+        }
+        false
+    });
+    assert!(result.is_err());
+    assert_eq!(std::fs::read(&output).unwrap(), b"prior output");
+    assert!(!report.exists());
+    assert_eq!(staged(), 0);
+
+    let retry = dir.path().join("retry.ppm");
+    let mut request = request;
+    request["output"] = json!(retry);
+    let result = color_scopes::grade_with_cancel(&request, &|| {
+        if staged() == 2 {
+            std::fs::write(&report, b"prior report").unwrap();
+        }
+        false
+    }).unwrap();
+    assert!(result["report_error"].is_string());
+    assert_eq!(std::fs::read(&retry).unwrap(), std::fs::read(&source).unwrap());
+    assert_eq!(std::fs::read(&report).unwrap(), b"prior report");
+    assert_eq!(staged(), 0);
 }
 
 #[test]

@@ -289,8 +289,7 @@ fn expected_trace(samples: &[u16], column: usize) -> Value {
 /// The vectorscope measurements a set of pixels produces.
 fn expected_vectorscope(pixels: &[(u8, u8, u8)]) -> Value {
     let unit = |channel: u8| (channel as u16 * 257) as f64 / 65535.0;
-    let mut red_total = 0.0f64;
-    let mut blue_total = 0.0f64;
+    let mut sums = [0u64; 3];
     let mut peak = 0.0f64;
     let mut outside = 0usize;
     for (red, green, blue) in pixels {
@@ -299,16 +298,20 @@ fn expected_vectorscope(pixels: &[(u8, u8, u8)]) -> Value {
             + LUMA_WEIGHTS[2] * unit(*blue);
         let red_difference = (unit(*red) - luma) / RED_DIFFERENCE_SCALE;
         let blue_difference = (unit(*blue) - luma) / BLUE_DIFFERENCE_SCALE;
-        red_total += red_difference;
-        blue_total += blue_difference;
+        sums[0] += u64::from(*red);
+        sums[1] += u64::from(*green);
+        sums[2] += u64::from(*blue);
         peak = peak.max((red_difference * red_difference + blue_difference * blue_difference).sqrt());
         if red_difference.abs() > CHROMA_EDGE || blue_difference.abs() > CHROMA_EDGE {
             outside += 1;
         }
     }
     let count = pixels.len();
-    let red_mean = red_total / count as f64;
-    let blue_mean = blue_total / count as f64;
+    // Compute the mean colour directly from exact source-byte totals.
+    let [r, g, b] = sums.map(|n| n as f64 / (255 * count) as f64);
+    let y = r * LUMA_WEIGHTS[0] + g * LUMA_WEIGHTS[1] + b * LUMA_WEIGHTS[2];
+    let red_mean = (r - y) / RED_DIFFERENCE_SCALE;
+    let blue_mean = (b - y) / BLUE_DIFFERENCE_SCALE;
     json!({
         "count": count,
         "hue": (blue_mean.atan2(red_mean).to_degrees() + 360.0).rem_euclid(360.0),
@@ -750,7 +753,7 @@ fn an_exported_table_bakes_the_grading_and_round_trips() {
     assert_eq!(size, 3);
     // The probe carries every sample of the grid at the place the grid holds
     // it, and the identity grading leaves each one where it sat.
-    let place = |index: usize| (65535usize * index / 2) as f64 / 65535.0;
+    let place = |index: usize| index as f64 / 2.0;
     for (index, sample) in samples.iter().enumerate() {
         let red = index % 3;
         let green = (index / 3) % 3;

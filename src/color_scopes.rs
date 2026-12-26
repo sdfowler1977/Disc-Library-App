@@ -69,14 +69,23 @@ pub struct VideoSourceFrame {
 }
 
 /// Pure-Rust in-process video decoder callback registered by the binary crate.
-pub type VideoDecoderFn = fn(&Path, VideoSelection) -> R<VideoSourceFrame>;
+pub type VideoDecoderFn = fn(&Path, VideoSelection, bool) -> R<VideoSourceFrame>;
+
+type MovieWriter = fn(
+    &Path,
+    &mut std::fs::File,
+    bool,
+    &dyn Fn() -> bool,
+    &mut dyn FnMut(Frame) -> R<Vec<u8>>,
+) -> R<usize>;
+pub(crate) static MOVIE_WRITER: OnceLock<MovieWriter> = OnceLock::new();
 
 pub(crate) static VIDEO_DECODER: OnceLock<VideoDecoderFn> = OnceLock::new();
 
 /// The result of an operation that can fail.
 pub type R<T> = Result<T, String>;
 
-struct BudgetLease(String);
+pub(crate) struct BudgetLease(String);
 
 impl Drop for BudgetLease {
     fn drop(&mut self) {
@@ -94,15 +103,18 @@ pub(crate) fn charge_ledger(
     if bytes == 0 {
         return Ok(());
     }
-    ledger.load(lease_name, bytes, 0).map(|_| ()).map_err(|failure| {
-        format!(
-            "Colour scopes needs {} bytes of resident memory and the memory budget allows {}",
-            failure.system_bytes, failure.ceiling
-        )
-    })
+    ledger
+        .load(lease_name, bytes, 0)
+        .map(|_| ())
+        .map_err(|failure| {
+            format!(
+                "Colour scopes needs {} bytes of resident memory and the memory budget allows {}",
+                failure.system_bytes, failure.ceiling
+            )
+        })
 }
 
-fn reserve_budget(bytes: u64) -> R<BudgetLease> {
+pub(crate) fn reserve_budget(bytes: u64) -> R<BudgetLease> {
     if bytes == 0 {
         return Ok(BudgetLease(String::new()));
     }
@@ -116,6 +128,7 @@ fn reserve_budget(bytes: u64) -> R<BudgetLease> {
             .unwrap_or_else(|e| e.into_inner());
         ledger.refresh_host_capacity(fresh);
         charge_ledger(&mut ledger, &name, bytes)?;
+        ledger.pin(&name);
     }
     Ok(BudgetLease(name))
 }
@@ -139,7 +152,7 @@ fn frame_bytes_for(samples: usize) -> R<u64> {
 fn frame_resident_bytes(frame: &Frame) -> u64 {
     (frame.red.len() as u64)
         .saturating_mul(std::mem::size_of::<u16>() as u64)
-        .saturating_mul(3)
+        .saturating_mul(if frame.alpha.is_some() { 4 } else { 3 })
 }
 
 /// The largest value a sample of the internal plane carries.
@@ -229,12 +242,12 @@ fn sample_of(value: f64) -> u16 {
 
 /// The number of workers to use for a job of the given size.
 fn worker_count(asked: usize) -> usize {
-    if asked > 0 {
-        return asked;
+    let available = crate::memory_budget::host_cpu_cores();
+    if asked == 0 {
+        available
+    } else {
+        asked.min(available)
     }
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
 }
 
 /// Cuts a plane of rows into bands of whole rows, at most one per worker.
@@ -243,11 +256,11 @@ fn worker_count(asked: usize) -> usize {
 /// never depends on which worker was free.
 fn row_bands(height: usize, workers: usize) -> Vec<(usize, usize)> {
     let workers = worker_count(workers).min(height.max(1));
-    let band = (height + workers - 1) / workers;
+    let band = height.div_ceil(workers);
     let mut bands: Vec<(usize, usize)> = Vec::new();
     let mut start = 0usize;
     while start < height {
-        let end = (start + band).min(height);
+        let end = start.saturating_add(band).min(height);
         bands.push((start, end));
         start = end;
     }
@@ -275,6 +288,11 @@ pub struct Frame {
     pub green: Vec<u16>,
     /// The blue samples, row by row, left to right.
     pub blue: Vec<u16>,
+    pub depth: u8,
+    pub alpha: Option<Vec<u16>>,
+    pub primaries: Option<u16>,
+    pub transfer: Option<u16>,
+    pub matrix: Option<u16>,
 }
 
 impl Frame {
@@ -293,7 +311,75 @@ impl Frame {
             red: try_zeroed_vec(samples, 0u16, "the red plane")?,
             green: try_zeroed_vec(samples, 0u16, "the green plane")?,
             blue: try_zeroed_vec(samples, 0u16, "the blue plane")?,
+            depth: 16,
+            alpha: None,
+            primaries: None,
+            transfer: None,
+            matrix: None,
         })
+    }
+
+    pub fn solid(width: usize, height: usize, value: u16) -> R<Frame> {
+        let mut frame = Self::new(width, height)?;
+        for plane in [&mut frame.red, &mut frame.green, &mut frame.blue] {
+            plane.fill(value);
+        }
+        Ok(frame)
+    }
+
+    fn weights(&self) -> [f64; 3] {
+        match self
+            .matrix
+            .filter(|&code| code != 0 && code != 2)
+            .or(self.primaries)
+        {
+            Some(9 | 10) => [0.2627, 0.6780, 0.0593],
+            Some(5 | 6) => [0.299, 0.587, 0.114],
+            Some(7) => [0.212, 0.701, 0.087],
+            Some(4) => [0.30, 0.59, 0.11],
+            _ => LUMA_WEIGHTS,
+        }
+    }
+
+    /// Convert the display copy to SDR. The grade and file writer always
+    /// receive the original coded signal, including super-white HDR detail.
+    pub(crate) fn display_rgb(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let Some(transfer @ (16 | 18)) = self.transfer else {
+            return self.to_eight_bit();
+        };
+        let mut rgb = (
+            Vec::with_capacity(self.red.len()),
+            Vec::with_capacity(self.red.len()),
+            Vec::with_capacity(self.red.len()),
+        );
+        for i in 0..self.red.len() {
+            let [r, g, b] =
+                [self.red[i], self.green[i], self.blue[i]].map(|v| display_nits(unit(v), transfer));
+            let display = if self.primaries == Some(9) {
+                [
+                    1.66049 * r - 0.58764 * g - 0.07285 * b,
+                    -0.12455 * r + 1.1329 * g - 0.00835 * b,
+                    -0.01815 * r - 0.10058 * g + 1.11873 * b,
+                ]
+            } else {
+                [r, g, b]
+            };
+            // Common gain preserves hue through the highlight roll-off.
+            let gain = 1.0 / (100.0 + display.into_iter().fold(0.0, f64::max));
+            let [r, g, b] = display.map(|v| {
+                let linear = (v * gain).clamp(0.0, 1.0);
+                let encoded = if linear <= 0.0031308 {
+                    12.92 * linear
+                } else {
+                    1.055 * linear.powf(1.0 / 2.4) - 0.055
+                };
+                (255.0 * encoded).round() as u8
+            });
+            rgb.0.push(r);
+            rgb.1.push(g);
+            rgb.2.push(b);
+        }
+        rgb
     }
 
     /// A picture lifted from three eight bit planes.
@@ -328,8 +414,9 @@ impl Frame {
         let _lease = reserve_budget(frame_bytes_for(need)?)?;
         let lift_plane = |plane: &[u8], what: &str| -> R<Vec<u16>> {
             let mut out = Vec::new();
-            out.try_reserve_exact(need)
-                .map_err(|error| format!("Could not allocate {need} entries for {what}: {error}"))?;
+            out.try_reserve_exact(need).map_err(|error| {
+                format!("Could not allocate {need} entries for {what}: {error}")
+            })?;
             out.extend(plane.iter().map(|s| *s as u16 * EIGHT_BIT_SCALE));
             Ok(out)
         };
@@ -339,6 +426,11 @@ impl Frame {
             red: lift_plane(red, "the red plane")?,
             green: lift_plane(green, "the green plane")?,
             blue: lift_plane(blue, "the blue plane")?,
+            depth: 8,
+            alpha: None,
+            primaries: None,
+            transfer: None,
+            matrix: None,
         })
     }
 
@@ -361,11 +453,12 @@ impl Frame {
     /// The luma is the weighted sum of the three channels the standard
     /// publishes for the range, carried onto the sixteen bit grid once.
     pub fn luma(&self) -> Vec<u16> {
+        let weights = self.weights();
         let mut out = Vec::with_capacity(self.red.len());
         for index in 0..self.red.len() {
-            let value = LUMA_WEIGHTS[0] * unit(self.red[index])
-                + LUMA_WEIGHTS[1] * unit(self.green[index])
-                + LUMA_WEIGHTS[2] * unit(self.blue[index]);
+            let value = weights[0] * unit(self.red[index])
+                + weights[1] * unit(self.green[index])
+                + weights[2] * unit(self.blue[index]);
             out.push(sample_of(value));
         }
         out
@@ -391,6 +484,28 @@ impl Frame {
     }
 }
 
+/// PQ absolute display luminance, or HLG on a 1000 cd/m² reference display.
+fn display_nits(signal: f64, transfer: u16) -> f64 {
+    let e = signal.clamp(0.0, 1.0);
+    match transfer {
+        16 => {
+            let p = e.powf(32.0 / 2523.0);
+            10000.0
+                * ((p - 3424.0 / 4096.0).max(0.0) / (2413.0 / 128.0 - 2392.0 / 128.0 * p))
+                    .powf(16384.0 / 2610.0)
+        }
+        18 => {
+            let linear = if e <= 0.5 {
+                e * e / 3.0
+            } else {
+                (((e - 0.55991073) / 0.17883277).exp() + 0.28466892) / 12.0
+            };
+            1000.0 * linear.powf(1.2)
+        }
+        _ => 100.0 * e.powf(2.4),
+    }
+}
+
 /// The value that carries the largest sixteen bit sample onto the largest
 /// eight bit sample.
 fn unit_of_eight() -> f64 {
@@ -413,38 +528,35 @@ fn transform(
     let mut red = Vec::with_capacity(width * height);
     let mut green = Vec::with_capacity(width * height);
     let mut blue = Vec::with_capacity(width * height);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for (row_start, row_end) in row_bands(height, workers) {
-            handles.push(scope.spawn(move || {
-                let mut red = Vec::with_capacity((row_end - row_start) * width);
-                let mut green = Vec::with_capacity((row_end - row_start) * width);
-                let mut blue = Vec::with_capacity((row_end - row_start) * width);
-                for y in row_start..row_end {
-                    for x in 0..width {
-                        let sample = work(x, y, frame.sample(x, y));
-                        red.push(sample[0]);
-                        green.push(sample[1]);
-                        blue.push(sample[2]);
-                    }
-                }
-                (red, green, blue)
-            }));
+    for (band_red, band_green, band_blue) in measure_bands(height, workers, |row_start, row_end| {
+        let mut red = Vec::with_capacity((row_end - row_start) * width);
+        let mut green = Vec::with_capacity((row_end - row_start) * width);
+        let mut blue = Vec::with_capacity((row_end - row_start) * width);
+        for y in row_start..row_end {
+            for x in 0..width {
+                let sample = work(x, y, frame.sample(x, y));
+                red.push(sample[0]);
+                green.push(sample[1]);
+                blue.push(sample[2]);
+            }
         }
-        for handle in handles {
-            let (band_red, band_green, band_blue) =
-                handle.join().expect("A grading worker finished");
-            red.extend(band_red);
-            green.extend(band_green);
-            blue.extend(band_blue);
-        }
-    });
+        (red, green, blue)
+    }) {
+        red.extend(band_red);
+        green.extend(band_green);
+        blue.extend(band_blue);
+    }
     Frame {
         width,
         height,
         red,
         green,
         blue,
+        depth: frame.depth,
+        alpha: frame.alpha.clone(),
+        primaries: frame.primaries,
+        transfer: frame.transfer,
+        matrix: frame.matrix,
     }
 }
 
@@ -877,6 +989,7 @@ impl ToneMaps {
     /// transformed on its own worker; `workers` of zero asks for the
     /// machine's core count.
     pub fn apply(&self, frame: &Frame, workers: usize) -> R<Frame> {
+        let weights = frame.weights();
         let luma = &self.luma;
         let red = &self.red;
         let green = &self.green;
@@ -885,7 +998,7 @@ impl ToneMaps {
             let r = unit(sample[0]);
             let g = unit(sample[1]);
             let b = unit(sample[2]);
-            let y = LUMA_WEIGHTS[0] * r + LUMA_WEIGHTS[1] * g + LUMA_WEIGHTS[2] * b;
+            let y = weights[0] * r + weights[1] * g + weights[2] * b;
             let (r, g, b) = if y > 0.0 {
                 let scale = luma.map(y) / y;
                 (r * scale, g * scale, b * scale)
@@ -1329,9 +1442,7 @@ impl CubeLut {
             }
             let first = trimmed.as_bytes()[0];
             if first.is_ascii_alphabetic() {
-                let split = trimmed
-                    .find(char::is_whitespace)
-                    .unwrap_or(trimmed.len());
+                let split = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
                 let (keyword, rest) = trimmed.split_at(split);
                 let rest = rest.trim();
                 match keyword {
@@ -1384,6 +1495,9 @@ impl CubeLut {
                             values.len()
                         ));
                     }
+                    samples
+                        .try_reserve(1)
+                        .map_err(|e| format!("Cube allocation failed: {e}"))?;
                     samples.push([values[0], values[1], values[2]]);
                 }
                 Block::OneDimensional => {
@@ -1394,6 +1508,9 @@ impl CubeLut {
                             values.len()
                         ));
                     }
+                    curves
+                        .try_reserve(1)
+                        .map_err(|e| format!("Curve allocation failed: {e}"))?;
                     curves.push([values[0], values[1], values[2]]);
                 }
             }
@@ -1401,12 +1518,22 @@ impl CubeLut {
 
         let size = match size {
             Some(size) => size,
+            None if curve_size.is_some() => {
+                // A standalone shaper has an implicit identity lattice. This
+                // also preserves domain mapping for non-unit input ranges.
+                samples = (0..8)
+                    .map(|i| [(i & 1) as f64, ((i >> 1) & 1) as f64, ((i >> 2) & 1) as f64])
+                    .collect();
+                2
+            }
             None => return Err("The cube table carries no three dimensional size".into()),
         };
         let need = size
             .checked_mul(size)
             .and_then(|s| s.checked_mul(size))
-            .ok_or_else(|| format!("The cube table carries a grid of size {size} along one edge"))?;
+            .ok_or_else(|| {
+                format!("The cube table carries a grid of size {size} along one edge")
+            })?;
         if samples.len() != need {
             return Err(format!(
                 "The cube table carries {} grid samples and a grid of size {size} along one \
@@ -1898,46 +2025,50 @@ pub fn measure_vectorscope(frame: &Frame, cells: usize, workers: usize) -> R<Vec
         .ok_or_else(|| format!("A vectorscope grid of {cells} cells along one edge overflows"))?;
     let _lease = reserve_budget(grid_bytes)?;
     let width = frame.width;
-    let bands = measure_bands(frame.height, workers, |row_start, row_end| -> R<BandChroma> {
-        let mut counts = try_zeroed_vec(grid_len, 0u64, "the vectorscope grid")?;
-        let mut blue_total = 0.0f64;
-        let mut red_total = 0.0f64;
-        let mut peak = 0.0f64;
-        let mut outside = 0usize;
-        let mut count = 0usize;
-        for y in row_start..row_end {
-            for x in 0..width {
-                let [blue_difference, red_difference] = difference_signals(frame.sample(x, y));
-                let blue_cell = cell_of(blue_difference, cells);
-                let red_cell = cell_of(red_difference, cells);
-                counts[blue_cell * cells + red_cell] += 1;
-                blue_total += blue_difference;
-                red_total += red_difference;
-                let magnitude = (blue_difference * blue_difference
-                    + red_difference * red_difference)
-                    .sqrt();
-                if magnitude > peak {
-                    peak = magnitude;
+    let bands = measure_bands(
+        frame.height,
+        workers,
+        |row_start, row_end| -> R<BandChroma> {
+            let mut counts = try_zeroed_vec(grid_len, 0u64, "the vectorscope grid")?;
+            let mut totals = [0u128; 3];
+            let mut peak = 0.0f64;
+            let mut outside = 0usize;
+            let mut count = 0usize;
+            for y in row_start..row_end {
+                for x in 0..width {
+                    let sample = frame.sample(x, y);
+                    let [blue_difference, red_difference] =
+                        difference_signals_with_weights(sample, frame.weights());
+                    let blue_cell = cell_of(blue_difference, cells);
+                    let red_cell = cell_of(red_difference, cells);
+                    counts[blue_cell * cells + red_cell] += 1;
+                    for i in 0..3 {
+                        totals[i] += u128::from(sample[i]);
+                    }
+                    let magnitude = (blue_difference * blue_difference
+                        + red_difference * red_difference)
+                        .sqrt();
+                    if magnitude > peak {
+                        peak = magnitude;
+                    }
+                    if blue_difference.abs() > CHROMA_EDGE || red_difference.abs() > CHROMA_EDGE {
+                        outside += 1;
+                    }
+                    count += 1;
                 }
-                if blue_difference.abs() > CHROMA_EDGE || red_difference.abs() > CHROMA_EDGE {
-                    outside += 1;
-                }
-                count += 1;
             }
-        }
-        Ok(BandChroma {
-            counts,
-            blue_total,
-            red_total,
-            peak,
-            outside,
-            count,
-        })
-    });
+            Ok(BandChroma {
+                counts,
+                totals,
+                peak,
+                outside,
+                count,
+            })
+        },
+    );
 
     let mut counts = try_zeroed_vec(grid_len, 0u64, "the vectorscope grid")?;
-    let mut blue_total = 0.0f64;
-    let mut red_total = 0.0f64;
+    let mut totals = [0u128; 3];
     let mut peak = 0.0f64;
     let mut outside = 0usize;
     let mut count = 0usize;
@@ -1946,8 +2077,9 @@ pub fn measure_vectorscope(frame: &Frame, cells: usize, workers: usize) -> R<Vec
         for (index, held) in band.counts.iter().enumerate() {
             counts[index] += held;
         }
-        blue_total += band.blue_total;
-        red_total += band.red_total;
+        for i in 0..3 {
+            totals[i] += band.totals[i];
+        }
         if band.peak > peak {
             peak = band.peak;
         }
@@ -1955,8 +2087,16 @@ pub fn measure_vectorscope(frame: &Frame, cells: usize, workers: usize) -> R<Vec
         count += band.count;
     }
 
-    let blue_mean = if count > 0 { blue_total / count as f64 } else { 0.0 };
-    let red_mean = if count > 0 { red_total / count as f64 } else { 0.0 };
+    // Sum exact code values first. A neutral mean has no hue and is
+    // represented by zero, independent of floating-point reduction order.
+    let [blue_mean, red_mean] = if totals[0] == totals[1] && totals[1] == totals[2] {
+        [0.0f64; 2]
+    } else {
+        let [r, g, b] = totals.map(|v| v as f64 / (count as f64 * PEAK as f64));
+        let [kr, kg, kb] = frame.weights();
+        let y = kr * r + kg * g + kb * b;
+        [(b - y) / (2.0 * (1.0 - kb)), (r - y) / (2.0 * (1.0 - kr))]
+    };
     let hue = (blue_mean.atan2(red_mean).to_degrees() + 360.0).rem_euclid(360.0);
     let chroma = (blue_mean * blue_mean + red_mean * red_mean).sqrt();
     Ok(Vectorscope {
@@ -1995,13 +2135,14 @@ pub fn measure_histogram(frame: &Frame, bins: usize, workers: usize) -> R<Histog
         .and_then(|b| b.checked_add(luma_bytes))
         .ok_or_else(|| format!("A histogram of {bins} bins overflows memory accounting"))?;
     let _lease = reserve_budget(working_bytes)?;
+    let weights = frame.weights();
     let mut luma = Vec::new();
     luma.try_reserve_exact(frame.red.len())
         .map_err(|error| format!("Could not allocate luma plane: {error}"))?;
     for index in 0..frame.red.len() {
-        let value = LUMA_WEIGHTS[0] * unit(frame.red[index])
-            + LUMA_WEIGHTS[1] * unit(frame.green[index])
-            + LUMA_WEIGHTS[2] * unit(frame.blue[index]);
+        let value = weights[0] * unit(frame.red[index])
+            + weights[1] * unit(frame.green[index])
+            + weights[2] * unit(frame.blue[index]);
         luma.push(sample_of(value));
     }
     Ok(Histogram {
@@ -2017,10 +2158,7 @@ pub fn measure_histogram(frame: &Frame, bins: usize, workers: usize) -> R<Histog
 struct BandChroma {
     /// The number of samples held by every cell of the grid.
     counts: Vec<u64>,
-    /// The total of the blue difference signal over the band.
-    blue_total: f64,
-    /// The total of the red difference signal over the band.
-    red_total: f64,
+    totals: [u128; 3],
     /// The largest chroma any sample of the band carries.
     peak: f64,
     /// How many samples of the band sit outside the square.
@@ -2036,13 +2174,17 @@ struct BandChroma {
 /// to one half. The two signals together are the chroma of the sample: how
 /// far it sits from grey and in which direction.
 fn difference_signals(sample: [u16; 3]) -> [f64; 2] {
+    difference_signals_with_weights(sample, LUMA_WEIGHTS)
+}
+
+fn difference_signals_with_weights(sample: [u16; 3], weights: [f64; 3]) -> [f64; 2] {
     let red = unit(sample[0]);
     let green = unit(sample[1]);
     let blue = unit(sample[2]);
-    let luma = LUMA_WEIGHTS[0] * red + LUMA_WEIGHTS[1] * green + LUMA_WEIGHTS[2] * blue;
+    let luma = weights[0] * red + weights[1] * green + weights[2] * blue;
     [
-        (blue - luma) / BLUE_DIFFERENCE_SCALE,
-        (red - luma) / RED_DIFFERENCE_SCALE,
+        (blue - luma) / (2.0 * (1.0 - weights[2])),
+        (red - luma) / (2.0 * (1.0 - weights[0])),
     ]
 }
 
@@ -2231,6 +2373,12 @@ fn statistics_of(counts: &[u64]) -> ScopeStatistics {
     }
 }
 
+// Peak participants in any one band pass on the calling thread's request.
+// Only successfully launched workers count, including the caller's own band.
+thread_local! {
+    static USED_WORKERS: std::cell::Cell<usize> = const { std::cell::Cell::new(1) };
+}
+
 /// Runs one measurement over every band of a picture and joins the results
 /// in the order of the bands.
 fn measure_bands<T>(
@@ -2241,18 +2389,50 @@ fn measure_bands<T>(
 where
     T: Send,
 {
+    // Share worker capacity across simultaneous requests. When the OS
+    // cannot start another thread, run that exact band in the caller.
+    static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    use std::sync::atomic::Ordering::Relaxed;
+    struct Permit;
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, Relaxed);
+        }
+    }
     let work = &work;
-    let mut out = Vec::new();
+    let limit = crate::memory_budget::host_cpu_cores().saturating_sub(1);
+    let bands = row_bands(height, workers);
     std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for (row_start, row_end) in row_bands(height, workers) {
-            handles.push(scope.spawn(move || work(row_start, row_end)));
+        let mut pending = Vec::with_capacity(bands.len());
+        for (i, &(start, end)) in bands.iter().enumerate() {
+            if i + 1 < bands.len()
+                && ACTIVE
+                    .fetch_update(Relaxed, Relaxed, |n| (n < limit).then_some(n + 1))
+                    .is_ok()
+            {
+                let permit = Permit;
+                if let Ok(handle) = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    let _permit = permit;
+                    work(start, end)
+                }) {
+                    pending.push(Ok(handle));
+                    continue;
+                }
+            }
+            pending.push(Err(work(start, end)));
         }
-        for handle in handles {
-            out.push(handle.join().expect("A measurement worker finished"));
-        }
-    });
-    out
+        let participants = 1 + pending.iter().filter(|band| band.is_ok()).count();
+        USED_WORKERS.set(USED_WORKERS.get().max(participants));
+        pending
+            .into_iter()
+            .map(|band| match band {
+                Ok(handle) => handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+                Err(done) => done,
+            })
+            .collect()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2345,7 +2525,9 @@ const HISTOGRAM_BINS: usize = 256;
 const EXPORTED_TABLE_EDGE: usize = 33;
 
 /// Every field a request may carry across all actions.
-const FIELDS: [&str; 26] = [
+const FIELDS: [&str; 28] = [
+    "alpha",
+    "output_depth",
     "action",
     "source",
     "output",
@@ -2390,7 +2572,9 @@ const MEASURE_FIELDS: [&str; 11] = [
 ];
 
 /// Exact fields accepted by the `grade` action.
-const GRADE_FIELDS: [&str; 22] = [
+const GRADE_FIELDS: [&str; 24] = [
+    "alpha",
+    "output_depth",
     "action",
     "source",
     "output",
@@ -2437,7 +2621,9 @@ const EXPORT_LUT_FIELDS: [&str; 17] = [
 ];
 
 /// Exact fields allowed as saved defaults in `studio.json`.
-const DEFAULT_FIELDS: [&str; 18] = [
+const DEFAULT_FIELDS: [&str; 20] = [
+    "alpha",
+    "output_depth",
     "scopes",
     "vectorscope_cells",
     "histogram_bins",
@@ -2527,15 +2713,11 @@ pub fn validate_request(input: &Value) -> R<String> {
     };
 
     let allowed = allowed_fields_for_action(&action)?;
-    refuse_unknown_keys(
-        map,
-        allowed,
-        "The request",
-        &format!("action {action}"),
-    )?;
+    refuse_unknown_keys(map, allowed, "The request", &format!("action {action}"))?;
 
     let _ = validate_workers(input)?;
     let _ = report_output_path_of(input)?;
+    delivery_options(input)?;
 
     match action.as_str() {
         "measure" => {
@@ -2549,7 +2731,7 @@ pub fn validate_request(input: &Value) -> R<String> {
         "grade" => {
             let _ = path_of(input, "source")?;
             if let Some(output) = write_path_of(input, "output")? {
-                validate_picture_output_path(&output)?;
+                validate_grade_destination(input, &output)?;
             }
             let _ = validate_video_selection(input)?;
             let _ = path_of(input, "lut")?;
@@ -2591,6 +2773,7 @@ pub fn validate_defaults(input: &Value) -> R<()> {
     )?;
 
     let _ = validate_workers(input)?;
+    delivery_options(input)?;
     if map.contains_key("scopes") {
         let _ = scopes_of(input)?;
     }
@@ -2609,10 +2792,11 @@ pub fn validate_defaults(input: &Value) -> R<()> {
 /// the operation actually did: the picture it measured or wrote, the worker
 /// count it worked at, and the measurements themselves.
 pub fn operation(input: &Value) -> R<Value> {
+    USED_WORKERS.set(1);
     let action = validate_request(input)?;
     let workers = worker_count(validate_workers(input)?);
     match action.as_str() {
-        "grade" => grade(input, workers),
+        "grade" => grade(input, workers, &|| false),
         "export_lut" => export_lut(input, workers),
         _ => measure(input, workers),
     }
@@ -2760,7 +2944,19 @@ fn refuse_existing_destination(path: &Path, key: &str) -> R<()> {
             "The {key} at {} already exists; existing files and symlinks are never overwritten",
             path.display()
         )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            if !parent.is_dir() {
+                return Err(format!(
+                    "The {key} directory {} does not exist or is inaccessible",
+                    parent.display()
+                ));
+            }
+            Ok(())
+        }
         Err(error) => Err(format!(
             "The {key} destination at {} could not be created: {error}",
             path.display()
@@ -2770,6 +2966,31 @@ fn refuse_existing_destination(path: &Path, key: &str) -> R<()> {
 
 /// Refuses parent-directory traversal and enforces `.ppm`, `.png`, `.bmp`,
 /// `.jpg`, or `.jpeg` (case-insensitive) on a graded picture destination path.
+fn validate_grade_destination(input: &Value, path: &Path) -> R<&'static str> {
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
+        && path_of(input, "source")?
+            .as_deref()
+            .and_then(Path::extension)
+            .is_some_and(|e| {
+                ["mov", "mp4", "m4v", "qt"]
+                    .iter()
+                    .any(|ext| e.eq_ignore_ascii_case(ext))
+            })
+    {
+        refuse_parent_traversal(path, "output")?;
+        if validate_video_selection(input)? != VideoSelection::Default {
+            return Err(
+                "A movie grade requires the whole timeline, without a frame or timestamp selector"
+                    .into(),
+            );
+        }
+        return require_named_extensions(path, "output", &["mov"], "graded movies");
+    }
+    validate_picture_output_path(path)
+}
+
 fn validate_picture_output_path(path: &Path) -> R<&'static str> {
     refuse_parent_traversal(path, "output")?;
     require_named_extensions(
@@ -2784,12 +3005,7 @@ fn validate_picture_output_path(path: &Path) -> R<&'static str> {
 /// (case-insensitive) on a rendered scope image destination path.
 fn validate_scope_output_path(path: &Path) -> R<&'static str> {
     refuse_parent_traversal(path, "output")?;
-    require_named_extensions(
-        path,
-        "output",
-        &["png", "ppm"],
-        "rendered scope images",
-    )
+    require_named_extensions(path, "output", &["png", "ppm"], "rendered scope images")
 }
 
 /// Refuses parent-directory traversal and enforces `.cube` (case-insensitive)
@@ -2809,12 +3025,7 @@ fn validate_cube_output_path(path: &Path) -> R<()> {
 /// on a JSON report destination path (R5 anti-spoofing).
 fn validate_report_output_path(path: &Path) -> R<()> {
     refuse_parent_traversal(path, "report")?;
-    let _ = require_named_extensions(
-        path,
-        "report",
-        &["json"],
-        "JSON operation reports",
-    )?;
+    let _ = require_named_extensions(path, "report", &["json"], "JSON operation reports")?;
     Ok(())
 }
 
@@ -2844,7 +3055,9 @@ fn number_of(input: &Value, key: &str) -> R<Option<f64>> {
                 .as_f64()
                 .ok_or_else(|| format!("{key} carries {value}, which is not a finite number"))?;
             if !number.is_finite() {
-                return Err(format!("{key} carries {number}, which is not a finite number"));
+                return Err(format!(
+                    "{key} carries {number}, which is not a finite number"
+                ));
             }
             Ok(Some(number))
         }
@@ -2886,9 +3099,8 @@ fn validate_video_selection(input: &Value) -> R<VideoSelection> {
             ));
         }
     }
-    let provided = usize::from(frame.is_some())
-        + usize::from(ts_ms.is_some())
-        + usize::from(ts_sec.is_some());
+    let provided =
+        usize::from(frame.is_some()) + usize::from(ts_ms.is_some()) + usize::from(ts_sec.is_some());
     if provided > 1 {
         return Err(
             "Provide at most one of frame, timestamp_ms, or timestamp_seconds in a single request"
@@ -2909,7 +3121,7 @@ fn validate_video_selection(input: &Value) -> R<VideoSelection> {
     }
     if let Some(sec) = ts_sec {
         return Ok(VideoSelection::TimestampNs(
-            (sec * 1_000_000_000.0).round() as u64,
+            (sec * 1_000_000_000.0).round() as u64
         ));
     }
     Ok(VideoSelection::Default)
@@ -2917,7 +3129,7 @@ fn validate_video_selection(input: &Value) -> R<VideoSelection> {
 
 fn validate_workers(input: &Value) -> R<usize> {
     let workers = count_of(input, "workers")?.unwrap_or(0);
-    if workers > MAX_WORKERS {
+    if workers > MAX_WORKERS && !crate::memory_budget::shared_config().mode.is_yolo() {
         return Err(format!(
             "workers carries {workers}, which exceeds the maximum of {MAX_WORKERS} workers"
         ));
@@ -3153,7 +3365,12 @@ fn tone_of(input: &Value) -> R<ToneMaps> {
         });
     }
     let mut tone = ToneMaps::neutral();
-    let curves = [&mut tone.luma, &mut tone.red, &mut tone.green, &mut tone.blue];
+    let curves = [
+        &mut tone.luma,
+        &mut tone.red,
+        &mut tone.green,
+        &mut tone.blue,
+    ];
     for (slot, curve) in curves.into_iter().enumerate() {
         if !grouped[slot].is_empty() {
             *curve = ToneCurve::through(std::mem::take(&mut grouped[slot]))?;
@@ -3294,18 +3511,138 @@ fn pipeline_of(input: &Value) -> R<GradingPipeline> {
     Ok(pipeline)
 }
 
-/// The cube table a request asks to be mapped through, when it names one.
-fn table_of(input: &Value) -> R<Option<CubeLut>> {
-    Ok(match path_of(input, "lut")? {
+fn delivery_options(input: &Value) -> R<(bool, Option<u8>)> {
+    let preserve = match input.get("alpha") {
+        None => false,
+        Some(Value::String(mode)) if mode == "black" => false,
+        Some(Value::String(mode)) if mode == "preserve" => true,
+        _ => return Err("alpha must be black or preserve".into()),
+    };
+    let depth = match count_of(input, "output_depth")? {
         None => None,
-        Some(path) => Some(CubeLut::read(&path)?),
-    })
+        Some(bits @ (8 | 16)) => Some(bits as u8),
+        _ => return Err("output_depth must be 8 or 16".into()),
+    };
+    Ok((preserve, depth))
+}
+
+fn signal_info(frame: &Frame) -> Value {
+    json!({"depth":frame.depth, "primaries":frame.primaries, "transfer":frame.transfer,
+        "matrix":frame.matrix,"alpha":frame.alpha.is_some(), "luma_weights": frame.weights()})
+}
+
+struct PictureGrade {
+    pipeline: GradingPipeline,
+    table: Option<CubeLut>,
+    intensity: f64,
+    preserve: bool,
+    depth: Option<u8>,
+    _table_lease: Option<BudgetLease>,
+}
+
+impl PictureGrade {
+    fn new(input: &Value) -> R<Self> {
+        let (preserve, depth) = delivery_options(input)?;
+        let pipeline = validate_grading_controls(input)?;
+        let intensity = validate_lut_intensity(input)?;
+        let (table, lease) = if let Some(path) = path_of(input, "lut")? {
+            use std::io::Read;
+            let file = std::fs::File::open(&path)
+                .map_err(|e| format!("Cannot read LUT {}: {e}", path.display()))?;
+            let len = file.metadata().map_err(|e| e.to_string())?.len();
+            // Even the shortest RGB row requires six bytes of text. Account
+            // for vector growth, the source string and the implicit lattice.
+            let lease = reserve_budget(len.saturating_mul(10).saturating_add(256))?;
+            let mut text = String::new();
+            text.try_reserve_exact(usize::try_from(len).map_err(|_| "LUT too large")?)
+                .map_err(|e| e.to_string())?;
+            file.take(len.saturating_add(1))
+                .read_to_string(&mut text)
+                .map_err(|e| e.to_string())?;
+            if text.len() as u64 != len {
+                return Err("LUT size changed while reading".into());
+            }
+            (Some(CubeLut::parse(&text)?), Some(lease))
+        } else {
+            (None, None)
+        };
+        Ok(Self {
+            pipeline,
+            table,
+            intensity,
+            preserve,
+            depth,
+            _table_lease: lease,
+        })
+    }
+
+    fn apply(&self, frame: &Frame, workers: usize, cancelled: &dyn Fn() -> bool) -> R<Frame> {
+        if cancelled() {
+            return Err("Grade cancelled".into());
+        }
+        let mut graded = self.pipeline.grade.apply(frame, workers)?;
+        if cancelled() {
+            return Err("Grade cancelled".into());
+        }
+        graded = self.pipeline.tone.apply(&graded, workers)?;
+        if cancelled() {
+            return Err("Grade cancelled".into());
+        }
+        graded = self.pipeline.keys.apply(&graded, workers)?;
+        if let Some(table) = &self.table {
+            if cancelled() {
+                return Err("Grade cancelled".into());
+            }
+            let mapped = table.apply(&graded, workers)?;
+            graded = if self.intensity >= 1.0 {
+                mapped
+            } else {
+                blend(&graded, &mapped, self.intensity)
+            };
+        }
+        graded.depth = self.depth.unwrap_or(if frame.depth > 8 { 16 } else { 8 });
+        Ok(graded)
+    }
+}
+
+pub(crate) fn preview(input: &Value) -> R<(Frame, Frame)> {
+    if validate_request(input)? != "grade" {
+        return Err("Preview needs a grade".into());
+    }
+    let grade = PictureGrade::new(input)?;
+    let workers = worker_count(validate_workers(input)?);
+    let source = required_path(input, "source")?;
+    let decoded = read_source(&source, validate_video_selection(input)?, grade.preserve)?;
+    let frame = decoded.frame;
+    let bands = row_bands(frame.height, workers).len() as u64;
+    let _working = reserve_budget(
+        frame_resident_bytes(&frame)
+            .saturating_mul(6)
+            .saturating_add(
+                (bands + 1).saturating_mul(LEVELS as u64 * 8 + frame.width as u64 * 32),
+            ),
+    )?;
+    let graded = grade.apply(&frame, workers, &|| false)?;
+    let scopes = media::render_scopes(
+        &graded,
+        [true; 4],
+        Some(&measure_parade(&graded, workers)),
+        Some(&measure_waveform(&graded, workers)),
+        Some(&measure_vectorscope(&graded, VECTORSCOPE_CELLS, workers)?),
+        Some(&measure_histogram(&graded, HISTOGRAM_BINS, workers)?),
+    )?;
+    Ok((graded, scopes))
 }
 
 /// Carries a picture part of the way toward the picture a table produced.
 fn blend(source: &Frame, mapped: &Frame, intensity: f64) -> Frame {
     let mix = |from: u16, to: u16| sample_of(unit(from) + (unit(to) - unit(from)) * intensity);
     Frame {
+        depth: source.depth,
+        alpha: source.alpha.clone(),
+        primaries: source.primaries,
+        transfer: source.transfer,
+        matrix: source.matrix,
         width: source.width,
         height: source.height,
         red: source
@@ -3331,7 +3668,15 @@ fn blend(source: &Frame, mapped: &Frame, intensity: f64) -> Frame {
 
 /// Decodes still-picture bytes (PNG, JPEG, BMP, or P6 PPM) into a 16-bit
 /// [`Frame`] and canonical format tag.
-pub(crate) fn decode_still_picture(path: &Path, bytes: &[u8]) -> R<(Frame, &'static str)> {
+pub(crate) fn decode_still_picture(
+    path: &Path,
+    bytes: &[u8],
+    preserve: bool,
+) -> R<(Frame, &'static str)> {
+    if preserve && bytes.starts_with(b"\x89PNG") {
+        return media::decode_still_bytes_with_alpha(path, bytes, true)?
+            .ok_or("Invalid PNG header".into());
+    }
     if bytes.starts_with(b"\x89PNG") {
         return Ok((media::decode_png(path, bytes)?, "png"));
     }
@@ -3349,10 +3694,13 @@ pub(crate) fn decode_still_picture(path: &Path, bytes: &[u8]) -> R<(Frame, &'sta
 
 /// Reads a still picture (PNG, JPEG, BMP, or P6 PPM) or a selected frame from
 /// a real video container (MP4, MOV, MKV, AVI, MPEG-2) in pure Rust.
-fn read_source(path: &Path, selection: VideoSelection) -> R<VideoSourceFrame> {
+fn read_source(path: &Path, selection: VideoSelection, preserve: bool) -> R<VideoSourceFrame> {
     use std::io::Read;
     let meta = std::fs::metadata(path).map_err(|error| {
-        format!("The picture at {} could not be read: {error}", path.display())
+        format!(
+            "The picture at {} could not be read: {error}",
+            path.display()
+        )
     })?;
     if meta.is_dir() {
         return Err(format!(
@@ -3362,16 +3710,25 @@ fn read_source(path: &Path, selection: VideoSelection) -> R<VideoSourceFrame> {
     }
     let file_len = meta.len();
     if file_len == 0 {
-        return Err(format!("The source at {} is empty (0 bytes)", path.display()));
+        return Err(format!(
+            "The source at {} is empty (0 bytes)",
+            path.display()
+        ));
     }
 
     let mut head = [0u8; 64];
     let head_len = {
         let mut f = std::fs::File::open(path).map_err(|error| {
-            format!("The picture at {} could not be read: {error}", path.display())
+            format!(
+                "The picture at {} could not be read: {error}",
+                path.display()
+            )
         })?;
         f.read(&mut head).map_err(|error| {
-            format!("The picture at {} could not be read: {error}", path.display())
+            format!(
+                "The picture at {} could not be read: {error}",
+                path.display()
+            )
         })?
     };
     let probe = &head[..head_len];
@@ -3392,9 +3749,12 @@ fn read_source(path: &Path, selection: VideoSelection) -> R<VideoSourceFrame> {
     if is_still_header {
         let _file_lease = reserve_budget(file_len)?;
         let bytes = std::fs::read(path).map_err(|error| {
-            format!("The picture at {} could not be read: {error}", path.display())
+            format!(
+                "The picture at {} could not be read: {error}",
+                path.display()
+            )
         })?;
-        let (frame, format) = decode_still_picture(path, &bytes)?;
+        let (frame, format) = decode_still_picture(path, &bytes, preserve)?;
         match selection {
             VideoSelection::Default | VideoSelection::Frame(0) | VideoSelection::TimestampNs(0) => {
                 return Ok(VideoSourceFrame {
@@ -3422,14 +3782,17 @@ fn read_source(path: &Path, selection: VideoSelection) -> R<VideoSourceFrame> {
     }
 
     if let Some(video_decoder) = VIDEO_DECODER.get() {
-        return video_decoder(path, selection);
+        return video_decoder(path, selection, preserve);
     }
 
     // Fallback when running standalone unit tests without the container mux/demux modules:
     // attempt still decoding so corrupt still files still report precise format diagnostics.
     let _file_lease = reserve_budget(file_len)?;
     let bytes = std::fs::read(path).map_err(|error| {
-        format!("The picture at {} could not be read: {error}", path.display())
+        format!(
+            "The picture at {} could not be read: {error}",
+            path.display()
+        )
     })?;
     if let Some((frame, format)) = media::decode_still_bytes(path, &bytes)? {
         return Ok(VideoSourceFrame {
@@ -3446,23 +3809,62 @@ fn read_source(path: &Path, selection: VideoSelection) -> R<VideoSourceFrame> {
     ))
 }
 
-fn write_atomic_new(path: &Path, key: &str, label: &str, bytes: &[u8]) -> R<()> {
-    refuse_existing_destination(path, key)?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|error| format!("The {label} at {} could not be created: {error}", path.display()))?
-        .write_all(bytes)
-        .map_err(|error| format!("The {label} at {} could not be written: {error}", path.display()))
+/// Staging and publication share a filesystem. Only a complete, synced
+/// inode is ever bound to the requested name, without replacing a racer.
+struct Staged {
+    temporary: PathBuf,
+    destination: PathBuf,
 }
 
-/// Writes a graded picture to disk in the exact format matching its validated
-/// extension (`.ppm`, `.png`, `.bmp`, `.jpg`, or `.jpeg`), refusing traversal,
-/// mismatched extensions, and overwrites.
-pub(crate) fn write_picture(path: &Path, frame: &Frame) -> R<&'static str> {
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.temporary);
+    }
+}
+
+impl Staged {
+    fn new(path: &Path, key: &str, write: impl FnOnce(&mut std::fs::File) -> R<()>) -> R<Self> {
+        refuse_existing_destination(path, key)?;
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|e| format!("Cannot allocate temporary name: {e}"))?;
+        let temporary =
+            path.with_file_name(format!(".scope-{:032x}.part", u128::from_ne_bytes(nonce)));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|e| format!("Cannot stage {key} at {}: {e}", path.display()))?;
+        let stage = Self {
+            temporary,
+            destination: path.to_owned(),
+        };
+        write(&mut file).map_err(|e| format!("Cannot write {key} at {}: {e}", path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("Cannot sync {key} at {}: {e}", path.display()))?;
+        drop(file);
+        Ok(stage)
+    }
+
+    fn publish(self) -> R<()> {
+        std::fs::hard_link(&self.temporary, &self.destination).map_err(|e| {
+            format!(
+                "Cannot publish {} without overwriting: {e}",
+                self.destination.display()
+            )
+        })
+    }
+}
+
+// The fixed-code compressor holds a dictionary of 8192 sample positions.
+const PNG_WORKSPACE: u64 = 8192 * std::mem::size_of::<usize>() as u64;
+
+fn stage_picture(path: &Path, frame: &Frame) -> R<(Staged, &'static str)> {
     let ext = validate_picture_output_path(path)?;
-    refuse_existing_destination(path, "output")?;
+    let _encoding = reserve_budget(
+        frame_resident_bytes(frame)
+            .saturating_mul(6)
+            .saturating_add(if ext == "png" { PNG_WORKSPACE } else { 0 }),
+    )?;
     let (bytes, format) = match ext {
         "ppm" => (media::encode_ppm(frame)?, "ppm"),
         "png" => (media::encode_png(frame)?, "png"),
@@ -3470,43 +3872,45 @@ pub(crate) fn write_picture(path: &Path, frame: &Frame) -> R<&'static str> {
         "jpg" | "jpeg" => (media::encode_jpeg(frame)?, "jpeg"),
         _ => unreachable!(),
     };
-    write_atomic_new(path, "output", "picture", &bytes)?;
+    Ok((
+        Staged::new(path, "output", |f| {
+            f.write_all(&bytes).map_err(|e| e.to_string())
+        })?,
+        format,
+    ))
+}
+
+pub(crate) fn write_picture(path: &Path, frame: &Frame) -> R<&'static str> {
+    let (stage, format) = stage_picture(path, frame)?;
+    stage.publish()?;
     Ok(format)
 }
 
-/// Writes a rendered scope image to disk as a genuine PNG (`.png`) or binary
-/// P6 PPM (`.ppm`), refusing traversal, mismatched extensions, and overwrites.
-fn write_scope_picture(path: &Path, frame: &Frame) -> R<&'static str> {
-    let ext = validate_scope_output_path(path)?;
-    refuse_existing_destination(path, "output")?;
-    let (bytes, format) = match ext {
-        "png" => (media::encode_png(frame)?, "png"),
-        "ppm" => (media::encode_ppm(frame)?, "ppm"),
-        _ => unreachable!(),
-    };
-    write_atomic_new(path, "output", "scope image", &bytes)?;
-    Ok(format)
-}
-
-/// Writes a cube table to a file in the standard table format.
-pub(crate) fn write_cube(path: &Path, table: &CubeLut) -> R<()> {
+fn stage_cube(path: &Path, table: &CubeLut) -> R<Staged> {
     validate_cube_output_path(path)?;
-    refuse_existing_destination(path, "output")?;
-    let mut text = String::new();
-    if let Some(title) = &table.title {
-        text.push_str(&format!("TITLE \"{}\"\n", title.replace('"', "'")));
-    }
-    if let Some(curve) = &table.one_dimensional {
-        text.push_str(&format!("LUT_1D_SIZE {}\n", curve.size));
-        for sample in &curve.samples {
-            text.push_str(&format!("{} {} {}\n", sample[0], sample[1], sample[2]));
+    let _buffer = reserve_budget(8192)?;
+    Staged::new(path, "output", |file| {
+        let mut writer = std::io::BufWriter::new(file);
+        if let Some(title) = &table.title {
+            writeln!(writer, "TITLE \"{}\"", title.replace('"', "'")).map_err(|e| e.to_string())?;
         }
-    }
-    text.push_str(&format!("LUT_3D_SIZE {}\n", table.size));
-    for sample in &table.samples {
-        text.push_str(&format!("{} {} {}\n", sample[0], sample[1], sample[2]));
-    }
-    write_atomic_new(path, "output", "table", text.as_bytes())
+        let mut rows = |kind: &str, size: usize, samples: &[[f64; 3]]| -> std::io::Result<()> {
+            writeln!(writer, "{kind} {size}")?;
+            for [r, g, b] in samples {
+                writeln!(writer, "{r} {g} {b}")?;
+            }
+            Ok(())
+        };
+        if let Some(curve) = &table.one_dimensional {
+            rows("LUT_1D_SIZE", curve.size, &curve.samples).map_err(|e| e.to_string())?;
+        }
+        rows("LUT_3D_SIZE", table.size, &table.samples).map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())
+    })
+}
+
+pub(crate) fn write_cube(path: &Path, table: &CubeLut) -> R<()> {
+    stage_cube(path, table)?.publish()
 }
 
 /// A picture that carries every sample of a table grid of the given edge.
@@ -3520,7 +3924,7 @@ fn probe_frame(edge: usize) -> R<Frame> {
         .ok_or_else(|| format!("An exported table of {edge} samples along one edge overflows"))?;
     let mut frame = Frame::new(width, edge)?;
     let span = edge - 1;
-    let place = |index: usize| -> u16 { (PEAK as usize * index / span) as u16 };
+    let place = |index: usize| -> u16 { ((PEAK as usize * index + span / 2) / span) as u16 };
     for blue in 0..edge {
         for green in 0..edge {
             for red in 0..edge {
@@ -3535,14 +3939,45 @@ fn probe_frame(edge: usize) -> R<Frame> {
     Ok(frame)
 }
 
-/// Writes the result of a request to the `.json` report file it names.
-fn write_report(input: &Value, result: &Value) -> R<()> {
-    let Some(path) = report_output_path_of(input)? else {
-        return Ok(());
-    };
-    let text = serde_json::to_string_pretty(result)
-        .map_err(|error| format!("The result could not be serialized: {error}"))?;
-    write_atomic_new(&path, "report", "report", text.as_bytes())
+/// Stage both files before publishing either. An independent report race
+/// after the primary commit must not turn a completed grade into a failure.
+fn publish_result(
+    input: &Value,
+    mut result: Value,
+    primary: Option<Staged>,
+    cancelled: &dyn Fn() -> bool,
+) -> R<Value> {
+    if let Some(stage) = &primary {
+        result["output_bytes"] = json!(std::fs::metadata(&stage.temporary)
+            .map_err(|e| e.to_string())?
+            .len());
+    }
+    let report = report_output_path_of(input)?
+        .map(|path| {
+            let _buffer = reserve_budget(8192)?;
+            Staged::new(&path, "report", |file| {
+                let mut writer = std::io::BufWriter::new(file);
+                serde_json::to_writer_pretty(&mut writer, &result).map_err(|e| e.to_string())?;
+                writer.flush().map_err(|e| e.to_string())
+            })
+        })
+        .transpose()?;
+    if cancelled() {
+        return Err("Grade cancelled before publication".into());
+    }
+    let committed = primary.is_some();
+    if let Some(primary) = primary {
+        primary.publish()?;
+    }
+    if let Some(report) = report {
+        if let Err(error) = report.publish() {
+            if !committed {
+                return Err(error);
+            }
+            result["report_error"] = json!(error);
+        }
+    }
+    Ok(result)
 }
 
 /// The measurements of one set of samples, as JSON.
@@ -3593,10 +4028,25 @@ fn measure(input: &Value, workers: usize) -> R<Value> {
     let wanted = scopes_of(input)?;
     let cells = validate_vectorscope_cells(input)?;
     let bins = validate_histogram_bins(input)?;
-    let decoded = read_source(&source, selection)?;
+    let decoded = read_source(&source, selection, false)?;
     let frame = decoded.frame;
     let _frame_lease = reserve_budget(frame_resident_bytes(&frame))?;
     let band_count = row_bands(frame.height, workers).len() as u64;
+    // Returned traces, bins and their JSON representation stay live together.
+    let trace_bytes = (frame.width as u64)
+        .saturating_mul(1024)
+        .saturating_mul(3 * wanted[0] as u64 + wanted[1] as u64);
+    let grid_bytes = if wanted[2] {
+        (cells as u64).pow(2) * 64
+    } else {
+        0
+    };
+    let histogram_bytes = if wanted[3] { bins as u64 * 4 * 64 } else { 0 };
+    let _result = reserve_budget(
+        trace_bytes
+            .saturating_add(grid_bytes)
+            .saturating_add(histogram_bytes),
+    )?;
     let plane_scope_bytes = ((LEVELS as u64)
         .saturating_mul(std::mem::size_of::<u64>() as u64)
         .saturating_add((frame.width as u64).saturating_mul(32)))
@@ -3687,8 +4137,14 @@ fn measure(input: &Value, workers: usize) -> R<Value> {
             vectorscope_data.as_ref(),
             histogram_data.as_ref(),
         )?;
-        let fmt = write_scope_picture(out, &scope_frame)?;
-        Some((out.clone(), fmt, scope_frame.width, scope_frame.height))
+        let (stage, fmt) = stage_picture(out, &scope_frame)?;
+        Some((
+            stage,
+            out.clone(),
+            fmt,
+            scope_frame.width,
+            scope_frame.height,
+        ))
     } else {
         None
     };
@@ -3702,27 +4158,36 @@ fn measure(input: &Value, workers: usize) -> R<Value> {
         "frames": decoded.total_frames,
         "frame": decoded.selected_frame,
         "timestamp_ms": decoded.timestamp_ms,
-        "workers": workers,
+        "workers": USED_WORKERS.get(),
+        "signal": signal_info(&frame),
         "scopes": Value::Object(scopes),
     });
-    if let Some((out_path, fmt, sw, sh)) = rendered_meta {
+    let primary = rendered_meta.map(|(stage, out_path, fmt, sw, sh)| {
         if let Some(obj) = result.as_object_mut() {
             obj.insert("output".into(), json!(out_path));
             obj.insert("scope_format".into(), json!(fmt));
             obj.insert("scope_width".into(), json!(sw));
             obj.insert("scope_height".into(), json!(sh));
         }
-    }
-    write_report(input, &result)?;
-    Ok(result)
+        stage
+    });
+    publish_result(input, result, primary, &|| false)
 }
 
 /// Grades a still picture or selected video frame, maps it through a table
 /// when the request names one, and writes the result.
-fn grade(input: &Value, workers: usize) -> R<Value> {
+pub(crate) fn grade_with_cancel(input: &Value, cancelled: &dyn Fn() -> bool) -> R<Value> {
+    if validate_request(input)? != "grade" {
+        return Err("Expected a grade request".into());
+    }
+    USED_WORKERS.set(1);
+    grade(input, worker_count(validate_workers(input)?), cancelled)
+}
+
+fn grade(input: &Value, workers: usize, cancelled: &dyn Fn() -> bool) -> R<Value> {
     let source = required_path(input, "source")?;
     let output = required_write_path(input, "output")?;
-    let _ = validate_picture_output_path(&output)?;
+    let format = validate_grade_destination(input, &output)?;
     let report = report_output_path_of(input)?;
     if source == output {
         return Err("The source and the output are the same file".into());
@@ -3738,28 +4203,48 @@ fn grade(input: &Value, workers: usize) -> R<Value> {
         refuse_existing_destination(rep, "report")?;
     }
     let selection = validate_video_selection(input)?;
-    let intensity = validate_lut_intensity(input)?;
-    let pipeline = validate_grading_controls(input)?;
-    let table = table_of(input)?;
-    let decoded = read_source(&source, selection)?;
+    let graph = PictureGrade::new(input)?;
+    if format == "mov" {
+        let writer = MOVIE_WRITER
+            .get()
+            .ok_or("Movie export requires the video runtime")?;
+        let mut count = 0;
+        let mut dimensions = (0usize, 0usize);
+        let mut depth = 0;
+        let stage = Staged::new(&output, "output", |file| {
+            count = writer(&source, file, graph.preserve, cancelled, &mut |picture| {
+                let _working = reserve_budget(
+                    frame_resident_bytes(&picture)
+                        .saturating_mul(10)
+                        .saturating_add(PNG_WORKSPACE),
+                )?;
+                let graded = graph.apply(&picture, workers, cancelled)?;
+                dimensions = (graded.width, graded.height);
+                depth = graded.depth;
+                media::encode_png(&graded)
+            })?;
+            Ok(())
+        })?;
+        let result = json!({"action":"grade","source":source,"output":output,"output_format":"mov",
+            "width":dimensions.0,"height":dimensions.1,"output_depth":depth,"frames":count,
+            "lut":path_of(input,"lut")?, "lut_intensity":graph.intensity,
+            "workers":USED_WORKERS.get()});
+        return publish_result(input, result, Some(stage), cancelled);
+    }
+    let decoded = read_source(&source, selection, graph.preserve)?;
     let frame = decoded.frame;
-    let working_bytes = frame_resident_bytes(&frame)
-        .saturating_mul(3)
-        .saturating_add((frame.red.len() as u64).saturating_mul(3));
-    let _grade_lease = reserve_budget(working_bytes)?;
-    let graded = pipeline.apply(&frame, workers)?;
-    let graded = match table {
-        Some(table) => {
-            let mapped = table.apply(&graded, workers)?;
-            if intensity >= 1.0 {
-                mapped
-            } else {
-                blend(&graded, &mapped, intensity)
-            }
+    if frame.alpha.is_some() && format != "png" {
+        return Err("Preserving alpha requires PNG output".into());
+    }
+    let _grade_lease = reserve_budget(frame_resident_bytes(&frame).saturating_mul(6))?;
+    let mut graded = graph.apply(&frame, workers, cancelled)?;
+    if !matches!(format, "png" | "ppm") {
+        if graph.depth == Some(16) {
+            return Err("16-bit output requires PNG or PPM".into());
         }
-        None => graded,
-    };
-    let output_format = write_picture(&output, &graded)?;
+        graded.depth = 8;
+    }
+    let (stage, output_format) = stage_picture(&output, &graded)?;
     let result = json!({
         "action": "grade",
         "source": source,
@@ -3772,11 +4257,12 @@ fn grade(input: &Value, workers: usize) -> R<Value> {
         "frame": decoded.selected_frame,
         "timestamp_ms": decoded.timestamp_ms,
         "lut": path_of(input, "lut")?,
-        "lut_intensity": intensity,
-        "workers": workers,
+        "lut_intensity": graph.intensity,
+        "signal": signal_info(&frame),
+        "output_depth": graded.depth,
+        "workers": USED_WORKERS.get(),
     });
-    write_report(input, &result)?;
-    Ok(result)
+    publish_result(input, result, Some(stage), cancelled)
 }
 
 /// Bakes a grading into a cube table by carrying every sample of a table grid
@@ -3800,7 +4286,8 @@ fn export_lut(input: &Value, workers: usize) -> R<Value> {
     let working_bytes = (samples_count as u64).saturating_mul(72);
     let _lut_lease = reserve_budget(working_bytes)?;
     let pipeline = validate_grading_controls(input)?;
-    let baked = pipeline.apply(&probe_frame(edge)?, workers)?;
+    let probe = probe_frame(edge)?;
+    let baked = pipeline.apply(&probe, workers)?;
     let mut samples = Vec::new();
     samples
         .try_reserve_exact(samples_count)
@@ -3810,7 +4297,17 @@ fn export_lut(input: &Value, workers: usize) -> R<Value> {
         let green = (index / edge) % edge;
         let blue = index / (edge * edge);
         let mapped = baked.sample(green * edge + red, blue);
-        samples.push([unit(mapped[0]), unit(mapped[1]), unit(mapped[2])]);
+        // The cube lattice has exact rational node positions. A neutral
+        // channel must not inherit the rounding error of a 16-bit probe.
+        let original = probe.sample(green * edge + red, blue);
+        let position = [red, green, blue];
+        samples.push(std::array::from_fn(|i| {
+            if mapped[i] == original[i] {
+                position[i] as f64 / (edge - 1) as f64
+            } else {
+                unit(mapped[i])
+            }
+        }));
     }
     let table = CubeLut {
         title: None,
@@ -3820,14 +4317,13 @@ fn export_lut(input: &Value, workers: usize) -> R<Value> {
         domain_low: [0.0; 3],
         domain_high: [1.0; 3],
     };
-    write_cube(&output, &table)?;
+    let stage = stage_cube(&output, &table)?;
     let result = json!({
         "action": "export_lut",
         "output": output,
         "lut_edge": table.size,
         "samples": table.samples.len(),
-        "workers": workers,
+        "workers": USED_WORKERS.get(),
     });
-    write_report(input, &result)?;
-    Ok(result)
+    publish_result(input, result, Some(stage), &|| false)
 }

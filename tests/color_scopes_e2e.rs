@@ -726,7 +726,7 @@ fn build_multi_frame_video_fixtures(
     // Extract the avcC record and encoded H.264 access units from multi.mp4 to mux a genuine Matroska .mkv.
     let (avcc, samples) = extract_mp4_avc_samples(&mp4_bytes);
     assert_eq!(samples.len(), frame_colors.len());
-    let mkv_bytes = mux_matroska_h264(width, height, &avcc, &samples, 40);
+    let mkv_bytes = mux_matroska_h264(width, height, &avcc, &samples, 40, &[]);
     let mkv_path = dir.join("multi.mkv");
     fs::write(&mkv_path, mkv_bytes).unwrap();
 
@@ -779,6 +779,7 @@ fn mux_matroska_h264(
     avcc: &[u8],
     samples: &[Vec<u8>],
     frame_ms: u16,
+    ticks: &[i16],
 ) -> Vec<u8> {
     fn ebml_vint(mut len: u64) -> Vec<u8> {
         for w in 1..=8 {
@@ -820,7 +821,8 @@ fn mux_matroska_h264(
     info.extend(uint_elem(&[0x2A, 0xD7, 0xB1], 1_000_000)); // 1 ms scale
     info.extend(elem(&[0x4D, 0x80], b"media"));
     info.extend(elem(&[0x57, 0x41], b"media"));
-    let dur = (samples.len() as f64) * (frame_ms as f64);
+    let dur = ticks.last().map_or(samples.len() as f64 * f64::from(frame_ms),
+        |&last| f64::from(last) + f64::from(frame_ms));
     info.extend(elem(&[0x44, 0x89], &dur.to_be_bytes()));
 
     let mut video_dims = Vec::new();
@@ -838,7 +840,7 @@ fn mux_matroska_h264(
 
     let mut cluster_body = uint_elem(&[0xE7], 0);
     for (idx, au) in samples.iter().enumerate() {
-        let rel_ms = (idx as i16) * (frame_ms as i16);
+        let rel_ms = ticks.get(idx).copied().unwrap_or((idx as i16) * (frame_ms as i16));
         let mut sb = Vec::with_capacity(4 + au.len());
         sb.push(0x81); // track 1
         sb.extend_from_slice(&rel_ms.to_be_bytes());
@@ -1728,6 +1730,21 @@ fn build_ipcm_h264_mp4(
     sample.extend_from_slice(&(idr.len() as u32).to_be_bytes());
     sample.extend_from_slice(&idr);
 
+    picture_mp4(width, height, &avcc, &[sample], &[], colr)
+}
+
+// Each file has one track and one chunk, with an optional signed composition table.
+fn picture_mp4(
+    width: usize,
+    height: usize,
+    config: &[u8],
+    samples: &[Vec<u8>],
+    presentation: &[i32],
+    colr: Option<(u16, u16, u16, bool)>,
+) -> Vec<u8> {
+    let hevc = !presentation.is_empty();
+    let count = samples.len() as u32;
+    let duration = count * 40;
     fn mp4_box(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(8 + body.len());
         out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
@@ -1736,13 +1753,13 @@ fn build_ipcm_h264_mp4(
         out
     }
 
-    let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isomavc1");
+    let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom");
     let mdat_offset = (ftyp.len() + 8) as u32;
-    let mdat = mp4_box(b"mdat", &sample);
+    let mdat = mp4_box(b"mdat", &samples.concat());
 
     let mut mvhd_body = vec![0u8; 100];
     mvhd_body[12..16].copy_from_slice(&1000u32.to_be_bytes()); // timescale
-    mvhd_body[16..20].copy_from_slice(&40u32.to_be_bytes()); // duration
+    mvhd_body[16..20].copy_from_slice(&duration.to_be_bytes()); // duration
     mvhd_body[20..24].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // rate
     mvhd_body[24..26].copy_from_slice(&0x0100u16.to_be_bytes()); // volume
     mvhd_body[36..40].copy_from_slice(&0x0001_0000u32.to_be_bytes());
@@ -1753,7 +1770,7 @@ fn build_ipcm_h264_mp4(
     let mut tkhd_body = vec![0u8; 84];
     tkhd_body[3] = 3; // enabled + in_movie
     tkhd_body[12..16].copy_from_slice(&1u32.to_be_bytes()); // track_id
-    tkhd_body[20..24].copy_from_slice(&40u32.to_be_bytes()); // duration
+    tkhd_body[20..24].copy_from_slice(&duration.to_be_bytes()); // duration
     tkhd_body[40..44].copy_from_slice(&0x0001_0000u32.to_be_bytes());
     tkhd_body[56..60].copy_from_slice(&0x0001_0000u32.to_be_bytes());
     tkhd_body[72..76].copy_from_slice(&0x4000_0000u32.to_be_bytes());
@@ -1762,7 +1779,7 @@ fn build_ipcm_h264_mp4(
 
     let mut mdhd_body = vec![0u8; 24];
     mdhd_body[12..16].copy_from_slice(&1000u32.to_be_bytes());
-    mdhd_body[16..20].copy_from_slice(&40u32.to_be_bytes());
+    mdhd_body[16..20].copy_from_slice(&duration.to_be_bytes());
 
     let mut hdlr_body = vec![0u8; 25];
     hdlr_body[8..12].copy_from_slice(b"vide");
@@ -1776,7 +1793,7 @@ fn build_ipcm_h264_mp4(
     avc1_body[40..42].copy_from_slice(&1u16.to_be_bytes());
     avc1_body[74..76].copy_from_slice(&24u16.to_be_bytes());
     avc1_body[76..78].copy_from_slice(&0xFFFFu16.to_be_bytes());
-    avc1_body.extend(mp4_box(b"avcC", &avcc));
+    avc1_body.extend(mp4_box(if hevc { b"hvcC" } else { b"avcC" }, config));
     if let Some((primaries, transfer, matrix, full_range)) = colr {
         let mut colr_body = Vec::with_capacity(11);
         colr_body.extend_from_slice(b"nclx");
@@ -1789,22 +1806,24 @@ fn build_ipcm_h264_mp4(
 
     let mut stsd_body = vec![0u8; 8];
     stsd_body[4..8].copy_from_slice(&1u32.to_be_bytes());
-    stsd_body.extend(mp4_box(b"avc1", &avc1_body));
+    stsd_body.extend(mp4_box(if hevc { b"hvc1" } else { b"avc1" }, &avc1_body));
 
     let mut stts_body = vec![0u8; 16];
     stts_body[4..8].copy_from_slice(&1u32.to_be_bytes());
-    stts_body[8..12].copy_from_slice(&1u32.to_be_bytes());
+    stts_body[8..12].copy_from_slice(&count.to_be_bytes());
     stts_body[12..16].copy_from_slice(&40u32.to_be_bytes());
 
     let mut stsc_body = vec![0u8; 20];
     stsc_body[4..8].copy_from_slice(&1u32.to_be_bytes());
     stsc_body[8..12].copy_from_slice(&1u32.to_be_bytes());
-    stsc_body[12..16].copy_from_slice(&1u32.to_be_bytes());
+    stsc_body[12..16].copy_from_slice(&count.to_be_bytes());
     stsc_body[16..20].copy_from_slice(&1u32.to_be_bytes());
 
-    let mut stsz_body = vec![0u8; 16];
-    stsz_body[8..12].copy_from_slice(&1u32.to_be_bytes());
-    stsz_body[12..16].copy_from_slice(&(sample.len() as u32).to_be_bytes());
+    let mut stsz_body = vec![0u8; 12];
+    stsz_body[8..12].copy_from_slice(&count.to_be_bytes());
+    for sample in samples {
+        stsz_body.extend_from_slice(&(sample.len() as u32).to_be_bytes());
+    }
 
     let mut stco_body = vec![0u8; 12];
     stco_body[4..8].copy_from_slice(&1u32.to_be_bytes());
@@ -1817,6 +1836,16 @@ fn build_ipcm_h264_mp4(
     let mut stbl_body = Vec::new();
     stbl_body.extend(mp4_box(b"stsd", &stsd_body));
     stbl_body.extend(mp4_box(b"stts", &stts_body));
+    if hevc {
+        assert_eq!(samples.len(), presentation.len());
+        let mut ctts = vec![1, 0, 0, 0];
+        ctts.extend(count.to_be_bytes());
+        for (index, &pts) in presentation.iter().enumerate() {
+            ctts.extend(1u32.to_be_bytes());
+            ctts.extend((pts - 40 * index as i32).to_be_bytes());
+        }
+        stbl_body.extend(mp4_box(b"ctts", &ctts));
+    }
     stbl_body.extend(mp4_box(b"stsc", &stsc_body));
     stbl_body.extend(mp4_box(b"stsz", &stsz_body));
     stbl_body.extend(mp4_box(b"stco", &stco_body));
@@ -1844,6 +1873,122 @@ fn build_ipcm_h264_mp4(
     out.extend(mdat);
     out.extend(mp4_box(b"moov", &moov_body));
     out
+}
+
+#[test]
+fn reordered_main_and_main_ten_select_the_display_picture_once() {
+    // Eight neutral 128-square test pictures. The luma rises by twenty
+    // 8-bit steps every 40 ms. Only parameter sets and picture data are kept.
+    fn bytes(hex: &str) -> Vec<u8> {
+        hex.as_bytes().chunks_exact(2).map(|pair|
+            u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()
+        ).collect()
+    }
+    let dir = ScratchDir::new("presentation-order");
+    for (depth, config, payload) in [
+        (8, concat!(
+            "0101600000009000000000001ef000fcfdf8f800001303",
+            "a00001001c40010c02ffff01600000030090000003000003001e00009594aca048",
+            "a10001002c42010201600000030090000003000003001e0000a01020205965652b2c9265780b4040000003004000000642",
+            "a2000100074401c172b42240"),
+         concat!("000000142801af1d80f701b2fffc63efb1c007f44ca50918",
+            "0000000e0201d02149e292602918ecf98be80000000a0201e044957861248d53",
+            "0000000b0402e024fd7e8b0a608bc20000000b0402e066b5fd4614408bc2",
+            "000000100201d0389755f7328181f98e40f98be80000001a0201e0c22555fdc612c0d39e3358ff193b24674c0a23d049e20e",
+            "0000000b0402e0a6f5ff48b0a28bc2")),
+        (10, concat!(
+            "0102200000009000000000001ef000fcfdfafa00000f03",
+            "a00001001840010c01ffff02200000030090000003000003001e959409",
+            "a10001002c42010102200000030090000003000003001ea01020204d96565924caf016a122012080000003008000000c84",
+            "a2000100074401c172b42240"),
+         concat!("000000142801af1d80f70209fffce36fb1c007f44ca50918",
+            "0000000e0201d02149e292602918ecf98be80000000a0201e044957861248d53",
+            "0000000b0001e024fd7e8b0a608bc20000000b0001e066b5fd4614408bc2",
+            "000000100201d0389755f72920602198e4f98be80000001a0201e0c22555fdc612c0d39e3358ff193b24674c0a23d049e20e",
+            "0000000b0001e0a6f5ff48b0a28bc2")),
+    ] {
+        let mut samples = Vec::new();
+        let raw = bytes(payload);
+        let mut packet = raw.as_slice();
+        while !packet.is_empty() {
+            let len = u32::from_be_bytes(packet[..4].try_into().unwrap()) as usize + 4;
+            samples.push(packet[..len].to_vec());
+            packet = &packet[len..];
+        }
+        let file = dir.join(format!("neutral-{depth}bit.mp4"));
+        let times = [0, 160, 80, 40, 120, 280, 240, 200];
+        fs::write(&file, picture_mp4(128, 128, &bytes(config), &samples, &times, None)).unwrap();
+        for (seek, index) in [7, 0, 3, 1, 2, 4, 5, 6, 1].into_iter().enumerate() {
+            let code = if depth == 8 { 32 + index * 20 } else { 131 + index * 80 };
+            let scale = if depth == 8 { 1 } else { 4 };
+            let expected = (f64::from(code - scale * 16) * 65535.0 / f64::from(219 * scale)).round() as u64;
+            let measured = cli_ok(&dir, &json!({"action":"measure","source":file,
+                "frame":index,"scopes":"parade","workers":2}));
+            assert_eq!(measured["timestamp_ms"], 40 * index);
+            assert_eq!(measured["signal"]["depth"], depth);
+            assert_eq!(measured["scopes"]["parade"]["red"]["statistics"]["low"], expected);
+            assert_eq!(measured["scopes"]["parade"]["red"]["statistics"]["high"], expected);
+            let dest = dir.join(format!("picture-{depth}-{index}-{seek}.ppm"));
+            let grade = cli_ok(&dir, &json!({"action":"grade","source":file,
+                "timestamp_ms":index*40+1, "output_depth":16, "output":dest,"workers":2}));
+            assert_eq!(grade["frame"], index);
+            let pixels = fs::read(dest).unwrap();
+            let picture = pixels.strip_prefix(b"P6\n128 128\n65535\n").unwrap();
+            assert!(picture.chunks_exact(2).all(|s| u16::from_be_bytes([s[0],s[1]]) as u64 == expected));
+        }
+    }
+}
+
+#[test]
+fn irregular_matroska_clock_and_colour_survive_selection() {
+    let dir = ScratchDir::new("irregular-clock");
+    let mut samples = Vec::new();
+    let mut config = Vec::new();
+    let reference = dir.join("reference.mp4");
+    for y in [32, 52, 72, 92] {
+        let mp4 = build_ipcm_h264_mp4(32, 32, y, 90, 180, Some((1, false)), None);
+        if y == 52 {
+            fs::write(&reference, &mp4).unwrap();
+        }
+        let (avcc, sample) = extract_mp4_avc_samples(&mp4);
+        config = avcc;
+        samples.extend(sample);
+    }
+    let mkv = dir.join("irregular.mkv");
+    fs::write(&mkv, mux_matroska_h264(32, 32, &config, &samples, 40, &[0, 40, 400, 440])).unwrap();
+    let expected = cli_ok(&dir, &json!({"action":"measure","source":reference,"scopes":"parade"}));
+    for time in [40, 200, 399] {
+        let actual = cli_ok(&dir, &json!({"action":"measure","source":mkv,"scopes":"parade","timestamp_ms":time}));
+        assert_eq!(actual["frame"], 1);
+        assert_eq!(actual["timestamp_ms"], 40);
+        assert_eq!(actual["scopes"], expected["scopes"]);
+    }
+    let next = cli_ok(&dir, &json!({"action":"measure","source":mkv,"scopes":"parade","timestamp_ms":400}));
+    assert_eq!(next["frame"], 2);
+    assert_eq!(next["timestamp_ms"], 400);
+    assert_ne!(next["scopes"], expected["scopes"]);
+}
+
+#[test]
+fn queued_movie_matches_the_same_grade_on_each_display_picture() {
+    let dir = ScratchDir::new("timeline");
+    let colors = [[10, 50, 30], [10, 120, 210], [12, 140, 40]];
+    let (source, _, _) = build_multi_frame_video_fixtures(&dir, 64, 32, &colors);
+    let movie = dir.join("graded.mov");
+    let result = bin_cmd(&dir).args(["--render-queue", &json!({
+        "action":"render","source":source,"output":movie,"workers":1,
+        "color_scopes":{"shadow_red":0.25}
+    }).to_string()]).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    for i in 0..colors.len() {
+        let reference = dir.join(format!("reference-{i}.ppm"));
+        let delivered = dir.join(format!("delivered-{i}.ppm"));
+        cli_ok(&dir, &json!({"action":"grade","source":source,"frame":i,"output":reference,"shadow_red":0.25}));
+        let got = cli_ok(&dir, &json!({"action":"grade","source":movie,"frame":i,"output":delivered}));
+        assert_eq!(got["timestamp_ms"], i * 40);
+        assert_eq!(got["frames"], colors.len());
+        assert_eq!(fs::read(reference).unwrap(), fs::read(delivered).unwrap());
+    }
 }
 
 #[test]
@@ -1992,6 +2137,12 @@ fn transparent_rgba_grayscale_alpha_and_trns_png_pixels_premultiply_over_black()
     );
     assert_eq!(r_rgba16["scopes"]["parade"]["red"]["statistics"]["low"], json!(0));
     assert_eq!(r_rgba16["scopes"]["parade"]["red"]["statistics"]["high"], json!(32_768));
+
+    let preserved = dir.join("preserved.png");
+    cli_ok(&dir, &json!({"action":"grade","source":rgba16_path,"alpha":"preserve","output":preserved}));
+    assert_eq!(&fs::read(&preserved).unwrap()[24..26], &[16, 6]);
+    let reread = cli_ok(&dir, &json!({"action":"measure","source":preserved,"scopes":"parade"}));
+    assert_eq!(reread["scopes"], r_rgba16["scopes"]);
 
     // 3. Grayscale+Alpha 8-bit and 16-bit (color_type = 4): fully transparent white -> 0.
     for bit_depth in [8u8, 16u8] {

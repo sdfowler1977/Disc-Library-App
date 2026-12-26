@@ -552,11 +552,11 @@ fn ebml_size_opt(data: &[u8], at: usize) -> Result<(Option<u64>, usize), String>
     }
     Ok((if all_ones { None } else { Some(value) }, at + width))
 }
-fn elements(
-    data: &[u8],
+fn elements<'a>(
+    data: &'a [u8],
     mut at: usize,
     end: usize,
-    mut visit: impl FnMut(u64, &[u8]) -> Result<(), String>,
+    mut visit: impl FnMut(u64, &'a [u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     while at < end {
         if data[at] == 0 {
@@ -698,6 +698,32 @@ struct MkvTrack {
     language: [u8; 3],
     name: String,
     default_track: bool,
+    colour: MatroskaColour,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MatroskaColour {
+    pub matrix: Option<u64>,
+    pub primaries: Option<u64>,
+    pub transfer: Option<u64>,
+    pub range: Option<u64>,
+    pub bits_per_channel: Option<u64>,
+}
+
+pub(crate) struct MatroskaVideoPackets {
+    pub codec: String,
+    pub config: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+    pub colour: MatroskaColour,
+    /// Original length-prefixed access units in container/decode order.
+    pub packets: Vec<Vec<u8>>,
+    /// Presentation times relative to the first displayed picture, in decode order.
+    pub pts_ns: Vec<i64>,
+    /// Maps a presentation-order ordinal to an index in `packets`.
+    pub display_to_decode: Vec<usize>,
+    /// End of the last picture relative to the first displayed picture, if known.
+    pub duration_ns: Option<u64>,
 }
 fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
     let mut t = MkvTrack {
@@ -725,7 +751,8 @@ fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
                     if let Ok(s) = std::str::from_utf8(p) {
                         let trimmed = s.trim_end_matches('\0').trim();
                         if !trimmed.is_empty() {
-                            t.language = disc_library::audio_codecs::normalize_language_code(trimmed);
+                            t.language =
+                                disc_library::audio_codecs::normalize_language_code(trimmed);
                         }
                     }
                 }
@@ -749,6 +776,18 @@ fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
                 match id {
                     0xB0 => t.width = ebml_uint(value)? as usize,
                     0xBA => t.height = ebml_uint(value)? as usize,
+                    0x55B0 => elements(value, 0, value.len(), |key, field| {
+                        let number = ebml_uint(field)?;
+                        match key {
+                            0x55B1 => t.colour.matrix = Some(number),
+                            0x55B2 => t.colour.bits_per_channel = Some(number),
+                            0x55B9 => t.colour.range = Some(number),
+                            0x55BA => t.colour.transfer = Some(number),
+                            0x55BB => t.colour.primaries = Some(number),
+                            _ => {}
+                        }
+                        Ok(())
+                    })?,
                     _ => {}
                 }
                 Ok(())
@@ -771,10 +810,14 @@ fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
                     0x78B5 => {
                         t.output_rate = match value.len() {
                             4 => f32::from_be_bytes(
-                                value.try_into().map_err(|_| "Invalid output sampling rate")?,
+                                value
+                                    .try_into()
+                                    .map_err(|_| "Invalid output sampling rate")?,
                             ) as u32,
                             8 => f64::from_be_bytes(
-                                value.try_into().map_err(|_| "Invalid output sampling rate")?,
+                                value
+                                    .try_into()
+                                    .map_err(|_| "Invalid output sampling rate")?,
                             ) as u32,
                             _ => return Err("Invalid Matroska output sampling rate".into()),
                         }
@@ -799,56 +842,220 @@ fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
     Ok(t)
 }
 
+fn mkv_container(data: &[u8]) -> Result<(Vec<MkvTrack>, Vec<&[u8]>, u64, Option<f64>), String> {
+    let mut tracks = Vec::new();
+    let mut clusters = Vec::new();
+    let mut scale = 1_000_000u64;
+    let mut segment_duration_ticks = None;
+    elements(&data, 0, data.len(), |id, segment| {
+        if id != 0x1853_8067 {
+            return Ok(());
+        }
+        elements(segment, 0, segment.len(), |child, body| {
+            match child {
+                0x1549_A966 => elements(body, 0, body.len(), |key, value| {
+                    match key {
+                        0x2AD7_B1 => scale = ebml_uint(value)?,
+                        0x4489 => {
+                            let ticks = match value.len() {
+                                4 => f64::from(f32::from_be_bytes(
+                                    value.try_into().map_err(|_| "Invalid Matroska duration")?,
+                                )),
+                                8 => f64::from_be_bytes(
+                                    value.try_into().map_err(|_| "Invalid Matroska duration")?,
+                                ),
+                                _ => return Err("Invalid Matroska duration".into()),
+                            };
+                            if !ticks.is_finite() || ticks < 0.0 {
+                                return Err("Invalid Matroska duration".into());
+                            }
+                            segment_duration_ticks = Some(ticks);
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                })?,
+                0x1654_AE6B => elements(body, 0, body.len(), |key, value| {
+                    if key == 0xAE {
+                        tracks.push(mkv_track(value)?);
+                    }
+                    Ok(())
+                })?,
+                0x1F43_B675 => clusters.push(body),
+                _ => {}
+            }
+            Ok(())
+        })
+    })?;
+    if scale == 0 {
+        return Err("Invalid Matroska timestamp scale".into());
+    }
+    Ok((tracks, clusters, scale, segment_duration_ticks))
+}
+
+pub(crate) fn matroska_video_packets(path: &Path) -> Result<MatroskaVideoPackets, String> {
+    let data = std::fs::read(path).map_err(|error| error.to_string())?;
+    let (tracks, clusters, scale, segment_duration_ticks) = mkv_container(&data)?;
+    let track = tracks
+        .iter()
+        .find(|track| track.kind == 1)
+        .ok_or("Matroska has no video track")?;
+    if !matches!(track.codec.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC") {
+        return Err(format!("Unsupported Matroska video codec {}", track.codec));
+    }
+    let mut packets = Vec::new();
+    let mut times = Vec::new();
+    let mut ends = Vec::new();
+    for cluster in clusters {
+        let mut base = 0u64;
+        elements(cluster, 0, cluster.len(), |id, body| {
+            if id == 0xE7 {
+                base = ebml_uint(body)?;
+                return Ok(());
+            }
+            let (block, duration_ticks) = match id {
+                0xA3 => (body, None),
+                0xA0 => {
+                    let mut block = None;
+                    let mut duration = None;
+                    elements(body, 0, body.len(), |key, value| {
+                        match key {
+                            0xA1 => {
+                                if block.replace(value).is_some() {
+                                    return Err("BlockGroup contains multiple Blocks".into());
+                                }
+                            }
+                            0x9B => duration = Some(ebml_uint(value)?),
+                            _ => {}
+                        }
+                        Ok(())
+                    })?;
+                    (block.ok_or("BlockGroup has no Block")?, duration)
+                }
+                _ => return Ok(()),
+            };
+            let (number, relative, parts) = block_frames(block)?;
+            if number != track.number {
+                return Ok(());
+            }
+            let tick = i128::from(base) + i128::from(relative);
+            let start = tick
+                .checked_mul(i128::from(scale))
+                .ok_or("Matroska timestamp overflow")?;
+            let block_duration = duration_ticks
+                .map(|duration| {
+                    i128::from(duration)
+                        .checked_mul(i128::from(scale))
+                        .ok_or("Matroska duration overflow")
+                })
+                .transpose()?;
+            let default_duration =
+                (track.default_duration > 0).then_some(i128::from(track.default_duration));
+            if parts.len() > 1 && block_duration.is_none() && default_duration.is_none() {
+                return Err("Laced video block has no frame duration".into());
+            }
+            for (index, part) in parts.iter().enumerate() {
+                if part.is_empty() {
+                    return Err("Empty Matroska picture access unit".into());
+                }
+                let offset = if let Some(duration) = block_duration {
+                    duration
+                        .checked_mul(index as i128)
+                        .ok_or("Matroska duration overflow")?
+                        / parts.len() as i128
+                } else {
+                    default_duration
+                        .unwrap_or(0)
+                        .checked_mul(index as i128)
+                        .ok_or("Matroska duration overflow")?
+                };
+                let pts = start
+                    .checked_add(offset)
+                    .ok_or("Matroska timestamp overflow")?;
+                let frame_duration = block_duration
+                    .map(|duration| duration / parts.len() as i128)
+                    .or(default_duration);
+                times.push(pts);
+                ends.push(frame_duration.and_then(|duration| pts.checked_add(duration)));
+                packets.push(part.to_vec());
+            }
+            Ok(())
+        })?;
+    }
+    if packets.is_empty() {
+        return Err("Matroska has no picture blocks".into());
+    }
+    let mut display_to_decode: Vec<usize> = (0..packets.len()).collect();
+    display_to_decode.sort_by_key(|&index| (times[index], index));
+    let origin = times[display_to_decode[0]];
+    let pts_ns = times
+        .into_iter()
+        .map(|time| {
+            i64::try_from(time - origin).map_err(|_| "Matroska timestamp overflow".to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let known_end = ends.into_iter().flatten().max();
+    let segment_end = segment_duration_ticks.and_then(|ticks| {
+        let ns = ticks * scale as f64;
+        (ns.is_finite() && ns >= 0.0 && ns <= i128::MAX as f64).then_some(ns.round() as i128)
+    });
+    let duration_ns = known_end
+        .or(segment_end)
+        .and_then(|end| u64::try_from(end - origin).ok());
+    Ok(MatroskaVideoPackets {
+        codec: track.codec.clone(),
+        config: track.private.clone(),
+        width: track.width,
+        height: track.height,
+        colour: track.colour,
+        packets,
+        pts_ns,
+        display_to_decode,
+        duration_ns,
+    })
+}
+
 pub(crate) fn matroska_compressed_audio(
     path: &Path,
 ) -> Result<Option<Vec<crate::footage::CompressedAudioTrack>>, String> {
     let data = std::fs::read(path).map_err(|error| error.to_string())?;
-    let mut tracks = Vec::new();
-    let mut clusters = Vec::new();
-    let mut scale = 1_000_000u64;
-    elements(&data, 0, data.len(), |id, payload| {
-        if id == 0x18538067 {
-            elements(payload, 0, payload.len(), |child, body| {
-                match child {
-                    0x1549A966 => elements(body, 0, body.len(), |key, value| {
-                        if key == 0x2AD7B1 { scale = ebml_uint(value)?; }
-                        Ok(())
-                    })?,
-                    0x1654AE6B => elements(body, 0, body.len(), |key, value| {
-                        if key == 0xAE { tracks.push(mkv_track(value)?); }
-                        Ok(())
-                    })?,
-                    0x1F43B675 => clusters.push(body.to_vec()),
-                    _ => {}
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
-    })?;
-    if scale == 0 { return Err("Invalid Matroska timestamp scale".into()); }
+    let (tracks, clusters, scale, _) = mkv_container(&data)?;
     let audio: Vec<_> = tracks.iter().filter(|track| track.kind == 2).collect();
-    let video_number = tracks.iter().find(|track| track.kind == 1).map(|track| track.number)
+    let video_number = tracks
+        .iter()
+        .find(|track| track.kind == 1)
+        .map(|track| track.number)
         .ok_or("Matroska has no video track")?;
-    if audio.iter().any(|track| track.codec != "A_AAC") { return Ok(None); }
+    if audio.iter().any(|track| track.codec != "A_AAC") {
+        return Ok(None);
+    }
     let mut output = Vec::with_capacity(audio.len());
     for track in &audio {
         if track.output_rate > 0 && track.output_rate != track.rate {
             return Err("Only AAC-LC audio is decodable".into());
         }
-        let prefix = track.private.get(..2)
+        let prefix = track
+            .private
+            .get(..2)
             .ok_or("Matroska AAC configuration is truncated")?;
         let config = [prefix[0], prefix[1]];
         if track.private.len() > 2 {
             // The two-byte AudioSpecificConfig is followed by an optional
             // sync extension. MP4's compact configuration can retain this
             // stream only when that extension declares SBR absent.
-            let extension = track.private.get(2..5)
+            let extension = track
+                .private
+                .get(2..5)
                 .ok_or("Matroska AAC extension is truncated")?;
             let header = u16::from_be_bytes([extension[0], extension[1]]);
-            if header >> 5 != 0x2b7 || header & 31 != 5
-                || extension[2] != 0 || track.private[5..].iter().any(|byte| *byte != 0) {
-                return Err("Matroska AAC extension cannot be represented by the MP4 audio track".into());
+            if header >> 5 != 0x2b7
+                || header & 31 != 5
+                || extension[2] != 0
+                || track.private[5..].iter().any(|byte| *byte != 0)
+            {
+                return Err(
+                    "Matroska AAC extension cannot be represented by the MP4 audio track".into(),
+                );
             }
         }
         let (rate, channels) = mkv_aac_format(config)?;
@@ -861,8 +1068,16 @@ pub(crate) fn matroska_compressed_audio(
         }
         output.push(crate::footage::CompressedAudioTrack {
             spec: crate::media_pipeline::mp4::AudioTrackSpec::aac(
-                if track.name.is_empty() { "Sound" } else { &track.name },
-                track.language, rate, channels, config),
+                if track.name.is_empty() {
+                    "Sound"
+                } else {
+                    &track.name
+                },
+                track.language,
+                rate,
+                channels,
+                config,
+            ),
             samples: Vec::new(),
             durations: Vec::new(),
             media_start: u64::try_from(delay / 1_000_000_000)
@@ -875,35 +1090,50 @@ pub(crate) fn matroska_compressed_audio(
     for cluster in clusters {
         let mut base = 0u64;
         elements(&cluster, 0, cluster.len(), |id, payload| {
-            if id == 0xE7 { base = ebml_uint(payload)?; }
-            let block = if id == 0xA3 { Some(payload.to_vec()) } else if id == 0xA0 {
+            if id == 0xE7 {
+                base = ebml_uint(payload)?;
+            }
+            let block = if id == 0xA3 {
+                Some(payload.to_vec())
+            } else if id == 0xA0 {
                 let mut found = None;
                 elements(payload, 0, payload.len(), |key, value| {
-                    if key == 0xA1 { found = Some(value.to_vec()); }
+                    if key == 0xA1 {
+                        found = Some(value.to_vec());
+                    }
                     Ok(())
                 })?;
                 found
-            } else { None };
+            } else {
+                None
+            };
             if let Some(block) = block {
                 let (number, relative, parts) = block_frames(&block)?;
                 if number == video_number && first_video_time.is_none() {
                     let timestamp = i128::from(base) + i128::from(relative);
-                    if timestamp < 0 { return Err("Negative Matroska picture timestamp".into()); }
+                    if timestamp < 0 {
+                        return Err("Negative Matroska picture timestamp".into());
+                    }
                     first_video_time = Some(timestamp * i128::from(scale));
                 }
                 if let Some(index) = audio.iter().position(|track| track.number == number) {
                     let timestamp = i128::from(base) + i128::from(relative);
-                    if timestamp < 0 { return Err("Negative Matroska AAC timestamp".into()); }
+                    if timestamp < 0 {
+                        return Err("Negative Matroska AAC timestamp".into());
+                    }
                     let timestamp_ns = timestamp * i128::from(scale);
                     let first = *first_time[index].get_or_insert(timestamp_ns);
                     let sample_count = output[index].samples.len() as i128;
-                    let expected_ns = first + sample_count * 1024 * 1_000_000_000
-                        / i128::from(output[index].spec.sample_rate);
+                    let expected_ns = first
+                        + sample_count * 1024 * 1_000_000_000
+                            / i128::from(output[index].spec.sample_rate);
                     if (timestamp_ns - expected_ns).abs() > i128::from(scale) + 1_000_000 {
                         return Err("Matroska AAC timestamps are not continuous".into());
                     }
                     for part in parts {
-                        if part.is_empty() { return Err("Empty Matroska AAC access unit".into()); }
+                        if part.is_empty() {
+                            return Err("Empty Matroska AAC access unit".into());
+                        }
                         output[index].samples.push(part.to_vec());
                         output[index].durations.push(1024);
                     }
@@ -920,7 +1150,10 @@ pub(crate) fn matroska_compressed_audio(
         let audio_time = audio_time.ok_or("Matroska AAC track has no timestamp")?;
         let delay_ns = video_time - audio_time;
         if delay_ns < 0 {
-            return Err("Matroska audio begins after the first picture; its offset cannot be represented".into())
+            return Err(
+                "Matroska audio begins after the first picture; its offset cannot be represented"
+                    .into(),
+            );
         }
         track.video_delay_ms = u64::try_from((delay_ns + 500_000) / 1_000_000)
             .map_err(|_| "Matroska picture delay exceeds output precision")?;
@@ -929,14 +1162,37 @@ pub(crate) fn matroska_compressed_audio(
 }
 
 fn mkv_aac_format(config: [u8; 2]) -> Result<(u32, u16), String> {
-    if config[0] >> 3 != 2 { return Err("Matroska AAC is not low complexity audio".into()); }
+    if config[0] >> 3 != 2 {
+        return Err("Matroska AAC is not low complexity audio".into());
+    }
     let index = usize::from(((config[0] & 7) << 1) | (config[1] >> 7));
-    let rate = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000,
-        22_050, 16_000, 12_000, 11_025, 8_000, 7_350]
-        .get(index).copied().ok_or("Unsupported Matroska AAC sample rate")?;
+    let rate = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8_000, 7_350,
+    ]
+    .get(index)
+    .copied()
+    .ok_or("Unsupported Matroska AAC sample rate")?;
     let channels = u16::from((config[1] >> 3) & 15);
-    if !matches!(channels, 1 | 2 | 6) { return Err("Unsupported Matroska AAC channel layout".into()); }
+    if !matches!(channels, 1 | 2 | 6) {
+        return Err("Unsupported Matroska AAC channel layout".into());
+    }
     Ok((rate, channels))
+}
+fn mkv_avc_colour(
+    decoder: &crate::media_pipeline::h264::BaselineH264Decoder,
+    colour: MatroskaColour,
+    height: usize,
+) -> (u16, bool) {
+    let matrix = decoder.vui_matrix_coefficients().map(u16::from)
+        .filter(|&matrix| matrix != 2)
+        .or_else(|| colour.matrix.and_then(|matrix| u16::try_from(matrix).ok())
+            .filter(|&matrix| matrix != 2))
+        .unwrap_or(if height >= 720 { 1 } else { 6 });
+    let full_range = decoder.vui_full_range()
+        .or_else(|| match colour.range { Some(1) => Some(false), Some(2) => Some(true), _ => None })
+        .unwrap_or(false);
+    (matrix, full_range)
 }
 fn append_mkv_block(
     p: &[u8],
@@ -944,6 +1200,7 @@ fn append_mkv_block(
     duration: Option<u64>,
     default_frame_ticks: Option<u64>,
     video_number: u64,
+    colour: MatroskaColour,
     audio_numbers: &[u64],
     decoder: &mut Option<crate::media_pipeline::h264::BaselineH264Decoder>,
     frames: &mut Vec<Vec<u8>>,
@@ -972,8 +1229,15 @@ fn append_mkv_block(
                     return Err("Matroska picture dimensions change".into());
                 }
                 *shape = Some(dimensions);
-                frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
-                    &frame.y, &frame.u, &frame.v, frame.width, frame.height,
+                let (matrix, full_range) = mkv_avc_colour(decoder, colour, frame.height);
+                frames.push(crate::media_pipeline::color::yuv420p_matrix_to_rgb24(
+                    &frame.y,
+                    &frame.u,
+                    &frame.v,
+                    frame.width,
+                    frame.height,
+                    matrix,
+                    full_range,
                 )?);
             } else {
                 video_samples.push(body.to_vec());
@@ -1014,33 +1278,7 @@ fn read_matroska_inner(
     decode_sound: bool,
 ) -> Result<Clip, String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
-    let mut tracks = Vec::new();
-    let mut clusters = Vec::new();
-    let mut scale = 1_000_000u64;
-    elements(&data, 0, data.len(), |id, p| {
-        if id == 0x18538067 {
-            elements(p, 0, p.len(), |child, body| {
-                match child {
-                    0x1549A966 => elements(body, 0, body.len(), |id, value| {
-                        if id == 0x2AD7B1 {
-                            scale = ebml_uint(value)?;
-                        }
-                        Ok(())
-                    })?,
-                    0x1654AE6B => elements(body, 0, body.len(), |id, value| {
-                        if id == 0xAE {
-                            tracks.push(mkv_track(value)?);
-                        }
-                        Ok(())
-                    })?,
-                    0x1F43B675 => clusters.push(body.to_vec()),
-                    _ => {}
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
-    })?;
+    let (tracks, clusters, scale, _) = mkv_container(&data)?;
     let video = if decode_video {
         tracks.iter().find(|t| t.kind == 1)
     } else {
@@ -1077,17 +1315,8 @@ fn read_matroska_inner(
     if decode_sound {
         for track in &audio {
             match track.codec.as_str() {
-                "A_PCM/FLOAT/IEEE"
-                | "A_PCM/INT/LIT"
-                | "A_PCM/INT/BIG"
-                | "A_AC3"
-                | "A_FLAC"
-                | "A_OPUS"
-                | "A_VORBIS"
-                | "A_ALAC"
-                | "A_MPEG/L3"
-                | "A_MPEG/L2"
-                | "A_MPEG/L1" => {}
+                "A_PCM/FLOAT/IEEE" | "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_AC3" | "A_FLAC"
+                | "A_OPUS" | "A_VORBIS" | "A_ALAC" | "A_MPEG/L3" | "A_MPEG/L2" | "A_MPEG/L1" => {}
                 "A_AAC" | "A_AAC/MPEG4/LC" | "A_AAC/MPEG2/LC" => {
                     if track.output_rate > 0 && track.output_rate != track.rate {
                         return Err("Only AAC-LC audio is decodable".into());
@@ -1118,6 +1347,7 @@ fn read_matroska_inner(
     let mut ticks = Vec::new();
     let mut shape = None;
     let video_number = video.map_or(u64::MAX, |v| v.number);
+    let video_colour = video.map_or(MatroskaColour::default(), |v| v.colour);
     let default_frame_ticks = video
         .and_then(|v| (v.default_duration > 0 && scale > 0).then(|| v.default_duration / scale))
         .filter(|v| *v > 0);
@@ -1134,6 +1364,7 @@ fn read_matroska_inner(
                     None,
                     default_frame_ticks,
                     video_number,
+                    video_colour,
                     &audio_numbers,
                     &mut decoder,
                     &mut frames,
@@ -1164,6 +1395,7 @@ fn read_matroska_inner(
                     duration,
                     default_frame_ticks,
                     video_number,
+                    video_colour,
                     &audio_numbers,
                     &mut decoder,
                     &mut frames,
