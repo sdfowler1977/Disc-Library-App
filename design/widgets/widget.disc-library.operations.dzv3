@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:53cbaedc43dde9535dd2bf0e4b5779b9946cc9425f5a4ee513d8158852433e3c",
+  "content_digest": "sha256:d821f0db5e666597a216a4562ef5f9ab93d4f26a5cebe562571c4b2fdbd75fc8",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -22,6 +22,7 @@
     "scene_transitions": {"label":"Scene transitions","fields":["source:path","second:path","output:path","style:choice:cross_fade|cut|wipe","shape:choice:equal_power|linear","duration_seconds:float"]},
     "mixer_widgets": {"label":"Mixer widgets","fields":["source:path","output:path","gain_db:float","pan:float","mute:bool","solo:bool","eq_bands:list:kind.text|frequency_hz.float|gain_db.float|q.float"]},
     "capture_studio_widgets": {"label":"Capture studio widgets","fields":["commands:list:widget.text|command.text|parameter.text|rows.uint|columns.uint|index.uint|label.text|runs.text"]},
+    "universal_auto_capture": {"label":"Universal auto capture","actions":["plan","capture"],"fields":["mode:choice:standard_auto|professional","source:path","monitor:text","window:text","region:text","fps:uint","output_height:uint","resource_profile:choice:standard|performance|yolo","black_luma:uint","min_area_fraction:float","motion_threshold:float","auto_start:bool","auto_stop:bool","auto_crop:bool","auto_upscale:bool","output:path","duration_seconds:uint","max_frames:uint","crop_top:uint","crop_bottom:uint","crop_left:uint","crop_right:uint","bitrate_kbps:uint"]},
     "hw_encoder_tuning": {"label":"Hardware encoder tuning","fields":["action:choice:plan|renegotiate","codec:choice:auto|h264|hevc|av1","hardware:bool","quality:choice:normal|high|maximum","width:uint","height:uint","frame_rate:uint","bitrate_kbps:uint"]},
     "workload_scheduler": {"label":"Workload scheduler","fields":["action:choice:schedule|status","width:uint","height:uint","channels:uint","preferred:choice:auto|npu|gpu|cpu"]},
     "accel_kernels": {"label":"Accelerator kernels","fields":["action:choice:scan|bind|dispatch","width:uint","height:uint","kernel:choice:nearest|bilinear|bicubic|lanczos3","tile_width:uint","tile_height:uint"]},

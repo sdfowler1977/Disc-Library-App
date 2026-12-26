@@ -4640,6 +4640,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "universal_auto_capture"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
             values.insert("action".into(), self.action.into());
@@ -5370,6 +5371,8 @@ impl App {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"
+            } else if value == "universal_auto_capture" {
+                "plan"
             } else {
                 "render"
             };
@@ -5604,6 +5607,21 @@ impl App {
                 self.operation
                     .bool_defaults
                     .insert("aspect_locked".into(), aspect_locked);
+            }
+            if value == "universal_auto_capture" {
+                // The four automation toggles live in the settings registry
+                // and default to true there, so the panel seeds them from the
+                // registry rather than showing false against a true default.
+                let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+                for (key, dotted) in [
+                    ("auto_start", crate::universal_auto_capture::AUTO_START_KEY),
+                    ("auto_stop", crate::universal_auto_capture::AUTO_STOP_KEY),
+                    ("auto_crop", crate::universal_auto_capture::AUTO_CROP_KEY),
+                    ("auto_upscale", crate::universal_auto_capture::AUTO_UPSCALE_KEY),
+                ] {
+                    let saved = settings.get_bool(dotted).unwrap_or(true);
+                    self.operation.bool_defaults.insert(key.into(), saved);
+                }
             }
             if value == "layout_scaling" { self.operation.fields.insert("action".into(), "profile".into()); }
             self.operation.rows.clear();
@@ -6389,6 +6407,8 @@ impl App {
                 ("captions", "fix_overlaps") => "Fix overlaps",
                 ("captions", "layout") => "Layout",
                 ("captions", "decode_cea") => "Decode CEA",
+                ("universal_auto_capture", "plan") => "Plan",
+                ("universal_auto_capture", "capture") => "Capture",
                 ("restore_presets", "list") => "List",
                 ("restore_presets", "show") => "Show",
                 ("restore_presets", "plan") => "Plan",

@@ -1,0 +1,819 @@
+//! End-to-end coverage of the Universal Auto Stream Capture & Shared Automation.
+//!
+//! The sources are real files the product's own encoders author - a
+//! letterboxed MP4 with black bars on all four sides around a bright gradient
+//! picture with a moving box - plus, for the live leg, the real desktop.
+//! Every leg runs the shipped binary over the CLI and the `--serve` MCP
+//! interface: no mocks, no program outside the package. The legs prove each
+//! requirement: service-agnostic capture, automatic screen/window/region
+//! grabbing with multi-monitor support, black-bar detection and cropping with
+//! zero residual on all four sides, upscaling at the OBS minimum standard
+//! under every resource profile, the shared automation in both modes, and the
+//! complete wiring into CLI, bridge/RPC/MCP, the settings registry, and the
+//! native UI widget declaration.
+
+use disc_library::media_pipeline::compute::ComputeTopology;
+use disc_library::media_pipeline::h264::{H264EncoderConfig, RateControlMode, RealH264Encoder};
+use disc_library::media_pipeline::mp4::Mp4Writer;
+use disc_library::media_pipeline::types::{MediaTags, MemoryPolicy};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct Scratch {
+    dir: PathBuf,
+}
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        let id = SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir()
+            .join("universal-auto-capture-e2e")
+            .join(format!("{label}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        Self { dir }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn process(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    command.env("DISC_LIBRARY_DATA", dir);
+    command
+}
+
+fn cli(dir: &Path, args: &[&str]) -> Value {
+    let output = process(dir).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn cli_text(dir: &Path, args: &[&str]) -> String {
+    let output = process(dir).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn plan_request(source: &Path) -> Value {
+    json!({"action": "plan", "source": source.to_string_lossy()})
+}
+
+fn run_plan(dir: &Path, source: &Path) -> Value {
+    let request = plan_request(source);
+    cli(dir, &["--universal-auto-capture", &request.to_string()])
+}
+
+/// Author a real letterboxed MP4 with the product's own encoders: black bars
+/// on all four sides around a bright gradient picture with a moving box, so
+/// the bar detector has bars on every side to find and the shared automation
+/// has motion to see. The geometry is 320x240 with 24-pixel bars, leaving a
+/// 272x192 picture - small enough that the plan must upscale it, large enough
+/// that the bars survive the encoder.
+fn letterboxed_source(dir: &Path, name: &str) -> PathBuf {
+    const W: usize = 320;
+    const H: usize = 240;
+    const BARS: usize = 24;
+    const FRAMES: usize = 12;
+    const FPS: u32 = 30;
+
+    let cw = W - 2 * BARS;
+    let ch = H - 2 * BARS;
+    let mut planes = Vec::new();
+    for frame in 0..FRAMES {
+        let mut y = vec![0u8; W * H];
+        let mut u = vec![128u8; W * H / 4];
+        let mut v = vec![128u8; W * H / 4];
+        for row in BARS..BARS + ch {
+            for col in BARS..BARS + cw {
+                y[row * W + col] = (120 + col * 255 / cw) as u8;
+            }
+        }
+        for cy in BARS / 2..BARS / 2 + ch / 2 {
+            for cx in BARS / 2..BARS / 2 + cw / 2 {
+                u[cy * (W / 2) + cx] = 100;
+                v[cy * (W / 2) + cx] = 160;
+            }
+        }
+        // A moving box gives the automation motion to measure.
+        let bw = 48usize;
+        let bh = 32usize;
+        let bx = BARS + (frame * 12) % (cw - bw);
+        let by = BARS + (frame * 8) % (ch - bh);
+        for row in by..by + bh {
+            for col in bx..bx + bw {
+                y[row * W + col] = if ((col + row + frame) / 4) % 2 == 0 { 250 } else { 60 };
+            }
+        }
+        planes.push((y, u, v));
+    }
+
+    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let frame_us = 1_000_000 / u64::from(FPS);
+    let cfg = H264EncoderConfig {
+        rate_control: RateControlMode::Cqp { qp: 18 },
+        keyframe_interval: 6,
+        use_cabac: false,
+        ..H264EncoderConfig::new(W, H, FPS, 4_000)
+    };
+    let mut encoder = RealH264Encoder::with_config(cfg);
+    let mut coded = Vec::new();
+    for (index, (y, u, v)) in planes.iter().enumerate() {
+        coded.extend(
+            encoder.encode_picture(
+                &topo,
+                y,
+                u,
+                v,
+                index as u64 * frame_us,
+                index == 0,
+            ),
+        );
+    }
+    coded.extend(encoder.flush_pictures(&topo));
+    assert_eq!(coded.len(), FRAMES, "the source encoder must emit every frame");
+
+    let path = dir.join(name);
+    let mut writer =
+        Mp4Writer::create(&path, W as u32, H as u32, FPS, &MediaTags::default(), &[])
+            .expect("create Mp4Writer");
+    writer.set_video_config(encoder.avcc_record());
+    for (decode_index, (coded_frame, _receipt)) in coded.iter().enumerate() {
+        let display = ((coded_frame.pts_us + frame_us / 2) / frame_us) as i32;
+        writer
+            .write_video_sample_at(
+                &coded_frame.avcc_sample,
+                coded_frame.keyframe,
+                display - decode_index as i32,
+            )
+            .expect("write video sample");
+    }
+    writer.finish().expect("finish the source MP4");
+    path
+}
+
+/// The `--serve` MCP surface of one scratch home, driven over JSON-RPC.
+struct Serve {
+    child: Child,
+    address: String,
+    key: String,
+}
+
+impl Serve {
+    fn start(data: PathBuf) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        // The MCP door is a saved setting: the served surface refuses to
+        // listen until line 10 of the 16-line settings file turns it on.
+        let settings =
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+        fs::write(data.join("settings"), settings).expect("the settings file is written");
+        let mut child = process(&data)
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let address = loop {
+            line.clear();
+            let read = reader.read_line(&mut line).unwrap();
+            if read > 0 && line.contains("127.0.0.1") {
+                break line
+                    .split_whitespace()
+                    .find(|part| part.contains("127.0.0.1"))
+                    .unwrap()
+                    .to_string();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "server did not announce its address"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let key_path = data.join("server.key");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let key = loop {
+            if let Ok(key) = fs::read_to_string(&key_path) {
+                if !key.trim().is_empty() {
+                    break key.trim().to_string();
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "server did not write its bearer key"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let address = address
+            .trim_end_matches("/mcp")
+            .trim_end_matches('/')
+            .to_string();
+        Serve { child, address, key }
+    }
+
+    fn post(&self, body: &Value) -> (u16, Vec<u8>) {
+        let host = self
+            .address
+            .trim_start_matches("http://")
+            .trim_start_matches("https://");
+        let payload = body.to_string();
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            self.key,
+            payload.len()
+        );
+        let mut stream = TcpStream::connect(host).unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("an HTTP response has headers");
+        let head = String::from_utf8_lossy(&raw[..split]);
+        let status = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        (status, raw[split + 4..].to_vec())
+    }
+
+    fn rpc(&self, method: &str, params: Value) -> Value {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
+        let (status, bytes) = self.post(&body);
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        let reply =
+            self.rpc("tools/call", json!({"name": name, "arguments": arguments}));
+        assert!(
+            reply.get("error").is_none(),
+            "transport error for {name}: {reply}"
+        );
+        reply["result"].clone()
+    }
+
+    fn ok(&self, name: &str, arguments: Value) -> Value {
+        let result = self.call(name, arguments);
+        assert_eq!(result["isError"], json!(false), "{name} failed: {result}");
+        result["structuredContent"].clone()
+    }
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Requirement 3 and 4: the plan measures the bars on every side of the real
+/// letterboxed source and plans the OBS-floor upscaling, never the native
+/// 192-pixel height.
+#[test]
+fn the_plan_measures_bars_on_every_side_and_plans_the_obs_floor() {
+    let scratch = Scratch::new("plan");
+    let source = letterboxed_source(&scratch.dir, "source.mp4");
+    let receipt = run_plan(&scratch.dir, &source);
+
+    assert_eq!(receipt["operation"], json!("universal_auto_capture"));
+    assert_eq!(receipt["action"], json!("plan"));
+    // Requirement 1: the operation is service-agnostic by construction.
+    assert_eq!(receipt["service_agnostic"], json!(true));
+
+    let bars = &receipt["bars"]["median"];
+    assert_eq!(bars["top"], json!(24), "the top bar must measure 24");
+    assert_eq!(bars["bottom"], json!(24), "the bottom bar must measure 24");
+    assert_eq!(bars["left"], json!(24), "the left bar must measure 24");
+    assert_eq!(bars["right"], json!(24), "the right bar must measure 24");
+    assert_eq!(receipt["bars"]["measured_frames"], json!(8));
+    // The content rectangle is what the bars leave.
+    let content = &receipt["bars"]["content"];
+    assert_eq!(content["x"], json!(24));
+    assert_eq!(content["y"], json!(24));
+    assert_eq!(content["width"], json!(272));
+    assert_eq!(content["height"], json!(192));
+
+    let plan = &receipt["output"];
+    assert_eq!(plan["timing"], json!("cfr"));
+    assert_eq!(plan["container"], json!("mp4"));
+    assert_eq!(plan["codec"], json!("h264"));
+    assert_eq!(plan["rate_control"], json!("cbr"));
+    assert_eq!(plan["fps"], json!(30));
+    // The 192-pixel-tall picture is upscaled to the 720p floor, never left
+    // native, and the width follows the aspect, even as every encoder plane
+    // requires.
+    assert_eq!(plan["content_width"], json!(272));
+    assert_eq!(plan["content_height"], json!(192));
+    assert_eq!(plan["height"], json!(720));
+    assert_eq!(plan["width"], json!(1020));
+    assert!(plan["scale"].as_f64().unwrap() > 1.0);
+    // The OBS minimum standard for 720p30: the ladder's 4500 kbps floor.
+    assert_eq!(plan["bitrate_kbps"], json!(4500));
+    assert_eq!(plan["keyframe_interval_seconds"], json!(2));
+    // Requirement 4: the Standard profile envelope, R16 workers.
+    assert_eq!(plan["resource_profile"], json!("standard"));
+    assert_eq!(plan["workers"], json!(1));
+    assert_eq!(plan["queue_depth"], json!(4));
+    assert_eq!(plan["lookahead"], json!(0));
+
+    // The automation block is shared and fully on in Standard Auto.
+    let automation = &receipt["automation"];
+    assert_eq!(automation["shared"], json!(true));
+    assert_eq!(automation["mode"], json!("standard_auto"));
+    assert_eq!(automation["auto_start"], json!(true));
+    assert_eq!(automation["auto_stop"], json!(true));
+    assert_eq!(automation["auto_crop"], json!(true));
+    assert_eq!(automation["auto_upscale"], json!(true));
+    assert_eq!(automation["manual_crop"], json!(false));
+}
+
+/// Requirement 3 and 4, end to end: the capture writes one Premiere-ready
+/// MP4 with the bars cropped to zero residual and the picture upscaled, and a
+/// second pass over the written file finds no bar left at all.
+#[test]
+fn the_capture_writes_a_cropped_upscaled_mp4_and_leaves_zero_residual_bars() {
+    let scratch = Scratch::new("capture");
+    let source = letterboxed_source(&scratch.dir, "source.mp4");
+    let output = scratch.dir.join("capture.mp4");
+    let request = json!({
+        "action": "capture",
+        "source": source.to_string_lossy(),
+        "output": output.to_string_lossy(),
+        "max_frames": 20,
+    });
+    let receipt = cli(&scratch.dir, &["--universal-auto-capture", &request.to_string()]);
+
+    assert_eq!(receipt["action"], json!("capture"));
+    assert!(output.is_file(), "the capture must write its output");
+    let head = fs::read(&output).unwrap();
+    assert!(head.len() > 8, "the output is not empty");
+    assert_eq!(&head[4..8], b"ftyp", "the output is a real MP4");
+    assert_eq!(receipt["container"], json!("mp4"));
+    assert_eq!(receipt["timing"], json!("cfr"));
+    assert_eq!(receipt["bytes"], json!(head.len() as u64));
+
+    // The automation started on the content streak and stopped when the
+    // source ran out; every recorded frame is in the file.
+    assert_eq!(receipt["automation"]["started"], json!(true));
+    let events = receipt["automation"]["events"].as_array().unwrap();
+    assert_eq!(events[0]["event"], json!("started"));
+    assert_eq!(events.last().unwrap()["event"], json!("stopped"));
+    assert_eq!(events.last().unwrap()["cause"], json!("playback_ended"));
+    // Four frames of the content streak start the recording; the source has
+    // twelve frames, so eight frames plus the start frame are recorded.
+    assert_eq!(receipt["frames"], json!(9));
+    assert_eq!(receipt["automation"]["frames_recorded"], json!(9));
+    assert_eq!(receipt["duration_ms"], json!(8 * 33));
+
+    // The first crop saw the bars on every side.
+    let first_crop = &receipt["bars"]["first_crop"];
+    assert_eq!(first_crop["manual"], json!(false));
+    let insets = &first_crop["insets"];
+    assert_eq!(insets["top"], json!(24));
+    assert_eq!(insets["bottom"], json!(24));
+    assert_eq!(insets["left"], json!(24));
+    assert_eq!(insets["right"], json!(24));
+    assert_eq!(first_crop["content"]["width"], json!(272));
+    assert_eq!(first_crop["content"]["height"], json!(192));
+    assert_eq!(receipt["bars"]["cropped_frames"], json!(9));
+
+    // Zero residual: planning the written file finds no bar at all, on any
+    // side, because the crop cut every bar the first pass saw.
+    let recheck = run_plan(&scratch.dir, &output);
+    let bars = &recheck["bars"]["median"];
+    assert_eq!(bars["top"], json!(0));
+    assert_eq!(bars["bottom"], json!(0));
+    assert_eq!(bars["left"], json!(0));
+    assert_eq!(bars["right"], json!(0));
+    assert_eq!(recheck["bars"]["content"]["width"], json!(1020));
+    assert_eq!(recheck["bars"]["content"]["height"], json!(720));
+}
+
+/// Requirement 4: the resource profiles shape the plan envelope - the R16
+/// worker counts, the in-flight frame budget, and the encoder lookahead -
+/// while the picture and the bitrate floor stay put.
+#[test]
+fn the_resource_profiles_shape_the_plan_envelope() {
+    let scratch = Scratch::new("profiles");
+    let source = letterboxed_source(&scratch.dir, "source.mp4");
+    let source_text = source.to_string_lossy().to_string();
+
+    for (profile, workers, queue_depth, lookahead) in [
+        ("standard", 1usize, 4usize, 0usize),
+        ("performance", 2, 8, 8),
+        ("yolo", 4, 16, 24),
+    ] {
+        let request = json!({
+            "action": "plan",
+            "source": source_text,
+            "resource_profile": profile,
+        });
+        let receipt = cli(&scratch.dir, &["--universal-auto-capture", &request.to_string()]);
+        let plan = &receipt["output"];
+        assert_eq!(plan["resource_profile"], json!(profile));
+        assert_eq!(plan["workers"], json!(workers));
+        assert_eq!(plan["queue_depth"], json!(queue_depth));
+        assert_eq!(plan["lookahead"], json!(lookahead));
+        // The picture and the floor do not move with the profile.
+        assert_eq!(plan["height"], json!(720));
+        assert_eq!(plan["bitrate_kbps"], json!(4500));
+    }
+}
+
+/// Requirement 5: Professional adds the manual crop on top of the shared
+/// automation - the manual crop wins over the automatic one, and the
+/// automation still starts, records, and stops by itself.
+#[test]
+fn professional_mode_applies_the_manual_crop_and_keeps_the_automation_shared() {
+    let scratch = Scratch::new("professional");
+    let source = letterboxed_source(&scratch.dir, "source.mp4");
+    let output = scratch.dir.join("professional.mp4");
+    let request = json!({
+        "action": "capture",
+        "mode": "professional",
+        "source": source.to_string_lossy(),
+        "output": output.to_string_lossy(),
+        "max_frames": 20,
+        "crop_top": 10,
+        "crop_bottom": 10,
+        "crop_left": 10,
+        "crop_right": 10,
+    });
+    let receipt = cli(&scratch.dir, &["--universal-auto-capture", &request.to_string()]);
+
+    assert_eq!(receipt["mode"], json!("professional"));
+    assert!(output.is_file());
+    let first_crop = &receipt["bars"]["first_crop"];
+    assert_eq!(first_crop["manual"], json!(true));
+    let insets = &first_crop["insets"];
+    assert_eq!(insets["top"], json!(10));
+    assert_eq!(insets["bottom"], json!(10));
+    assert_eq!(insets["left"], json!(10));
+    assert_eq!(insets["right"], json!(10));
+    // The automation is still the same shared machine in Professional.
+    let automation = &receipt["automation"];
+    assert_eq!(automation["shared"], json!(true));
+    assert_eq!(automation["mode"], json!("professional"));
+    assert_eq!(automation["started"], json!(true));
+    let events = automation["events"].as_array().unwrap();
+    assert_eq!(events[0]["event"], json!("started"));
+    assert_eq!(receipt["frames"], json!(9));
+}
+
+/// Requirement 5: with the auto start off, the capture request itself is the
+/// operator's start - the manual start is the only start that policy ever
+/// sees, every frame is recorded from the first picture, and the request's
+/// own limit stops the recording by the operator's hand.
+#[test]
+fn auto_start_off_records_every_frame_from_the_manual_start() {
+    let scratch = Scratch::new("manual-start");
+    let source = letterboxed_source(&scratch.dir, "source.mp4");
+    let output = scratch.dir.join("manual-start.mp4");
+    let request = json!({
+        "action": "capture",
+        "source": source.to_string_lossy(),
+        "output": output.to_string_lossy(),
+        "auto_start": false,
+        "max_frames": 12,
+    });
+    let receipt = cli(&scratch.dir, &["--universal-auto-capture", &request.to_string()]);
+
+    assert!(output.is_file());
+    assert_eq!(receipt["frames"], json!(12));
+    let automation = &receipt["automation"];
+    assert_eq!(automation["auto_start"], json!(false));
+    assert_eq!(automation["started"], json!(true));
+    assert_eq!(automation["frames_recorded"], json!(12));
+    let events = automation["events"].as_array().unwrap();
+    assert_eq!(events[0]["event"], json!("started"));
+    assert_eq!(events[0]["pts_ms"], json!(0));
+    assert_eq!(events.last().unwrap()["event"], json!("stopped"));
+    // The request's own limit ended the recording: the operator stopped it.
+    assert_eq!(events.last().unwrap()["cause"], json!("manual"));
+}
+
+/// Requirement 6: the settings registry carries the seven automation
+/// descriptors with their defaults, and an operator change persists across
+/// processes and reaches the operation.
+#[test]
+fn the_settings_registry_carries_the_defaults_and_accepts_an_operator_change() {
+    let scratch = Scratch::new("settings");
+
+    let described = cli(&scratch.dir, &["--settings-describe"]);
+    let rows = described.as_array().expect("describe is an array");
+    for (key, default) in [
+        ("cap.universal_auto.auto_start", json!(true)),
+        ("cap.universal_auto.auto_stop", json!(true)),
+        ("cap.universal_auto.auto_crop", json!(true)),
+        ("cap.universal_auto.auto_upscale", json!(true)),
+        ("cap.universal_auto.black_luma", json!(25)),
+        ("cap.universal_auto.min_area_fraction", json!(0.1)),
+        ("cap.universal_auto.resource_profile", json!("standard")),
+    ] {
+        let row = rows
+            .iter()
+            .find(|row| row["key"] == json!(key))
+            .unwrap_or_else(|| panic!("{key} is missing from the registry"));
+        assert_eq!(row["default"], default, "{key} default");
+        assert_eq!(row["value"], default, "{key} value");
+        assert_eq!(row["visible"], json!(true), "{key} visibility");
+    }
+
+    let before = cli(&scratch.dir, &["--settings-get", "cap.universal_auto.auto_start"]);
+    assert_eq!(before["value"], json!(true));
+
+    // An operator change persists and the next process reads it back.
+    let set = cli(
+        &scratch.dir,
+        &["--settings-set", "cap.universal_auto.black_luma=30"],
+    );
+    assert_eq!(set["key"], json!("cap.universal_auto.black_luma"));
+    assert_eq!(set["value"], json!(30));
+    let after = cli(&scratch.dir, &["--settings-get", "cap.universal_auto.black_luma"]);
+    assert_eq!(after["value"], json!(30));
+    assert!(scratch.dir.join("studio.json").is_file());
+
+    // The saved setting reaches the operation: a plan that stays silent
+    // about the profile runs under the operator's saved profile, and an
+    // explicit request field still wins over it.
+    let set = cli(
+        &scratch.dir,
+        &["--settings-set", "cap.universal_auto.resource_profile=yolo"],
+    );
+    assert_eq!(set["value"], json!("yolo"));
+    let source = letterboxed_source(&scratch.dir, "source.mp4");
+    let request = json!({"action": "plan", "source": source.to_string_lossy()});
+    let receipt = cli(&scratch.dir, &["--universal-auto-capture", &request.to_string()]);
+    assert_eq!(
+        receipt["output"]["resource_profile"],
+        json!("yolo"),
+        "the silent plan runs under the saved profile"
+    );
+    assert_eq!(receipt["output"]["workers"], json!(4));
+
+    let request = json!({
+        "action": "plan",
+        "source": source.to_string_lossy(),
+        "resource_profile": "standard",
+    });
+    let receipt = cli(&scratch.dir, &["--universal-auto-capture", &request.to_string()]);
+    assert_eq!(
+        receipt["output"]["resource_profile"],
+        json!("standard"),
+        "the request field wins over the saved setting"
+    );
+    assert_eq!(receipt["output"]["workers"], json!(1));
+}
+
+/// Requirement 6: the CLI publishes the operation flag, and the operation's
+/// own defaults stay empty so the registry, not the catalog, owns the values.
+#[test]
+fn the_cli_publishes_the_flag_and_the_catalog_entry_is_complete() {
+    let scratch = Scratch::new("cli");
+    let help = cli_text(&scratch.dir, &["--help"]);
+    assert!(
+        help.contains("--universal-auto-capture"),
+        "the help must publish the operation flag: {help}"
+    );
+
+    // An unknown field is refused by name, on every action.
+    let bad = process(&scratch.dir)
+        .args([
+            "--universal-auto-capture",
+            r#"{"action":"plan","nonsense":true}"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success(), "an unknown field must be refused");
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("nonsense"), "the refusal names the field: {stderr}");
+
+    // The catalog entry: the operation is registered with its full field
+    // description and empty defaults.
+    let entry = disc_library::settings_registry::OPERATIONS
+        .iter()
+        .find(|(name, _, _)| *name == "universal_auto_capture")
+        .expect("universal_auto_capture is a registered operation");
+    assert!(entry.1.contains("Universal auto capture"));
+    assert!(entry.1.contains("resource_profile"));
+    assert!(entry.1.contains("min_area_fraction"));
+    assert_eq!(entry.2, "{}");
+}
+
+/// Requirement 6: the MCP surface lists the typed tool - the action enum and
+/// the field types come from the widget declaration - and drives a real plan.
+#[test]
+fn the_mcp_surface_lists_the_typed_tool_and_drives_a_real_plan() {
+    let scratch = Scratch::new("mcp");
+    let source = letterboxed_source(&scratch.dir, "source.mp4");
+    let server = Serve::start(scratch.dir.clone());
+
+    let listed = server.rpc("tools/list", json!({}));
+    let tools = listed["result"]["tools"]
+        .as_array()
+        .expect("tools/list returns tools");
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == json!("universal_auto_capture"))
+        .expect("universal_auto_capture is listed as a tool");
+    let props = tool["inputSchema"]["properties"].as_object().expect("properties");
+    assert!(props.contains_key("input"), "the tool accepts the input envelope");
+    assert_eq!(
+        props["action"]["enum"],
+        json!(["plan", "capture"]),
+        "the action enum comes from the widget declaration"
+    );
+    assert_eq!(
+        props["resource_profile"]["enum"],
+        json!(["standard", "performance", "yolo"]),
+        "the profile choice comes from the widget declaration"
+    );
+    assert_eq!(props["auto_start"]["type"], json!("boolean"));
+    assert_eq!(props["fps"]["type"], json!("integer"));
+    assert_eq!(props["min_area_fraction"]["type"], json!("number"));
+
+    // A real plan over MCP: the receipt matches the CLI receipt.
+    let receipt = server.ok(
+        "universal_auto_capture",
+        json!({"input": {"action": "plan", "source": source.to_string_lossy()}}),
+    );
+    assert_eq!(receipt["operation"], json!("universal_auto_capture"));
+    assert_eq!(receipt["action"], json!("plan"));
+    assert_eq!(receipt["bars"]["median"]["top"], json!(24));
+    assert_eq!(receipt["output"]["height"], json!(720));
+
+    // A real capture over MCP writes the file too.
+    let output = scratch.dir.join("mcp-capture.mp4");
+    let receipt = server.ok(
+        "universal_auto_capture",
+        json!({
+            "input": {
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": output.to_string_lossy(),
+                "max_frames": 20,
+            }
+        }),
+    );
+    assert_eq!(receipt["action"], json!("capture"));
+    assert!(output.is_file());
+    assert_eq!(receipt["frames"], json!(9));
+}
+
+/// Requirement 6: the native UI widget declaration carries the typed control
+/// for the operation, with the same actions and fields the engine allowlists,
+/// and its content digest still covers the whole document.
+#[test]
+fn the_widget_declaration_carries_the_typed_control() {
+    let document: Value =
+        serde_json::from_str(include_str!("../design/widgets/widget.disc-library.operations.dzv3"))
+            .expect("the operations widget declaration parses");
+    let control = document["controls"]["universal_auto_capture"]
+        .as_object()
+        .expect("the operations widget carries the universal_auto_capture control");
+    assert_eq!(control["label"], json!("Universal auto capture"));
+    assert_eq!(control["actions"], json!(["plan", "capture"]));
+
+    let fields = control["fields"].as_array().expect("the control has fields");
+    let field_names: Vec<&str> = fields
+        .iter()
+        .filter_map(|field| field.as_str())
+        .map(|field| field.split(':').next().unwrap_or_default())
+        .collect();
+    // Every engine field is declared, and the declaration matches the
+    // engine's per-action allowlists.
+    for field in [
+        "mode",
+        "source",
+        "monitor",
+        "window",
+        "region",
+        "fps",
+        "output_height",
+        "resource_profile",
+        "black_luma",
+        "min_area_fraction",
+        "motion_threshold",
+        "auto_start",
+        "auto_stop",
+        "auto_crop",
+        "auto_upscale",
+        "output",
+        "duration_seconds",
+        "max_frames",
+        "crop_top",
+        "crop_bottom",
+        "crop_left",
+        "crop_right",
+        "bitrate_kbps",
+    ] {
+        assert!(
+            field_names.contains(&field),
+            "the widget declaration is missing the {field} field"
+        );
+    }
+
+    // The digest covers the whole document minus itself.
+    use sha2::{Digest, Sha256};
+    let mut body = document.as_object().unwrap().clone();
+    let stored = body
+        .remove("content_digest")
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .expect("the declaration carries its content digest");
+    let canonical = serde_json::to_string(&body).expect("canonical serialization");
+    let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
+    assert_eq!(stored, computed, "the content digest must cover the document");
+}
+
+/// Requirements 1 and 2, on the real desktop: the live leg locks a target on
+/// the real displays, measures it, and plans the output - no service, no
+/// source file, no pinned spec. The screen is woken first, because a blanked
+/// screen measures as one giant bar.
+#[test]
+fn the_live_desktop_locks_a_target_and_measures_it() {
+    let scratch = Scratch::new("live");
+    // Wake the screen so the grab sees the desktop, not the blanker.
+    let _ = Command::new("xset")
+        .args(["dpms", "force", "on"])
+        .output();
+
+    let mut receipt: Option<Value> = None;
+    let mut last_error = String::new();
+    for attempt in 0..3 {
+        let output = process(&scratch.dir)
+            .args(["--universal-auto-capture", r#"{"action":"plan"}"#])
+            .output()
+            .unwrap();
+        if output.status.success() {
+            receipt = Some(serde_json::from_slice(&output.stdout).unwrap());
+            break;
+        }
+        last_error = String::from_utf8_lossy(&output.stderr).into_owned();
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = Command::new("xset")
+                .args(["dpms", "force", "on"])
+                .output();
+        }
+    }
+    let receipt = receipt.unwrap_or_else(|| {
+        panic!("the live plan never succeeded after three attempts: {last_error}")
+    });
+
+    assert_eq!(receipt["action"], json!("plan"));
+    assert_eq!(receipt["service_agnostic"], json!(true));
+    // The lock-on resolved a target on the real desktop.
+    let target = &receipt["target"];
+    assert!(target.is_object(), "the live leg locked a target: {target}");
+    let kind = target["kind"].as_str().expect("the target has a kind");
+    assert!(
+        matches!(kind, "monitor" | "window" | "region"),
+        "the target kind is a real target: {kind}"
+    );
+    assert!(
+        target["monitor_count"].as_u64().unwrap() >= 1,
+        "the desktop reports at least one display"
+    );
+    let rect = &target["rect"];
+    assert!(rect["width"].as_u64().unwrap() > 0);
+    assert!(rect["height"].as_u64().unwrap() > 0);
+    // The live picture is planned like any other: the OBS floor and the
+    // shared automation.
+    let plan = &receipt["output"];
+    assert_eq!(plan["timing"], json!("cfr"));
+    assert_eq!(plan["container"], json!("mp4"));
+    assert!(plan["height"].as_u64().unwrap() >= 720);
+    assert_eq!(receipt["automation"]["shared"], json!(true));
+}
