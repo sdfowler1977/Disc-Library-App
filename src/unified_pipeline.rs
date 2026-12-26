@@ -449,8 +449,7 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
     let video_bytes = delivery.video_bytes;
     let audio_bytes = delivery.audio_bytes;
     let container = delivery.recorder.finish()?;
-    // The recording stopped cleanly; the journal no longer names it.
-    crate::recording_recovery_prompt::note_recording_stop(&request.output)?;
+    delivery.journal.finish();
     if keep_subtitles && matches!(subtitle_mode.as_str(), "sidecar_srt" | "all") {
         deliver_subtitle_sidecar(&request.source, kind, &delivery.output);
     }
@@ -490,6 +489,7 @@ struct Delivery {
     output: PathBuf,
     plan: DeliveryPlan,
     recorder: Recorder,
+    journal: crate::recording_recovery_prompt::Recording,
     picture_ticks: u32,
     encoder: RealH264Encoder,
     engine: upscale_rust::Engine,
@@ -599,9 +599,7 @@ impl Delivery {
         if recorder.track_count() != sound_count + 1 {
             return Err("The container does not carry one track per soundtrack".into());
         }
-        // The crash journal names this recording from the moment its container
-        // is open, so a kill at any later point leaves it offered for recovery.
-        crate::recording_recovery_prompt::note_recording_start(&request.output, "mp4")?;
+        let journal = crate::recording_recovery_prompt::Recording::start(&request.output, "mp4");
         report(follower, Stage::Pictures, 0, 0, "The container is open");
         let topology = ComputeTopology::discover(
             match request.resources {
@@ -616,6 +614,7 @@ impl Delivery {
             output: request.output.clone(),
             plan: plan.clone(),
             recorder,
+            journal,
             picture_ticks,
             encoder,
             engine,

@@ -34,7 +34,7 @@ const MOVES_FILE: &str = "moves.json";
 const REVIEW_DIR: &str = "review";
 
 /// The decisions a recording offers, in the order the interface presents them.
-const ACTIONS: [&str; 5] = ["list", "recover", "keep_partial", "discard", "restore"];
+pub(crate) const ACTIONS: [&str; 5] = ["list", "recover", "keep_partial", "discard", "restore"];
 
 /// The fields one call to this operation carries.
 const INPUT_FIELDS: [&str; 2] = ["action", "path"];
@@ -218,58 +218,200 @@ fn write_entries<T>(name: &str, entries: &[T], to_json: fn(&T) -> Value) -> Resu
     write_json_atomic(&state_dir(), name, &value)
 }
 
-/// Name one recording as open in the journal. A recording that restarts over
-/// the same path replaces its earlier entry, so the journal never holds two
-/// sessions for one file.
-pub fn note_recording_start(path: &Path, container: &str) -> Result<(), String> {
-    let mut entries = read_entries(JOURNAL_FILE, JournalEntry::from_json)?;
-    let recorded = path.to_string_lossy().into_owned();
-    entries.retain(|entry| entry.path != recorded);
-    entries.push(JournalEntry {
-        session: new_session(),
-        path: recorded,
-        container: container.to_owned(),
-        started_unix_ms: now_unix_ms(),
-    });
-    write_entries(JOURNAL_FILE, &entries, JournalEntry::to_json)
+// Serialize read-modify-write across capture, CLI, and served processes.
+// Kernel locks expire on process exit. Stale files alone never signal ownership.
+fn state_lock(name: &str) -> Result<fs::File, String> {
+    let dir = state_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(name))
+        .map_err(|e| format!("{name}: {e}"))?;
+    let start = std::time::Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) if start.elapsed().as_secs() < 3 => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            Err(e) => return Err(format!("{name}: {e}")),
+        }
+    }
 }
 
-/// Follow a recording whose output moved to another segment file, keeping the
-/// one session the recording carries.
-pub fn note_recording_rotate(from: &Path, to: &Path, container: &str) -> Result<(), String> {
-    let mut entries = read_entries(JOURNAL_FILE, JournalEntry::from_json)?;
-    let recorded_from = from.to_string_lossy().into_owned();
-    let recorded_to = to.to_string_lossy().into_owned();
-    if let Some(entry) = entries
-        .iter_mut()
-        .find(|entry| entry.path == recorded_from)
-    {
-        entry.path = recorded_to;
-        entry.container = container.to_owned();
-    } else {
-        entries.retain(|entry| entry.path != recorded_to);
-        entries.push(JournalEntry {
+fn absolute_path(path: &Path) -> String {
+    std::path::absolute(path)
+        .unwrap_or_else(|_| path.to_owned())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn active(entry: &JournalEntry) -> bool {
+    if !entry.session.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let path = state_dir().join(format!("{}.active", entry.session));
+    fs::File::open(path)
+        .is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
+}
+
+// A writer must still be protected when a damaged journal cannot accept
+// new entries. Shared locks let readers see the owner path on Windows.
+// Only a *live* lock counts, never the presence of a file after a crash.
+fn live_paths() -> std::collections::BTreeSet<PathBuf> {
+    use std::io::Read;
+    let mut paths = std::collections::BTreeSet::new();
+    let Ok(files) = fs::read_dir(state_dir()) else {
+        return paths;
+    };
+    for file in files.flatten() {
+        let path = file.path();
+        if path.extension().is_none_or(|ext| ext != "active")
+            || !file.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            continue;
+        }
+        let Ok(mut lock) = fs::File::open(path) else {
+            continue;
+        };
+        if matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)) {
+            let mut recorded = String::new();
+            if lock.read_to_string(&mut recorded).is_ok() && !recorded.is_empty() {
+                paths.insert(identity(Path::new(&recorded)));
+            }
+        }
+    }
+    paths
+}
+
+fn warn(error: String) {
+    eprintln!("Recording recovery: {error}");
+}
+
+/// The owner keeps its session lock until the writer closes or the process
+/// exits. Dropping without finishing leaves the current segment recoverable.
+pub(crate) struct Recording {
+    entry: JournalEntry,
+    ownership: Option<fs::File>,
+}
+
+impl Recording {
+    pub(crate) fn start(path: &Path, container: &str) -> Self {
+        let entry = JournalEntry {
             session: new_session(),
-            path: recorded_to,
+            path: absolute_path(path),
             container: container.to_owned(),
             started_unix_ms: now_unix_ms(),
-        });
+        };
+        let mut recording = Self {
+            entry,
+            ownership: None,
+        };
+        recording.track_segment();
+        recording
     }
-    write_entries(JOURNAL_FILE, &entries, JournalEntry::to_json)
+
+    fn track_segment(&mut self) {
+        self.ownership.take();
+        let dir = state_dir();
+        let path = dir.join(format!("{}.active", self.entry.session));
+        self.ownership = fs::create_dir_all(dir)
+            .and_then(|_| fs::write(&path, &self.entry.path))
+            .and_then(|_| fs::File::open(&path))
+            .and_then(|file| {
+                file.try_lock_shared()?;
+                Ok(file)
+            })
+            .map_err(|e| warn(format!("{}: {e}", path.display())))
+            .ok();
+        if let Err(error) = self.publish() {
+            warn(error);
+        }
+    }
+
+    fn publish(&self) -> Result<(), String> {
+        let _lock = state_lock("journal.lock")?;
+        let mut entries = read_entries(JOURNAL_FILE, JournalEntry::from_json)?;
+        entries.retain(|e| e.path != self.entry.path && e.session != self.entry.session);
+        entries.push(self.entry.clone());
+        write_entries(JOURNAL_FILE, &entries, JournalEntry::to_json)
+    }
+
+    fn rotate(&mut self, next: &Path) {
+        self.mark_clean_segment();
+        self.entry.path = absolute_path(next);
+        self.track_segment();
+    }
+
+    pub(crate) fn finish(&mut self) {
+        self.mark_clean_segment();
+        if let Err(error) = clear_journal(|e| e.session == self.entry.session) {
+            warn(error);
+        }
+        self.release();
+    }
+
+    // A clean transport stream has no footer. A finished fragmented movie
+    // intentionally retains its fragments. Remember the exact file state
+    // so the directory scan does not undo the clean stop.
+    fn mark_clean_segment(&self) {
+        if matches!(self.entry.container.as_str(), "ts" | "fmp4") {
+            let path = Path::new(&self.entry.path);
+            let result = state_lock("decisions.lock").and_then(|_lock| mark_reviewed(path));
+            if let Err(error) = result {
+                warn(error);
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        if let Some(file) = self.ownership.take() {
+            drop(file);
+            let _ = fs::remove_file(state_dir().join(format!("{}.active", self.entry.session)));
+        }
+    }
 }
 
-/// Clear the journal entry of a recording that stopped cleanly. A failure
-/// here leaves the entry in place; the next scan then offers the recording for
-/// a decision instead of the prompt going blind.
-pub fn note_recording_stop(path: &Path) -> Result<(), String> {
-    let mut entries = read_entries(JOURNAL_FILE, JournalEntry::from_json)?;
-    let recorded = path.to_string_lossy().into_owned();
-    let before = entries.len();
-    entries.retain(|entry| entry.path != recorded);
-    if entries.len() == before {
-        return Ok(());
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.release();
     }
-    write_entries(JOURNAL_FILE, &entries, JournalEntry::to_json)
+}
+
+pub(crate) fn open_container(
+    path: &Path,
+    options: crate::container_recording::ContainerEncodeOptions,
+) -> Result<crate::container_recording::ContainerMediaSink, String> {
+    let container = options.container.key();
+    let mut sink = crate::container_recording::ContainerMediaSink::create(path, options)?;
+    let mut recording = Recording::start(path, container);
+    sink.observe_segments(Box::new(move |next| match next {
+        Some(path) => recording.rotate(path),
+        None => recording.finish(),
+    }));
+    Ok(sink)
+}
+
+fn clear_journal(remove: impl Fn(&JournalEntry) -> bool) -> Result<bool, String> {
+    let _lock = state_lock("journal.lock")?;
+    let mut entries = read_entries(JOURNAL_FILE, JournalEntry::from_json)?;
+    let before = entries.len();
+    entries.retain(|entry| !remove(entry));
+    if entries.len() == before {
+        return Ok(false);
+    }
+    write_entries(JOURNAL_FILE, &entries, JournalEntry::to_json)?;
+    Ok(true)
+}
+
+fn note_recording_stop(path: &Path) -> bool {
+    let recorded = absolute_path(path);
+    clear_journal(|entry| absolute_path(Path::new(&entry.path)) == recorded && !active(entry))
+        .map_err(warn)
+        .unwrap_or(false)
 }
 
 /// Whether the launch prompt is enabled. The setting is read at every use;
@@ -428,17 +570,14 @@ fn iso_bmff_head(head: &[u8]) -> bool {
 /// every 192. A file whose first packets do not line up is not a transport
 /// stream.
 fn ts_packet_stride(head: &[u8]) -> Option<usize> {
-    for stride in [188usize, 192] {
-        if head.len() < stride + 4 {
-            continue;
-        }
-        let first = head[0] == 0x47;
-        let second = head[stride] == 0x47;
-        if first && second {
-            return Some(stride);
-        }
-    }
-    None
+    [188, 192].into_iter().find(|&stride| {
+        let offset = if stride == 192 && head.first() != Some(&0x47) {
+            4
+        } else {
+            0
+        };
+        head.get(offset) == Some(&0x47) && head.get(offset + stride) == Some(&0x47)
+    })
 }
 
 /// Name the container family of a file from its first bytes.
@@ -458,8 +597,8 @@ fn sniff_container(head: &[u8]) -> &'static str {
     if head.len() >= 16
         && head[..16]
             == [
-                0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0x00, 0xaa, 0x00,
-                0x62, 0xce, 0x6c,
+                0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11, 0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62,
+                0xce, 0x6c,
             ]
     {
         return "asf";
@@ -504,15 +643,28 @@ fn inspect_iso(path: &Path) -> Result<FileState, String> {
         });
     }
     let duration_ms = if fragments > 0 {
-        tracks.iter().map(|track| track.duration_ms).max().unwrap_or(0)
+        tracks
+            .iter()
+            .map(|track| track.duration_ms)
+            .max()
+            .unwrap_or(0)
     } else {
-        probe
-            .duration_ms
-            .max(tracks.iter().map(|track| track.duration_ms).max().unwrap_or(0))
+        probe.duration_ms.max(
+            tracks
+                .iter()
+                .map(|track| track.duration_ms)
+                .max()
+                .unwrap_or(0),
+        )
     };
     let total_samples: u64 = tracks.iter().map(|track| track.samples).sum();
-    let finalized = fragments == 0 && probe.has_moov && (probe.duration_ms > 0 || total_samples > 0);
-    let container = if probe.major_brand == "qt" { "mov" } else { "mp4" };
+    let finalized =
+        fragments == 0 && probe.has_moov && (probe.duration_ms > 0 || total_samples > 0);
+    let container = if probe.major_brand == "qt" {
+        "mov"
+    } else {
+        "mp4"
+    };
     Ok(FileState {
         container: container.to_owned(),
         finalized,
@@ -532,7 +684,7 @@ fn ebml_vint(buf: &[u8], pos: usize, keep_marker: bool) -> Option<(u64, usize, b
         marker >>= 1;
         width += 1;
     }
-    if width > 8 || pos + width > buf.len() {
+    if first == 0 || pos + width > buf.len() {
         return None;
     }
     let mut value = if keep_marker {
@@ -552,21 +704,23 @@ fn ebml_vint(buf: &[u8], pos: usize, keep_marker: bool) -> Option<(u64, usize, b
 fn mkv_tracks(buf: &[u8]) -> Vec<TrackListing> {
     let mut tracks = Vec::new();
     let mut pos = 0usize;
-    // The EBML element header.
-    if let Some((_, width, _)) = ebml_vint(buf, pos, true) {
-        pos += width;
-    }
-    // Skip the EBML header content, then read the Segment header.
+    // Walk whole elements, including both the ID and size of the EBML header.
     loop {
-        let Some((id, width, _)) = ebml_vint(buf, pos, true) else { break };
-        let Some((size, size_width, unknown)) = ebml_vint(buf, pos + width, false) else { break };
+        let Some((id, width, _)) = ebml_vint(buf, pos, true) else {
+            break;
+        };
+        let Some((size, size_width, unknown)) = ebml_vint(buf, pos + width, false) else {
+            break;
+        };
         let data = pos + width + size_width;
         if id == 0x1853_8067 {
             // The Segment: walk its children until the Tracks element is
             // read or a cluster ends the header region.
             let mut inner = data;
             loop {
-                let Some((child_id, child_width, _)) = ebml_vint(buf, inner, true) else { break };
+                let Some((child_id, child_width, _)) = ebml_vint(buf, inner, true) else {
+                    break;
+                };
                 let Some((child_size, child_size_width, child_unknown)) =
                     ebml_vint(buf, inner + child_width, false)
                 else {
@@ -633,28 +787,18 @@ fn mkv_tracks(buf: &[u8]) -> Vec<TrackListing> {
                                     0x86 => {
                                         // CodecID.
                                         if field_end_data > field_data {
-                                            track.codec =
-                                                String::from_utf8_lossy(&buf[field_data..field_end_data])
-                                                    .into_owned();
+                                            track.codec = String::from_utf8_lossy(
+                                                &buf[field_data..field_end_data],
+                                            )
+                                            .into_owned();
                                         }
                                     }
                                     0x22B5_9C => {
-                                        // Language: three packed characters.
-                                        if field_end_data - field_data >= 3 {
-                                            let letter = |value: u16| {
-                                                (b'a' as u16 - 1 + value) as u8
-                                            };
-                                            let packed = u16::from_be_bytes([
-                                                buf[field_data + 1],
-                                                buf[field_data + 2],
-                                            ]);
-                                            track.language = String::from_utf8_lossy(&[
-                                                buf[field_data],
-                                                letter(packed >> 10),
-                                                letter((packed >> 5) & 0x1f),
-                                            ])
-                                            .into_owned();
-                                        }
+                                        track.language = String::from_utf8_lossy(
+                                            &buf[field_data..field_end_data],
+                                        )
+                                        .trim_end_matches('\0')
+                                        .to_owned();
                                     }
                                     _ => {}
                                 }
@@ -662,11 +806,7 @@ fn mkv_tracks(buf: &[u8]) -> Vec<TrackListing> {
                             }
                             tracks.push(track);
                         }
-                        entry_pos = if entry_size_width + entry_size as usize == 0 {
-                            entry_data + 1
-                        } else {
-                            (entry_data + entry_size as usize).max(entry_data + 1)
-                        };
+                        entry_pos = entry_data + entry_size as usize;
                     }
                     break;
                 }
@@ -677,12 +817,16 @@ fn mkv_tracks(buf: &[u8]) -> Vec<TrackListing> {
                 inner = if child_unknown {
                     buf.len()
                 } else {
-                    (child_data + child_size as usize).max(child_data + 1)
+                    child_data + child_size as usize
                 };
             }
             break;
         }
-        pos = if unknown { buf.len() } else { (data + size as usize).max(data + 1) };
+        pos = if unknown {
+            buf.len()
+        } else {
+            data + size as usize
+        };
     }
     tracks
 }
@@ -695,12 +839,13 @@ fn inspect_mkv(path: &Path) -> Result<FileState, String> {
     let tracks = mkv_tracks(&head);
     let mut finalized = false;
     let mut pos = 0usize;
-    if let Some((_, width, _)) = ebml_vint(&head, pos, true) {
-        pos += width;
-    }
     loop {
-        let Some((id, width, _)) = ebml_vint(&head, pos, true) else { break };
-        let Some((size, size_width, unknown)) = ebml_vint(&head, pos + width, false) else { break };
+        let Some((id, width, _)) = ebml_vint(&head, pos, true) else {
+            break;
+        };
+        let Some((size, size_width, unknown)) = ebml_vint(&head, pos + width, false) else {
+            break;
+        };
         if id == 0x1853_8067 {
             finalized = !unknown;
             break;
@@ -719,80 +864,83 @@ fn inspect_mkv(path: &Path) -> Result<FileState, String> {
     })
 }
 
-/// The track list of an MPEG-TS recording: the stream list of the program
-/// map of the first program, read from the packet stream without rewriting
-/// anything.
-fn ts_tracks(buf: &[u8], stride: usize) -> Vec<TrackListing> {
-    let pmt_pid = match ts_pat_pmt_pid(buf, stride) {
-        Some(pid) => pid,
-        None => return Vec::new(),
+/// Return the first complete PSI section for this PID. The adaptation field,
+/// pointer field, section length and trailing CRC belong to the same packet.
+fn ts_section(buf: &[u8], stride: usize, pid: u16, table: u8) -> Option<&[u8]> {
+    let prefix = if stride == 192 && buf.first() != Some(&0x47) {
+        4
+    } else {
+        0
     };
+    buf.chunks_exact(stride).find_map(|chunk| {
+        let packet = &chunk[prefix..prefix + 188];
+        if packet[0] != 0x47
+            || packet[1] & 0xc0 != 0x40
+            || packet[3] & 0x10 == 0
+            || u16::from_be_bytes([packet[1] & 0x1f, packet[2]]) != pid
+        {
+            return None;
+        }
+        let start = if packet[3] & 0x20 == 0 {
+            4
+        } else {
+            5 + usize::from(packet[4])
+        };
+        let pos = start + 1 + usize::from(*packet.get(start)?);
+        let section = packet.get(pos..)?;
+        if section.first() != Some(&table) || section.len() < 3 {
+            return None;
+        }
+        let size = usize::from(u16::from_be_bytes([section[1] & 0x0f, section[2]]));
+        section.get(..3 + size)?.get(..size.checked_sub(1)?)
+    })
+}
+
+fn ts_tracks(buf: &[u8], stride: usize) -> Vec<TrackListing> {
     let mut tracks = Vec::new();
-    let mut pos = 0usize;
-    while pos + stride <= buf.len() {
-        if buf[pos] != 0x47 {
-            pos += 1;
+    let Some(pmt_pid) = ts_section(buf, stride, 0, 0)
+        .and_then(|pat| pat.get(8..))
+        .and_then(|programs| programs.chunks_exact(4).find(|p| p[..2] != [0, 0]))
+        .map(|p| u16::from_be_bytes([p[2] & 0x1f, p[3]]))
+    else {
+        return tracks;
+    };
+    let Some(buf) = ts_section(buf, stride, pmt_pid, 2).filter(|p| p.len() >= 12) else {
+        return tracks;
+    };
+    let mut cursor = 12 + usize::from(u16::from_be_bytes([buf[10] & 0x0f, buf[11]]));
+    while cursor + 5 <= buf.len() {
+        let stream_type = buf[cursor];
+        let elementary_pid = (u16::from(buf[cursor + 1] & 0x1f) << 8) | u16::from(buf[cursor + 2]);
+        let es_info_length =
+            (u16::from(buf[cursor + 3] & 0x0f) << 8 | u16::from(buf[cursor + 4])) as usize;
+        let Some(descriptors) = buf.get(cursor + 5..cursor + 5 + es_info_length) else {
+            break;
+        };
+        let language = ts_stream_descriptor_language(descriptors);
+        cursor += 5 + es_info_length;
+        if elementary_pid == 0x1fff || elementary_pid == pmt_pid {
             continue;
         }
-        let pid = (u16::from(buf[pos + 1] & 0x1f) << 8) | u16::from(buf[pos + 2]);
-        let payload_start = buf[pos + 1] & 0x40 != 0;
-        pos += stride;
-        if pid != pmt_pid || !payload_start || pos >= buf.len() {
-            continue;
-        }
-        let mut offset = pos;
-        if buf[pos] & 0x10 != 0 {
-            if pos + 1 >= buf.len() {
-                continue;
-            }
-            let adaptation_length = usize::from(buf[pos + 1]);
-            offset += 1 + adaptation_length;
-        }
-        if offset + 3 > buf.len() || buf[offset] != 0x02 {
-            continue;
-        }
-        let section_length =
-            (u16::from(buf[offset + 1]) << 8 | u16::from(buf[offset + 2])) as usize;
-        if section_length < 9 || offset + 3 + section_length > buf.len() {
-            continue;
-        }
-        let section_end = offset + 3 + section_length;
-        let program_info_length =
-            (u16::from(buf[offset + 10]) << 8 | u16::from(buf[offset + 11])) as usize;
-        let mut cursor = offset + 12 + program_info_length;
-        while cursor + 5 <= section_end {
-            let stream_type = buf[cursor];
-            let elementary_pid =
-                (u16::from(buf[cursor + 1] & 0x1f) << 8) | u16::from(buf[cursor + 2]);
-            let es_info_length =
-                (u16::from(buf[cursor + 3]) << 8 | u16::from(buf[cursor + 4])) as usize;
-            let language = ts_stream_descriptor_language(
-                &buf[cursor + 5..(cursor + 5 + es_info_length).min(section_end)],
-            );
-            cursor += 5 + es_info_length;
-            if elementary_pid == 0xffff || elementary_pid == pmt_pid {
-                continue;
-            }
-            let (kind, codec) = match stream_type {
-                0x01 => ("video", "mpeg1".to_owned()),
-                0x02 => ("video", "mpeg2".to_owned()),
-                0x03 => ("audio", "mp1".to_owned()),
-                0x04 => ("audio", "mp2".to_owned()),
-                0x0f => ("audio", "mp4a".to_owned()),
-                0x1b => ("video", "avc1".to_owned()),
-                0x24 => ("video", "hevc".to_owned()),
-                0x81 => ("audio", "ac3".to_owned()),
-                0x00 | 0x05 | 0x06 => continue,
-                other => ("other", format!("stream-0x{other:02x}")),
-            };
-            tracks.push(TrackListing {
-                kind: kind.to_owned(),
-                codec,
-                language,
-                samples: 0,
-                duration_ms: 0,
-            });
-        }
+        let (kind, codec) = match stream_type {
+            0x01 => ("video", "mpeg1".to_owned()),
+            0x02 => ("video", "mpeg2".to_owned()),
+            0x03 => ("audio", "mp1".to_owned()),
+            0x04 => ("audio", "mp2".to_owned()),
+            0x0f => ("audio", "mp4a".to_owned()),
+            0x1b => ("video", "avc1".to_owned()),
+            0x24 => ("video", "hevc".to_owned()),
+            0x81 => ("audio", "ac3".to_owned()),
+            0x00 | 0x05 | 0x06 => continue,
+            other => ("other", format!("stream-0x{other:02x}")),
+        };
+        tracks.push(TrackListing {
+            kind: kind.to_owned(),
+            codec,
+            language,
+            samples: 0,
+            duration_ms: 0,
+        });
     }
     tracks
 }
@@ -806,69 +954,12 @@ fn ts_stream_descriptor_language(descriptors: &[u8]) -> String {
         if pos + 2 + length > descriptors.len() {
             break;
         }
-        if tag == 0x0b && length >= 2 {
-            let packed = u16::from_be_bytes([descriptors[pos + 2], descriptors[pos + 3]]);
-            let letter = |value: u16| (b'a' as u16 - 1 + value) as u8;
-            return String::from_utf8_lossy(&[
-                letter(packed >> 10),
-                letter((packed >> 5) & 0x1f),
-                letter(packed & 0x1f),
-            ])
-            .into_owned();
+        if tag == 0x0a && length >= 3 {
+            return String::from_utf8_lossy(&descriptors[pos + 2..pos + 5]).into_owned();
         }
         pos += 2 + length;
     }
     String::new()
-}
-
-/// The PID of the program map of the first program of a transport stream.
-fn ts_pat_pmt_pid(buf: &[u8], stride: usize) -> Option<u16> {
-    let mut pos = 0usize;
-    while pos + stride <= buf.len() {
-        if buf[pos] != 0x47 {
-            pos += 1;
-            continue;
-        }
-        let pid = (u16::from(buf[pos + 1] & 0x1f) << 8) | u16::from(buf[pos + 2]);
-        let payload_start = buf[pos + 1] & 0x40 != 0;
-        pos += stride;
-        if pid != 0x0000 || !payload_start || pos >= buf.len() {
-            continue;
-        }
-        let mut offset = pos;
-        if buf[pos] & 0x10 != 0 {
-            if pos + 1 >= buf.len() {
-                continue;
-            }
-            let adaptation_length = usize::from(buf[pos + 1]);
-            offset += 1 + adaptation_length;
-        }
-        if offset >= buf.len() {
-            continue;
-        }
-        let pointer = usize::from(buf[offset]);
-        let table = offset + 1 + pointer;
-        if table + 8 > buf.len() || buf[table] != 0x00 {
-            continue;
-        }
-        let section_length =
-            (u16::from(buf[table + 1]) << 8 | u16::from(buf[table + 2])) as usize;
-        if section_length < 9 || table + 3 + section_length > buf.len() {
-            continue;
-        }
-        let section_end = table + 3 + section_length;
-        let mut cursor = table + 8;
-        while cursor + 4 <= section_end {
-            let program_number = u16::from_be_bytes([buf[cursor], buf[cursor + 1]]);
-            let program_pid =
-                (u16::from(buf[cursor + 2] & 0x1f) << 8) | u16::from(buf[cursor + 3]);
-            cursor += 4;
-            if program_number != 0 {
-                return Some(program_pid);
-            }
-        }
-    }
-    None
 }
 
 /// Read the tracks and the completion state of a transport stream. A
@@ -891,180 +982,116 @@ fn inspect_ts(path: &Path) -> Result<FileState, String> {
     })
 }
 
-/// The track list of an FLV recording: the audio and video codecs of the tag
-/// stream, and whether the metadata duration a clean stop patches is positive.
-fn flv_scan(buf: &[u8]) -> (Vec<TrackListing>, bool, u64) {
-    let mut tracks = Vec::new();
-    let mut duration_known = false;
-    let mut last_timestamp_ms = 0u64;
-    if buf.len() < 13 || &buf[..3] != b"FLV" {
-        return (tracks, duration_known, last_timestamp_ms);
+/// Read tag headers and only the payload needed to identify each track.
+/// The initial previous-tag size follows DataOffset, and every tag has a
+/// four-byte trailer. The high byte of the timestamp follows the low 24 bits.
+fn flv_scan(path: &Path, full: bool) -> Result<(FileState, Option<u64>), String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let length = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut header = [0; 9];
+    file.read_exact(&mut header).map_err(|e| e.to_string())?;
+    let offset = u32::from_be_bytes(header[5..9].try_into().unwrap());
+    let mut pos = u64::from(offset) + 4;
+    if &header[..4] != b"FLV\x01" || offset < 9 || pos > length {
+        return Err("Invalid FLV header".into());
     }
-    let header_length = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
-    if header_length < 9 || header_length > buf.len() {
-        return (tracks, duration_known, last_timestamp_ms);
-    }
-    let mut pos = header_length;
-    let mut audio_codec: Option<String> = None;
-    let mut video_codec: Option<String> = None;
-    while pos + 11 <= buf.len() {
-        let tag_type = buf[pos];
-        let tag_size = (u32::from(buf[pos + 1]) << 16)
-            | (u32::from(buf[pos + 2]) << 8)
-            | u32::from(buf[pos + 3]);
-        let timestamp_ms = u64::from(buf[pos + 4])
-            | (u64::from(buf[pos + 5]) << 8)
-            | (u64::from(buf[pos + 6]) << 16);
-        if timestamp_ms > last_timestamp_ms {
-            last_timestamp_ms = timestamp_ms;
-        }
+    let mut tracks = Vec::<TrackListing>::new();
+    let mut duration = None;
+    let mut last_ms = 0;
+    while pos + 15 <= length && (full || pos < 4 * 1024 * 1024) {
+        file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
+        let mut tag = [0; 11];
+        file.read_exact(&mut tag).map_err(|e| e.to_string())?;
+        let size = u32::from_be_bytes([0, tag[1], tag[2], tag[3]]) as u64;
+        let stamp = u32::from_be_bytes([tag[7], tag[4], tag[5], tag[6]]) as u64;
         let payload = pos + 11;
-        if payload + tag_size as usize > buf.len() {
+        pos = payload + size + 4;
+        if pos > length {
             break;
         }
-        match tag_type {
-            0x08 => {
-                // Audio tag: the sound format names the codec.
-                let format = buf[payload] >> 4;
-                let codec = match format {
-                    0 => "pcm",
-                    1 => "adpcm",
-                    2 => "mp3",
-                    3 => "pcmle",
-                    4 => "ac3",
-                    10 => "mp4a",
-                    14 => "opus",
-                    _ => "unknown",
-                };
-                if audio_codec.as_deref() != Some(codec) {
-                    audio_codec = Some(codec.to_owned());
-                    tracks.push(TrackListing {
-                        kind: "audio".to_owned(),
-                        codec: codec.to_owned(),
-                        language: String::new(),
-                        samples: 0,
-                        duration_ms: 0,
-                    });
-                }
-            }
-            0x09 => {
-                // Video tag: the codec id names the codec.
-                let codec_id = buf[payload] & 0x0f;
-                let codec = match codec_id {
-                    2 | 5 | 6 => "screen",
-                    3 => "vp6",
-                    4 => "svq1",
-                    7 => "avc1",
-                    12 => "hevc",
-                    _ => "unknown",
-                };
-                if video_codec.as_deref() != Some(codec) {
-                    video_codec = Some(codec.to_owned());
-                    tracks.push(TrackListing {
-                        kind: "video".to_owned(),
-                        codec: codec.to_owned(),
-                        language: String::new(),
-                        samples: 0,
-                        duration_ms: 0,
-                    });
-                }
-            }
-            0x12 => {
-                // Script tag: the metadata duration is zero until a clean
-                // stop patches it, so a positive duration names a finished
-                // recording.
-                if let Some(duration) =
-                    flv_metadata_duration(&buf[payload..payload + tag_size as usize])
-                {
-                    if duration > 0.0 {
-                        duration_known = true;
-                    }
-                }
-            }
-            _ => {}
+        if size == 0 {
+            continue;
         }
-        pos = payload + tag_size as usize;
+        if tag[0] == 0x12 && duration.is_none() {
+            let mut script = vec![0; size as usize];
+            file.read_exact(&mut script).map_err(|e| e.to_string())?;
+            duration =
+                flv_duration_field(&script).map(|(at, seconds)| (payload + at as u64, seconds));
+        } else if matches!(tag[0], 8 | 9) {
+            last_ms = last_ms.max(stamp);
+            let mut bytes = [0; 5];
+            let count = size.min(5) as usize;
+            file.read_exact(&mut bytes[..count])
+                .map_err(|e| e.to_string())?;
+            let (kind, codec) = if tag[0] == 8 {
+                (
+                    "audio",
+                    match bytes[0] >> 4 {
+                        0 => "pcm",
+                        1 => "adpcm",
+                        2 => "mp3",
+                        3 => "pcmle",
+                        4 => "ac3",
+                        10 => "mp4a",
+                        14 => "opus",
+                        _ => "unknown",
+                    },
+                )
+            } else if bytes[0] & 0x80 != 0 && &bytes[1..] == b"hvc1" {
+                ("video", "hevc")
+            } else {
+                (
+                    "video",
+                    match bytes[0] & 15 {
+                        2 => "h263",
+                        3 | 6 => "screen",
+                        4 | 5 => "vp6",
+                        7 => "avc1",
+                        12 => "hevc",
+                        _ => "unknown",
+                    },
+                )
+            };
+            if !tracks
+                .iter()
+                .any(|track| track.kind == kind && track.codec == codec)
+            {
+                tracks.push(TrackListing {
+                    kind: kind.into(),
+                    codec: codec.into(),
+                    language: String::new(),
+                    samples: 0,
+                    duration_ms: 0,
+                });
+            }
+        }
     }
-    (tracks, duration_known, last_timestamp_ms)
+    let seconds = duration.map_or(0.0, |(_, value)| value);
+    let finalized = seconds.is_finite() && seconds > 0.0;
+    Ok((
+        FileState {
+            container: "flv".into(),
+            tracks,
+            finalized,
+            duration_ms: if finalized {
+                (seconds * 1000.0).round() as u64
+            } else {
+                last_ms
+            },
+        },
+        duration.map(|(offset, _)| offset),
+    ))
 }
 
-/// The metadata duration of an FLV script tag, in seconds, when the tag
-/// carries an onMetaData object with one.
-fn flv_metadata_duration(tag: &[u8]) -> Option<f64> {
-    let mut pos = 0usize;
-    // The script data is an AMF0 string naming the metadata object.
-    if tag.first() == Some(&0x02) {
-        if pos + 3 > tag.len() {
-            return None;
-        }
-        let length = (u16::from(tag[1]) << 8 | u16::from(tag[2])) as usize;
-        pos += 3 + length;
-    }
-    // The object is an ECMA array: a marker and a property count.
-    if tag.get(pos) == Some(&0x08) {
-        pos += 1;
-        if pos + 4 > tag.len() {
-            return None;
-        }
-        pos += 4;
-    }
-    // Property pairs: key, marker, value.
-    while pos + 3 < tag.len() {
-        let key_length = (u16::from(tag[pos]) << 8) | u16::from(tag[pos + 1]);
-        pos += 2;
-        if pos + key_length as usize + 9 > tag.len() {
-            return None;
-        }
-        let key = &tag[pos..pos + key_length as usize];
-        pos += key_length as usize;
-        let value_marker = tag[pos];
-        pos += 1;
-        if key == b"duration" && value_marker == 0x00 && pos + 8 <= tag.len() {
-            return Some(f64::from_be_bytes([
-                tag[pos],
-                tag[pos + 1],
-                tag[pos + 2],
-                tag[pos + 3],
-                tag[pos + 4],
-                tag[pos + 5],
-                tag[pos + 6],
-                tag[pos + 7],
-            ]));
-        }
-        // Skip the value by its marker.
-        pos += match value_marker {
-            0x00 => 8,
-            0x01 => 16,
-            0x02 => {
-                if pos + 2 > tag.len() {
-                    return None;
-                }
-                let length = (u16::from(tag[pos]) << 8) | u16::from(tag[pos + 1]);
-                pos += 2;
-                length as usize
-            }
-            0x05 | 0x08 | 0x09 | 0x0a | 0x0b | 0x10 => 0,
-            _ => return None,
-        };
-    }
-    None
-}
-
-/// Read the tracks and the completion state of an FLV recording.
 fn inspect_flv(path: &Path) -> Result<FileState, String> {
-    let head = read_head(path, 4 * 1024 * 1024)?;
-    let (tracks, duration_known, _) = flv_scan(&head);
-    Ok(FileState {
-        container: "flv".to_owned(),
-        finalized: duration_known,
-        duration_ms: 0,
-        tracks,
-    })
+    flv_scan(path, false).map(|(state, _)| state)
 }
 
 /// Read the container family and the completion state of one file.
 fn inspect_file(path: &Path) -> Result<FileState, String> {
-    let head = read_head(path, 64)?;
+    // Two sync bytes including the four-byte timestamp prefix of M2TS.
+    let head = read_head(path, 384)?;
     match sniff_container(&head) {
         "mp4" => inspect_iso(path),
         "mkv" => inspect_mkv(path),
@@ -1079,162 +1106,150 @@ fn inspect_file(path: &Path) -> Result<FileState, String> {
     }
 }
 
-/// Whether an orphaned file in a scan directory is an unfinished recording,
-/// and the state it is in. The journal names the recordings this product
-/// started; the scan directories hold the files a crash or a lost journal
-/// left behind. A hybrid or fragmented ISO file whose movie header still
-/// waits for its fragments, a Matroska file whose segment length the writer
-/// never patched, and an FLV file whose metadata duration was never patched
-/// are unfinished. A transport stream carries no end marker, so one the
-/// journal does not name is offered as an uncertain completion.
-fn orphan_state(path: &Path) -> Result<Option<String>, String> {
-    let head = read_head(path, 64)?;
-    match sniff_container(&head) {
-        "mp4" => {
-            let state = inspect_iso(path)?;
-            Ok(if state.finalized {
-                None
-            } else {
-                Some("partial".to_owned())
-            })
-        }
-        "mkv" => {
-            let state = inspect_mkv(path)?;
-            Ok(if state.finalized {
-                None
-            } else {
-                Some("partial".to_owned())
-            })
-        }
-        "flv" => {
-            let state = inspect_flv(path)?;
-            Ok(if state.finalized {
-                None
-            } else {
-                Some("partial".to_owned())
-            })
-        }
-        "ts" => Ok(Some("uncertain_completion".to_owned())),
-        _ => Ok(None),
-    }
+fn identity(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
 }
 
-/// Scan the journal and the configured recording directories for the
-/// recordings that are unfinished. Nothing is changed.
-pub fn scan() -> Result<Vec<UnfinishedRecording>, String> {
-    let journal = read_entries(JOURNAL_FILE, JournalEntry::from_json)?;
-    let reviewed = read_entries(REVIEWED_FILE, ReviewedEntry::from_json)?;
-    let mut found: Vec<UnfinishedRecording> = Vec::new();
-    let mut named: Vec<String> = Vec::new();
+fn scan_entries<T>(
+    name: &str,
+    parse: fn(&Value) -> Option<T>,
+    warnings: &mut Vec<String>,
+) -> Vec<T> {
+    read_entries(name, parse).unwrap_or_else(|error| {
+        warnings.push(error);
+        Vec::new()
+    })
+}
 
-    for entry in &journal {
+/// Inspect each file once, even when roots overlap. A broken entry must
+/// neither hide other recordings nor turn an unreadable file into a success.
+pub(crate) fn list() -> Result<Value, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut warnings = Vec::new();
+    let dirs = scan_dirs();
+    let journal = scan_entries(JOURNAL_FILE, JournalEntry::from_json, &mut warnings);
+    let reviewed = scan_entries(REVIEWED_FILE, ReviewedEntry::from_json, &mut warnings);
+    let moves = scan_entries(MOVES_FILE, MoveEntry::from_json, &mut warnings);
+    let mut excluded: BTreeSet<_> = moves
+        .iter()
+        .map(|m| identity(Path::new(&m.review_path)))
+        .collect();
+    excluded.extend(live_paths());
+    let mut candidates = BTreeMap::new();
+    for entry in journal {
         let path = PathBuf::from(&entry.path);
-        if !path.is_file() {
-            // The file is gone; the entry stays until a later action or a
-            // clean stop clears it, and the scan reports nothing about it.
+        let id = identity(&path);
+        if active(&entry) {
+            excluded.insert(id);
+        } else if path.is_file() {
+            candidates.insert(id, (path, Some(entry)));
+        }
+    }
+    for directory in &dirs {
+        let files = match fs::read_dir(directory) {
+            Ok(files) => files,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => {
+                warnings.push(format!("{}: {e}", directory.display()));
+                continue;
+            }
+        };
+        for item in files {
+            match item {
+                Ok(file) if file.file_type().is_ok_and(|kind| kind.is_file()) => {
+                    let path = file.path();
+                    candidates.entry(identity(&path)).or_insert((path, None));
+                }
+                Err(e) => warnings.push(format!("{}: {e}", directory.display())),
+                _ => {}
+            }
+        }
+    }
+
+    let mut recordings = Vec::new();
+    for (id, (path, entry)) in candidates {
+        if excluded.contains(&id) {
             continue;
         }
-        let metadata =
-            fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let recorded = absolute_path(&path);
+        let metadata = match fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(e) => {
+                warnings.push(format!("{recorded}: {e}"));
+                continue;
+            }
+        };
         let modified = modified_unix_ms(&path);
         if reviewed.iter().any(|mark| {
-            mark.path == entry.path
-                && mark.size_bytes == metadata.len()
+            mark.size_bytes == metadata.len()
                 && mark.modified_unix_ms == modified
+                && identity(Path::new(&mark.path)) == id
         }) {
             continue;
         }
-        let state = inspect_file(&path)?;
-        let video_track = state.tracks.iter().any(|track| track.kind == "video");
-        let audio_tracks = state.tracks.iter().filter(|track| track.kind == "audio").count();
-        found.push(UnfinishedRecording {
-            path: entry.path.clone(),
-            container: if state.container.is_empty() {
-                entry.container.clone()
+        let state = match inspect_file(&path) {
+            Ok(state) => state,
+            Err(error) => {
+                warnings.push(format!("{recorded}: {error}"));
+                let Some(ref owner) = entry else { continue };
+                FileState {
+                    container: owner.container.clone(),
+                    finalized: false,
+                    duration_ms: 0,
+                    tracks: vec![],
+                }
+            }
+        };
+        if entry.is_none()
+            && (state.finalized
+                || !matches!(
+                    state.container.as_str(),
+                    "mp4" | "mov" | "flv" | "ts" | "mkv"
+                ))
+        {
+            continue;
+        }
+        let uncertain = state.finalized || (entry.is_none() && state.container == "ts");
+        recordings.push(UnfinishedRecording {
+            path: recorded,
+            container: if state.container == "unknown" {
+                entry
+                    .as_ref()
+                    .map(|e| e.container.clone())
+                    .unwrap_or(state.container)
             } else {
-                state.container.clone()
+                state.container
             },
-            state: if state.finalized {
-                "uncertain_completion".to_owned()
+            state: if uncertain {
+                "uncertain_completion"
             } else {
-                "partial".to_owned()
-            },
+                "partial"
+            }
+            .to_owned(),
             size_bytes: metadata.len(),
             modified_unix_ms: modified,
             duration_ms: state.duration_ms,
-            video_track,
-            audio_tracks,
+            video_track: state.tracks.iter().any(|track| track.kind == "video"),
+            audio_tracks: state
+                .tracks
+                .iter()
+                .filter(|track| track.kind == "audio")
+                .count(),
             tracks: state.tracks,
-            session: Some(entry.session.clone()),
-            orphan: false,
+            orphan: entry.is_none(),
+            session: entry.map(|e| e.session),
         });
-        named.push(entry.path.clone());
     }
-
-    for directory in scan_dirs() {
-        if !directory.is_dir() {
-            continue;
-        }
-        let entries =
-            fs::read_dir(&directory).map_err(|e| format!("{}: {e}", directory.display()))?;
-        let mut candidates: Vec<PathBuf> = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.is_file())
-            .collect();
-        candidates.sort();
-        for path in candidates {
-            let recorded = path.to_string_lossy().into_owned();
-            if named.contains(&recorded) {
-                continue;
-            }
-            let metadata =
-                fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let modified = modified_unix_ms(&path);
-            if reviewed.iter().any(|mark| {
-                mark.path == recorded
-                    && mark.size_bytes == metadata.len()
-                    && mark.modified_unix_ms == modified
-            }) {
-                continue;
-            }
-            let Some(state) = orphan_state(&path)? else {
-                continue;
-            };
-            let inspected = inspect_file(&path)?;
-            let video_track = inspected.tracks.iter().any(|track| track.kind == "video");
-            let audio_tracks = inspected.tracks.iter().filter(|track| track.kind == "audio").count();
-            found.push(UnfinishedRecording {
-                path: recorded,
-                container: inspected.container.clone(),
-                state,
-                size_bytes: metadata.len(),
-                modified_unix_ms: modified,
-                duration_ms: inspected.duration_ms,
-                video_track,
-                audio_tracks,
-                tracks: inspected.tracks,
-                session: None,
-                orphan: true,
-            });
-        }
-    }
-
-    found.sort_by(|left, right| left.path.cmp(&right.path));
-    Ok(found)
-}
-
-/// The list result: every unfinished recording, the settings the scan runs
-/// with, and nothing else.
-fn list() -> Result<Value, String> {
-    let recordings = scan()?;
+    recordings.sort_by(|a, b| a.path.cmp(&b.path));
+    warnings.sort();
     Ok(json!({
         "action": "list",
         "prompt_enabled": prompt_enabled(),
-        "scan_dirs": scan_dirs().iter().map(|dir| dir.to_string_lossy()).collect::<Vec<_>>(),
-        "review_dir": review_dir().to_string_lossy(),
+        "scan_dirs": dirs,
+        "review_dir": review_dir(),
         "recordings": recordings.iter().map(UnfinishedRecording::to_json).collect::<Vec<_>>(),
         "count": recordings.len(),
+        "warnings": warnings,
     }))
 }
 
@@ -1279,9 +1294,6 @@ fn verify_recovered(path: &Path, container: &str) -> Result<(), String> {
 fn finalize_mkv(path: &Path) -> Result<bool, String> {
     let head = read_head(path, 64 * 1024)?;
     let mut pos = 0usize;
-    if let Some((_, width, _)) = ebml_vint(&head, pos, true) {
-        pos += width;
-    }
     loop {
         let Some((id, width, _)) = ebml_vint(&head, pos, true) else {
             return Err(format!(
@@ -1299,8 +1311,9 @@ fn finalize_mkv(path: &Path) -> Result<bool, String> {
             if !unknown {
                 return Ok(false);
             }
-            let file_length =
-                fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+            let file_length = fs::metadata(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .len();
             let size_pos = pos + width;
             let segment_data = (size_pos + size_width) as u64;
             if file_length < segment_data {
@@ -1309,8 +1322,14 @@ fn finalize_mkv(path: &Path) -> Result<bool, String> {
                     path.display()
                 ));
             }
-            let patched = 0x0100_0000_0000_0000u64 | (file_length - segment_data);
-            let bytes = patched.to_be_bytes();
+            let length = file_length - segment_data;
+            let marker = 1u64 << (7 * size_width);
+            if length == 0 || length >= marker - 1 {
+                return Err(
+                    "The segment length cannot be represented in the existing header".into(),
+                );
+            }
+            let bytes = (marker | length).to_be_bytes();
             let mut file = fs::OpenOptions::new()
                 .write(true)
                 .open(path)
@@ -1318,7 +1337,7 @@ fn finalize_mkv(path: &Path) -> Result<bool, String> {
             use std::io::Seek;
             file.seek(std::io::SeekFrom::Start(size_pos as u64))
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-            file.write_all(&bytes)
+            file.write_all(&bytes[8 - size_width..])
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             file.sync_all()
                 .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1332,67 +1351,25 @@ fn finalize_mkv(path: &Path) -> Result<bool, String> {
     }
 }
 
-/// Back-patch the metadata duration of an interrupted FLV recording with the
-/// timestamp of its last tag, so the file is a finished FLV of its own real
-/// format. Returns whether the file was unfinished and is now finalized.
 fn finalize_flv(path: &Path) -> Result<bool, String> {
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if bytes.len() < 13 || &bytes[..3] != b"FLV" {
-        return Err(format!("{}: the file is not an FLV recording", path.display()));
-    }
-    let header_length = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    if header_length < 9 || header_length > bytes.len() {
-        return Err(format!("{}: the FLV header is not readable", path.display()));
-    }
-    let mut pos = header_length;
-    let mut duration_position: Option<usize> = None;
-    let mut duration_positive = false;
-    let mut last_timestamp_ms = 0u64;
-    while pos + 11 <= bytes.len() {
-        let tag_type = bytes[pos];
-        let tag_size = (u32::from(bytes[pos + 1]) << 16)
-            | (u32::from(bytes[pos + 2]) << 8)
-            | u32::from(bytes[pos + 3]);
-        let timestamp_ms = u64::from(bytes[pos + 4])
-            | (u64::from(bytes[pos + 5]) << 8)
-            | (u64::from(bytes[pos + 6]) << 16);
-        if timestamp_ms > last_timestamp_ms {
-            last_timestamp_ms = timestamp_ms;
-        }
-        let payload = pos + 11;
-        if payload + tag_size as usize > bytes.len() {
-            break;
-        }
-        if tag_type == 0x12 {
-            let tag = &bytes[payload..payload + tag_size as usize];
-            if let Some((position, duration)) = flv_duration_field(tag) {
-                duration_position = Some(payload + position);
-                duration_positive = duration > 0.0;
-            }
-        }
-        pos = payload + tag_size as usize;
-    }
-    let Some(duration_position) = duration_position else {
-        return Err(format!(
-            "{}: the FLV recording carries no metadata to patch",
-            path.display()
-        ));
-    };
-    if duration_positive {
+    use std::io::{Seek, SeekFrom};
+    let (state, position) = flv_scan(path, true)?;
+    let position = position.ok_or("No FLV duration field to patch")?;
+    if state.finalized {
         return Ok(false);
     }
-    let duration_seconds = last_timestamp_ms as f64 / 1000.0;
+    if state.duration_ms == 0 {
+        return Err("No complete timestamped FLV media to recover".into());
+    }
     let mut file = fs::OpenOptions::new()
         .write(true)
         .open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    use std::io::Seek;
-    file.seek(std::io::SeekFrom::Start(duration_position as u64))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    file.write_all(&duration_seconds.to_be_bytes())
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    file.sync_all()
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(position))
+        .map_err(|e| e.to_string())?;
+    file.write_all(&(state.duration_ms as f64 / 1000.0).to_be_bytes())
+        .map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
     Ok(true)
 }
 
@@ -1439,7 +1416,7 @@ fn flv_duration_field(tag: &[u8]) -> Option<(usize, f64)> {
         }
         pos += match value_marker {
             0x00 => 8,
-            0x01 => 16,
+            0x01 => 1,
             0x02 => {
                 if pos + 2 > tag.len() {
                     return None;
@@ -1459,17 +1436,14 @@ fn flv_duration_field(tag: &[u8]) -> Option<(usize, f64)> {
 /// own container, preserving every audio track.
 fn recover(path_str: &str) -> Result<Value, String> {
     let path = Path::new(path_str);
-    let metadata = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let metadata = fs::metadata(path)
+        .map_err(|e| format!("recording_recovery_prompt: no recording at {path_str}: {e}"))?;
     if !metadata.is_file() {
         return Err(format!(
             "recording_recovery_prompt: no recording at {path_str}"
         ));
     }
     let before = inspect_file(path)?;
-    let journal_had_entry = {
-        let journal = read_entries(JOURNAL_FILE, JournalEntry::from_json)?;
-        journal.iter().any(|entry| entry.path == path_str)
-    };
     let result = match before.container.as_str() {
         "mp4" | "mov" => {
             // The hybrid writer's own recovery remuxes the fragments into a
@@ -1573,15 +1547,24 @@ fn recover(path_str: &str) -> Result<Value, String> {
         }
     };
     let mut value = result;
-    if let Some(map) = value.as_object_mut() {
-        map.insert("journal_cleared".into(), json!(journal_had_entry));
-    }
-    note_recording_stop(path)?;
+    value["journal_cleared"] = json!(note_recording_stop(path));
     Ok(value)
 }
 
 /// Keep one partial file exactly as it is and mark it reviewed, so the prompt
 /// does not ask about the same unchanged file again.
+fn mark_reviewed(path: &Path) -> Result<(), String> {
+    let recorded = absolute_path(path);
+    let mut reviewed = read_entries(REVIEWED_FILE, ReviewedEntry::from_json)?;
+    reviewed.retain(|mark| mark.path != recorded);
+    reviewed.push(ReviewedEntry {
+        path: recorded,
+        size_bytes: fs::metadata(path).map_err(|e| e.to_string())?.len(),
+        modified_unix_ms: modified_unix_ms(path),
+    });
+    write_entries(REVIEWED_FILE, &reviewed, ReviewedEntry::to_json)
+}
+
 fn keep_partial(path_str: &str) -> Result<Value, String> {
     let path = Path::new(path_str);
     let metadata = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1590,23 +1573,15 @@ fn keep_partial(path_str: &str) -> Result<Value, String> {
             "recording_recovery_prompt: no recording at {path_str}"
         ));
     }
-    let modified = modified_unix_ms(path);
-    let state = inspect_file(path)?;
-    let mut reviewed = read_entries(REVIEWED_FILE, ReviewedEntry::from_json)?;
-    reviewed.retain(|mark| mark.path != path_str);
-    reviewed.push(ReviewedEntry {
-        path: path_str.to_owned(),
-        size_bytes: metadata.len(),
-        modified_unix_ms: modified,
-    });
-    write_entries(REVIEWED_FILE, &reviewed, ReviewedEntry::to_json)?;
-    note_recording_stop(path)?;
+    let finalized = inspect_file(path).is_ok_and(|state| state.finalized);
+    mark_reviewed(path)?;
+    note_recording_stop(path);
     Ok(json!({
         "action": "keep_partial",
         "path": path_str,
         "kept": true,
         "size_bytes": metadata.len(),
-        "state": if state.finalized { "uncertain_completion" } else { "partial" },
+        "state": if finalized { "uncertain_completion" } else { "partial" },
     }))
 }
 
@@ -1639,21 +1614,27 @@ fn discard(path_str: &str) -> Result<Value, String> {
         review_path = review.join(format!("{stem}-{counter}{extension}"));
         counter += 1;
     }
-    move_file(path, &review_path)?;
     let mut moves = read_entries(MOVES_FILE, MoveEntry::from_json)?;
-    moves.retain(|move_entry| {
-        move_entry.path != path_str && move_entry.review_path != review_path.to_string_lossy()
-    });
+    // Persist the restore destination before the original name disappears.
+    // Reusing a capture name must not orphan an earlier discarded recording.
+    moves.retain(|m| m.review_path != absolute_path(&review_path));
     moves.push(MoveEntry {
-        path: path_str.to_owned(),
-        review_path: review_path.to_string_lossy().into_owned(),
+        path: absolute_path(path),
+        review_path: absolute_path(&review_path),
         moved_unix_ms: now_unix_ms(),
     });
     write_entries(MOVES_FILE, &moves, MoveEntry::to_json)?;
-    note_recording_stop(path)?;
-    let mut reviewed = read_entries(REVIEWED_FILE, ReviewedEntry::from_json)?;
-    reviewed.retain(|mark| mark.path != path_str);
-    write_entries(REVIEWED_FILE, &reviewed, ReviewedEntry::to_json)?;
+    if let Err(error) = move_file(path, &review_path) {
+        if path.exists() {
+            moves.pop();
+            if let Err(err) = write_entries(MOVES_FILE, &moves, MoveEntry::to_json) {
+                warn(err);
+            }
+        }
+        return Err(error);
+    }
+    note_recording_stop(path);
+    forget_review(path).unwrap_or_else(warn);
     Ok(json!({
         "action": "discard",
         "path": path_str,
@@ -1662,41 +1643,58 @@ fn discard(path_str: &str) -> Result<Value, String> {
     }))
 }
 
-/// Move one file, renaming when the two paths share a filesystem and copying
-/// and removing when they do not. The file is never deleted without a copy
-/// beside it.
+/// Never replace an existing destination. Creating a hard link publishes
+/// atomically on the same volume. On other filesystems copy exclusively,
+/// sync the new file, and only then release the original name.
 fn move_file(source: &Path, destination: &Path) -> Result<(), String> {
-    match fs::rename(source, destination) {
-        Ok(()) => {
-            if let Ok(directory) =
-                fs::File::open(destination.parent().unwrap_or_else(|| Path::new(".")))
-            {
-                let _ = directory.sync_all();
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == ErrorKind::CrossesDevices => {
-            fs::copy(source, destination)
-                .map_err(|e| format!("{}: {e}", destination.display()))?;
-            let file = fs::File::open(destination)
-                .map_err(|e| format!("{}: {e}", destination.display()))?;
-            file.sync_all()
-                .map_err(|e| format!("{}: {e}", destination.display()))?;
-            drop(file);
-            fs::remove_file(source).map_err(|e| format!("{}: {e}", source.display()))?;
-            Ok(())
-        }
-        Err(e) => Err(format!("{}: {e}", source.display())),
+    if fs::symlink_metadata(source)
+        .map_err(|e| e.to_string())?
+        .file_type()
+        .is_symlink()
+    {
+        return Err("Choose the recording itself instead of a symbolic link".into());
     }
+    if destination.try_exists().map_err(|e| e.to_string())? {
+        return Err(format!("{} already exists", destination.display()));
+    }
+    if let Err(e) = fs::hard_link(source, destination) {
+        if e.kind() == ErrorKind::AlreadyExists {
+            return Err(format!("{} already exists", destination.display()));
+        }
+        let mut input = fs::File::open(source).map_err(|e| format!("{}: {e}", source.display()))?;
+        let mut output = fs::File::create_new(destination)
+            .map_err(|e| format!("{}: {e}", destination.display()))?;
+        let result = std::io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+        if let Err(error) = result {
+            drop(output);
+            let _ = fs::remove_file(destination);
+            return Err(format!("{}: {error}", destination.display()));
+        }
+    }
+    if let Ok(directory) = fs::File::open(destination.parent().unwrap_or_else(|| Path::new("."))) {
+        let _ = directory.sync_all();
+    }
+    fs::remove_file(source).map_err(|e| format!("{}: {e}", source.display()))
+}
+
+fn forget_review(path: &Path) -> Result<(), String> {
+    let mut reviewed = read_entries(REVIEWED_FILE, ReviewedEntry::from_json)?;
+    let count = reviewed.len();
+    reviewed.retain(|mark| absolute_path(Path::new(&mark.path)) != absolute_path(path));
+    if count != reviewed.len() {
+        write_entries(REVIEWED_FILE, &reviewed, ReviewedEntry::to_json)?;
+    }
+    Ok(())
 }
 
 /// Move a discarded recording back from the review area to where it came
 /// from, using the recorded move.
 fn restore(path_str: &str) -> Result<Value, String> {
     let moves = read_entries(MOVES_FILE, MoveEntry::from_json)?;
-    let index = moves
-        .iter()
-        .position(|move_entry| move_entry.review_path == path_str || move_entry.path == path_str)
+    let requested = absolute_path(Path::new(path_str));
+    let index = moves.iter()
+        .rposition(|m| m.review_path == requested || m.path == requested
+            || m.review_path == path_str || m.path == path_str)
         .ok_or_else(|| {
             format!(
                 "recording_recovery_prompt: no recorded move for {path_str}; restore undoes a discard"
@@ -1719,10 +1717,8 @@ fn restore(path_str: &str) -> Result<Value, String> {
     move_file(review_path, original)?;
     let mut remaining = moves;
     remaining.retain(|move_entry| move_entry.review_path != entry.review_path);
-    write_entries(MOVES_FILE, &remaining, MoveEntry::to_json)?;
-    let mut reviewed = read_entries(REVIEWED_FILE, ReviewedEntry::from_json)?;
-    reviewed.retain(|mark| mark.path != entry.path);
-    write_entries(REVIEWED_FILE, &reviewed, ReviewedEntry::to_json)?;
+    write_entries(MOVES_FILE, &remaining, MoveEntry::to_json).unwrap_or_else(warn);
+    forget_review(original).unwrap_or_else(warn);
     Ok(json!({
         "action": "restore",
         "path": entry.review_path,
@@ -1760,6 +1756,9 @@ pub fn operation(input: &Value) -> Result<Value, String> {
             "recording_recovery_prompt: unknown action {action:?} (expected list, recover, keep_partial, discard, or restore)"
         ));
     }
+    if map.get("path").is_some_and(|v| !v.is_string()) {
+        return Err("recording_recovery_prompt: path must be text".to_owned());
+    }
     if action == "list" {
         return list();
     }
@@ -1780,6 +1779,16 @@ pub fn operation(input: &Value) -> Result<Value, String> {
             ))
         }
     };
+    let _decision = state_lock("decisions.lock")?;
+    let requested = identity(Path::new(path));
+    if live_paths().contains(&requested)
+        || read_entries(JOURNAL_FILE, JournalEntry::from_json)
+            .unwrap_or_default()
+            .iter()
+            .any(|entry| active(entry) && identity(Path::new(&entry.path)) == requested)
+    {
+        return Err(format!("{path}: recording is still active"));
+    }
     match action {
         "recover" => recover(path),
         "keep_partial" => keep_partial(path),
@@ -1816,6 +1825,7 @@ mod tests {
 
     #[test]
     fn the_ebml_vint_decoder_reads_widths_and_the_unknown_marker() {
+        assert_eq!(ebml_vint(&[0; 8], 0, false), None);
         // A one-byte size 0x83 is the marker plus 0x03.
         assert_eq!(ebml_vint(&[0x83], 0, false), Some((3, 1, false)));
         // An eight-byte all-ones size is the unknown marker.
@@ -1845,55 +1855,203 @@ mod tests {
         tag.extend_from_slice(b"duration");
         tag.push(0x00);
         tag.extend_from_slice(&2.5f64.to_be_bytes());
-        assert_eq!(flv_metadata_duration(&tag), Some(2.5));
+        assert_eq!(flv_duration_field(&tag).map(|(_, value)| value), Some(2.5));
         // A zero duration names an interrupted recording.
         let mut zero = tag.clone();
         let at = zero.len() - 8;
         zero[at..].copy_from_slice(&0.0f64.to_be_bytes());
-        assert_eq!(flv_metadata_duration(&zero), Some(0.0));
+        assert_eq!(flv_duration_field(&zero).map(|(_, value)| value), Some(0.0));
     }
 
-    #[ignore = "run with DISC_LIBRARY_DATA set to a scratch folder: cargo test --bin disc-library recording_recovery_prompt:: -- --ignored --test-threads=1"]
     #[test]
-    fn the_journal_round_trips_and_replaces_a_restarted_recording() {
-        // This test moves the process-wide data folder, so it runs only
-        // where the harness has set DISC_LIBRARY_DATA to a scratch folder.
-        assert!(
-            std::env::var_os("DISC_LIBRARY_DATA").is_some(),
-            "run with DISC_LIBRARY_DATA set to a scratch folder"
+    fn live_capture_is_excluded_and_rotation_clears_the_last_segment() {
+        use crate::container_recording::{ContainerEncodeOptions, RecordingContainer};
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("segment-recovery");
+        let path = data.path.join("capture.mp4");
+        let mut options = ContainerEncodeOptions::basic_default(
+            RecordingContainer::HybridMp4,
+            64,
+            48,
+            (30, 1),
+            800,
+            None,
         );
-        let scratch = std::env::temp_dir().join(format!(
-            "disc-library-journal-{}-{}",
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&scratch).expect("scratch");
-        let path = scratch.join("recording.mp4");
-        fs::write(&path, b"header").expect("write");
-        note_recording_start(&path, "hybrid_mp4").expect("start");
-        note_recording_start(&path, "hybrid_mp4").expect("restart");
-        let entries = read_entries(JOURNAL_FILE, JournalEntry::from_json).expect("entries");
-        assert_eq!(
-            entries.len(),
-            1,
-            "a restarted recording replaces its entry"
+        options.split_mode = "manual".into();
+        let mut writer = open_container(&path, options).unwrap();
+        let session = crate::live_chapter_markers::LiveMarkerSession::start(
+            path.clone(),
+            crate::live_chapter_markers::LiveSettings {
+                split_mode: "manual".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        writer.attach_markers(session.clone()).unwrap();
+        let pixels = vec![100; 64 * 48 * 4];
+        for _ in 0..8 {
+            writer.push_bgra(&pixels).unwrap();
+        }
+        assert_eq!(list().unwrap()["count"], 0);
+        for action in ["discard", "keep_partial", "recover"] {
+            assert!(operation(&json!({"action":action, "path":path}))
+                .unwrap_err()
+                .contains("still active"));
+        }
+        session.lock().unwrap().request_split();
+        for _ in 0..8 {
+            writer.push_bgra(&pixels).unwrap();
+        }
+        let entries = read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].path.ends_with("capture_part2.mp4"));
+        writer.finish().unwrap();
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json)
+            .unwrap()
+            .is_empty());
+        assert_eq!(list().unwrap()["count"], 0);
+    }
+
+    #[test]
+    fn recording_recovery_reads_ebml_tag_timing_and_packet_tables() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("recovery-containers");
+        let mkv = data.path.join("clip.mkv");
+        let mut bytes = vec![0x1a, 0x45, 0xdf, 0xa3, 0x80, 0x18, 0x53, 0x80, 0x67, 0xff];
+        bytes.extend_from_slice(&[
+            0x16, 0x54, 0xae, 0x6b, 0x8c, 0xae, 0x8a, 0x83, 0x81, 2, 0x22, 0xb5, 0x9c, 0x83, b'e',
+            b'n', b'g',
+        ]);
+        bytes.extend_from_slice(&[
+            0x1f, 0x43, 0xb6, 0x75, 0x87, 0xa3, 0x85, 0x81, 0, 0, 0x80, 1,
+        ]);
+        fs::write(&mkv, &bytes).unwrap();
+        let before = inspect_mkv(&mkv).unwrap();
+        assert!(!before.finalized);
+        assert_eq!(before.tracks[0].language, "eng");
+        assert!(finalize_mkv(&mkv).unwrap());
+        assert!(inspect_mkv(&mkv).unwrap().finalized);
+        assert_eq!(fs::read(&mkv).unwrap()[10..], bytes[10..]);
+
+        let flv = data.path.join("clip.flv");
+        let mut bytes = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+        let mut tag = |kind: u8, timestamp: u32, payload: &[u8]| {
+            let [ext, high, mid, low] = timestamp.to_be_bytes();
+            bytes.extend_from_slice(&[
+                kind,
+                0,
+                0,
+                payload.len() as u8,
+                high,
+                mid,
+                low,
+                ext,
+                0,
+                0,
+                0,
+            ]);
+            bytes.extend_from_slice(payload);
+            bytes.extend_from_slice(&(11 + payload.len() as u32).to_be_bytes());
+        };
+        tag(
+            18,
+            0,
+            b"\x02\0\nonMetaData\x08\0\0\0\x01\0\x08duration\0\0\0\0\0\0\0\0\0",
         );
-        assert_eq!(entries[0].path, path.to_string_lossy());
-        assert_eq!(entries[0].container, "hybrid_mp4");
-        note_recording_rotate(&path, &scratch.join("recording_part1.mp4"), "hybrid_mp4")
-            .expect("rotate");
-        let entries = read_entries(JOURNAL_FILE, JournalEntry::from_json).expect("entries");
-        assert_eq!(entries.len(), 1, "a rotation keeps one session");
-        assert_eq!(
-            entries[0].path,
-            scratch.join("recording_part1.mp4").to_string_lossy()
+        tag(9, 0x01020304, &[0x17, 1, 0, 0, 0, 1]);
+        fs::write(&flv, &bytes).unwrap();
+        assert!(finalize_flv(&flv).unwrap());
+        assert!(!finalize_flv(&flv).unwrap());
+        let after = inspect_flv(&flv).unwrap();
+        assert_eq!(after.tracks[0].codec, "avc1");
+        assert_eq!(after.duration_ms, 0x01020304);
+
+        let mut ts = vec![0xff; 376];
+        ts[..21].copy_from_slice(&[
+            0x47, 0x40, 0, 0x10, 0, 0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0,
+        ]);
+        let pmt = [
+            0x47, 0x41, 0, 0x10, 0, 2, 0xb0, 24, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x0f, 0xe1, 1,
+            0xf0, 6, 10, 4, b'f', b'r', b'a', 0, 0, 0, 0, 0,
+        ];
+        ts[188..188 + pmt.len()].copy_from_slice(&pmt);
+        let tracks = ts_tracks(&ts, 188);
+        assert_eq!(tracks[0].language, "fra");
+        assert_eq!(tracks[0].codec, "mp4a");
+        let prefixed: Vec<u8> = ts
+            .chunks(188)
+            .flat_map(|p| [0; 4].into_iter().chain(p.iter().copied()))
+            .collect();
+        assert_eq!(ts_packet_stride(&prefixed), Some(192));
+        assert_eq!(ts_tracks(&prefixed, 192), tracks);
+    }
+
+    #[test]
+    fn clean_append_only_segments_and_journal_errors_do_not_block_output() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("clean-segment");
+        let path = data.path.join("camera.ts");
+        let mut packets = vec![0; 376];
+        packets[0] = 0x47;
+        packets[188] = 0x47;
+        fs::write(&path, &packets).unwrap();
+        let mut writer = Recording::start(&path, "ts");
+        writer.finish();
+        assert_eq!(list().unwrap()["count"], 0);
+        packets.extend_from_slice(&[0; 188]);
+        fs::write(&path, &packets).unwrap();
+        assert_eq!(list().unwrap()["count"], 1);
+
+        // A separate recording must still reach a real finalization when
+        // the journal cannot be read or replaced.
+        fs::write(state_dir().join(JOURNAL_FILE), b"malformed").unwrap();
+        let owner = Recording::start(&path, "ts");
+        assert_eq!(list().unwrap()["count"], 0);
+        assert!(operation(&json!({"action":"discard","path":path}))
+            .unwrap_err()
+            .contains("still active"));
+        assert_eq!(fs::read(&path).unwrap(), packets);
+        drop(owner);
+        fs::write(state_dir().join("dead.active"), absolute_path(&path)).unwrap();
+        assert_eq!(list().unwrap()["count"], 1);
+        let output = data.path.join("movie.mp4");
+        let options = crate::container_recording::ContainerEncodeOptions::basic_default(
+            crate::container_recording::RecordingContainer::Mp4,
+            64,
+            48,
+            (30, 1),
+            800,
+            None,
         );
-        note_recording_stop(&path).expect("stop");
-        let entries = read_entries(JOURNAL_FILE, JournalEntry::from_json).expect("entries");
-        assert_eq!(entries.len(), 1, "stopping the old path leaves the part");
-        note_recording_stop(&scratch.join("recording_part1.mp4")).expect("stop part");
-        let entries = read_entries(JOURNAL_FILE, JournalEntry::from_json).expect("entries");
-        assert!(entries.is_empty(), "a clean stop clears the entry");
-        let _ = fs::remove_dir_all(&scratch);
+        let mut sink = open_container(&output, options).unwrap();
+        for _ in 0..5 {
+            sink.push_bgra(&vec![64; 64 * 48 * 4]).unwrap();
+        }
+        sink.finish().unwrap();
+        assert!(mp4_mux::probe_mp4(&output).unwrap().has_moov);
+        let report = list().unwrap();
+        assert_eq!(report["count"], 1, "{report}");
+        assert!(!report["warnings"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn journal_rotation_and_restart_follow_the_current_session() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("recording-journal");
+        let path = data.path.join("recording.mp4");
+        let part = data.path.join("recording-part.mp4");
+        let mut old = Recording::start(&path, "hybrid_mp4");
+        let mut current = Recording::start(&path, "hybrid_mp4");
+        old.finish();
+        current.rotate(&part);
+        let entries = read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], current.entry);
+        assert!(active(&entries[0]));
+        assert!(!note_recording_stop(&path));
+        current.finish();
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json)
+            .unwrap()
+            .is_empty());
     }
 }

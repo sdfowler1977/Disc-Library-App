@@ -505,6 +505,14 @@ pub struct H264EncoderConfig {
     pub use_cabac: bool,
     /// Maximum active L0 reference frames (1 = default single-ref for best speed/RD; 2 = 2-ref DPB).
     pub max_ref_frames: u8,
+    /// Optional explicit VUI colour primaries (ISO/IEC 23091-2: 1=BT.709, 6=BT.601, 9=BT.2020).
+    pub color_primaries: Option<u8>,
+    /// Optional explicit VUI transfer characteristics (1=BT.709, 6=BT.601, 16=PQ, 18=HLG).
+    pub transfer_characteristics: Option<u8>,
+    /// Optional explicit VUI matrix coefficients (1=BT.709, 6=BT.601, 9=BT.2020 NCL).
+    pub matrix_coefficients: Option<u8>,
+    /// True when the coded stream uses full-range (0..255) video levels.
+    pub full_range: bool,
     /// How many pictures between two anchors wait for a later picture.
     ///
     /// A picture that waits is predicted from the picture before it and from
@@ -536,6 +544,10 @@ impl H264EncoderConfig {
             encoder_preference: EncoderPreference::PreferHardware,
             use_cabac: true,
             max_ref_frames: 1,
+            color_primaries: None,
+            transfer_characteristics: None,
+            matrix_coefficients: None,
+            full_range: false,
             b_frames: 0,
         }
     }
@@ -1852,7 +1864,19 @@ impl RealH264Encoder {
         // picture before it and from the picture after it, so the buffer the
         // sequence declares has to hold both of them.
         let sps_refs = if config.b_frames > 0 { 2 } else { max_refs };
-        let sps_nal = build_sps_nal(w, h, mb_w, mb_h, fps, config.use_cabac, sps_refs);
+        let sps_nal = build_sps_nal(
+            w,
+            h,
+            mb_w,
+            mb_h,
+            fps,
+            config.use_cabac,
+            sps_refs,
+            config.color_primaries,
+            config.transfer_characteristics,
+            config.matrix_coefficients,
+            config.full_range,
+        );
         let pps_nal = build_pps_nal(config.use_cabac);
         let rate_ctrl = RateController::with_mode(
             config.bitrate_kbps,
@@ -2370,7 +2394,7 @@ impl RealH264Encoder {
                                     // above the gate. Stop at the first intra mode that
                                     // clears the decision instead of scoring every mode.
                                     let mut prefer_intra = false;
-                                    if false && inter_satd > u32::from(qp) * 48 {
+                                    if inter_satd > u32::from(qp) * 48 {
                                         for mode in [2u8, 0, 1, 3] {
                                             if (mode == 0 && mby == row_lo)
                                                 || (mode == 1 && mbx == 0)
@@ -4853,10 +4877,9 @@ unsafe fn sad16_block_neon(
     for row in 0..16 {
         let pa = a.add(row * stride_a);
         let pb = b.add(row * stride_b);
-        let d0 = vabdq_u8(vld1q_u8(pa), vld1q_u8(pb));
-        let d1 = vabdq_u8(vld1q_u8(pa.add(8)), vld1q_u8(pb.add(8)));
-        let s16 = vaddq_u16(vpaddlq_u8(d0), vpaddlq_u8(d1));
-        acc = vaddq_u32(acc, vpaddlq_u16(s16));
+        // Each vld1q_u8 loads all 16 bytes of the 16-pixel macroblock row.
+        let d = vabdq_u8(vld1q_u8(pa), vld1q_u8(pb));
+        acc = vaddq_u32(acc, vpaddlq_u16(vpaddlq_u8(d)));
     }
     vaddvq_u32(acc)
 }
@@ -4899,12 +4922,10 @@ unsafe fn sad16_avg_neon(
         let pc = cur.add(row * stride_cur);
         let pa = a.add(row * stride_a);
         let pb = b.add(row * stride_b);
-        let p0 = vrhaddq_u8(vld1q_u8(pa), vld1q_u8(pb));
-        let p1 = vrhaddq_u8(vld1q_u8(pa.add(8)), vld1q_u8(pb.add(8)));
-        let d0 = vabdq_u8(vld1q_u8(pc), p0);
-        let d1 = vabdq_u8(vld1q_u8(pc.add(8)), p1);
-        let s16 = vaddq_u16(vpaddlq_u8(d0), vpaddlq_u8(d1));
-        acc = vaddq_u32(acc, vpaddlq_u16(s16));
+        // Each vld1q_u8 loads all 16 bytes of the 16-pixel macroblock row.
+        let p = vrhaddq_u8(vld1q_u8(pa), vld1q_u8(pb));
+        let d = vabdq_u8(vld1q_u8(pc), p);
+        acc = vaddq_u32(acc, vpaddlq_u16(vpaddlq_u8(d)));
     }
     vaddvq_u32(acc)
 }
@@ -5064,24 +5085,24 @@ fn diamond_motion_search(
         sad_int_slow(dx, dy)
     };
 
-    // Start from the neighbouring motion predictor. When the predictor is
-    // already close the search only has to refine at steps 2 and 1, which
-    // removes most of the diamond evaluations. Large residuals (cuts,
-    // occlusions, fast motion) keep the full coarse ladder.
-    let mut best_dx = start_dx.clamp(-16, 16);
-    let mut best_dy = start_dy.clamp(-16, 16);
-    let mut best_sad = sad_int(best_dx, best_dy)
-        + ((best_dx.abs() + best_dy.abs()) as u32) * 2;
+    // Start from the neighbouring motion predictor (converted from quarter-pel
+    // to full-pel units). When the predictor is already close the search only
+    // refines at steps 2 and 1. Large residuals keep the full coarse ladder.
+    let mut best_dx = (start_dx >> 2).clamp(-16, 16);
+    let mut best_dy = (start_dy >> 2).clamp(-16, 16);
+    let mut best_raw = sad_int(best_dx, best_dy);
+    let mut best_sad = best_raw + ((best_dx.abs() + best_dy.abs()) as u32) * 2;
     if best_dx != 0 || best_dy != 0 {
         let zero_sad = sad_int(0, 0);
         if zero_sad < best_sad {
             best_dx = 0;
             best_dy = 0;
+            best_raw = zero_sad;
             best_sad = zero_sad;
         }
     }
     if best_sad < 160 {
-        return (best_dx, best_dy, best_sad);
+        return (best_dx * 4, best_dy * 4, best_raw);
     }
 
     let coarse_steps: [i32; 4] = [8, 4, 2, 1];
@@ -5135,7 +5156,7 @@ fn diamond_motion_search(
     };
     let sad_qpel = |qx: i32, qy: i32| -> u32 {
         if interior {
-            let phase = (((qy & 3) * 4 + (qx & 3)) as usize);
+            let phase = ((qy & 3) * 4 + (qx & 3)) as usize;
             let ix = bx + (qx >> 2);
             let iy = by + (qy >> 2);
             if ix >= 0 && iy >= 0 && ix + 16 <= w as i32 && iy + 16 <= h as i32 {
@@ -6846,7 +6867,20 @@ fn copy_chroma_block(
     }
 }
 
-fn build_sps_nal(width: usize, height: usize, mb_w: usize, mb_h: usize, fps: u32, use_cabac: bool, max_ref_frames: u8) -> Vec<u8> {
+#[allow(clippy::too_many_arguments)]
+fn build_sps_nal(
+    width: usize,
+    height: usize,
+    mb_w: usize,
+    mb_h: usize,
+    fps: u32,
+    use_cabac: bool,
+    max_ref_frames: u8,
+    color_primaries: Option<u8>,
+    transfer_characteristics: Option<u8>,
+    matrix_coefficients: Option<u8>,
+    full_range: bool,
+) -> Vec<u8> {
     let level_idc: u32 = if mb_w * mb_h > 8704 { 51 } else { 42 };
     let mut bw = BitWriter::new();
     bw.write_bits(if use_cabac { 100 } else { 66 }, 8); // profile_idc = High (100) for CABAC+8x8, Baseline (66) for CAVLC
@@ -6881,17 +6915,20 @@ fn build_sps_nal(width: usize, height: usize, mb_w: usize, mb_h: usize, fps: u32
         bw.write_bit(false);
     }
     // VUI parameters (colorimetry + timing_info -- no encoder/app strings)
-    let color_code: u32 = if height >= 720 { 1 } else { 6 }; // 1 = BT.709 (HD/4K), 6 = BT.601 (SD)
+    let default_color: u32 = if height >= 720 { 1 } else { 6 }; // 1 = BT.709 (HD/4K), 6 = BT.601 (SD)
+    let primaries = color_primaries.map(u32::from).unwrap_or(default_color);
+    let transfer = transfer_characteristics.map(u32::from).unwrap_or(default_color);
+    let matrix = matrix_coefficients.map(u32::from).unwrap_or(default_color);
     bw.write_bit(true); // vui_parameters_present_flag
     bw.write_bit(false); // aspect_ratio_info_present_flag
     bw.write_bit(false); // overscan_info_present_flag
     bw.write_bit(true); // video_signal_type_present_flag
     bw.write_bits(5, 3); // video_format = Unspecified
-    bw.write_bit(false); // video_full_range_flag = limited TV range
+    bw.write_bit(full_range); // video_full_range_flag
     bw.write_bit(true); // colour_description_present_flag
-    bw.write_bits(color_code, 8); // colour_primaries
-    bw.write_bits(color_code, 8); // transfer_characteristics
-    bw.write_bits(color_code, 8); // matrix_coefficients
+    bw.write_bits(primaries, 8); // colour_primaries
+    bw.write_bits(transfer, 8); // transfer_characteristics
+    bw.write_bits(matrix, 8); // matrix_coefficients
     bw.write_bit(false); // chroma_loc_info_present_flag
     bw.write_bit(true); // timing_info_present_flag
     bw.write_bits(1, 32); // num_units_in_tick
@@ -7242,6 +7279,10 @@ struct SpsData {
     seq_scaling_present: bool,
     scale4x4: [[u8; 16]; 6],
     scale8x8: [[u8; 64]; 2],
+    cpb_dpb_delays_present: bool,
+    cpb_removal_delay_bits: u8,
+    dpb_output_delay_bits: u8,
+    pic_struct_present: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -7407,6 +7448,8 @@ fn parse_sps_rbsp(rbsp: &[u8]) -> Result<SpsData, String> {
     if sub_w >= coded_w || sub_h >= coded_h {
         return Err("invalid H.264 frame cropping offsets".into());
     }
+    let (cpb_dpb_delays_present, cpb_removal_delay_bits, dpb_output_delay_bits, pic_struct_present) =
+        parse_sps_vui(&mut br).unwrap_or((false, 24, 24, false));
     let mut scale4x4 = [[16u8; 16]; 6];
     for i in 0..6 {
         scale4x4[i] = zz_to_raster_4x4(&scale4x4_zz[i]);
@@ -7438,7 +7481,122 @@ fn parse_sps_rbsp(rbsp: &[u8]) -> Result<SpsData, String> {
         seq_scaling_present,
         scale4x4,
         scale8x8,
+        cpb_dpb_delays_present,
+        cpb_removal_delay_bits,
+        dpb_output_delay_bits,
+        pic_struct_present,
     })
+}
+
+fn parse_hrd_delays(br: &mut BitReader<'_>) -> Option<(u8, u8)> {
+    let cpb_cnt = br.read_ue().ok()?.min(31);
+    let _ = br.read_bits(4).ok()?;
+    let _ = br.read_bits(4).ok()?;
+    for _ in 0..=cpb_cnt {
+        let _ = br.read_ue().ok()?;
+        let _ = br.read_ue().ok()?;
+        let _ = br.read_bit().ok()?;
+    }
+    let _initial = br.read_bits(5).ok()?;
+    let cpb_bits = (br.read_bits(5).ok()? as u8) + 1;
+    let dpb_bits = (br.read_bits(5).ok()? as u8) + 1;
+    let _time_off = br.read_bits(5).ok()?;
+    Some((cpb_bits, dpb_bits))
+}
+
+fn parse_sps_vui(br: &mut BitReader<'_>) -> Option<(bool, u8, u8, bool)> {
+    if br.read_bit().ok()? == 0 {
+        return Some((false, 24, 24, false));
+    }
+    if br.read_bit().ok()? != 0 {
+        let idc = br.read_bits(8).ok()?;
+        if idc == 255 {
+            let _ = br.read_bits(16).ok()?;
+            let _ = br.read_bits(16).ok()?;
+        }
+    }
+    if br.read_bit().ok()? != 0 {
+        let _ = br.read_bit().ok()?;
+    }
+    if br.read_bit().ok()? != 0 {
+        let _ = br.read_bits(3).ok()?;
+        let _ = br.read_bit().ok()?;
+        if br.read_bit().ok()? != 0 {
+            let _ = br.read_bits(8).ok()?;
+            let _ = br.read_bits(8).ok()?;
+            let _ = br.read_bits(8).ok()?;
+        }
+    }
+    if br.read_bit().ok()? != 0 {
+        let _ = br.read_ue().ok()?;
+        let _ = br.read_ue().ok()?;
+    }
+    if br.read_bit().ok()? != 0 {
+        let _ = br.read_bits(32).ok()?;
+        let _ = br.read_bits(32).ok()?;
+        let _ = br.read_bit().ok()?;
+    }
+    let mut cpb_bits = 24u8;
+    let mut dpb_bits = 24u8;
+    let nal_hrd = br.read_bit().ok()? != 0;
+    if nal_hrd {
+        (cpb_bits, dpb_bits) = parse_hrd_delays(br)?;
+    }
+    let vcl_hrd = br.read_bit().ok()? != 0;
+    if vcl_hrd {
+        (cpb_bits, dpb_bits) = parse_hrd_delays(br)?;
+    }
+    if nal_hrd || vcl_hrd {
+        let _ = br.read_bit().ok()?;
+    }
+    let pic_struct_present = br.read_bit().ok()? != 0;
+    Some((nal_hrd || vcl_hrd, cpb_bits, dpb_bits, pic_struct_present))
+}
+
+fn parse_sei_pic_struct(rbsp: &[u8], sps: &SpsData) -> Option<u8> {
+    if !sps.pic_struct_present {
+        return None;
+    }
+    let mut pos = 0usize;
+    while pos < rbsp.len() {
+        if pos + 1 == rbsp.len() && rbsp[pos] == 0x80 {
+            break;
+        }
+        let mut payload_type = 0u32;
+        while pos < rbsp.len() && rbsp[pos] == 0xFF {
+            payload_type += 255;
+            pos += 1;
+        }
+        let last_type = *rbsp.get(pos)?;
+        payload_type += u32::from(last_type);
+        pos += 1;
+
+        let mut payload_size = 0usize;
+        while pos < rbsp.len() && rbsp[pos] == 0xFF {
+            payload_size += 255;
+            pos += 1;
+        }
+        let last_size = usize::from(*rbsp.get(pos)?);
+        payload_size += last_size;
+        pos += 1;
+
+        if pos + payload_size > rbsp.len() {
+            break;
+        }
+        let payload = &rbsp[pos..pos + payload_size];
+        pos += payload_size;
+        if payload_type == 1 {
+            let mut br = BitReader::new(payload);
+            if sps.cpb_dpb_delays_present {
+                let _ = br.read_bits(sps.cpb_removal_delay_bits).ok()?;
+                let _ = br.read_bits(sps.dpb_output_delay_bits).ok()?;
+            }
+            if let Ok(ps) = br.read_bits(4) {
+                return Some(ps as u8);
+            }
+        }
+    }
+    None
 }
 
 fn parse_pps_rbsp(rbsp: &[u8], sps_list: &[Option<SpsData>]) -> Result<PpsData, String> {
@@ -7644,6 +7802,15 @@ struct SliceHeader {
     beta_off: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum H264FieldOrder {
+    #[default]
+    Unknown,
+    Progressive,
+    TopFieldFirst,
+    BottomFieldFirst,
+}
+
 #[derive(Debug, Clone)]
 pub struct DecodedYuvFrame {
     pub width: usize,
@@ -7651,6 +7818,7 @@ pub struct DecodedYuvFrame {
     pub y: Vec<u8>,
     pub u: Vec<u8>,
     pub v: Vec<u8>,
+    pub field_order: H264FieldOrder,
 }
 
 /// The two-reference form uses truncated rather than unsigned Exp-Golomb.
@@ -11964,6 +12132,18 @@ impl BaselineH264Decoder {
         self.height
     }
 
+    pub fn is_interlaced_sps(&self) -> bool {
+        self.sps_list
+            .get(self.active_sps_id)
+            .and_then(|s| s.as_ref())
+            .is_some_and(|sps| !sps.frame_mbs_only)
+            || self
+                .sps_list
+                .iter()
+                .flatten()
+                .any(|sps| !sps.frame_mbs_only)
+    }
+
     fn empty() -> Self {
         Self {
             width: 0,
@@ -12743,6 +12923,7 @@ impl BaselineH264Decoder {
                 y: y.to_vec(),
                 u: u.to_vec(),
                 v: v.to_vec(),
+                field_order: H264FieldOrder::Unknown,
             };
         }
         let w = sps.width;
@@ -12770,6 +12951,7 @@ impl BaselineH264Decoder {
             y: out_y,
             u: out_u,
             v: out_v,
+            field_order: H264FieldOrder::Unknown,
         }
     }
 
@@ -12779,6 +12961,7 @@ impl BaselineH264Decoder {
         materialize: bool,
     ) -> Result<(Option<DecodedYuvFrame>, i32, bool), String> {
         let mut slice_nals = Vec::new();
+        let mut sei_nals = Vec::new();
         for &nal in nals {
             if nal.is_empty() {
                 continue;
@@ -12786,6 +12969,7 @@ impl BaselineH264Decoder {
             let nt = nal[0] & 0x1F;
             match nt {
                 7 | 8 => self.ingest_param_nal(nal)?,
+                6 => sei_nals.push(nal),
                 1 | 5 => slice_nals.push(nal),
                 _ => {}
             }
@@ -12804,6 +12988,7 @@ impl BaselineH264Decoder {
         let mut two_fields_in_sample = false;
         let mut first_field_poc = 0i32;
         let mut first_field_idr = false;
+        let mut first_field_bottom = false;
 
         for nal in slice_nals {
             let is_idr = (nal[0] & 0x1F) == 5;
@@ -12837,6 +13022,7 @@ impl BaselineH264Decoder {
                     two_fields_in_sample = true;
                     first_field_poc = curr_poc;
                     first_field_idr = sh0.is_idr;
+                    first_field_bottom = b0.bottom_field;
                     self.deblock_picture(&mut b0);
                     let cg0 = self.build_col_grid(&b0);
                     let y_copy = b0.y.clone();
@@ -12923,6 +13109,14 @@ impl BaselineH264Decoder {
             .ok_or("missing active SPS")?
             .clone();
         self.deblock_picture(&mut buf);
+        let mut sei_pic_struct = None;
+        for sei_nal in sei_nals {
+            let sei_rbsp = ebsp_to_rbsp(sei_nal);
+            if let Some(ps) = parse_sei_pic_struct(&sei_rbsp, &sps) {
+                sei_pic_struct = Some(ps);
+            }
+        }
+        let mut paired_prev_field: Option<(i32, bool)> = None;
         let mut out_poc = curr_poc;
         let mut out_idr = sh.is_idr;
         if two_fields_in_sample {
@@ -12932,6 +13126,7 @@ impl BaselineH264Decoder {
         } else if buf.field_pic {
             if let Some((prev_poc, prev_idr, _, _, _, prev_bot)) = self.pending_field_frame {
                 if prev_bot != buf.bottom_field {
+                    paired_prev_field = Some((prev_poc, prev_bot));
                     self.pending_field_frame = None;
                     out_poc = prev_poc.min(curr_poc);
                     out_idr = prev_idr || sh.is_idr;
@@ -12958,8 +13153,56 @@ impl BaselineH264Decoder {
         } else {
             self.pending_field_frame = None;
         }
+        let sei_order = match sei_pic_struct {
+            Some(3 | 5) => Some(H264FieldOrder::TopFieldFirst),
+            Some(4 | 6) => Some(H264FieldOrder::BottomFieldFirst),
+            Some(1 | 2) => Some(H264FieldOrder::Unknown),
+            Some(0 | 7 | 8) if sps.frame_mbs_only => Some(H264FieldOrder::Progressive),
+            _ => None,
+        };
+        let frame_field_order = if let Some(order) = sei_order {
+            order
+        } else if two_fields_in_sample {
+            let (tp, bp) = if first_field_bottom {
+                (curr_poc, first_field_poc)
+            } else {
+                (first_field_poc, curr_poc)
+            };
+            if tp < bp || (tp == bp && !first_field_bottom) {
+                H264FieldOrder::TopFieldFirst
+            } else {
+                H264FieldOrder::BottomFieldFirst
+            }
+        } else if buf.field_pic {
+            if let Some((prev_poc, prev_bot)) = paired_prev_field {
+                let (tp, bp) = if prev_bot {
+                    (curr_poc, prev_poc)
+                } else {
+                    (prev_poc, curr_poc)
+                };
+                if tp < bp || (tp == bp && !prev_bot) {
+                    H264FieldOrder::TopFieldFirst
+                } else {
+                    H264FieldOrder::BottomFieldFirst
+                }
+            } else {
+                H264FieldOrder::Unknown
+            }
+        } else if !sps.frame_mbs_only {
+            if top_poc < bottom_poc {
+                H264FieldOrder::TopFieldFirst
+            } else if bottom_poc < top_poc {
+                H264FieldOrder::BottomFieldFirst
+            } else {
+                H264FieldOrder::Unknown
+            }
+        } else {
+            H264FieldOrder::Progressive
+        };
         let cropped = if materialize {
-            Some(self.crop_frame(&sps, &buf.y, &buf.u, &buf.v))
+            let mut cropped = self.crop_frame(&sps, &buf.y, &buf.u, &buf.v);
+            cropped.field_order = frame_field_order;
+            Some(cropped)
         } else {
             None
         };
@@ -13086,7 +13329,7 @@ impl BaselineH264Decoder {
             if matches!(nt, 1 | 5) {
                 cur_has_vcl = true;
             }
-            if matches!(nt, 1 | 5 | 7 | 8) {
+            if matches!(nt, 1 | 5 | 6 | 7 | 8) {
                 cur_au.push(nal);
             }
         }
@@ -13495,5 +13738,95 @@ mod tests {
         write_compute_settings(&data.path, "compute.threads=0\n");
         let enc = RealH264Encoder::new(640, 480, 30, 4000);
         assert_eq!(enc.mv_track_threads, 1);
+    }
+
+    #[test]
+    fn sad16_block_and_avg_match_scalar_exactly_without_adjacent_overread() {
+        let stride = 32usize;
+        let mut a = vec![0u8; stride * 16];
+        let mut b = vec![0u8; stride * 16];
+        let mut c = vec![0u8; stride * 16];
+        for r in 0..16 {
+            for x in 0..stride {
+                let idx = r * stride + x;
+                // Put wildly different garbage in columns 16..32 to catch any
+                // overread past the 16-pixel macroblock width!
+                if x < 16 {
+                    a[idx] = ((r * 13 + x * 7) % 251) as u8;
+                    b[idx] = ((r * 5 + x * 11 + 30) % 251) as u8;
+                    c[idx] = ((r * 9 + x * 3 + 70) % 251) as u8;
+                } else {
+                    a[idx] = 0;
+                    b[idx] = 255;
+                    c[idx] = 255;
+                }
+            }
+        }
+        let mut scalar_sad = 0u32;
+        let mut scalar_avg = 0u32;
+        for r in 0..16 {
+            for x in 0..16 {
+                let idx = r * stride + x;
+                scalar_sad += u32::from(a[idx].abs_diff(b[idx]));
+                let avg = ((u32::from(b[idx]) + u32::from(c[idx]) + 1) >> 1) as u8;
+                scalar_avg += u32::from(a[idx].abs_diff(avg));
+            }
+        }
+        let got_sad = unsafe { sad16_block(a.as_ptr(), b.as_ptr(), stride, stride) };
+        let got_avg =
+            unsafe { sad16_avg_block(a.as_ptr(), b.as_ptr(), c.as_ptr(), stride, stride, stride) };
+        assert_eq!(got_sad, scalar_sad, "sad16_block must match exact 16x16 scalar SAD");
+        assert_eq!(got_avg, scalar_avg, "sad16_avg_block must match exact 16x16 scalar avg SAD");
+    }
+
+    #[test]
+    fn parallel_cabac_p_frame_with_motion_and_intra_in_p_roundtrips_cleanly() {
+        let (w, h) = (320usize, 256usize); // 20x16 MBs -> 2 parallel slices
+        let mut cfg = H264EncoderConfig::new(w, h, 24, 8000);
+        cfg.use_cabac = true;
+        let mut enc = RealH264Encoder::with_config(cfg);
+        let mut dec = BaselineH264Decoder::from_avcc(&enc.avcc_record()).unwrap();
+        let topo = ComputeTopology::discover(super::super::types::MemoryPolicy::Standard, false);
+
+        let mut y0 = vec![24u8; w * h];
+        let u0 = vec![128u8; (w / 2) * (h / 2)];
+        let v0 = vec![128u8; (w / 2) * (h / 2)];
+        for r in 32..160 {
+            for x in 40..120 {
+                y0[r * w + x] = (60 + ((r + x) % 60)) as u8;
+            }
+        }
+        // Frame 1: translate object + inject a high-contrast flash box (triggers Intra-in-P!)
+        let mut y1 = vec![24u8; w * h];
+        for r in 36..164 {
+            for x in 46..126 {
+                y1[r * w + x] = (60 + (((r - 4) + (x - 6)) % 60)) as u8;
+            }
+        }
+        for r in 160..224 {
+            for x in 160..256 {
+                y1[r * w + x] = if ((r / 4) + (x / 4)) % 2 == 0 { 220 } else { 40 };
+            }
+        }
+        let (f0, _) = enc.encode_yuv420p(&topo, &y0, &u0, &v0, 0, true);
+        let d0 = dec.decode_avcc_sample(&f0.avcc_sample).unwrap();
+        assert_eq!(d0.y.len(), y0.len());
+        let (f1, _) = enc.encode_yuv420p(&topo, &y1, &u0, &v0, 41_667, false);
+        let d1 = dec.decode_avcc_sample(&f1.avcc_sample).unwrap();
+        let mse: f64 = y1
+            .iter()
+            .zip(d1.y.iter())
+            .map(|(&a, &b)| {
+                let d = a as f64 - b as f64;
+                d * d
+            })
+            .sum::<f64>()
+            / y1.len() as f64;
+        let psnr = 10.0 * (255.0 * 255.0 / mse.max(1e-9)).log10();
+        assert!(
+            psnr > 36.0,
+            "parallel CABAC P-frame with motion + Intra-in-P PSNR too low: {psnr:.2} dB (intra={})",
+            f1.intra_macroblocks
+        );
     }
 }

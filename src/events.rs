@@ -1,15 +1,15 @@
 pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) -> R<()> {
-    crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
-        .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-    crate::dazzle_studio_shell::validate_shipped_studio_shell()
-        .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
-    crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
-        .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
-    crate::dazzle_monitor_picker::validate_shipped_declaration()
-        .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
-    let win = start(snapshot.is_some());
+    // Widget diagnostics are independent of opening the UI and local recovery.
+    crate::bridge::report_widget_diagnostics();
+    let startup_target = crate::engine_cli::gui_layout_target()?;
+    let win = start_scaled(
+        snapshot.is_some(),
+        startup_target.physical_width,
+        startup_target.physical_height,
+        startup_target.physical_margin,
+    );
     let mut a = App::try_new(win)?;
-    let mut c = Canvas::new(1200, 750);
+    let mut c = a.create_canvas();
     if let Some(p) = snapshot {
         a.drives = drives();
         if screen == "advanced-main" {
@@ -36,7 +36,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             a.page = Page::Connections;
             a.adv_open = true;
             // Hover over the "Planner runner" row (first row of the Connections Advanced panel).
-            let top = (750 - 636) / 2;
+            let top = (750 - App::connections_advanced_height()) / 2;
             a.hover = (300, top + 66 + 20);
         } else if screen == "advanced-library" {
             let settings = Shelves::load(std::path::Path::new(&a.cfg.dest));
@@ -146,34 +146,11 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         c.save_snapshot(p, screen);
         return Ok(());
     }
-    // The crash recovery prompt offers unfinished recordings at launch: when
-    // the journal or a scanned folder still names a recording that never
-    // stopped cleanly, the app opens on the Operations page with the list
-    // already in hand and the decision controls one press away.
-    if crate::recording_recovery_prompt::prompt_enabled() {
-        if let Ok(recordings) = crate::recording_recovery_prompt::scan() {
-            if !recordings.is_empty() {
-                a.page = Page::Operations;
-                let _ = a.operation_action("op:kind:recording_recovery_prompt");
-                if let Some(index) =
-                    operation_names().iter().position(|name| *name == "recording_recovery_prompt")
-                {
-                    a.operation.choices_page = index / 4;
-                }
-                match crate::recording_recovery_prompt::operation(&serde_json::json!({"action": "list"})) {
-                    Ok(value) => {
-                        a.operation.last_response = Some(value.clone());
-                        a.operation.result = value.to_string();
-                    }
-                    Err(error) => a.operation.result = format!("Error: {error}"),
-                }
-                a.status = format!(
-                    "{} unfinished recording(s) from the last crash await a decision.",
-                    recordings.len()
-                );
-            }
-        }
+    if let Err(error) = a.offer_recording_recovery() {
+        a.status = format!("Recording recovery: {error}");
     }
+    disc_os_ffi::fs::install_shutdown_handler();
+    crate::output_projector::restore_saved_layouts();
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || loop {
         if tx.send(drives()).is_err() {
@@ -355,14 +332,27 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         if matches!(a.page,Page::Library|Page::Batch) {
                             a.lib.note=a.status.clone()
                         } else if a.page == Page::Operations {
+                            a.operation.preview = None;
+                            a.operation.last_response = None;
+                            a.operation.menu_frame = None;
+                            a.operation.job_page = 0;
                             a.operation.result = format!("Error: {}", a.status);
-                        } else if !matches!(a.page, Page::Main | Page::Settings | Page::Capture) {
+                        } else if !matches!(
+                            a.page,
+                            Page::Main | Page::Settings | Page::Capture | Page::Restore
+                        ) {
                             a.page = Page::Main
                         }
                     }
                     dirty = true
                 }
             }
+        }
+        if disc_os_ffi::fs::shutdown_requested() {
+            for j in &a.jobs {
+                j.stop.store(true, Ordering::Relaxed);
+            }
+            break;
         }
         if QUIT.swap(false, Ordering::Relaxed) {
             if !a.jobs.iter().any(|j|j.active() && !j.external)||confirm(win,"Stop jobs started here and close Disc Library? Background workers will continue."){
@@ -426,8 +416,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         if dirty || last.elapsed().as_secs() >= 3 {
             let r = get_client_rect(win);
             if r.r > 16 && r.b > 16 {
-                if c.w != r.r || c.h != r.b {
-                    c = Canvas::new(r.r, r.b)
+                let target = a.layout_target();
+                let desired_scale = target.effective_scale_for_client(r.r as u32, r.b as u32);
+                if c.w != r.r || c.h != r.b || (c.scale - desired_scale).abs() > 1e-4 {
+                    c = Canvas::new_scaled(r.r, r.b, desired_scale);
                 }
                 a.draw(&mut c);
                 c.show(win)
@@ -440,6 +432,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         } else {
             16
         }));
+    }
+    if crate::output_projector::has_session_activity() {
+        crate::output_projector::save_layouts_on_exit();
+        crate::output_projector::close_all_native_windows_on_exit();
     }
     Ok(())
 }
