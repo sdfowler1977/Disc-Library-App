@@ -283,6 +283,19 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             }
         }
         match name.as_str() {
+            "preview_viewport" => {
+                for key in ["width", "height"] {
+                    props[key] = json!({"type":"integer","minimum":1,"maximum":i32::MAX});
+                }
+                props["default_fit_mode"] = props["fit"].clone();
+                props["show_safe_guides"] = json!({"type":"boolean"});
+                props["checkerboard_alpha"] = json!({"type":"boolean"});
+                props["zoom_step_percent"] = json!({"type":"integer","minimum":1});
+                props["zoom"] = json!({"type":"number","exclusiveMinimum":0});
+                for key in ["split_ratio", "split_compare_ratio"] {
+                    props[key] = json!({"type":"number","minimum":0,"maximum":1});
+                }
+            }
             "dvd_nav" => {
                 props["action"] = json!({"type":"string","enum":[
                     "play","menu_picture","subpicture_png","next_chapter","previous_chapter",

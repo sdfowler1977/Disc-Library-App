@@ -105,7 +105,7 @@ struct App {
     cap_region_text: String,
     /// The region the assistant proposed for the chosen source, as scope-relative x,y,w,h text.
     cap_ai_text: String,
-    /// Validated declaration bound from `dazzle_monitor_picker::validate_shipped_declaration()`.
+    /// Capture controls bound from the installed or embedded layout.
     cap_picker_decl: crate::dazzle_monitor_picker::Declaration,
     /// Live monitor picker widget state (`focus`, `crop`, `assist`).
     cap_picker: crate::dazzle_monitor_picker::PickerState,
@@ -255,8 +255,8 @@ impl App {
         let cap_displays = crate::capture_select::list_displays();
         let cap_picks = vec![false; cap_displays.len()];
         let cap_windows = crate::capture_select::list_windows();
-        let cap_picker_decl = crate::dazzle_monitor_picker::validate_shipped_declaration()
-            .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
+        let cap_picker_decl = crate::dazzle_monitor_picker::picker_layout()
+            .map_err(|e| format!("Cannot read the monitor picker layout: {e}"))?;
         let mut jobs = history();
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
         let audio_mastering =
@@ -3361,7 +3361,7 @@ mod ui_tests {
         let mut c = Canvas::new(1200, 750);
         a.page = Page::Capture;
 
-        // Bound declaration from dazzle_monitor_picker::validate_shipped_declaration().
+        // The monitor picker uses its declared control tree.
         assert_eq!(
             a.cap_picker_decl.id,
             crate::dazzle_monitor_picker::WIDGET_ID,

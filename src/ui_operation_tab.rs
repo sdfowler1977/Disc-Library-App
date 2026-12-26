@@ -54,10 +54,11 @@ const MENU_FIELDS: [&str; 5] = [
     "state:choice:selected|activated|plain", "button:uint", "millis:uint",
     "menu_title:uint", "menu_number:uint",
 ];
-struct MenuFrame {
+struct OperationFrame {
     width: usize,
     height: usize,
-    rgba: Vec<u8>,
+    channels: usize,
+    pixels: Vec<u8>,
 }
 fn list_columns(kind: &str, key: &str) -> Vec<(&'static str, &'static str)> {
     widget_list(kind, "fields")
@@ -3885,12 +3886,55 @@ fn format_disc_mastering_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn viewport_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let area = response.get("viewport").unwrap_or(&response["picture"]);
+    let action = response["action"].as_str().unwrap_or_default();
+    lines.push(format!("Preview · {action} · {} × {} px", area["width"], area["height"]));
+    if let Some(framing) = response.get("framing") {
+        let pan = &framing["pan"];
+        lines.push(format!("{} · {}% zoom · pan {}, {} px",
+            framing["fit"].as_str().unwrap_or_default(), framing["zoom"], pan["x"], pan["y"]));
+    }
+    if let Some(mae) = response["metrics"]["mae"].as_f64() {
+        let psnr = match response["metrics"]["psnr_db"].as_f64() {
+            Some(value) => format!("{value:.2} dB"),
+            None if mae == 0.0 => "identical".to_owned(),
+            None => "unavailable".to_owned(),
+        };
+        lines.push(format!("{} at {} px · MAE {mae:.3} · PSNR {psnr}",
+            response["compare_mode"].as_str().unwrap_or_default(), response["split"]["x"]));
+    }
+    if let Some(path) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Output · {path}"));
+    }
+    let guides = response.get("guides").unwrap_or(&response["safe_guides"]);
+    let mut rectangle = |label: &str, rect: &OperationValue| {
+        lines.push(format!("{label} · {} × {} at {}, {}",
+            rect["width"], rect["height"], rect["x"], rect["y"]));
+    };
+    rectangle("Title safe", &guides["title_safe"]);
+    rectangle("Action safe", &guides["action_safe"]);
+    if action == "guides" {
+        rectangle("16:9 matte", &guides["mattes"]["sixteen_by_nine"]);
+        rectangle("4:3 matte", &guides["mattes"]["four_by_three"]);
+        lines.push(format!("Thirds · vertical {} and {} · horizontal {} and {}",
+            guides["thirds"]["vertical"][0], guides["thirds"]["vertical"][1],
+            guides["thirds"]["horizontal"][0], guides["thirds"]["horizontal"][1]));
+        lines.push(format!("Crosshair · {}, {}", guides["crosshair"]["x"], guides["crosshair"]["y"]));
+    }
+    lines
+}
+
 fn operation_result_lines(
     kind: &str,
     response: Option<&OperationValue>,
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "preview_viewport" {
+            return Some((viewport_lines(resp), "Details"));
+        }
         if kind == "render_queue" && resp["jobs"].is_array() {
             return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
         }
@@ -4087,6 +4131,7 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "preview_viewport"
                 | "output_projector"
                 | "audio_track_splitter"
                 | "layout_scaling"
@@ -4232,9 +4277,9 @@ struct OperationPanel {
     running: bool,
     refreshing: bool,
     preview: Option<PathBuf>,
-    menu_result: Option<Receiver<MenuFrame>>,
-    menu_frame: Option<MenuFrame>,
-    menu_open: bool,
+    picture_result: Option<Receiver<OperationFrame>>,
+    picture_frame: Option<OperationFrame>,
+    picture_open: bool,
     previewing: bool,
     receiver: Option<Receiver<Result<OperationValue, String>>>,
     progress_rx: Option<Receiver<crate::disc_mastering::MasteringProgress>>,
@@ -4277,9 +4322,9 @@ impl Default for OperationPanel {
             running: false,
             refreshing: false,
             preview: None,
-            menu_result: None,
-            menu_frame: None,
-            menu_open: false,
+            picture_result: None,
+            picture_frame: None,
+            picture_open: false,
             previewing: false,
             receiver: None,
             progress_rx: None,
@@ -4302,6 +4347,10 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "preview_viewport" {
+            fields.retain(|field| crate::preview_viewport::accepts_field(
+                self.action, field.split(':').next().unwrap_or_default()
+            ));
         } else if self.kind == "output_projector" {
             // Every projector action carries its own field set, and the
             // engine refuses a request that names a field the action does
@@ -5110,7 +5159,7 @@ impl App {
         if let Err(ref e) = res {
             self.operation.preview = None;
             self.operation.last_response = None;
-            self.operation.menu_frame = None;
+            self.operation.picture_frame = None;
             self.operation.job_page = 0;
             self.operation.result = format!("Error: {e}");
         }
@@ -5122,7 +5171,7 @@ impl App {
             return Ok(());
         }
         if key == "op:menu-close" || key == "op:menu-view" {
-            self.operation.menu_open = key == "op:menu-view" && self.operation.menu_frame.is_some();
+            self.operation.picture_open = key == "op:menu-view" && self.operation.picture_frame.is_some();
             return Ok(());
         }
         if key == "op:action:watch_stop" && self.operation.refreshing {
@@ -5325,8 +5374,8 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:kind:") {
-            self.operation.menu_frame = None;
-            self.operation.menu_open = false;
+            self.operation.picture_frame = None;
+            self.operation.picture_open = false;
             let operations = operation_names();
             let (index, selected) = operations
                 .into_iter()
@@ -5683,9 +5732,17 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "preview_viewport" {
+                if !widget_list(self.operation.kind, "actions").contains(&value) {
+                    return Err("Unknown viewport action".into());
+                }
+                self.operation.last_response = None;
+                self.operation.result.clear();
+                self.operation.picture_open = false;
+            }
             self.operation.editing = "";
             self.operation.dynamic_editing.clear();
-            self.operation.menu_frame = None;
+            self.operation.picture_frame = None;
             self.operation.preview = None;
             self.operation.progress = None;
             self.operation.field_page = 0;
@@ -5848,14 +5905,14 @@ impl App {
             self.operation.last_response = None;
             self.operation.progress = None;
             self.operation.progress_rx = None;
-            self.operation.menu_frame = None;
-            self.operation.menu_open = false;
+            self.operation.picture_frame = None;
+            self.operation.picture_open = false;
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
                 Err(e) => {
                     self.operation.preview = None;
                     self.operation.last_response = None;
-                    self.operation.menu_frame = None;
+                    self.operation.picture_frame = None;
                     self.operation.job_page = 0;
                     self.operation.result = format!("Error: {e}");
                     return Ok(());
@@ -5876,14 +5933,36 @@ impl App {
                     });
                     let _ = tx.send(result);
                 });
+            } else if name == "preview_viewport" {
+                let (frame_tx, frame_rx) = mpsc::channel();
+                self.operation.picture_result = Some(frame_rx);
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|input| {
+                            crate::engine_cli::sync_memory_budget_settings()?;
+                            crate::preview_viewport::operation_with_frame(&input)
+                        })
+                        .map(|(receipt, picture)| {
+                            if let Some(frame) = picture {
+                                let _ = frame_tx.send(OperationFrame {
+                                    width: frame.width as usize,
+                                    height: frame.height as usize,
+                                    channels: 3,
+                                    pixels: frame.rgb,
+                                });
+                            }
+                            receipt
+                        });
+                    let _ = tx.send(result);
+                });
             } else if name == "dvd_nav" && self.operation.action == "menu_picture" {
                 let (frame_tx, frame_rx) = mpsc::channel();
-                self.operation.menu_result = Some(frame_rx);
+                self.operation.picture_result = Some(frame_rx);
                 thread::spawn(move || {
                     let result = crate::engine_cli::operation_input(&name, &payload, true)
                         .and_then(|input| crate::dvd_nav::menu_preview(&input))
                         .map(|(receipt, width, height, rgba)| {
-                            let _ = frame_tx.send(MenuFrame { width, height, rgba });
+                            let _ = frame_tx.send(OperationFrame { width, height, channels: 4, pixels: rgba });
                             receipt
                         });
                     let _ = tx.send(result);
@@ -6025,9 +6104,9 @@ impl App {
                     self.pro_collections_synced = None;
                 }
                 self.operation.progress_rx = None;
-                if let Some(frames) = self.operation.menu_result.take() {
-                    self.operation.menu_frame = frames.try_recv().ok();
-                    self.operation.menu_open = self.operation.menu_frame.is_some();
+                if let Some(frames) = self.operation.picture_result.take() {
+                    self.operation.picture_frame = frames.try_recv().ok();
+                    self.operation.picture_open = self.operation.picture_frame.is_some();
                 }
                 self.operation.next_queue_poll = Instant::now() + Duration::from_secs(1);
             }
@@ -6097,8 +6176,8 @@ impl App {
         let x = 24;
         let width = w - 48;
         c.panel(x, 64, width, h - 100, 6, PANEL, LINE);
-        if self.operation.menu_open {
-            if let Some(frame) = &self.operation.menu_frame {
+        if self.operation.picture_open {
+            if let Some(frame) = &self.operation.picture_frame {
                 let scale = (c.px(width - 48) as f64 / frame.width as f64)
                     .min(c.px(h - 248) as f64 / frame.height as f64);
                 let dw = (frame.width as f64 * scale) as usize;
@@ -6110,14 +6189,15 @@ impl App {
                 for y in 0..dh {
                     let sy = y * frame.height / dh;
                     for x in 0..dw {
-                        let src = (sy * frame.width + x * frame.width / dw) * 4;
-                        let rgb = &frame.rgba[src..src + 3];
+                        let src = (sy * frame.width + x * frame.width / dw) * frame.channels;
+                        let rgb = &frame.pixels[src..src + 3];
                         if let Some(pixel) = pixels.get_mut((top + y) * stride + left + x) {
                             *pixel = u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]);
                         }
                     }
                 }
-                c.txt(x + 24, 107, width - 200, "DVD menu", 22, true, WHITE);
+                let title = if self.operation.kind == "preview_viewport" { "Preview viewport" } else { "DVD menu" };
+                c.txt(x + 24, 107, width - 200, title, 22, true, WHITE);
                 self.btn(c, x + width - 140, 102, 116, 38, "op:menu-close", "Back", 0);
                 return;
             }
@@ -6298,7 +6378,16 @@ impl App {
             x + 24,
             140,
             width - 48,
-            "Choose an operation. Run it now or add a step for the next render or recording.",
+            if self.operation.kind == "preview_viewport" {
+                match self.operation.action {
+                    "compare" => "Choose two PPM pictures of equal size. Leave output blank to compare on screen.",
+                    "transform" => "Choose a PPM picture. Leave output blank to preview without saving.",
+                    "guides" => "Choose a PPM picture or enter width and height to calculate guide positions.",
+                    _ => "Choose a PPM picture or enter width and height to inspect framing.",
+                }
+            } else {
+                "Choose an operation. Run it now or add a step for the next render or recording."
+            },
             14,
             false,
             SOFT,
@@ -6360,6 +6449,10 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                ("preview_viewport", "inspect") => "Inspect",
+                ("preview_viewport", "transform") => "Transform",
+                ("preview_viewport", "compare") => "Compare",
+                ("preview_viewport", "guides") => "Guides",
                 ("output_projector", "targets") => "Targets",
                 ("output_projector", "open") => "Open",
                 ("output_projector", "render_frame") => "Render frame",
@@ -6536,7 +6629,12 @@ impl App {
                     },
                 );
             } else if kind == "choice" {
-                c.txt(fx, fy, col, &key.replace('_', " "), 14, true, SOFT);
+                let label = match (self.operation.kind, key) {
+                    ("preview_viewport", "fit") => "Framing".to_owned(),
+                    ("preview_viewport", "compare_mode") => "Comparison".to_owned(),
+                    _ => key.replace('_', " "),
+                };
+                c.txt(fx, fy, col, &label, 14, true, SOFT);
                 let mut choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
                 if key == "output_format" {
                     // The format cycle presents the codec layer's canonical
@@ -6550,7 +6648,8 @@ impl App {
                     });
                 }
                 let compact_segmented =
-                    self.operation.kind == "streaming_outputs" && key == "protocol";
+                    (self.operation.kind == "streaming_outputs" && key == "protocol")
+                    || (self.operation.kind == "preview_viewport" && key == "fit");
                 if choices.len() > 3 && !compact_segmented {
                     let current = self.operation.field(key);
                     let next = choices
@@ -6601,7 +6700,17 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "scene_collections"
+                    let choice_label = if self.operation.kind == "preview_viewport" {
+                        match *choice {
+                            "fit" => "Fit",
+                            "fill" => "Fill",
+                            "actual" => "1:1",
+                            "aspect" => "Width",
+                            "split" => "Split",
+                            "wipe" => "Wipe",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "scene_collections"
                         && matches!(key, "format" | "export_format")
                     {
                         match *choice {
@@ -6628,7 +6737,22 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.action == "menu_picture" {
+                let label = if self.operation.kind == "preview_viewport" {
+                    match key {
+                        "source" => "Source PPM",
+                        "source_a" => "Before PPM",
+                        "source_b" => "After PPM",
+                        "output" => "New PPM output (optional)",
+                        "width" => "Width (px)",
+                        "height" => "Height (px)",
+                        "pan_x" => "Horizontal pan (px)",
+                        "pan_y" => "Vertical pan (px)",
+                        "zoom" => "Zoom (%)",
+                        "zoom_steps" => "Zoom steps",
+                        "split_ratio" => "Split position (0–1)",
+                        _ => key,
+                    }.replace('_', " ")
+                } else if self.operation.action == "menu_picture" {
                     match key {
                         "output" => "PNG output", "button" => "Button (from zero)",
                         "millis" => "Time (ms)", "menu_title" => "Title set (zero for disc menu)",
@@ -6691,8 +6815,9 @@ impl App {
             },
             1,
         );
-        if self.operation.menu_frame.is_some() {
-            self.btn(c, x + 198, submit_y, 160, 40, "op:menu-view", "View menu", 0);
+        if self.operation.picture_frame.is_some() {
+            let label = if self.operation.kind == "preview_viewport" { "View preview" } else { "View menu" };
+            self.btn(c, x + 198, submit_y, 160, 40, "op:menu-view", label, 0);
         } else if self.operation.preview.is_some() {
             self.btn(
                 c,
@@ -7896,11 +8021,11 @@ mod operation_tests {
             app.action("op:field:source").unwrap();
             app.input(root.to_str().unwrap());
             execute(&mut app, &mut canvas);
-            assert!(app.operation.menu_open, "{}", app.operation.result);
-            let frame = app.operation.menu_frame.as_ref().unwrap();
+            assert!(app.operation.picture_open, "{}", app.operation.result);
+            let frame = app.operation.picture_frame.as_ref().unwrap();
             assert_eq!((frame.width, frame.height), (720, 576));
             let at = (136 * frame.width + 115) * 4;
-            assert!(frame.rgba[at] > 200 && frame.rgba[at + 1] < 40);
+            assert!(frame.pixels[at] > 200 && frame.pixels[at + 1] < 40);
             assert!(output.is_file());
             let image = crate::snapshot_png::encode(1200, 750, canvas.data(), &[]);
             std::fs::write("bloat/tmp/disc-menu.png", image).unwrap();
@@ -8109,6 +8234,88 @@ mod operation_tests {
         assert!(!app.operation.effective_bool("de_click"));
         assert!(app.operation.result.contains("saved operation settings"));
     }
+    #[test]
+    fn preview_viewport_uses_live_settings_and_displays_the_rendered_pixels() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("viewport-panel");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        let red = data.path.join("red.ppm");
+        let blue = data.path.join("blue.ppm");
+        for (path, pixel) in [(&red, [255u8, 0, 0]), (&blue, [0, 0, 255])] {
+            fs::write(path, [b"P6\n8 4\n255\n".to_vec(), pixel.repeat(32)].concat()).unwrap();
+        }
+        let category = app.settings_category_keys(3);
+        for (key, value) in [
+            ("preview_viewport.show_safe_guides", "false"),
+            ("preview_viewport.default_fit_mode", "actual"),
+            ("preview_viewport.zoom_step_percent", "10"),
+            ("preview_viewport.split_compare_ratio", "0.25"),
+            ("preview_viewport.checkerboard_alpha", "true"),
+        ] {
+            assert!(category.iter().any(|row| row.key == key), "{key}");
+            app.apply_studio_json_setting(key, value).unwrap();
+        }
+        assert!(app.apply_studio_json_setting("preview_viewport", r#"{"source_b":"saved.ppm"}"#).is_err());
+        app.action("operations_page").unwrap();
+        app.action("op:kind:preview_viewport").unwrap();
+        app.draw(&mut canvas);
+        for action in ["inspect", "transform", "compare", "guides"] {
+            assert!(app.hits.iter().any(|h| h.action == format!("op:action:{action}")));
+        }
+        assert!(app.hits.iter().any(|h| h.action == "op:choice:fit:fill"));
+        assert!(!app.hits.iter().any(|h| h.action == "op:field:source_b"));
+        let enter = |app: &mut App, field: &str, value: &str| {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(value);
+        };
+        enter(&mut app, "source", red.to_str().unwrap());
+        enter(&mut app, "zoom_steps", "1");
+        execute(&mut app, &mut canvas);
+        let report = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(report["action"], "inspect");
+        assert_eq!(report["framing"]["fit"], "actual");
+        assert_eq!(report["framing"]["zoom"], 110.0);
+
+        app.action("op:action:transform").unwrap();
+        enter(&mut app, "width", "16");
+        enter(&mut app, "height", "8");
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.picture_open, "{}", app.operation.result);
+        let frame = app.operation.picture_frame.as_ref().unwrap();
+        assert_eq!((frame.width, frame.height), (16, 8));
+        assert_eq!(&frame.pixels[..3], &[64; 3]);
+        app.action("op:menu-close").unwrap();
+
+        app.action("op:action:compare").unwrap();
+        enter(&mut app, "source_a", red.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.result.contains("source_b"), "{}", app.operation.result);
+        assert!(app.operation.picture_frame.is_none());
+        enter(&mut app, "source_b", blue.to_str().unwrap());
+        app.action("op:choice:compare_mode:wipe").unwrap();
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        for hidden in ["width", "height", "zoom_steps", "source"] {
+            assert!(payload.get(hidden).is_none(), "{payload}");
+        }
+        execute(&mut app, &mut canvas);
+        let frame = app.operation.picture_frame.as_ref().expect(&app.operation.result);
+        assert_eq!(&frame.pixels[..9], &[0, 0, 255, 0, 0, 255, 255, 0, 0]);
+        assert_eq!(canvas.data()[300 * 1200 + 240] & 0xffffff, 0x0000ff);
+        assert_eq!(canvas.data()[300 * 1200 + 780] & 0xffffff, 0xff0000);
+        app.action("op:menu-close").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:menu-view"));
+        let lines = viewport_lines(app.operation.last_response.as_ref().unwrap());
+        assert!(lines.iter().any(|line| line.contains("MAE 170.000")));
+        app.action("op:action:guides").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.picture_frame.is_none());
+        let report = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(report["guides"]["crosshair"]["x"], 8);
+        assert!(viewport_lines(report).iter().any(|line| line.contains("4:3 matte")));
+    }
+
     #[test]
     fn typed_operations_share_the_catalog_and_compose_media_steps() {
         let _lock = crate::overrides::test_env_lock();

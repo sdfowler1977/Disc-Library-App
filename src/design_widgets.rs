@@ -7,10 +7,8 @@
 //! is a change to the program and a declaration the program cannot read fails
 //! the tests instead of the running surface.
 //!
-//! A declaration is checked against the Dazzle slot catalog it claims before
-//! anything reads it: the catalog's slots, their bounds and their nesting, the
-//! document's own digest, and the two label rules the product carries -
-//! neutral domain labels and no version numbers in user-facing text.
+//! The renderer reads the slots, bounds and nesting it needs. Authoring
+//! validation also checks labels, scenarios and the document digest.
 //!
 //! Consumer: [`crate::preview_viewport`] and [`crate::serve_controls`] read
 //! their geometry and their control inventory from here and never repeat a
@@ -300,7 +298,7 @@ impl Declaration {
 pub fn viewport() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(VIEWPORT_SOURCE, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
+        read_declaration(VIEWPORT_SOURCE, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
             .unwrap_or_else(|error| {
                 panic!("the preview viewport declaration is unreadable: {error}")
             })
@@ -311,13 +309,13 @@ pub fn viewport() -> &'static Declaration {
 pub fn serve() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(SERVE_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+        read_declaration(SERVE_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
             .unwrap_or_else(|error| panic!("the serve declaration is unreadable: {error}"))
     })
 }
 
-/// Read one declaration and check it against the catalog it claims.
-pub fn parse(
+/// Read the layout the renderer consumes without requiring authoring metadata.
+pub fn read_declaration(
     source: &str,
     catalog: &[CatalogSlot],
     catalog_name: &str,
@@ -356,6 +354,32 @@ pub fn parse(
     let root = build(tree, &mut nodes, &mut labels)?;
     let mut tokens = BTreeMap::new();
     collect_tokens(object, &id, &mut tokens)?;
+    let declaration = Declaration {
+        id: id.to_owned(),
+        surface_class: surface_class.to_owned(),
+        catalog: catalog_name.to_owned(),
+        schema_version: CATALOG_SCHEMA_VERSION,
+        slots,
+        nodes,
+        root,
+        tokens,
+        labels,
+    };
+    check_bounds(&declaration)?;
+    Ok(declaration)
+}
+
+/// Validate the complete authoring document independently of rendering.
+pub fn parse(
+    source: &str,
+    catalog: &[CatalogSlot],
+    catalog_name: &str,
+    surface_class: &str,
+) -> Result<Declaration, String> {
+    let mut declaration = read_declaration(source, catalog, catalog_name, surface_class)?;
+    let object: Value = serde_json::from_str(source).map_err(|e| e.to_string())?;
+    let id = &declaration.id;
+    let labels = &mut declaration.labels;
     for scenario in object
         .get("acceptance_scenarios")
         .and_then(Value::as_array)
@@ -376,24 +400,12 @@ pub fn parse(
             }
         }
     }
-    for label in &labels {
+    for label in labels.iter() {
         check(forbidden_label(label).is_none(), &format!("{id} carries the label {:?}, which is not a neutral domain label", label))?;
         check(version_number(label).is_none(), &format!("{id} carries the version {:?} in user-facing text", version_number(label)))?;
     }
 
-    let declaration = Declaration {
-        id: id.to_owned(),
-        surface_class: surface_class.to_owned(),
-        catalog: catalog_name.to_owned(),
-        schema_version: CATALOG_SCHEMA_VERSION,
-        slots,
-        nodes,
-        root,
-        tokens,
-        labels,
-    };
-    check_bounds(&declaration)?;
-    check_digest(object)?;
+    check_digest(&object)?;
     Ok(declaration)
 }
 
@@ -532,6 +544,9 @@ fn collect_tokens(
         Value::Object(map) => {
             let owner = map.get("id").and_then(Value::as_str).unwrap_or(owner);
             for (key, item) in map {
+                if key == "acceptance_scenarios" {
+                    continue;
+                }
                 if key.ends_with("_dip") || key.ends_with("_percent") {
                     if let Some(number) = item.as_i64() {
                         let path = format!("{owner}/{key}");
@@ -817,6 +832,24 @@ mod tests {
         )
         .expect_err("a viewport declaration read against the widget catalog is refused");
         assert!(unknown.contains("declares"), "{unknown}");
+    }
+
+    #[test]
+    fn runtime_layout_needs_no_digest_or_acceptance_scenarios() {
+        for (source, slots, catalog, class) in [
+            (VIEWPORT_SOURCE, &VIEWPORT_WIDGET[..], VIEWPORT_WIDGET_CATALOG, "viewport_widget"),
+            (SERVE_SOURCE, &WIDGET[..], WIDGET_CATALOG, "widget"),
+        ] {
+            parse(source, slots, catalog, class).unwrap();
+            let mut value: Value = serde_json::from_str(source).unwrap();
+            let fields = value.as_object_mut().unwrap();
+            fields.remove("content_digest");
+            fields.remove("acceptance_scenarios");
+            let live = read_declaration(&value.to_string(), slots, catalog, class).unwrap();
+            assert!(!live.nodes.is_empty());
+            value["content_digest"] = Value::String("stale".into());
+            assert!(read_declaration(&value.to_string(), slots, catalog, class).is_ok());
+        }
     }
 
     #[test]

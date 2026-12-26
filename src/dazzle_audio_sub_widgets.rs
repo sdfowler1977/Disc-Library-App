@@ -155,7 +155,7 @@ pub fn subtitles_chapters_declaration() -> &'static Declaration {
 pub fn audio_mastering_declaration() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        crate::design_widgets::parse(AUDIO_MASTERING_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+        crate::design_widgets::read_declaration(AUDIO_MASTERING_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
             .unwrap_or_else(|error| panic!("the audio mastering declaration is unreadable: {error}"))
     })
 }

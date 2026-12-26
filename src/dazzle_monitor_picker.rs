@@ -8,8 +8,7 @@
 //!
 //! The module carries its own reading of the declaration format so it binds
 //! the widget on its own: the document is parsed, checked slot by slot and
-//! node by node, and its content digest is recomputed before any control is
-//! trusted.
+//! node by node. Authoring validation additionally checks its content digest.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -880,6 +879,19 @@ pub fn validate() -> Result<Declaration, BindingError> {
 /// current working directory, or repository root, falling back to the embedded
 /// declaration when running as a standalone relocated binary.
 pub fn validate_shipped_declaration() -> Result<Declaration, BindingError> {
+    shipped_declaration(validate_source)
+}
+
+/// Prefer a usable installed layout. A missing or malformed optional copy
+/// must not prevent the desktop from opening with its built-in controls.
+pub fn picker_layout() -> Result<Declaration, BindingError> {
+    shipped_declaration(|source| read_source(source, false))
+        .or_else(|_| read_source(DECLARATION, false))
+}
+
+fn shipped_declaration(
+    read: fn(&str) -> Result<Declaration, BindingError>,
+) -> Result<Declaration, BindingError> {
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -899,14 +911,18 @@ pub fn validate_shipped_declaration() -> Result<Declaration, BindingError> {
             let text = std::fs::read_to_string(&candidate).map_err(|error| {
                 BindingError::Parse(format!("{} could not be read: {error}", candidate.display()))
             })?;
-            return validate_source(&text);
+            return read(&text);
         }
     }
-    validate()
+    read(DECLARATION)
 }
 
 /// Validate one declaration document against the product contract.
 pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
+    read_source(source, true)
+}
+
+fn read_source(source: &str, authoring: bool) -> Result<Declaration, BindingError> {
     let value = parse_json(source).map_err(BindingError::Parse)?;
     let object = value
         .as_object()
@@ -951,8 +967,6 @@ pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
         )),
     )?;
     collect_tokens(&value, &id, &mut walk.tokens)?;
-    let labels = collect_labels(&mut walk, object)?;
-    check_user_rules(&value, &id)?;
     let actions = check_commands(&walk, &id)?;
     let declared_actions = object
         .get("actions")
@@ -966,31 +980,35 @@ pub fn validate_source(source: &str) -> Result<Declaration, BindingError> {
     )?;
     check_bounds(&walk, &slots, &id, root)?;
     check_data_contracts(object, &id)?;
-    check_state_matrix(object, &id)?;
-    check_target_contract(object, &id)?;
-    for label in &labels {
-        if let Some(token) = forbidden_label(label) {
-            return Err(BindingError::Text(format!(
-                "{id} carries the label {label:?}, which names {token:?}"
-            )));
+    if authoring {
+        let labels = collect_labels(&mut walk, object)?;
+        check_user_rules(&value, &id)?;
+        check_state_matrix(object, &id)?;
+        check_target_contract(object, &id)?;
+        for label in &labels {
+            if let Some(token) = forbidden_label(label) {
+                return Err(BindingError::Text(format!(
+                    "{id} carries the label {label:?}, which names {token:?}"
+                )));
+            }
+            if let Some(version) = version_number(label) {
+                return Err(BindingError::Text(format!(
+                    "{id} carries the version {version:?} in user-facing text"
+                )));
+            }
         }
-        if let Some(version) = version_number(label) {
-            return Err(BindingError::Text(format!(
-                "{id} carries the version {version:?} in user-facing text"
-            )));
-        }
+        let declared = object
+            .get("content_digest")
+            .and_then(Value::as_str)
+            .ok_or_else(|| BindingError::Field(format!("{id} declares no content digest")))?;
+        let computed = content_digest(&value);
+        check(
+            computed == declared,
+            BindingError::Digest(format!(
+                "{id} declares {declared}, the document digests to {computed}"
+            )),
+        )?;
     }
-    let declared = object
-        .get("content_digest")
-        .and_then(Value::as_str)
-        .ok_or_else(|| BindingError::Field(format!("{id} declares no content digest")))?;
-    let computed = content_digest(&value);
-    check(
-        computed == declared,
-        BindingError::Digest(format!(
-            "{id} declares {declared}, the document digests to {computed}"
-        )),
-    )?;
     let nodes = walk
         .nodes
         .into_iter()
@@ -1429,6 +1447,9 @@ fn collect_tokens(
         Value::Object(map) => {
             let owner = map.get("id").and_then(Value::as_str).unwrap_or(owner);
             for (key, item) in map {
+                if key == "acceptance_scenarios" {
+                    continue;
+                }
                 if key.ends_with("_dip") || key.ends_with("_percent") {
                     if let Some(value) = item.as_i64() {
                         let path = format!("{owner}/{key}");

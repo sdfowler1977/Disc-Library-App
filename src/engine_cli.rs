@@ -4859,6 +4859,7 @@ pub fn help() -> String {
          --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
+         --studio CONNECTION_FILE preview_viewport JSON    Preview framing and comparison\n\
          --studio CONNECTION_FILE disc_mastering JSON  Optical disc mastering and burn operation\n\
          --playbook-list | --playbook-run NAME [--var KEY=VALUE]    List or execute capture playbooks\n\
          --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
@@ -4890,6 +4891,11 @@ pub fn help() -> String {
 --render-queue watch_status
 --render-queue watch_stop
 --render-queue status   '{"id":1}'
+--preview-viewport inspect '{"source":"picture.ppm"}'
+--preview-viewport transform '{"source":"picture.ppm","output":"preview.ppm","width":1280,"height":720,"fit":"fill"}'
+--preview-viewport compare '{"source_a":"before.ppm","source_b":"after.ppm","compare_mode":"wipe","split_ratio":0.4}'
+--preview-viewport guides '{"width":1920,"height":1080}'
+Preview settings: preview_viewport.default_fit_mode, preview_viewport.show_safe_guides, preview_viewport.split_compare_ratio, preview_viewport.zoom_step_percent, preview_viewport.checkerboard_alpha.
 --render-queue cancel   '{"id":1}'
 --captions report       '{"source":"captions.srt"}'
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
@@ -4950,6 +4956,9 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "whep_studio"
     ) {
         return Err("Expected a JSON object".into());
+    }
+    if name == "preview_viewport" {
+        reject_duplicate_json_keys(body)?;
     }
     let mut values: serde_json::Map<String, Value> =
         serde_json::from_str(body).map_err(|e| e.to_string())?;
@@ -5426,6 +5435,9 @@ fn operation_defaults_inner(
             }
         }
     }
+    if name == "preview_viewport" {
+        crate::preview_viewport::validate_defaults(&values)?;
+    }
     if name == "output_projector" {
         crate::output_projector::validate_persisted_defaults(&Value::Object(values.clone()))?;
     }
@@ -5629,7 +5641,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route"
+        "audio_loudness" | "audio_mastering" | "audio_route" | "preview_viewport"
     ) {
         reject_duplicate_json_keys(input)?;
     }
@@ -5706,7 +5718,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "disc_mastering") {
+    if gui && !matches!(name, "dvd_nav" | "disc_mastering" | "preview_viewport") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -5785,6 +5797,11 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     fields.insert(k, v);
                 }
             }
+        } else if name == "preview_viewport" {
+            let action = explicit.get("action").and_then(Value::as_str).unwrap_or("inspect");
+            fields.extend(saved_map.into_iter().filter(|(key, _)| {
+                preview_viewport::accepts_field(action, key)
+            }));
         } else if let Some(sc_action) = scene_collections_action {
             let allowed = crate::scene_collections::allowed_fields_for_action(sc_action);
             for (k, v) in saved_map {

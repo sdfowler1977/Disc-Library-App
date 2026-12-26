@@ -14,7 +14,7 @@ use crate::design_widgets;
 use crate::native::Canvas;
 use crate::paint::{CYAN, LINE, MUTED, SOFT, WHITE};
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -1122,6 +1122,87 @@ const FIT_MODES: [&str; 4] = ["fit", "fill", "actual", "aspect"];
 /// The compare presentations.
 const COMPARE_MODES: [&str; 2] = ["split", "wipe"];
 
+/// Request fields used by each action, shared with the Operations panel.
+pub fn accepts_field(action: &str, key: &str) -> bool {
+    match key {
+        "action"
+        | "default_fit_mode"
+        | "show_safe_guides"
+        | "split_compare_ratio"
+        | "zoom_step_percent"
+        | "checkerboard_alpha" => true,
+        "source" | "width" | "height" => matches!(action, "inspect" | "transform" | "guides"),
+        "fit" | "zoom" | "zoom_steps" | "pan_x" | "pan_y" => {
+            matches!(action, "inspect" | "transform")
+        }
+        "source_a" | "source_b" | "compare_mode" | "split_ratio" => action == "compare",
+        "output" => matches!(action, "transform" | "compare"),
+        _ => false,
+    }
+}
+
+/// Only reusable parameters belong in saved defaults. File names and the
+/// action belong to the current request, including for a paired comparison.
+pub fn validate_defaults(fields: &serde_json::Map<String, Value>) -> Result<(), String> {
+    for key in fields.keys() {
+        if matches!(
+            key.as_str(),
+            "action" | "source" | "source_a" | "source_b" | "output"
+        ) || !(accepts_field("transform", key) || accepts_field("compare", key))
+        {
+            return Err(format!("Invalid preview_viewport default field {key:?}"));
+        }
+    }
+    let input = Value::Object(fields.clone());
+    validate_parameters(&input)?;
+    if fields.contains_key("width") || fields.contains_key("height") {
+        viewport_area(&input, None, "default framing")?;
+    }
+    Ok(())
+}
+
+fn validate_parameters(input: &Value) -> Result<RunSettings, String> {
+    let fields = input
+        .as_object()
+        .ok_or("Expected a preview viewport object")?;
+    if let Some((key, _)) = fields.iter().find(|(_, value)| value.is_null()) {
+        return Err(format!("The {key} must not be null"));
+    }
+    let settings = RunSettings {
+        default_fit: field_text(input, "default_fit_mode", "fit")?,
+        show_guides: field_bool(input, "show_safe_guides", true)?,
+        split_ratio: field_float(input, "split_compare_ratio", 0.5)?,
+        zoom_step: field_int(input, "zoom_step_percent", 25)?,
+        checkerboard: field_bool(input, "checkerboard_alpha", false)?,
+    };
+    for key in ["fit", "default_fit_mode"] {
+        let fit = field_text(input, key, "fit")?;
+        if !FIT_MODES.contains(&fit.as_str()) {
+            return Err(format!("Unknown framing {fit:?} for {key}"));
+        }
+    }
+    let mode = field_text(input, "compare_mode", "split")?;
+    if !COMPARE_MODES.contains(&mode.as_str()) {
+        return Err(format!("Unknown compare mode {mode:?}"));
+    }
+    for key in ["split_ratio", "split_compare_ratio"] {
+        if !(0.0..=1.0).contains(&field_float(input, key, 0.5)?) {
+            return Err(format!("The {key} must be a fraction from 0 to 1"));
+        }
+    }
+    if settings.zoom_step <= 0 {
+        return Err("The zoom_step_percent must be positive".into());
+    }
+    let zoom = field_float(input, "zoom", 100.0)?;
+    if !zoom.is_finite() || zoom <= 0.0 {
+        return Err("The zoom must be finite and positive".into());
+    }
+    for key in ["pan_x", "pan_y", "zoom_steps"] {
+        field_int(input, key, 0)?;
+    }
+    Ok(settings)
+}
+
 /// The checkerboard cell size in pixels and the two grey levels it
 /// alternates between.
 const CHECKERBOARD_CELL: u32 = 8;
@@ -1132,7 +1213,7 @@ const CHECKERBOARD_LIGHT: u8 = 128;
 const TITLE_SAFE_COLOR: [u8; 3] = [255, 255, 0];
 const ACTION_SAFE_COLOR: [u8; 3] = [255, 255, 255];
 
-fn ppm_token(bytes: &[u8], at: &mut usize) -> Result<String, String> {
+fn ppm_token<'a>(bytes: &'a [u8], at: &mut usize) -> Result<&'a str, String> {
     while *at < bytes.len() {
         if bytes[*at] == b'#' {
             while *at < bytes.len() && bytes[*at] != b'\n' {
@@ -1151,13 +1232,38 @@ fn ppm_token(bytes: &[u8], at: &mut usize) -> Result<String, String> {
     if start == *at {
         return Err("Truncated PPM header".into());
     }
-    String::from_utf8(bytes[start..*at].to_vec()).map_err(|e| e.to_string())
+    std::str::from_utf8(&bytes[start..*at]).map_err(|e| e.to_string())
 }
 
-/// Read one binary P6 PPM picture. The library target cannot reach the
-/// binary picture module, so the operation samples pictures itself.
-fn read_ppm(path: &Path) -> Result<FrameData, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+/// Account for source pixels that stay resident during a comparison or render.
+fn picture_buffer(len: usize, resident: usize) -> Result<Vec<u8>, String> {
+    let needed = len.checked_add(resident).ok_or("Picture size overflow")?;
+    let budget = crate::memory_budget::shared_status();
+    if !budget.mode.is_yolo() && needed as u64 > budget.headroom_system {
+        return Err(format!(
+            "Preview needs {needed} bytes, exceeding the available memory budget"
+        ));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|e| format!("Cannot allocate preview: {e}"))?;
+    bytes.resize(len, 0);
+    Ok(bytes)
+}
+
+fn read_ppm(path: &Path, resident: usize) -> Result<FrameData, String> {
+    let io_error = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(io_error)?;
+    let metadata = file.metadata().map_err(io_error)?;
+    if !metadata.is_file() {
+        return Err(format!("Expected a picture file at {}", path.display()));
+    }
+    let mut bytes = picture_buffer(
+        usize::try_from(metadata.len()).map_err(|_| "Picture file is too large")?,
+        resident,
+    )?;
+    file.read_exact(&mut bytes).map_err(io_error)?;
     let mut at = 0;
     if ppm_token(&bytes, &mut at)? != "P6" {
         return Err(format!(
@@ -1172,35 +1278,34 @@ fn read_ppm(path: &Path) -> Result<FrameData, String> {
         .parse::<u32>()
         .map_err(|_| format!("{}: invalid picture height", path.display()))?;
     if ppm_token(&bytes, &mut at)? != "255" {
-        return Err(format!(
-            "{}: only 8-bit PPM is supported",
-            path.display()
-        ));
+        return Err(format!("{}: only 8-bit PPM is supported", path.display()));
     }
-    if width == 0 || height == 0 {
-        return Err(format!("{}: the picture is empty", path.display()));
+    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err(format!("{}: invalid picture dimensions", path.display()));
     }
     let len = (width as usize)
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(3))
         .ok_or_else(|| format!("{}: the picture is too large", path.display()))?;
     if bytes.get(at).is_none_or(|b| !b.is_ascii_whitespace()) {
-        return Err(format!(
-            "{}: invalid PPM data separator",
-            path.display()
-        ));
+        return Err(format!("{}: invalid PPM data separator", path.display()));
     }
-    at += 1;
+    // Treat CRLF as one separator only when both bytes precede the raster.
+    // A first sample of space, newline or '#' is picture data.
+    if bytes[at..].starts_with(b"\r\n") && bytes.len() - at - 2 == len {
+        at += 2;
+    } else {
+        at += 1;
+    }
     if bytes.len() - at != len {
-        return Err(format!(
-            "{}: PPM pixel count mismatch",
-            path.display()
-        ));
+        return Err(format!("{}: PPM pixel count mismatch", path.display()));
     }
+    bytes.copy_within(at.., 0);
+    bytes.truncate(len);
     Ok(FrameData {
         width,
         height,
-        rgb: bytes[at..].to_vec(),
+        rgb: bytes,
     })
 }
 
@@ -1208,15 +1313,20 @@ fn read_ppm(path: &Path) -> Result<FrameData, String> {
 /// a rendered preview is a new receipt, like every other picture this
 /// program writes.
 fn write_ppm(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(), String> {
-    let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
-    bytes.extend_from_slice(rgb);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    file.write_all(&bytes)
-        .map_err(|e| format!("{}: {e}", path.display()))
+    let result = write!(file, "P6\n{width} {height}\n255\n")
+        .and_then(|_| file.write_all(rgb))
+        .and_then(|_| file.sync_all());
+    if let Err(error) = result {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(format!("{}: {error}", path.display()));
+    }
+    Ok(())
 }
 
 /// Compute the framing one transform applies: where the picture lands inside
@@ -1228,13 +1338,7 @@ fn write_ppm(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(), Str
 /// and pan shifts the centred placement; both clamp so the placement stays
 /// anchored to the viewport: a picture larger than the viewport never leaves
 /// it, a smaller one never leaves the viewport.
-fn frame(
-    area: Size,
-    picture: Size,
-    fit: &str,
-    zoom: f64,
-    pan: Offset,
-) -> Result<Framing, String> {
+fn frame(area: Size, picture: Size, fit: &str, zoom: f64, pan: Offset) -> Result<Framing, String> {
     if !FIT_MODES.contains(&fit) {
         return Err(format!(
             "Unknown framing {fit:?}: expected one of {}",
@@ -1263,27 +1367,20 @@ fn frame(
     }
     let scaled_w = pic_w * scale;
     let scaled_h = pic_h * scale;
-    if scaled_w > 1.0e9 || scaled_h > 1.0e9 {
+    if scaled_w > i32::MAX as f64 || scaled_h > i32::MAX as f64 {
         return Err("The zoom is too large for the viewport".into());
     }
-    let reach = |span: f64, area: f64| {
-        let half = if span >= area {
-            (span - area) / 2.0
-        } else {
-            (area - span) / 2.0
-        };
-        half.ceil() as i32
+    let place = |span: f64, extent: u32, shift: i32| {
+        let size = span.round().max(1.0) as i32;
+        let gap = extent as i32 - size;
+        let center = (gap as f64 / 2.0).round() as i32;
+        let origin = center.saturating_add(shift).clamp(gap.min(0), gap.max(0));
+        (origin, size, origin - center)
     };
-    let pan = Offset {
-        x: pan.x.clamp(-reach(scaled_w, area_w), reach(scaled_w, area_w)),
-        y: pan.y.clamp(-reach(scaled_h, area_h), reach(scaled_h, area_h)),
-    };
-    let rect = Rect {
-        x: ((area_w - scaled_w) / 2.0 + pan.x as f64).round() as i32,
-        y: ((area_h - scaled_h) / 2.0 + pan.y as f64).round() as i32,
-        w: scaled_w.round().max(1.0) as i32,
-        h: scaled_h.round().max(1.0) as i32,
-    };
+    let (x, w, dx) = place(scaled_w, area.width, pan.x);
+    let (y, h, dy) = place(scaled_h, area.height, pan.y);
+    let rect = Rect::new(x, y, w, h);
+    let pan = Offset { x: dx, y: dy };
     let source_rect = {
         let (ix0, iy0) = (rect.x.max(0), rect.y.max(0));
         let (ix1, iy1) = (
@@ -1295,7 +1392,11 @@ fn frame(
         } else {
             let map = |from: i32, origin: i32, span: i32, full: u32, round_up: bool| {
                 let value = (from - origin) as f64 * full as f64 / span.max(1) as f64;
-                let value = if round_up { value.ceil() } else { value.floor() };
+                let value = if round_up {
+                    value.ceil()
+                } else {
+                    value.floor()
+                };
                 (value.max(0.0) as u32).min(full)
             };
             let x0 = map(ix0, rect.x, rect.w, picture.width, false);
@@ -1318,55 +1419,71 @@ fn frame(
     })
 }
 
-/// Render the framed picture into the viewport, pixel for pixel. Pixels the
-/// picture does not reach carry the checkerboard when it is on and black
-/// when it is off.
+/// Split a raster into disjoint row bands on the shared CPU pool. Each band
+/// owns its pixels for the entire job, and reductions stay in row order.
+fn row_bands<T: Send>(
+    rgb: &mut [u8],
+    stride: usize,
+    work: impl Fn(usize, &mut [u8]) -> T + Sync,
+) -> Vec<T> {
+    use std::sync::Mutex;
+    let rows = rgb.len() / stride;
+    let count = crate::memory_budget::host_cpu_cores().min(rows).max(1);
+    if count == 1 {
+        return vec![work(0, rgb)];
+    }
+    let height = rows.div_ceil(count);
+    let bands: Vec<_> = rgb
+        .chunks_mut(height * stride)
+        .map(|pixels| Mutex::new((pixels, None)))
+        .collect();
+    crate::media_pipeline::compute::parallel_for(bands.len(), |i| {
+        let mut band = bands[i].lock().unwrap();
+        band.1 = Some(work(i * height, band.0));
+    });
+    bands
+        .into_iter()
+        .map(|band| band.into_inner().unwrap().1.unwrap())
+        .collect()
+}
+
 fn render_framed(
     area: Size,
     picture: &FrameData,
     framing: &Framing,
     checkerboard: bool,
-) -> Vec<u8> {
-    let mut rgb = vec![0u8; (area.width as usize) * (area.height as usize) * 3];
-    if checkerboard {
-        for y in 0..area.height {
-            for x in 0..area.width {
-                let level = if (x / CHECKERBOARD_CELL + y / CHECKERBOARD_CELL) % 2 == 0 {
-                    CHECKERBOARD_DARK
-                } else {
-                    CHECKERBOARD_LIGHT
-                };
-                let index = ((y * area.width + x) * 3) as usize;
-                rgb[index] = level;
-                rgb[index + 1] = level;
-                rgb[index + 2] = level;
-            }
-        }
-    }
+) -> Result<Vec<u8>, String> {
+    let stride = (area.width as usize)
+        .checked_mul(3)
+        .ok_or("Viewport width overflow")?;
+    let len = stride
+        .checked_mul(area.height as usize)
+        .ok_or("Viewport size overflow")?;
+    let mut rgb = picture_buffer(len, picture.rgb.capacity())?;
     let rect = framing.rect;
-    if rect.w == 0 || rect.h == 0 {
-        return rgb;
-    }
-    for vy in 0..area.height as i64 {
-        if vy < rect.y as i64 || vy >= rect.y as i64 + rect.h as i64 {
-            continue;
-        }
-        let source_y = (((vy - rect.y as i64) * picture.height as i64) / rect.h as i64)
-            .clamp(0, picture.height as i64 - 1) as usize;
-        for vx in 0..area.width as i64 {
-            if vx < rect.x as i64 || vx >= rect.x as i64 + rect.w as i64 {
-                continue;
+    row_bands(&mut rgb, stride, |start, band| {
+        for (row, pixels) in band.chunks_exact_mut(stride).enumerate() {
+            let y = (start + row) as i32;
+            for (x, pixel) in pixels.chunks_exact_mut(3).enumerate() {
+                if rect.contains(x as i32, y) {
+                    let sx = ((x as i64 - rect.x as i64) * picture.width as i64 / rect.w as i64)
+                        as usize;
+                    let sy = ((y as i64 - rect.y as i64) * picture.height as i64 / rect.h as i64)
+                        as usize;
+                    let from = (sy * picture.width as usize + sx) * 3;
+                    pixel.copy_from_slice(&picture.rgb[from..from + 3]);
+                } else if checkerboard {
+                    let parity = (x as u32 / CHECKERBOARD_CELL + y as u32 / CHECKERBOARD_CELL) % 2;
+                    pixel.fill(if parity == 0 {
+                        CHECKERBOARD_DARK
+                    } else {
+                        CHECKERBOARD_LIGHT
+                    });
+                }
             }
-            let source_x = (((vx - rect.x as i64) * picture.width as i64) / rect.w as i64)
-                .clamp(0, picture.width as i64 - 1) as usize;
-            let from = (source_y * picture.width as usize + source_x) * 3;
-            let to = (vy * area.width as i64 + vx) as usize * 3;
-            rgb[to] = picture.rgb[from];
-            rgb[to + 1] = picture.rgb[from + 1];
-            rgb[to + 2] = picture.rgb[from + 2];
         }
-    }
-    rgb
+    });
+    Ok(rgb)
 }
 
 /// Draw the safe area guides over a rendered frame: the title safe
@@ -1407,24 +1524,20 @@ fn draw_safe_guides(rgb: &mut [u8], area: Size, guides: &GuideSet) {
 /// centred in the frame.
 pub fn guides_for(width: u32, height: u32) -> GuideSet {
     let (w, h) = (width as f64, height as f64);
-    let safe = |fraction: f64| Rect::new(
-        (w * (1.0 - fraction) / 2.0).round() as i32,
-        (h * (1.0 - fraction) / 2.0).round() as i32,
-        (w * fraction).round() as i32,
-        (h * fraction).round() as i32,
-    );
-    let matte = |ratio_w: f64, ratio_h: f64| {
-        let (mw, mh) = if w / h > ratio_w / ratio_h {
-            (w, (w * ratio_h / ratio_w).round())
-        } else {
-            ((h * ratio_w / ratio_h).round(), h)
-        };
+    let centered = |mw: f64, mh: f64| {
+        let mw = mw.round().max(1.0).min(w);
+        let mh = mh.round().max(1.0).min(h);
         Rect::new(
-            ((w - mw) / 2.0).round() as i32,
-            ((h - mh) / 2.0).round() as i32,
+            ((w - mw) / 2.0).floor() as i32,
+            ((h - mh) / 2.0).floor() as i32,
             mw as i32,
             mh as i32,
         )
+    };
+    let safe = |fraction: f64| centered(w * fraction, h * fraction);
+    let matte = |ratio_w: f64, ratio_h: f64| {
+        let scale = (w / ratio_w).min(h / ratio_h);
+        centered(ratio_w * scale, ratio_h * scale)
     };
     GuideSet {
         title_safe: safe(0.8),
@@ -1440,27 +1553,45 @@ pub fn guides_for(width: u32, height: u32) -> GuideSet {
     }
 }
 
-/// The pixel difference between two pictures of equal size: the mean
-/// absolute error over every colour sample and the peak signal to noise
-/// ratio it implies. Identical pictures carry no error and an infinite
-/// ratio, which serialises as null.
-fn compare_metrics(before: &[u8], after: &[u8]) -> (f64, f64) {
-    let mut absolute = 0.0f64;
-    let mut squared = 0.0f64;
-    for (a, b) in before.iter().zip(after) {
-        let delta = *a as f64 - *b as f64;
-        absolute += delta.abs();
-        squared += delta * delta;
-    }
-    let count = before.len().max(1) as f64;
-    let mae = absolute / count;
-    let mse = squared / count;
-    let psnr = if mse <= 0.0 {
-        f64::INFINITY
-    } else {
-        10.0 * (255.0f64 * 255.0 / mse).log10()
-    };
-    (mae, psnr)
+/// Measure every original sample before replacing the selected side in place.
+/// Integer sums keep the result independent of the host's worker count.
+fn compare_pixels(
+    before: &mut FrameData,
+    after: &FrameData,
+    split_x: u32,
+    wipe: bool,
+) -> (f64, f64) {
+    let stride = before.width as usize * 3;
+    let split = split_x as usize * 3;
+    let totals = row_bands(&mut before.rgb, stride, |start, band| {
+        let mut absolute = 0u128;
+        let mut squared = 0u128;
+        for (row, left) in band.chunks_exact_mut(stride).enumerate() {
+            let offset = (start + row) * stride;
+            let right = &after.rgb[offset..offset + stride];
+            for (a, b) in left.iter().zip(right) {
+                let delta = a.abs_diff(*b) as u128;
+                absolute += delta;
+                squared += delta * delta;
+            }
+            if wipe {
+                left[..split].copy_from_slice(&right[..split]);
+            } else {
+                left[split..].copy_from_slice(&right[split..]);
+            }
+        }
+        (absolute, squared)
+    });
+    let (absolute, squared) = totals
+        .into_iter()
+        .fold((0, 0), |(a, b), (x, y)| (a + x, b + y));
+    let samples = before.rgb.len() as f64;
+    let mse = squared as f64 / samples;
+    // An exact match has infinite PSNR, represented by null in JSON.
+    (
+        absolute as f64 / samples,
+        10.0 * (255.0 * 255.0 / mse).log10(),
+    )
 }
 
 fn field_text(input: &Value, key: &str, default: &str) -> Result<String, String> {
@@ -1490,9 +1621,10 @@ fn field_float(input: &Value, key: &str, default: f64) -> Result<f64, String> {
         Some(Value::Number(number)) => number
             .as_f64()
             .ok_or_else(|| format!("The {key} must be a number")),
-        Some(Value::String(text)) => text.trim().parse::<f64>().map_err(|_| {
-            format!("The {key} must be a number, got {text:?}")
-        }),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("The {key} must be a number, got {text:?}")),
         Some(other) => Err(format!("The {key} must be a number, got {other}")),
     }
 }
@@ -1503,9 +1635,10 @@ fn field_int(input: &Value, key: &str, default: i64) -> Result<i64, String> {
         Some(Value::Number(number)) => number
             .as_i64()
             .ok_or_else(|| format!("The {key} must be a whole number")),
-        Some(Value::String(text)) => text.trim().parse::<i64>().map_err(|_| {
-            format!("The {key} must be a whole number, got {text:?}")
-        }),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| format!("The {key} must be a whole number, got {text:?}")),
         Some(other) => Err(format!("The {key} must be a whole number, got {other}")),
     }
 }
@@ -1543,8 +1676,7 @@ fn option_path(input: &Value, key: &str) -> Result<Option<PathBuf>, String> {
 }
 
 fn required_path(input: &Value, key: &str) -> Result<PathBuf, String> {
-    option_path(input, key)?
-        .ok_or_else(|| format!("The {key} is required"))
+    option_path(input, key)?.ok_or_else(|| format!("The {key} is required"))
 }
 
 /// The output path a request carries, validated: a rendered preview is a
@@ -1602,33 +1734,24 @@ fn settings_json(settings: &RunSettings) -> Value {
 
 /// The viewport size, framing, zoom and pan one request asks for, with the
 /// settings it falls back to.
-fn framing_request(
-    input: &Value,
-    settings: &RunSettings,
-) -> Result<(String, f64, Offset), String> {
+fn framing_request(input: &Value, settings: &RunSettings) -> Result<(String, f64, Offset), String> {
     let fit = field_text(input, "fit", &settings.default_fit)?;
     let zoom = field_float(input, "zoom", 100.0)?;
     let steps = field_int(input, "zoom_steps", 0)?;
     let zoom = zoom + steps as f64 * settings.zoom_step as f64;
     let pan = Offset {
-        x: field_int(input, "pan_x", 0)?
-            .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
-        y: field_int(input, "pan_y", 0)?
-            .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        x: field_int(input, "pan_x", 0)?.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        y: field_int(input, "pan_y", 0)?.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
     };
     Ok((fit, zoom, pan))
 }
 
 /// The viewport area one request frames into: the size it names, or the size
 /// of the picture it samples.
-fn viewport_area(
-    input: &Value,
-    picture: Option<&FrameData>,
-    what: &str,
-) -> Result<Size, String> {
+fn viewport_area(input: &Value, picture: Option<&FrameData>, what: &str) -> Result<Size, String> {
     let (width, height) = match (input.get("width"), input.get("height")) {
         (Some(_), Some(_)) => (field_uint(input, "width")?, field_uint(input, "height")?),
-        _ => match picture {
+        (None, None) => match picture {
             Some(picture) => (picture.width, picture.height),
             None => {
                 return Err(format!(
@@ -1636,7 +1759,11 @@ fn viewport_area(
                 ))
             }
         },
+        _ => return Err("Provide both width and height for the viewport".into()),
     };
+    if width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return Err("The viewport dimensions exceed the coordinate range".into());
+    }
     if width == 0 || height == 0 {
         return Err("The viewport dimensions must be larger than zero".into());
     }
@@ -1646,15 +1773,9 @@ fn viewport_area(
 fn inspect(input: &Value, settings: &RunSettings) -> Result<Value, String> {
     let source = option_path(input, "source")?;
     let picture = match &source {
-        Some(path) => Some(read_ppm(path)?),
+        Some(path) => Some(read_ppm(path, 0)?),
         None => None,
     };
-    if let Some(output) = output_path(input)? {
-        let _ = output;
-        return Err(
-            "The inspect action reads a picture; it writes no output file".into(),
-        );
-    }
     let area = viewport_area(input, picture.as_ref(), "inspect")?;
     let picture_size = match &picture {
         Some(picture) => Size {
@@ -1703,9 +1824,9 @@ fn inspect(input: &Value, settings: &RunSettings) -> Result<Value, String> {
     Ok(result)
 }
 
-fn transform(input: &Value, settings: &RunSettings) -> Result<Value, String> {
+fn transform(input: &Value, settings: &RunSettings) -> Result<(Value, FrameData), String> {
     let source = required_path(input, "source")?;
-    let picture = read_ppm(&source)?;
+    let picture = read_ppm(&source, 0)?;
     let area = viewport_area(input, Some(&picture), "transform")?;
     let (fit, zoom, pan) = framing_request(input, settings)?;
     let framing = frame(
@@ -1719,11 +1840,11 @@ fn transform(input: &Value, settings: &RunSettings) -> Result<Value, String> {
         pan,
     )?;
     let guides = guides_for(area.width, area.height);
-    let mut rgb = render_framed(area, &picture, &framing, settings.checkerboard);
+    let mut rgb = render_framed(area, &picture, &framing, settings.checkerboard)?;
     if settings.show_guides {
         draw_safe_guides(&mut rgb, area, &guides);
     }
-    let mut result = json!({
+    let result = json!({
         "action": "transform",
         "viewport": {
             "width": area.width,
@@ -1751,20 +1872,21 @@ fn transform(input: &Value, settings: &RunSettings) -> Result<Value, String> {
         "settings": settings_json(settings),
         "frames": 1,
     });
-    if let Some(path) = output_path(input)? {
-        write_ppm(&path, area.width, area.height, &rgb)?;
-        result["output"] = json!(path.display().to_string());
-        result["format"] = json!("ppm");
-        result["guides_drawn"] = json!(settings.show_guides);
-    }
-    Ok(result)
+    Ok((
+        result,
+        FrameData {
+            width: area.width,
+            height: area.height,
+            rgb,
+        },
+    ))
 }
 
-fn compare(input: &Value, settings: &RunSettings) -> Result<Value, String> {
+fn compare(input: &Value, settings: &RunSettings) -> Result<(Value, FrameData), String> {
     let before_path = required_path(input, "source_a")?;
     let after_path = required_path(input, "source_b")?;
-    let before = read_ppm(&before_path)?;
-    let after = read_ppm(&after_path)?;
+    let mut before = read_ppm(&before_path, 0)?;
+    let after = read_ppm(&after_path, before.rgb.capacity())?;
     if before.width != after.width || before.height != after.height {
         return Err(format!(
             "The two pictures must have the same dimensions: {}x{} and {}x{}",
@@ -1776,45 +1898,15 @@ fn compare(input: &Value, settings: &RunSettings) -> Result<Value, String> {
         height: before.height,
     };
     let mode = field_text(input, "compare_mode", "split")?;
-    if !COMPARE_MODES.contains(&mode.as_str()) {
-        return Err(format!(
-            "Unknown compare mode {mode:?}: expected {}",
-            COMPARE_MODES.join(" or ")
-        ));
-    }
     let ratio = field_float(input, "split_ratio", settings.split_ratio)?;
-    if !ratio.is_finite() || ratio < 0.0 || ratio > 1.0 {
-        return Err(format!(
-            "The split ratio must be a fraction from 0 to 1, got {ratio}"
-        ));
-    }
-    let edge = geometry().split_edge;
-    let ratio = ratio.clamp(edge, 1.0 - edge);
     let split_x = (ratio * area.width as f64).round() as u32;
-    let (mae, psnr) = compare_metrics(&before.rgb, &after.rgb);
-    // The untouched picture keeps the left of the divider and the processed
-    // picture keeps the right, the way the viewport's split view does; a
-    // wipe reveals the processed picture from the left instead.
-    let mut rgb = vec![0u8; before.rgb.len()];
-    for y in 0..area.height {
-        for x in 0..area.width {
-            let index = ((y * area.width + x) * 3) as usize;
-            let from_after = if mode == "wipe" {
-                x < split_x
-            } else {
-                x >= split_x
-            };
-            let source = if from_after { &after.rgb } else { &before.rgb };
-            rgb[index] = source[index];
-            rgb[index + 1] = source[index + 1];
-            rgb[index + 2] = source[index + 2];
-        }
-    }
+    let (mae, psnr) = compare_pixels(&mut before, &after, split_x, mode == "wipe");
+    let mut rgb = before.rgb;
     let guides = guides_for(area.width, area.height);
     if settings.show_guides {
         draw_safe_guides(&mut rgb, area, &guides);
     }
-    let mut result = json!({
+    let result = json!({
         "action": "compare",
         "compare_mode": mode,
         "picture": {
@@ -1836,25 +1928,22 @@ fn compare(input: &Value, settings: &RunSettings) -> Result<Value, String> {
         "settings": settings_json(settings),
         "frames": 1,
     });
-    if let Some(path) = output_path(input)? {
-        write_ppm(&path, area.width, area.height, &rgb)?;
-        result["output"] = json!(path.display().to_string());
-        result["format"] = json!("ppm");
-        result["guides_drawn"] = json!(settings.show_guides);
-    }
-    Ok(result)
+    Ok((
+        result,
+        FrameData {
+            width: area.width,
+            height: area.height,
+            rgb,
+        },
+    ))
 }
 
 fn guides_action(input: &Value) -> Result<Value, String> {
     let source = option_path(input, "source")?;
     let picture = match &source {
-        Some(path) => Some(read_ppm(path)?),
+        Some(path) => Some(read_ppm(path, 0)?),
         None => None,
     };
-    if let Some(output) = output_path(input)? {
-        let _ = output;
-        return Err("The guides action computes coordinates; it writes no output file".into());
-    }
     let area = viewport_area(input, picture.as_ref(), "guides")?;
     let guides = guides_for(area.width, area.height);
     Ok(json!({
@@ -1875,38 +1964,43 @@ fn guides_action(input: &Value) -> Result<Value, String> {
 /// resolved by the dispatcher - environment override, saved value, built in
 /// default - into the input before this runs.
 pub fn operation(input: &Value) -> Result<Value, String> {
-    let action = match input.get("action") {
-        None | Some(Value::Null) => "inspect".to_owned(),
-        Some(value) => value
-            .as_str()
-            .map(str::to_owned)
-            .ok_or_else(|| format!("The action must be a string, got {value}"))?,
-    };
+    operation_with_frame(input).map(|(result, _)| result)
+}
+
+/// Keep rendered samples for the desktop without rereading an output or
+/// requiring a scratch picture when the user only wants a preview.
+pub fn operation_with_frame(input: &Value) -> Result<(Value, Option<FrameData>), String> {
+    let action = field_text(input, "action", "inspect")?;
     let action = action.trim();
-    let action = if action.is_empty() { "inspect" } else { action };
-    let settings = RunSettings {
-        default_fit: field_text(input, "default_fit_mode", "fit")?,
-        show_guides: field_bool(input, "show_safe_guides", true)?,
-        split_ratio: field_float(input, "split_compare_ratio", 0.5)?,
-        zoom_step: field_int(input, "zoom_step_percent", 25)?,
-        checkerboard: field_bool(input, "checkerboard_alpha", false)?,
+    if !matches!(action, "inspect" | "transform" | "compare" | "guides") {
+        return Err(format!("Unknown preview viewport action {action:?}: expected inspect, transform, compare or guides"));
+    }
+    let fields = input
+        .as_object()
+        .ok_or("Expected a preview viewport object")?;
+    for key in fields.keys() {
+        if !accepts_field(action, key) {
+            return Err(format!(
+                "Unknown preview_viewport field {key:?} for {action}"
+            ));
+        }
+    }
+    let settings = validate_parameters(input)?;
+    let output = output_path(input)?;
+    let (mut result, picture) = match action {
+        "inspect" => return inspect(input, &settings).map(|result| (result, None)),
+        "guides" => return guides_action(input).map(|result| (result, None)),
+        "transform" => transform(input, &settings)?,
+        "compare" => compare(input, &settings)?,
+        _ => unreachable!(),
     };
-    if !FIT_MODES.contains(&settings.default_fit.as_str()) {
-        return Err(format!(
-            "Unknown default framing {:?}: expected one of {}",
-            settings.default_fit,
-            FIT_MODES.join(", ")
-        ));
+    result["guides_drawn"] = json!(settings.show_guides);
+    if let Some(path) = output {
+        write_ppm(&path, picture.width, picture.height, &picture.rgb)?;
+        result["output"] = json!(path);
+        result["format"] = json!("ppm");
     }
-    match action {
-        "inspect" => inspect(input, &settings),
-        "transform" => transform(input, &settings),
-        "compare" => compare(input, &settings),
-        "guides" => guides_action(input),
-        other => Err(format!(
-            "Unknown preview viewport action {other:?}: expected inspect, transform, compare or guides"
-        )),
-    }
+    Ok((result, Some(picture)))
 }
 
 #[cfg(test)]
@@ -1919,6 +2013,26 @@ mod tests {
 
     fn frame(w: u32, h: u32, value: u32) -> Vec<u32> {
         vec![value; (w * h) as usize]
+    }
+
+    #[test]
+    fn matte_and_pan_rectangles_stay_inside_their_pixel_bounds() {
+        for (width, height) in [(1, 1), (7, 5), (5, 11), (1280, 720), (720, 480)] {
+            let g = guides_for(width, height);
+            for r in [g.title_safe, g.action_safe, g.matte_four_by_three, g.matte_sixteen_by_nine] {
+                assert!(r.x >= 0 && r.y >= 0 && r.w > 0 && r.h > 0);
+                assert!(r.right() <= width as i32 && r.bottom() <= height as i32);
+            }
+        }
+        assert_eq!(guides_for(720, 480).matte_sixteen_by_nine, Rect::new(0, 37, 720, 405));
+        for shift in [i32::MIN, i32::MAX] {
+            let request = json!({"width":7, "height":5, "fit":"actual", "zoom":200,
+                "pan_x":shift,"pan_y":shift});
+            let result = operation(&request).unwrap();
+            let origin = &result["framing"]["rect"];
+            assert_eq!(origin["x"], if shift < 0 { -7 } else { 0 });
+            assert_eq!(origin["y"], if shift < 0 { -5 } else { 0 });
+        }
     }
 
     #[test]
