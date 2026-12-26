@@ -1,9 +1,9 @@
-//! Windows hardware video decoding through the Direct3D 11 video decoder.
+//! Hardware video decoding through the Direct3D 11 video decoder interface.
 //!
-//! The decoder is driven in process: `d3d11.dll` and `dxgi.dll` are opened
-//! at run time and every call is made through the documented Direct3D 11
-//! video decoder interface. No external program is started and no third party
-//! decoder is linked into the product.
+//! The decoder is driven in process: `d3d11.dll` (and `dxgi.dll` when opening
+//! a specific adapter) are loaded at run time and every call is made through
+//! the documented Direct3D 11 video decoder COM interfaces. No external
+//! program is started and no third-party decoder is linked into the product.
 //!
 //! The module answers three questions truthfully on every platform:
 //!
@@ -15,7 +15,8 @@
 //! stays available and reports the decoder as unavailable instead of
 //! pretending that a picture was decoded.
 
-/// A GUID as the operating system lays it out.
+/// A COM GUID laid out in the exact binary ABI expected by the operating system.
+#[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Guid {
     data1: u32,
@@ -26,7 +27,7 @@ pub struct Guid {
 
 impl Guid {
     /// Build a GUID from the canonical `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`
-    /// form written as one number.
+    /// form written as one 128-bit integer.
     pub const fn from_u128(value: u128) -> Self {
         Guid {
             data1: (value >> 96) as u32,
@@ -34,6 +35,16 @@ impl Guid {
             data3: (value >> 64) as u16,
             data4: (value as u64).to_be_bytes(),
         }
+    }
+
+    /// The raw 16-byte little-endian COM representation of this GUID.
+    pub fn to_bytes(self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&self.data1.to_le_bytes());
+        out[4..6].copy_from_slice(&self.data2.to_le_bytes());
+        out[6..8].copy_from_slice(&self.data3.to_le_bytes());
+        out[8..16].copy_from_slice(&self.data4);
+        out
     }
 }
 
@@ -64,7 +75,7 @@ impl VideoCodec {
 pub enum BitDepth {
     /// Eight bits per sample.
     Eight,
-    /// Ten bits per sample, carried in sixteen bit words.
+    /// Ten bits per sample, carried in sixteen-bit words.
     Ten,
 }
 
@@ -81,10 +92,11 @@ impl BitDepth {
 /// The surface layout a decoded picture is written into.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PixelFormat {
-    /// Eight bit 4:2:0 with an interleaved chroma plane.
+    /// Eight-bit 4:2:0 with an interleaved chroma plane (`DXGI_FORMAT_NV12`).
     Nv12,
-    /// Ten bit 4:2:0 with an interleaved chroma plane, carried in sixteen bit
-    /// words.
+    /// Ten-bit 4:2:0 with an interleaved chroma plane (`DXGI_FORMAT_P010`),
+    /// where each sample is MSB-aligned in a 16-bit word on the GPU surface
+    /// and shifted to canonical LSB-aligned `0..=1023` values on planar readback.
     P010,
 }
 
@@ -111,27 +123,44 @@ impl PixelFormat {
 pub struct DecoderProfile {
     /// The codec the profile decodes.
     pub codec: VideoCodec,
-    /// The bit depth the profile carries.
+    /// The primary bit depth the profile carries.
     pub bit_depth: BitDepth,
+    /// Whether the profile supports 8-bit 4:2:0 (`NV12`) output.
+    pub supports_8bit: bool,
+    /// Whether the profile supports 10-bit 4:2:0 (`P010`) output.
+    pub supports_10bit: bool,
     /// The profile identifier the operating system uses.
     pub guid: Guid,
     /// A short name for the profile.
     pub label: &'static str,
 }
 
-/// H.264 with flexible macroblock addressing turned off.
+impl DecoderProfile {
+    /// Whether this profile carries the requested codec and bit depth.
+    pub fn supports(&self, codec: VideoCodec, bit_depth: BitDepth) -> bool {
+        if self.codec != codec {
+            return false;
+        }
+        match bit_depth {
+            BitDepth::Eight => self.supports_8bit,
+            BitDepth::Ten => self.supports_10bit,
+        }
+    }
+}
+
+/// H.264 VLD without film grain technology.
 pub const H264_VLD_NOFGT: Guid = Guid::from_u128(0x1b81be68_a0c7_11d3_b984_00c04f2e73c5);
-/// H.264 with flexible macroblock addressing turned on.
+/// H.264 VLD with film grain technology.
 pub const H264_VLD_FGT: Guid = Guid::from_u128(0x1b81be69_a0c7_11d3_b984_00c04f2e73c5);
-/// HEVC main profile.
+/// HEVC Main profile (8-bit 4:2:0).
 pub const HEVC_VLD_MAIN: Guid = Guid::from_u128(0x5b11d51b_2f4c_4452_bcc3_09f2a1160cc0);
-/// HEVC main ten profile.
+/// HEVC Main 10 profile (8/10-bit 4:2:0).
 pub const HEVC_VLD_MAIN10: Guid = Guid::from_u128(0x107af0e0_ef1a_4d19_aba8_67a163073d13);
-/// AV1 profile zero.
+/// AV1 Profile 0 (Main: 8-bit and 10-bit 4:2:0).
 pub const AV1_VLD_PROFILE0: Guid = Guid::from_u128(0xb8be4ccb_cf53_46ba_8d59_d6b8a6da5d2a);
-/// AV1 profile one.
+/// AV1 Profile 1 (High: 8-bit and 10-bit 4:4:4).
 pub const AV1_VLD_PROFILE1: Guid = Guid::from_u128(0x6936ff0f_45b1_4163_9cc1_646ef6946108);
-/// AV1 profile two.
+/// AV1 Profile 2 (Professional: 8/10/12-bit 4:2:0, 4:2:2, and 4:4:4).
 pub const AV1_VLD_PROFILE2: Guid = Guid::from_u128(0x0c5f2aa1_e541_4089_bb7b_98110a19d7c8);
 
 /// Every decoder profile the product asks the operating system about.
@@ -139,50 +168,74 @@ pub fn decoder_profiles() -> &'static [DecoderProfile] {
     &PROFILES
 }
 
-static PROFILES: [DecoderProfile; 6] = [
+static PROFILES: [DecoderProfile; 7] = [
     DecoderProfile {
         codec: VideoCodec::H264,
         bit_depth: BitDepth::Eight,
+        supports_8bit: true,
+        supports_10bit: false,
         guid: H264_VLD_NOFGT,
         label: "h264_vld_nofgt",
     },
     DecoderProfile {
         codec: VideoCodec::H264,
         bit_depth: BitDepth::Eight,
+        supports_8bit: true,
+        supports_10bit: false,
         guid: H264_VLD_FGT,
         label: "h264_vld_fgt",
     },
     DecoderProfile {
         codec: VideoCodec::Hevc,
         bit_depth: BitDepth::Eight,
+        supports_8bit: true,
+        supports_10bit: false,
         guid: HEVC_VLD_MAIN,
         label: "hevc_vld_main",
     },
     DecoderProfile {
         codec: VideoCodec::Hevc,
         bit_depth: BitDepth::Ten,
+        supports_8bit: true,
+        supports_10bit: true,
         guid: HEVC_VLD_MAIN10,
         label: "hevc_vld_main10",
     },
+    // Under the AV1 specification, Profile 0 (Main) carries both 8-bit NV12
+    // and 10-bit P010 4:2:0 streams.
     DecoderProfile {
         codec: VideoCodec::Av1,
         bit_depth: BitDepth::Eight,
+        supports_8bit: true,
+        supports_10bit: true,
         guid: AV1_VLD_PROFILE0,
         label: "av1_vld_profile0",
     },
+    // AV1 Profile 1 is 4:4:4, not 4:2:0 NV12/P010.
     DecoderProfile {
         codec: VideoCodec::Av1,
         bit_depth: BitDepth::Ten,
+        supports_8bit: false,
+        supports_10bit: false,
         guid: AV1_VLD_PROFILE1,
         label: "av1_vld_profile1",
     },
+    // AV1 Profile 2 supports 8/10/12-bit including 4:2:0 P010 fallback.
+    DecoderProfile {
+        codec: VideoCodec::Av1,
+        bit_depth: BitDepth::Ten,
+        supports_8bit: true,
+        supports_10bit: true,
+        guid: AV1_VLD_PROFILE2,
+        label: "av1_vld_profile2",
+    },
 ];
 
-/// The profiles that can carry a given codec and bit depth, best first.
+/// The profiles that can carry a given codec and 4:2:0 bit depth, best first.
 pub fn profiles_for(codec: VideoCodec, bit_depth: BitDepth) -> Vec<&'static DecoderProfile> {
     PROFILES
         .iter()
-        .filter(|profile| profile.codec == codec && profile.bit_depth == bit_depth)
+        .filter(|profile| profile.supports(codec, bit_depth))
         .collect()
 }
 
@@ -202,7 +255,7 @@ pub struct CropRect {
 /// The planes of one decoded picture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Planes {
-    /// Eight bit luma and chroma planes.
+    /// Eight-bit 4:2:0 luma and chroma planes (`0..=255`).
     Eight {
         /// The luma plane.
         y: Vec<u8>,
@@ -211,7 +264,8 @@ pub enum Planes {
         /// The red difference chroma plane.
         v: Vec<u8>,
     },
-    /// Ten bit luma and chroma planes, carried in sixteen bit words.
+    /// Ten-bit 4:2:0 luma and chroma planes, carried as canonical LSB-aligned
+    /// 10-bit sample values (`0..=1023`) inside `u16` words.
     Ten {
         /// The luma plane.
         y: Vec<u16>,
@@ -234,27 +288,59 @@ pub struct PlanarFrame {
 }
 
 impl PlanarFrame {
-    /// The width of one luma row in bytes.
+    /// The width of one luma row in samples (bytes for 8-bit, `u16` words for 10-bit).
     pub fn luma_stride(&self) -> usize {
         match &self.planes {
             Planes::Eight { y, .. } => y.len() / self.height.max(1) as usize,
             Planes::Ten { y, .. } => y.len() / self.height.max(1) as usize,
         }
     }
+
+    /// Total byte size of the planar samples held in host memory.
+    pub fn byte_len(&self) -> usize {
+        match &self.planes {
+            Planes::Eight { y, u, v } => y.len() + u.len() + v.len(),
+            Planes::Ten { y, u, v } => (y.len() + u.len() + v.len()) * 2,
+        }
+    }
 }
 
-/// One buffer of compressed data the decoder is given.
+/// One buffer of compressed data handed to the hardware decoder.
 ///
-/// The kinds mirror the compressed buffer types the Direct3D 11 video
-/// decoder defines: the picture parameters describe the picture being
-/// decoded, the bitstream holds the compressed data and the slice control
-/// says where each slice starts inside the bitstream.
+/// The kinds mirror the compressed buffer types defined by the Direct3D 11
+/// video decoder: picture parameters describe the picture, the inverse
+/// quantization matrix supplies custom scaling lists, the bitstream holds
+/// the compressed slices, and slice control locates each slice inside the
+/// bitstream.
 #[derive(Clone, Copy, Debug)]
 pub struct DecoderBuffer<'a> {
     /// What the buffer holds.
     pub kind: BufferKind,
     /// The bytes of the buffer.
     pub payload: &'a [u8],
+    /// Macroblock count reported in `D3D11_VIDEO_DECODER_BUFFER_DESC::NumMBsInBuffer`
+    /// (zero for picture parameters and quantization matrices).
+    pub num_mbs_in_buffer: u32,
+}
+
+impl<'a> DecoderBuffer<'a> {
+    /// Construct a decoder buffer with `num_mbs_in_buffer = 0`.
+    pub const fn new(kind: BufferKind, payload: &'a [u8]) -> Self {
+        DecoderBuffer {
+            kind,
+            payload,
+            num_mbs_in_buffer: 0,
+        }
+    }
+
+    /// Construct a decoder buffer with an explicit macroblock count.
+    pub const fn with_mbs(kind: BufferKind, payload: &'a [u8], num_mbs_in_buffer: u32) -> Self {
+        DecoderBuffer {
+            kind,
+            payload,
+            num_mbs_in_buffer,
+        }
+    }
 }
 
 /// The kind of a compressed buffer.
@@ -288,8 +374,8 @@ pub struct DecodeRequest {
     /// How many pictures the session holds at once.
     ///
     /// The picture being decoded and the pictures it refers to need a place
-    /// of their own, so the session keeps a pool of surfaces and the caller
-    /// says which one the picture is written into.
+    /// of their own, so the session keeps a texture array of surfaces and the
+    /// caller selects which slice the picture is written into.
     pub surface_count: u32,
 }
 
@@ -329,13 +415,31 @@ impl DecodeRequest {
         if crop.width % 2 != 0 || crop.height % 2 != 0 {
             return Err("hardware decoder crop must hold whole chroma samples".into());
         }
-        if crop.left + crop.width > self.coded_width || crop.top + crop.height > self.coded_height {
+        if crop.left.saturating_add(crop.width) > self.coded_width
+            || crop.top.saturating_add(crop.height) > self.coded_height
+        {
             return Err("hardware decoder crop leaves the coded picture".into());
         }
         if self.surface_count == 0 || self.surface_count > 32 {
             return Err("hardware decoder needs between one and thirty two surfaces".into());
         }
         Ok(())
+    }
+
+    /// Bytes occupied by one coded 4:2:0 surface in the requested pixel format.
+    pub fn single_surface_bytes(&self) -> u64 {
+        let pixels = u64::from(self.coded_width).saturating_mul(u64::from(self.coded_height));
+        match self.pixel_format {
+            PixelFormat::Nv12 => pixels.saturating_mul(3) / 2,
+            PixelFormat::P010 => pixels.saturating_mul(3),
+        }
+    }
+
+    /// Estimated total GPU memory occupied by the decode surface array plus
+    /// the staging readback texture.
+    pub fn surface_pool_bytes(&self) -> u64 {
+        self.single_surface_bytes()
+            .saturating_mul(u64::from(self.surface_count).saturating_add(1))
     }
 }
 
@@ -346,10 +450,18 @@ pub struct Capabilities {
     pub available: bool,
     /// Why the decoder is or is not available.
     pub reason: String,
-    /// The name of the adapter the decoder would run on.
+    /// The name of the adapter the decoder runs on.
     pub adapter: String,
+    /// Lowercase 16-hex-character DXGI adapter LUID when available.
+    pub adapter_luid: String,
     /// The Direct3D feature level of that adapter.
     pub feature_level: u32,
+    /// Dedicated video memory reported by DXGI in bytes.
+    pub dedicated_video_memory: u64,
+    /// Shared system memory reported by DXGI in bytes.
+    pub shared_system_memory: u64,
+    /// Whether the adapter uses unified/coherent physical memory with the CPU.
+    pub unified_memory: bool,
     /// The decoder profiles the adapter offers.
     pub profiles: Vec<ProfileSupport>,
 }
@@ -366,19 +478,38 @@ pub struct ProfileSupport {
 }
 
 impl ProfileSupport {
-    /// Whether the profile can carry a codec and bit depth.
+    /// Whether the profile can carry the requested codec, bit depth, and
+    /// matching 4:2:0 output pixel format on this adapter.
     pub fn carries(&self, codec: VideoCodec, bit_depth: BitDepth) -> bool {
-        self.profile.codec == codec && self.profile.bit_depth == bit_depth
+        if !self.profile.supports(codec, bit_depth) {
+            return false;
+        }
+        match bit_depth {
+            BitDepth::Eight => self.nv12,
+            BitDepth::Ten => self.p010,
+        }
     }
 }
 
-/// Ask the operating system what hardware video decoding it offers.
+/// Ask the operating system what hardware video decoding the default adapter offers.
 ///
-/// The answer is cached: the adapter does not change while the product runs.
+/// The answer is cached because the installed adapter does not change while the
+/// product runs. Call [`probe_adapter`] to inspect a specific pinned adapter LUID.
 pub fn probe() -> Capabilities {
     use std::sync::OnceLock;
     static CACHED: OnceLock<Capabilities> = OnceLock::new();
-    CACHED.get_or_init(platform::probe).clone()
+    CACHED.get_or_init(|| platform::probe_adapter(None)).clone()
+}
+
+/// Ask the operating system what hardware video decoding a specific adapter offers.
+///
+/// Passing `None` queries the default hardware adapter. Passing `Some(luid)`
+/// selects the DXGI adapter whose 16-hex-character LUID matches `luid`.
+pub fn probe_adapter(adapter_luid: Option<&str>) -> Capabilities {
+    match adapter_luid {
+        None => probe(),
+        Some(luid) => platform::probe_adapter(Some(luid)),
+    }
 }
 
 /// An open hardware decoder session.
@@ -387,19 +518,22 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    /// Open a decoder for a stream.
+    /// Open a decoder on the default hardware adapter.
     pub fn open(request: &DecodeRequest) -> Result<Self, String> {
+        Self::open_on_adapter(request, None)
+    }
+
+    /// Open a decoder on the adapter identified by `adapter_luid` (or the
+    /// default hardware adapter when `None`).
+    pub fn open_on_adapter(
+        request: &DecodeRequest,
+        adapter_luid: Option<&str>,
+    ) -> Result<Self, String> {
         request.validate()?;
-        platform::Session::open(request).map(|inner| Decoder { inner })
+        platform::Session::open(request, adapter_luid).map(|inner| Decoder { inner })
     }
 
     /// Decode one access unit into the planar form the product uses.
-    ///
-    /// The buffers carry the compressed data of one picture. A picture that
-    /// carries no slice is not a picture, so the caller decides which
-    /// buffers make up one access unit. The surface names the place the
-    /// picture is written into, and the pictures the picture refers to keep
-    /// the surfaces they were written into.
     pub fn decode(
         &mut self,
         surface: u32,
@@ -426,47 +560,97 @@ impl Decoder {
         self.inner.decode(surface, buffers)
     }
 
-    /// The request the session was opened for.
+    /// The request the session was opened for (with `surface_count` raised to
+    /// the driver's minimum render-target count when required).
     pub fn request(&self) -> &DecodeRequest {
         self.inner.request()
     }
+
+    /// The actual number of surfaces allocated in the decoder texture array.
+    pub fn surface_count(&self) -> u32 {
+        self.inner.request().surface_count
+    }
+
+    /// The adapter description reported by the open device.
+    pub fn adapter(&self) -> &str {
+        self.inner.adapter()
+    }
+
+    /// Whether the open device uses unified/coherent physical memory.
+    pub fn unified_memory(&self) -> bool {
+        self.inner.unified_memory()
+    }
+
+    /// Dedicated video memory reported by the open adapter in bytes.
+    pub fn dedicated_video_memory(&self) -> u64 {
+        self.inner.dedicated_video_memory()
+    }
+
+    /// Shared system memory reported by the open adapter in bytes.
+    pub fn shared_system_memory(&self) -> u64 {
+        self.inner.shared_system_memory()
+    }
 }
 
-/// Turn an NV12 surface into planar luma and chroma planes.
+/// Turn an NV12 surface into planar 8-bit luma and chroma planes.
 ///
-/// The surface holds the coded picture with a row pitch the driver chose.
-/// The crop names the part of it the container shows.
+/// `stride` is the row pitch in bytes chosen by the driver, `coded_height` is
+/// the full coded surface height in luma rows (where the interleaved UV plane
+/// starts at byte offset `stride * coded_height`), and `crop` names the visible
+/// rectangle inside the coded picture.
 pub fn planar_from_nv12(
     surface: &[u8],
     stride: usize,
+    coded_height: u32,
     crop: CropRect,
 ) -> Result<Planes, String> {
+    let coded_h = coded_height as usize;
+    let left = crop.left as usize;
+    let top = crop.top as usize;
     let width = crop.width as usize;
     let height = crop.height as usize;
+    if coded_h == 0 || coded_h % 2 != 0 {
+        return Err("nv12 surface needs a positive even coded height".into());
+    }
     if width == 0 || height == 0 {
         return Err("nv12 surface has no visible picture".into());
     }
-    let luma_row = width;
-    let chroma_row = width / 2;
-    let chroma_rows = height / 2;
-    let needed = stride
-        .checked_mul(height)
-        .and_then(|luma| luma.checked_add(stride.checked_mul(chroma_rows)?))
+    if left % 2 != 0 || top % 2 != 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err("nv12 crop must align to 4:2:0 chroma samples".into());
+    }
+    let right = left.checked_add(width).ok_or("nv12 crop overflows")?;
+    let bottom = top.checked_add(height).ok_or("nv12 crop overflows")?;
+    if right > stride {
+        return Err("nv12 crop exceeds surface row stride".into());
+    }
+    if bottom > coded_h {
+        return Err("nv12 crop exceeds coded surface height".into());
+    }
+    let chroma_base = stride
+        .checked_mul(coded_h)
+        .ok_or("nv12 surface size overflows")?;
+    let chroma_total = stride
+        .checked_mul(coded_h / 2)
+        .ok_or("nv12 surface size overflows")?;
+    let needed = chroma_base
+        .checked_add(chroma_total)
         .ok_or("nv12 surface size overflows")?;
     if surface.len() < needed {
-        return Err("nv12 surface is shorter than its rows".into());
+        return Err("nv12 surface is shorter than its coded rows".into());
     }
-    let mut y = Vec::with_capacity(luma_row * height);
+
+    let mut y = Vec::with_capacity(width * height);
     for row in 0..height {
-        let start = (crop.top as usize + row) * stride + crop.left as usize;
-        y.extend_from_slice(&surface[start..start + luma_row]);
+        let start = (top + row) * stride + left;
+        y.extend_from_slice(&surface[start..start + width]);
     }
-    let mut u = Vec::with_capacity(chroma_row * chroma_rows);
-    let mut v = Vec::with_capacity(chroma_row * chroma_rows);
-    let chroma_base = stride * height;
-    for row in 0..chroma_rows {
-        let start = chroma_base + (crop.top as usize / 2 + row) * stride + crop.left as usize;
-        let line = &surface[start..start + chroma_row * 2];
+    let chroma_w = width / 2;
+    let chroma_h = height / 2;
+    let mut u = Vec::with_capacity(chroma_w * chroma_h);
+    let mut v = Vec::with_capacity(chroma_w * chroma_h);
+    for row in 0..chroma_h {
+        let start = chroma_base + (top / 2 + row) * stride + left;
+        let line = &surface[start..start + width];
         for pair in line.chunks_exact(2) {
             u.push(pair[0]);
             v.push(pair[1]);
@@ -475,52 +659,86 @@ pub fn planar_from_nv12(
     Ok(Planes::Eight { y, u, v })
 }
 
-/// Turn a P010 surface into planar luma and chroma planes.
+/// Turn a DXGI P010 surface into planar 10-bit luma and chroma planes.
 ///
-/// The surface holds the coded picture with a row pitch the driver chose.
-/// The crop names the part of it the container shows.
+/// `stride` is the row pitch in bytes chosen by the driver, `coded_height` is
+/// the full coded surface height in luma rows (where the interleaved UV plane
+/// starts at byte offset `stride * coded_height`), and `crop` names the visible
+/// rectangle inside the coded picture.
+///
+/// DXGI `P010` stores each 10-bit sample MSB-aligned in bits `15..6` of a
+/// little-endian `u16`; each sample is shifted right by 6 bits so the returned
+/// [`Planes::Ten`] buffers hold canonical LSB-aligned 10-bit values in `0..=1023`.
 pub fn planar_from_p010(
     surface: &[u8],
     stride: usize,
+    coded_height: u32,
     crop: CropRect,
 ) -> Result<Planes, String> {
+    let coded_h = coded_height as usize;
+    let left = crop.left as usize;
+    let top = crop.top as usize;
     let width = crop.width as usize;
     let height = crop.height as usize;
+    if coded_h == 0 || coded_h % 2 != 0 {
+        return Err("p010 surface needs a positive even coded height".into());
+    }
     if width == 0 || height == 0 {
         return Err("p010 surface has no visible picture".into());
     }
-    let chroma_row = width / 2;
-    let chroma_rows = height / 2;
-    let needed = stride
-        .checked_mul(height)
-        .and_then(|luma| luma.checked_add(stride.checked_mul(chroma_rows)?))
+    if left % 2 != 0 || top % 2 != 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err("p010 crop must align to 4:2:0 chroma samples".into());
+    }
+    let right_bytes = left
+        .checked_add(width)
+        .and_then(|cols| cols.checked_mul(2))
+        .ok_or("p010 crop overflows")?;
+    let bottom = top.checked_add(height).ok_or("p010 crop overflows")?;
+    if right_bytes > stride {
+        return Err("p010 crop exceeds surface row stride".into());
+    }
+    if bottom > coded_h {
+        return Err("p010 crop exceeds coded surface height".into());
+    }
+    let chroma_base = stride
+        .checked_mul(coded_h)
+        .ok_or("p010 surface size overflows")?;
+    let chroma_total = stride
+        .checked_mul(coded_h / 2)
+        .ok_or("p010 surface size overflows")?;
+    let needed = chroma_base
+        .checked_add(chroma_total)
         .ok_or("p010 surface size overflows")?;
     if surface.len() < needed {
-        return Err("p010 surface is shorter than its rows".into());
+        return Err("p010 surface is shorter than its coded rows".into());
     }
+
+    let left_bytes = left * 2;
+    let row_bytes = width * 2;
     let mut y = Vec::with_capacity(width * height);
     for row in 0..height {
-        let start = (crop.top as usize + row) * stride + crop.left as usize * 2;
-        let line = &surface[start..start + width * 2];
+        let start = (top + row) * stride + left_bytes;
+        let line = &surface[start..start + row_bytes];
         for word in line.chunks_exact(2) {
-            y.push(u16::from_le_bytes([word[0], word[1]]));
+            y.push(u16::from_le_bytes([word[0], word[1]]) >> 6);
         }
     }
-    let mut u = Vec::with_capacity(chroma_row * chroma_rows);
-    let mut v = Vec::with_capacity(chroma_row * chroma_rows);
-    let chroma_base = stride * height;
-    for row in 0..chroma_rows {
-        let start = chroma_base + (crop.top as usize / 2 + row) * stride + crop.left as usize * 2;
-        let line = &surface[start..start + chroma_row * 4];
+    let chroma_w = width / 2;
+    let chroma_h = height / 2;
+    let mut u = Vec::with_capacity(chroma_w * chroma_h);
+    let mut v = Vec::with_capacity(chroma_w * chroma_h);
+    for row in 0..chroma_h {
+        let start = chroma_base + (top / 2 + row) * stride + left_bytes;
+        let line = &surface[start..start + row_bytes];
         for pair in line.chunks_exact(4) {
-            u.push(u16::from_le_bytes([pair[0], pair[1]]));
-            v.push(u16::from_le_bytes([pair[2], pair[3]]));
+            u.push(u16::from_le_bytes([pair[0], pair[1]]) >> 6);
+            v.push(u16::from_le_bytes([pair[2], pair[3]]) >> 6);
         }
     }
     Ok(Planes::Ten { y, u, v })
 }
 
-/// The operating system side of the decoder.
+/// The operating system side of the decoder on Direct3D 11 hosts.
 #[cfg(target_os = "windows")]
 mod platform {
     use super::*;
@@ -529,14 +747,17 @@ mod platform {
     type P = *mut c_void;
     type CP = *const c_void;
 
-    // The Direct3D 11 entry points are opened at run time so a host without
-    // the graphics stack still starts and reports the decoder as missing.
+    // Direct3D 11 and DXGI entry points are opened at run time so a host
+    // without the graphics stack still starts and reports the decoder missing.
     #[link(name = "kernel32")]
     extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: P, flags: u32) -> P;
         fn LoadLibraryW(name: *const u16) -> P;
         fn GetProcAddress(module: P, name: *const u8) -> P;
         fn FreeLibrary(module: P) -> i32;
     }
+
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0800;
 
     struct Library {
         handle: P,
@@ -545,17 +766,22 @@ mod platform {
     impl Library {
         fn open(name: &str) -> Option<Library> {
             let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
-            // SAFETY: the name is a null terminated wide string and the
-            // returned handle is owned by the library until it is freed.
-            let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+            // SAFETY: `wide` is NUL-terminated. Prefer System32 loading to
+            // avoid current-directory DLL substitution, falling back to the
+            // standard loader when needed.
+            let mut handle =
+                unsafe { LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+            if handle.is_null() {
+                handle = unsafe { LoadLibraryW(wide.as_ptr()) };
+            }
             (!handle.is_null()).then_some(Library { handle })
         }
 
         fn address(&self, name: &str) -> Option<P> {
             let mut bytes = name.as_bytes().to_vec();
             bytes.push(0);
-            // SAFETY: the name is a null terminated byte string and the
-            // address is returned only when the module exports it.
+            // SAFETY: `bytes` is NUL-terminated and `self.handle` is a live
+            // module returned by LoadLibrary*.
             let address = unsafe { GetProcAddress(self.handle, bytes.as_ptr()) };
             (!address.is_null()).then_some(address)
         }
@@ -563,7 +789,7 @@ mod platform {
 
     impl Drop for Library {
         fn drop(&mut self) {
-            // SAFETY: the handle was returned by LoadLibraryW and is freed once.
+            // SAFETY: `self.handle` was returned by LoadLibrary* and is freed once.
             unsafe { FreeLibrary(self.handle) };
         }
     }
@@ -581,29 +807,41 @@ mod platform {
         *mut P,
     ) -> i32;
 
+    const D3D_DRIVER_TYPE_UNKNOWN: u32 = 0;
     const D3D_DRIVER_TYPE_HARDWARE: u32 = 1;
     const D3D11_SDK_VERSION: u32 = 7;
-    const FEATURE_LEVELS: [u32; 4] = [0xb000, 0xa100, 0xa000, 0x9100];
+    const D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x0020;
+    const D3D11_CREATE_DEVICE_VIDEO_SUPPORT: u32 = 0x0800;
+    const FEATURE_LEVELS: [u32; 5] = [0xb100, 0xb000, 0xa100, 0xa000, 0x9100];
     const D3D11_USAGE_DEFAULT: u32 = 0;
     const D3D11_USAGE_STAGING: u32 = 3;
     const D3D11_BIND_DECODER: u32 = 0x200;
     const D3D11_CPU_ACCESS_READ: u32 = 0x20000;
     const D3D11_MAP_READ: u32 = 1;
+    const D3D11_FEATURE_D3D11_OPTIONS2: u32 = 14;
     const DXGI_FORMAT_NV12: u32 = 0x67;
     const DXGI_FORMAT_P010: u32 = 0x68;
+    const DXGI_ERROR_NOT_FOUND: i32 = 0x887A_0002u32 as i32;
+    const DXGI_ERROR_WAS_STILL_DRAWING: i32 = 0x887A_000Au32 as i32;
+    const E_PENDING: i32 = 0x8000_000Au32 as i32;
     const VDOV_DIMENSION_TEXTURE2D: u32 = 1;
     const BUFFER_PICTURE_PARAMETERS: u32 = 0;
     const BUFFER_INVERSE_QUANTIZATION_MATRIX: u32 = 4;
     const BUFFER_SLICE_CONTROL: u32 = 5;
     const BUFFER_BITSTREAM: u32 = 6;
-    const E_PENDING: i32 = 0x8000_0001u32 as i32;
 
-    const IID_ID3D11_VIDEO_DEVICE: Guid =
+    pub(super) const IID_ID3D11_VIDEO_DEVICE: Guid =
         Guid::from_u128(0x10ec4d5b_975a_4689_b9e4_d0aac30fe333);
-    const IID_ID3D11_VIDEO_CONTEXT: Guid =
+    pub(super) const IID_ID3D11_VIDEO_CONTEXT: Guid =
         Guid::from_u128(0x61f21c45_3c0e_4a74_9cea_67100d9ad5e4);
+    const IID_IDXGIDEVICE: Guid =
+        Guid::from_u128(0x54ec77fa_1377_44e6_8c32_88fd5f44c84c);
+    const IID_IDXGIFACTORY1: Guid =
+        Guid::from_u128(0x770aae78_f26f_4dba_a829_253c83d1b387);
+    const IID_ID3D10_MULTITHREAD: Guid =
+        Guid::from_u128(0x9b7e4e00_342c_4106_a19f_4f2704f689f0);
 
-    /// A Direct3D 11 texture description.
+    /// A Direct3D 11 texture description (`D3D11_TEXTURE2D_DESC`).
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct TextureDesc {
@@ -620,7 +858,40 @@ mod platform {
         misc_flags: u32,
     }
 
-    /// The description of a decoder.
+    /// Mapped subresource descriptor (`D3D11_MAPPED_SUBRESOURCE`).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MappedSubresource {
+        data: P,
+        row_pitch: u32,
+        depth_pitch: u32,
+    }
+
+    impl Default for MappedSubresource {
+        fn default() -> Self {
+            MappedSubresource {
+                data: std::ptr::null_mut(),
+                row_pitch: 0,
+                depth_pitch: 0,
+            }
+        }
+    }
+
+    /// Feature data for `D3D11_FEATURE_D3D11_OPTIONS2`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FeatureOptions2 {
+        ps_specified_stencil_ref_supported: i32,
+        typed_uav_load_additional_formats: i32,
+        rovs_supported: i32,
+        conservative_rasterization_tier: u32,
+        tiled_resources_tier: u32,
+        map_on_default_textures: i32,
+        standard_swizzle: i32,
+        unified_memory_architecture: i32,
+    }
+
+    /// The description of a video decoder (`D3D11_VIDEO_DECODER_DESC`).
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct DecoderDesc {
@@ -630,7 +901,7 @@ mod platform {
         output_format: u32,
     }
 
-    /// The configuration of a decoder.
+    /// The configuration of a video decoder (`D3D11_VIDEO_DECODER_CONFIG`).
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct DecoderConfig {
@@ -653,7 +924,7 @@ mod platform {
         decoder_specific: u16,
     }
 
-    /// The description of the surface a decoder writes into.
+    /// The description of the surface a decoder writes into (`D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC`).
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct OutputViewDesc {
@@ -662,9 +933,9 @@ mod platform {
         array_slice: u32,
     }
 
-    /// One compressed buffer handed to the decoder.
+    /// One compressed buffer handed to the decoder (`D3D11_VIDEO_DECODER_BUFFER_DESC`).
     #[repr(C)]
-    #[derive(Clone, Copy, Default)]
+    #[derive(Clone, Copy)]
     struct BufferDesc {
         buffer_type: u32,
         buffer_index: u32,
@@ -684,156 +955,7 @@ mod platform {
         encrypted_pattern: u32,
     }
 
-    /// A live Direct3D 11 object.
-    struct Object(P);
-
-    impl Drop for Object {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: the pointer is a live Direct3D 11 object and slot
-                // two of its table releases one reference.
-                unsafe {
-                    let table = *self.0.cast::<*const P>();
-                    let release: unsafe extern "system" fn(P) -> u32 =
-                        std::mem::transmute(*table.add(2));
-                    release(self.0);
-                }
-            }
-        }
-    }
-
-    macro_rules! call {
-        ($object:expr, $slot:expr $(, $ty:ty => $arg:expr)*) => {{
-            // SAFETY: the caller names a live Direct3D 11 object and a slot
-            // of its table, and the arguments match that slot's signature.
-            unsafe {
-                let table = *($object.0.cast::<*const P>());
-                let call: unsafe extern "system" fn(P $(, $ty)*) -> i32 =
-                    std::mem::transmute(*table.add($slot));
-                call($object.0 $(, $arg)*)
-            }
-        }};
-    }
-
-    macro_rules! call_void {
-        ($object:expr, $slot:expr $(, $ty:ty => $arg:expr)*) => {{
-            // SAFETY: the caller names a live Direct3D 11 object and a slot
-            // of its table, and the arguments match that slot's signature.
-            unsafe {
-                let table = *($object.0.cast::<*const P>());
-                let call: unsafe extern "system" fn(P $(, $ty)*) =
-                    std::mem::transmute(*table.add($slot));
-                call($object.0 $(, $arg)*)
-            }
-        }};
-    }
-
-    /// A Direct3D 11 device with its immediate context.
-    struct Device {
-        device: Object,
-        context: Object,
-        adapter: String,
-        feature_level: u32,
-    }
-
-    impl Device {
-        fn open() -> Result<Device, String> {
-            let d3d11 = Library::open("d3d11.dll")
-                .ok_or("the Direct3D 11 library is not installed")?;
-            let address = d3d11
-                .address("D3D11CreateDevice")
-                .ok_or("the Direct3D 11 library has no device entry point")?;
-            // SAFETY: the entry point is the one the library exports.
-            let create_device: FnCreateDevice = unsafe { std::mem::transmute(address) };
-            let mut device = std::ptr::null_mut();
-            let mut context = std::ptr::null_mut();
-            let mut feature_level = 0u32;
-            // SAFETY: the out parameters point to writable slots and the
-            // feature level list is a live array of the given length.
-            let hr = unsafe {
-                create_device(
-                    std::ptr::null_mut(),
-                    D3D_DRIVER_TYPE_HARDWARE,
-                    std::ptr::null_mut(),
-                    0,
-                    FEATURE_LEVELS.as_ptr(),
-                    FEATURE_LEVELS.len() as u32,
-                    D3D11_SDK_VERSION,
-                    &mut device,
-                    &mut feature_level,
-                    &mut context,
-                )
-            };
-            if hr < 0 || device.is_null() || context.is_null() {
-                return Err(format!(
-                    "no Direct3D 11 hardware device is available (Windows {:08x})",
-                    hr as u32
-                ));
-            }
-            let device = Object(device);
-            let context = Object(context);
-            let adapter = adapter_name().unwrap_or_else(|| "Direct3D 11 device".to_owned());
-            Ok(Device {
-                device,
-                context,
-                adapter,
-                feature_level,
-            })
-        }
-    }
-
-    /// The name of the adapter the device runs on.
-    fn adapter_name() -> Option<String> {
-        let dxgi = Library::open("dxgi.dll")?;
-        let address = dxgi.address("CreateDXGIFactory1")?;
-        // SAFETY: the entry point is the one the library exports.
-        let create_factory: unsafe extern "system" fn(*const Guid, *mut P) -> i32 =
-            unsafe { std::mem::transmute(address) };
-        let iid_factory: Guid = Guid::from_u128(0x770aae78_f26f_4dba_a829_253c83d1b387);
-        let mut factory = std::ptr::null_mut();
-        // SAFETY: the out parameter points to a writable slot and the class
-        // identifier is a live GUID.
-        let hr = unsafe { create_factory(&iid_factory, &mut factory) };
-        if hr < 0 || factory.is_null() {
-            return None;
-        }
-        let factory = Object(factory);
-        // SAFETY: the factory is a live object and slot twelve lists the
-        // adapters of the system.
-        let adapters = unsafe {
-            let table = *factory.0.cast::<*const P>();
-            let enumerate: unsafe extern "system" fn(P, *mut P, *mut u32) -> i32 =
-                std::mem::transmute(*table.add(12));
-            let mut adapter = std::ptr::null_mut();
-            let mut count = 0u32;
-            if enumerate(factory.0, &mut adapter, &mut count) < 0 || adapter.is_null() {
-                return None;
-            }
-            Object(adapter)
-        };
-        // SAFETY: the adapter is a live object and slot ten reads its
-        // description.
-        unsafe {
-            let table = *adapters.0.cast::<*const P>();
-            let get_desc: unsafe extern "system" fn(P, *mut AdapterDesc) -> i32 =
-                std::mem::transmute(*table.add(10));
-            let mut desc = AdapterDesc::default();
-            if get_desc(adapters.0, &mut desc) < 0 {
-                return None;
-            }
-            let mut wide = desc.description.to_vec();
-            wide.push(0);
-            let text = String::from_utf16_lossy(&wide[..wide.len() - 1]);
-            let text = text.trim_end_matches('\0').to_owned();
-            if text.is_empty() {
-                None
-            } else {
-                Some(text)
-            }
-        }
-    }
-
-    /// The description of an adapter.
+    /// `DXGI_ADAPTER_DESC` returned by `IDXGIAdapter::GetDesc` (vtable slot 8).
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct AdapterDesc {
@@ -842,11 +964,10 @@ mod platform {
         device_id: u32,
         sub_sys_id: u32,
         revision: u32,
-        dedicated_video_memory: u64,
-        dedicated_system_memory: u64,
-        shared_system_memory: u64,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
         luid: [u8; 8],
-        flags: u32,
     }
 
     impl Default for AdapterDesc {
@@ -861,25 +982,354 @@ mod platform {
                 dedicated_system_memory: 0,
                 shared_system_memory: 0,
                 luid: [0; 8],
+            }
+        }
+    }
+
+    /// `DXGI_ADAPTER_DESC1` returned by `IDXGIAdapter1::GetDesc1` (vtable slot 10).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AdapterDesc1 {
+        description: [u16; 128],
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
+        luid: [u8; 8],
+        flags: u32,
+    }
+
+    impl Default for AdapterDesc1 {
+        fn default() -> Self {
+            AdapterDesc1 {
+                description: [0; 128],
+                vendor_id: 0,
+                device_id: 0,
+                sub_sys_id: 0,
+                revision: 0,
+                dedicated_video_memory: 0,
+                dedicated_system_memory: 0,
+                shared_system_memory: 0,
+                luid: [0; 8],
                 flags: 0,
             }
         }
     }
 
+    /// A live COM object released via `IUnknown::Release` on drop.
+    struct Object(P);
+
+    impl Drop for Object {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: the pointer is a live COM object and vtable slot 2 is Release.
+                unsafe {
+                    let table = *self.0.cast::<*const P>();
+                    let release: unsafe extern "system" fn(P) -> u32 =
+                        std::mem::transmute(*table.add(2));
+                    release(self.0);
+                }
+            }
+        }
+    }
+
+    macro_rules! call {
+        ($object:expr, $slot:expr $(, $ty:ty => $arg:expr)*) => {{
+            // SAFETY: the caller passes a live COM interface and matching vtable slot/ABI.
+            unsafe {
+                let table = *($object.0.cast::<*const P>());
+                let call: unsafe extern "system" fn(P $(, $ty)*) -> i32 =
+                    std::mem::transmute(*table.add($slot));
+                call($object.0 $(, $arg)*)
+            }
+        }};
+    }
+
+    macro_rules! call_void {
+        ($object:expr, $slot:expr $(, $ty:ty => $arg:expr)*) => {{
+            // SAFETY: the caller passes a live COM interface and matching vtable slot/ABI.
+            unsafe {
+                let table = *($object.0.cast::<*const P>());
+                let call: unsafe extern "system" fn(P $(, $ty)*) =
+                    std::mem::transmute(*table.add($slot));
+                call($object.0 $(, $arg)*)
+            }
+        }};
+    }
+
+    /// RAII guard that guarantees `ID3D11DeviceContext::Unmap` runs on exit.
+    struct MappedGuard<'a> {
+        context: &'a Object,
+        resource: &'a Object,
+    }
+
+    impl Drop for MappedGuard<'_> {
+        fn drop(&mut self) {
+            // SAFETY: `self.resource` is currently mapped at subresource 0 on `self.context`.
+            call_void!(self.context, 15, P => self.resource.0, u32 => 0u32);
+        }
+    }
+
+    struct AdapterMetadata {
+        name: String,
+        luid: String,
+        dedicated_video_memory: u64,
+        shared_system_memory: u64,
+    }
+
+    /// A Direct3D 11 device with its immediate context.
+    ///
+    /// Field drop order is significant: COM objects (`context`, `device`) are
+    /// dropped before `_dxgi` and `_d3d11` call `FreeLibrary`.
+    struct Device {
+        context: Object,
+        device: Object,
+        adapter: String,
+        adapter_luid: String,
+        feature_level: u32,
+        dedicated_video_memory: u64,
+        shared_system_memory: u64,
+        unified_memory: bool,
+        _dxgi: Option<Library>,
+        _d3d11: Library,
+    }
+
+    impl Device {
+        fn open(target_luid: Option<&str>) -> Result<Device, String> {
+            let d3d11 = Library::open("d3d11.dll")
+                .ok_or("the Direct3D 11 library is not installed")?;
+            let address = d3d11
+                .address("D3D11CreateDevice")
+                .ok_or("the Direct3D 11 library has no device entry point")?;
+            // SAFETY: `D3D11CreateDevice` matches `FnCreateDevice`.
+            let create_device: FnCreateDevice = unsafe { std::mem::transmute(address) };
+
+            let (pinned_adapter, dxgi_lib) = match target_luid {
+                Some(luid) => {
+                    let (adapter, lib) = find_adapter_by_luid(luid)?;
+                    (Some(adapter), Some(lib))
+                }
+                None => (None, None),
+            };
+            let adapter_ptr = pinned_adapter
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |obj| obj.0);
+            let driver_type = if pinned_adapter.is_some() {
+                D3D_DRIVER_TYPE_UNKNOWN
+            } else {
+                D3D_DRIVER_TYPE_HARDWARE
+            };
+
+            let flag_attempts = [
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                0,
+            ];
+            let mut created = None;
+            let mut last_hr = 0i32;
+            for flags in flag_attempts {
+                let mut device = std::ptr::null_mut();
+                let mut context = std::ptr::null_mut();
+                let mut feature_level = 0u32;
+                // SAFETY: out parameters are writable and `FEATURE_LEVELS` is a
+                // valid array of length `FEATURE_LEVELS.len()`.
+                let hr = unsafe {
+                    create_device(
+                        adapter_ptr,
+                        driver_type,
+                        std::ptr::null_mut(),
+                        flags,
+                        FEATURE_LEVELS.as_ptr(),
+                        FEATURE_LEVELS.len() as u32,
+                        D3D11_SDK_VERSION,
+                        &mut device,
+                        &mut feature_level,
+                        &mut context,
+                    )
+                };
+                if hr >= 0 && !device.is_null() && !context.is_null() {
+                    created = Some((Object(device), Object(context), feature_level));
+                    break;
+                }
+                last_hr = hr;
+            }
+            // Drop the temporary adapter pointer before keeping the device.
+            drop(pinned_adapter);
+            let Some((device, context, feature_level)) = created else {
+                return Err(format!(
+                    "no Direct3D 11 hardware device is available (HRESULT 0x{:08x})",
+                    last_hr as u32
+                ));
+            };
+
+            enable_multithread_protection(&device);
+            let meta = adapter_metadata_from_device(&device).unwrap_or(AdapterMetadata {
+                name: "Direct3D 11 device".to_owned(),
+                luid: String::new(),
+                dedicated_video_memory: 0,
+                shared_system_memory: 0,
+            });
+            let unified_memory = query_unified_memory(
+                &device,
+                meta.dedicated_video_memory,
+                meta.shared_system_memory,
+            );
+            Ok(Device {
+                context,
+                device,
+                adapter: meta.name,
+                adapter_luid: meta.luid,
+                feature_level,
+                dedicated_video_memory: meta.dedicated_video_memory,
+                shared_system_memory: meta.shared_system_memory,
+                unified_memory,
+                _dxgi: dxgi_lib,
+                _d3d11: d3d11,
+            })
+        }
+    }
+
+    fn enable_multithread_protection(device: &Object) {
+        if let Ok(mt) = query(device, &IID_ID3D10_MULTITHREAD) {
+            // ID3D10Multithread::SetMultithreadProtected is vtable slot 5.
+            let _ = call!(mt, 5, i32 => 1i32);
+        }
+    }
+
+    fn query_unified_memory(
+        device: &Object,
+        dedicated_video_memory: u64,
+        shared_system_memory: u64,
+    ) -> bool {
+        let mut opts2 = FeatureOptions2::default();
+        // ID3D11Device::CheckFeatureSupport is vtable slot 33.
+        let hr = call!(
+            device,
+            33,
+            u32 => D3D11_FEATURE_D3D11_OPTIONS2,
+            P => (&mut opts2 as *mut FeatureOptions2).cast::<c_void>(),
+            u32 => std::mem::size_of::<FeatureOptions2>() as u32
+        );
+        if hr >= 0 {
+            return opts2.unified_memory_architecture != 0;
+        }
+        // Fallback when running on a driver older than D3D11.3: integrated GPUs
+        // report small dedicated carveout (<= 512 MiB) backed by large shared RAM.
+        dedicated_video_memory == 0
+            || (dedicated_video_memory <= (512 << 20)
+                && shared_system_memory >= dedicated_video_memory.saturating_mul(4))
+    }
+
+    fn format_luid(luid: [u8; 8]) -> String {
+        format!("{:016x}", u64::from_le_bytes(luid))
+    }
+
+    fn wide_to_string(buf: &[u16]) -> String {
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..end]).trim().to_owned()
+    }
+
+    /// Read adapter name, LUID, and memory capacities directly from the live
+    /// `ID3D11Device` via `IDXGIDevice::GetAdapter` -> `IDXGIAdapter::GetDesc`.
+    fn adapter_metadata_from_device(device: &Object) -> Option<AdapterMetadata> {
+        let dxgi_device = query(device, &IID_IDXGIDEVICE).ok()?;
+        let mut adapter_ptr = std::ptr::null_mut();
+        // IDXGIDevice::GetAdapter is vtable slot 7.
+        let hr = call!(dxgi_device, 7, *mut P => &mut adapter_ptr);
+        if hr < 0 || adapter_ptr.is_null() {
+            return None;
+        }
+        let adapter = Object(adapter_ptr);
+        let mut desc = AdapterDesc::default();
+        // IDXGIAdapter::GetDesc is vtable slot 8.
+        let hr = call!(adapter, 8, *mut AdapterDesc => &mut desc);
+        if hr < 0 {
+            return None;
+        }
+        let name = wide_to_string(&desc.description);
+        Some(AdapterMetadata {
+            name: if name.is_empty() {
+                "Direct3D 11 device".to_owned()
+            } else {
+                name
+            },
+            luid: format_luid(desc.luid),
+            dedicated_video_memory: desc.dedicated_video_memory as u64,
+            shared_system_memory: desc.shared_system_memory as u64,
+        })
+    }
+
+    /// Locate a specific DXGI adapter by its 16-hex-character LUID using
+    /// `IDXGIFactory1::EnumAdapters1(u32, *mut IDXGIAdapter1*)`.
+    fn find_adapter_by_luid(target_luid: &str) -> Result<(Object, Library), String> {
+        let target = target_luid.trim().to_ascii_lowercase();
+        let dxgi = Library::open("dxgi.dll")
+            .ok_or("DXGI library is not installed")?;
+        let address = dxgi
+            .address("CreateDXGIFactory1")
+            .ok_or("DXGI library has no CreateDXGIFactory1 entry point")?;
+        // SAFETY: `CreateDXGIFactory1` has signature `(REFIID, void**) -> HRESULT`.
+        let create_factory: unsafe extern "system" fn(*const Guid, *mut P) -> i32 =
+            unsafe { std::mem::transmute(address) };
+        let mut factory_ptr = std::ptr::null_mut();
+        // SAFETY: `IID_IDXGIFACTORY1` is a valid GUID and `factory_ptr` is writable.
+        let hr = unsafe { create_factory(&IID_IDXGIFACTORY1, &mut factory_ptr) };
+        if hr < 0 || factory_ptr.is_null() {
+            return Err(format!(
+                "DXGI factory creation failed (HRESULT 0x{:08x})",
+                hr as u32
+            ));
+        }
+        let factory = Object(factory_ptr);
+        let mut index = 0u32;
+        loop {
+            let mut adapter_ptr = std::ptr::null_mut();
+            // IDXGIFactory1::EnumAdapters1 is vtable slot 12: `(UINT, IDXGIAdapter1**)`.
+            let hr = call!(factory, 12, u32 => index, *mut P => &mut adapter_ptr);
+            if hr == DXGI_ERROR_NOT_FOUND {
+                break;
+            }
+            if hr < 0 || adapter_ptr.is_null() {
+                return Err(format!(
+                    "DXGI adapter enumeration failed (HRESULT 0x{:08x})",
+                    hr as u32
+                ));
+            }
+            let adapter = Object(adapter_ptr);
+            let mut desc = AdapterDesc1::default();
+            // IDXGIAdapter1::GetDesc1 is vtable slot 10.
+            let dhr = call!(adapter, 10, *mut AdapterDesc1 => &mut desc);
+            if dhr >= 0 && format_luid(desc.luid) == target {
+                return Ok((adapter, dxgi));
+            }
+            index += 1;
+        }
+        Err(format!("requested GPU adapter {target_luid} was not found"))
+    }
+
     /// An open decoder session.
+    ///
+    /// Field drop order releases child COM views, textures, decoder, and video
+    /// context before releasing `device` and unloading `d3d11.dll`.
     pub struct Session {
         request: DecodeRequest,
-        device: Device,
-        video_context: Object,
-        decoder: Object,
-        surfaces: Vec<Object>,
         views: Vec<Object>,
+        surface_array: Object,
         staging: Object,
+        decoder: Object,
+        video_context: Object,
+        device: Device,
     }
 
     impl Session {
-        pub fn open(request: &DecodeRequest) -> Result<Session, String> {
-            let device = Device::open()?;
+        pub fn open(
+            request: &DecodeRequest,
+            adapter_luid: Option<&str>,
+        ) -> Result<Session, String> {
+            let device = Device::open(adapter_luid)?;
             let video_device = query(&device.device, &IID_ID3D11_VIDEO_DEVICE)?;
             let video_context = query(&device.context, &IID_ID3D11_VIDEO_CONTEXT)?;
             let format = match request.pixel_format {
@@ -889,8 +1339,7 @@ mod platform {
             let mut profile = None;
             for candidate in profiles_for(request.codec, request.bit_depth) {
                 let mut supported = 0i32;
-                // SAFETY: the profile identifier is a live GUID and the
-                // output format is one the adapter knows.
+                // ID3D11VideoDevice::CheckVideoDecoderFormat is vtable slot 13.
                 let hr = call!(
                     video_device,
                     13,
@@ -918,82 +1367,112 @@ mod platform {
                 output_format: format,
             };
             let config = select_config(&video_device, &desc, request.codec)?;
-            let mut decoder = std::ptr::null_mut();
-            // SAFETY: both descriptions are live and the out parameter points
-            // to a writable slot.
+            let min_buffers = u32::from(config.min_render_target_buffers);
+            if min_buffers > 32 {
+                return Err(format!(
+                    "the adapter requires {min_buffers} decoder surfaces, exceeding the 32 surface limit"
+                ));
+            }
+            let mut effective_request = *request;
+            if effective_request.surface_count < min_buffers {
+                effective_request.surface_count = min_buffers;
+            }
+
+            let mut decoder_ptr = std::ptr::null_mut();
+            // ID3D11VideoDevice::CreateVideoDecoder is vtable slot 3.
             let hr = call!(
                 video_device,
                 3,
                 *const DecoderDesc => &desc,
                 *const DecoderConfig => &config,
-                *mut P => &mut decoder
+                *mut P => &mut decoder_ptr
             );
-            if hr < 0 || decoder.is_null() {
+            if hr < 0 || decoder_ptr.is_null() {
                 return Err(format!(
-                    "the adapter refused a {} decoder (Windows {:08x})",
+                    "the adapter refused a {} decoder (HRESULT 0x{:08x})",
                     request.codec.label(),
                     hr as u32
                 ));
             }
-            let decoder = Object(decoder);
+            let decoder = Object(decoder_ptr);
+
             let staging = create_texture(
                 &device.device,
-                request.coded_width,
-                request.coded_height,
+                effective_request.coded_width,
+                effective_request.coded_height,
+                1,
                 format,
                 D3D11_USAGE_STAGING,
                 0,
                 D3D11_CPU_ACCESS_READ,
             )?;
-            let mut surfaces = Vec::with_capacity(request.surface_count as usize);
-            let mut views = Vec::with_capacity(request.surface_count as usize);
-            for slice in 0..request.surface_count {
-                let surface = create_texture(
-                    &device.device,
-                    request.coded_width,
-                    request.coded_height,
-                    format,
-                    D3D11_USAGE_DEFAULT,
-                    D3D11_BIND_DECODER,
-                    0,
-                )?;
+
+            // Allocate one shared ID3D11Texture2D array with `array_size = surface_count`
+            // so DXVA reference indices address valid array slices of one resource.
+            let surface_array = create_texture(
+                &device.device,
+                effective_request.coded_width,
+                effective_request.coded_height,
+                effective_request.surface_count,
+                format,
+                D3D11_USAGE_DEFAULT,
+                D3D11_BIND_DECODER,
+                0,
+            )?;
+
+            let mut views = Vec::with_capacity(effective_request.surface_count as usize);
+            for slice in 0..effective_request.surface_count {
                 let view_desc = OutputViewDesc {
                     decode_profile: profile.guid,
                     view_dimension: VDOV_DIMENSION_TEXTURE2D,
                     array_slice: slice,
                 };
-                let mut view = std::ptr::null_mut();
-                // SAFETY: the surface is a live decoder target and the out
-                // parameter points to a writable slot.
+                let mut view_ptr = std::ptr::null_mut();
+                // ID3D11VideoDevice::CreateVideoDecoderOutputView is vtable slot 7.
                 let hr = call!(
                     video_device,
                     7,
-                    P => surface.0,
+                    P => surface_array.0,
                     *const OutputViewDesc => &view_desc,
-                    *mut P => &mut view
+                    *mut P => &mut view_ptr
                 );
-                if hr < 0 || view.is_null() {
+                if hr < 0 || view_ptr.is_null() {
                     return Err(format!(
-                        "the adapter refused a decoder output view (Windows {:08x})",
+                        "the adapter refused decoder output view slice {slice} (HRESULT 0x{:08x})",
                         hr as u32
                     ));
                 }
-                surfaces.push(surface);
-                views.push(Object(view));
+                views.push(Object(view_ptr));
             }
             Ok(Session {
-                request: *request,
-                device,
-                video_context,
-                decoder,
-                surfaces,
+                request: effective_request,
                 views,
+                surface_array,
                 staging,
+                decoder,
+                video_context,
+                device,
             })
         }
 
         pub fn request(&self) -> &DecodeRequest {
             &self.request
+        }
+
+        pub fn adapter(&self) -> &str {
+            &self.device.adapter
+        }
+
+        pub fn unified_memory(&self) -> bool {
+            self.device.unified_memory
+        }
+
+        pub fn dedicated_video_memory(&self) -> u64 {
+            self.device.dedicated_video_memory
+        }
+
+        pub fn shared_system_memory(&self) -> u64 {
+            self.device.shared_system_memory
         }
 
         pub fn decode(
@@ -1020,8 +1499,7 @@ mod platform {
                 };
                 let mut size = 0u32;
                 let mut data = std::ptr::null_mut();
-                // SAFETY: the decoder is live and the out parameters point to
-                // writable slots.
+                // ID3D11VideoContext::GetDecoderBuffer is vtable slot 7.
                 let hr = call!(
                     self.video_context,
                     7,
@@ -1032,7 +1510,7 @@ mod platform {
                 );
                 if hr < 0 || data.is_null() {
                     failure = Some(format!(
-                        "the adapter refused a {:?} buffer (Windows {:08x})",
+                        "the adapter refused a {:?} buffer (HRESULT 0x{:08x})",
                         buffer.kind, hr as u32
                     ));
                     break;
@@ -1040,13 +1518,14 @@ mod platform {
                 if buffer.payload.len() > size as usize {
                     self.release_buffer(buffer_type);
                     failure = Some(format!(
-                        "the adapter has no room for the {:?} buffer",
-                        buffer.kind
+                        "the adapter has no room for the {:?} buffer ({} > {size})",
+                        buffer.kind,
+                        buffer.payload.len()
                     ));
                     break;
                 }
-                // SAFETY: the driver handed out a buffer of the reported
-                // size and the payload fits inside it.
+                // SAFETY: `GetDecoderBuffer` returned a writable buffer of `size`
+                // bytes and `buffer.payload.len() <= size`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         buffer.payload.as_ptr(),
@@ -1060,7 +1539,7 @@ mod platform {
                     data_offset: 0,
                     data_size: buffer.payload.len() as u32,
                     first_mb_address: 0,
-                    num_mbs_in_buffer: 0,
+                    num_mbs_in_buffer: buffer.num_mbs_in_buffer,
                     width: 0,
                     height: 0,
                     stride: 0,
@@ -1075,8 +1554,7 @@ mod platform {
                 self.release_buffer(buffer_type);
             }
             if failure.is_none() {
-                // SAFETY: the descriptions are live and the count matches the
-                // slice that is passed.
+                // ID3D11VideoContext::SubmitDecoderBuffers is vtable slot 11.
                 let hr = call!(
                     self.video_context,
                     11,
@@ -1086,17 +1564,18 @@ mod platform {
                 );
                 if hr < 0 {
                     failure = Some(format!(
-                        "the adapter refused the compressed data (Windows {:08x})",
+                        "the adapter refused the compressed data (HRESULT 0x{:08x})",
                         hr as u32
                     ));
                 } else {
                     submitted = true;
                 }
             }
-            self.end_frame();
+            let end_result = self.end_frame();
             if let Some(reason) = failure {
                 return Err(reason);
             }
+            end_result?;
             if !submitted {
                 return Err("the adapter decoded no picture".into());
             }
@@ -1104,24 +1583,23 @@ mod platform {
         }
 
         fn begin_frame(&mut self, surface: usize) -> Result<(), String> {
-            for _ in 0..50 {
-                // SAFETY: the decoder and the output view are live objects
-                // and the key is absent.
+            for _ in 0..100 {
+                // ID3D11VideoContext::DecoderBeginFrame is vtable slot 9.
                 let hr = call!(
                     self.video_context,
                     9,
                     P => self.decoder.0,
                     P => self.views[surface].0,
-                    u32 => 0,
+                    u32 => 0u32,
                     CP => std::ptr::null()
                 );
-                if hr == E_PENDING {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
+                if hr == E_PENDING || hr == DXGI_ERROR_WAS_STILL_DRAWING {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                     continue;
                 }
                 if hr < 0 {
                     return Err(format!(
-                        "the adapter could not start a picture (Windows {:08x})",
+                        "the adapter could not start a picture (HRESULT 0x{:08x})",
                         hr as u32
                     ));
                 }
@@ -1130,79 +1608,84 @@ mod platform {
             Err("the adapter stayed busy".into())
         }
 
-        fn end_frame(&mut self) {
-            // SAFETY: the decoder is a live object.
-            let _ = call_void!(self.video_context, 10, P => self.decoder.0);
+        fn end_frame(&mut self) -> Result<(), String> {
+            // ID3D11VideoContext::DecoderEndFrame is vtable slot 10 and returns HRESULT.
+            let hr = call!(self.video_context, 10, P => self.decoder.0);
+            if hr < 0 {
+                return Err(format!(
+                    "the adapter failed to finish the picture (HRESULT 0x{:08x})",
+                    hr as u32
+                ));
+            }
+            Ok(())
         }
 
         fn release_buffer(&self, buffer_type: u32) {
-            // SAFETY: the decoder is a live object.
+            // ID3D11VideoContext::ReleaseDecoderBuffer is vtable slot 8.
             let _ = call!(self.video_context, 8, P => self.decoder.0, u32 => buffer_type);
         }
 
         fn read_back(&mut self, surface: usize) -> Result<PlanarFrame, String> {
-            // SAFETY: both surfaces are live and hold the same description.
+            // ID3D11DeviceContext::CopySubresourceRegion is vtable slot 46.
+            // Copy slice `surface` (MipLevels=1 => SrcSubresource == surface)
+            // from the decoder texture array into subresource 0 of the staging texture.
             call_void!(
                 self.device.context,
-                47,
+                46,
                 P => self.staging.0,
-                P => self.surfaces[surface].0
+                u32 => 0u32,
+                u32 => 0u32,
+                u32 => 0u32,
+                u32 => 0u32,
+                P => self.surface_array.0,
+                u32 => surface as u32,
+                CP => std::ptr::null()
             );
-            let mut mapped = std::ptr::null_mut();
-            let mut pitch = 0u32;
-            // SAFETY: the staging surface is live and the out parameters point
-            // to writable slots.
+
+            let mut mapped = MappedSubresource::default();
+            // ID3D11DeviceContext::Map is vtable slot 14:
+            // `(pResource, Subresource, MapType, MapFlags, pMappedResource)`.
             let hr = call!(
                 self.device.context,
                 14,
                 P => self.staging.0,
+                u32 => 0u32,
                 u32 => D3D11_MAP_READ,
-                u32 => 0,
-                *mut P => &mut mapped,
-                *mut u32 => &mut pitch
+                u32 => 0u32,
+                *mut MappedSubresource => &mut mapped
             );
-            if hr < 0 || mapped.is_null() {
+            if hr < 0 || mapped.data.is_null() {
                 return Err(format!(
-                    "the adapter would not hand back the picture (Windows {:08x})",
+                    "the adapter would not hand back the picture (HRESULT 0x{:08x})",
                     hr as u32
                 ));
             }
-            let stride = pitch as usize;
-            let height = self.request.coded_height as usize;
+            // Guarantee Unmap executes on every return or error path.
+            let _guard = MappedGuard {
+                context: &self.device.context,
+                resource: &self.staging,
+            };
+
+            let stride = mapped.row_pitch as usize;
+            let coded_height = self.request.coded_height;
+            let height = coded_height as usize;
+            let bytes = stride
+                .checked_mul(height)
+                .and_then(|luma| luma.checked_add(stride.checked_mul(height / 2)?))
+                .ok_or("the picture size overflows")?;
+            // SAFETY: `Map` succeeded on an NV12/P010 staging texture of height
+            // `coded_height` and row pitch `stride`, exposing `height * 3 / 2`
+            // rows of `stride` bytes until `_guard` drops and calls `Unmap`.
+            let surface_bytes =
+                unsafe { std::slice::from_raw_parts(mapped.data.cast::<u8>(), bytes) };
             let planes = match self.request.pixel_format {
                 PixelFormat::Nv12 => {
-                    let bytes = stride
-                        .checked_mul(height)
-                        .and_then(|luma| luma.checked_add(stride.checked_mul(height / 2)?))
-                        .ok_or("the picture size overflows")?;
-                    // SAFETY: the driver mapped a surface of the reported
-                    // size and the length is inside it.
-                    let surface = unsafe {
-                        std::slice::from_raw_parts(mapped.cast::<u8>(), bytes)
-                    };
-                    planar_from_nv12(surface, stride, self.request.crop)?
+                    planar_from_nv12(surface_bytes, stride, coded_height, self.request.crop)?
                 }
                 PixelFormat::P010 => {
-                    let bytes = stride
-                        .checked_mul(height)
-                        .and_then(|luma| luma.checked_add(stride.checked_mul(height / 2)?))
-                        .ok_or("the picture size overflows")?;
-                    // SAFETY: the driver mapped a surface of the reported
-                    // size and the length is inside it.
-                    let surface = unsafe {
-                        std::slice::from_raw_parts(mapped.cast::<u8>(), bytes)
-                    };
-                    planar_from_p010(surface, stride, self.request.crop)?
+                    planar_from_p010(surface_bytes, stride, coded_height, self.request.crop)?
                 }
             };
-            // SAFETY: the staging surface is mapped and the pointer is the
-            // one the driver handed out.
-            unsafe {
-                let table = *self.device.context.0.cast::<*const P>();
-                let unmap: unsafe extern "system" fn(P, P, u32) =
-                    std::mem::transmute(*table.add(15));
-                unmap(self.device.context.0, self.staging.0, 0);
-            }
             Ok(PlanarFrame {
                 width: self.request.crop.width,
                 height: self.request.crop.height,
@@ -1211,20 +1694,19 @@ mod platform {
         }
     }
 
-    /// Choose the decoder configuration the adapter prefers.
+    /// Choose a decoder configuration matching our submitted buffer layout.
     ///
-    /// The adapter lists the ways it can decode a picture. A configuration
-    /// that takes the raw bitstream keeps the parsing on the adapter, which
-    /// is what makes the decode a hardware one, and one that asks for no
-    /// encryption is preferred over one that asks for it.
+    /// For H.264 we emit 10-byte `DXVA_Slice_H264_Short` slice control records,
+    /// which requires `ConfigBitstreamRaw == 2` (`ConfigBitstreamRaw == 1`
+    /// requires long slice control records and must not be paired with short
+    /// slice control buffers). Unencrypted configurations are preferred.
     fn select_config(
         video_device: &Object,
         desc: &DecoderDesc,
         codec: VideoCodec,
     ) -> Result<DecoderConfig, String> {
         let mut count = 0u32;
-        // SAFETY: the description is live and the out parameter points to a
-        // writable slot.
+        // ID3D11VideoDevice::GetVideoDecoderConfigCount is vtable slot 14.
         let hr = call!(
             video_device,
             14,
@@ -1237,8 +1719,7 @@ mod platform {
         let mut best: Option<(u32, DecoderConfig)> = None;
         for index in 0..count {
             let mut config = DecoderConfig::default();
-            // SAFETY: the description is live and the out parameter points to
-            // a writable slot.
+            // ID3D11VideoDevice::GetVideoDecoderConfig is vtable slot 15.
             let hr = call!(
                 video_device,
                 15,
@@ -1249,19 +1730,26 @@ mod platform {
             if hr < 0 {
                 continue;
             }
-            let score = match config.bitstream_raw {
-                1 => 1u32,
-                2 if codec == VideoCodec::H264 => 2,
-                _ => continue,
+            let score = match codec {
+                VideoCodec::H264 => {
+                    if config.bitstream_raw == 2 {
+                        2u32
+                    } else {
+                        continue;
+                    }
+                }
+                VideoCodec::Hevc | VideoCodec::Av1 => match config.bitstream_raw {
+                    2 => 2u32,
+                    1 => 1u32,
+                    _ => continue,
+                },
             };
             let score = if config.bitstream_encryption == Guid::from_u128(0) {
                 score + 16
             } else {
                 score
             };
-            let better = best
-                .as_ref()
-                .map_or(true, |(top, _)| score > *top);
+            let better = best.as_ref().map_or(true, |(top, _)| score > *top);
             if better {
                 best = Some((score, config));
             }
@@ -1270,22 +1758,26 @@ mod platform {
             .ok_or_else(|| "the adapter offers no usable decoder configuration".to_owned())
     }
 
-    /// Ask an object for another interface.
-    fn query(object: &Object, iid: &Guid) -> Result<Object, String> {        let mut out = std::ptr::null_mut();
-        // SAFETY: the object is live and the out parameter points to a
-        // writable slot.
+    /// Ask a COM object for another interface (`IUnknown::QueryInterface`, slot 0).
+    fn query(object: &Object, iid: &Guid) -> Result<Object, String> {
+        let mut out = std::ptr::null_mut();
         let hr = call!(object, 0, *const Guid => iid, *mut P => &mut out);
         if hr < 0 || out.is_null() {
-            return Err("the device offers no video decoder interface".into());
+            return Err(format!(
+                "the device offers no video decoder interface (HRESULT 0x{:08x})",
+                hr as u32
+            ));
         }
         Ok(Object(out))
     }
 
-    /// Create a texture.
+    /// Create a 2D texture (`ID3D11Device::CreateTexture2D`, vtable slot 5).
+    #[allow(clippy::too_many_arguments)]
     fn create_texture(
         device: &Object,
         width: u32,
         height: u32,
+        array_size: u32,
         format: u32,
         usage: u32,
         bind_flags: u32,
@@ -1295,7 +1787,7 @@ mod platform {
             width,
             height,
             mip_levels: 1,
-            array_size: 1,
+            array_size,
             format,
             sample_count: 1,
             sample_quality: 0,
@@ -1305,33 +1797,38 @@ mod platform {
             misc_flags: 0,
         };
         let mut texture = std::ptr::null_mut();
-        // SAFETY: the description is live and the out parameter points to a
-        // writable slot.
+        // ID3D11Device::CreateTexture2D signature:
+        // `(const D3D11_TEXTURE2D_DESC*, const D3D11_SUBRESOURCE_DATA*, ID3D11Texture2D**)`.
         let hr = call!(
             device,
             5,
             *const TextureDesc => &desc,
+            CP => std::ptr::null(),
             *mut P => &mut texture
         );
         if hr < 0 || texture.is_null() {
             return Err(format!(
-                "the adapter refused a picture surface (Windows {:08x})",
+                "the adapter refused a picture surface (HRESULT 0x{:08x})",
                 hr as u32
             ));
         }
         Ok(Object(texture))
     }
 
-    /// Ask the adapter which decoder profiles it offers.
-    pub fn probe() -> Capabilities {
-        let device = match Device::open() {
+    /// Ask the adapter which decoder profiles and output formats it offers.
+    pub fn probe_adapter(adapter_luid: Option<&str>) -> Capabilities {
+        let device = match Device::open(adapter_luid) {
             Ok(device) => device,
             Err(reason) => {
                 return Capabilities {
                     available: false,
                     reason,
                     adapter: String::new(),
+                    adapter_luid: String::new(),
                     feature_level: 0,
+                    dedicated_video_memory: 0,
+                    shared_system_memory: 0,
+                    unified_memory: false,
                     profiles: Vec::new(),
                 }
             }
@@ -1343,22 +1840,26 @@ mod platform {
                     available: false,
                     reason,
                     adapter: device.adapter,
+                    adapter_luid: device.adapter_luid,
                     feature_level: device.feature_level,
+                    dedicated_video_memory: device.dedicated_video_memory,
+                    shared_system_memory: device.shared_system_memory,
+                    unified_memory: device.unified_memory,
                     profiles: Vec::new(),
                 }
             }
         };
-        // SAFETY: the video device is a live object.
+        // ID3D11VideoDevice::GetVideoDecoderProfileCount is vtable slot 11.
         let count = unsafe {
             let table = *video_device.0.cast::<*const P>();
-            let count: unsafe extern "system" fn(P) -> u32 = std::mem::transmute(*table.add(11));
-            count(video_device.0)
+            let count_fn: unsafe extern "system" fn(P) -> u32 =
+                std::mem::transmute(*table.add(11));
+            count_fn(video_device.0)
         };
         let mut offered = Vec::new();
         for index in 0..count {
             let mut guid = Guid::from_u128(0);
-            // SAFETY: the video device is live and the out parameter points
-            // to a writable slot.
+            // ID3D11VideoDevice::GetVideoDecoderProfile is vtable slot 12.
             let hr = call!(video_device, 12, u32 => index, *mut Guid => &mut guid);
             if hr < 0 {
                 continue;
@@ -1368,8 +1869,6 @@ mod platform {
             };
             let mut nv12 = 0i32;
             let mut p010 = 0i32;
-            // SAFETY: the profile identifier is live and the out parameters
-            // point to writable slots.
             let hr = call!(
                 video_device,
                 13,
@@ -1380,8 +1879,6 @@ mod platform {
             if hr < 0 {
                 nv12 = 0;
             }
-            // SAFETY: the profile identifier is live and the out parameters
-            // point to writable slots.
             let hr = call!(
                 video_device,
                 13,
@@ -1406,24 +1903,31 @@ mod platform {
                 String::new()
             },
             adapter: device.adapter,
+            adapter_luid: device.adapter_luid,
             feature_level: device.feature_level,
+            dedicated_video_memory: device.dedicated_video_memory,
+            shared_system_memory: device.shared_system_memory,
+            unified_memory: device.unified_memory,
             profiles: offered,
         }
     }
 }
 
-/// The operating system side of the decoder on a platform without it.
+/// The operating system side of the decoder on platforms without Direct3D 11.
 #[cfg(not(target_os = "windows"))]
 mod platform {
     use super::*;
 
-    /// A decoder session that no platform can offer.
+    /// A decoder session that non-Direct3D platforms do not offer.
     pub struct Session {
         request: DecodeRequest,
     }
 
     impl Session {
-        pub fn open(request: &DecodeRequest) -> Result<Session, String> {
+        pub fn open(
+            request: &DecodeRequest,
+            _adapter_luid: Option<&str>,
+        ) -> Result<Session, String> {
             Err(format!(
                 "hardware video decoding for {} is not available on {}",
                 request.codec.label(),
@@ -1435,6 +1939,22 @@ mod platform {
             &self.request
         }
 
+        pub fn adapter(&self) -> &str {
+            ""
+        }
+
+        pub fn unified_memory(&self) -> bool {
+            false
+        }
+
+        pub fn dedicated_video_memory(&self) -> u64 {
+            0
+        }
+
+        pub fn shared_system_memory(&self) -> u64 {
+            0
+        }
+
         pub fn decode(
             &mut self,
             _surface: u32,
@@ -1444,8 +1964,8 @@ mod platform {
         }
     }
 
-    /// Report that this platform has no hardware video decoder.
-    pub fn probe() -> Capabilities {
+    /// Report that this platform has no Direct3D 11 hardware video decoder.
+    pub fn probe_adapter(_adapter_luid: Option<&str>) -> Capabilities {
         Capabilities {
             available: false,
             reason: format!(
@@ -1453,7 +1973,11 @@ mod platform {
                 std::env::consts::OS
             ),
             adapter: String::new(),
+            adapter_luid: String::new(),
             feature_level: 0,
+            dedicated_video_memory: 0,
+            shared_system_memory: 0,
+            unified_memory: false,
             profiles: Vec::new(),
         }
     }
@@ -1473,18 +1997,51 @@ mod tests {
     }
 
     #[test]
+    fn guid_has_exact_com_abi_layout() {
+        assert_eq!(std::mem::size_of::<Guid>(), 16);
+        assert_eq!(std::mem::align_of::<Guid>(), 4);
+
+        // Verify in-memory bytes directly via pointer cast, not just helper methods,
+        // so repr(Rust) field reordering would immediately fail this test.
+        let iid_video_device = Guid::from_u128(0x10ec4d5b_975a_4689_b9e4_d0aac30fe333);
+        let raw_vd: [u8; 16] = unsafe { std::mem::transmute(iid_video_device) };
+        assert_eq!(
+            raw_vd,
+            [
+                0x5b, 0x4d, 0xec, 0x10, 0x5a, 0x97, 0x89, 0x46, 0xb9, 0xe4, 0xd0, 0xaa, 0xc3,
+                0x0f, 0xe3, 0x33
+            ]
+        );
+        assert_eq!(raw_vd, iid_video_device.to_bytes());
+
+        let raw_h264: [u8; 16] = unsafe { std::mem::transmute(H264_VLD_NOFGT) };
+        assert_eq!(
+            raw_h264,
+            [
+                0x68, 0xbe, 0x81, 0x1b, 0xc7, 0xa0, 0xd3, 0x11, 0xb9, 0x84, 0x00, 0xc0, 0x4f,
+                0x2e, 0x73, 0xc5
+            ]
+        );
+    }
+
+    #[test]
     fn decoder_profiles_carry_the_documented_identifiers() {
         let h264 = profiles_for(VideoCodec::H264, BitDepth::Eight);
         assert_eq!(h264.len(), 2);
         assert_eq!(h264[0].guid, H264_VLD_NOFGT);
         assert_eq!(h264[1].guid, H264_VLD_FGT);
-        let hevc = profiles_for(VideoCodec::Hevc, BitDepth::Ten);
-        assert_eq!(hevc.len(), 1);
-        assert_eq!(hevc[0].guid, HEVC_VLD_MAIN10);
-        let av1 = profiles_for(VideoCodec::Av1, BitDepth::Eight);
-        assert_eq!(av1.len(), 1);
-        assert_eq!(av1[0].guid, AV1_VLD_PROFILE0);
-        assert!(profiles_for(VideoCodec::Av1, BitDepth::Ten).len() == 1);
+
+        let hevc10 = profiles_for(VideoCodec::Hevc, BitDepth::Ten);
+        assert_eq!(hevc10.len(), 1);
+        assert_eq!(hevc10[0].guid, HEVC_VLD_MAIN10);
+
+        // AV1 Profile 0 carries both 8-bit NV12 and 10-bit P010 4:2:0.
+        let av1_8 = profiles_for(VideoCodec::Av1, BitDepth::Eight);
+        assert_eq!(av1_8[0].guid, AV1_VLD_PROFILE0);
+        let av1_10 = profiles_for(VideoCodec::Av1, BitDepth::Ten);
+        assert_eq!(av1_10[0].guid, AV1_VLD_PROFILE0);
+        assert!(av1_10.iter().any(|p| p.guid == AV1_VLD_PROFILE2));
+        assert!(!av1_10.iter().any(|p| p.guid == AV1_VLD_PROFILE1));
     }
 
     #[test]
@@ -1495,6 +2052,7 @@ mod tests {
             seen.push(profile.guid);
         }
         assert_eq!(seen.len(), decoder_profiles().len());
+        assert!(seen.contains(&AV1_VLD_PROFILE2));
     }
 
     #[test]
@@ -1574,7 +2132,8 @@ mod tests {
                 surface[stride * height + row * stride + column] = (200 + column) as u8;
             }
         }
-        let planes = planar_from_nv12(&surface, stride, crop(4, 4)).expect("planar");
+        let planes =
+            planar_from_nv12(&surface, stride, height as u32, crop(4, 4)).expect("planar");
         match planes {
             Planes::Eight { y, u, v } => {
                 assert_eq!(y.len(), 16);
@@ -1590,18 +2149,136 @@ mod tests {
     }
 
     #[test]
-    fn a_cropped_nv12_surface_keeps_its_stride() {
-        let stride = 8usize;
-        let height = 4usize;
-        let mut surface = vec![0u8; stride * height + stride * height / 2];
-        for row in 0..height {
-            for column in 0..stride {
-                surface[row * stride + column] = (row * 16 + column) as u8;
+    fn a_cropped_nv12_surface_uses_coded_height_for_chroma_and_checks_bounds() {
+        // Simulate a 1088 -> 1080 style surface with coded_height > crop.height
+        // and non-zero (left, top) offsets, asserting exact Y, U, and V samples.
+        let stride = 16usize;
+        let coded_h = 8usize;
+        let mut surface = vec![0u8; stride * coded_h + stride * coded_h / 2];
+        for row in 0..coded_h {
+            for col in 0..stride {
+                surface[row * stride + col] = (10 + row * 12 + col) as u8;
             }
         }
+        let chroma_base = stride * coded_h;
+        for crow in 0..coded_h / 2 {
+            for pair in 0..stride / 2 {
+                surface[chroma_base + crow * stride + pair * 2] = (140 + crow * 10 + pair) as u8;
+                surface[chroma_base + crow * stride + pair * 2 + 1] =
+                    (200 + crow * 10 + pair) as u8;
+            }
+        }
+
+        // Crop (left=4, top=2, width=6, height=4) inside coded_height=8.
         let planes = planar_from_nv12(
             &surface,
             stride,
+            coded_h as u32,
+            CropRect {
+                left: 4,
+                top: 2,
+                width: 6,
+                height: 4,
+            },
+        )
+        .expect("cropped nv12");
+        match planes {
+            Planes::Eight { y, u, v } => {
+                assert_eq!(y.len(), 24);
+                assert_eq!(u.len(), 6);
+                assert_eq!(v.len(), 6);
+                // Luma row 0 comes from coded row 2, col 4..10.
+                assert_eq!(y[0], (10 + 2 * 12 + 4) as u8);
+                assert_eq!(y[6], (10 + 3 * 12 + 4) as u8);
+                // Chroma row 0 comes from coded chroma row top/2 = 1, pair left/2 = 2..5.
+                assert_eq!(u[0], 140 + 1 * 10 + 2);
+                assert_eq!(v[0], 200 + 1 * 10 + 2);
+                assert_eq!(u[2], 140 + 1 * 10 + 4);
+                assert_eq!(v[2], 200 + 1 * 10 + 4);
+                assert_eq!(u[3], 140 + 2 * 10 + 2);
+                assert_eq!(v[3], 200 + 2 * 10 + 2);
+            }
+            other => panic!("unexpected planes: {other:?}"),
+        }
+
+        // Bottom-cropped 1088 -> 1080 case (top=0, height=4, coded_height=8).
+        let planes_bottom = planar_from_nv12(
+            &surface,
+            stride,
+            coded_h as u32,
+            CropRect {
+                left: 0,
+                top: 0,
+                width: 8,
+                height: 4,
+            },
+        )
+        .expect("bottom-cropped nv12");
+        match planes_bottom {
+            Planes::Eight { u, v, .. } => {
+                assert_eq!(u[0], 140);
+                assert_eq!(v[0], 200);
+                assert_eq!(u[4], 150);
+                assert_eq!(v[4], 210);
+            }
+            other => panic!("unexpected planes: {other:?}"),
+        }
+
+        // Out-of-bounds crops must return Err rather than panic.
+        assert!(planar_from_nv12(
+            &surface,
+            stride,
+            coded_h as u32,
+            CropRect {
+                left: 12,
+                top: 0,
+                width: 8,
+                height: 4,
+            }
+        )
+        .is_err());
+        assert!(planar_from_nv12(
+            &surface,
+            stride,
+            coded_h as u32,
+            CropRect {
+                left: 0,
+                top: 6,
+                width: 8,
+                height: 4,
+            }
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_p010_surface_shifts_msb_samples_and_crops_chroma_from_coded_height() {
+        let coded_h = 6usize;
+        let stride = 16usize; // 8 u16 samples per row
+        let mut surface = vec![0u8; stride * coded_h + stride * coded_h / 2];
+        for row in 0..coded_h {
+            for col in 0..8usize {
+                let sample10 = (100 + row * 20 + col) as u16;
+                let p010_word = sample10 << 6;
+                let off = row * stride + col * 2;
+                surface[off..off + 2].copy_from_slice(&p010_word.to_le_bytes());
+            }
+        }
+        let chroma_base = stride * coded_h;
+        for crow in 0..coded_h / 2 {
+            for pair in 0..4usize {
+                let u10 = (500 + crow * 10 + pair) as u16;
+                let v10 = (700 + crow * 10 + pair) as u16;
+                let off = chroma_base + crow * stride + pair * 4;
+                surface[off..off + 2].copy_from_slice(&(u10 << 6).to_le_bytes());
+                surface[off + 2..off + 4].copy_from_slice(&(v10 << 6).to_le_bytes());
+            }
+        }
+
+        let planes = planar_from_p010(
+            &surface,
+            stride,
+            coded_h as u32,
             CropRect {
                 left: 2,
                 top: 2,
@@ -1609,59 +2286,53 @@ mod tests {
                 height: 2,
             },
         )
-        .expect("planar");
+        .expect("cropped p010");
         match planes {
-            Planes::Eight { y, u, v } => {
+            Planes::Ten { y, u, v } => {
                 assert_eq!(y.len(), 8);
                 assert_eq!(u.len(), 2);
                 assert_eq!(v.len(), 2);
-                assert_eq!(y[0], 2 * 16 + 2);
-                assert_eq!(y[4], 3 * 16 + 2);
+                assert_eq!(y[0], 100 + 2 * 20 + 2);
+                assert_eq!(y[4], 100 + 3 * 20 + 2);
+                assert_eq!(u[0], 500 + 1 * 10 + 1);
+                assert_eq!(v[0], 700 + 1 * 10 + 1);
+                assert_eq!(u[1], 500 + 1 * 10 + 2);
+                assert_eq!(v[1], 700 + 1 * 10 + 2);
             }
             other => panic!("unexpected planes: {other:?}"),
         }
-    }
 
-    #[test]
-    fn a_p010_surface_becomes_ten_bit_planes() {
-        let width = 2usize;
-        let height = 2usize;
-        let stride = 8usize;
-        let mut surface = vec![0u8; stride * height + stride * height / 2];
-        for row in 0..height {
-            for column in 0..width {
-                let value = (1000 + row * 10 + column) as u16;
-                surface[row * stride + column * 2..row * stride + column * 2 + 2]
-                    .copy_from_slice(&value.to_le_bytes());
+        // OOB crop must fail cleanly without panicking.
+        assert!(planar_from_p010(
+            &surface,
+            stride,
+            coded_h as u32,
+            CropRect {
+                left: 6,
+                top: 0,
+                width: 4,
+                height: 2,
             }
-        }
-        let planes = planar_from_p010(&surface, stride, crop(2, 2)).expect("planar");
-        match planes {
-            Planes::Ten { y, u, v } => {
-                assert_eq!(y.len(), 4);
-                assert_eq!(u.len(), 1);
-                assert_eq!(v.len(), 1);
-                assert_eq!(y[0], 1000);
-                assert_eq!(y[1], 1001);
-            }
-            other => panic!("unexpected planes: {other:?}"),
-        }
+        )
+        .is_err());
     }
 
     #[test]
     fn a_short_surface_is_refused() {
-        assert!(planar_from_nv12(&[0u8; 3], 8, crop(4, 4)).is_err());
-        assert!(planar_from_p010(&[0u8; 3], 8, crop(2, 2)).is_err());
+        assert!(planar_from_nv12(&[0u8; 3], 8, 4, crop(4, 4)).is_err());
+        assert!(planar_from_p010(&[0u8; 3], 8, 2, crop(2, 2)).is_err());
     }
 
     #[test]
     fn the_platform_reports_what_it_can_decode() {
         let caps = probe();
         if cfg!(target_os = "windows") {
-            // A host without a graphics stack reports the decoder as
-            // missing, which is a truthful answer either way.
             assert_eq!(caps.available, !caps.profiles.is_empty());
-            if !caps.available {
+            if caps.available {
+                assert!(!caps.adapter.is_empty());
+                assert_ne!(caps.adapter, "Direct3D 11 device");
+                assert!(!caps.adapter_luid.is_empty());
+            } else {
                 assert!(!caps.reason.is_empty());
             }
         } else {

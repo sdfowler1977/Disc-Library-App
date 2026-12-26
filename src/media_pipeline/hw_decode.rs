@@ -1,11 +1,17 @@
 //! Choosing and driving the operating system's hardware video decoder.
 //!
-//! The product asks the operating system what it can decode, picks the
-//! decoder that fits the stream, and falls back to its own decoder whenever
-//! the hardware cannot take the stream. Every answer carries the reason, so
-//! a report never claims a hardware decode that did not happen.
+//! The product asks the operating system what it can decode, checks the active
+//! accelerator policy (`--accelerator`, `JOB_DEVICE`, persisted settings),
+//! enforces the active R16 memory budget (Standard 50% / Performance / YOLO
+//! with unified-memory single-counting), and falls back truthfully to the
+//! product's own multicore CPU decoder whenever hardware is disabled, over
+//! budget, unsupported for a codec, or declines a stream.
+//!
+//! Every decision and execution records measured telemetry distinguishing
+//! advertised hardware capability from actual execution.
 
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use disc_os_ffi::d3d11va::{
     self, BitDepth, BufferKind, DecodeRequest, DecoderBuffer, PixelFormat, PlanarFrame, Planes,
@@ -16,6 +22,7 @@ use crate::media_pipeline::h264::{
     ebsp_to_rbsp, parse_pps_rbsp, parse_slice_header, parse_sps_rbsp, DecodedYuvFrame, MmcoOp,
     PpsData, SliceHeader, SpsData,
 };
+use crate::memory_budget;
 
 /// Which decoder decodes a stream.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -35,26 +42,270 @@ pub struct DecoderPlan {
     pub reason: String,
 }
 
-/// What the operating system offers for hardware video decoding.
+/// Measured receipt for one video decode execution.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DecodeExecutionReceipt {
+    /// Codec label (`"h264"`, `"hevc"`, `"av1"`, ...).
+    pub codec: String,
+    /// Planned decoder (`"hardware"` or `"software"`).
+    pub planned_decoder: String,
+    /// Actual decoder that produced the output (`"hardware"` or `"software"`).
+    pub actual_decoder: String,
+    /// Adapter description when hardware executed, or empty for CPU software.
+    pub adapter: String,
+    /// Measured frames decoded in this execution.
+    pub frames_decoded: u64,
+    /// Measured planar frame bytes read back from hardware (0 for CPU software).
+    pub bytes_read_back: u64,
+    /// Surface pool + staging memory footprint reserved in bytes (0 for CPU software).
+    pub surface_pool_bytes: u64,
+    /// Whether the hardware device used unified/coherent physical memory.
+    pub unified_memory: bool,
+    /// Measured wall-clock duration in milliseconds.
+    pub elapsed_ms: f64,
+    /// Explicit fallback reason when hardware was planned/attempted and software ran.
+    pub fallback_reason: Option<String>,
+}
+
+/// Aggregate measured video decode execution telemetry for the process.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DecodeTelemetrySnapshot {
+    /// The most recent measured video decode execution, if any.
+    pub last: Option<DecodeExecutionReceipt>,
+    /// Most recent hardware-to-software fallback reason, if any.
+    pub last_fallback_reason: Option<String>,
+    /// Count of decode runs completed on hardware.
+    pub sessions_hardware: u64,
+    /// Count of decode runs completed in software.
+    pub sessions_software: u64,
+    /// Total frames decoded on hardware across the process.
+    pub total_hardware_frames: u64,
+    /// Total frames decoded in software across the process.
+    pub total_software_frames: u64,
+    /// Total bytes read back from hardware decoder surfaces.
+    pub total_bytes_read_back: u64,
+}
+
+static TELEMETRY: OnceLock<Mutex<DecodeTelemetrySnapshot>> = OnceLock::new();
+
+fn telemetry_lock() -> &'static Mutex<DecodeTelemetrySnapshot> {
+    TELEMETRY.get_or_init(|| Mutex::new(DecodeTelemetrySnapshot::default()))
+}
+
+/// Record a measured video decode execution receipt.
+pub fn record_execution(receipt: DecodeExecutionReceipt) {
+    let mut guard = telemetry_lock().lock().unwrap_or_else(|e| e.into_inner());
+    if receipt.actual_decoder == "hardware" {
+        guard.sessions_hardware = guard.sessions_hardware.saturating_add(1);
+        guard.total_hardware_frames = guard
+            .total_hardware_frames
+            .saturating_add(receipt.frames_decoded);
+        guard.total_bytes_read_back = guard
+            .total_bytes_read_back
+            .saturating_add(receipt.bytes_read_back);
+    } else {
+        guard.sessions_software = guard.sessions_software.saturating_add(1);
+        guard.total_software_frames = guard
+            .total_software_frames
+            .saturating_add(receipt.frames_decoded);
+    }
+    if let Some(reason) = &receipt.fallback_reason {
+        guard.last_fallback_reason = Some(reason.clone());
+    }
+    guard.last = Some(receipt);
+}
+
+/// Read the current measured video decode execution telemetry snapshot.
+pub fn execution_telemetry() -> DecodeTelemetrySnapshot {
+    telemetry_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// In-process session accelerator override synced from `accelerator::configure`.
+static SESSION_ACCELERATOR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn session_accelerator_lock() -> &'static Mutex<Option<String>> {
+    SESSION_ACCELERATOR.get_or_init(|| Mutex::new(None))
+}
+
+/// Sync the active in-process accelerator policy (e.g. `"auto"`, `"cpu"`,
+/// `"gpu"`, `"gpu:<luid>"`, `"npu"`, `"dsp"`). Passing `None` clears the
+/// in-process override so CLI / persisted settings apply.
+pub fn set_session_accelerator(policy: Option<&str>) {
+    let mut guard = session_accelerator_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    *guard = policy.map(|value| value.trim().to_owned());
+}
+
+/// Resolve the active accelerator policy using the same precedence as the
+/// compute router: thread-local `JOB_DEVICE`, in-process session setting,
+/// CLI `--accelerator` override, then persisted `adv.accelerator` setting.
+pub fn active_accelerator_policy() -> String {
+    if let Some(job) = disc_os_ffi::compute::JOB_DEVICE.with_borrow(|id| id.clone()) {
+        let trimmed = job.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Some(session) = session_accelerator_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        if !session.is_empty() {
+            return session;
+        }
+    }
+    if let Some((_, cli_value)) = crate::overrides::get_cli_override("accelerator") {
+        let trimmed = cli_value.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    let persisted = crate::overrides::load_extra_settings().accelerator;
+    let trimmed = persisted.trim();
+    if trimmed.is_empty() {
+        "auto".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VideoDecodePolicy {
+    Disabled(String),
+    Enabled { pinned_gpu_luid: Option<String> },
+}
+
+fn evaluate_policy(policy: &str) -> VideoDecodePolicy {
+    let trimmed = policy.trim();
+    let (backend, id) = match trimmed.split_once(':') {
+        Some((b, rest)) => (b.trim().to_ascii_lowercase(), Some(rest.trim().to_owned())),
+        None => (trimmed.to_ascii_lowercase(), None),
+    };
+    match backend.as_str() {
+        "cpu" => VideoDecodePolicy::Disabled("CPU requested".to_owned()),
+        "dsp" => VideoDecodePolicy::Disabled(
+            "DSP requested; GPU hardware video decoder disabled".to_owned(),
+        ),
+        "npu" if id.as_ref().is_some_and(|s| !s.is_empty()) => VideoDecodePolicy::Disabled(
+            "Pinned NPU requested; GPU hardware video decoder disabled".to_owned(),
+        ),
+        "gpu" => VideoDecodePolicy::Enabled {
+            pinned_gpu_luid: id.filter(|s| !s.is_empty()),
+        },
+        "" | "auto" | "npu" => VideoDecodePolicy::Enabled {
+            pinned_gpu_luid: None,
+        },
+        _ => VideoDecodePolicy::Disabled(format!(
+            "unrecognized accelerator policy {trimmed:?}; using software decoder"
+        )),
+    }
+}
+
+/// If hardware video decoding is disabled by `policy`, returns the explicit
+/// reason without probing Direct3D 11.
+pub fn disabled_reason_for(policy: &str) -> Option<String> {
+    match evaluate_policy(policy) {
+        VideoDecodePolicy::Disabled(reason) => Some(reason),
+        VideoDecodePolicy::Enabled { .. } => None,
+    }
+}
+
+/// If hardware video decoding is currently disabled by the active accelerator
+/// policy (`--accelerator cpu`, etc.), returns the reason without probing D3D11.
+pub fn disabled_reason() -> Option<String> {
+    disabled_reason_for(&active_accelerator_policy())
+}
+
+/// Extract a pinned GPU adapter LUID when the active policy is `"gpu:<luid>"`.
+pub fn pinned_gpu_luid_for(policy: &str) -> Option<String> {
+    match evaluate_policy(policy) {
+        VideoDecodePolicy::Enabled { pinned_gpu_luid } => pinned_gpu_luid,
+        VideoDecodePolicy::Disabled(_) => None,
+    }
+}
+
+/// Whether the product has an implemented hardware bitstream-to-DXVA decode
+/// driver for `(codec, bit_depth)`.
+///
+/// Only codecs with a genuine live hardware decode path may be reported as
+/// `"hardware"` in `plan()` (R5 / R20 truthfulness).
+pub fn is_codec_implemented(codec: VideoCodec, bit_depth: BitDepth) -> bool {
+    matches!((codec, bit_depth), (VideoCodec::H264, BitDepth::Eight))
+}
+
+/// What the operating system offers for hardware video decoding on the default
+/// adapter.
 pub fn capabilities() -> &'static d3d11va::Capabilities {
     static CACHED: OnceLock<d3d11va::Capabilities> = OnceLock::new();
     CACHED.get_or_init(d3d11va::probe)
 }
 
-/// Pick the decoder for a stream.
+/// What the operating system offers for hardware video decoding on the adapter
+/// selected by `pinned_luid` (or the default adapter when `None`).
 ///
-/// The hardware decoder is used whenever the adapter offers a profile for the
-/// codec and the bit depth, and the product has not asked for the software
-/// decoder alone. Otherwise the product's own decoder runs and the reason
-/// says why.
+/// Results are cached per LUID because installed hardware adapters do not
+/// change while the process runs.
+pub fn capabilities_for(pinned_luid: Option<&str>) -> d3d11va::Capabilities {
+    use std::collections::HashMap;
+    static BY_LUID: OnceLock<Mutex<HashMap<String, d3d11va::Capabilities>>> = OnceLock::new();
+    match pinned_luid {
+        None => capabilities().clone(),
+        Some(luid) => {
+            let key = luid.trim().to_ascii_lowercase();
+            let cache = BY_LUID.get_or_init(|| Mutex::new(HashMap::new()));
+            if let Some(existing) = cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .cloned()
+            {
+                return existing;
+            }
+            let caps = d3d11va::probe_adapter(Some(&key));
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, caps.clone());
+            caps
+        }
+    }
+}
+
+/// Pick the decoder for a stream under the active accelerator policy.
+///
+/// Respects `--accelerator cpu` (and any non-GPU explicit disable) without
+/// probing Direct3D 11, checks whether the adapter offers a matching profile
+/// and pixel format, and only selects `DecoderChoice::Hardware` for codecs
+/// with an implemented hardware decode driver.
 pub fn plan(codec: VideoCodec, bit_depth: BitDepth) -> DecoderPlan {
-    let caps = capabilities();
+    plan_for_policy(codec, bit_depth, &active_accelerator_policy())
+}
+
+/// Pick the decoder for a stream under an explicit accelerator policy string.
+pub fn plan_for_policy(codec: VideoCodec, bit_depth: BitDepth, policy: &str) -> DecoderPlan {
+    let pinned_luid = match evaluate_policy(policy) {
+        VideoDecodePolicy::Disabled(reason) => {
+            return DecoderPlan {
+                choice: DecoderChoice::Software,
+                reason,
+            };
+        }
+        VideoDecodePolicy::Enabled { pinned_gpu_luid } => pinned_gpu_luid,
+    };
+
+    let caps = capabilities_for(pinned_luid.as_deref());
     if !caps.available {
         return DecoderPlan {
             choice: DecoderChoice::Software,
-            reason: caps.reason.clone(),
+            reason: caps.reason,
         };
     }
+
     let offered = caps
         .profiles
         .iter()
@@ -69,15 +320,20 @@ pub fn plan(codec: VideoCodec, bit_depth: BitDepth) -> DecoderPlan {
             ),
         };
     };
-    if !offered.nv12 && !offered.p010 {
+
+    if !is_codec_implemented(codec, bit_depth) {
         return DecoderPlan {
             choice: DecoderChoice::Software,
             reason: format!(
-                "the adapter cannot write {} pictures into a surface",
+                "adapter exposes {} {} bit profile ({}), but the {} hardware decode driver is not yet implemented; using software decoder",
+                codec.label(),
+                bit_depth.bits(),
+                offered.profile.label,
                 codec.label()
             ),
         };
     }
+
     DecoderPlan {
         choice: DecoderChoice::Hardware,
         reason: format!(
@@ -88,16 +344,71 @@ pub fn plan(codec: VideoCodec, bit_depth: BitDepth) -> DecoderPlan {
     }
 }
 
-/// The picture the operating system's decoder is asked to produce.
+/// RAII reservation of decoder surface pool memory in the process R16 ledger.
+struct BudgetReservation {
+    module_name: String,
+    surface_pool_bytes: u64,
+}
+
+impl Drop for BudgetReservation {
+    fn drop(&mut self) {
+        let _ = memory_budget::unload_shared(&self.module_name);
+    }
+}
+
+static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn reserve_surface_budget(
+    request: &DecodeRequest,
+    caps: &d3d11va::Capabilities,
+) -> Result<BudgetReservation, String> {
+    let accel_total = if caps.unified_memory {
+        caps.shared_system_memory.max(caps.dedicated_video_memory)
+    } else {
+        caps.dedicated_video_memory
+    };
+    memory_budget::register_shared_accelerator_capacity(
+        accel_total,
+        accel_total,
+        caps.unified_memory,
+    );
+
+    let pool_bytes = request.surface_pool_bytes();
+    let host_frame_bytes = request.single_surface_bytes();
+    let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    let module_name = format!("hw_video_decode:{}:{seq}", request.codec.label());
+    match memory_budget::load_shared(&module_name, host_frame_bytes, pool_bytes) {
+        Ok(_) => Ok(BudgetReservation {
+            module_name,
+            surface_pool_bytes: pool_bytes,
+        }),
+        Err(failure) => {
+            let mode = memory_budget::shared_policy().mode.label();
+            let requested = failure
+                .system_bytes
+                .saturating_add(failure.accelerator_bytes);
+            Err(format!(
+                "hardware video decoder surface pool ({requested} bytes) exceeds {mode} memory budget (ceiling {} bytes)",
+                failure.ceiling
+            ))
+        }
+    }
+}
+
+/// A reference picture retained in the hardware decoder's DPB.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Reference {
     /// The frame number of the picture.
     frame_num: i32,
-    /// The long term index of the picture, when it has one.
+    /// The long-term frame index when marked as long-term reference.
     long_term_idx: Option<u32>,
     /// The picture order count of the picture.
     poc: i32,
-    /// The surface the picture lives on.
+    /// Top field order count.
+    top_poc: i32,
+    /// Bottom field order count.
+    bottom_poc: i32,
+    /// The texture array slice index holding this reference picture.
     surface: u8,
 }
 
@@ -110,45 +421,35 @@ struct PictureOrder {
     frame_num_offset: i32,
 }
 
-/// One slice of the stream with the parameter sets it belongs to.
+/// One parsed slice of an access unit with its parameter sets.
 struct Slice {
-    /// The header of the slice.
     sh: SliceHeader,
-    /// The sequence parameter set of the picture.
     sps: SpsData,
-    /// The picture parameter set of the slice.
     pps: PpsData,
-}
-
-/// The picture an access unit holds.
-struct Picture {
-    /// The header of the first slice of the picture.
-    sh: SliceHeader,
-    /// The sequence parameter set of the picture.
-    sps: SpsData,
-    /// The picture order count of the picture.
-    poc: i32,
-    /// The surface the picture is written into.
-    surface: u8,
 }
 
 /// The hardware decoder for H.264 streams.
 ///
-/// The decoder keeps the reference pictures of the stream the way the
-/// product's own decoder does, so both decoders see the same stream in the
-/// same order.
+/// The decoder tracks DPB references and picture order counts in lockstep with
+/// the product's own software H.264 decoder, reserves surface pool memory under
+/// the active R16 budget, honors `--accelerator cpu`, handles mid-stream SPS
+/// reconfiguration, and mutates decoder state only after a frame decode succeeds.
 pub struct HardwareH264 {
     decoder: Option<d3d11va::Decoder>,
+    budget: Option<BudgetReservation>,
     surfaces: u32,
+    next_surface_hint: u32,
     nal_length_size: usize,
     sps_list: Vec<Option<SpsData>>,
     pps_list: Vec<Option<PpsData>>,
     active_sps_id: usize,
     dpb: Vec<Reference>,
-    next_pic_id: i32,
+    feedback_number: u32,
     order: PictureOrder,
     width: usize,
     height: usize,
+    frames_decoded: u64,
+    bytes_read_back: u64,
 }
 
 impl HardwareH264 {
@@ -156,24 +457,24 @@ impl HardwareH264 {
     pub fn new() -> Self {
         HardwareH264 {
             decoder: None,
+            budget: None,
             surfaces: 0,
+            next_surface_hint: 0,
             nal_length_size: 4,
             sps_list: vec![None; 32],
             pps_list: vec![None; 256],
             active_sps_id: 0,
             dpb: Vec::new(),
-            next_pic_id: 1,
+            feedback_number: 0,
             order: PictureOrder::default(),
             width: 0,
             height: 0,
+            frames_decoded: 0,
+            bytes_read_back: 0,
         }
     }
 
-    /// Start a hardware decoder and read the parameter sets of a stream.
-    ///
-    /// The parameter sets of the stream carry the size of the pictures and
-    /// the number of references, which the decoder needs before it can open
-    /// a session.
+    /// Start a hardware decoder and read the parameter sets from an `avcC` record.
     pub fn from_avcc(avcc: &[u8]) -> Result<Self, String> {
         let mut decoder = HardwareH264::new();
         if avcc.len() < 7 {
@@ -214,27 +515,49 @@ impl HardwareH264 {
         Ok(decoder)
     }
 
-    /// Whether a decoder session is open.
+    /// Whether a hardware decoder session is currently open.
     pub fn is_open(&self) -> bool {
         self.decoder.is_some()
     }
 
-    /// The width of the pictures the decoder produces.
+    /// The visible width of the pictures the decoder produces.
     pub fn width(&self) -> usize {
         self.width
     }
 
-    /// The height of the pictures the decoder produces.
+    /// The visible height of the pictures the decoder produces.
     pub fn height(&self) -> usize {
         self.height
     }
 
-    /// Decode one access unit with the operating system's decoder.
-    ///
-    /// The first access unit of a stream carries the parameter sets, so the
-    /// session is opened once they are known. A stream the hardware decoder
-    /// cannot take is reported with the reason, and the caller falls back to
-    /// the product's own decoder.
+    /// Adapter name reported by the currently open hardware session.
+    pub fn adapter(&self) -> &str {
+        self.decoder.as_ref().map_or("", |dec| dec.adapter())
+    }
+
+    /// Whether the currently open hardware session uses unified memory.
+    pub fn unified_memory(&self) -> bool {
+        self.decoder
+            .as_ref()
+            .is_some_and(|dec| dec.unified_memory())
+    }
+
+    /// Total frames successfully decoded by this hardware session.
+    pub fn frames_decoded(&self) -> u64 {
+        self.frames_decoded
+    }
+
+    /// Total planar bytes read back by this hardware session.
+    pub fn bytes_read_back(&self) -> u64 {
+        self.bytes_read_back
+    }
+
+    /// Surface pool + staging memory footprint currently reserved by this session.
+    pub fn surface_pool_bytes(&self) -> u64 {
+        self.budget.as_ref().map_or(0, |b| b.surface_pool_bytes)
+    }
+
+    /// Decode one access unit with the operating system's hardware decoder.
     pub fn decode_avcc_sample(
         &mut self,
         sample: &[u8],
@@ -243,7 +566,7 @@ impl HardwareH264 {
         if nals.is_empty() {
             return Err("the access unit holds no data".into());
         }
-        let mut slices = Vec::new();
+        let mut slice_nals = Vec::new();
         for &nal in &nals {
             if nal.is_empty() {
                 continue;
@@ -251,59 +574,70 @@ impl HardwareH264 {
             match nal[0] & 0x1F {
                 7 => self.ingest_sps(nal)?,
                 8 => self.ingest_pps(nal)?,
-                1 | 5 => slices.push(nal),
+                1 | 5 => slice_nals.push(nal),
                 _ => {}
             }
         }
-        if slices.is_empty() {
+        if slice_nals.is_empty() {
             return Ok(None);
         }
-        self.open_session()?;
-        let mut bitstream = Vec::new();
-        let mut slice_places: Vec<(u32, u32)> = Vec::new();
-        let mut parameters = Vec::new();
-        let mut surface = 0u32;
-        let mut picture: Option<Picture> = None;
-        for &nal in &slices {
+
+        // Parse every slice header up front so IntraPicFlag reflects all slices
+        // and no state mutates if any slice is malformed or unsupported.
+        let mut parsed_slices = Vec::with_capacity(slice_nals.len());
+        for (idx, &nal) in slice_nals.iter().enumerate() {
             let slice = self.slice_of(nal)?;
-            if slice.sh.first_mb == 0 {
-                if picture.is_some() {
-                    return Err("the access unit holds more than one picture".into());
+            if idx == 0 {
+                if slice.sh.first_mb != 0 {
+                    return Err("the access unit starts with a slice that is not a picture".into());
                 }
-                let (poc, top_poc, bottom_poc) = compute_poc(&mut self.order, &slice.sh, &slice.sps);
-                let place = self.next_surface();
-                parameters = picture_parameters(
-                    &slice.sh,
-                    &slice.sps,
-                    &slice.pps,
-                    top_poc,
-                    bottom_poc,
-                    place,
-                    &self.dpb,
-                );
-                surface = u32::from(place);
-                picture = Some(Picture {
-                    sh: slice.sh,
-                    sps: slice.sps,
-                    poc,
-                    surface: place,
-                });
-            } else if picture.is_none() {
-                return Err("the access unit starts with a slice that is not a picture".into());
+            } else if slice.sh.first_mb == 0 {
+                return Err("the access unit holds more than one picture".into());
             }
+            parsed_slices.push(slice);
+        }
+
+        let first = &parsed_slices[0];
+        let all_slices_intra = parsed_slices
+            .iter()
+            .all(|s| matches!(s.sh.slice_type % 5, 2 | 4));
+        let first_sps = first.sps.clone();
+        let first_pps = first.pps.clone();
+        let first_sh = first.sh.clone();
+
+        // Open or reconfigure session to match this picture's active SPS.
+        self.open_session_for(&first_sps)?;
+
+        // Compute POC and target surface without mutating state until decode succeeds.
+        let mut next_order = self.order;
+        let (poc, top_poc, bottom_poc) = compute_poc(&mut next_order, &first_sh, &first_sps);
+        let active_dpb: &[Reference] = if first_sh.is_idr { &[] } else { &self.dpb };
+        let place = self.next_surface(active_dpb)?;
+        let next_feedback = self.feedback_number.wrapping_add(1).max(1);
+
+        let parameters = picture_parameters(
+            &first_sh,
+            &first_sps,
+            &first_pps,
+            top_poc,
+            bottom_poc,
+            place,
+            active_dpb,
+            all_slices_intra,
+            next_feedback,
+        );
+        let qmatrix = qmatrix_buffer(&first_pps);
+
+        let mut bitstream = Vec::new();
+        let mut slice_places: Vec<(u32, u32)> = Vec::with_capacity(slice_nals.len());
+        for &nal in &slice_nals {
             let start = bitstream.len() as u32;
             bitstream.extend_from_slice(&[0, 0, 1]);
             bitstream.extend_from_slice(nal);
             slice_places.push((start, bitstream.len() as u32 - start));
         }
-        if parameters.is_empty() {
-            return Ok(None);
-        }
-        if let Some(picture) = picture {
-            self.store_in_dpb(&picture.sh, &picture.sps, picture.poc, picture.surface);
-        }
-        // The driver reads whole blocks, so the compressed data is padded to
-        // a block boundary the way the interface expects.
+
+        // Pad compressed bitstream to a 128-byte boundary as required by DXVA.
         let padding = (128 - bitstream.len() % 128) % 128;
         if padding > 0 {
             bitstream.extend(std::iter::repeat(0u8).take(padding));
@@ -311,31 +645,36 @@ impl HardwareH264 {
                 last.1 += padding as u32;
             }
         }
-        let mut slice_control = Vec::with_capacity(slice_places.len() * 12);
-        for (location, length) in &slice_places {
-            slice_control.extend_from_slice(&slice_control_entry(*location, *length));
+
+        let mut slice_control = Vec::with_capacity(slice_places.len() * 10);
+        for &(location, length) in &slice_places {
+            slice_control.extend_from_slice(&slice_control_entry(location, length));
         }
+
+        let total_mbs = (first_sps.mb_w * first_sps.frame_mb_h) as u32;
         let Some(decoder) = self.decoder.as_mut() else {
             return Err("the hardware decoder is not open".into());
         };
         let buffers = [
-            DecoderBuffer {
-                kind: BufferKind::PictureParameters,
-                payload: &parameters,
-            },
-            DecoderBuffer {
-                kind: BufferKind::Bitstream,
-                payload: &bitstream,
-            },
-            DecoderBuffer {
-                kind: BufferKind::SliceControl,
-                payload: &slice_control,
-            },
+            DecoderBuffer::new(BufferKind::PictureParameters, &parameters),
+            DecoderBuffer::new(BufferKind::InverseQuantizationMatrix, &qmatrix),
+            DecoderBuffer::with_mbs(BufferKind::Bitstream, &bitstream, total_mbs),
+            DecoderBuffer::with_mbs(BufferKind::SliceControl, &slice_control, total_mbs),
         ];
-        let frame = decoder.decode(surface, &buffers)?;
+        let frame = decoder.decode(u32::from(place), &buffers)?;
         let picture = to_yuv_frame(&frame)?;
-        self.width = frame.width as usize;
-        self.height = frame.height as usize;
+
+        // Commit state strictly after hardware decode and planar conversion succeed.
+        self.order = next_order;
+        self.feedback_number = next_feedback;
+        if self.surfaces > 0 {
+            self.next_surface_hint = (u32::from(place) + 1) % self.surfaces;
+        }
+        self.store_in_dpb(&first_sh, &first_sps, poc, top_poc, bottom_poc, place);
+        self.width = picture.width;
+        self.height = picture.height;
+        self.frames_decoded = self.frames_decoded.saturating_add(1);
+        self.bytes_read_back = self.bytes_read_back.saturating_add(frame.byte_len() as u64);
         Ok(Some(picture))
     }
 
@@ -360,20 +699,34 @@ impl HardwareH264 {
         Ok(())
     }
 
-    /// Open the decoder session once the stream size is known.
-    fn open_session(&mut self) -> Result<(), String> {
-        if self.decoder.is_some() {
-            return Ok(());
-        }
-        let sps = self
-            .sps_list
-            .get(self.active_sps_id)
-            .and_then(|sps| sps.as_ref())
-            .ok_or("the stream has no sequence parameter set")?;
-        if sps.frame_mbs_only == false {
+    /// Open or reconfigure the decoder session to match `sps`.
+    fn open_session_for(&mut self, sps: &SpsData) -> Result<(), String> {
+        if !sps.frame_mbs_only {
             return Err("the hardware decoder does not take field pictures".into());
         }
-        let surfaces = sps.max_num_ref_frames.clamp(1, 14) as u32 + 2;
+        if sps.chroma_format_idc != 1 {
+            return Err(format!(
+                "the hardware decoder requires 4:2:0 chroma (got chroma_format_idc={})",
+                sps.chroma_format_idc
+            ));
+        }
+        if sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8 {
+            return Err(format!(
+                "the hardware decoder requires 8-bit H.264 samples (got {}/{})",
+                sps.bit_depth_luma, sps.bit_depth_chroma
+            ));
+        }
+
+        // Honor active accelerator policy (`--accelerator cpu`, `JOB_DEVICE`, etc.).
+        let policy = active_accelerator_policy();
+        let dec_plan = plan_for_policy(VideoCodec::H264, BitDepth::Eight, &policy);
+        if dec_plan.choice != DecoderChoice::Hardware {
+            return Err(dec_plan.reason);
+        }
+
+        // Allocate enough surfaces for up to 16 active references plus current
+        // picture and one safety slot (`clamp(1, 16) + 2 = up to 18`).
+        let needed_surfaces = (sps.max_num_ref_frames.clamp(1, 16) as u32 + 2).min(32);
         let coded_width = (sps.mb_w * 16) as u32;
         let coded_height = (sps.frame_mb_h * 16) as u32;
         let crop = d3d11va::CropRect {
@@ -382,6 +735,24 @@ impl HardwareH264 {
             width: sps.width as u32,
             height: sps.height as u32,
         };
+
+        if let Some(existing) = &self.decoder {
+            let req = existing.request();
+            if req.coded_width == coded_width
+                && req.coded_height == coded_height
+                && req.crop == crop
+                && self.surfaces >= needed_surfaces
+            {
+                return Ok(());
+            }
+            // Mid-stream SPS geometry/reference change: release old session & budget.
+            self.decoder = None;
+            self.budget = None;
+            self.dpb.clear();
+            self.surfaces = 0;
+            self.next_surface_hint = 0;
+        }
+
         let request = DecodeRequest {
             codec: VideoCodec::H264,
             bit_depth: BitDepth::Eight,
@@ -389,11 +760,27 @@ impl HardwareH264 {
             coded_width,
             coded_height,
             crop,
-            surface_count: surfaces,
+            surface_count: needed_surfaces,
         };
-        let decoder = d3d11va::Decoder::open(&request)?;
-        self.surfaces = surfaces;
+        request.validate()?;
+
+        let pinned_luid = pinned_gpu_luid_for(&policy);
+        let caps = capabilities_for(pinned_luid.as_deref());
+        let mut reservation = reserve_surface_budget(&request, &caps)?;
+
+        let decoder = d3d11va::Decoder::open_on_adapter(&request, pinned_luid.as_deref())?;
+        let actual_surfaces = decoder.surface_count();
+        if actual_surfaces > needed_surfaces {
+            // Re-reserve if the driver raised surface_count to min_render_target_buffers.
+            let actual_req = *decoder.request();
+            drop(reservation);
+            reservation = reserve_surface_budget(&actual_req, &caps)?;
+        }
+
+        self.surfaces = actual_surfaces;
+        self.next_surface_hint = 0;
         self.decoder = Some(decoder);
+        self.budget = Some(reservation);
         Ok(())
     }
 
@@ -427,20 +814,35 @@ impl HardwareH264 {
         Ok(Slice { sh, sps, pps })
     }
 
-    /// The surface the next picture is decoded into.
-    fn next_surface(&self) -> u8 {
+    /// Select a surface index in `0..self.surfaces` that is not currently held
+    /// by any active reference picture in `active_dpb`.
+    fn next_surface(&self, active_dpb: &[Reference]) -> Result<u8, String> {
         if self.surfaces == 0 {
-            return 0;
+            return Err("the hardware decoder has no allocated surfaces".into());
         }
-        (self.next_pic_id as u32 % self.surfaces) as u8
+        let start = self.next_surface_hint % self.surfaces;
+        for offset in 0..self.surfaces {
+            let candidate = ((start + offset) % self.surfaces) as u8;
+            if !active_dpb.iter().any(|pic| pic.surface == candidate) {
+                return Ok(candidate);
+            }
+        }
+        Err("all hardware decoder surfaces are currently held as active references".into())
     }
 
     /// Keep the picture for later reference.
-    fn store_in_dpb(&mut self, sh: &SliceHeader, sps: &SpsData, poc: i32, surface: u8) {
+    fn store_in_dpb(
+        &mut self,
+        sh: &SliceHeader,
+        sps: &SpsData,
+        poc: i32,
+        top_poc: i32,
+        bottom_poc: i32,
+        surface: u8,
+    ) {
         if sh.nal_ref_idc == 0 {
             return;
         }
-        self.next_pic_id = self.next_pic_id.wrapping_add(1).max(1);
         let max_fn = 1i32 << sps.frame_num_bits;
         let pic_num_of = |frame_num: i32| {
             if frame_num > sh.frame_num {
@@ -455,6 +857,8 @@ impl HardwareH264 {
                 frame_num: sh.frame_num,
                 long_term_idx: if sh.long_term_idr { Some(0) } else { None },
                 poc,
+                top_poc,
+                bottom_poc,
                 surface,
             });
             return;
@@ -523,8 +927,16 @@ impl HardwareH264 {
             frame_num: sh.frame_num,
             long_term_idx: current_long_term,
             poc,
+            top_poc,
+            bottom_poc,
             surface,
         });
+    }
+}
+
+impl Default for HardwareH264 {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -633,11 +1045,8 @@ fn compute_poc(order: &mut PictureOrder, sh: &SliceHeader, sps: &SpsData) -> (i3
     (poc, top_poc, bottom_poc)
 }
 
-/// The picture parameters of a picture, in the form the interface expects.
-///
-/// The reference list holds the short term pictures of the stream first, in
-/// the order the driver builds its list from, and the long term pictures
-/// after them.
+/// Build the 1040-byte packed `DXVA_PicParams_H264` structure.
+#[allow(clippy::too_many_arguments)]
 fn picture_parameters(
     sh: &SliceHeader,
     sps: &SpsData,
@@ -646,28 +1055,44 @@ fn picture_parameters(
     bottom_poc: i32,
     surface: u8,
     dpb: &[Reference],
+    all_slices_intra: bool,
+    status_report_feedback_number: u32,
 ) -> Vec<u8> {
     let mut writer = Writer::default();
+    // offset 0: wFrameWidthInMbsMinus1
     writer.u16((sps.mb_w as u16).saturating_sub(1));
+    // offset 2: wFrameHeightInMbsMinus1
     writer.u16((sps.frame_mb_h as u16).saturating_sub(1));
-    writer.u8(surface);
-    writer.u8(sps.max_num_ref_frames.min(255) as u8);
+    // offset 4: CurrPic (Index7Bits: 7, AssociatedFlag = 0 for progressive frame)
+    writer.u8(surface & 0x7f);
+    // offset 5: num_ref_frames
+    writer.u8(sps.max_num_ref_frames.min(16) as u8);
+    // offset 6: wBitFields
     let mut fields = 0u16;
+    fields |= ((sps.chroma_format_idc & 3) as u16) << 4;
     fields |= u16::from(sh.nal_ref_idc != 0) << 6;
     fields |= u16::from(pps.constrained_intra_pred) << 7;
     fields |= u16::from(pps.weighted_pred) << 8;
     fields |= u16::from(pps.weighted_bipred_idc & 3) << 9;
-    fields |= 1u16 << 11;
+    fields |= 1u16 << 11; // MbsConsecutiveFlag = 1
     fields |= u16::from(sps.frame_mbs_only) << 12;
     fields |= u16::from(pps.transform_8x8_mode) << 13;
-    fields |= 1u16 << 15;
-    fields |= ((sps.chroma_format_idc & 3) as u16) << 4;
+    fields |= u16::from(sps.level_idc >= 31) << 14; // MinLumaBipredSize8x8Flag
+    fields |= u16::from(all_slices_intra) << 15; // IntraPicFlag
     writer.u16(fields);
-    writer.u8(0);
-    writer.u8(0);
-    writer.u16(3);
-    writer.u32(1);
-    let mut short: Vec<&Reference> = dpb.iter().filter(|pic| pic.long_term_idx.is_none()).collect();
+    // offset 8: bit_depth_luma_minus8
+    writer.u8(sps.bit_depth_luma.saturating_sub(8));
+    // offset 9: bit_depth_chroma_minus8
+    writer.u8(sps.bit_depth_chroma.saturating_sub(8));
+    // offset 10: Reserved16Bits
+    writer.u16(0);
+    // offset 12: StatusReportFeedbackNumber (non-zero incrementing per picture)
+    writer.u32(status_report_feedback_number.max(1));
+
+    let mut short: Vec<&Reference> = dpb
+        .iter()
+        .filter(|pic| pic.long_term_idx.is_none())
+        .collect();
     let max_fn = 1i32 << sps.frame_num_bits;
     let pic_num_of = |pic: &Reference| {
         if pic.frame_num > sh.frame_num {
@@ -677,32 +1102,45 @@ fn picture_parameters(
         }
     };
     short.sort_by(|a, b| pic_num_of(b).cmp(&pic_num_of(a)));
-    let mut long: Vec<&Reference> = dpb.iter().filter(|pic| pic.long_term_idx.is_some()).collect();
+    let mut long: Vec<&Reference> = dpb
+        .iter()
+        .filter(|pic| pic.long_term_idx.is_some())
+        .collect();
     long.sort_by_key(|pic| pic.long_term_idx.unwrap_or(0));
+
     let mut used = 0u32;
-    let mut entries = Vec::new();
-    for pic in short.iter().chain(long.iter()) {
+    let mut entries: Vec<&Reference> = Vec::with_capacity(16);
+    for pic in short.into_iter().chain(long.into_iter()) {
         if entries.len() == 16 {
             break;
         }
         used |= 3u32 << (2 * entries.len());
-        entries.push((pic.surface, pic.poc, pic.frame_num));
+        entries.push(pic);
     }
+
+    // offset 16..32: RefFrameList[16]
+    // Bit 7 (AssociatedFlag = 0x80) marks a long-term reference per DXVA spec.
     for index in 0..16 {
         match entries.get(index) {
-            Some((surface, _, _)) => {
-                writer.u8(*surface);
+            Some(pic) => {
+                let mut entry = pic.surface & 0x7f;
+                if pic.long_term_idx.is_some() {
+                    entry |= 0x80;
+                }
+                writer.u8(entry);
             }
             None => writer.u8(0xff),
         }
     }
+    // offset 32..40: CurrFieldOrderCnt[2]
     writer.i32(top_poc);
     writer.i32(bottom_poc);
+    // offset 40..168: FieldOrderCntList[16][2]
     for index in 0..16 {
         match entries.get(index) {
-            Some((_, poc, _)) => {
-                writer.i32(*poc);
-                writer.i32(*poc);
+            Some(pic) => {
+                writer.i32(pic.top_poc);
+                writer.i32(pic.bottom_poc);
             }
             None => {
                 writer.i32(0);
@@ -710,58 +1148,104 @@ fn picture_parameters(
             }
         }
     }
-    writer.i8(pps.pic_init_qp_minus26 as i8);
+    // offset 168: pic_init_qs_minus26
+    writer.i8(pps.pic_init_qs_minus26 as i8);
+    // offset 169: chroma_qp_index_offset
     writer.i8(pps.chroma_qp_offset_u as i8);
+    // offset 170: second_chroma_qp_index_offset
     writer.i8(pps.chroma_qp_offset_v as i8);
+    // offset 171: ContinuationFlag
     writer.u8(1);
+    // offset 172: pic_init_qp_minus26
     writer.i8(pps.pic_init_qp_minus26 as i8);
-    writer.u8(pps.num_ref_l0_default_minus1.min(255) as u8);
-    writer.u8(pps.num_ref_l1_default_minus1.min(255) as u8);
+    // offset 173: num_ref_idx_l0_active_minus1
+    writer.u8(pps.num_ref_l0_default_minus1.min(31) as u8);
+    // offset 174: num_ref_idx_l1_active_minus1
+    writer.u8(pps.num_ref_l1_default_minus1.min(31) as u8);
+    // offset 175: Reserved8BitsA
     writer.u8(0);
+    // offset 176..208: FrameNumList[16]
+    // Carries frame_num for short-term refs and LongTermFrameIdx for long-term refs.
     for index in 0..16 {
         match entries.get(index) {
-            Some((_, _, frame_num)) => writer.u16(*frame_num as u16),
+            Some(pic) => {
+                let value = match pic.long_term_idx {
+                    Some(lt) => lt as u16,
+                    None => pic.frame_num as u16,
+                };
+                writer.u16(value);
+            }
             None => writer.u16(0),
         }
     }
+    // offset 208: UsedForReferenceFlags
     writer.u32(used);
+    // offset 212: NonExistingFrameFlags
     writer.u16(0);
+    // offset 214: frame_num
     writer.u16(sh.frame_num as u16);
-    writer.u8(sps.frame_num_bits.saturating_sub(4).min(255) as u8);
-    writer.u8(sps.poc_type.min(255) as u8);
+    // offset 216: log2_max_frame_num_minus4
+    writer.u8(sps.frame_num_bits.saturating_sub(4).min(12) as u8);
+    // offset 217: pic_order_cnt_type
+    writer.u8(sps.poc_type.min(2) as u8);
+    // offset 218: log2_max_pic_order_cnt_lsb_minus4
     if sps.poc_type == 0 {
-        writer.u8(sps.poc_lsb_bits.saturating_sub(4).min(255) as u8);
+        writer.u8(sps.poc_lsb_bits.saturating_sub(4).min(12) as u8);
     } else {
         writer.u8(0);
     }
+    // offset 219: delta_pic_order_always_zero_flag
     writer.u8(u8::from(sps.delta_pic_order_always_zero));
+    // offset 220: direct_8x8_inference_flag
     writer.u8(u8::from(sps.direct_8x8_inference));
+    // offset 221: entropy_coding_mode_flag
     writer.u8(u8::from(pps.entropy_coding_mode));
+    // offset 222: pic_order_present_flag
+    writer.u8(u8::from(pps.bottom_field_pic_order_present));
+    // offset 223: num_slice_groups_minus1
     writer.u8(0);
+    // offset 224: slice_group_map_type
     writer.u8(0);
-    writer.u8(0);
+    // offset 225: deblocking_filter_control_present_flag
     writer.u8(u8::from(pps.deblock_control_present));
+    // offset 226: redundant_pic_cnt_present_flag
     writer.u8(u8::from(pps.redundant_pic_cnt_present));
+    // offset 227: Reserved8BitsB
     writer.u8(0);
+    // offset 228: slice_group_change_rate_minus1
     writer.u16(0);
+    // offset 230..1040: SliceGroupMap[810]
     writer.bytes(&[0u8; 810]);
     writer.finish()
 }
 
-/// The place of one slice inside the compressed data.
-///
-/// The entries of the slice control are read as a table, so every entry
-/// takes the room the structure takes, padding included.
-fn slice_control_entry(location: u32, length: u32) -> Vec<u8> {
-    let mut writer = Writer::default();
-    writer.u32(location);
-    writer.u32(length);
-    writer.u16(0);
-    writer.u16(0);
-    writer.finish()
+/// Build the 224-byte `DXVA_Qmatrix_H264` inverse quantization matrix buffer
+/// (`bScalingLists4x4[6][16]` followed by `bScalingLists8x8[2][64]` in raster order).
+fn qmatrix_buffer(pps: &PpsData) -> [u8; 224] {
+    let mut out = [0u8; 224];
+    let mut pos = 0usize;
+    for list in &pps.scale4x4 {
+        out[pos..pos + 16].copy_from_slice(list);
+        pos += 16;
+    }
+    for list in &pps.scale8x8 {
+        out[pos..pos + 64].copy_from_slice(list);
+        pos += 64;
+    }
+    out
 }
 
-/// The bytes of a structure, written in the order the interface expects.
+/// Build one 10-byte packed `DXVA_Slice_H264_Short` entry (`#pragma pack(push, 1)`):
+/// `BSNALunitDataLocation: u32`, `SliceBytesInBuffer: u32`, `wBadSliceChopping: u16`.
+fn slice_control_entry(location: u32, length: u32) -> [u8; 10] {
+    let mut entry = [0u8; 10];
+    entry[0..4].copy_from_slice(&location.to_le_bytes());
+    entry[4..8].copy_from_slice(&length.to_le_bytes());
+    entry[8..10].copy_from_slice(&0u16.to_le_bytes());
+    entry
+}
+
+/// Sequential little-endian byte serializer for DXVA structures.
 #[derive(Default)]
 struct Writer {
     bytes: Vec<u8>,
@@ -801,7 +1285,7 @@ impl Writer {
 fn split_sample(sample: &[u8], nal_length_size: usize) -> Vec<&[u8]> {
     let mut nals = Vec::new();
     let mut position = 0usize;
-    let mut framed = nal_length_size >= 1 && nal_length_size <= 4 && !sample.is_empty();
+    let mut framed = (1..=4).contains(&nal_length_size) && !sample.is_empty();
     while framed && position < sample.len() {
         if position + nal_length_size > sample.len() {
             framed = false;
@@ -843,23 +1327,13 @@ fn to_yuv_frame(frame: &PlanarFrame) -> Result<DecodedYuvFrame, String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_plan_names_the_decoder_and_the_reason() {
-        let caps = capabilities();
-        let software = plan(VideoCodec::H264, BitDepth::Eight);
-        if caps.available {
-            assert!(!software.reason.is_empty());
-        } else {
-            assert_eq!(software.choice, DecoderChoice::Software);
-            assert_eq!(software.reason, caps.reason);
-        }
-    }
-
-    #[test]
-    fn a_picture_parameter_block_has_the_size_the_interface_expects() {
-        let sps = SpsData {
+    fn sample_sps() -> SpsData {
+        SpsData {
             sps_id: 0,
+            level_idc: 41,
             chroma_format_idc: 1,
+            bit_depth_luma: 8,
+            bit_depth_chroma: 8,
             frame_num_bits: 4,
             poc_type: 0,
             poc_lsb_bits: 4,
@@ -884,34 +1358,41 @@ mod tests {
             cpb_removal_delay_bits: 0,
             dpb_output_delay_bits: 0,
             pic_struct_present: false,
-        };
-        let pps = PpsData {
+        }
+    }
+
+    fn sample_pps() -> PpsData {
+        PpsData {
             pps_id: 0,
             sps_id: 0,
-            entropy_coding_mode: false,
-            bottom_field_pic_order_present: false,
-            num_ref_l0_default_minus1: 0,
+            entropy_coding_mode: true,
+            bottom_field_pic_order_present: true,
+            num_ref_l0_default_minus1: 1,
             num_ref_l1_default_minus1: 0,
             weighted_pred: false,
             weighted_bipred_idc: 0,
-            pic_init_qp_minus26: 0,
-            chroma_qp_offset_u: 0,
-            chroma_qp_offset_v: 0,
+            pic_init_qp_minus26: -2,
+            pic_init_qs_minus26: 4,
+            chroma_qp_offset_u: 1,
+            chroma_qp_offset_v: -1,
             deblock_control_present: true,
             constrained_intra_pred: false,
             redundant_pic_cnt_present: false,
-            transform_8x8_mode: false,
+            transform_8x8_mode: true,
             scale4x4: [[16u8; 16]; 6],
-            scale8x8: [[16u8; 64]; 2],
-        };
-        let sh = SliceHeader {
+            scale8x8: [[24u8; 64]; 2],
+        }
+    }
+
+    fn sample_slice(slice_type: u32, is_idr: bool) -> SliceHeader {
+        SliceHeader {
             first_mb: 0,
-            slice_type: 0,
+            slice_type,
             pps_id: 0,
             frame_num: 3,
             field_pic: false,
             bottom_field: false,
-            is_idr: true,
+            is_idr,
             nal_ref_idc: 3,
             poc_lsb: 0,
             delta_poc_bottom: 0,
@@ -933,31 +1414,148 @@ mod tests {
             deblock_idc: 0,
             alpha_off: 0,
             beta_off: 0,
-        };
-        let dpb = vec![Reference {
-            frame_num: 2,
-            long_term_idx: None,
-            poc: 8,
-            surface: 3,
-        }];
-        let parameters = picture_parameters(&sh, &sps, &pps, 8, 8, 1, &dpb);
-        // The picture parameters hold the frame size, the current picture,
-        // sixteen reference entries, their picture order counts, the frame
-        // numbers and the slice group map.
-        assert_eq!(parameters.len(), 1040);
-        assert_eq!(&parameters[0..2], &2u16.to_le_bytes());
-        assert_eq!(&parameters[2..4], &2u16.to_le_bytes());
-        assert_eq!(parameters[4], 1);
-        assert_eq!(parameters[16], 3);
-        assert_eq!(parameters[17], 0xff);
-        assert_eq!(parameters[32], 8);
+        }
     }
 
     #[test]
-    fn a_slice_control_entry_holds_the_place_and_the_length() {
+    fn a_plan_names_the_decoder_and_honors_cpu_disable_and_truthful_codecs() {
+        let cpu_plan = plan_for_policy(VideoCodec::H264, BitDepth::Eight, "cpu");
+        assert_eq!(cpu_plan.choice, DecoderChoice::Software);
+        assert_eq!(cpu_plan.reason, "CPU requested");
+
+        // HEVC and AV1 must truthfully report software until their hardware
+        // bitstream-to-DXVA drivers are implemented (R5 / R20).
+        let hevc_plan = plan_for_policy(VideoCodec::Hevc, BitDepth::Eight, "auto");
+        assert_eq!(hevc_plan.choice, DecoderChoice::Software);
+        assert!(!hevc_plan.reason.is_empty());
+
+        let av1_plan = plan_for_policy(VideoCodec::Av1, BitDepth::Eight, "auto");
+        assert_eq!(av1_plan.choice, DecoderChoice::Software);
+        assert!(!av1_plan.reason.is_empty());
+
+        let caps = capabilities();
+        let h264_plan = plan_for_policy(VideoCodec::H264, BitDepth::Eight, "auto");
+        if caps.available && caps.profiles.iter().any(|p| p.carries(VideoCodec::H264, BitDepth::Eight)) {
+            assert_eq!(h264_plan.choice, DecoderChoice::Hardware);
+        } else {
+            assert_eq!(h264_plan.choice, DecoderChoice::Software);
+        }
+    }
+
+    #[test]
+    fn a_picture_parameter_block_matches_dxva_h264_spec() {
+        let sps = sample_sps();
+        let pps = sample_pps();
+        let p_slice = sample_slice(0, false); // P-slice => IntraPicFlag = 0
+        let i_slice = sample_slice(2, true); // I-slice => IntraPicFlag = 1
+
+        let dpb = vec![
+            Reference {
+                frame_num: 2,
+                long_term_idx: None,
+                poc: 8,
+                top_poc: 8,
+                bottom_poc: 9,
+                surface: 3,
+            },
+            Reference {
+                frame_num: 1,
+                long_term_idx: Some(5),
+                poc: 4,
+                top_poc: 4,
+                bottom_poc: 5,
+                surface: 6,
+            },
+        ];
+
+        let p_params = picture_parameters(&p_slice, &sps, &pps, 10, 11, 1, &dpb, false, 7);
+        assert_eq!(p_params.len(), 1040);
+        assert_eq!(&p_params[0..2], &2u16.to_le_bytes());
+        assert_eq!(&p_params[2..4], &2u16.to_le_bytes());
+        assert_eq!(p_params[4], 1);
+        let p_fields = u16::from_le_bytes([p_params[6], p_params[7]]);
+        // IntraPicFlag (bit 15) must be 0 on P-slices; MinLumaBipredSize8x8Flag (bit 14) = 1 for level 41.
+        assert_eq!(p_fields & (1 << 15), 0);
+        assert_ne!(p_fields & (1 << 14), 0);
+        // Reserved16Bits = 0; StatusReportFeedbackNumber = 7.
+        assert_eq!(&p_params[10..12], &0u16.to_le_bytes());
+        assert_eq!(&p_params[12..16], &7u32.to_le_bytes());
+        // Short-term ref has AssociatedFlag = 0; long-term ref has AssociatedFlag = 0x80.
+        assert_eq!(p_params[16], 3);
+        assert_eq!(p_params[17], 6 | 0x80);
+        assert_eq!(p_params[18], 0xff);
+        // CurrFieldOrderCnt and FieldOrderCntList preserve distinct top/bottom POC.
+        assert_eq!(&p_params[32..36], &10i32.to_le_bytes());
+        assert_eq!(&p_params[36..40], &11i32.to_le_bytes());
+        assert_eq!(&p_params[40..44], &8i32.to_le_bytes());
+        assert_eq!(&p_params[44..48], &9i32.to_le_bytes());
+        assert_eq!(&p_params[48..52], &4i32.to_le_bytes());
+        assert_eq!(&p_params[52..56], &5i32.to_le_bytes());
+        // pic_init_qs_minus26 (168) != pic_init_qp_minus26 (172).
+        assert_eq!(p_params[168] as i8, 4);
+        assert_eq!(p_params[172] as i8, -2);
+        // FrameNumList: short-term uses frame_num (2); long-term uses long_term_idx (5).
+        assert_eq!(&p_params[176..178], &2u16.to_le_bytes());
+        assert_eq!(&p_params[178..180], &5u16.to_le_bytes());
+        // pic_order_present_flag (byte 222) honors pps.bottom_field_pic_order_present.
+        assert_eq!(p_params[222], 1);
+
+        let i_params = picture_parameters(&i_slice, &sps, &pps, 0, 0, 0, &[], true, 1);
+        let i_fields = u16::from_le_bytes([i_params[6], i_params[7]]);
+        assert_ne!(i_fields & (1 << 15), 0);
+        assert_eq!(i_params[16], 0xff);
+    }
+
+    #[test]
+    fn a_slice_control_entry_is_exact_ten_byte_dxva_short_layout() {
         let entry = slice_control_entry(16, 512);
-        assert_eq!(entry.len(), 12);
+        assert_eq!(entry.len(), 10);
         assert_eq!(&entry[0..4], &16u32.to_le_bytes());
         assert_eq!(&entry[4..8], &512u32.to_le_bytes());
+        assert_eq!(&entry[8..10], &0u16.to_le_bytes());
+    }
+
+    #[test]
+    fn qmatrix_buffer_is_exact_224_bytes_in_raster_order() {
+        let pps = sample_pps();
+        let qm = qmatrix_buffer(&pps);
+        assert_eq!(qm.len(), 224);
+        assert!(qm[..96].iter().all(|&b| b == 16));
+        assert!(qm[96..].iter().all(|&b| b == 24));
+    }
+
+    #[test]
+    fn next_surface_never_aliases_active_dpb_or_long_term_references() {
+        let mut dec = HardwareH264::new();
+        dec.surfaces = 18;
+        // Hold 16 active references (including long-term ref on surface 0).
+        for idx in 0..16u8 {
+            dec.dpb.push(Reference {
+                frame_num: i32::from(idx),
+                long_term_idx: if idx == 0 { Some(0) } else { None },
+                poc: i32::from(idx) * 2,
+                top_poc: i32::from(idx) * 2,
+                bottom_poc: i32::from(idx) * 2,
+                surface: idx,
+            });
+        }
+        // Even with hint pointing at surface 0 (held long-term ref), must pick a free slot >= 16.
+        dec.next_surface_hint = 0;
+        let chosen = dec.next_surface(&dec.dpb).expect("free surface");
+        assert!(chosen == 16 || chosen == 17, "aliased active ref surface {chosen}");
+        assert!(!dec.dpb.iter().any(|r| r.surface == chosen));
+
+        // Fill all 18 surfaces -> must return Err instead of overwriting an active ref.
+        for idx in 16..18u8 {
+            dec.dpb.push(Reference {
+                frame_num: i32::from(idx),
+                long_term_idx: None,
+                poc: i32::from(idx) * 2,
+                top_poc: i32::from(idx) * 2,
+                bottom_poc: i32::from(idx) * 2,
+                surface: idx,
+            });
+        }
+        assert!(dec.next_surface(&dec.dpb).is_err());
     }
 }

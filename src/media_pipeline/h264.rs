@@ -7258,7 +7258,10 @@ fn read_scaling_list<const N: usize>(
 #[derive(Debug, Clone)]
 pub(crate) struct SpsData {
     pub(crate) sps_id: usize,
+    pub(crate) level_idc: u8,
     pub(crate) chroma_format_idc: u32,
+    pub(crate) bit_depth_luma: u8,
+    pub(crate) bit_depth_chroma: u8,
     pub(crate) frame_num_bits: u32,
     pub(crate) poc_type: u32,
     pub(crate) poc_lsb_bits: u32,
@@ -7296,6 +7299,7 @@ pub(crate) struct PpsData {
     pub(crate) weighted_pred: bool,
     pub(crate) weighted_bipred_idc: u8,
     pub(crate) pic_init_qp_minus26: i32,
+    pub(crate) pic_init_qs_minus26: i32,
     pub(crate) chroma_qp_offset_u: i32,
     pub(crate) chroma_qp_offset_v: i32,
     pub(crate) deblock_control_present: bool,
@@ -7310,12 +7314,14 @@ pub(crate) fn parse_sps_rbsp(rbsp: &[u8]) -> Result<SpsData, String> {
     let mut br = BitReader::new(rbsp);
     let profile = br.read_bits(8)?;
     let _constraint = br.read_bits(8)?;
-    let _level = br.read_bits(8)?;
+    let level_idc = br.read_bits(8)? as u8;
     let sps_id = br.read_ue()? as usize;
     if sps_id >= 32 {
         return Err("invalid H.264 sps_id".into());
     }
     let mut chroma_format_idc = 1u32;
+    let mut bit_depth_luma = 8u8;
+    let mut bit_depth_chroma = 8u8;
     let mut seq_scaling_present = false;
     let mut scale4x4_zz = [[16u8; 16]; 6];
     let mut scale8x8_zz = [[16u8; 64]; 2];
@@ -7332,13 +7338,15 @@ pub(crate) fn parse_sps_rbsp(rbsp: &[u8]) -> Result<SpsData, String> {
                 "unsupported H.264 chroma_format_idc {chroma_format_idc} (only 4:2:0 / 4:0:0 supported)"
             ));
         }
-        let bit_depth_luma = br.read_ue()? + 8;
-        let bit_depth_chroma = br.read_ue()? + 8;
-        if bit_depth_luma != 8 || bit_depth_chroma != 8 {
+        let luma_bits = br.read_ue()? + 8;
+        let chroma_bits = br.read_ue()? + 8;
+        if luma_bits != 8 || chroma_bits != 8 {
             return Err(format!(
-                "unsupported H.264 bit depth {bit_depth_luma}/{bit_depth_chroma} (only 8-bit supported)"
+                "unsupported H.264 bit depth {luma_bits}/{chroma_bits} (only 8-bit supported)"
             ));
         }
+        bit_depth_luma = luma_bits as u8;
+        bit_depth_chroma = chroma_bits as u8;
         let _qpprime_bypass = br.read_bit()?;
         seq_scaling_present = br.read_bit()? != 0;
         if seq_scaling_present {
@@ -7460,7 +7468,10 @@ pub(crate) fn parse_sps_rbsp(rbsp: &[u8]) -> Result<SpsData, String> {
     ];
     Ok(SpsData {
         sps_id,
+        level_idc,
         chroma_format_idc,
+        bit_depth_luma,
+        bit_depth_chroma,
         frame_num_bits,
         poc_type,
         poc_lsb_bits,
@@ -7619,7 +7630,7 @@ pub(crate) fn parse_pps_rbsp(rbsp: &[u8], sps_list: &[Option<SpsData>]) -> Resul
     let weighted_pred = br.read_bit()? != 0;
     let weighted_bipred_idc = br.read_bits(2)? as u8;
     let pic_init_qp_minus26 = br.read_se()?;
-    let _pic_init_qs_minus26 = br.read_se()?;
+    let pic_init_qs_minus26 = br.read_se()?;
     let chroma_qp_offset_u = br.read_se()?.clamp(-12, 12);
     let deblock_control_present = br.read_bit()? != 0;
     let constrained_intra_pred = br.read_bit()? != 0;
@@ -7707,6 +7718,7 @@ pub(crate) fn parse_pps_rbsp(rbsp: &[u8], sps_list: &[Option<SpsData>]) -> Resul
         weighted_pred,
         weighted_bipred_idc,
         pic_init_qp_minus26,
+        pic_init_qs_minus26,
         chroma_qp_offset_u,
         chroma_qp_offset_v,
         deblock_control_present,

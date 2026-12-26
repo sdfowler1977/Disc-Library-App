@@ -169,6 +169,16 @@ pub fn stream_ordered_avc_frames_from(
     file: &mut std::fs::File,
     video: &mp4::Mp4Track,
     start: usize,
+    on_frame: impl FnMut(usize, super::h264::DecodedYuvFrame) -> R<bool>,
+) -> R<()> {
+    stream_ordered_avc_frames_from_software(file, video, start, on_frame)
+}
+
+/// Pure-Rust software H.264 baseline path for streaming ordered AVC frames.
+pub fn stream_ordered_avc_frames_from_software(
+    file: &mut std::fs::File,
+    video: &mp4::Mp4Track,
+    start: usize,
     mut on_frame: impl FnMut(usize, super::h264::DecodedYuvFrame) -> R<bool>,
 ) -> R<()> {
     if !matches!(video.codec.as_str(), "avc1" | "avc3") {
@@ -252,6 +262,11 @@ pub fn stream_ordered_avc_frames_from(
 }
 
 pub fn decode_video(path: &Path) -> R<VideoTrack> {
+    decode_video_software(path)
+}
+
+/// Pure-Rust CPU software baseline decode of an MP4 video track.
+pub fn decode_video_software(path: &Path) -> R<VideoTrack> {
     let tracks = mp4::read_tracks(path)?;
     let video = tracks
         .iter()
@@ -259,7 +274,7 @@ pub fn decode_video(path: &Path) -> R<VideoTrack> {
         .ok_or("The file has no picture track")?;
     let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
     let mut frames = Vec::with_capacity(video.sizes.len());
-    stream_ordered_avc_frames(&mut file, video, |_, frame| {
+    stream_ordered_avc_frames_from_software(&mut file, video, 0, |_, frame| {
         frames.push(frame);
         Ok(true)
     })?;
@@ -284,6 +299,15 @@ pub fn count_decoded_frames(path: &Path) -> R<u64> {
 /// during verification, so a long frame-by-frame check shows real movement
 /// instead of staying at zero until it finishes.
 pub fn count_decoded_frames_with_progress(
+    path: &Path,
+    progress: Option<&Path>,
+    duration_us: u64,
+) -> R<u64> {
+    count_decoded_frames_software_with_progress(path, progress, duration_us)
+}
+
+/// Pure-Rust multicore CPU software frame verification and count.
+pub fn count_decoded_frames_software_with_progress(
     path: &Path,
     progress: Option<&Path>,
     duration_us: u64,

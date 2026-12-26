@@ -703,6 +703,27 @@ pub fn touch_shared(name: &str) -> bool {
     ledger.touch(name)
 }
 
+/// Register measured accelerator memory capacity and whether accelerator
+/// memory shares one coherent/unified physical pool with system RAM.
+///
+/// Unified/coherent memory is counted once against the shared pool ceiling
+/// rather than independently as CPU and GPU memory (R16 / R20).
+pub fn register_shared_accelerator_capacity(
+    accelerator_total: u64,
+    accelerator_available: u64,
+    unified: bool,
+) {
+    let fresh = measure();
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    let mut capacity = merged_host_capacity(ledger.capacity(), fresh);
+    capacity.accelerator_total = accelerator_total;
+    capacity.accelerator_available = accelerator_available;
+    capacity.unified = unified;
+    let mut policy = *ledger.policy();
+    policy.capacity = capacity;
+    ledger.policy = policy;
+}
+
 /// Load a module on demand against the running program's budget.
 pub fn load_shared(
     name: &str,
