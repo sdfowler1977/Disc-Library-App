@@ -129,6 +129,7 @@ impl App {
             if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == key) {
                 crate::engine_cli::validate_operation_defaults(key, raw)?;
             }
+            crate::engine_cli::validate_dotted_operation_setting(key, &parsed)?;
             if changing_encode_device
                 && !matches!(raw, "cpu" | "auto")
                 && crate::settings_registry::is_valid_compute_device_id(raw)
@@ -152,6 +153,11 @@ impl App {
             &self.studio_settings,
             encode_device.as_deref(),
         )?;
+        if key == "streaming_outputs" {
+            if let Ok(raw) = self.studio_settings.get_text("streaming_outputs") {
+                let _ = crate::engine_cli::prune_streaming_outputs_secrets_for_text(&raw);
+            }
+        }
         if let Some(device) = encode_device {
             self.edit.device = device.clone();
             self.cfg.device = device;
@@ -1015,6 +1021,8 @@ impl App {
                     }
                     crate::settings_registry::Rule::Positive
                     | crate::settings_registry::Rule::PositiveU32
+                    | crate::settings_registry::Rule::NonNegativeU32
+                    | crate::settings_registry::Rule::Mpeg1Layer3Bitrate
                     | crate::settings_registry::Rule::NonNegative
                     | crate::settings_registry::Rule::AnyInt
                     | crate::settings_registry::Rule::PictureSize
@@ -1022,6 +1030,9 @@ impl App {
                     | crate::settings_registry::Rule::Port
                     | crate::settings_registry::Rule::Fraction
                     | crate::settings_registry::Rule::SoundLevel
+                    | crate::settings_registry::Rule::SilenceThresholdDb
+                    | crate::settings_registry::Rule::BoundedInt { .. }
+                    | crate::settings_registry::Rule::MonitorIndex
                     | crate::settings_registry::Rule::DisplayDpi
                     | crate::settings_registry::Rule::PixelExtent { .. }
                     | crate::settings_registry::Rule::AudioBitrate
@@ -1050,6 +1061,7 @@ impl App {
                         self.btn(c, ctrl_x + 222, ry + 3, 28, 26, &format!("cfg:inc:{}", view.key), "+", 0);
                     }
                     crate::settings_registry::Rule::Text
+                    | crate::settings_registry::Rule::OutputFolder
                     | crate::settings_registry::Rule::Accelerator
                     | crate::settings_registry::Rule::ComputeDevice
                     | crate::settings_registry::Rule::LayoutScalePreference => {
@@ -1385,6 +1397,20 @@ impl App {
             let next_str = match (desc.kind, desc.rule, val) {
                 (
                     crate::settings_registry::ValueType::Int,
+                    _,
+                    crate::settings_registry::SettingValue::Int(n),
+                ) if setting_key == "restore_presets.target_height" => {
+                    let next = if inc {
+                        if n < 16 { 16 } else { (n + 16).min(4320) }
+                    } else if n <= 16 {
+                        0
+                    } else {
+                        n - 16
+                    };
+                    next.to_string()
+                }
+                (
+                    crate::settings_registry::ValueType::Int,
                     crate::settings_registry::Rule::PictureSize | crate::settings_registry::Rule::PictureSizeOrKeep,
                     crate::settings_registry::SettingValue::Int(n),
                 ) => {
@@ -1404,6 +1430,21 @@ impl App {
                 }
                 (
                     crate::settings_registry::ValueType::Int,
+                    crate::settings_registry::Rule::Mpeg1Layer3Bitrate,
+                    crate::settings_registry::SettingValue::Int(n),
+                ) => {
+                    const RATES: [i64; 14] =
+                        [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+                    let pos = RATES.iter().position(|&r| r >= n).unwrap_or(10);
+                    let next_idx = if inc {
+                        (pos + 1).min(RATES.len() - 1)
+                    } else {
+                        pos.saturating_sub(1)
+                    };
+                    RATES[next_idx].to_string()
+                }
+                (
+                    crate::settings_registry::ValueType::Int,
                     rule,
                     crate::settings_registry::SettingValue::Int(n),
                 ) => {
@@ -1413,21 +1454,39 @@ impl App {
                         | crate::settings_registry::Rule::PositiveU32
                         | crate::settings_registry::Rule::Port => 1,
                         crate::settings_registry::Rule::AudioBitrate => 16,
-                        crate::settings_registry::Rule::NonNegative => 0,
+                        crate::settings_registry::Rule::NonNegative
+                        | crate::settings_registry::Rule::NonNegativeU32
+                        | crate::settings_registry::Rule::MonitorIndex => 0,
+                        crate::settings_registry::Rule::BoundedInt { min, .. } => min,
                         _ => i64::MIN / 2,
                     };
-                    let next = if inc {
+                    let mut next = if inc {
                         let next = n.saturating_add(step);
-                        if rule == crate::settings_registry::Rule::PositiveU32 {
+                        if matches!(
+                            rule,
+                            crate::settings_registry::Rule::PositiveU32
+                                | crate::settings_registry::Rule::NonNegativeU32
+                        ) {
                             next.min(i64::from(u32::MAX))
                         } else if rule == crate::settings_registry::Rule::AudioBitrate {
                             next.min(2304)
+                        } else if let crate::settings_registry::Rule::BoundedInt { max, .. } = rule
+                        {
+                            next.min(max)
+                        } else if rule == crate::settings_registry::Rule::MonitorIndex {
+                            next.min(
+                                disc_library::projector_limits::live_display_count()
+                                    .saturating_sub(1) as i64,
+                            )
                         } else {
                             next
                         }
                     } else {
                         (n - step).max(floor)
                     };
+                    if setting_key == "audio_track_splitter.padding_ms" {
+                        next = next.clamp(0, 10_000);
+                    }
                     next.to_string()
                 }
                 (
@@ -1435,14 +1494,20 @@ impl App {
                     rule,
                     crate::settings_registry::SettingValue::Float(f),
                 ) => {
-                    let step = match rule {
-                        crate::settings_registry::Rule::Fraction => 0.05,
-                        crate::settings_registry::Rule::DisplayDpi => 24.0,
-                        _ => 1.0,
+                    let step = if setting_key == "audio_track_splitter.min_silence_seconds" {
+                        if f < 2.0 { 0.1 } else { 0.5 }
+                    } else {
+                        match rule {
+                            crate::settings_registry::Rule::Fraction => 0.05,
+                            crate::settings_registry::Rule::DisplayDpi => 24.0,
+                            _ => 1.0,
+                        }
                     };
                     let mut next = if inc { f + step } else { f - step };
                     if rule == crate::settings_registry::Rule::SoundLevel {
                         next = next.clamp(-70.0, 0.0);
+                    } else if rule == crate::settings_registry::Rule::SilenceThresholdDb {
+                        next = next.clamp(-120.0, 0.0);
                     } else if rule == crate::settings_registry::Rule::Fraction {
                         next = next.clamp(0.0, 1.0);
                     } else if rule == crate::settings_registry::Rule::DisplayDpi {
@@ -1455,6 +1520,11 @@ impl App {
                         next = next.clamp(0.0, 250.0);
                     } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
                         next = 0.5;
+                    }
+                    if setting_key == "audio_track_splitter.silence_threshold_db" {
+                        next = next.clamp(-120.0, 0.0);
+                    } else if setting_key == "audio_track_splitter.min_silence_seconds" {
+                        next = next.clamp(0.1, 30.0);
                     }
                     format!("{next:.2}")
                 }
