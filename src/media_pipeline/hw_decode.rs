@@ -110,6 +110,28 @@ struct PictureOrder {
     frame_num_offset: i32,
 }
 
+/// One slice of the stream with the parameter sets it belongs to.
+struct Slice {
+    /// The header of the slice.
+    sh: SliceHeader,
+    /// The sequence parameter set of the picture.
+    sps: SpsData,
+    /// The picture parameter set of the slice.
+    pps: PpsData,
+}
+
+/// The picture an access unit holds.
+struct Picture {
+    /// The header of the first slice of the picture.
+    sh: SliceHeader,
+    /// The sequence parameter set of the picture.
+    sps: SpsData,
+    /// The picture order count of the picture.
+    poc: i32,
+    /// The surface the picture is written into.
+    surface: u8,
+}
+
 /// The hardware decoder for H.264 streams.
 ///
 /// The decoder keeps the reference pictures of the stream the way the
@@ -241,11 +263,33 @@ impl HardwareH264 {
         let mut slice_places: Vec<(u32, u32)> = Vec::new();
         let mut parameters = Vec::new();
         let mut surface = 0u32;
+        let mut picture: Option<Picture> = None;
         for &nal in &slices {
-            let (picture, place) = self.describe(nal)?;
-            if parameters.is_empty() {
-                parameters = picture;
+            let slice = self.slice_of(nal)?;
+            if slice.sh.first_mb == 0 {
+                if picture.is_some() {
+                    return Err("the access unit holds more than one picture".into());
+                }
+                let (poc, top_poc, bottom_poc) = compute_poc(&mut self.order, &slice.sh, &slice.sps);
+                let place = self.next_surface();
+                parameters = picture_parameters(
+                    &slice.sh,
+                    &slice.sps,
+                    &slice.pps,
+                    top_poc,
+                    bottom_poc,
+                    place,
+                    &self.dpb,
+                );
                 surface = u32::from(place);
+                picture = Some(Picture {
+                    sh: slice.sh,
+                    sps: slice.sps,
+                    poc,
+                    surface: place,
+                });
+            } else if picture.is_none() {
+                return Err("the access unit starts with a slice that is not a picture".into());
             }
             let start = bitstream.len() as u32;
             bitstream.extend_from_slice(&[0, 0, 1]);
@@ -254,6 +298,9 @@ impl HardwareH264 {
         }
         if parameters.is_empty() {
             return Ok(None);
+        }
+        if let Some(picture) = picture {
+            self.store_in_dpb(&picture.sh, &picture.sps, picture.poc, picture.surface);
         }
         // The driver reads whole blocks, so the compressed data is padded to
         // a block boundary the way the interface expects.
@@ -350,12 +397,8 @@ impl HardwareH264 {
         Ok(())
     }
 
-    /// Describe one slice for the operating system's decoder.
-    ///
-    /// The picture parameters, the compressed data and the slice control are
-    /// built the way the interface expects, and the reference pictures of the
-    /// stream are kept so the next picture can refer to them.
-    fn describe(&mut self, nal: &[u8]) -> Result<(Vec<u8>, u8), String> {
+    /// Read one slice of the stream.
+    fn slice_of(&self, nal: &[u8]) -> Result<Slice, String> {
         let is_idr = (nal[0] & 0x1F) == 5;
         let nal_ref_idc = nal[0] >> 5;
         let rbsp = ebsp_to_rbsp(nal);
@@ -381,19 +424,7 @@ impl HardwareH264 {
             .and_then(|sps| sps.as_ref())
             .ok_or("the stream has no sequence parameter set")?
             .clone();
-        let (poc, top_poc, bottom_poc) = compute_poc(&mut self.order, &sh, &sps);
-        let surface = self.next_surface();
-        let parameters = picture_parameters(
-            &sh,
-            &sps,
-            &pps,
-            top_poc,
-            bottom_poc,
-            surface,
-            &self.dpb,
-        );
-        self.store_in_dpb(&sh, &sps, poc, surface);
-        Ok((parameters, surface))
+        Ok(Slice { sh, sps, pps })
     }
 
     /// The surface the next picture is decoded into.
