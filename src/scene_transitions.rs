@@ -140,6 +140,16 @@ impl PartialEq for Picture {
 }
 
 impl Picture {
+    /// Borrow interleaved RGBA without lowering the compositing precision.
+    pub fn samples(&self) -> std::borrow::Cow<'_, [u16]> {
+        match &self.samples {
+            Samples::Wide(data) => std::borrow::Cow::Borrowed(data),
+            Samples::Packed(data) => {
+                std::borrow::Cow::Owned(data.iter().copied().map(lift8).collect())
+            }
+        }
+    }
+
     /// A picture from its width, its height and its samples in row order.
     /// The sample count must be four times the pixel count.
     pub fn new(width: u32, height: u32, samples: Vec<u16>) -> R<Picture> {

@@ -370,8 +370,8 @@ impl StudioState {
 
     fn replay_policy(&self) -> crate::memory_budget::BudgetPolicy {
         match self.replay_resource_mode {
-            Some(mode) => crate::memory_budget::policy_for(mode),
-            None => crate::memory_budget::shared_policy(),
+            Some(mode) => crate::memory_budget::system_policy_for(mode),
+            None => crate::memory_budget::shared_system_policy(),
         }
     }
 
@@ -413,7 +413,7 @@ impl StudioState {
         let configured_replay_budget_bytes = configured_replay_budget_bytes(&limits)?;
         let mut mode = limits.mode().key().to_owned();
         let budget = crate::memory_budget::capture_ring_budget(
-            &crate::memory_budget::shared_policy(),
+            &crate::memory_budget::shared_system_policy(),
             configured_replay_budget_bytes.0,
         );
         let config = ReplayConfig::new(
@@ -5555,6 +5555,8 @@ impl Desktop {
                     "height": {"type": "integer"},
                     "kernel": {"type": "string"},
                     "tile_width": {"type": "integer"},
+                    "receipt_offset": {"type": "integer"},
+                    "job_id": {"type": "integer"},
                     "tile_height": {"type": "integer"}
                 });
             } else if name == "output_projector" {
@@ -6540,6 +6542,7 @@ impl App for Desktop {
                             | "memory_budget"
                             | "layout_scaling"
                             | "output_projector"
+                            | "photo_slideshow"
                             | "captions"
                             | "restore_presets"
                             | "live_chapter_markers"

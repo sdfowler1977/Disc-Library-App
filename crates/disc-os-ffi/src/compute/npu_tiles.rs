@@ -1,6 +1,6 @@
 //! Tensor packing for the operating-system NPU graph.
 
-use super::{half, interpolation};
+use super::{half, interpolation, ResampleKernel};
 
 fn product(values: &[usize]) -> Result<usize, String> {
     values.iter().try_fold(1usize, |n, &v| {
@@ -49,19 +49,23 @@ fn padded_planar(
     Ok((packed, pw, ph))
 }
 
-fn picture_filters(scale: usize) -> Result<Vec<u16>, String> {
-    let radius = if scale == 1 { 1 } else { 2 };
-    let kernel = radius * 2 + 1;
+fn picture_filters_for(kernel: ResampleKernel, scale: usize) -> Result<Vec<u16>, String> {
+    let radius = if scale == 1 {
+        1
+    } else {
+        interpolation::kernel_radius(kernel)
+    };
+    let ksize = radius * 2 + 1;
     let channels = product(&[scale, scale])?;
     let mut filters = Vec::new();
     filters
-        .try_reserve_exact(product(&[kernel, kernel, channels])?)
+        .try_reserve_exact(product(&[ksize, ksize, channels])?)
         .map_err(|e| e.to_string())?;
     let phases: Vec<_> = (0..scale)
-        .map(|p| interpolation::phase_weights(p as u32, scale as u32))
+        .map(|p| interpolation::kernel_phase_weights(kernel, p as u32, scale as u32))
         .collect();
-    for ky in 0..kernel {
-        for kx in 0..kernel {
+    for ky in 0..ksize {
+        for kx in 0..ksize {
             for py in 0..scale {
                 for px in 0..scale {
                     filters.push(half_finite(phases[py][ky] * phases[px][kx])?);
@@ -72,8 +76,24 @@ fn picture_filters(scale: usize) -> Result<Vec<u16>, String> {
     Ok(filters)
 }
 
+#[cfg(test)]
+fn picture_filters(scale: usize) -> Result<Vec<u16>, String> {
+    picture_filters_for(ResampleKernel::Bicubic, scale)
+}
+
 #[cfg(windows)]
 pub(super) fn dispatch(
+    pixels: &[f32],
+    width: usize,
+    height: usize,
+    scale: usize,
+) -> Result<(Vec<f32>, String), String> {
+    dispatch_kernel(ResampleKernel::Bicubic, pixels, width, height, scale)
+}
+
+#[cfg(windows)]
+pub(super) fn dispatch_kernel(
+    kernel: ResampleKernel,
     pixels: &[f32],
     width: usize,
     height: usize,
@@ -85,18 +105,22 @@ pub(super) fn dispatch(
     if scale != 1 && scale != 2 {
         return Err("NPU picture graph supports scales one and two".into());
     }
-    let radius = if scale == 1 { 1 } else { 2 };
-    let kernel = radius * 2 + 1;
+    let radius = if scale == 1 {
+        1
+    } else {
+        interpolation::kernel_radius(kernel)
+    };
+    let ksize = radius * 2 + 1;
     let channels = product(&[scale, scale])?;
     let (input, pw, ph) = padded_planar(pixels, width, height, radius)?;
-    let filters = picture_filters(scale)?;
+    let filters = picture_filters_for(kernel, scale)?;
     let shape = [
         1,
         u32::try_from(ph).map_err(|_| "NPU height exceeds u32")?,
         u32::try_from(pw).map_err(|_| "NPU width exceeds u32")?,
         1,
     ];
-    let filter_shape = [kernel as u32, kernel as u32, 1, channels as u32];
+    let filter_shape = [ksize as u32, ksize as u32, 1, channels as u32];
     let (output, detail) =
         super::npu_graph::execute(&input, shape, &filters, filter_shape, scale as u32)?;
     let expected = product(&[width, height, channels])?;

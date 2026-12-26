@@ -262,6 +262,14 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             let key = parts.next().unwrap_or_default();
             let kind = parts.next().unwrap_or_default();
             match key {
+                "controls" if name == "photo_slideshow" => continue,
+                "images" if name == "photo_slideshow" => {
+                    props[key] = json!({"type":"array","minItems":1,"items":{"oneOf":[
+                        {"type":"string","minLength":1},
+                        {"type":"object","required":["path"],"additionalProperties":false,
+                         "properties":{"path":{"type":"string","minLength":1},"duration_ms":{"type":"integer","minimum":1}}}
+                    ]}})
+                }
                 "text_file" => props["text"] = json!({"type":"string"}),
                 "template_file" => props["template"] = json!({"type":"object"}),
                 "bindings_file" => props["bindings"] = json!({"type":"object"}),
