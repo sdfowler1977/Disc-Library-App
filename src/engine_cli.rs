@@ -1145,380 +1145,6 @@ fn delivery_options(input: &Value) -> R<crate::network_delivery::DeliveryOptions
     Ok(options)
 }
 
-/// The request fields the operations without their own strict validation
-/// accept. Each list is the operations .dzv3 declaration plus the engine-only
-/// keys the operation modules read, so a declared field is never refused and
-/// a key no module consumes is. The consistency test in this file's test
-/// module pins the declaration against these lists.
-const OPERATION_REQUEST_FIELDS: &[(&str, &[&str])] = &[
-    (
-        "audio_restoration",
-        &[
-            "source",
-            "output",
-            "de_click",
-            "de_hum",
-            "denoise",
-            "de_esser",
-            "leveler",
-            "noise_learning",
-            "noise_share",
-            "noise_leading_samples",
-            "denoise_method",
-            "impulse_detector",
-            "level_measure",
-            "hum_hz",
-            "target_level",
-            "bitrate_kbps",
-        ],
-    ),
-    (
-        "capture_playbooks",
-        &["source", "source_path", "text", "output", "bitrate_kbps"],
-    ),
-    ("disc_identify", &["path", "volume_label"]),
-    ("drive_health", &["path", "attempts", "report"]),
-    (
-        "drive_watch",
-        &[
-            "poll_interval_ms",
-            "polls",
-            "confirmations",
-            "duration_ms",
-            "auto_eject",
-            "paused",
-            "cancel_job",
-        ],
-    ),
-    (
-        "dvd_nav",
-        &[
-            "action",
-            "source",
-            "packet",
-            "palette",
-            "output",
-            "title",
-            "chapter",
-            "angle",
-            "audio",
-            "subtitle",
-            "millis",
-            "menu_title",
-            "menu_number",
-            "button",
-            "state",
-        ],
-    ),
-    (
-        "hotkey_macros",
-        &[
-            "source",
-            "source_path",
-            "output",
-            "connection_file",
-            "stroke",
-            "profile",
-            "bindings",
-            "macros",
-            "pressed",
-            "bitrate_kbps",
-            "shortcut",
-            "scene",
-            "endpoint",
-            "name",
-            "duration_seconds",
-            "focused",
-        ],
-    ),
-    (
-        "interchange_atoms",
-        &[
-            "source",
-            "output",
-            "horizontal",
-            "vertical",
-            "crop_x",
-            "crop_y",
-            "crop_width",
-            "crop_height",
-            "crop_width_n",
-            "crop_width_d",
-            "crop_height_n",
-            "crop_height_d",
-            "horizontal_offset_n",
-            "horizontal_offset_d",
-            "vertical_offset_n",
-            "vertical_offset_d",
-            "colour",
-            "fields",
-            "field_detail",
-            "timecode",
-            "timecode_rate",
-            "timecode_hours",
-            "timecode_minutes",
-            "timecode_seconds",
-            "timecode_frames",
-            "timecode_drop_frame",
-            "chapters",
-            "chapter_duration_ms",
-            "track_name",
-            "bitrate_kbps",
-        ],
-    ),
-    (
-        "keyframe_motion",
-        &[
-            "source",
-            "output",
-            "keyframes",
-            "degrees",
-            "end_degrees",
-            "easing",
-            "bitrate_kbps",
-        ],
-    ),
-    (
-        "media_organizer",
-        &[
-            "source",
-            "source_path",
-            "source_folder",
-            "output",
-            "title",
-            "catalog_path",
-            "extensions",
-            "probe_content",
-            "tag_source",
-            "bitrate_kbps",
-        ],
-    ),
-    (
-        "mixer_widgets",
-        &[
-            "source",
-            "output",
-            "gain_db",
-            "pan",
-            "mute",
-            "solo",
-            "eq_bands",
-            "tracks",
-            "media",
-            "bitrate_kbps",
-        ],
-    ),
-    (
-        "motion_graphics",
-        &[
-            "source",
-            "output",
-            "title",
-            "font_size",
-            "title_x",
-            "title_y",
-            "title_color",
-            "start_frame",
-            "end_frame",
-            "template",
-            "layers",
-            "bitrate_kbps",
-        ],
-    ),
-    (
-        "multicam_sync",
-        &[
-            "source",
-            "second",
-            "output",
-            "sync_method",
-            "audio_mode",
-            "angles",
-            "cuts",
-            "max_lag",
-            "window",
-            "min_overlap",
-            "timecode_seconds",
-            "offset_seconds",
-            "bitrate_kbps",
-        ],
-    ),
-    (
-        "proxy_smartrender",
-        &[
-            "source",
-            "source_path",
-            "output",
-            "mode",
-            "proxy_path",
-            "spans",
-            "width",
-            "height",
-            "switches",
-            "initial_proxy",
-            "frame",
-            "source_rate",
-            "proxy_rate",
-            "source_den",
-            "proxy_den",
-            "bitrate_kbps",
-        ],
-    ),
-    (
-        "render_queue",
-        &[
-            "action",
-            "id",
-            "workers",
-            "bitrate_kbps",
-            "height",
-            "max_attempts",
-            "base_ms",
-            "factor",
-            "max_delay_ms",
-            "directory",
-            "settle_ms",
-            "poll_ms",
-            "retries",
-            "priority",
-            "preset",
-            "presets",
-            "ignore_suffixes",
-            "source",
-            "output",
-            "steps",
-            "persistent",
-            "ids",
-        ],
-    ),
-    (
-        "scene_transitions",
-        &[
-            "source",
-            "second",
-            "output",
-            "style",
-            "shape",
-            "duration_seconds",
-            "bitrate_kbps",
-        ],
-    ),
-    (
-        "studio_audio_mixer",
-        &[
-            "source",
-            "output",
-            "gain_db",
-            "pan",
-            "mute",
-            "solo",
-            "eq_bands",
-            "tracks",
-            "media",
-            "bitrate_kbps",
-        ],
-    ),
-    (
-        "time_remap",
-        &[
-            "source",
-            "output",
-            "speed",
-            "speed_points",
-            "refinements",
-            "search_radius",
-            "window_radius",
-            "interpolation",
-            "bitrate_kbps",
-        ],
-    ),
-    (
-        "timeline_edl",
-        &[
-            "source",
-            "source_path",
-            "output",
-            "text",
-            "fps",
-            "denominator",
-            "sources",
-            "bitrate_kbps",
-        ],
-    ),
-    (
-        "transport_srt",
-        &[
-            "action",
-            "role",
-            "bind",
-            "peer",
-            "passphrase",
-            "timeout_ms",
-            "latency_ms",
-            "mtu",
-            "window_packets",
-            "source",
-            "output",
-            "packets",
-            "count",
-        ],
-    ),
-    (
-        "video_filters",
-        &[
-            "source",
-            "output",
-            "effect",
-            "effects",
-            "amount",
-            "radius",
-            "threshold",
-            "key_color",
-            "similarity",
-            "smoothness",
-            "spill",
-            "low",
-            "high",
-            "tolerance",
-            "softness",
-            "gamma",
-            "contrast",
-            "brightness",
-            "saturation",
-            "hue",
-            "opacity",
-            "crop_x",
-            "crop_y",
-            "crop_width",
-            "crop_height",
-            "pad_left",
-            "pad_top",
-            "pad_right",
-            "pad_bottom",
-            "fill_color",
-            "mask_source",
-            "mask_mode",
-            "offset_x",
-            "offset_y",
-            "wrap",
-            "floor",
-            "ceiling",
-            "inverted",
-            "blend",
-            "bitrate_kbps",
-        ],
-    ),
-];
-
-/// The declared request fields of an operation that carries no other strict
-/// validation, or `None` when the operation validates its own fields.
-fn operation_request_fields(name: &str) -> Option<&'static [&'static str]> {
-    OPERATION_REQUEST_FIELDS
-        .iter()
-        .find(|(operation, _)| *operation == name)
-        .map(|(_, fields)| *fields)
-}
-
 /// Validate that every key in an explicit `network_delivery`, `memory_budget`,
 /// `live_chapter_markers`, `audio_loudness`, `audio_mastering`, or `audio_route`
 /// request belongs to the chosen operation and action.
@@ -2438,6 +2064,18 @@ fn persist_memory_budget_changes(
     Ok(())
 }
 
+fn budget_module_name<'a>(input: &'a Value, action: &str) -> R<&'a str> {
+    input
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            let label = if action == "unload" { "release" } else { action };
+            format!("The {label} names no module")
+        })
+}
+
 /// The memory budget operation: report the budget in force, configure the
 /// mode, the ceiling and the reservation, or drive the residency the running
 /// program keeps.
@@ -2511,12 +2149,7 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
             }))
         }
         "load" => {
-            let name = input
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or("The load names no module")?;
+            let name = budget_module_name(input, action)?;
             let system_bytes = match input.get("system_bytes") {
                 None | Some(Value::Null) => 0,
                 Some(value) => value
@@ -2553,12 +2186,7 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
             }
         }
         "unload" => {
-            let name = input
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or("The release names no module")?;
+            let name = budget_module_name(input, action)?;
             let released = crate::memory_budget::unload_shared(name);
             Ok(json!({
                 "name": name,
@@ -2567,12 +2195,7 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
             }))
         }
         "touch" => {
-            let name = input
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or("The touch names no module")?;
+            let name = budget_module_name(input, action)?;
             let resident = crate::memory_budget::touch_shared(name);
             Ok(json!({
                 "name": name,
@@ -4167,9 +3790,11 @@ mod tests {
         ))
         .expect("the operations widget declaration parses");
         let controls = document["controls"].as_object().expect("the controls object");
-        for (operation, fields) in OPERATION_REQUEST_FIELDS {
+        for &(operation, description, defaults) in crate::settings_registry::OPERATIONS {
+            let entry = crate::operation_contract::tool(operation, description, defaults);
+            let fields = entry["inputSchema"]["properties"].as_object().unwrap();
             let control = controls
-                .get(*operation)
+                .get(operation)
                 .unwrap_or_else(|| panic!("{operation} carries a .dzv3 control"));
             let specs = control["fields"]
                 .as_array()
@@ -4184,19 +3809,19 @@ mod tests {
                     other => other,
                 };
                 assert!(
-                    fields.contains(&wire),
+                    fields.contains_key(wire),
                     "{operation} declares {key} but the request table rejects it"
                 );
             }
             if control.get("actions").is_some_and(Value::is_array) {
                 assert!(
-                    fields.contains(&"action"),
+                    fields.contains_key("action"),
                     "{operation} declares actions but the request table has no action key"
                 );
             }
             if control.get("roles").is_some_and(Value::is_array) {
                 assert!(
-                    fields.contains(&"role"),
+                    fields.contains_key("role"),
                     "{operation} declares roles but the request table has no role key"
                 );
             }
@@ -5374,6 +4999,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     ) {
         return Err("Expected a JSON object".into());
     }
+    reject_duplicate_json_keys(body)?;
     let mut values: serde_json::Map<String, Value> =
         serde_json::from_str(body).map_err(|e| e.to_string())?;
     match values.remove("action") {
@@ -5526,6 +5152,94 @@ pub(crate) fn sync_encode_device_from_settings(
         "enc.device",
         crate::settings_registry::SettingValue::Text(saved_device),
     );
+}
+
+pub(crate) fn is_daemon_endpoint_setting(key: &str) -> bool {
+    matches!(
+        key,
+        "daemon.mcp"
+            | "daemon.acp"
+            | "daemon.a2a"
+            | "daemon.share"
+            | "daemon.advertise"
+            | "daemon.serve_port"
+    )
+}
+
+pub(crate) fn sync_daemon_endpoints_from_settings(
+    settings: &mut crate::settings_registry::SettingsRegistry,
+) {
+    use crate::settings_registry::SettingValue;
+    if !crate::queue::home().join("settings").is_file() {
+        return;
+    }
+    let cfg = crate::queue::Config::load();
+    let pairs: [(&str, SettingValue); 6] = [
+        ("daemon.mcp", SettingValue::Bool(cfg.mcp)),
+        ("daemon.acp", SettingValue::Bool(cfg.extra.serve_acp)),
+        ("daemon.a2a", SettingValue::Bool(cfg.extra.serve_a2a)),
+        ("daemon.share", SettingValue::Bool(cfg.share)),
+        ("daemon.advertise", SettingValue::Bool(cfg.advertise)),
+        (
+            "daemon.serve_port",
+            SettingValue::Int(i64::from(
+                crate::overrides::resolve_serve_port(&cfg.extra)
+                    .value
+                    .unwrap_or(crate::serve_controls::SERVE_PORT),
+            )),
+        ),
+    ];
+    for (key, value) in pairs {
+        if settings.get(key).ok().as_ref() != Some(&value) {
+            let _ = settings.set_user(key, value);
+        }
+    }
+}
+
+pub(crate) fn save_daemon_setting_to_config(
+    key: &str,
+    value: &crate::settings_registry::SettingValue,
+) -> R<()> {
+    if !is_daemon_endpoint_setting(key) {
+        return Ok(());
+    }
+    let dir = crate::queue::home();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut cfg = crate::queue::Config::load();
+    match key {
+        "daemon.mcp" => {
+            if let Some(v) = value.as_bool() {
+                cfg.mcp = v;
+            }
+        }
+        "daemon.acp" => {
+            if let Some(v) = value.as_bool() {
+                cfg.extra.serve_acp = v;
+            }
+        }
+        "daemon.a2a" => {
+            if let Some(v) = value.as_bool() {
+                cfg.extra.serve_a2a = v;
+            }
+        }
+        "daemon.share" => {
+            if let Some(v) = value.as_bool() {
+                cfg.share = v;
+            }
+        }
+        "daemon.advertise" => {
+            if let Some(v) = value.as_bool() {
+                cfg.advertise = v;
+            }
+        }
+        "daemon.serve_port" => {
+            if let Some(v) = value.as_int().and_then(|p| u16::try_from(p).ok()) {
+                cfg.extra.serve_port = (v != crate::serve_controls::SERVE_PORT).then_some(v);
+            }
+        }
+        _ => {}
+    }
+    crate::queue::save(&dir.join("settings"), &cfg.data())
 }
 
 /// Content fingerprint of the shared `studio.json` document.
@@ -5703,6 +5417,9 @@ fn operation_defaults_inner(
         crate::dazzle_capture_studio_widgets::validate_persisted_document(&Value::Object(
             values.clone(),
         ))?;
+        if strict_write && values.get("commands").and_then(Value::as_array).is_some_and(|c| !c.is_empty()) {
+            return Err("Provide commands with the operation, not as a saved default".into());
+        }
     }
     if name == "drive_health" {
         validate_drive_health_input(&Value::Object(values.clone()))?;
@@ -5791,6 +5508,12 @@ fn operation_defaults_inner(
     }
     if name == "disc_mastering" {
         crate::disc_mastering::validate_disc_mastering_defaults(&values)?;
+    }
+    if !matches!(name, "restore_presets" | "scene_collections" | "disc_mastering"
+        | "audio_track_splitter" | "output_projector" | "layout_scaling" | "vhs_calibration"
+        | "vhs_restore" | "legacy_intake" | "workload_scheduler" | "accel_kernels")
+    {
+        crate::operation_contract::check(name, &Value::Object(values.clone()), true)?;
     }
     Ok(values)
 }
@@ -5951,25 +5674,55 @@ pub fn gui_disc_mastering(
     crate::disc_mastering::operation_with_progress(&x, on_progress)
 }
 
+fn request_value(name: &str, input: &str) -> R<Value> {
+    reject_duplicate_json_keys(input)?;
+    let request = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    crate::net::normalize_operation(name, &request)
+}
+
 pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
+    operation_fields(name, &request_value(name, input)?, gui)
+}
+
+/// Keep field paths and existing engine diagnostics together on every route.
+/// The rejected operation must never run to produce its refusal.
+pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> String {
+    let Some(fields) = request.as_object() else { return error };
+    let detail = match name {
+        "memory_budget" => match request["action"].as_str() {
+            Some(action @ ("load" | "touch" | "unload")) => {
+                budget_module_name(request, action).map(|_| ())
+            }
+            _ => Ok(()),
+        },
+        "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
+        "audio_loudness" | "audio_mastering" | "audio_route" =>
+            crate::sound::validate_saved_audio_operation_defaults(name, fields),
+        "restore_presets" => validate_strict_operation_fields(name, fields)
+            .and_then(|_| crate::restore_presets::validate_options(request)),
+        "captions" | "streaming_outputs" | "recording_pause" =>
+            validate_strict_operation_fields(name, fields),
+        _ => Ok(()),
+    };
+    match detail {
+        Err(reason) if reason != error => format!("{error}: {reason}"),
+        _ => error,
+    }
+}
+
+pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Value> {
     use crate::*;
     use settings_registry::{Origin, OPERATIONS};
     let settings = runtime_settings()?;
-    let built_in = OPERATIONS
-        .iter()
-        .find(|op| op.0 == name)
-        .ok_or("Unknown operation")?;
-    let object = |text: &str| {
-        serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())
-    };
-    if matches!(
-        name,
-        "audio_loudness" | "audio_mastering" | "audio_route"
-    ) {
-        reject_duplicate_json_keys(input)?;
+    let built_in = OPERATIONS.iter().find(|op| op.0 == name).ok_or("Unknown operation")?;
+    let mut fields = serde_json::from_str::<serde_json::Map<String, Value>>(built_in.2)
+        .map_err(|e| e.to_string())?;
+    let mut explicit = request.as_object().ok_or("Expected an argument object")?.clone();
+    // Report unknown keys even when an action-specific validator would
+    // otherwise stop at a missing discriminator.
+    if matches!(name, "library_catalog" | "streaming_outputs") && !explicit.contains_key("action") {
+        crate::operation_contract::check(name, request, false)?;
     }
-    let mut fields = object(built_in.2)?;
-    let mut explicit = object(input)?;
     if matches!(
         name,
         "network_delivery"
@@ -5994,10 +5747,19 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         crate::dazzle_scaling_widgets::validate_explicit_layout_request(&Value::Object(
             explicit.clone(),
         ))?;
-    } else if let Some(allowed) = operation_request_fields(name) {
-        // The remaining operations refuse a key no module consumes, on every
-        // surface: the interface, the command line and the served MCP.
-        reject_unknown_fields(&Value::Object(explicit.clone()), name, allowed)?;
+    }
+    crate::operation_contract::check(name, request, false)
+        .map_err(|error| operation_error(name, request, error))?;
+    if matches!(name, "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
+        | "studio_audio_mixer" | "mixer_widgets" | "audio_restoration" | "time_remap"
+        | "multicam_sync" | "scene_transitions")
+    {
+        if let Some(source) = explicit.remove("source_path") {
+            if explicit.get("source").is_some_and(|other| other != &source) {
+                return Err("Conflicting source and source_path".into());
+            }
+            explicit.insert("source".into(), source);
+        }
     }
     let delivery_action = if name == "network_delivery" {
         explicit
@@ -6488,7 +6250,7 @@ pub(crate) fn gui_layout_target() -> R<crate::layout_scaling::GuiLayoutTarget> {
 /// window report identical geometry, scale, and physical metrics.
 fn live_layout_context(
     request: &Value,
-    raw_input: &str,
+    raw_input: &Value,
 ) -> R<(Value, Vec<crate::dazzle_scaling_widgets::LiveMonitor>)> {
     use crate::dazzle_scaling_widgets::LiveMonitor;
     use crate::layout_scaling::{
@@ -6497,8 +6259,7 @@ fn live_layout_context(
     };
     use crate::settings_registry::Origin;
 
-    let explicit_map =
-        serde_json::from_str::<serde_json::Map<String, Value>>(raw_input).unwrap_or_default();
+    let explicit_map = raw_input.as_object().ok_or("Expected layout fields")?;
 
     if request.get("displays").is_some() {
         // An explicit `displays` request describes monitors, not the single
@@ -6589,8 +6350,13 @@ fn live_layout_context(
 }
 
 fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
+    let request = request_value(name, input)?;
+    let x = operation_fields(name, &request, gui)?;
+    run_operation(name, x, &request)
+}
+
+pub(crate) fn run_operation(name: &str, x: Value, input: &Value) -> R<Value> {
     use crate::*;
-    let x = operation_input(name, input, gui)?;
     sync_memory_budget_settings()?;
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
@@ -8034,6 +7800,7 @@ pub fn settings_command(args: &[String]) -> R<String> {
         Some("--settings-describe") => {
             picture_settings(&mut settings, None)?;
             sync_encode_device_from_settings(&mut settings);
+            sync_daemon_endpoints_from_settings(&mut settings);
         }
         Some("--settings-get") => {
             if let Some(key) = args.get(1) {
@@ -8041,6 +7808,8 @@ pub fn settings_command(args: &[String]) -> R<String> {
                     picture_settings(&mut settings, Some(key))?;
                 } else if key == "enc.device" {
                     sync_encode_device_from_settings(&mut settings);
+                } else if is_daemon_endpoint_setting(key) {
+                    sync_daemon_endpoints_from_settings(&mut settings);
                 }
             }
         }
@@ -8152,6 +7921,9 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 if let Some(device) = final_row.value.as_text() {
                     crate::overrides::save_encode_device(device)?;
                 }
+            }
+            if is_daemon_endpoint_setting(final_row.key) {
+                save_daemon_setting_to_config(final_row.key, &final_row.value)?;
             }
             if final_row.key.starts_with("memory_budget.") {
                 sync_memory_budget_settings()?;

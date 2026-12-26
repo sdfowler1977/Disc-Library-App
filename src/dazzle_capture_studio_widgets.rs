@@ -1105,43 +1105,37 @@ pub fn resolve_widget_document_path(relative: &str) -> Option<std::path::PathBuf
     resolve_widget_document_path_in(&candidate_widget_roots(), relative)
 }
 
-/// Reads one shipped declaration from disk when a widget directory is present
-/// (failing explicitly if the file is missing or corrupt), or falls back to
-/// validating the embedded copy via `embedded_validator` for standalone
-/// relocated binaries.
+/// Inspect an optional on-disk declaration for diagnostics. This must not be
+/// called on the startup or operation path: the embedded declaration is the
+/// binding's runtime contract.
 fn load_shipped(
     document_path: &str,
-    embedded_validator: fn() -> Result<Value, BindingError>,
     widget: &str,
     commands: &[&str],
-) -> Result<Value, BindingError> {
+) -> Result<Option<Value>, BindingError> {
     match resolve_widget_document_path(document_path) {
         Some(path) => {
             let text = std::fs::read_to_string(&path).map_err(|error| {
                 BindingError::Parse(format!("{} could not be read: {error}", path.display()))
             })?;
-            validate_declaration(&text, widget, commands)
+            validate_declaration(&text, widget, commands).map(Some)
         }
-        None => embedded_validator(),
+        None => Ok(None),
     }
 }
 
-/// Validates both shipped declarations on disk (or embedded fallback when no
-/// on-disk widget directory is shipped beside a relocated binary), the proof
-/// the product runs before CLI, `--serve`, or GUI startup proceeds.
+/// Diagnose optional on-disk widget declarations. A missing or stale
+/// declaration can be reported here without disabling unrelated workflows.
+pub fn diagnose_shipped_declarations() -> Result<(), BindingError> {
+    load_shipped(CAPTURE_STUDIO_DOCUMENT_PATH, CAPTURE_STUDIO_WIDGET, &CAPTURE_STUDIO_COMMANDS)?;
+    load_shipped(STREAM_DECK_PAD_DOCUMENT_PATH, STREAM_DECK_PAD_WIDGET, &STREAM_DECK_PAD_COMMANDS)?;
+    Ok(())
+}
+
+/// Validate the embedded runtime contracts independently of development files.
 pub fn validate_shipped_declarations() -> Result<(), BindingError> {
-    load_shipped(
-        CAPTURE_STUDIO_DOCUMENT_PATH,
-        capture_studio_declaration,
-        CAPTURE_STUDIO_WIDGET,
-        &CAPTURE_STUDIO_COMMANDS,
-    )?;
-    load_shipped(
-        STREAM_DECK_PAD_DOCUMENT_PATH,
-        stream_deck_pad_declaration,
-        STREAM_DECK_PAD_WIDGET,
-        &STREAM_DECK_PAD_COMMANDS,
-    )?;
+    capture_studio_declaration()?;
+    stream_deck_pad_declaration()?;
     Ok(())
 }
 
@@ -3122,7 +3116,6 @@ fn run_operation(
     extra_playbooks: &[String],
     allow_live: bool,
 ) -> Result<Value, String> {
-    validate_shipped_declarations().map_err(|e| e.to_string())?;
     let (mut studio, mut pad) = states_from_document(input)?;
     studio.sync_live_state(
         live.recording,

@@ -949,10 +949,15 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
     }
     let input = fs::read(source).map_err(|e| e.to_string())?;
     let mut changed = input.clone();
-    if x.get("horizontal").is_some() || x.get("vertical").is_some() {
+    let flat_ratio = x.get("horizontal").is_some() || x.get("vertical").is_some();
+    if x.get("pixel_aspect_ratio").is_some() && flat_ratio {
+        return Err("Use either pixel_aspect_ratio or flat spacing fields".into());
+    }
+    if flat_ratio || x.get("pixel_aspect_ratio").is_some() {
+        let spacing = x.get("pixel_aspect_ratio").unwrap_or(x);
         let ratio = crate::interchange_atoms::PixelAspectRatio {
-            h_spacing: integer(x, "horizontal", 1)?,
-            v_spacing: integer(x, "vertical", 1)?,
+            h_spacing: integer(spacing, "horizontal", 1)?,
+            v_spacing: integer(spacing, "vertical", 1)?,
         };
         // The interchange stream carries version and flags. Inside a video
         // sample entry pasp is a plain box with just the two spacing fields.
@@ -1042,28 +1047,33 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
             })?;
         changed = replace_atom(&changed, &atom, b"fiel")?;
     }
-    // The declaration names the timecode in flat fields (timecode_rate,
-    // timecode_hours, ...); the object form carries the same description.
-    // The flat form is assembled into the object when the object is absent.
-    let timecode_request = match x.get("timecode") {
-        Some(value) => Some(value.clone()),
-        None if x.get("timecode_rate").is_some() => Some(json!({
-            "rate": x.get("timecode_rate"),
-            "hours": x.get("timecode_hours"),
-            "minutes": x.get("timecode_minutes"),
-            "seconds": x.get("timecode_seconds"),
-            "frames": x.get("timecode_frames"),
-            "drop_frame": x.get("timecode_drop_frame"),
-        })),
-        None => None,
+    // Both public forms use the same reader. An absent component has its
+    // documented zero/false default; an explicitly invalid value does not.
+    let flat_keys = ["timecode_rate", "timecode_hours", "timecode_minutes",
+        "timecode_seconds", "timecode_frames", "timecode_drop_frame", "rate", "drop_frame"];
+    let timecode_request = if let Some(value) = x.get("timecode") {
+        Some((value.as_object().ok_or("Invalid timecode")?, false))
+    } else if flat_keys.iter().any(|key| x.get(*key).is_some()) {
+        Some((x.as_object().ok_or("Invalid timecode")?, true))
+    } else {
+        None
     };
-    if let Some(value) = timecode_request {
+    if let Some((value, flat)) = timecode_request {
         use crate::interchange_atoms::{FrameRate, Timecode, TimecodeDescription};
-        let rate = match value
-            .get("rate")
-            .and_then(Value::as_str)
-            .ok_or("Missing timecode rate")?
-        {
+        let get = |key: &str| -> Option<&Value> {
+            if flat {
+                value.get(&format!("timecode_{key}")).or_else(|| value.get(key))
+            } else {
+                value.get(key)
+            }
+        };
+        let rate_value = get("rate").ok_or("Missing timecode rate")?;
+        let rate_label = match rate_value {
+            Value::String(label) => label.clone(),
+            Value::Number(number) => number.as_f64().ok_or("Invalid timecode rate")?.to_string(),
+            _ => return Err("Invalid timecode rate".into()),
+        };
+        let rate = match rate_label.as_str() {
             "23.976" => FrameRate::Fps23976,
             "24" => FrameRate::Fps24,
             "25" => FrameRate::Fps25,
@@ -1075,8 +1085,11 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
             _ => return Err("Unknown timecode rate".into()),
         };
         let component = |key: &str| -> R<u8> {
-            u8::try_from(integer(&value, key, 0)?)
-                .map_err(|_| format!("Invalid timecode {key}"))
+            match get(key) {
+                None => Ok(0),
+                Some(value) => value.as_u64().and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(|| format!("Invalid timecode {key}")),
+            }
         };
         let description = TimecodeDescription {
             timecode: Timecode {
@@ -1084,10 +1097,10 @@ fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
                 minutes: component("minutes")?,
                 seconds: component("seconds")?,
                 frames: component("frames")?,
-                drop_frame: value
-                    .get("drop_frame")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
+                drop_frame: match get("drop_frame") {
+                    None => false,
+                    Some(value) => value.as_bool().ok_or("Invalid timecode drop_frame")?,
+                },
             },
             rate,
         };

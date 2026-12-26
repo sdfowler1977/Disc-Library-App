@@ -1432,10 +1432,23 @@ fn start_serve_process(
         child: spawned,
         stderr_drain,
     };
-    let mut line = String::new();
-    BufReader::new(child.child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
+    let stdout = child.child.stdout.take().unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut line = String::new();
+        let result = BufReader::new(stdout).read_line(&mut line);
+        let _ = sender.send(result.map(|_| line));
+    });
+    let line = match receiver.recv_timeout(std::time::Duration::from_secs(15)) {
+        Ok(Ok(line)) => line,
+        other => {
+            let _ = child.child.kill();
+            let _ = child.child.wait();
+            let _ = reader.join();
+            panic!("--serve did not advertise /mcp in time: {other:?}");
+        }
+    };
+    let _ = reader.join();
     if !line.contains("/mcp") {
         let _ = child.child.kill();
         let _ = child.child.wait();
@@ -1447,8 +1460,28 @@ fn start_serve_process(
             .unwrap_or_default();
         panic!("--serve failed to advertise /mcp (got {line:?}, stderr={err:?})");
     }
-    let key = std::fs::read_to_string(data_dir.join("harness-v2.key")).unwrap();
+    let key = std::fs::read_to_string(data_dir.join("server.key")).unwrap();
     (child, port, key.trim().to_owned())
+}
+
+fn bounded_output(command: &mut std::process::Command) -> std::process::Output {
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn bounded command");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if child.try_wait().expect("poll bounded command").is_some() {
+            return child.wait_with_output().expect("collect bounded command");
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output().expect("collect timed out command");
+            panic!("command timed out: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
 }
 
 fn rpc_call(port: u16, key: &str, method: &str, params: Value) -> Value {
@@ -1843,7 +1876,7 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_ffprobe_verified_clip() {
 }
 
 #[test]
-fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_serve_and_gui() {
+fn relocated_binary_uses_embedded_widgets_with_corrupt_disk_metadata() {
     let root = scratch_dir("relocated-bin");
     let data = root.join("data");
     let reloc = root.join("install");
@@ -1885,7 +1918,7 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
     assert!(tools["tools"].as_array().is_some_and(|a| !a.is_empty()));
     drop(serve_ok);
 
-    let snap_ok = std::process::Command::new(&reloc_bin)
+    let snap_ok = bounded_output(std::process::Command::new(&reloc_bin)
         .current_dir(&outside_cwd)
         .env("DISC_LIBRARY_DATA", &data)
         .args([
@@ -1893,15 +1926,54 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
             root.join("capture-ok.png").to_str().unwrap(),
             "capture",
         ])
-        .output()
-        .unwrap();
+        );
     assert!(
         snap_ok.status.success(),
         "relocated GUI snapshot failed: {}",
         String::from_utf8_lossy(&snap_ok.stderr)
     );
 
-    // 2. Corrupt on-disk .dzv3 MUST fail non-zero on CLI, --serve, and GUI startup.
+    // Reproduce the missing-digest startup failure with an otherwise valid
+    // file. Corrupt metadata should be visible only in explicit diagnostics.
+    let source = root.join("source.ppm");
+    let pixels = b"P6\n2 1\n255\n\x01\x02\x03\x04\x05\x06";
+    std::fs::write(&source, pixels).unwrap();
+    for case in ["valid", "missing", "stale"] {
+        let mut declaration: Value = serde_json::from_str(CAPTURE_STUDIO_SOURCE).unwrap();
+        match case {
+            "missing" => { declaration.as_object_mut().unwrap().remove("content_digest"); }
+            "stale" => declaration["content_digest"] = json!(format!("sha256:{}", "0".repeat(64))),
+            _ => {}
+        }
+        std::fs::write(
+            widgets_dir.join("widget.disc-library.capture-studio.dzv3"),
+            serde_json::to_vec(&declaration).unwrap(),
+        ).unwrap();
+        let run = |args: &[&str]| std::process::Command::new(&reloc_bin)
+            .current_dir(&outside_cwd)
+            .env("DISC_LIBRARY_DATA", &data)
+            .args(args).output().unwrap();
+        let diagnostic = run(&["--widget-diagnostics"]);
+        assert_eq!(diagnostic.status.success(), case == "valid",
+            "{case}: {}", String::from_utf8_lossy(&diagnostic.stderr));
+        assert!(run(&["--settings-get", "capture.mode"]).status.success());
+        let snapshot = root.join(format!("{case}.png"));
+        assert!(run(&["--snapshot", snapshot.to_str().unwrap(), "operations-dvd_nav"]).status.success());
+        assert!(std::fs::read(snapshot).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+        let (serve, port, key) = start_serve_process(&reloc_bin, &data, Some(&outside_cwd), &[]);
+        let request = |output: &std::path::Path| rpc_call(port, &key, "tools/call", json!({
+            "name":"video_filters", "arguments":{"source":source, "output":output,
+                "effects":[{"effect":"crop_pad","crop_width":1,"crop_height":1}]}
+        }));
+        assert_eq!(request(&source)["isError"], true);
+        assert_eq!(std::fs::read(&source).unwrap(), pixels);
+        let output = root.join(format!("{case}.ppm"));
+        assert_eq!(request(&output)["isError"], false);
+        assert_eq!(std::fs::read(output).unwrap(), b"P6\n1 1\n255\n\x01\x02\x03");
+        drop(serve);
+    }
+
+    // Corrupt on-disk metadata must not change the embedded runtime binding.
     std::fs::write(
         widgets_dir.join("widget.disc-library.capture-studio.dzv3"),
         "{corrupt-widget-json",
@@ -1914,20 +1986,17 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
         .output()
         .unwrap();
     assert!(
-        !bad_cli.status.success(),
-        "CLI unexpectedly exited 0 on corrupt on-disk .dzv3"
+        bad_cli.status.success(),
+        "CLI failed on corrupt on-disk metadata: {}",
+        String::from_utf8_lossy(&bad_cli.stderr)
     );
-    let bad_serve = std::process::Command::new(&reloc_bin)
-        .current_dir(&outside_cwd)
-        .env("DISC_LIBRARY_DATA", &data)
-        .args(["--serve", "0"])
-        .output()
-        .unwrap();
-    assert!(
-        !bad_serve.status.success(),
-        "--serve unexpectedly exited 0 on corrupt on-disk .dzv3"
-    );
-    let bad_gui = std::process::Command::new(&reloc_bin)
+    let (serve, port, key) = start_serve_process(&reloc_bin, &data, Some(&outside_cwd), &[]);
+    let invalid = rpc_call(port, &key, "tools/call", json!({"name": "capture_studio_widgets", "arguments": {"commands": 7}}));
+    assert_eq!(invalid["isError"], true, "invalid operation must fail locally: {invalid}");
+    let valid = rpc_call(port, &key, "tools/call", json!({"name": "capture_studio_widgets", "arguments": {"commands": []}}));
+    assert_eq!(valid["isError"], false, "valid operation must recover: {valid}");
+    drop(serve);
+    let bad_gui = bounded_output(std::process::Command::new(&reloc_bin)
         .current_dir(&outside_cwd)
         .env("DISC_LIBRARY_DATA", &data)
         .args([
@@ -1935,11 +2004,11 @@ fn relocated_binary_resolves_dzv3_and_rejects_corrupt_on_disk_dzv3_across_cli_se
             root.join("capture-bad.png").to_str().unwrap(),
             "capture",
         ])
-        .output()
-        .unwrap();
+        );
     assert!(
-        !bad_gui.status.success(),
-        "GUI unexpectedly exited 0 on corrupt on-disk .dzv3"
+        bad_gui.status.success(),
+        "GUI snapshot failed on corrupt on-disk metadata: {}",
+        String::from_utf8_lossy(&bad_gui.stderr)
     );
 
     let _ = std::fs::remove_dir_all(&root);
@@ -2069,7 +2138,7 @@ fn cli_refuses_live_only_studio_actions_while_preserving_persistent_config_and_n
 }
 
 #[test]
-fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
+fn cwd_widget_metadata_does_not_gate_runtime() {
     let root = scratch_dir("cwd-widgets-no-fallthrough");
     let data = root.join("data");
     std::fs::create_dir_all(&data).unwrap();
@@ -2078,8 +2147,8 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
     let bin = std::path::Path::new(env!("CARGO_BIN_EXE_disc-library"));
     let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
-    // Helper: assert CLI, --serve, and GUI (--snapshot) all fail non-zero from `cwd`.
-    let assert_all_entrypoints_fail = |binary: &std::path::Path, cwd: &std::path::Path, label: &str| {
+    // The runtime contract is embedded even when optional metadata is broken.
+    let assert_cli_runs = |binary: &std::path::Path, cwd: &std::path::Path, label: &str| {
         let cli = std::process::Command::new(binary)
             .current_dir(cwd)
             .env("DISC_LIBRARY_DATA", &data)
@@ -2087,36 +2156,13 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
             .output()
             .unwrap();
         assert!(
-            !cli.status.success(),
-            "CLI unexpectedly fell through and exited 0 for {label}"
-        );
-        let serve = std::process::Command::new(binary)
-            .current_dir(cwd)
-            .env("DISC_LIBRARY_DATA", &data)
-            .args(["--serve", "0"])
-            .output()
-            .unwrap();
-        assert!(
-            !serve.status.success(),
-            "--serve unexpectedly fell through and exited 0 for {label}"
-        );
-        let gui = std::process::Command::new(binary)
-            .current_dir(cwd)
-            .env("DISC_LIBRARY_DATA", &data)
-            .args([
-                "--snapshot",
-                root.join(format!("snap-{label}.png")).to_str().unwrap(),
-                "capture",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            !gui.status.success(),
-            "GUI unexpectedly fell through and exited 0 for {label}"
+            cli.status.success(),
+            "CLI was blocked by widget metadata for {label}: {}",
+            String::from_utf8_lossy(&cli.stderr)
         );
     };
 
-    // 1. Empty CWD design/widgets directory must claim resolution and fail (never fall through).
+    // Optional diagnostics resolve the first widget directory even if empty.
     let empty_cwd = root.join("empty-widgets");
     std::fs::create_dir_all(empty_cwd.join("design").join("widgets")).unwrap();
     assert_eq!(
@@ -2127,7 +2173,7 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
         Some(empty_cwd.join(CAPTURE_STUDIO_DOCUMENT_PATH)),
         "empty CWD design/widgets must not fall through to manifest"
     );
-    assert_all_entrypoints_fail(bin, &empty_cwd, "empty-cwd");
+    assert_cli_runs(bin, &empty_cwd, "empty-cwd");
 
     // 2. Incomplete CWD design/widgets (only capture-studio present, stream-deck-pad missing).
     let incomplete_pad = root.join("incomplete-pad");
@@ -2146,7 +2192,7 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
         Some(incomplete_pad.join(STREAM_DECK_PAD_DOCUMENT_PATH)),
         "incomplete CWD design/widgets must not fall through for missing pad declaration"
     );
-    assert_all_entrypoints_fail(bin, &incomplete_pad, "incomplete-pad");
+    assert_cli_runs(bin, &incomplete_pad, "incomplete-pad");
 
     // 3. Incomplete CWD design/widgets (only stream-deck-pad present, capture-studio missing).
     let incomplete_studio = root.join("incomplete-studio");
@@ -2157,7 +2203,20 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
         STREAM_DECK_PAD_SOURCE,
     )
     .unwrap();
-    assert_all_entrypoints_fail(bin, &incomplete_studio, "incomplete-studio");
+    assert_cli_runs(bin, &incomplete_studio, "incomplete-studio");
+
+    // A stale digest is development metadata, not a startup dependency.
+    let stale_cwd = root.join("stale-digest");
+    let stale_dir = stale_cwd.join("design").join("widgets");
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    let mut stale: Value = serde_json::from_str(CAPTURE_STUDIO_SOURCE).unwrap();
+    stale["content_digest"] = Value::from(format!("sha256:{}", "0".repeat(64)));
+    std::fs::write(
+        stale_dir.join("widget.disc-library.capture-studio.dzv3"),
+        serde_json::to_vec(&stale).unwrap(),
+    )
+    .unwrap();
+    assert_cli_runs(bin, &stale_cwd, "stale-digest");
 
     // 4. Non-directory file at CWD design/widgets must fail (never fall through to manifest).
     let file_cwd = root.join("file-widgets");
@@ -2171,7 +2230,7 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
         Some(file_cwd.join(CAPTURE_STUDIO_DOCUMENT_PATH)),
         "regular file at CWD design/widgets must not fall through to manifest"
     );
-    assert_all_entrypoints_fail(bin, &file_cwd, "file-widgets");
+    assert_cli_runs(bin, &file_cwd, "file-widgets");
 
     // 5. Dangling symlink at CWD design/widgets must fail (never fall through to manifest).
     #[cfg(unix)]
@@ -2191,18 +2250,17 @@ fn cwd_empty_incomplete_or_broken_design_widgets_never_falls_through() {
             Some(broken_link_cwd.join(CAPTURE_STUDIO_DOCUMENT_PATH)),
             "dangling symlink at CWD design/widgets must not fall through to manifest"
         );
-        assert_all_entrypoints_fail(bin, &broken_link_cwd, "broken-link-widgets");
+        assert_cli_runs(bin, &broken_link_cwd, "broken-link-widgets");
     }
 
-    // 6. Standalone relocated binary (no design/widgets beside exe) still refuses empty CWD
-    // design/widgets, while returning None when no candidate root has design/widgets at all.
+    // A standalone executable uses its embedded controls in either directory.
     let standalone_dir = root.join("standalone");
     let clean_cwd = root.join("clean-cwd");
     std::fs::create_dir_all(&standalone_dir).unwrap();
     std::fs::create_dir_all(&clean_cwd).unwrap();
     let standalone_bin = standalone_dir.join(bin.file_name().unwrap());
     std::fs::copy(bin, &standalone_bin).unwrap();
-    assert_all_entrypoints_fail(&standalone_bin, &empty_cwd, "standalone-empty-cwd");
+    assert_cli_runs(&standalone_bin, &empty_cwd, "standalone-empty-cwd");
     assert_eq!(
         dazzle_capture_studio_widgets::resolve_widget_document_path_in(
             &[standalone_dir, clean_cwd],

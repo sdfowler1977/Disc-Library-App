@@ -11,8 +11,9 @@ mod bink;
 mod dv;
 #[path = "../../src/legacy_footage/smacker.rs"]
 mod smacker;
-#[path = "../../src/legacy_footage/hevc.rs"]
-pub(crate) mod hevc;
+// Use the library's HEVC tree so its decoder children resolve from their
+// production module directory on every target.
+pub(crate) use disc_library::media_pipeline::hevc;
 
 fn u16le(data: &[u8], at: usize) -> Result<u16, String> {
     Ok(u16::from_le_bytes(

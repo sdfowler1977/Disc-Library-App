@@ -3457,8 +3457,9 @@ mod active_topology_tests {
 }
 #[path = "../src/detail.rs"]
 mod detail;
-#[path = "../src/memory_budget.rs"]
-mod memory_budget;
+// Share the production memory-mode singleton with the streaming backend.
+// Path-loading the file here creates a distinct ResourceMode type and policy.
+use disc_library::memory_budget;
 #[path = "../src/denoise_grain.rs"]
 mod denoise_grain;
 #[path = "../src/pgs_subtitles.rs"]
@@ -3583,6 +3584,24 @@ mod queue {
     pub fn home() -> std::path::PathBuf {
         std::env::temp_dir().join("disc-library-sota-e2e-capture-data")
     }
+
+    #[cfg(windows)]
+    pub struct Config {
+        pub device: String,
+    }
+
+    #[cfg(windows)]
+    impl Config {
+        pub fn load() -> Self {
+            let settings = std::fs::read_to_string(home().join("settings")).unwrap_or_default();
+            // The production settings layout stores the device after the
+            // destination, size and eleven control rows.
+            let device = settings.lines().nth(12).unwrap_or("cpu").trim();
+            Self {
+                device: if device.is_empty() { "cpu" } else { device }.to_owned(),
+            }
+        }
+    }
 }
 
 pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
@@ -3640,6 +3659,18 @@ mod engine_cli {
         } else {
             Ok(disc_library::settings_registry::SettingsRegistry::new())
         }
+    }
+
+    #[cfg(windows)]
+    pub fn settings_command(args: &[String]) -> Result<String, String> {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .args(args)
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+        }
+        String::from_utf8(output.stdout).map_err(|error| error.to_string())
     }
 
     #[cfg(windows)]
@@ -3721,6 +3752,10 @@ mod screen_capture {
     #[path = "../../src/capture/engine.rs"]
     pub mod engine;
 }
+
+#[cfg(windows)]
+#[path = "../src/streaming_backend.rs"]
+mod streaming_backend;
 
 // ---------------------------------------------------------------------------
 // Helpers

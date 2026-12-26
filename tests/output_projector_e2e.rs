@@ -19,6 +19,24 @@ const BIN: &str = env!("CARGO_BIN_EXE_disc-library");
 
 static SCRATCH: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(unix)]
+fn link_file(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).expect("the link creates");
+    true
+}
+
+#[cfg(windows)]
+fn link_file(target: &Path, link: &Path) -> bool {
+    match std::os::windows::fs::symlink_file(target, link) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("symlink creation requires Windows developer mode or link privilege: {error}");
+            false
+        }
+        Err(error) => panic!("the link creates: {error}"),
+    }
+}
+
 /// A unique scratch directory in the system temp area so running tests never
 /// dirties the git working tree.
 fn scratch_dir(tag: &str) -> PathBuf {
@@ -202,7 +220,7 @@ fn start_serve(data_dir: &Path) -> (ChildGuard, u16, String) {
         line.contains("/mcp"),
         "--serve failed to advertise /mcp (got {line:?})"
     );
-    let key = fs::read_to_string(data_dir.join("harness-v2.key"))
+    let key = fs::read_to_string(data_dir.join("server.key"))
         .unwrap_or_else(|e| panic!("the pairing key writes: {e}"));
     (child, port, key.trim().to_owned())
 }
@@ -1247,48 +1265,50 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     let link_path = data.join("link.bmp");
     let link_target = data.join("link-target.bmp");
     fs::write(&link_target, b"the bytes that must survive").expect("the target writes");
-    std::os::unix::fs::symlink(&link_target, &link_path).expect("the link creates");
-    let refusal = run_cli_failure(
-        &data,
-        "--output-projector",
-        json!({
-            "action": "render_frame",
-            "projector": "projector-0",
-            "source_path": source.to_string_lossy(),
-            "output": link_path.to_string_lossy(),
-            "overwrite": true,
-            "badge": ""
-        }),
-    );
-    assert!(
-        refusal.contains("link"),
-        "the refusal does not name the link: {refusal}"
-    );
-    assert_eq!(
-        fs::read(&link_target).expect("the target reads"),
-        b"the bytes that must survive",
-        "the refused write reached through the link"
-    );
+    if link_file(&link_target, &link_path) {
+        let refusal = run_cli_failure(
+            &data,
+            "--output-projector",
+            json!({
+                "action": "render_frame",
+                "projector": "projector-0",
+                "source_path": source.to_string_lossy(),
+                "output": link_path.to_string_lossy(),
+                "overwrite": true,
+                "badge": ""
+            }),
+        );
+        assert!(
+            refusal.contains("link"),
+            "the refusal does not name the link: {refusal}"
+        );
+        assert_eq!(
+            fs::read(&link_target).expect("the target reads"),
+            b"the bytes that must survive",
+            "the refused write reached through the link"
+        );
+    }
 
     // A link that names nothing is refused as well.
     let dangling = data.join("dangling.bmp");
-    std::os::unix::fs::symlink(data.join("nowhere.bmp"), &dangling).expect("the link creates");
-    let refusal = run_cli_failure(
-        &data,
-        "--output-projector",
-        json!({
-            "action": "render_frame",
-            "projector": "projector-0",
-            "source_path": source.to_string_lossy(),
-            "output": dangling.to_string_lossy(),
-            "overwrite": true,
-            "badge": ""
-        }),
-    );
-    assert!(
-        refusal.contains("link"),
-        "the refusal does not name the link: {refusal}"
-    );
+    if link_file(&data.join("nowhere.bmp"), &dangling) {
+        let refusal = run_cli_failure(
+            &data,
+            "--output-projector",
+            json!({
+                "action": "render_frame",
+                "projector": "projector-0",
+                "source_path": source.to_string_lossy(),
+                "output": dangling.to_string_lossy(),
+                "overwrite": true,
+                "badge": ""
+            }),
+        );
+        assert!(
+            refusal.contains("link"),
+            "the refusal does not name the link: {refusal}"
+        );
+    }
 
     // A path that walks out of its folder is refused.
     let outside = data.join("..").join("outside.bmp");
@@ -1323,6 +1343,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
 // The projector owns a window on the display server
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 #[test]
 fn the_server_owns_a_native_projector_window() {
     // The projector window is a real window on the display server, and the
@@ -1673,7 +1694,7 @@ fn start_serve_on_display(data_dir: &Path, display: &str) -> (ChildGuard, u16, S
         line.contains("/mcp"),
         "--serve failed to advertise /mcp (got {line:?})"
     );
-    let key = fs::read_to_string(data_dir.join("harness-v2.key"))
+    let key = fs::read_to_string(data_dir.join("server.key"))
         .unwrap_or_else(|e| panic!("the pairing key writes: {e}"));
     (child, port, key.trim().to_owned())
 }

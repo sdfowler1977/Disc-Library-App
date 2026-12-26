@@ -168,6 +168,60 @@ fn command_writes_timed_layers_and_interchange_atoms() {
 }
 
 #[test]
+fn timecode_forms_match_on_real_mp4_and_incomplete_edit_is_refused() {
+    let dir = work();
+    let movie = dir.join("timecode-source.mp4");
+    call(&dir, "motion_graphics", json!({
+        "source":source(&dir), "output":movie,
+        "layers":[{"title":"Clock","font_size":7,"start_frame":0,"end_frame":4}]
+    }));
+    let object = dir.join("timecode-object.mp4");
+    let flat = dir.join("timecode-flat.mp4");
+    let object_result = call(&dir, "interchange_atoms", json!({
+        "source":movie,"output":object,"timecode":{"rate":"24","hours":1}
+    }));
+    let flat_result = call(&dir, "interchange_atoms", json!({
+        "source":movie,"output":flat,"timecode_rate":"24","timecode_hours":1
+    }));
+    assert_eq!(object_result["atoms"]["timecode"], flat_result["atoms"]["timecode"]);
+    assert_eq!(flat_result["atoms"]["timecode"], json!({
+        "rate":"24","hours":1,"minutes":0,"seconds":0,"frames":0,"drop_frame":false
+    }));
+    assert_eq!(fs::read(&object).unwrap(), fs::read(&flat).unwrap());
+
+    let numeric = dir.join("timecode-numeric.mp4");
+    call(&dir, "interchange_atoms", json!({
+        "source":movie,"output":numeric,"timecode_rate":24.0,"timecode_hours":1
+    }));
+    assert_eq!(fs::read(&object).unwrap(), fs::read(&numeric).unwrap());
+
+    let ratio = dir.join("ratio.mp4");
+    let spacing = dir.join("spacing.mp4");
+    call(&dir, "interchange_atoms", json!({
+        "source_path":movie,"output":ratio,"pixel_aspect_ratio":{"horizontal":4,"vertical":3}
+    }));
+    call(&dir, "interchange_atoms", json!({
+        "source":movie,"output":spacing,"horizontal":4,"vertical":3
+    }));
+    assert_eq!(fs::read(&ratio).unwrap(), fs::read(&spacing).unwrap());
+    assert_ne!(fs::read(&ratio).unwrap(), fs::read(&movie).unwrap());
+
+    for request in [
+        json!({"source":movie,"output":dir.join("missing-flat.mp4"),"timecode_hours":1}),
+        json!({"source":movie,"output":dir.join("missing-object.mp4"),"timecode":{"hours":1}}),
+    ] {
+        let output = PathBuf::from(request["output"].as_str().unwrap());
+        let result = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", &dir)
+            .args(["--interchange-atoms", &request.to_string()])
+            .output().unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("Missing timecode rate"));
+        assert!(!output.exists());
+    }
+}
+
+#[test]
 fn command_animates_video_properties() {
     let dir = work();
     let input = source(&dir);

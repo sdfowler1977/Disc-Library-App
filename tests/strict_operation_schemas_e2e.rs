@@ -1,20 +1,6 @@
-//! The strict-schema contract for every operation MCP tool.
-//!
-//! The audit (P2-3, P2-8) measured 25 of the 36 operation tools advertising
-//! `additionalProperties: true` while the engine silently ignored undeclared
-//! fields, so a mistyped key became a default-valued success. This file pins
-//! the repaired contract on every surface:
-//!
-//! - `tools/list` advertises a strict schema for every operation tool, with
-//!   the wrapped `input` form kept alongside the declared fields;
-//! - a mistyped or unknown field on `dvd_nav` returns an error, not a
-//!   default-valued success, and the wrapped form still reaches the engine;
-//! - every operation tool rejects an unknown field over `tools/call`;
-//! - the direct JSON-RPC method surface rejects unknown fields the same way;
-//! - the engine command line rejects the same unknown fields, while the
-//!   engine-only keys its modules consume still pass.
+//! Exercise the served operation catalog, protocol envelopes, CLI, and their effects.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -24,57 +10,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// Every operation the settings registry serves. The list is pinned here so a
-/// new operation without a declaration fails this file's first test.
-const OPERATIONS: [&str; 47] = [
-    "accel_kernels",
-    "audio_loudness",
-    "audio_mastering",
-    "audio_restoration",
-    "audio_route",
-    "audio_track_splitter",
-    "captions",
-    "capture_playbooks",
-    "capture_studio_widgets",
-    "codec_widgets",
-    "crash_safe_recover",
-    "disc_identify",
-    "disc_mastering",
-    "drive_health",
-    "drive_watch",
-    "dvd_nav",
-    "hotkey_macros",
-    "hw_encoder_tuning",
-    "interchange_atoms",
-    "keyframe_motion",
-    "layout_scaling",
-    "legacy_intake",
-    "library_catalog",
-    "live_chapter_markers",
-    "media_organizer",
-    "memory_budget",
-    "mixer_widgets",
-    "motion_graphics",
-    "multicam_sync",
-    "network_delivery",
-    "output_projector",
-    "proxy_smartrender",
-    "recording_pause",
-    "render_queue",
-    "restore_presets",
-    "scene_collections",
-    "scene_transitions",
-    "streaming_outputs",
-    "studio_audio_mixer",
-    "time_remap",
-    "timeline_edl",
-    "transport_srt",
-    "vhs_calibration",
-    "vhs_restore",
-    "video_filters",
-    "whep_studio",
-    "workload_scheduler",
-];
+use disc_library::settings_registry::OPERATIONS;
 
 fn scratch(name: &str) -> PathBuf {
     let root = std::env::current_dir()
@@ -119,7 +55,8 @@ fn free_port() -> u16 {
 
 /// The settings file with MCP enabled, so the headless server starts.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -141,7 +78,9 @@ impl Server {
         let mut stdout =
             BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -150,7 +89,7 @@ impl Server {
             }
             panic!("the server did not serve on loopback: {address:?} {err}");
         }
-        let key = fs::read_to_string(data.join("harness-v2.key"))
+        let key = fs::read_to_string(data.join("server.key"))
             .expect("the bearer key exists once the server starts");
         Server {
             port,
@@ -161,8 +100,8 @@ impl Server {
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port))
-            .expect("the server is reachable");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
             .expect("the read timeout is set");
@@ -172,8 +111,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -190,8 +133,12 @@ impl Server {
         let value = if body.is_empty() {
             Value::Null
         } else {
-            serde_json::from_slice(body)
-                .unwrap_or_else(|e| panic!("the response parses: {e}: {}", String::from_utf8_lossy(body)))
+            serde_json::from_slice(body).unwrap_or_else(|e| {
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
+            })
         };
         (status, value)
     }
@@ -227,12 +174,42 @@ impl Server {
         self.rpc("tools/list", json!({}))
     }
 
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        let result = self.rpc("tools/call", json!({"name":name,"arguments":arguments}));
+        assert_eq!(result["isError"], false, "{name}: {result}");
+        result
+            .get("structuredContent")
+            .expect("missing operation payload")
+            .clone()
+    }
+
+    fn rejects(&self, name: &str, arguments: Value, field: &str) {
+        let message = self.fails(name, arguments.clone());
+        assert!(
+            message.contains(field),
+            "{name}: {message}, expected {field}"
+        );
+        self.call("list_jobs", json!({}));
+        let (_, reply) =
+            self.post(&json!({"jsonrpc":"2.0","id":7,"method":name,"params":arguments}));
+        assert_eq!(reply["error"]["code"], -32602, "{name}: {reply}");
+        assert!(
+            reply["error"]["message"].as_str().unwrap().contains(field),
+            "{name}: {reply}"
+        );
+        self.call("list_jobs", json!({}));
+    }
+
     fn fails(&self, name: &str, arguments: Value) -> String {
         let result = self.rpc(
             "tools/call",
             json!({ "name": name, "arguments": arguments }),
         );
-        assert_eq!(result["isError"], json!(true), "the {name} call fails: {result}");
+        assert_eq!(
+            result["isError"],
+            json!(true),
+            "the {name} call fails: {result}"
+        );
         result["content"][0]["text"]
             .as_str()
             .unwrap_or("")
@@ -253,7 +230,7 @@ fn every_operation_tool_is_strict_and_dvd_nav_declares_its_full_surface() {
     let server = Server::start(&data);
     let catalog = server.handshake();
     let tools = catalog["tools"].as_array().expect("the tools array");
-    for name in OPERATIONS {
+    for &(name, _, _) in OPERATIONS {
         let tool = tools
             .iter()
             .find(|tool| tool["name"] == json!(name))
@@ -264,6 +241,21 @@ fn every_operation_tool_is_strict_and_dvd_nav_declares_its_full_surface() {
             json!(false),
             "{name} advertises a strict schema"
         );
+        assert_eq!(schema["oneOf"][1]["required"], json!(["input"]));
+        assert_eq!(schema["oneOf"][1]["maxProperties"], 1);
+        let direct = &schema["oneOf"][1]["properties"]["input"]["anyOf"][0];
+        assert_eq!(direct["additionalProperties"], false);
+        for key in direct["properties"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|k| *k != "input")
+        {
+            assert_eq!(
+                direct["properties"][key], schema["properties"][key],
+                "{name}.{key}"
+            );
+        }
         let input_types = schema["properties"]["input"]["type"]
             .as_array()
             .unwrap_or_else(|| panic!("{name} keeps the wrapped input form: {schema}"));
@@ -284,6 +276,8 @@ fn every_operation_tool_is_strict_and_dvd_nav_declares_its_full_surface() {
         props["action"]["enum"],
         json!([
             "play",
+            "menu_picture",
+            "subpicture_png",
             "next_chapter",
             "previous_chapter",
             "next_angle",
@@ -294,9 +288,7 @@ fn every_operation_tool_is_strict_and_dvd_nav_declares_its_full_surface() {
             "previous_subtitle",
             "subtitles_off",
             "advance",
-            "open_menu",
-            "menu_picture",
-            "subpicture_png"
+            "open_menu"
         ]),
         "the dvd_nav action enum lists every engine action"
     );
@@ -312,7 +304,6 @@ fn every_operation_tool_is_strict_and_dvd_nav_declares_its_full_surface() {
         "chapter",
         "angle",
         "audio",
-        "subtitle",
         "millis",
         "menu_title",
         "menu_number",
@@ -323,6 +314,35 @@ fn every_operation_tool_is_strict_and_dvd_nav_declares_its_full_surface() {
             json!("integer"),
             "the dvd_nav {key} field is a whole number"
         );
+    }
+    assert_eq!(props["subtitle"]["type"], json!(["integer", "null"]));
+    assert!(tools.iter().any(|t| t["name"] == "settings_describe"));
+    for (name, keys) in [
+        ("audio_restoration","downmix format maximum_gain_db media minimum_gain_db source_path track"),
+        ("capture_playbooks","limits source_path"),
+        ("capture_studio_widgets","live state"),
+        ("codec_widgets","bitrate_kbps codec frame_rate hardware height quality width"),
+        ("drive_watch","cancel_job"),
+        ("hotkey_macros","mute persist save_path scene shortcut source_name source_path track source_wav resource_mode"),
+        ("interchange_atoms","drop_frame pixel_aspect_ratio rate source_path timecode"),
+        ("keyframe_motion","source_path"),
+        ("media_organizer","album apply artist directory extensions genre probe_content source_path track undo year"),
+        ("mixer_widgets","format maximum_gain_db media minimum_gain_db source_path tracks"),
+        ("motion_graphics","degrees easing end_degrees end_opacity end_x end_y keyframes opacity position scale source_path start_opacity start_x start_y"),
+        ("multicam_sync","format media source_path"),
+        ("proxy_smartrender","source_path"),
+        ("render_queue","ids name persistent preset queue settings"),
+        ("scene_transitions","format media source_path"),
+        ("studio_audio_mixer","format maximum_gain_db media minimum_gain_db source_path"),
+        ("time_remap","format media source_path"),
+        ("timeline_edl","source_path"),
+        ("transport_srt","source_path"),
+        ("video_filters","effects source_path"),
+    ] {
+        let schema = &tools.iter().find(|tool|tool["name"] == name).unwrap()["inputSchema"];
+        for key in keys.split_whitespace() {
+            assert!(schema["properties"].get(key).is_some(),"{name}.{key}");
+        }
     }
     assert_eq!(
         props["state"]["enum"],
@@ -340,9 +360,15 @@ fn dvd_nav_mistyped_and_unknown_fields_error_instead_of_defaults() {
     // The audit probe: a mistyped field returns an error, not a success on
     // values the client did not intend.
     let mistyped = server.fails("dvd_nav", json!({"titel": "1"}));
-    assert!(mistyped.contains("Unknown dvd_nav field 'titel'"), "{mistyped}");
+    assert!(
+        mistyped.contains("Unknown dvd_nav field 'titel'"),
+        "{mistyped}"
+    );
     let unknown = server.fails("dvd_nav", json!({"bogus": 1}));
-    assert!(unknown.contains("Unknown dvd_nav field 'bogus'"), "{unknown}");
+    assert!(
+        unknown.contains("Unknown dvd_nav field 'bogus'"),
+        "{unknown}"
+    );
     let wrong_type = server.fails("dvd_nav", json!({"title": "x"}));
     assert!(wrong_type.contains("Invalid title"), "{wrong_type}");
     let mixed = server.fails("dvd_nav", json!({"input": "{}", "title": 1}));
@@ -351,112 +377,349 @@ fn dvd_nav_mistyped_and_unknown_fields_error_instead_of_defaults() {
         "{mixed}"
     );
 
-    // The wrapped form is still accepted: the engine parses the text and its
-    // own table rejects the mistyped key inside it.
-    let wrapped = server.fails("dvd_nav", json!({"input": "{\"titel\":1}"}));
-    assert!(wrapped.contains("unknown field \"titel\""), "{wrapped}");
+    server.rejects("dvd_nav", json!({"input":"{\"titel\":1}"}), "titel");
+    let mut packet = vec![
+        0, 0, 0, 4, 0, 0x5a, 0, 0, 0, 1, 2, 3, 0xe1, 0x42, 4, 0xf0, 3, 5, 0, 0, 3, 0, 0, 1, 6, 0,
+        0x1e, 0, 0x21, 0xff, 0x90, 0, 0x30, 0x90, 0, 0x30,
+    ];
+    let len = packet.len() as u16;
+    packet[..2].copy_from_slice(&len.to_be_bytes());
+    let spu = data.join("menu.spu");
+    let clut = data.join("palette.clut");
+    fs::write(&spu, packet).unwrap();
+    let mut colors = [0u8; 48];
+    colors[42..45].copy_from_slice(&[255, 128, 128]);
+    fs::write(&clut, colors).unwrap();
+    for i in 0..3 {
+        let output = data.join(format!("menu-{i}.png"));
+        let request =
+            json!({"action":"subpicture_png","packet":spu,"palette":clut,"output":output});
+        let result = server.call("dvd_nav", forms(&request)[i].clone());
+        assert!(result.is_object(), "{result}");
+        let bytes = fs::read(output).unwrap();
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(&bytes[16..24], &[0, 0, 0, 4, 0, 0, 0, 2]);
+    }
+}
 
-    // A well-formed wrapped request passes the schema layer and reaches the
-    // engine; whatever stops it there is the disc, not the schema.
-    let reached = server.rpc(
-        "tools/call",
-        json!({"name": "dvd_nav", "arguments": {"input": "{\"action\":\"play\",\"source\":\"/nonexistent-disc\"}"}}),
-    );
-    assert!(reached.get("error").is_none(), "no transport error: {reached}");
-    if reached["result"]["isError"] == json!(true) {
-        let text = reached["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap_or("");
-        assert!(!text.contains("Use either input or direct"), "{text}");
-        assert!(!text.starts_with("Invalid"), "{text}");
-        assert!(!text.starts_with("Unknown dvd_nav field"), "{text}");
+fn forms(request: &Value) -> [Value; 3] {
+    [
+        request.clone(),
+        json!({"input":request}),
+        json!({"input":request.to_string()}),
+    ]
+}
+
+#[test]
+fn all_registered_operations_reject_unknown_keys_before_execution() {
+    let data = scratch("strict-requests");
+    let server = Server::start(&data);
+    server.handshake();
+    for &(name, _, _) in OPERATIONS {
+        let request = json!({"zzz_bogus":true});
+        for payload in forms(&request) {
+            server.rejects(name, payload, "zzz_bogus");
+        }
+        let flag = format!("--{}", name.replace('_', "-"));
+        let error = cli_failure(&data, &flag, request);
+        assert!(error.contains("zzz_bogus"), "{name}: {error}");
+        assert!(command(&data, &["--settings-get", "capture.mode"])
+            .output()
+            .unwrap()
+            .status
+            .success());
     }
 }
 
 #[test]
-fn every_operation_tool_rejects_an_unknown_field_over_mcp() {
-    let data = scratch("strict-unknown-fields");
+fn unnamed_budget_modules_keep_the_engine_diagnostic_without_changing_residency() {
+    let data = scratch("strict-modules");
     let server = Server::start(&data);
-    let _ = server.handshake();
-    for name in OPERATIONS {
-        let payload = match name {
-            "audio_loudness" | "audio_mastering" => {
-                json!({"source": "missing.wav", "output": "out.wav", "zzz_bogus": true})
-            }
-            "audio_route" => {
-                json!({"sources": [{"source": "missing.wav"}], "output": "out.wav", "zzz_bogus": true})
-            }
-            _ => json!({"zzz_bogus": true}),
-        };
-        let error = server.fails(name, payload);
-        // The schema layer names the unknown key; the vhs family's own arm and
-        // the module-validated operations word their unknown-field rejection
-        // differently, and all are errors rather than a silent drop.
-        let rejected = error.contains("Invalid zzz_bogus")
-            || error.contains(&format!("Unknown {name} field 'zzz_bogus'"))
-            || error.contains(&format!("Unknown {name} field \"zzz_bogus\""))
-            || error.contains(&format!("{name}: unknown field \"zzz_bogus\""));
-        assert!(
-            rejected,
-            "{name} rejects the unknown field: {error}"
-        );
+    server.handshake();
+    let status = || server.call("memory_budget", json!({"action":"status"}))["modules"].clone();
+    let before = status();
+    assert!(before.is_array());
+    for action in ["load", "touch", "unload"] {
+        for payload in forms(&json!({"action":action, "name":""})) {
+            server.rejects("memory_budget", payload.clone(), "names no module");
+            let message = cli_failure(&data, "--memory-budget", payload);
+            assert!(message.contains("names no module"), "{message}");
+            assert_eq!(status(), before);
+        }
     }
 }
 
 #[test]
-fn direct_json_rpc_rejects_unknown_fields_on_operation_methods() {
-    let data = scratch("strict-direct-rpc");
+fn live_hotkey_typos_and_key_up_do_not_fire_actions() {
+    let data = scratch("strict-keys");
+    // Automatic track allocation starts with no tracks on a fresh server.
+    assert!(command(&data, &["--settings-set", "studio.audio_tracks=1"])
+        .output()
+        .unwrap()
+        .status
+        .success());
     let server = Server::start(&data);
-    let _ = server.handshake();
-    for name in [
-        "dvd_nav",
-        "transport_srt",
+    server.handshake();
+    let muted = || {
+        let status = server.call("studio_status", json!({}));
+        status["audio_tracks"][0]["muted"]
+            .as_bool()
+            .unwrap_or_else(|| panic!("missing track 1 mute state: {status}"))
+    };
+    let before = muted();
+    assert!(!before);
+    let binding = json!({"stroke":"ctrl+q","bindings":{"ctrl+q":{"kind":"toggle_source_mute"}}});
+    let mut typo = binding.clone();
+    typo["preesed"] = json!(false);
+    let mut nested = binding.clone();
+    nested["bindings"]["ctrl+q"]["muted"] = json!(true);
+    let mut keyup = binding.clone();
+    keyup["pressed"] = json!(false);
+    for i in 0..3 {
+        for (bad, field) in [(&typo, "preesed"), (&nested, "bindings.ctrl+q.muted")] {
+            server.rejects("hotkey_macros", forms(bad)[i].clone(), field);
+            assert_eq!(muted(), before);
+        }
+        let result = server.call("hotkey_macros", forms(&keyup)[i].clone());
+        assert_eq!(result["actions_run"], 0);
+        assert_eq!(muted(), before);
+        let result = server.rpc("hotkey_macros", forms(&binding)[i].clone());
+        assert_eq!(result["actions_run"], 1);
+        assert_ne!(muted(), before);
+        server.call("hotkey_macros", forms(&binding)[i].clone());
+        assert_eq!(muted(), before);
+    }
+    let list = json!([{"stroke":"ctrl+q","operation":{"kind":"toggle_source_mute"}}]);
+    for args in [
+        json!({"stroke":"ctrl+q","bindings":list}),
+        json!({"stroke":"ctrl+q","bindings":list.to_string()}),
+        json!({"stroke":"ctrl+q","profile":{"format":"hotkey-macro-profile",
+               "bindings":list,"macros":[],"rules":[]}}),
+    ] {
+        let mut bad = args.clone();
+        bad["focused"] = json!(false);
+        bad["preesed"] = json!(false);
+        server.rejects("hotkey_macros", json!({"input":bad}), "preesed");
+        assert_eq!(muted(), before);
+        assert_eq!(server.call("hotkey_macros", args)["actions_run"], 1);
+        assert_ne!(muted(), before);
+        server.call("hotkey_macros", binding.clone());
+        assert_eq!(muted(), before);
+    }
+    server.rejects(
         "hotkey_macros",
-        "timeline_edl",
-        "render_queue",
-        "output_projector",
-        "audio_track_splitter",
-        "library_catalog",
-    ] {
-        let (status, reply) = server.post(&json!({
-            "jsonrpc": "2.0",
-            "id": 7,
-            "method": name,
-            "params": {"zzz_bogus": 1},
-        }));
-        assert_eq!(status, 200, "{name} is answered");
-        assert_eq!(
-            reply["error"]["code"],
-            json!(-32602),
-            "{name} rejects the unknown field: {reply}"
+        json!({"stroke":"ctrl+q",
+        "bindings":nested["bindings"].to_string()}),
+        "bindings.ctrl+q.muted",
+    );
+    assert_eq!(muted(), before);
+}
+
+#[test]
+fn capture_and_filter_nested_errors_are_atomic() {
+    let data = scratch("strict-fields");
+    let server = Server::start(&data);
+    server.handshake();
+    let source = data.join("image.ppm");
+    let mut ppm = b"P6\n4 2\n255\n".to_vec();
+    ppm.extend(0u8..24);
+    fs::write(&source, ppm).unwrap();
+    for i in 0..3 {
+        let snapshot = server.call(
+            "capture_studio_widgets",
+            forms(&json!({"state":{},"live":{"recording":true}}))[i].clone(),
         );
+        assert_eq!(snapshot["live"]["recording"], false);
+        let saved = fs::read(data.join("studio.json")).unwrap();
+        for (bad, field) in [
+            (
+                json!({"state":{"widget.disc-library.capture-studio":{"coedc":"av1"}}}),
+                "state.widget.disc-library.capture-studio.coedc",
+            ),
+            (
+                json!({"commands":[{"command":"set_frame_rate","parameter":"60"},{"command":"start_capture","preesed":false}]}),
+                "commands[1].preesed",
+            ),
+            (
+                json!({"commands":[{"command":"select_codec","parameter":"hevc","rows":2}]}),
+                "commands[0].rows",
+            ),
+        ] {
+            server.rejects("capture_studio_widgets", forms(&bad)[i].clone(), field);
+            assert_eq!(fs::read(data.join("studio.json")).unwrap(), saved);
+            assert_eq!(
+                server.call("capture_studio_widgets", json!({}))["state"],
+                snapshot["state"]
+            );
+        }
+        let output = data.join(format!("crop-{i}.ppm"));
+        let mut crop = json!({"source":source,"output":output,"effects":[{"effect":"crop_pad","crop_width":2,"crop_height":2}]});
+        crop["effects"][0]["crop_widht"] = json!(3);
+        server.rejects(
+            "video_filters",
+            forms(&crop)[i].clone(),
+            "effects[0].crop_widht",
+        );
+        assert!(!output.exists());
+        crop["effects"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("crop_widht");
+        server.call("video_filters", forms(&crop)[i].clone());
+        let bytes = fs::read(&output).unwrap();
+        assert!(bytes.starts_with(b"P6\n2 2\n255\n"), "{bytes:?}");
+        assert_eq!(&bytes[11..], &[0, 1, 2, 3, 4, 5, 12, 13, 14, 15, 16, 17]);
+    }
+}
+
+fn tone(path: &Path) {
+    let mut bytes = b"RIFF".to_vec();
+    bytes.extend(16_036u32.to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    bytes.extend(16u32.to_le_bytes());
+    bytes.extend(1u16.to_le_bytes());
+    bytes.extend(1u16.to_le_bytes());
+    bytes.extend(8_000u32.to_le_bytes());
+    bytes.extend(16_000u32.to_le_bytes());
+    bytes.extend(2u16.to_le_bytes());
+    bytes.extend(16u16.to_le_bytes());
+    bytes.extend(b"data");
+    bytes.extend(16_000u32.to_le_bytes());
+    for i in 0..8000 {
+        bytes.extend(
+            ((5000.0 * (std::f64::consts::TAU * 440.0 * i as f64 / 8000.0).sin()) as i16)
+                .to_le_bytes(),
+        );
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn mixer_bounds_and_multiline_playbooks_publish_audio_on_each_route() {
+    let data = scratch("strict-sound");
+    let server = Server::start(&data);
+    server.handshake();
+    let source = data.join("in.wav");
+    tone(&source);
+    for (op, mut request, frames) in [
+        (
+            "studio_audio_mixer",
+            json!({"source":source,"gain_db":2,"minimum_gain_db":-10,"maximum_gain_db":6}),
+            8000,
+        ),
+        (
+            "capture_playbooks",
+            json!({"source":source,"limits":{"playbook_lines":5},"text":"# Recording\n```action\ntrim start_ms=0 end_ms=100\n```\n"}),
+            800,
+        ),
+    ] {
+        let mut reference = None;
+        for i in 0..7 {
+            let output = data.join(format!("{op}-{i}.wav"));
+            request["output"] = json!(output);
+            let mut typo = request.clone();
+            let field = if op == "capture_playbooks" {
+                typo["limits"]["playbok_lines"] = json!(7);
+                "limits.playbok_lines"
+            } else {
+                typo["max_gain_dbb"] = json!(5);
+                "max_gain_dbb"
+            };
+            let flag = format!("--{}", op.replace('_', "-"));
+            let payload = forms(&request)[i % 3].clone();
+            if i == 6 {
+                assert!(cli_failure(&data, &flag, typo).contains(field));
+            } else {
+                server.rejects(op, forms(&typo)[i % 3].clone(), field);
+            }
+            assert!(!output.exists());
+            let result: Value = match i {
+                0..=2 => server.call(op, payload),
+                3..=5 => server.rpc(op, payload),
+                _ => {
+                    let answer = command(&data, &[&flag, &request.to_string()])
+                        .output()
+                        .unwrap();
+                    assert!(
+                        answer.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&answer.stderr)
+                    );
+                    serde_json::from_slice(&answer.stdout).unwrap()
+                }
+            };
+            assert_eq!(result["frames"], frames, "{result}");
+            if op == "capture_playbooks" {
+                assert_eq!(result["actions_run"], 1);
+            }
+            let bytes = fs::read(output).unwrap();
+            assert_eq!(&bytes[..4], b"RIFF");
+            assert_eq!(&bytes[24..28], &8000u32.to_le_bytes());
+            let align = u16::from_le_bytes(bytes[32..34].try_into().unwrap()) as usize;
+            let start = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+            assert_eq!(bytes.len() - start, align * frames);
+            assert!(bytes[start..].iter().any(|&b| b != 0));
+            assert_eq!(&bytes, reference.get_or_insert_with(|| bytes.clone()));
+        }
     }
 }
 
 #[test]
-fn engine_cli_rejects_unknown_fields_on_every_surface() {
-    let data = scratch("strict-cli");
-    // The table-driven operations refuse a key no module consumes, on the
-    // command line exactly as they do over MCP.
-    for (flag, input) in [
-        ("--dvd-nav", json!({"titel": 1})),
-        ("--audio-restoration", json!({"source": "x.wav", "bogus": 1})),
-        ("--transport-srt", json!({"action": "listen", "zzz": 1})),
-        ("--timeline-edl", json!({"text": "x", "bogus": 1})),
-        ("--hotkey-macros", json!({"stroke": "ctrl+q", "bogus": 1})),
+fn rejected_saved_defaults_leave_last_working_values_in_place() {
+    let data = scratch("strict-settings");
+    let server = Server::start(&data);
+    server.handshake();
+    for (key, good, bad) in [
+        (
+            "capture_studio_widgets",
+            json!({"state":{}}),
+            json!({"state":{},"commands":[{"command":"start_capture"}]}),
+        ),
+        (
+            "dvd_nav",
+            json!({"title":2,"subtitle":null}),
+            json!({"titel":7}),
+        ),
+        (
+            "video_filters",
+            json!({"amount":1.25}),
+            json!({"ammount":5}),
+        ),
+        (
+            "video_filters",
+            json!({"amount":1.25}),
+            json!({"effects":[{"effect":"crop_pad","crop_widht":3}]}),
+        ),
+        (
+            "capture_playbooks",
+            json!({"limits":{"playbook_lines":5}}),
+            json!({"limits":{"playbok_lines":5}}),
+        ),
     ] {
-        let error = cli_failure(&data, flag, input);
+        let result = command(&data, &["--settings-set", &format!("{key}={good}")])
+            .output()
+            .unwrap();
         assert!(
-            error.contains("unknown field"),
-            "{flag} rejects the unknown field: {error}"
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
         );
+        let previous = fs::read(data.join("studio.json")).unwrap();
+        assert!(
+            !command(&data, &["--settings-set", &format!("{key}={bad}")])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(data.join("studio.json")).unwrap(), previous);
+        let stored = server.call("settings_get", json!({"key":key}));
+        assert_eq!(
+            serde_json::from_str::<Value>(stored["value"].as_str().unwrap()).unwrap(),
+            good
+        );
+        server.fails("settings_set", json!({"key":key,"value":bad.to_string()}));
+        assert_eq!(fs::read(data.join("studio.json")).unwrap(), previous);
+        server.call("list_jobs", json!({}));
     }
-    // An engine-only key its module consumes still passes the table: the
-    // media writer reads bitrate_kbps, so only the missing file stops it.
-    let error = cli_failure(
-        &data,
-        "--audio-restoration",
-        json!({"source": "missing.wav", "bitrate_kbps": 320}),
-    );
-    assert!(!error.contains("unknown field"), "{error}");
 }
