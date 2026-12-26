@@ -502,6 +502,12 @@ pub fn cli(a: &[String]) -> R<String> {
      )?;
      std::thread::sleep(std::time::Duration::from_secs(secs));
      let summary = handle.stop()?;
+     let copy = if runtime_reg.get_bool("capture.clean_copy").unwrap_or(false) {
+         match crate::ad_breaks::capture_copy(&summary.output) {
+             Ok(value) => format!("\nClean copy: {value}"),
+             Err(error) => format!("\nClean copy failed: {error}"),
+         }
+     } else { String::new() };
      if matches!(
          resolved_container,
          crate::container_recording::RecordingContainer::Mp4
@@ -510,7 +516,7 @@ pub fn cli(a: &[String]) -> R<String> {
      ) {
          let probe = crate::mp4_mux::probe_mp4(&summary.output)?;
          Ok(format!(
-             "Captured {} (container={}, {} frames, {}ms, backend={}, moov={}, mdat={}, tracks={})",
+             "Captured {} (container={}, {} frames, {}ms, backend={}, moov={}, mdat={}, tracks={}){copy}",
              summary.output.display(),
              resolved_container.key(),
              summary.frames,
@@ -523,7 +529,7 @@ pub fn cli(a: &[String]) -> R<String> {
      } else {
          let bytes = fs::metadata(&summary.output).map(|m| m.len()).unwrap_or(0);
          Ok(format!(
-             "Captured {} (container={}, {} frames, {}ms, bytes={}, backend={})",
+             "Captured {} (container={}, {} frames, {}ms, bytes={}, backend={}){copy}",
              summary.output.display(),
              resolved_container.key(),
              summary.frames,

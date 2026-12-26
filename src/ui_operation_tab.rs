@@ -3891,6 +3891,31 @@ fn operation_result_lines(
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "ad_breaks" {
+            let count = |key: &str| resp[key].as_array().map_or(0, Vec::len);
+            let mut lines = vec![format!(
+                "Breaks found  {}  ·  Cuts applied  {}  ·  Chapters  {}  ·  Retained  {} ms",
+                count("breaks"), count("cuts"), count("markers"), resp["duration_ms"]
+            )];
+            if resp["action"] == "analyze" {
+                lines.push("Review the proposed intervals under Export → Cuts. Removing every row keeps the full recording.".into());
+            }
+            for key in ["output", "sidecar"] {
+                if let Some(path) = resp[key].as_str() { push_wrapped(&mut lines, format!("Saved {path}")); }
+            }
+            for item in resp["breaks"].as_array().into_iter().flatten() {
+                let cues = item["cues"].as_array().into_iter().flatten()
+                    .filter_map(OperationValue::as_str).collect::<Vec<_>>().join(", ");
+                lines.push(format!("Detected {} – {} ms  ·  score {}  ·  {cues}", item["start_ms"], item["end_ms"], item["score"]));
+            }
+            for item in resp["cuts"].as_array().into_iter().flatten() {
+                lines.push(format!("Removed {} – {} ms", item["start_ms"], item["end_ms"]));
+            }
+            for item in resp["markers"].as_array().into_iter().flatten() {
+                lines.push(format!("{} ms  ·  {}", item["at_ms"], item["label"].as_str().unwrap_or_default()));
+            }
+            return Some((lines, "Page"));
+        }
         if kind == "render_queue" && resp["jobs"].is_array() {
             return Some((crate::queue_widgets::render_lines(resp), "Jobs"));
         }
@@ -4222,6 +4247,9 @@ struct OperationPanel {
     steps_page: usize,
     list_page: usize,
     rows: BTreeMap<String, Vec<OperationValue>>,
+    review_source: Option<String>,
+    review_row: Option<usize>,
+    break_defaults: BTreeMap<String, String>,
     list: Option<String>,
     queue_updates: Option<Receiver<Result<OperationValue, String>>>,
     job_page: usize,
@@ -4267,6 +4295,9 @@ impl Default for OperationPanel {
             steps_page: 0,
             list_page: 0,
             rows: BTreeMap::new(),
+            review_source: None,
+            review_row: None,
+            break_defaults: BTreeMap::new(),
             list: None,
             queue_updates: None,
             job_page: 0,
@@ -4293,7 +4324,14 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
-        if self.kind == "dvd_nav" {
+        if self.kind == "ad_breaks" {
+            fields.retain(|f| match f.split(':').next().unwrap_or_default() {
+                "source" => true,
+                "output" => self.action != "analyze",
+                "cuts" => self.action == "export",
+                _ => self.action != "auto",
+            });
+        } else if self.kind == "dvd_nav" {
             fields.retain(|field| matches!(*field, "source:path" | "output:path")
                 || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
         } else if self.kind == "library_catalog" {
@@ -4637,6 +4675,7 @@ impl OperationPanel {
                 | "captions"
                 | "streaming_outputs"
                 | "live_chapter_markers"
+                | "ad_breaks"
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
@@ -4907,6 +4946,14 @@ impl OperationPanel {
             values.insert(key.to_owned(), value);
         }
         for (key, rows) in &self.rows {
+            if self.kind == "ad_breaks" {
+                if self.action == "auto" || (key == "cuts" && self.action != "export") { continue; }
+                if self.review_source.as_ref().is_some_and(|s| s != &self.source) {
+                    return Err("The source changed. Analyze it before applying edits.".into());
+                }
+                values.insert(key.clone(), OperationValue::Array(rows.clone()));
+                continue;
+            }
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
             if self.kind == "audio_track_splitter" && !matches!(self.action, "analyze" | "split") { continue; }
             if self.kind == "streaming_outputs" {
@@ -5202,6 +5249,14 @@ impl App {
             return Ok(());
         }
         if let Some(field) = key.strip_prefix("op:list:") {
+            if self.operation.kind == "ad_breaks" {
+                self.operation.review_row = None;
+                self.operation.job_page = 0;
+                if self.operation.review_source.as_ref().is_some_and(|s| s != &self.operation.source) {
+                    self.operation.rows.clear();
+                }
+                self.operation.review_source = Some(self.operation.source.clone());
+            }
             self.operation.list = Some(field.to_owned());
             self.operation.list_page = 0;
             self.operation.editing = "";
@@ -5254,6 +5309,20 @@ impl App {
         }
         if let Some(field) = self.operation.list.clone() {
             if field == "__steps" { return Err("Choose a media step action".into()); }
+            if self.operation.kind == "ad_breaks" {
+                if let Some(index) = key.strip_prefix("op:review:") {
+                    let index = index.parse::<usize>().map_err(|_| "Invalid interval")?;
+                    let rows = self.operation.rows.entry(field.clone()).or_default();
+                    if index >= rows.len() { return Err("Choose an existing row".into()); }
+                    self.operation.review_row = Some(index);
+                    let row = &rows[index];
+                    for (name, value) in row.as_object().ok_or("Invalid row")? {
+                        self.operation.fields.insert(format!("cell.{name}"),
+                            value.as_str().map(str::to_owned).unwrap_or_else(|| value.to_string()));
+                    }
+                    return Ok(());
+                }
+            }
             if key == "op:row" {
                 let mut row = serde_json::Map::new();
                 for (name, kind) in list_columns(self.operation.kind, &field) {
@@ -5311,14 +5380,28 @@ impl App {
                 if row.is_empty() {
                     return Err("Enter a row before adding it".into());
                 }
-                self.operation
-                    .rows
-                    .entry(field)
-                    .or_default()
-                    .push(OperationValue::Object(row));
+                let rows = self.operation.rows.entry(field).or_default();
+                if self.operation.kind == "ad_breaks" {
+                    if row.len() != 2 { return Err("Complete both fields before saving".into()); }
+                    if let Some(index) = self.operation.review_row.take() {
+                        *rows.get_mut(index).ok_or("Choose an existing row")? = OperationValue::Object(row);
+                    } else {
+                        rows.push(OperationValue::Object(row));
+                    }
+                } else {
+                    rows.push(OperationValue::Object(row));
+                }
             } else if key == "op:row-undo" {
-                self.operation.rows.entry(field).or_default().pop();
+                let rows = self.operation.rows.entry(field).or_default();
+                if self.operation.kind == "ad_breaks" && self.operation.review_row.is_some() {
+                    let index = self.operation.review_row.take().unwrap();
+                    if index >= rows.len() { return Err("Choose an existing row".into()); }
+                    rows.remove(index);
+                } else {
+                    rows.pop();
+                }
             } else if key == "op:row-close" {
+                self.operation.review_row = None;
                 self.operation.list = None;
             } else {
                 return Err("Finish editing the list first".into());
@@ -5349,6 +5432,12 @@ impl App {
             self.operation.action = if value == "transport_srt" {
                 self.operation.role = "caller";
                 "send"
+            } else if value == "ad_breaks" {
+                self.operation.output.clear();
+                let defaults = crate::engine_cli::operation_input("ad_breaks", "{}", true)?;
+                self.operation.break_defaults = defaults.as_object().into_iter().flatten()
+                    .map(|(key, value)| (key.clone(), format!("Default  {value}"))).collect();
+                "auto"
             } else if value == "dvd_nav" {
                 "play"
             } else if value == "network_delivery" {
@@ -5607,6 +5696,7 @@ impl App {
             }
             if value == "layout_scaling" { self.operation.fields.insert("action".into(), "profile".into()); }
             self.operation.rows.clear();
+            self.operation.review_source = None;
             self.operation.job_page = 0;
             self.operation.queue_updates = None;
             self.operation.refreshing = false;
@@ -5689,6 +5779,15 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "ad_breaks" {
+                if (value == "chapters") != (self.operation.action == "chapters") {
+                    self.operation.output.clear();
+                }
+                if self.operation.review_source.as_ref().is_some_and(|s| s != &self.operation.source) {
+                    self.operation.rows.clear();
+                    self.operation.review_source = None;
+                }
+            }
             self.operation.editing = "";
             self.operation.dynamic_editing.clear();
             self.operation.menu_frame = None;
@@ -5916,6 +6015,7 @@ impl App {
         c.txt(x, y, w, label, 14, true, SOFT);
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
+        let default = self.operation.break_defaults.get(key).cloned();
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
@@ -5931,7 +6031,13 @@ impl App {
             entry_width,
             35,
             &format!("op:field:{key}"),
-            if value.is_empty() {
+            if value.is_empty() && self.operation.kind == "ad_breaks" && !active {
+                match key {
+                    "source" => "Choose a recording",
+                    "output" => "Automatic, beside the source",
+                    _ => default.as_deref().unwrap_or("Click to enter"),
+                }
+            } else if value.is_empty() {
                 "Click to enter"
             } else if key == "passphrase" || key == "stream_key" {
                 "••••••••"
@@ -5972,6 +6078,12 @@ impl App {
                 self.operation.refreshing = false;
                 self.operation.result = match result {
                     Ok(v) => {
+                        if self.operation.kind == "ad_breaks" && v["action"] == "analyze" {
+                            self.operation.review_source = v["source"].as_str().map(str::to_owned);
+                            if let Some(cuts) = v["proposed_cuts"].as_array() {
+                                self.operation.rows.insert("cuts".into(), cuts.clone());
+                            }
+                        }
                         self.operation.last_response = Some(v.clone());
                         let job = v["jobs"]
                             .as_array()
@@ -6248,9 +6360,35 @@ impl App {
                 }
             }
             let y = 184 + columns.len().saturating_sub(page * per_page).min(per_page).div_ceil(3) as i32 * 76;
-            self.btn(c, x + 24, y, 152, 38, "op:row", "Add row", 1);
-            self.btn(c, x + 184, y, 152, 38, "op:row-undo", "Undo last row", 0);
+            let editing_row = self.operation.kind == "ad_breaks" && self.operation.review_row.is_some();
+            self.btn(c, x + 24, y, 152, 38, "op:row", if editing_row { "Save changes" } else { "Add row" }, 1);
+            self.btn(c, x + 184, y, 152, 38, "op:row-undo", if editing_row { "Remove row" } else { "Undo last row" }, 0);
             self.btn(c, x + 344, y, 152, 38, "op:row-close", "Done", 2);
+            if self.operation.kind == "ad_breaks" {
+                c.txt(x + 24, y + 50, width - 48,
+                    "Select a row to change or remove it. Done closes the editor without saving unfinished changes.",
+                    14, false, SOFT);
+                let limit = ((h - y - 150) / 38).max(1) as usize;
+                let pages = count.div_ceil(limit).max(1);
+                self.operation.job_page = self.operation.job_page.min(pages - 1);
+                let page = self.operation.job_page;
+                if page > 0 { self.btn(c, x + width - 180, y, 68, 38, &format!("op:jobs:{}",page-1), "‹", 0); }
+                if page+1 < pages { self.btn(c, x + width - 100, y, 68, 38, &format!("op:jobs:{}",page+1), "›", 0); }
+                let rows = self.operation.rows.get(&field).into_iter().flatten().enumerate()
+                    .skip(page * limit).take(limit).map(|(i,row)| {
+                        let label = if field == "cuts" {
+                            format!("{} – {} ms", row["start_ms"], row["end_ms"])
+                        } else {
+                            format!("{} ms   {}", row["at_ms"], row["label"].as_str().unwrap_or_default())
+                        };
+                        (i, label)
+                    }).collect::<Vec<_>>();
+                for (line, (i, label)) in rows.into_iter().enumerate() {
+                    self.btn(c, x + 24, y + 80 + line as i32 * 38, width - 48, 34,
+                        &format!("op:review:{i}"), &label, if self.operation.review_row == Some(i) { 1 } else { 0 });
+                }
+                return;
+            }
             if let Some(rows) = self.operation.rows.get(&field) {
                 for (i, row) in rows
                     .iter()
@@ -6304,7 +6442,16 @@ impl App {
             x + 24,
             140,
             width - 48,
-            "Choose an operation. Run it now or add a step for the next render or recording.",
+            if self.operation.kind == "ad_breaks" {
+                match self.operation.action {
+                    "auto" => "Save a separate copy without detected ads, plus a chapter file. The original stays unchanged.",
+                    "analyze" => "Find breaks and chapter points without writing files. Adjust the detection thresholds below.",
+                    "export" => "Edit cut intervals and chapter markers in source milliseconds. Leave output blank for an automatic name.",
+                    _ => "Save chapter markers for the full recording, including any manual markers.",
+                }
+            } else {
+                "Choose an operation. Run it now or add a step for the next render or recording."
+            },
             14,
             false,
             SOFT,
@@ -6366,6 +6513,10 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                ("ad_breaks", "auto") => "Auto cut",
+                ("ad_breaks", "analyze") => "Analyze",
+                ("ad_breaks", "export") => "Export",
+                ("ad_breaks", "chapters") => "Chapters",
                 ("output_projector", "targets") => "Targets",
                 ("output_projector", "open") => "Open",
                 ("output_projector", "render_frame") => "Render frame",
@@ -6510,6 +6661,14 @@ impl App {
             let fy = top + (i / 3) as i32 * 70;
             if kind == "list" {
                 let rows = self.operation.rows.get(key).map_or(0, Vec::len);
+                let summary = if self.operation.kind == "ad_breaks" && key == "cuts" {
+                    match self.operation.rows.get(key) {
+                        None => "Automatic cuts".to_owned(),
+                        Some(list) if list.is_empty() => "Keep entire recording".to_owned(),
+                        Some(_) => format!("Review intervals   ·   {rows}"),
+                    }
+                } else if rows == 1 { "Edit list   ·   1 row".into() }
+                else { format!("Edit list   ·   {rows} rows") };
                 c.txt(fx, fy, col, &key.replace('_', " "), 14, true, SOFT);
                 self.btn(
                     c,
@@ -6518,7 +6677,7 @@ impl App {
                     col,
                     35,
                     &format!("op:list:{key}"),
-                    &format!("Edit list   ·   {rows} rows"),
+                    &summary,
                     0,
                 );
             } else if kind == "bool" {
@@ -6634,7 +6793,18 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.action == "menu_picture" {
+                let label = if self.operation.kind == "ad_breaks" {
+                    match key {
+                        "source" => "Recording".into(),
+                        "output" if self.operation.action == "chapters" => "Chapter file (.json)".into(),
+                        "output" => "New recording (optional)".into(),
+                        _ => crate::settings_registry::AD_THRESHOLDS.iter()
+                            .find(|(name,..)| name.strip_prefix("ad_breaks.") == Some(key))
+                            .map(|(_,label,unit,..)| if *unit == crate::settings_registry::Unit::Milliseconds {
+                                format!("{label} (ms)")
+                            } else { label.to_string() }).unwrap_or_else(|| key.replace('_', " ")),
+                    }
+                } else if self.operation.action == "menu_picture" {
                     match key {
                         "output" => "PNG output", "button" => "Button (from zero)",
                         "millis" => "Time (ms)", "menu_title" => "Title set (zero for disc menu)",
@@ -6692,6 +6862,13 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == "ad_breaks" {
+                match self.operation.action {
+                    "auto" => "Save clean copy",
+                    "export" => "Export edits",
+                    "chapters" => "Save chapters",
+                    _ => "Find breaks",
+                }
             } else {
                 "Run operation"
             },
@@ -6958,6 +7135,7 @@ impl App {
                                     | "streaming_outputs"
                                     | "disc_mastering"
                                     | "live_chapter_markers"
+                                    | "ad_breaks"
                                     | "audio_loudness"
                                     | "audio_mastering"
                                     | "audio_route"
@@ -11223,6 +11401,72 @@ mod operation_tests {
         );
         let err_lines = assert_clean_lines(&app, "invalid rtt_ms");
         assert_eq!(err_lines[0], "Error: rtt_ms must be a non-negative integer");
+    }
+
+    #[test]
+    fn ad_breaks_panel_runs_auto_and_professional_review() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("break-panel");
+        let source = data.path.join("program.wav");
+        crate::recorded_break::recording(&source, true);
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440,900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:ad_breaks").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        assert_eq!(app.operation.visible_fields(), ["source:path","output:path"]);
+        execute(&mut app, &mut canvas);
+        assert!(data.path.join("program.clean.wav").is_file(), "{}",app.operation.result);
+        app.action("capmode:professional").unwrap();
+        app.action("operations_page").unwrap();
+        app.action("op:action:analyze").unwrap();
+        app.action("op:field:silence_db").unwrap();
+        app.input("-52");
+        execute(&mut app,&mut canvas);
+        assert_eq!(app.operation.rows["cuts"][0]["start_ms"],5500);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["thresholds"]["silence_db"],-52);
+        app.action("op:action:export").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h|h.action=="op:list:cuts"));
+        if let Some(path) = std::env::var_os("DISC_TEST_CHAPTER_CANVAS") {
+            std::fs::write(path, crate::snapshot_png::encode(1440,900,canvas.data(),&[])).unwrap();
+        }
+        app.action("op:list:cuts").unwrap();
+        app.action("op:review:0").unwrap();
+        app.action("op:row-close").unwrap();
+        assert_eq!(app.operation.rows["cuts"][0]["start_ms"],5500);
+        app.action("op:list:cuts").unwrap();
+        app.action("op:review:0").unwrap();
+        app.action("op:row-undo").unwrap();
+        assert!(app.operation.rows["cuts"].is_empty());
+        app.action("op:cell:start_ms").unwrap();
+        app.input("5500");
+        app.action("op:cell:end_ms").unwrap();
+        app.input("16500");
+        app.action("op:row").unwrap();
+        app.action("op:review:0").unwrap();
+        app.action("op:cell:start_ms").unwrap();
+        app.input("\u{8}\u{8}\u{8}\u{8}5800");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        app.action("op:list:markers").unwrap();
+        app.action("op:cell:at_ms").unwrap();
+        app.input("18000");
+        app.action("op:cell:label").unwrap();
+        app.input("After");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        app.action("op:field:output").unwrap();
+        let output = data.path.join("review.wav");
+        app.input(output.to_str().unwrap());
+        execute(&mut app,&mut canvas);
+        assert!(output.is_file(), "{}",app.operation.result);
+        let v = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(v["duration_ms"],11300);
+        assert_eq!(v["markers"].as_array().unwrap().last().unwrap()["at_ms"],7300);
+        let (lines,_) = operation_result_lines("ad_breaks",Some(v),"").unwrap();
+        assert!(lines.iter().any(|s|s.contains("After")));
     }
 
     #[test]

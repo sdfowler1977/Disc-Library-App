@@ -4879,6 +4879,10 @@ pub fn help() -> String {
         ));
     }
     lines.push_str(r#"
+--ad-breaks auto     '{"source":"recording.mp4"}'
+--ad-breaks analyze  '{"source":"show.wav","silence_db":-48}'
+--ad-breaks export   '{"source":"show.wav","output":"edit.wav","cuts":[{"start_ms":9000,"end_ms":24000}],"markers":[{"at_ms":26000,"label":"Interview"}]}'
+--ad-breaks chapters '{"source":"show.wav","output":"show.chapters.json"}'
 --transport-srt listen  '{"bind":"127.0.0.1:9000","output":"received.m2v"}'
 --transport-srt send    '{"peer":"127.0.0.1:9000","source":"source.m2v"}'
 --transport-srt receive '{"role":"rendezvous","bind":"127.0.0.1:9001","peer":"127.0.0.1:9000","output":"received.m2v"}'
@@ -4946,6 +4950,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "recording_pause"
             | "captions"
             | "streaming_outputs"
+            | "ad_breaks"
             | "live_chapter_markers"
             | "scene_collections"
             | "disc_mastering"
@@ -5318,6 +5323,9 @@ fn operation_defaults_inner(
     reject_duplicate_json_keys(text)?;
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
+    if name == "ad_breaks" {
+        crate::ad_breaks::validate_defaults(&values)?;
+    }
     if name == "streaming_outputs" {
         let _ = crate::streaming_outputs::OperationState::from_text(text)?;
         return Ok(values);
@@ -5631,7 +5639,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route"
+        "audio_loudness" | "audio_mastering" | "audio_route" | "ad_breaks"
     ) {
         reject_duplicate_json_keys(input)?;
     }
@@ -5711,7 +5719,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "disc_mastering") {
+    if gui && !matches!(name, "dvd_nav" | "disc_mastering" | "ad_breaks") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -5805,6 +5813,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         }
     }
     if let Some(prefix) = match name {
+        "ad_breaks" => Some("ad_breaks."),
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
@@ -6320,6 +6329,7 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "legacy_intake" => crate::legacy_intake::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
         "captions" => crate::captions_operation::operation(&x),
+        "ad_breaks" => crate::ad_breaks::operation(&x),
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.
         "live_chapter_markers" => {

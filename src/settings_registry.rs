@@ -3586,6 +3586,11 @@ fn rpc_error(reason: &str) -> String {
 // Each command accepts the same JSON object locally and over the bridge.
 // A saved partial object supplies defaults. Explicit request fields win.
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
+    (
+        "ad_breaks",
+        "Recorded ad breaks and chapters (auto, analyze, export, chapters). Supply source, optional output, thresholds, reviewed cuts and markers.",
+        "{}",
+    ),
     ("dvd_nav", "Disc navigation and Play (source, output, title, chapter, angle, audio, optional subtitle). Menu picture (action menu_picture, source, PNG output, menu_title, menu_number, millis, zero-based button, state selected, activated or plain)", "{}"),
     (
         "timeline_edl",
@@ -3818,7 +3823,32 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
 ];
 
+/// Key, description, unit, default, inclusive lower and upper bound. The same
+/// bounds drive the operation, settings editor and remote parameter schema.
+pub const AD_THRESHOLDS: &[(&str, &str, Unit, i64, i64, i64)] = &[
+    ("ad_breaks.silence_db", "Silence ceiling (dBFS)", Unit::Decibels, -45, -120, 0),
+    ("ad_breaks.silence_ms", "Minimum quiet interval", Unit::Milliseconds, 600, 100, 60000),
+    ("ad_breaks.black_luma", "Black luma ceiling", Unit::Level, 24, 0, 255),
+    ("ad_breaks.black_spread", "Black luma spread", Unit::Level, 18, 0, 255),
+    ("ad_breaks.black_chroma", "Black chroma deviation", Unit::Level, 12, 0, 128),
+    ("ad_breaks.black_ms", "Minimum black interval", Unit::Milliseconds, 300, 100, 60000),
+    ("ad_breaks.chapter_ms", "Minimum automatic chapter spacing", Unit::Milliseconds, 2000, 0, 3600000),
+    ("ad_breaks.scene_percent", "Scene change distance (%)", Unit::Level, 55, 1, 100),
+    ("ad_breaks.logo_percent", "Corner detail loss (%)", Unit::Level, 60, 1, 100),
+    ("ad_breaks.level_db", "Audio level change", Unit::Decibels, 5, 1, 80),
+    ("ad_breaks.spectrum_percent", "Audio band change (%)", Unit::Level, 30, 1, 100),
+    ("ad_breaks.repeat_ms", "Repeated sequence length", Unit::Milliseconds, 2500, 500, 30000),
+    ("ad_breaks.min_ad_ms", "Shortest commercial break", Unit::Milliseconds, 8000, 1000, 3600000),
+    ("ad_breaks.max_ad_ms", "Longest commercial break", Unit::Milliseconds, 240000, 1000, 3600000),
+    ("ad_breaks.score", "Minimum evidence score", Unit::Level, 65, 1, 100),
+    ("ad_breaks.snap_ms", "Maximum sync sample adjustment", Unit::Milliseconds, 2000, 0, 30000),
+];
+
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
+    for &(key, label, unit, default, min, max) in AD_THRESHOLDS {
+        entries.push(descriptor(key, label, ValueType::Int, unit, SettingValue::Int(default),
+            Rule::BoundedInt { min, max }, BOTH_MODES, 2));
+    }
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
     entries.push(descriptor(
         "burn.write_speed",
@@ -4943,6 +4973,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.limiter_enabled", "Master true-peak limiter", true),
         ("audio.eq_enabled", "Parametric channel equalizer", false),
         ("capture.auto_skip_ads", "Automatically pause recording during detected commercials", false),
+        ("capture.clean_copy", "Save a separate copy without detected ads when recording stops", false),
         ("capture.auto_chapter_markers", "Automatically log chapter markers on scene/content shifts", true),
         ("nle.timecode_drop_frame", "Drop-frame timecode counting", false),
         ("nle.hdr_metadata_passthrough", "Preserve HDR mastering metadata", true),

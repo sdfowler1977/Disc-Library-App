@@ -2265,7 +2265,7 @@ impl Studio {
                     if let Some(remux) = post.remuxed_mp4 {
                         receipt["remuxed_mp4"] = json!(remux);
                     }
-                    Ok((receipt, event))
+                    Ok((receipt, event, st.limits.get_bool("capture.clean_copy").unwrap_or(false)))
                 }
                 Err(e) => {
                     let event = self.log(
@@ -2278,8 +2278,13 @@ impl Studio {
             }
         };
         match outcome {
-            Ok((value, event)) => {
+            Ok((mut value, event, clean_copy)) => {
                 self.evaluate_event_playbooks(&event);
+                if clean_copy {
+                    let path = PathBuf::from(value["output"].as_str().ok_or("Missing capture path")?);
+                    value["clean_copy"] = crate::ad_breaks::capture_copy(&path)
+                        .unwrap_or_else(|error| json!({"error":error}));
+                }
                 Ok(value)
             }
             Err((err, event)) => {
@@ -6148,6 +6153,9 @@ impl Desktop {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] =
                     crate::disc_mastering::mcp_input_properties();
+            } else if name == "ad_breaks" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::ad_breaks::properties();
             } else if name == crate::live_chapter_markers::OPERATION {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -6468,6 +6476,7 @@ impl App for Desktop {
                             | "captions"
                             | "restore_presets"
                             | "live_chapter_markers"
+                            | "ad_breaks"
                             | "scene_collections"
                             | "whep_studio"
                     ) =>
@@ -7856,6 +7865,36 @@ fn finalize_recording_deliverables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ad_breaks_rpc_review_export_and_local_error_isolation() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("break-rpc");
+        let source = data.path.join("program.wav");
+        crate::recorded_break::recording(&source, true);
+        let backend = Desktop::default();
+        let call = |method: &str, params: V| {
+            net::rpc(&backend, &json!({"jsonrpc":"2.0","id":17,"method":method,"params":params})).unwrap()
+        };
+        let schema = backend.tools_for_command("ad_breaks", &json!({})).into_iter()
+            .find(|v| v["name"] == "ad_breaks").unwrap();
+        assert_eq!(schema["inputSchema"]["properties"]["score"]["maximum"], 100);
+        let first = call("ad_breaks", json!({"action":"analyze","source":source}));
+        assert_eq!(first["result"]["breaks"][0]["start_ms"], 5500, "{first}");
+        let output = data.path.join("rpc.wav");
+        let invalid = call("ad_breaks", json!({"action":"export","source":source,"output":output,
+            "cuts":[{"start_ms":80,"end_ms":20}]}));
+        assert_eq!(invalid["error"]["code"], -32602);
+        assert!(!output.exists());
+        assert_eq!(call("ping", json!({}))["result"], json!({}));
+        assert!(call("live_chapter_markers", json!({"action":"status"})).get("result").is_some());
+        let result = call("tools/call", json!({"name":"ad_breaks","arguments":{"input":{
+            "action":"export","source":source,"output":output,"cuts":[],
+            "markers":[{"at_ms":4200,"label":"Intro"}]}}}));
+        assert_eq!(result["result"]["isError"], false, "{result}");
+        assert_eq!(result["result"]["structuredContent"]["markers"][1]["label"], "Intro");
+        assert_eq!(fs::read(output).unwrap(),fs::read(source).unwrap());
+    }
 
     #[test]
     fn nle_all_discrete_audio_layout_is_uncapped_without_channel_collisions() {

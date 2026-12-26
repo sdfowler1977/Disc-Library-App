@@ -1055,7 +1055,7 @@ fn read_matroska_inner(
         });
     }
     if let Some(video) = video {
-        if !matches!(video.codec.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC") {
+        if !matches!(video.codec.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC" | "V_MS/VFW/FOURCC" | "V_FFV1") {
             return Err(format!("Unsupported Matroska video codec {}", video.codec));
         }
     }
@@ -1177,7 +1177,31 @@ fn read_matroska_inner(
         })?;
     }
     let (width, height, fps) = if let Some(video) = video {
-        if decoder.is_none() {
+        if video.codec == "V_MS/VFW/FOURCC" {
+            let header = &video.private;
+            let depth = u16le(header, 14)?;
+            let w = u32le(header, 4)? as usize;
+            let h = u32le(header, 8)? as i32;
+            if !matches!(depth, 24 | 32) || u32le(header, 16)? != 0 || w == 0 || h == 0
+                || (w, h.unsigned_abs() as usize) != (video.width, video.height)
+            {
+                return Err("Unsupported Matroska bitmap format".into());
+            }
+            shape = Some((video.width, video.height));
+            for data in video_samples {
+                frames.push(frame_rgb(&data, video.width, video.height, depth, h < 0)?);
+            }
+        } else if video.codec == "V_FFV1" {
+            let (w, h) = (video.width, video.height);
+            if w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 || w.checked_mul(h).is_none() {
+                return Err("Invalid lossless picture geometry".into());
+            }
+            shape = Some((w, h));
+            for packet in video_samples {
+                let (y, u, v) = crate::media_pipeline::ffv1::decode_ffv1_frame(&video.private, &packet, w, h)?;
+                frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(&y, &u, &v, w, h)?);
+            }
+        } else if decoder.is_none() {
             let (w, h, decoded) = hevc::decode_hvcc_samples(&video.private, &video_samples)?;
             shape = Some((w, h));
             frames = decoded;

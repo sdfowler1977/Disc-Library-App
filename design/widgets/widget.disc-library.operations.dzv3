@@ -112,6 +112,11 @@
     },
     "recording_pause": {"label":"Recording pause","actions":["pause","resume","toggle","status"],"fields":["connection:path"]},
     "captions": {"label":"Closed captions","actions":["report","convert","conform","shift","fix_overlaps","layout","decode_cea"],"fields":["source:path","output:path","format:choice:srt|vtt|ass|ttml|scc|mcc","source_frame_rate:text","target_frame_rate:text","timing_offset_ms:int","overlap_policy:choice:report|trim|merge|drop","max_chars_per_line:uint","max_lines:uint","cea_channel:choice:cc1|cc2|cc3|cc4|708","overwrite:bool"]},
+    "ad_breaks": {
+      "label": "Ad breaks & chapters",
+      "actions": ["auto", "analyze", "export", "chapters"],
+      "fields": ["source:path", "output:path", "cuts:list:start_ms.uint|end_ms.uint", "markers:list:at_ms.uint|label.text", "silence_db:int", "silence_ms:uint", "black_luma:uint", "black_spread:uint", "black_chroma:uint", "black_ms:uint", "chapter_ms:uint", "scene_percent:uint", "logo_percent:uint", "level_db:uint", "spectrum_percent:uint", "repeat_ms:uint", "min_ad_ms:uint", "max_ad_ms:uint", "score:uint", "snap_ms:uint"]
+    },
     "live_chapter_markers": {
       "label": "Chapter markers",
       "actions": ["status", "add_marker", "list_markers", "rename_marker", "remove_marker", "split_now", "pause", "resume", "embed_chapters", "recover"],

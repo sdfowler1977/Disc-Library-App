@@ -439,13 +439,16 @@ pub fn is_black_picture(picture: &Picture, settings: &ChapterSettings) -> bool {
 
 /// The maximal runs of black pictures, as index ranges.
 pub fn black_runs_of(pictures: &[Picture], settings: &ChapterSettings) -> Vec<Run> {
-    let flags: Vec<bool> = pictures
-        .iter()
-        .map(|picture| is_black_picture(picture, settings))
-        .collect();
+    runs_of(pictures.iter().map(|picture| is_black_picture(picture, settings)))
+}
+
+/// Group consecutive observations on the caller's clock (picture, audio or time bin).
+pub(crate) fn runs_of(flags: impl Iterator<Item = bool>) -> Vec<Run> {
     let mut runs = Vec::new();
     let mut start: Option<u32> = None;
-    for (index, &flag) in flags.iter().enumerate() {
+    let mut len = 0;
+    for (index, flag) in flags.enumerate() {
+        len = index as u32 + 1;
         if flag {
             if start.is_none() {
                 start = Some(index as u32);
@@ -460,7 +463,7 @@ pub fn black_runs_of(pictures: &[Picture], settings: &ChapterSettings) -> Vec<Ru
     if let Some(first) = start {
         runs.push(Run {
             first,
-            frames: flags.len() as u32 - first,
+            frames: len - first,
         });
     }
     runs
@@ -806,26 +809,7 @@ pub fn build(
         audio_summary.frames = reading.levels.len() as u32;
         audio_summary.note = reading.note.clone();
         if audio_summary.available {
-            let mut start: Option<u32> = None;
-            let mut runs: Vec<Run> = Vec::new();
-            for (index, &level) in reading.levels.iter().enumerate() {
-                if level <= settings.silence_level {
-                    if start.is_none() {
-                        start = Some(index as u32);
-                    }
-                } else if let Some(first) = start.take() {
-                    runs.push(Run {
-                        first,
-                        frames: index as u32 - first,
-                    });
-                }
-            }
-            if let Some(first) = start {
-                runs.push(Run {
-                    first,
-                    frames: reading.levels.len() as u32 - first,
-                });
-            }
+            let runs = runs_of(reading.levels.iter().map(|&v| v <= settings.silence_level));
             for run in runs {
                 if run.frames < settings.silence_min_frames {
                     continue;

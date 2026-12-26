@@ -79,12 +79,23 @@ pub(crate) fn read_mp4_track_contiguous(
 
 fn read_mpeg(path: &Path, program: bool) -> Result<Clip, String> {
     let info = source::probe(path)?;
-    let (video, audio) = if program {
+    let mut video = Vec::new();
+    let soundtracks = if program {
+        program_tracks(path, Some(&mut video))?
+    } else {
+        video = std::fs::read(path).map_err(|e| e.to_string())?;
+        Vec::new()
+    };
+    decode_mpeg_video(&video, info.fps, soundtracks)
+}
+
+pub(crate) fn program_tracks(path: &Path, mut video: Option<&mut Vec<u8>>) -> Result<Vec<Soundtrack>, String> {
+    let audio = {
         let mut demux = PsDemuxer::open(path)?.all_audio();
-        let (mut video, mut audio) = (Vec::new(), Vec::<(u8, Vec<u8>)>::new());
+        let mut audio = Vec::<(u8, Vec<u8>)>::new();
         while let Some(chunk) = demux.next_chunk()? {
             match chunk.kind {
-                EsKind::Video => video.extend_from_slice(&chunk.data),
+                EsKind::Video => if let Some(data) = &mut video { data.extend_from_slice(&chunk.data); },
                 EsKind::Audio => {
                     let id = chunk.substream_id.unwrap_or(chunk.stream_id);
                     if !matches!(id, 0x80..=0x87 | 0xC0..=0xDF) {
@@ -98,9 +109,7 @@ fn read_mpeg(path: &Path, program: bool) -> Result<Clip, String> {
                 }
             }
         }
-        (video, audio)
-    } else {
-        (std::fs::read(path).map_err(|e| e.to_string())?, Vec::new())
+        audio
     };
     let mut soundtracks = audio.into_iter().map(|(id, bytes)| {
         let (mut track, number) = if (0xC0..=0xDF).contains(&id) {
@@ -113,7 +122,7 @@ fn read_mpeg(path: &Path, program: bool) -> Result<Clip, String> {
         Ok(track)
     }).collect::<Result<Vec<_>, String>>()?;
     soundtracks.sort_by_key(|track| if track.language == *b"eng" { 0 } else { 1 });
-    decode_mpeg_video(&video, info.fps, soundtracks)
+    Ok(soundtracks)
 }
 
 fn decode_mpeg_video(video: &[u8], fps: (u32, u32), soundtracks: Vec<Soundtrack>) -> Result<Clip, String> {
@@ -258,6 +267,22 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
         }
     });
     for track in sound_tracks {
+        audio.push(mp4_sound(&mut file, track)?);
+    }
+    }
+    if frames.is_empty() && audio.is_empty() {
+        return Err("The file has no decodable picture or sound track".into());
+    }
+    Ok(Clip {
+        width,
+        height,
+        fps,
+        frames,
+        audio,
+    })
+}
+
+pub(crate) fn mp4_sound(mut file: &mut std::fs::File, track: &mp4::Mp4Track) -> Result<Soundtrack, String> {
         let mut sound = if track.is_ac3 {
             let mut bytes = Vec::new();
             for index in 0..track.sizes.len() {
@@ -345,19 +370,7 @@ fn read_mp4_with_sound(path: &Path, decode_sound: bool) -> Result<Clip, String> 
         };
         sound.language = track.language;
         sound.name = track.name.clone();
-        audio.push(sound);
-    }
-    }
-    if frames.is_empty() && audio.is_empty() {
-        return Err("The file has no decodable picture or sound track".into());
-    }
-    Ok(Clip {
-        width,
-        height,
-        fps,
-        frames,
-        audio,
-    })
+        Ok(sound)
 }
 
 pub(crate) fn read_picture_only(path: &Path) -> Result<Clip, String> {

@@ -278,6 +278,9 @@ impl MkvWriter {
                     let mut abody = Vec::new();
                     abody.extend_from_slice(&elem_f64(0xB5, f64::from((*sample_rate).max(1))));
                     abody.extend_from_slice(&elem_uint(0x9F, u64::from((*channels).max(1))));
+                    if tr.codec_id == "A_PCM/FLOAT/IEEE" {
+                        abody.extend_from_slice(&elem_uint(0x6264, 32));
+                    }
                     entry.extend_from_slice(&elem_bytes(0xE1, &abody));
                 }
                 MkvTrackKind::Subtitle => {}

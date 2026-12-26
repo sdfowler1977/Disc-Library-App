@@ -241,6 +241,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "recording_pause"
                 | "streaming_outputs"
                 | "live_chapter_markers"
+                | "ad_breaks"
                 | "scene_collections"
                 | "audio_track_splitter"
                 | "disc_mastering"
@@ -873,7 +874,7 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
     };
     exec.map_err(|message| (-32603, message))
 }
-fn rpc(a: &dyn App, b: &V) -> Option<V> {
+pub(crate) fn rpc(a: &dyn App, b: &V) -> Option<V> {
     let id = &b["id"];
     let err =
         |code: i64, m: &str| json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":m}});

@@ -3309,6 +3309,9 @@ pub fn read_sample_into(
     Ok(())
 }
 
+#[path = "sample_edits.rs"]
+pub mod sample_edits;
+
 /// Read one sample of a track out of an open file.
 pub fn read_sample(file: &mut File, track: &Mp4Track, index: usize) -> R<Vec<u8>> {
     let mut buffer = Vec::new();
