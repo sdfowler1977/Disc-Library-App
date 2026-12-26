@@ -1619,6 +1619,364 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// One value as the projector panel shows it, never as raw JSON.
+fn output_projector_value_text(value: &OperationValue) -> String {
+    match value {
+        OperationValue::String(text) => text.clone(),
+        OperationValue::Bool(flag) => flag.to_string(),
+        OperationValue::Number(number) => number.to_string(),
+        OperationValue::Null => "none".to_owned(),
+        OperationValue::Array(items) => format!("{} item(s)", items.len()),
+        OperationValue::Object(_) => "nested value".to_owned(),
+    }
+}
+
+/// The lines one projector session carries: its identity, its geometry, the
+/// switches it runs with and the frame it wrote last.
+fn format_output_projector_session_lines(label: &str, session: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let id = session["id"].as_str().unwrap_or("—");
+    let mode = session["mode"].as_str().unwrap_or("—");
+    let source = session["source"].as_str().unwrap_or("—");
+    lines.push(format!("{label}: {id}  ·  {mode}  ·  source: {source}"));
+    let width = session["width"].as_i64().unwrap_or(0);
+    let height = session["height"].as_i64().unwrap_or(0);
+    let x = session["x"].as_i64().unwrap_or(0);
+    let y = session["y"].as_i64().unwrap_or(0);
+    lines.push(format!("Geometry: {width}x{height} at {x},{y}"));
+    match &session["monitor"] {
+        OperationValue::Number(index) => lines.push(format!("Monitor: {index}")),
+        OperationValue::String(name) => lines.push(format!("Monitor: {name}")),
+        _ => {}
+    }
+    if let Some(style) = session["style"].as_str() {
+        lines.push(format!("Style: {style}"));
+    }
+    let mut flags = Vec::new();
+    for (key, name) in [
+        ("always_on_top", "always on top"),
+        ("hide_cursor", "hide cursor"),
+        ("save_on_exit", "save on exit"),
+        ("resizable", "resizable"),
+        ("aspect_locked", "aspect locked"),
+        ("safe_guides", "safe guides"),
+    ] {
+        if session[key].as_bool().unwrap_or(false) {
+            flags.push(name);
+        }
+    }
+    lines.push(format!(
+        "Flags: {}",
+        if flags.is_empty() {
+            "none".to_owned()
+        } else {
+            flags.join("  ·  ")
+        }
+    ));
+    let badge = session["badge"].as_str().unwrap_or("");
+    lines.push(format!(
+        "Badge: {}",
+        if badge.is_empty() {
+            "none".to_owned()
+        } else {
+            badge.to_owned()
+        }
+    ));
+    lines.push(format!(
+        "Frames: {}",
+        session["frames"].as_u64().unwrap_or(0)
+    ));
+    if let Some(frame) = session["last_frame"].as_object() {
+        let path = frame["path"].as_str().unwrap_or("—");
+        let width = frame["width"].as_u64().unwrap_or(0);
+        let height = frame["height"].as_u64().unwrap_or(0);
+        let format = frame["format"].as_str().unwrap_or("—");
+        let bytes = frame["bytes"].as_u64().unwrap_or(0);
+        lines.push(format!(
+            "Last frame: {path}  ·  {width}x{height} {format}  ·  {}",
+            format_bytes_human(bytes)
+        ));
+    }
+    lines
+}
+
+/// The lines the effective projector settings carry, each with the layer it
+/// came from.
+fn format_output_projector_settings_lines(settings: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(entries) = settings.as_object() {
+        for (field, entry) in entries {
+            let value = entry
+                .get("value")
+                .map(output_projector_value_text)
+                .unwrap_or_else(|| "—".to_owned());
+            let origin = entry
+                .get("origin")
+                .and_then(OperationValue::as_str)
+                .filter(|origin| !origin.is_empty())
+                .map(|origin| format!(" ({origin})"))
+                .unwrap_or_default();
+            lines.push(format!("Setting: {field} = {value}{origin}"));
+        }
+    }
+    lines
+}
+
+/// The lines the native window report carries: the window the projector
+/// owns on the display server, and the switches that window runs with.
+fn format_output_projector_window_lines(window: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if window.get("native").and_then(OperationValue::as_bool) != Some(true) {
+        let reason = window["reason"]
+            .as_str()
+            .unwrap_or("this host offers no display for it");
+        lines.push(format!("Window: none  ·  {reason}"));
+        return lines;
+    }
+    let id = window["window_id"].as_u64().unwrap_or(0);
+    let style = window["style"].as_str().unwrap_or("—");
+    let shown = if window["shown"].as_bool().unwrap_or(false) {
+        "shown"
+    } else {
+        "not shown"
+    };
+    lines.push(format!("Window: 0x{id:x}  ·  {style}  ·  {shown}"));
+    let mut flags = Vec::new();
+    for (key, name) in [
+        ("always_on_top", "always on top"),
+        ("hide_cursor", "hide cursor"),
+        ("resizable", "resizable"),
+    ] {
+        if window[key].as_bool().unwrap_or(false) {
+            flags.push(name);
+        }
+    }
+    lines.push(format!(
+        "Window flags: {}",
+        if flags.is_empty() {
+            "none".to_owned()
+        } else {
+            flags.join("  ·  ")
+        }
+    ));
+    lines
+}
+
+/// The human-readable lines one output projector response carries. Every
+/// action of the operation is rendered as labeled lines: no raw JSON and no
+/// clipped content.
+fn format_output_projector_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(error) = response.get("error").and_then(OperationValue::as_str) {
+        lines.push(format!("Error: {error}"));
+        return lines;
+    }
+    match response["action"].as_str().unwrap_or("") {
+        "targets" => {
+            let displays = response["displays"].as_array().map_or(0, Vec::len);
+            let sources = response["sources"].as_array().map_or(0, Vec::len);
+            lines.push(format!(
+                "Targets: {displays} display(s)  ·  {sources} source(s)"
+            ));
+            let catalog = response["scene_catalog"].as_str().unwrap_or("absent");
+            lines.push(format!("Scene catalog: {catalog}"));
+            if let Some(list) = response["displays"].as_array() {
+                for display in list {
+                    let index = display["index"].as_i64().unwrap_or(0);
+                    let id = display["id"].as_str().unwrap_or("—");
+                    let name = display["name"].as_str().unwrap_or("—");
+                    let width = display["width"].as_i64().unwrap_or(0);
+                    let height = display["height"].as_i64().unwrap_or(0);
+                    let x = display["x"].as_i64().unwrap_or(0);
+                    let y = display["y"].as_i64().unwrap_or(0);
+                    let primary = if display["primary"].as_bool().unwrap_or(false) {
+                        "  ·  primary"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!(
+                        "Display {index}: {name}  ·  {id}  ·  {width}x{height} at {x},{y}{primary}"
+                    ));
+                }
+            }
+            if let Some(list) = response["sources"].as_array() {
+                for source in list {
+                    if let Some(source) = source.as_str() {
+                        lines.push(format!("Source: {source}"));
+                    }
+                }
+            }
+        }
+        "open" => {
+            let active = response["active_projectors"].as_u64().unwrap_or(0);
+            let saved = response["saved_layouts"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Opened a projector  ·  {active} active  ·  {saved} saved layout(s)"
+            ));
+            if response["projector"].is_object() {
+                lines.extend(format_output_projector_session_lines(
+                    "Opened",
+                    &response["projector"],
+                ));
+            }
+            if response.get("window").is_some() {
+                lines.extend(format_output_projector_window_lines(
+                    &response["window"],
+                ));
+            }
+        }
+        "render_frame" => {
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            let format = response["format"].as_str().unwrap_or("—");
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            let frames = response["frames"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Rendered: {width}x{height} {format}  ·  {}  ·  frame {frames}",
+                format_bytes_human(bytes)
+            ));
+            lines.push(format!(
+                "Projector: {}",
+                response["projector"].as_str().unwrap_or("—")
+            ));
+            lines.push(format!(
+                "Source: {}",
+                response["source"].as_str().unwrap_or("—")
+            ));
+            lines.push(format!(
+                "Input: {}",
+                response["input"].as_str().unwrap_or("—")
+            ));
+            lines.push(format!(
+                "Output: {}",
+                response["output"].as_str().unwrap_or("—")
+            ));
+            let framing = &response["framing"];
+            let mode = framing["mode"].as_str().unwrap_or("—");
+            let top = framing["top"].as_u64().unwrap_or(0);
+            let bottom = framing["bottom"].as_u64().unwrap_or(0);
+            let left = framing["left"].as_u64().unwrap_or(0);
+            let right = framing["right"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Framing: {mode}  ·  top {top}  ·  bottom {bottom}  ·  left {left}  ·  right {right}"
+            ));
+            lines.push(format!(
+                "Safe guides: {}",
+                if response["safe_guides"].as_bool().unwrap_or(false) {
+                    "on"
+                } else {
+                    "off"
+                }
+            ));
+            let badge = response["badge"].as_str().unwrap_or("");
+            lines.push(format!(
+                "Badge: {}",
+                if badge.is_empty() {
+                    "none".to_owned()
+                } else {
+                    badge.to_owned()
+                }
+            ));
+            if response.get("window").is_some() {
+                lines.extend(format_output_projector_window_lines(
+                    &response["window"],
+                ));
+            }
+        }
+        "configure" => {
+            let written = response["saved"].as_array().map_or(0, Vec::len);
+            lines.push(format!("Configured: {written} setting(s) saved"));
+            if let Some(entries) = response["settings"].as_object() {
+                for (field, value) in entries {
+                    lines.push(format!(
+                        "Setting: {field} = {}",
+                        output_projector_value_text(value)
+                    ));
+                }
+            }
+            if let Some(list) = response["saved"].as_array() {
+                for key in list {
+                    if let Some(key) = key.as_str() {
+                        lines.push(format!("Saved key: {key}"));
+                    }
+                }
+            }
+            lines.extend(format_output_projector_settings_lines(
+                &response["defaults"],
+            ));
+        }
+        "close" => {
+            let active = response["active_projectors"].as_u64().unwrap_or(0);
+            let saved = response["saved_layouts"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Closed a projector  ·  {active} active  ·  {saved} saved layout(s)"
+            ));
+            if response["closed"].is_object() {
+                lines.extend(format_output_projector_session_lines(
+                    "Closed",
+                    &response["closed"],
+                ));
+            }
+        }
+        "close_all" => {
+            let closed = response["closed_count"].as_u64().unwrap_or(0);
+            let active = response["active_projectors"].as_u64().unwrap_or(0);
+            let saved = response["saved_layouts"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Closed {closed} projector(s)  ·  {active} active  ·  {saved} saved layout(s)"
+            ));
+            if let Some(list) = response["closed"].as_array() {
+                for id in list {
+                    if let Some(id) = id.as_str() {
+                        lines.push(format!("Closed: {id}"));
+                    }
+                }
+            }
+        }
+        "status" => {
+            let active = response["active_count"].as_u64().unwrap_or(0);
+            let saved = response["saved_layout_count"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Status: {active} active projector(s)  ·  {saved} saved layout(s)"
+            ));
+            if let Some(list) = response["projectors"].as_array() {
+                for session in list {
+                    lines.extend(format_output_projector_session_lines("Active", session));
+                }
+            }
+            if let Some(list) = response["saved_layouts"].as_array() {
+                for session in list {
+                    lines.extend(format_output_projector_session_lines(
+                        "Saved layout",
+                        session,
+                    ));
+                }
+            }
+            lines.extend(format_output_projector_settings_lines(
+                &response["settings"],
+            ));
+        }
+        _ => {
+            lines.push(format!(
+                "Output projector response  ·  action: {}",
+                response["action"].as_str().unwrap_or("none")
+            ));
+            if let Some(entries) = response.as_object() {
+                for (field, value) in entries {
+                    if field == "action" {
+                        continue;
+                    }
+                    lines.push(format!(
+                        "Field: {field} = {}",
+                        output_projector_value_text(value)
+                    ));
+                }
+            }
+        }
+    }
+    lines
+}
+
 fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     match response["action"].as_str().unwrap_or("") {
@@ -3813,6 +4171,12 @@ fn operation_result_lines(
                 return Some((lines, "Rows"));
             }
         }
+        if kind == "output_projector" {
+            let lines = format_output_projector_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "audio_track_splitter" {
             let lines = format_audio_track_splitter_lines(resp);
             if !lines.is_empty() {
@@ -3923,6 +4287,7 @@ fn operation_result_lines(
                 | "codec_widgets"
                 | "library_catalog"
                 | "multiview_grid"
+                | "output_projector"
                 | "audio_track_splitter"
                 | "layout_scaling"
                 | "vhs_calibration"
@@ -4135,6 +4500,55 @@ impl OperationPanel {
                     "scan" => matches!(key, "root" | "directory"),
                     "save" => matches!(key, "source" | "destination" | "file_name" | "directory"),
                     _ => key == "directory",
+                }
+            });
+        } else if self.kind == "output_projector" {
+            // Every projector action carries its own field set, and the
+            // engine refuses a request that names a field the action does
+            // not accept. The panel shows and sends exactly one set.
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "open" => {
+                        // A projector honours a different set of fields per
+                        // mode, and the operation refuses a field the
+                        // chosen mode cannot take. The panel shows the
+                        // fields the mode honours, so the request it builds
+                        // is one the projector can open.
+                        let mode = self.effective_projector_mode();
+                        match key {
+                            "monitor" | "style" => mode == "fullscreen",
+                            "x" | "y" | "width" | "height" | "resizable" => mode == "windowed",
+                            "mode" | "source" | "always_on_top" | "hide_cursor"
+                            | "save_on_exit" | "aspect_locked" | "safe_guides" | "badge" => true,
+                            // A file is not a projector, and the open action
+                            // refuses a source path it cannot honour.
+                            _ => false,
+                        }
+                    }
+                    "render_frame" => matches!(
+                        key,
+                        "projector"
+                            | "source"
+                            | "source_path"
+                            | "output"
+                            | "overwrite"
+                            | "safe_guides"
+                            | "badge"
+                    ),
+                    "close" => key == "projector",
+                    "configure" => matches!(
+                        key,
+                        "default_mode"
+                            | "always_on_top"
+                            | "save_projectors_on_exit"
+                            | "hide_cursor"
+                            | "preserve_aspect_ratio"
+                            | "default_monitor"
+                            | "default_window_width"
+                            | "default_window_height"
+                    ),
+                    _ => false,
                 }
             });
         } else if self.kind == "audio_track_splitter" {
@@ -4375,6 +4789,12 @@ impl OperationPanel {
         }
         fields
     }
+    fn effective_projector_mode(&self) -> &'static str {
+        match self.field("mode") {
+            "windowed" => "windowed",
+            _ => "fullscreen",
+        }
+    }
     fn effective_bool(&self, key: &str) -> bool {
         self.fields.get(key).map(|value| value == "true")
             .or_else(|| self.bool_defaults.get(key).copied()).unwrap_or(false)
@@ -4439,6 +4859,7 @@ impl OperationPanel {
                 | "memory_budget"
                 | "library_catalog"
                 | "multiview_grid"
+                | "output_projector"
                 | "audio_track_splitter"
                 | "recording_pause"
                 | "captions"
@@ -5180,6 +5601,11 @@ impl App {
                 .enumerate()
                 .find(|(_, entry)| *entry == value)
                 .ok_or("Unknown operation")?;
+            if self.operation.kind == "output_projector" && selected != "output_projector" {
+                // A projector source names a live target, not a path, and
+                // must not reach another operation's source field.
+                self.operation.source.clear();
+            }
             self.operation.kind = selected;
             self.operation.choices_page = index / 4;
             self.operation.action_explicit = false;
@@ -5192,6 +5618,7 @@ impl App {
                 "deliver"
             } else if value == "memory_budget"
                 || value == "library_catalog"
+                || value == "output_projector"
                 || value == "audio_track_splitter"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
@@ -5408,6 +5835,75 @@ impl App {
                 self.operation.bool_defaults.insert("ask".into(), default_ask);
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
+            if value == "output_projector" {
+                // A projector source names a live target, not a file, and a
+                // frame is written to a path of the user's own. Start from
+                // the engine's own defaults so a path typed for another
+                // operation never reaches a projector.
+                self.operation.source = "program".to_owned();
+                self.operation.output.clear();
+                let settings = crate::engine_cli::runtime_settings()?;
+                let mode = settings
+                    .get_text("output_projector.default_mode")
+                    .map_err(|e| e.to_string())?;
+                self.operation.fields.insert("default_mode".into(), mode.clone());
+                // The projector opens with the saved mode, so the panel
+                // shows that mode selected and sends it, rather than
+                // leaving the operator to guess which one will be used.
+                if matches!(mode.as_str(), "fullscreen" | "windowed") {
+                    self.operation.fields.insert("mode".into(), mode);
+                }
+                for (field, key) in [
+                    ("default_monitor", "output_projector.default_monitor"),
+                    (
+                        "default_window_width",
+                        "output_projector.default_window_width",
+                    ),
+                    (
+                        "default_window_height",
+                        "output_projector.default_window_height",
+                    ),
+                ] {
+                    let value = settings.get_int(key).map_err(|e| e.to_string())?;
+                    self.operation
+                        .fields
+                        .insert(field.into(), value.to_string());
+                }
+                // The switches show the saved configuration. They are sent
+                // only once the operator changes one, so an untouched
+                // request never rewrites a saved setting.
+                for (field, key) in [
+                    ("always_on_top", "output_projector.always_on_top"),
+                    (
+                        "save_projectors_on_exit",
+                        "output_projector.save_projectors_on_exit",
+                    ),
+                    ("hide_cursor", "output_projector.hide_cursor"),
+                    (
+                        "preserve_aspect_ratio",
+                        "output_projector.preserve_aspect_ratio",
+                    ),
+                ] {
+                    let value = settings.get_bool(key).map_err(|e| e.to_string())?;
+                    self.operation.bool_defaults.insert(field.into(), value);
+                }
+                // The open action reads the same two switches under the
+                // names it uses. They show the saved value, so the operator
+                // sees what the projector will do, and stay editable, so one
+                // open can differ from the saved setting.
+                let save_on_exit = settings
+                    .get_bool("output_projector.save_projectors_on_exit")
+                    .map_err(|e| e.to_string())?;
+                let aspect_locked = settings
+                    .get_bool("output_projector.preserve_aspect_ratio")
+                    .map_err(|e| e.to_string())?;
+                self.operation
+                    .bool_defaults
+                    .insert("save_on_exit".into(), save_on_exit);
+                self.operation
+                    .bool_defaults
+                    .insert("aspect_locked".into(), aspect_locked);
+            }
             if value == "layout_scaling" { self.operation.fields.insert("action".into(), "profile".into()); }
             self.operation.rows.clear();
             self.operation.job_page = 0;
@@ -5533,6 +6029,11 @@ impl App {
                 "save" => "save",
                 "layouts" => "layouts",
                 "safe_areas" => "safe_areas",
+                "targets" => "targets",
+                "open" => "open",
+                "render_frame" => "render_frame",
+                "close" => "close",
+                "close_all" => "close_all",
                 "analyze" => "analyze",
                 "split" => "split",
                 "tag" => "tag",
@@ -5878,7 +6379,10 @@ impl App {
                         self.operation.menu_frame = None;
                         self.operation.menu_open = false;
                         self.operation.job_page = 0;
-                        if matches!(self.operation.kind, "network_delivery" | "memory_budget") {
+                        if matches!(
+                            self.operation.kind,
+                            "network_delivery" | "memory_budget" | "output_projector"
+                        ) {
                             if let Ok(parsed) = serde_json::from_str::<OperationValue>(&e) {
                                 if parsed.is_object() {
                                     self.operation.last_response = Some(parsed);
@@ -6230,6 +6734,13 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                ("output_projector", "targets") => "Targets",
+                ("output_projector", "open") => "Open",
+                ("output_projector", "render_frame") => "Render frame",
+                ("output_projector", "configure") => "Configure",
+                ("output_projector", "close") => "Close",
+                ("output_projector", "close_all") => "Close all",
+                ("output_projector", "status") => "Status",
                 (_, "watch_start") => "Start watch",
                 (_, "watch_status") => "Watch status",
                 (_, "watch_stop") => "Stop watch",
@@ -6807,6 +7318,7 @@ impl App {
                                     | "codec_widgets"
                                     | "library_catalog"
                                     | "multiview_grid"
+                                    | "output_projector"
                                     | "layout_scaling"
                                     | "vhs_calibration"
                                     | "vhs_restore"
@@ -9019,7 +9531,483 @@ mod operation_tests {
     }
 
     #[test]
+    fn output_projector_actions_dispatch_and_carry_their_action() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("output-projector-ui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:output_projector").unwrap();
+        // The panel opens on the state of the projectors, not on a write.
+        assert_eq!(app.operation.action, "status");
+        app.draw(&mut canvas);
+        for action in [
+            "targets",
+            "open",
+            "render_frame",
+            "configure",
+            "close",
+            "close_all",
+            "status",
+        ] {
+            assert!(
+                app.hits
+                    .iter()
+                    .any(|hit| hit.action == format!("op:action:{action}")),
+                "the {action} button must be on the panel"
+            );
+            app.action(&format!("op:action:{action}"))
+                .unwrap_or_else(|e| panic!("{action} must dispatch: {e}"));
+            assert_eq!(app.operation.action, action);
+            let payload: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(payload["action"], action, "{action} payload: {payload}");
+        }
+        // The real operation answers the status action and the panel shows it
+        // as labeled lines rather than as raw JSON.
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the status action answers with a response");
+        assert_eq!(response["action"], "status");
+        let lines = format_output_projector_lines(response);
+        assert!(
+            lines.iter().any(|line| line.starts_with("Status:")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("Setting:")),
+            "{lines:?}"
+        );
+        assert!(lines
+            .iter()
+            .all(|line| !line.contains('{') && !line.contains('}')));
+        // The result pane renders the same labeled lines.
+        let (rendered, label) =
+            operation_result_lines("output_projector", Some(response), "").expect("details");
+        assert_eq!(label, "Details");
+        assert!(rendered.iter().any(|line| line.starts_with("Status:")));
+    }
+
+    #[test]
+    fn output_projector_payloads_pass_the_engine_field_gate() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("output-projector-gate");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:output_projector").unwrap();
+        for action in [
+            "targets",
+            "open",
+            "render_frame",
+            "configure",
+            "close",
+            "close_all",
+            "status",
+        ] {
+            app.action(&format!("op:action:{action}"))
+                .unwrap_or_else(|e| panic!("{action} must dispatch: {e}"));
+            let payload: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            let fields = payload.as_object().expect("the payload is an object");
+            // The engine refuses a request that names a field the action does
+            // not accept, so every payload the panel sends has to pass the
+            // same gate the request passes on its way to the operation.
+            crate::output_projector::validate_request_fields(fields)
+                .unwrap_or_else(|e| panic!("the {action} payload {payload} is refused: {e}"));
+            assert_eq!(
+                fields.get("action").and_then(|value| value.as_str()),
+                Some(action)
+            );
+        }
+        // A value the operator changes reaches the request as a typed field.
+        app.action("op:action:render_frame").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input("/tmp/frame.png");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["output"], "/tmp/frame.png");
+        crate::output_projector::validate_request_fields(
+            payload.as_object().expect("the payload is an object"),
+        )
+        .unwrap_or_else(|e| panic!("the render_frame payload {payload} is refused: {e}"));
+    }
+
+    fn projector_field_keys(fields: &[&'static str]) -> Vec<String> {
+        fields
+            .iter()
+            .map(|spec| spec.split(':').next().unwrap_or("").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn output_projector_open_panel_offers_the_fields_the_mode_honours() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("output-projector-open");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:output_projector").unwrap();
+        app.action("op:action:open").unwrap();
+        // The projector opens with the saved mode, so the panel shows that
+        // mode and sends it.
+        assert_eq!(app.operation.effective_projector_mode(), "fullscreen");
+        let fullscreen = projector_field_keys(&app.operation.visible_fields());
+        for field in ["mode", "source", "monitor", "style"] {
+            assert!(fullscreen.contains(&field.to_owned()), "{fullscreen:?}");
+        }
+        for field in [
+            "x",
+            "y",
+            "width",
+            "height",
+            "resizable",
+            "source_path",
+            "projector",
+            "output",
+        ] {
+            assert!(
+                !fullscreen.contains(&field.to_owned()),
+                "a fullscreen projector takes no {field}: {fullscreen:?}"
+            );
+        }
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["mode"], "fullscreen");
+        assert_eq!(payload["source"], "program");
+        crate::output_projector::validate_request_fields(
+            payload.as_object().expect("the payload is an object"),
+        )
+        .unwrap_or_else(|e| panic!("the open payload {payload} is refused: {e}"));
+
+        // A windowed projector takes the geometry instead, and the panel
+        // offers it.
+        app.action("op:choice:mode:windowed").unwrap();
+        assert_eq!(app.operation.effective_projector_mode(), "windowed");
+        let windowed = projector_field_keys(&app.operation.visible_fields());
+        for field in ["x", "y", "width", "height", "resizable"] {
+            assert!(windowed.contains(&field.to_owned()), "{windowed:?}");
+        }
+        for field in ["monitor", "style", "source_path"] {
+            assert!(
+                !windowed.contains(&field.to_owned()),
+                "a windowed projector takes no {field}: {windowed:?}"
+            );
+        }
+        app.action("op:field:width").unwrap();
+        app.input("1920");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["mode"], "windowed");
+        assert_eq!(payload["width"], 1920);
+        crate::output_projector::validate_request_fields(
+            payload.as_object().expect("the payload is an object"),
+        )
+        .unwrap_or_else(|e| panic!("the open payload {payload} is refused: {e}"));
+
+        // A geometry typed for one mode is not carried into the other, so
+        // the request the panel builds is one the projector can open.
+        app.action("op:choice:mode:fullscreen").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["mode"], "fullscreen");
+        assert!(payload.get("width").is_none(), "{payload}");
+        crate::output_projector::validate_request_fields(
+            payload.as_object().expect("the payload is an object"),
+        )
+        .unwrap_or_else(|e| panic!("the open payload {payload} is refused: {e}"));
+    }
+
+    #[test]
+    fn output_projector_results_render_as_labeled_lines() {
+        let session = serde_json::json!({
+            "id": "projector-1",
+            "mode": "fullscreen",
+            "source": "program",
+            "badge": "LIVE",
+            "safe_guides": true,
+            "monitor": 0,
+            "style": "borderless",
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1080,
+            "always_on_top": true,
+            "hide_cursor": false,
+            "save_on_exit": false,
+            "resizable": false,
+            "aspect_locked": true,
+            "monitor_live": true,
+            "opened_ms": 1700000000000u64,
+            "frames": 2,
+            "last_frame": {
+                "path": "/tmp/frame.png",
+                "width": 1920,
+                "height": 1080,
+                "format": "png",
+                "bytes": 2048,
+                "rendered_ms": 1700000000100u64
+            }
+        });
+        let settings = serde_json::json!({
+            "default_mode": {"value": "fullscreen", "origin": "User"},
+            "always_on_top": {"value": true, "origin": "BuiltInDefault"}
+        });
+        let cases: Vec<(&str, OperationValue, Vec<&str>)> = vec![
+            (
+                "targets",
+                serde_json::json!({
+                    "action": "targets",
+                    "displays": [{
+                        "index": 0,
+                        "id": "DP-1",
+                        "name": "Desk",
+                        "x": 0,
+                        "y": 0,
+                        "width": 1920,
+                        "height": 1080,
+                        "primary": true
+                    }],
+                    "sources": ["program", "preview", "multiview"],
+                    "scene_catalog": "loaded"
+                }),
+                vec![
+                    "Targets:",
+                    "Display 0:",
+                    "Source: program",
+                    "Scene catalog: loaded",
+                ],
+            ),
+            (
+                "open",
+                serde_json::json!({
+                    "action": "open",
+                    "projector": session,
+                    "active_projectors": 1,
+                    "saved_layouts": 2
+                }),
+                vec![
+                    "Opened a projector",
+                    "Opened: projector-1",
+                    "Geometry: 1920x1080 at 0,0",
+                    "Monitor: 0",
+                    "Flags:",
+                    "Last frame:",
+                ],
+            ),
+            (
+                "render_frame",
+                serde_json::json!({
+                    "action": "render_frame",
+                    "projector": "projector-1",
+                    "source": "program",
+                    "input": "preview pattern",
+                    "width": 1920,
+                    "height": 1080,
+                    "format": "png",
+                    "bytes": 2048,
+                    "output": "/tmp/frame.png",
+                    "framing": {
+                        "mode": "exact",
+                        "top": 0,
+                        "bottom": 0,
+                        "left": 0,
+                        "right": 0
+                    },
+                    "safe_guides": true,
+                    "badge": "LIVE",
+                    "frames": 3,
+                    "rendered_ms": 1700000000100u64
+                }),
+                vec![
+                    "Rendered: 1920x1080 png",
+                    "Projector: projector-1",
+                    "Source: program",
+                    "Input: preview pattern",
+                    "Output: /tmp/frame.png",
+                    "Framing: exact",
+                    "Safe guides: on",
+                    "Badge: LIVE",
+                ],
+            ),
+            (
+                "configure",
+                serde_json::json!({
+                    "action": "configure",
+                    "settings": {"default_mode": "fullscreen", "always_on_top": true},
+                    "saved": ["output_projector.default_mode", "output_projector.always_on_top"],
+                    "defaults": settings
+                }),
+                vec![
+                    "Configured: 2 setting(s) saved",
+                    "Setting: default_mode = fullscreen",
+                    "Saved key: output_projector.default_mode",
+                ],
+            ),
+            (
+                "close",
+                serde_json::json!({
+                    "action": "close",
+                    "closed": session,
+                    "active_projectors": 0,
+                    "saved_layouts": 2
+                }),
+                vec![
+                    "Closed a projector",
+                    "Closed: projector-1",
+                    "Geometry: 1920x1080 at 0,0",
+                ],
+            ),
+            (
+                "close_all",
+                serde_json::json!({
+                    "action": "close_all",
+                    "closed": ["projector-1", "projector-2"],
+                    "closed_count": 2,
+                    "active_projectors": 0,
+                    "saved_layouts": 1
+                }),
+                vec![
+                    "Closed 2 projector(s)",
+                    "Closed: projector-1",
+                    "Closed: projector-2",
+                ],
+            ),
+            (
+                "status",
+                serde_json::json!({
+                    "action": "status",
+                    "projectors": [session],
+                    "saved_layouts": [session],
+                    "settings": settings,
+                    "active_count": 1,
+                    "saved_layout_count": 1
+                }),
+                vec![
+                    "Status: 1 active projector(s)",
+                    "Active: projector-1",
+                    "Saved layout: projector-1",
+                    "Setting: default_mode = fullscreen (User)",
+                ],
+            ),
+            (
+                "error",
+                serde_json::json!({"error": "no active projector; open one first"}),
+                vec!["Error: no active projector; open one first"],
+            ),
+        ];
+        for (action, response, expected) in cases {
+            let lines = format_output_projector_lines(&response);
+            assert!(lines.len() >= expected.len(), "{action} lines {lines:?}");
+            for prefix in expected {
+                assert!(
+                    lines.iter().any(|line| line.starts_with(prefix)),
+                    "{action} lines {lines:?} lack {prefix}"
+                );
+            }
+            for line in &lines {
+                assert!(
+                    !line.contains('{'),
+                    "{action} line carries raw JSON: {line}"
+                );
+                assert!(
+                    !line.contains('}'),
+                    "{action} line carries raw JSON: {line}"
+                );
+                assert!(
+                    !line.contains('"'),
+                    "{action} line carries raw JSON: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn output_projector_render_frame_panel_exposes_overwrite_toggle() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("output-projector-overwrite-ui");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:output_projector").unwrap();
+        app.action("op:action:render_frame").unwrap();
+        assert!(
+            app.operation.visible_fields().contains(&"overwrite:bool"),
+            "render_frame panel must expose overwrite:bool; got {:?}",
+            app.operation.visible_fields()
+        );
+        app.action("op:toggle:overwrite").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().expect("render_frame payload")).unwrap();
+        assert_eq!(payload["overwrite"], serde_json::json!(true));
+        crate::output_projector::validate_request_fields(payload.as_object().unwrap())
+            .expect("render_frame payload with overwrite must pass engine validation");
+    }
+
+    #[test]
+    fn output_projector_settings_tab_monitor_index_stepper_clamps_to_live_display_bounds() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("output-projector-monitor-stepper");
+        let mut app = App::new(start(true));
+
+        let max_monitor =
+            disc_library::projector_limits::live_display_count().saturating_sub(1) as i64;
+        app.action(&format!(
+            "cfg:set:output_projector.default_monitor:{max_monitor}"
+        ))
+        .expect("setting max live monitor index must succeed");
+        app.action("cfg:inc:output_projector.default_monitor")
+            .expect("clicking + at upper monitor bound must clamp cleanly instead of failing");
+        assert_eq!(
+            app.studio_settings
+                .get_int("output_projector.default_monitor")
+                .unwrap(),
+            max_monitor,
+            "monitor index + stepper must stay clamped at live display ceiling"
+        );
+
+        app.action("cfg:set:output_projector.default_monitor:0")
+            .expect("setting monitor index 0 must succeed");
+        app.action("cfg:dec:output_projector.default_monitor")
+            .expect("clicking - at 0 must clamp cleanly");
+        assert_eq!(
+            app.studio_settings
+                .get_int("output_projector.default_monitor")
+                .unwrap(),
+            0,
+            "monitor index - stepper must stay clamped at 0"
+        );
+
+        let max_edge = disc_library::projector_limits::MAX_PICTURE_EDGE;
+        app.action(&format!(
+            "cfg:set:output_projector.default_window_width:{max_edge}"
+        ))
+        .expect("setting MAX_PICTURE_EDGE must succeed");
+        app.action("cfg:inc:output_projector.default_window_width")
+            .expect("clicking + at MAX_PICTURE_EDGE must clamp cleanly");
+        assert_eq!(
+            app.studio_settings
+                .get_int("output_projector.default_window_width")
+                .unwrap(),
+            max_edge
+        );
+
+        // Explicit out-of-range writes are still strictly refused by the registry.
+        assert!(
+            app.action(&format!(
+                "cfg:set:output_projector.default_monitor:{}",
+                max_monitor + 1
+            ))
+            .is_err(),
+            "explicit out-of-range monitor index must still be refused"
+        );
+    }
+
+    #[test]
     fn audio_track_splitter_gui_filters_visible_fields_per_action() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("ats-gui-filter");
         let mut app = App::new(start(true));
         app.action("operations_page").unwrap();
         app.action("op:kind:audio_track_splitter").unwrap();
