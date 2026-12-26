@@ -5803,12 +5803,8 @@ impl App {
             if value == "audio_monitor" {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
-                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
                 let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
                 for key in ["muted"] {
-                    if origin != crate::settings_registry::Origin::BuiltInDefault && configured.get(key).is_some() {
-                        self.operation.configured_bools.insert(key.into());
-                    }
                     self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().unwrap_or(false));
                 }
             }
@@ -12741,6 +12737,132 @@ mod operation_tests {
         assert_eq!(after["volume_db"], serde_json::json!(-4.5));
         assert_eq!(after["buffer_ms"], serde_json::json!(60));
         assert_eq!(after["default_mode"], serde_json::json!("monitor_only"));
+    }
+
+    #[test]
+    fn audio_monitor_set_volume_persistence_keeps_muted_toggle_editable_across_actions() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("op-audio-monitor-muted-toggle");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_monitor").unwrap();
+
+        // 1. Run a pure volume_db trim via set_volume, which persists both
+        //    volume_db and muted into studio.json.
+        app.action("op:action:set_volume").unwrap();
+        app.operation
+            .fields
+            .insert("volume_db".into(), "-6.0".into());
+        let trim_payload = app.operation.payload().expect("set_volume trim payload");
+        let trim_resp = crate::engine_cli::gui_operation("audio_monitor", &trim_payload)
+            .expect("set_volume trim executes");
+        assert_eq!(trim_resp["volume_db"], serde_json::json!(-6.0));
+        assert_eq!(trim_resp["muted"], serde_json::json!(false));
+
+        // 2. Leave audio_monitor and re-select it so saved studio.json defaults
+        //    are reloaded. The persisted muted value must populate bool_defaults
+        //    without locking out op:toggle:muted in configured_bools.
+        app.action("op:kind:output_projector").unwrap();
+        app.action("op:kind:audio_monitor").unwrap();
+        assert!(
+            !app.operation.configured_bools.contains("muted"),
+            "persisted muted must not lock out op:toggle:muted"
+        );
+        assert!(!app.operation.effective_bool("muted"));
+
+        // 3. Toggle muted -> true in set_volume and execute.
+        app.action("op:action:set_volume").unwrap();
+        app.action("op:toggle:muted").unwrap();
+        assert!(
+            app.operation.result.is_empty(),
+            "op:toggle:muted must not report a saved-setting refusal, got {:?}",
+            app.operation.result
+        );
+        assert!(app.operation.effective_bool("muted"));
+        let mute_payload = app.operation.payload().expect("set_volume mute payload");
+        let mute_json: OperationValue = serde_json::from_str(&mute_payload).unwrap();
+        assert_eq!(mute_json["muted"], serde_json::json!(true));
+        let mute_resp = crate::engine_cli::gui_operation("audio_monitor", &mute_payload)
+            .expect("set_volume mute executes");
+        assert_eq!(mute_resp["muted"], serde_json::json!(true));
+        assert_eq!(mute_resp["volume_db"], serde_json::json!(-6.0));
+
+        // 4. Re-select audio_monitor again: persisted muted=true is displayed
+        //    and remains editable in set_volume, start, and render_monitor.
+        app.action("op:kind:output_projector").unwrap();
+        app.action("op:kind:audio_monitor").unwrap();
+        assert!(!app.operation.configured_bools.contains("muted"));
+        assert!(app.operation.effective_bool("muted"));
+
+        // 4a. set_volume can unmute back to false.
+        app.action("op:action:set_volume").unwrap();
+        app.action("op:toggle:muted").unwrap();
+        assert!(app.operation.result.is_empty());
+        assert!(!app.operation.effective_bool("muted"));
+        let unmute_payload = app.operation.payload().expect("set_volume unmute payload");
+        let unmute_resp = crate::engine_cli::gui_operation("audio_monitor", &unmute_payload)
+            .expect("set_volume unmute executes");
+        assert_eq!(unmute_resp["muted"], serde_json::json!(false));
+
+        // Persist muted=true again so start and render_monitor must override it.
+        let remute = crate::engine_cli::gui_operation(
+            "audio_monitor",
+            r#"{"action":"set_volume","muted":true}"#,
+        )
+        .expect("re-mute succeeds");
+        assert_eq!(remute["muted"], serde_json::json!(true));
+
+        // 4b. start action toggles muted cleanly from persisted true -> false.
+        app.action("op:kind:output_projector").unwrap();
+        app.action("op:kind:audio_monitor").unwrap();
+        assert!(app.operation.effective_bool("muted"));
+        app.action("op:action:start").unwrap();
+        app.action("op:toggle:muted").unwrap();
+        assert!(app.operation.result.is_empty());
+        assert!(!app.operation.effective_bool("muted"));
+        let start_payload = app.operation.payload().expect("start payload");
+        let start_json: OperationValue = serde_json::from_str(&start_payload).unwrap();
+        assert_eq!(start_json["action"], serde_json::json!("start"));
+        assert_eq!(start_json["muted"], serde_json::json!(false));
+
+        // 4c. render_monitor toggles muted cleanly from persisted true -> false
+        //     and produces a verified, non-silent render overriding studio.json.
+        app.action("op:kind:output_projector").unwrap();
+        app.action("op:kind:audio_monitor").unwrap();
+        assert!(app.operation.effective_bool("muted"));
+        app.action("op:action:render_monitor").unwrap();
+        app.action("op:toggle:muted").unwrap();
+        assert!(app.operation.result.is_empty());
+        assert!(!app.operation.effective_bool("muted"));
+        let out_wav = data.path.join("ui-unmuted-render.wav");
+        app.operation.output = out_wav.to_string_lossy().into_owned();
+        app.operation
+            .fields
+            .insert("duration_ms".into(), "50".into());
+        app.action("op:list:tracks").unwrap();
+        app.operation.fields.insert("cell.track".into(), "1".into());
+        app.operation
+            .fields
+            .insert("cell.mode".into(), "monitor_only".into());
+        app.operation
+            .fields
+            .insert("cell.tone_hz".into(), "440".into());
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        let render_payload = app.operation.payload().expect("render_monitor payload");
+        let render_json: OperationValue = serde_json::from_str(&render_payload).unwrap();
+        assert_eq!(render_json["action"], serde_json::json!("render_monitor"));
+        assert_eq!(render_json["muted"], serde_json::json!(false));
+        let render_resp = crate::engine_cli::gui_operation("audio_monitor", &render_payload)
+            .expect("render_monitor executes unmuted");
+        assert_eq!(render_resp["verified"], serde_json::json!(true));
+        assert_eq!(render_resp["master_muted"], serde_json::json!(false));
+        let wave = crate::audio_monitor::read_wave_pcm16(&out_wav).expect("read rendered wav");
+        let peak = wave.samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(
+            peak > 1000,
+            "unmuted render_monitor must produce audible signal overriding persisted muted=true (peak={peak})"
+        );
     }
 
     #[test]

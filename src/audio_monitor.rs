@@ -93,6 +93,7 @@ pub trait PcmOutput: Send {
     /// device accepted.
     fn write_i16_interleaved(&mut self, samples: &[i16]) -> R<u64>;
     /// Wait until every queued frame has been played.
+    #[allow(dead_code)]
     fn drain(&mut self) -> R<()>;
     /// Stop playback without waiting for the queue to empty.
     fn stop(&mut self) -> R<()>;
@@ -1673,7 +1674,6 @@ fn run_monitor_pump(
         }
     }
 
-    let _ = stream.drain();
     let _ = stream.stop();
     handle
         .stats
@@ -1847,8 +1847,8 @@ impl MonitorEngine {
         })
     }
 
-    /// Stop the continuous pump thread, drain and close the device, and report
-    /// what it played.
+    /// Stop the continuous pump thread immediately without draining buffered
+    /// audio, close the device, and report what it played.
     pub fn stop(&mut self) -> Value {
         *active_pump_cell().write().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(pump) = self.pump.as_ref() {

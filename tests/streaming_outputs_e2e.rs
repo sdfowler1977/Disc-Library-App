@@ -231,7 +231,7 @@ fn server(data: &Path) -> Server {
         address.starts_with("http://127.0.0.1:"),
         "the server did not serve on loopback: {address:?}"
     );
-    let key = fs::read_to_string(data.join("harness-v2.key"))
+    let key = fs::read_to_string(data.join("server.key"))
         .unwrap_or_else(|e| panic!("the bearer key is written: {e}"));
     Server {
         port,

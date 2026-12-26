@@ -1076,7 +1076,7 @@ fn served_tools_list_and_call_drive_the_monitor() {
         .read_line(&mut banner)
         .expect("the serve banner is read");
     assert!(banner.contains("/mcp"), "{banner}");
-    let key_path = data.join("harness-v2.key");
+    let key_path = data.join("server.key");
     let deadline = Instant::now() + Duration::from_secs(30);
     let key = loop {
         match fs::read_to_string(&key_path) {
@@ -1757,7 +1757,7 @@ fn invalid_audio_monitor_defaults_are_rejected_on_write_across_cli_and_mcp() {
     BufReader::new(server.stdout.take().expect("serve stdout"))
         .read_line(&mut banner)
         .expect("read banner");
-    let key_path = data.join("harness-v2.key");
+    let key_path = data.join("server.key");
     let deadline = Instant::now() + Duration::from_secs(30);
     let key = loop {
         match fs::read_to_string(&key_path) {
@@ -1844,4 +1844,173 @@ fn invalid_audio_monitor_defaults_are_rejected_on_write_across_cli_and_mcp() {
 
     server.kill().expect("stop serve");
     let _ = server.wait();
+}
+
+#[test]
+fn monitor_engine_stop_stops_immediately_without_draining_buffer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let _live_guard = LIVE_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+
+    struct SlowDrainPcm {
+        rate: u32,
+        channels: u32,
+        frames: u64,
+        fail_writes: bool,
+        #[allow(dead_code)]
+        drain_called: Arc<AtomicBool>,
+        stop_called: Arc<AtomicBool>,
+        stopped: bool,
+    }
+    impl audio_monitor::PcmOutput for SlowDrainPcm {
+        fn write_i16_interleaved(&mut self, samples: &[i16]) -> Result<u64, String> {
+            if self.fail_writes {
+                return Err("simulated device write error".into());
+            }
+            let ch = self.channels.max(1) as usize;
+            let f = (samples.len() / ch) as u64;
+            self.frames += f;
+            Ok(f)
+        }
+        fn drain(&mut self) -> Result<(), String> {
+            self.drain_called.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(4_000));
+            Ok(())
+        }
+        fn stop(&mut self) -> Result<(), String> {
+            self.stop_called.store(true, Ordering::SeqCst);
+            self.stopped = true;
+            Ok(())
+        }
+        fn state(&self) -> &'static str {
+            if self.stopped { "stopped" } else { "running" }
+        }
+        fn frames_written(&self) -> u64 {
+            self.frames
+        }
+        fn underruns(&self) -> u64 {
+            0
+        }
+        fn sample_rate(&self) -> u32 {
+            self.rate
+        }
+        fn channels(&self) -> u32 {
+            self.channels
+        }
+        fn is_float(&self) -> bool {
+            false
+        }
+    }
+
+    let config = MonitorConfig {
+        sample_rate: 48_000,
+        channels: 2,
+        buffer_ms: 4_000,
+        tracks: vec![TrackConfig {
+            track: 1,
+            mode: MonitorMode::MonitorOnly,
+            gain_db: 0.0,
+            muted: false,
+            source: TrackSource::Tone { frequency_hz: 440.0 },
+        }],
+        ..MonitorConfig::default()
+    };
+
+    // 1. Normal stop path: MonitorEngine::stop() must call stream.stop()
+    //    immediately and NEVER call stream.drain().
+    let drain_called = Arc::new(AtomicBool::new(false));
+    let stop_called = Arc::new(AtomicBool::new(false));
+    let mock = Box::new(SlowDrainPcm {
+        rate: 48_000,
+        channels: 2,
+        frames: 0,
+        fail_writes: false,
+        drain_called: Arc::clone(&drain_called),
+        stop_called: Arc::clone(&stop_called),
+        stopped: false,
+    });
+    let mut engine = audio_monitor::MonitorEngine::new(config.clone());
+    let started = engine
+        .start_with_stream(mock, 200)
+        .expect("start_with_stream succeeds");
+    assert_eq!(started["running"], true);
+    assert_eq!(started["frames_written"], 9_600);
+
+    let stop_start = Instant::now();
+    let stopped = engine.stop();
+    let stop_elapsed = stop_start.elapsed();
+    assert!(
+        !drain_called.load(Ordering::SeqCst),
+        "MonitorEngine::stop() must never call stream.drain()"
+    );
+    assert!(
+        stop_called.load(Ordering::SeqCst),
+        "MonitorEngine::stop() must call stream.stop()"
+    );
+    assert!(
+        stop_elapsed < Duration::from_millis(500),
+        "MonitorEngine::stop() must return immediately instead of blocking on drain (elapsed={stop_elapsed:?})"
+    );
+    assert_eq!(stopped["running"], false);
+    assert_eq!(stopped["live"], false);
+    assert_eq!(stopped["state"], "stopped");
+
+    // 2. Error-recovery stop inside start_with_stream must also stop
+    //    immediately without calling stream.drain().
+    let err_drain = Arc::new(AtomicBool::new(false));
+    let err_stop = Arc::new(AtomicBool::new(false));
+    let failing_mock = Box::new(SlowDrainPcm {
+        rate: 48_000,
+        channels: 2,
+        frames: 0,
+        fail_writes: true,
+        drain_called: Arc::clone(&err_drain),
+        stop_called: Arc::clone(&err_stop),
+        stopped: false,
+    });
+    let mut err_engine = audio_monitor::MonitorEngine::new(config);
+    let err_t0 = Instant::now();
+    let err = err_engine
+        .start_with_stream(failing_mock, 100)
+        .expect_err("write failure must return Err");
+    let err_elapsed = err_t0.elapsed();
+    assert!(err.contains("simulated device write error"), "{err}");
+    assert!(
+        !err_drain.load(Ordering::SeqCst),
+        "error-recovery stop must never call stream.drain()"
+    );
+    assert!(
+        err_stop.load(Ordering::SeqCst),
+        "error-recovery stop must call stream.stop()"
+    );
+    assert!(
+        err_elapsed < Duration::from_millis(500),
+        "error-recovery stop must return immediately (elapsed={err_elapsed:?})"
+    );
+
+    // 3. Real OS PCM device probe (reproducing the 4000 ms buffer / 1500 ms
+    //    burst stop latency scenario): immediate stop must drop queued frames
+    //    instead of blocking for the buffered duration.
+    if !audio_monitor::enumerate_devices().is_empty() {
+        let live_start = audio_monitor::operation(&json!({
+            "action": "start",
+            "buffer_ms": 4000,
+            "duration_ms": 1500,
+            "tracks": [{"track": 1, "mode": "monitor_only", "source": {"tone_hz": 440}}]
+        }))
+        .expect("real device start with 4000ms buffer succeeds");
+        assert_eq!(live_start["running"], true);
+        let live_stop_t0 = Instant::now();
+        let live_stop = audio_monitor::operation(&json!({"action": "stop"}))
+            .expect("real device stop succeeds");
+        let live_stop_elapsed = live_stop_t0.elapsed();
+        assert_eq!(live_stop["running"], false);
+        assert_eq!(live_stop["state"], "stopped");
+        assert!(
+            live_stop_elapsed < Duration::from_millis(750),
+            "real device MonitorEngine::stop() must stop immediately instead of draining 1500ms/4000ms buffer (elapsed={live_stop_elapsed:?})"
+        );
+    }
 }

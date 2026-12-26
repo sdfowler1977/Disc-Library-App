@@ -224,7 +224,7 @@ impl Server {
             }
             panic!("the server did not serve on loopback: {address:?} {err}");
         }
-        let key = fs::read_to_string(data.join("harness-v2.key"))
+        let key = fs::read_to_string(data.join("server.key"))
             .expect("the bearer key exists once the server starts");
         Server { port, key: key.trim().to_string(), child }
     }
@@ -1874,7 +1874,7 @@ fn yolo_serve_mcp_dotted_rpc_zero_split_brain_and_strict_validation() {
     let mut line = String::new();
     stdout.read_line(&mut line).unwrap();
     assert!(line.trim().starts_with("http://127.0.0.1:"), "{line}");
-    let key = fs::read_to_string(cli_data.join("harness-v2.key")).unwrap();
+    let key = fs::read_to_string(cli_data.join("server.key")).unwrap();
     let yolo_server = Server {
         port,
         key: key.trim().to_string(),
