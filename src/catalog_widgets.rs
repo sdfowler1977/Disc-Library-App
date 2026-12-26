@@ -1,7 +1,7 @@
 //! The Dazzle widget declarations this program renders for the settings panel
 //! and the library catalog.
 //!
-//! Both widgets are declared once, in a `.dzv3` file under
+//! Both widgets are declared once, in a `.ui` file under
 //! `design/widgets/`, and that file is the only place its geometry, its slot
 //! inventory and its labels live. Both declarations are compiled into the
 //! binary with `include_str!`, so a change to a declaration is a change to
@@ -32,22 +32,22 @@ use std::sync::OnceLock;
 
 /// The settings panel declaration, compiled into the binary.
 pub const SETTINGS_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.settings-panel.dzv3");
+    include_str!("../design/widgets/widget.disc-library.settings-panel.ui");
 /// The library catalog declaration, compiled into the binary.
 pub const LIBRARY_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.library-catalog.dzv3");
+    include_str!("../design/widgets/widget.disc-library.library-catalog.ui");
 /// The capture playbooks declaration, compiled into the binary.
 pub const CAPTURE_PLAYBOOKS_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.capture-playbooks.dzv3");
+    include_str!("../design/widgets/widget.disc-library.capture-playbooks.ui");
 /// The hotkeys and macros declaration, compiled into the binary.
 pub const HOTKEY_MACROS_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.hotkey-macros.dzv3");
+    include_str!("../design/widgets/widget.disc-library.hotkey-macros.ui");
 /// The media organizer catalog declaration, compiled into the binary.
 pub const ORGANIZER_CATALOG_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.organizer-catalog.dzv3");
+    include_str!("../design/widgets/widget.disc-library.organizer-catalog.ui");
 /// The media organizer formats declaration, compiled into the binary.
 pub const LIBRARY_FORMATS_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.library-formats.dzv3");
+    include_str!("../design/widgets/widget.disc-library.library-formats.ui");
 
 /// The source format every declaration this program reads carries.
 pub const SOURCE_FORMAT: &str = "dazzle.source.v3";
@@ -1904,28 +1904,28 @@ mod tests {
     fn playbook_hotkey_organizer_and_format_declarations_conform_strictly() {
         let specs: [(&str, &str, &Declaration, &[&str], &str); 4] = [
             (
-                "design/widgets/widget.disc-library.capture-playbooks.dzv3",
+                "design/widgets/widget.disc-library.capture-playbooks.ui",
                 CAPTURE_PLAYBOOKS_SOURCE,
                 capture_playbooks_widget(),
                 &capture_playbooks_actions(),
                 "capture.playbooks",
             ),
             (
-                "design/widgets/widget.disc-library.hotkey-macros.dzv3",
+                "design/widgets/widget.disc-library.hotkey-macros.ui",
                 HOTKEY_MACROS_SOURCE,
                 hotkey_macros_widget(),
                 &hotkey_macros_actions(),
                 "capture.hotkeys",
             ),
             (
-                "design/widgets/widget.disc-library.organizer-catalog.dzv3",
+                "design/widgets/widget.disc-library.organizer-catalog.ui",
                 ORGANIZER_CATALOG_SOURCE,
                 organizer_catalog_widget(),
                 &organizer_catalog_actions(),
                 "organizer.catalog",
             ),
             (
-                "design/widgets/widget.disc-library.library-formats.dzv3",
+                "design/widgets/widget.disc-library.library-formats.ui",
                 LIBRARY_FORMATS_SOURCE,
                 library_formats_widget(),
                 &library_formats_actions(),
@@ -1933,11 +1933,11 @@ mod tests {
             ),
         ];
         for (rel_path, embedded, decl, actions, primary_contract) in specs {
-            let on_disk = crate::dazzle_scaling_widgets::load_widget(rel_path)
+            let on_disk = crate::scaling_widgets::load_widget(rel_path)
                 .unwrap_or_else(|e| panic!("{rel_path}: {e}"));
             let from_str: Value = serde_json::from_str(embedded).unwrap();
             assert_eq!(on_disk, from_str, "{rel_path} embedded bytes drifted from disk");
-            crate::dazzle_scaling_widgets::validate_widget(
+            crate::scaling_widgets::validate_widget(
                 &on_disk,
                 &decl.id,
                 actions,

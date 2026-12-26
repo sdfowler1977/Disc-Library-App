@@ -135,8 +135,12 @@ impl H264AnnexBPacker {
                         updated_ps = true;
                     }
                 }
-                9 | 12 => {
-                    // Omit Access Unit Delimiter & Filler Data from AVCC payload.
+                6 | 9 | 12 => {
+                    // Omit SEI (which hardware encoders use for vendor/driver
+                    // user_data_unregistered provenance or timing prefixes),
+                    // Access Unit Delimiter, and Filler Data from AVCC samples
+                    // so every live frame starts directly on a clean VCL slice
+                    // with zero digital-trail metadata.
                 }
                 5 => {
                     keyframe = true;
@@ -1256,6 +1260,8 @@ mod tests {
         let mut bitstream = Vec::new();
         // 4-byte start code + AUD (omitted)
         bitstream.extend_from_slice(&[0, 0, 0, 1, 0x09, 0x10]);
+        // 4-byte start code + SEI user_data_unregistered (omitted for no-digital-trail + clean AVCC)
+        bitstream.extend_from_slice(&[0, 0, 0, 1, 0x06, 0x05, 0x04, b'T', b'E', b'S', b'T', 0x80]);
         // 4-byte start code + SPS (Main profile 77, compat 0x40, level 31)
         bitstream.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x4D, 0x40, 0x1F, 0xAA, 0xBB]);
         // 3-byte start code + PPS

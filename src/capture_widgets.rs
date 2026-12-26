@@ -36,10 +36,10 @@ pub const CATALOG_SCHEMA: i32 = 2;
 
 /// The live capture preview declaration.
 pub const VIEWPORT_SOURCE: &str =
-    include_str!("../design/widgets/viewport.disc-library.capture.dzv3");
+    include_str!("../design/widgets/viewport.disc-library.capture.ui");
 /// The capture controls declaration.
 pub const CONTROLS_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.capture-controls.dzv3");
+    include_str!("../design/widgets/widget.disc-library.capture-controls.ui");
 
 /// The scene the preview draws the captured picture on.
 pub const SCENE_NODE: &str = "scene.disc-library.capture.viewport";

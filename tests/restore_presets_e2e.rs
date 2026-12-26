@@ -5,7 +5,7 @@
 //! request outranks them, every door refuses a bad request with its reason,
 //! and the operations widget carries the operation with validated fields.
 
-use disc_library::dazzle_capture_studio_widgets::canonical_digest;
+use disc_library::capture_studio_widgets::canonical_digest;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 #[path = "../src/media_pipeline/types.rs"]
@@ -1668,7 +1668,7 @@ fn the_operations_widget_carries_restore_presets_with_validated_fields() {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("design")
             .join("widgets")
-            .join("widget.disc-library.operations.dzv3"),
+            .join("widget.disc-library.operations.ui"),
     )
     .expect("the operations widget is on disk");
     let widget: Value = serde_json::from_str(&text).expect("the widget is JSON");

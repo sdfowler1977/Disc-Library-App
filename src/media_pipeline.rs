@@ -78,6 +78,19 @@ pub fn active_topology(accelerators_enabled: bool) -> ComputeTopology {
 
 type R<T> = Result<T, String>;
 
+/// Explicit per-request video rate-control and Premiere-ingest overrides.
+///
+/// When present on [`EncodeRequest::encode_override`], these settings override
+/// defaults loaded from `studio.json` so CLI `--convert` flags and API callers
+/// control full-file 2-pass VBR, target/max bitrate, CQP/CRF/CBR/Lossless, and
+/// All-Intra mezzanine output deterministically.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VideoEncodeOverride {
+    pub rate_control: Option<h264::RateControlMode>,
+    pub max_bitrate_kbps: Option<u32>,
+    pub intraframe: bool,
+}
+
 /// What to encode and how.
 pub struct EncodeRequest<'a> {
     /// The file to read.
@@ -135,6 +148,8 @@ pub struct EncodeRequest<'a> {
     /// source, and returns the picture that is encoded. The picture it
     /// returns sets the size of the output.
     pub neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
+    /// Optional explicit rate-control, max-bitrate, and All-Intra mezzanine overrides.
+    pub encode_override: Option<VideoEncodeOverride>,
     /// Called with the fraction of the source that has been read.
     pub progress: &'a mut dyn FnMut(f32) -> R<()>,
 }
@@ -871,6 +886,8 @@ fn encode_with_pool_inner(
                 || request.grain.is_some()
                 || request.cleanup != cleanup::Cleanup::default()
                 || request.pad.is_some()
+                || request.frame_rate.is_some()
+                || request.encode_override.is_some()
                 || mp4::read_tracks(request.source).ok().is_some_and(|tracks| {
                     tracks.iter().find(|t| t.is_video()).is_some_and(|v| {
                         output_size(request, (v.width, v.height))
@@ -1096,6 +1113,280 @@ fn frame_rate(fps: (u32, u32)) -> u32 {
         rate.round() as u32
     }
 }
+fn build_h264_config(
+    width: usize,
+    height: usize,
+    fps: u32,
+    request: &EncodeRequest,
+) -> H264EncoderConfig {
+    let mut cfg = H264EncoderConfig::new(width, height, fps, request.bitrate_kbps);
+    crate::temporal_vsr::ProTuning::load_active().apply_to_h264(&mut cfg);
+    if let Some(ov) = request.encode_override {
+        if let Some(rc) = ov.rate_control {
+            cfg.rate_control = rc;
+            if rc == h264::RateControlMode::Lossless {
+                cfg.qp_min = 0;
+                cfg.qp_max = 0;
+            }
+        }
+        if let Some(max_kbps) = ov.max_bitrate_kbps {
+            cfg.max_bitrate_kbps = Some(max_kbps.max(cfg.bitrate_kbps));
+        }
+        if ov.intraframe {
+            cfg.keyframe_interval = 1;
+            cfg.b_frames = 0;
+        }
+    }
+    cfg
+}
+
+/// Full-file Pass-1 complexity & scene-cut scan over an MPEG-2 program stream
+/// (`.vob`/`.mpg`/`.mpeg`/`.ps`) for genuine two-pass VBR bit allocation.
+fn pass1_analyze_program_stream(
+    source: &Path,
+    deinterlace: Option<deinterlace::Parity>,
+    target_bitrate_kbps: u32,
+    max_bitrate_kbps: Option<u32>,
+    fps: u32,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<h264::TwoPassPlan> {
+    let total = std::fs::metadata(source).map(|m| m.len()).unwrap_or(1).max(1);
+    let mut demuxer = PsDemuxer::open(source)?;
+    let mut reader = Mpeg2Reader::new();
+    let mut pictures = Pictures::new(deinterlace);
+    let mut stats: Vec<(f64, bool)> = Vec::new();
+    let mut prev_y: Option<Vec<u8>> = None;
+    let mut decoded_any = false;
+
+    let mut frames_seen = 0usize;
+
+    loop {
+        let Some(chunk) = demuxer.next_chunk()? else {
+            break;
+        };
+        if chunk.kind == EsKind::Video {
+            reader.push(&chunk.data);
+            loop {
+                let decoded = reader.next_pictures()?;
+                if decoded.is_empty() {
+                    break;
+                }
+                decoded_any = true;
+                for picture in decoded {
+                    if let Some((y, _, _, w, h, _)) = pictures.push(picture) {
+                        let stat = h264::measure_pass1_frame(&y, prev_y.as_deref(), w, h);
+                        stats.push(stat);
+                        prev_y = Some(y);
+                        frames_seen += 1;
+                    }
+                }
+            }
+            if frames_seen % 16 == 0 {
+                progress((demuxer.bytes_read() as f32 / total as f32).clamp(0.0, 1.0))?;
+            }
+        }
+    }
+    reader.finish();
+    loop {
+        let decoded = reader.next_pictures_eof_tolerant(decoded_any)?;
+        if decoded.is_empty() {
+            break;
+        }
+        decoded_any = true;
+        for picture in decoded {
+            if let Some((y, _, _, w, h, _)) = pictures.push(picture) {
+                let stat = h264::measure_pass1_frame(&y, prev_y.as_deref(), w, h);
+                stats.push(stat);
+                prev_y = Some(y);
+            }
+        }
+    }
+    if let Some((y, _, _, w, h, _)) = pictures.flush() {
+        let stat = h264::measure_pass1_frame(&y, prev_y.as_deref(), w, h);
+        stats.push(stat);
+    }
+    progress(1.0)?;
+    Ok(h264::TwoPassPlan::from_pass1_stats(
+        &stats,
+        target_bitrate_kbps,
+        max_bitrate_kbps,
+        fps,
+    ))
+}
+
+/// Full-file Pass-1 complexity & scene-cut scan over a bare MPEG-2 elementary stream (`.m2v`).
+fn pass1_analyze_mpeg2_elementary(
+    source: &Path,
+    deinterlace: Option<deinterlace::Parity>,
+    target_bitrate_kbps: u32,
+    max_bitrate_kbps: Option<u32>,
+    fps: u32,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<h264::TwoPassPlan> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(source)
+        .map_err(|e| format!("Cannot open the source for Pass 1: {e}"))?;
+    let total = file.metadata().map(|m| m.len()).unwrap_or(1).max(1);
+    let mut reader = Mpeg2Reader::new();
+    let mut pictures = Pictures::new(deinterlace);
+    let mut stats: Vec<(f64, bool)> = Vec::new();
+    let mut prev_y: Option<Vec<u8>> = None;
+    let mut buffer = vec![0u8; 4 << 20];
+    let mut read_total = 0u64;
+
+    loop {
+        let n = file
+            .read(&mut buffer)
+            .map_err(|e| format!("Cannot read the source for Pass 1: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        reader.push(&buffer[..n]);
+        read_total += n as u64;
+        loop {
+            let decoded = reader.next_pictures()?;
+            if decoded.is_empty() {
+                break;
+            }
+            for picture in decoded {
+                if let Some((y, _, _, w, h, _)) = pictures.push(picture) {
+                    let stat = h264::measure_pass1_frame(&y, prev_y.as_deref(), w, h);
+                    stats.push(stat);
+                    prev_y = Some(y);
+                }
+            }
+        }
+        progress((read_total as f32 / total as f32).clamp(0.0, 1.0))?;
+    }
+    reader.finish();
+    loop {
+        let decoded = reader.next_pictures_eof_tolerant(!stats.is_empty())?;
+        if decoded.is_empty() {
+            break;
+        }
+        for picture in decoded {
+            if let Some((y, _, _, w, h, _)) = pictures.push(picture) {
+                let stat = h264::measure_pass1_frame(&y, prev_y.as_deref(), w, h);
+                stats.push(stat);
+                prev_y = Some(y);
+            }
+        }
+    }
+    if let Some((y, _, _, w, h, _)) = pictures.flush() {
+        let stat = h264::measure_pass1_frame(&y, prev_y.as_deref(), w, h);
+        stats.push(stat);
+    }
+    progress(1.0)?;
+    Ok(h264::TwoPassPlan::from_pass1_stats(
+        &stats,
+        target_bitrate_kbps,
+        max_bitrate_kbps,
+        fps,
+    ))
+}
+
+/// Full-file Pass-1 complexity & scene-cut scan over an H.264 MP4/MOV file.
+fn pass1_analyze_movie(
+    source: &Path,
+    video: &mp4::Mp4Track,
+    target_bitrate_kbps: u32,
+    max_bitrate_kbps: Option<u32>,
+    fps: u32,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<h264::TwoPassPlan> {
+    let mut file = std::fs::File::open(source)
+        .map_err(|e| format!("Cannot read the movie for Pass 1: {e}"))?;
+    let total = video.sizes.len().max(1) as f32;
+    let mut stats: Vec<(f64, bool)> = Vec::with_capacity(video.sizes.len());
+    let mut prev_y: Option<Vec<u8>> = None;
+    analysis::stream_ordered_avc_frames(&mut file, video, |index, frame| {
+        let stat = h264::measure_pass1_frame(&frame.y, prev_y.as_deref(), frame.width, frame.height);
+        stats.push(stat);
+        prev_y = Some(frame.y);
+        if index % 8 == 0 {
+            progress((index as f32 / total).clamp(0.0, 1.0))?;
+        }
+        Ok(true)
+    })?;
+    progress(1.0)?;
+    Ok(h264::TwoPassPlan::from_pass1_stats(
+        &stats,
+        target_bitrate_kbps,
+        max_bitrate_kbps,
+        fps,
+    ))
+}
+
+/// Full-file Pass-1 complexity & scene-cut scan over demuxed Matroska video blocks.
+fn pass1_analyze_mkv(
+    demuxed: &mkv::MkvDemuxResult,
+    video: &mkv::MkvDemuxTrack,
+    is_h264: bool,
+    deinterlace: Option<deinterlace::Parity>,
+    target_bitrate_kbps: u32,
+    max_bitrate_kbps: Option<u32>,
+    fps: u32,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<h264::TwoPassPlan> {
+    let mut stats: Vec<(f64, bool)> = Vec::new();
+    let mut prev_y: Option<Vec<u8>> = None;
+    let total = demuxed.blocks.len().max(1) as f32;
+    if is_h264 {
+        let mut dec = h264::BaselineH264Decoder::from_avcc(&video.codec_private)?;
+        for (bi, blk) in demuxed.blocks.iter().enumerate() {
+            if blk.track_number == video.track_number {
+                let frame = dec.decode_avcc_sample(&blk.data)?;
+                let stat = h264::measure_pass1_frame(
+                    &frame.y,
+                    prev_y.as_deref(),
+                    frame.width,
+                    frame.height,
+                );
+                stats.push(stat);
+                prev_y = Some(frame.y);
+            }
+            if bi % 32 == 0 {
+                progress((bi as f32 / total).clamp(0.0, 1.0))?;
+            }
+        }
+    } else {
+        let mut mpeg2_stream = Vec::new();
+        for blk in &demuxed.blocks {
+            if blk.track_number == video.track_number {
+                mpeg2_stream.extend_from_slice(&blk.data);
+            }
+        }
+        let mut reader = Mpeg2Reader::new();
+        let mut pictures = Pictures::new(deinterlace);
+        reader.push(&mpeg2_stream);
+        reader.finish();
+        loop {
+            let decoded = reader.next_pictures_eof_tolerant(true)?;
+            if decoded.is_empty() {
+                break;
+            }
+            for picture in decoded {
+                if let Some((y, _, _, w, h, _)) = pictures.push(picture) {
+                    let stat = h264::measure_pass1_frame(&y, prev_y.as_deref(), w, h);
+                    stats.push(stat);
+                    prev_y = Some(y);
+                }
+            }
+        }
+        if let Some((y, _, _, w, h, _)) = pictures.flush() {
+            let stat = h264::measure_pass1_frame(&y, prev_y.as_deref(), w, h);
+            stats.push(stat);
+        }
+    }
+    progress(1.0)?;
+    Ok(h264::TwoPassPlan::from_pass1_stats(
+        &stats,
+        target_bitrate_kbps,
+        max_bitrate_kbps,
+        fps,
+    ))
+}
+
 /// Encode an MPEG-2 program stream, the shape a DVD video is stored in.
 fn encode_program_stream(
     request: &mut EncodeRequest,
@@ -1209,14 +1500,26 @@ fn encode_program_stream(
     }
 
     let topology = active_topology(false);
-    let mut enc_cfg = H264EncoderConfig::new(
-        width as usize,
-        height as usize,
-        fps,
-        request.bitrate_kbps,
-    );
-    crate::temporal_vsr::ProTuning::load_active().apply_to_h264(&mut enc_cfg);
+    let enc_cfg = build_h264_config(width as usize, height as usize, fps, request);
+    let two_pass_active = enc_cfg.rate_control.is_two_pass();
+    let two_pass_plan = if two_pass_active {
+        let src = request.source.to_path_buf();
+        let deint = request.deinterlace;
+        Some(pass1_analyze_program_stream(
+            &src,
+            deint,
+            enc_cfg.bitrate_kbps,
+            enc_cfg.max_bitrate_kbps,
+            fps,
+            |f| request.progress(f * 0.30),
+        )?)
+    } else {
+        None
+    };
     let mut encoder = RealH264Encoder::with_config(enc_cfg);
+    if let Some(plan) = two_pass_plan {
+        encoder.attach_two_pass_plan(plan);
+    }
     let tags = metadata::playback_tags(&request.tags);
     let mut writer = Mp4Writer::create(
         request.output,
@@ -2369,7 +2672,8 @@ fn encode_program_stream(
                     }
                 }
             }
-            request.progress(progress_bytes as f32 / total as f32)?;
+            let p2_frac = progress_bytes as f32 / total as f32;
+            request.progress(if two_pass_active { 0.30 + p2_frac * 0.70 } else { p2_frac })?;
         }
     }
 
@@ -2447,8 +2751,9 @@ fn encode_program_stream(
     } else {
         "H.264"
     };
+    let pass_suffix = if two_pass_active { "   ·   2-pass VBR" } else { "" };
     Ok(format!(
-        "{width} × {height}   ·   {audio_label}   ·   {} pictures",
+        "{width} × {height}   ·   {audio_label}   ·   {} pictures{pass_suffix}",
         pictures_written
     ))
 }
@@ -2471,14 +2776,26 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     let (scaled_width, scaled_height) = target_size(info.size, request.height)?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(false);
-    let mut enc_cfg = H264EncoderConfig::new(
-        width as usize,
-        height as usize,
-        fps,
-        request.bitrate_kbps,
-    );
-    crate::temporal_vsr::ProTuning::load_active().apply_to_h264(&mut enc_cfg);
+    let enc_cfg = build_h264_config(width as usize, height as usize, fps, request);
+    let two_pass_active = enc_cfg.rate_control.is_two_pass();
+    let two_pass_plan = if two_pass_active {
+        let src = request.source.to_path_buf();
+        let deint = request.deinterlace;
+        Some(pass1_analyze_mpeg2_elementary(
+            &src,
+            deint,
+            enc_cfg.bitrate_kbps,
+            enc_cfg.max_bitrate_kbps,
+            fps,
+            |f| request.progress(f * 0.35),
+        )?)
+    } else {
+        None
+    };
     let mut encoder = RealH264Encoder::with_config(enc_cfg);
+    if let Some(plan) = two_pass_plan {
+        encoder.attach_two_pass_plan(plan);
+    }
     let tags = metadata::playback_tags(&request.tags);
     let mut writer = Mp4Writer::create(
         request.output,
@@ -2574,7 +2891,8 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
         reader.push(&buffer[..read]);
         read_total += read as u64;
         drain(&mut reader, false)?;
-        request.progress(read_total as f32 / total as f32)?;
+        let p2_frac = read_total as f32 / total as f32;
+        request.progress(if two_pass_active { 0.35 + p2_frac * 0.65 } else { p2_frac })?;
     }
     reader.finish();
     drain(&mut reader, true)?;
@@ -2584,8 +2902,9 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     let _ = apply_mixed_ntsc_field_clock(&mut writer, rate_num, rate_den, &frame_fields)?;
     writer.finish()?;
     request.progress(1.0)?;
+    let pass_suffix = if two_pass_active { "   ·   2-pass VBR" } else { "" };
     Ok(format!(
-        "{width} × {height}   ·   H.264   ·   {pictures_written} pictures"
+        "{width} × {height}   ·   H.264   ·   {pictures_written} pictures{pass_suffix}"
     ))
 }
 
@@ -2612,21 +2931,32 @@ fn encode_movie(
             aac_lc::validate_aac_lc_config(track.aac_config())?;
         }
     }
-    let fps = frame_rate((
-        video.timescale.max(1),
-        video.sample_delta.max(1),
-    ));
+    let (rate_num, rate_den) = request
+        .frame_rate
+        .unwrap_or((video.timescale.max(1), video.sample_delta.max(1)));
+    let fps = frame_rate((rate_num, rate_den));
     let (scaled_width, scaled_height) = output_size(request, (video.width, video.height))?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(false);
-    let mut enc_cfg = H264EncoderConfig::new(
-        width as usize,
-        height as usize,
-        fps,
-        request.bitrate_kbps,
-    );
-    crate::temporal_vsr::ProTuning::load_active().apply_to_h264(&mut enc_cfg);
+    let enc_cfg = build_h264_config(width as usize, height as usize, fps, request);
+    let two_pass_active = enc_cfg.rate_control.is_two_pass();
+    let two_pass_plan = if two_pass_active {
+        let src = request.source.to_path_buf();
+        Some(pass1_analyze_movie(
+            &src,
+            video,
+            enc_cfg.bitrate_kbps,
+            enc_cfg.max_bitrate_kbps,
+            fps,
+            |f| request.progress(f * 0.35),
+        )?)
+    } else {
+        None
+    };
     let mut encoder = RealH264Encoder::with_config(enc_cfg);
+    if let Some(plan) = two_pass_plan {
+        encoder.attach_two_pass_plan(plan);
+    }
     let tags = metadata::playback_tags(&request.tags);
     let src_chapters = if request.chapters.is_empty() {
         mp4::read_chapters(request.source).unwrap_or_default()
@@ -2641,7 +2971,11 @@ fn encode_movie(
         &tags,
         &src_chapters,
     )?;
-    writer.set_picture_rate(video.timescale, video.sample_delta)?;
+    if request.frame_rate.is_some() {
+        writer.set_picture_rate(rate_num, rate_den)?;
+    } else {
+        writer.set_picture_rate(video.timescale, video.sample_delta)?;
+    }
     writer.set_video_config(encoder.avcc_record());
     let mut mp2_aac_encoder = None;
     let audio_track = sound.map(|track| {
@@ -2726,7 +3060,8 @@ fn encode_movie(
             encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
         writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
         pictures_written += 1;
-        request.progress(index as f32 / total)?;
+        let p2_frac = index as f32 / total;
+        request.progress(if two_pass_active { 0.35 + p2_frac * 0.65 } else { p2_frac })?;
         Ok(true)
     })?;
     if pictures_written == 0 {
@@ -2786,8 +3121,9 @@ fn encode_movie(
     }
     writer.finish()?;
     request.progress(1.0)?;
+    let pass_suffix = if two_pass_active { "   ·   2-pass VBR" } else { "" };
     Ok(format!(
-        "{width} × {height}   ·   H.264   ·   {pictures_written} pictures"
+        "{width} × {height}   ·   H.264   ·   {pictures_written} pictures{pass_suffix}"
     ))
 }
 
@@ -2829,14 +3165,27 @@ fn encode_matroska_from(
     let (scaled_width, scaled_height) = output_size(request, (video.width.max(16), video.height.max(16)))?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
     let topology = active_topology(false);
-    let mut enc_cfg = H264EncoderConfig::new(
-        width as usize,
-        height as usize,
-        fps,
-        request.bitrate_kbps,
-    );
-    crate::temporal_vsr::ProTuning::load_active().apply_to_h264(&mut enc_cfg);
+    let enc_cfg = build_h264_config(width as usize, height as usize, fps, request);
+    let two_pass_active = enc_cfg.rate_control.is_two_pass();
+    let two_pass_plan = if two_pass_active {
+        let deint = request.deinterlace;
+        Some(pass1_analyze_mkv(
+            &demuxed,
+            video,
+            is_h264,
+            deint,
+            enc_cfg.bitrate_kbps,
+            enc_cfg.max_bitrate_kbps,
+            fps,
+            |f| request.progress(f * 0.35),
+        )?)
+    } else {
+        None
+    };
     let mut encoder = RealH264Encoder::with_config(enc_cfg);
+    if let Some(plan) = two_pass_plan {
+        encoder.attach_two_pass_plan(plan);
+    }
     let tags = metadata::playback_tags(&request.tags);
     let chapters = if request.chapters.is_empty() {
         &demuxed.chapters
@@ -3110,8 +3459,9 @@ fn encode_matroska_from(
     }
     writer.finish()?;
     request.progress(1.0)?;
+    let pass_suffix = if two_pass_active { "   ·   2-pass VBR" } else { "" };
     Ok(format!(
-        "{width} × {height}   ·   H.264   ·   {pictures_written} pictures"
+        "{width} × {height}   ·   H.264   ·   {pictures_written} pictures{pass_suffix}"
     ))
 }
 

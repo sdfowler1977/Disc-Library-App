@@ -29,7 +29,6 @@ echo "Running live --hw-verify gate..."
 cp "$REPO_ROOT/packaging/linux/disc-library-node.service" "$STAGE/disc-library-node.service"
 cp "$REPO_ROOT/Install Linux.sh" "$STAGE/Install Linux.sh"
 chmod 755 "$STAGE/Install Linux.sh"
-cp "$REPO_ROOT/Linux 0.4.41.md" "$STAGE/Linux 0.4.41.md" 2>/dev/null || true
 
 (cd "$STAGE" && sha256sum engine/* > checksums.txt)
 echo "Release staged in $STAGE (checksums verified)."

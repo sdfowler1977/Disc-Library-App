@@ -265,6 +265,18 @@ impl AudioTrackSettings {
     }
 }
 
+/// Resource budget mode propagated from the application's memory/resource policy.
+///
+/// In [`EncodeResourceMode::Yolo`], artificial lookahead-window frame ceilings
+/// and RAM queue caps are lifted so only real OS/hardware memory bounds apply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EncodeResourceMode {
+    #[default]
+    Standard,
+    Performance,
+    Yolo,
+}
+
 /// The runtime picture encode settings every capture writer is configured
 /// with.
 ///
@@ -302,6 +314,8 @@ pub struct VideoEncodeSettings {
     pub codec: EncodeVideoCodec,
     /// The picture format the encoder is fed.
     pub pixel_format: EncodePixelFormat,
+    /// Active resource/memory budget mode (`Yolo` lifts artificial lookahead & queue ceilings).
+    pub resource_mode: EncodeResourceMode,
 }
 
 impl VideoEncodeSettings {
@@ -401,6 +415,11 @@ impl VideoEncodeSettings {
         let explicit_max = self.max_bitrate_attr().map(|m| m.max(mean_bps));
         let keyframe_interval = self.effective_keyframe_interval();
         let bframes = self.effective_bframes();
+        let two_pass_window_max_bytes = match self.resource_mode {
+            EncodeResourceMode::Standard => Some(64 * 1024 * 1024),
+            EncodeResourceMode::Performance => Some(512 * 1024 * 1024),
+            EncodeResourceMode::Yolo => None,
+        };
         match effective_rc {
             EncodeRateControl::ConstantBitrate => {
                 let max_bps = explicit_max.unwrap_or(mean_bps).max(mean_bps);
@@ -423,6 +442,8 @@ impl VideoEncodeSettings {
                     passes: 1,
                     two_pass_lookahead: false,
                     lookahead_window_frames: 0,
+                    resource_mode: self.resource_mode,
+                    two_pass_window_max_bytes,
                 }
             }
             EncodeRateControl::VariableBitrate => {
@@ -450,6 +471,8 @@ impl VideoEncodeSettings {
                     passes: 1,
                     two_pass_lookahead: false,
                     lookahead_window_frames: 0,
+                    resource_mode: self.resource_mode,
+                    two_pass_window_max_bytes,
                 }
             }
             EncodeRateControl::VariableBitrate2Pass => {
@@ -458,10 +481,17 @@ impl VideoEncodeSettings {
                     .max(mean_bps);
                 let buf_bytes =
                     ((u64::from(max_bps) * 2) / 8).clamp(4_096, u64::from(u32::MAX)) as u32;
-                let window = self
-                    .lookahead_frames
-                    .max(self.fps.min(30))
-                    .clamp(4, 60);
+                let window = match self.resource_mode {
+                    EncodeResourceMode::Standard => self
+                        .lookahead_frames
+                        .max(self.fps.min(30))
+                        .clamp(4, 60),
+                    EncodeResourceMode::Performance => self
+                        .lookahead_frames
+                        .max(self.fps.min(60))
+                        .clamp(4, 240),
+                    EncodeResourceMode::Yolo => self.lookahead_frames.max(self.fps).max(4),
+                };
                 WindowsMfRateControlPlan {
                     effective_rate_control: effective_rc,
                     mf_rc_mode_flag: 0x01, // RC_VARIABLE
@@ -480,6 +510,8 @@ impl VideoEncodeSettings {
                     passes: 2,
                     two_pass_lookahead: true,
                     lookahead_window_frames: window,
+                    resource_mode: self.resource_mode,
+                    two_pass_window_max_bytes,
                 }
             }
             EncodeRateControl::ConstantQuantizer => {
@@ -504,6 +536,8 @@ impl VideoEncodeSettings {
                     passes: 1,
                     two_pass_lookahead: false,
                     lookahead_window_frames: 0,
+                    resource_mode: self.resource_mode,
+                    two_pass_window_max_bytes,
                 }
             }
             EncodeRateControl::ConstantRateFactor => {
@@ -530,6 +564,8 @@ impl VideoEncodeSettings {
                     passes: 1,
                     two_pass_lookahead: false,
                     lookahead_window_frames: 0,
+                    resource_mode: self.resource_mode,
+                    two_pass_window_max_bytes,
                 }
             }
             EncodeRateControl::Lossless => WindowsMfRateControlPlan {
@@ -550,6 +586,8 @@ impl VideoEncodeSettings {
                 passes: 1,
                 two_pass_lookahead: false,
                 lookahead_window_frames: 0,
+                resource_mode: self.resource_mode,
+                two_pass_window_max_bytes,
             },
         }
     }
@@ -629,26 +667,34 @@ pub struct WindowsMfRateControlPlan {
     pub keyframe_interval: u32,
     /// Number of rate-control passes (1 or 2).
     pub passes: u8,
-    /// True when the writer executes bounded lookahead Pass-1 complexity
+    /// True when the writer executes live rolling lookahead Pass-1 complexity
     /// analysis and Pass-2 complexity-weighted bit allocation before encode.
     pub two_pass_lookahead: bool,
-    /// Bounded lookahead window depth in frames for 2-pass VBR analysis.
+    /// Lookahead window depth in frames for live 2-pass VBR analysis (`Yolo` lifts upper cap).
     pub lookahead_window_frames: u32,
+    /// Resource mode governing live lookahead window depth and queue memory cap.
+    pub resource_mode: EncodeResourceMode,
+    /// Maximum queued bytes for live lookahead buffer (`None` in `Yolo` mode: uncapped).
+    pub two_pass_window_max_bytes: Option<usize>,
 }
 
 /// Truthful receipt capturing both the planned Windows Media Foundation
 /// encoder settings and which `ICodecAPI` properties the active Windows
-/// encoder transform accepted at runtime.
+/// encoder transform accepted and confirmed on readback at runtime.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MfEncoderReceipt {
     pub plan: WindowsMfRateControlPlan,
     pub encoding_params_accepted: bool,
     pub codec_api_available: bool,
     pub rate_control_mode_applied: bool,
+    pub rate_control_mode_readback: Option<u32>,
     pub mean_bitrate_applied: bool,
+    pub mean_bitrate_readback: Option<u32>,
     pub max_bitrate_applied: bool,
+    pub max_bitrate_readback: Option<u32>,
     pub buffer_size_applied: bool,
     pub quality_applied: bool,
+    pub quality_readback: Option<u32>,
     pub encode_qp_applied: bool,
     pub frame_type_qp_applied: bool,
     pub min_qp_applied: bool,
@@ -656,11 +702,17 @@ pub struct MfEncoderReceipt {
     pub quality_vs_speed_applied: bool,
     pub bframes_applied: bool,
     pub gop_size_applied: bool,
+    pub gop_size_readback: Option<u32>,
     pub max_keyframe_distance_applied: bool,
+    pub rejected_properties: Vec<String>,
+    pub two_pass_window_cap_bytes: Option<usize>,
+    pub two_pass_peak_queued_bytes: usize,
     pub two_pass_frames_analyzed: u64,
     pub two_pass_windows_allocated: u64,
     pub two_pass_scene_cuts_flagged: u64,
     pub two_pass_last_allocated_bps: u32,
+    pub two_pass_bitrate_updates_applied: u64,
+    pub two_pass_bitrate_updates_rejected: u64,
 }
 
 impl MfEncoderReceipt {
@@ -670,10 +722,14 @@ impl MfEncoderReceipt {
             encoding_params_accepted: false,
             codec_api_available: false,
             rate_control_mode_applied: false,
+            rate_control_mode_readback: None,
             mean_bitrate_applied: false,
+            mean_bitrate_readback: None,
             max_bitrate_applied: false,
+            max_bitrate_readback: None,
             buffer_size_applied: false,
             quality_applied: false,
+            quality_readback: None,
             encode_qp_applied: false,
             frame_type_qp_applied: false,
             min_qp_applied: false,
@@ -681,11 +737,179 @@ impl MfEncoderReceipt {
             quality_vs_speed_applied: false,
             bframes_applied: false,
             gop_size_applied: false,
+            gop_size_readback: None,
             max_keyframe_distance_applied: false,
+            rejected_properties: Vec::new(),
+            two_pass_window_cap_bytes: plan.two_pass_window_max_bytes,
+            two_pass_peak_queued_bytes: 0,
             two_pass_frames_analyzed: 0,
             two_pass_windows_allocated: 0,
             two_pass_scene_cuts_flagged: 0,
             two_pass_last_allocated_bps: plan.mean_bitrate_bps,
+            two_pass_bitrate_updates_applied: 0,
+            two_pass_bitrate_updates_rejected: 0,
+        }
+    }
+
+    /// Verify that the Windows Media Foundation encoder honored the essential
+    /// rate-control, bitrate/QP, and all-intra settings requested in `self.plan`.
+    ///
+    /// Returns `Err(...)` listing every rejected or mismatched property so the
+    /// writer refuses to encode rather than silently ignoring user settings.
+    pub fn verify_requested_settings(&self) -> Result<(), String> {
+        let mut failures: Vec<String> = Vec::new();
+        if !self.codec_api_available && !self.encoding_params_accepted {
+            return Err(format!(
+                "Windows Media Foundation encoder rejected {} encoding parameters and exposed no ICodecAPI control surface",
+                self.plan.effective_rate_control.label()
+            ));
+        }
+        if self.codec_api_available {
+            if !self.rate_control_mode_applied {
+                failures.push(format!(
+                    "CODECAPI_AVEncCommonRateControlMode={:?} rejected",
+                    self.plan.codecapi_rc_mode
+                ));
+            } else if let Some(actual) = self.rate_control_mode_readback {
+                if actual != self.plan.codecapi_rc_mode.as_u32() {
+                    failures.push(format!(
+                        "CODECAPI_AVEncCommonRateControlMode readback mismatch: requested {}, encoder reported {actual}",
+                        self.plan.codecapi_rc_mode.as_u32()
+                    ));
+                }
+            }
+            match self.plan.effective_rate_control {
+                EncodeRateControl::ConstantBitrate => {
+                    if !self.mean_bitrate_applied {
+                        failures.push(format!(
+                            "CODECAPI_AVEncCommonMeanBitRate={} rejected",
+                            self.plan.mean_bitrate_bps
+                        ));
+                    } else if let Some(actual) = self.mean_bitrate_readback {
+                        let tol = (self.plan.mean_bitrate_bps / 50).max(1_000);
+                        if actual.abs_diff(self.plan.mean_bitrate_bps) > tol {
+                            failures.push(format!(
+                                "CODECAPI_AVEncCommonMeanBitRate readback mismatch: requested {}, encoder reported {actual}",
+                                self.plan.mean_bitrate_bps
+                            ));
+                        }
+                    }
+                }
+                EncodeRateControl::VariableBitrate => {
+                    if !self.mean_bitrate_applied {
+                        failures.push(format!(
+                            "CODECAPI_AVEncCommonMeanBitRate={} rejected",
+                            self.plan.mean_bitrate_bps
+                        ));
+                    }
+                    if let Some(max_bps) = self.plan.max_bitrate_bps {
+                        if !self.max_bitrate_applied {
+                            failures.push(format!(
+                                "CODECAPI_AVEncCommonMaxBitRate={max_bps} rejected"
+                            ));
+                        }
+                    }
+                }
+                EncodeRateControl::VariableBitrate2Pass => {
+                    if !self.mean_bitrate_applied {
+                        failures.push(format!(
+                            "CODECAPI_AVEncCommonMeanBitRate={} rejected",
+                            self.plan.mean_bitrate_bps
+                        ));
+                    }
+                    if let Some(max_bps) = self.plan.max_bitrate_bps {
+                        if !self.max_bitrate_applied {
+                            failures.push(format!(
+                                "CODECAPI_AVEncCommonMaxBitRate={max_bps} rejected"
+                            ));
+                        }
+                    }
+                }
+                EncodeRateControl::ConstantQuantizer => {
+                    if !(self.encode_qp_applied
+                        || self.frame_type_qp_applied
+                        || (self.min_qp_applied && self.max_qp_applied))
+                    {
+                        failures.push(
+                            "CQP quantizer controls (EncodeQP / FrameTypeQP / MinQP+MaxQP) rejected"
+                                .to_owned(),
+                        );
+                    }
+                    if let (Some(req_q), Some(act_q)) =
+                        (self.plan.quality_0_100, self.quality_readback)
+                    {
+                        if act_q.abs_diff(req_q) > 1 {
+                            failures.push(format!(
+                                "CODECAPI_AVEncCommonQuality readback mismatch: requested {req_q}, encoder reported {act_q}"
+                            ));
+                        }
+                    }
+                }
+                EncodeRateControl::ConstantRateFactor => {
+                    if !(self.quality_applied || (self.min_qp_applied && self.max_qp_applied)) {
+                        failures.push(
+                            "CRF quality controls (AVEncCommonQuality / MinQP+MaxQP) rejected"
+                                .to_owned(),
+                        );
+                    }
+                    if let (Some(req_q), Some(act_q)) =
+                        (self.plan.quality_0_100, self.quality_readback)
+                    {
+                        if act_q.abs_diff(req_q) > 1 {
+                            failures.push(format!(
+                                "CODECAPI_AVEncCommonQuality readback mismatch: requested {req_q}, encoder reported {act_q}"
+                            ));
+                        }
+                    }
+                    if let Some(max_bps) = self.plan.max_bitrate_bps {
+                        if !self.max_bitrate_applied {
+                            failures.push(format!(
+                                "CODECAPI_AVEncCommonMaxBitRate={max_bps} rejected for capped CRF"
+                            ));
+                        }
+                    }
+                }
+                EncodeRateControl::Lossless => {
+                    if !self.quality_applied {
+                        failures.push("CODECAPI_AVEncCommonQuality=100 rejected for Lossless".to_owned());
+                    }
+                    if let Some(act_q) = self.quality_readback {
+                        if act_q < 99 {
+                            failures.push(format!(
+                                "CODECAPI_AVEncCommonQuality readback mismatch for Lossless: requested 100, encoder reported {act_q}"
+                            ));
+                        }
+                    }
+                    if !(self.encode_qp_applied || (self.min_qp_applied && self.max_qp_applied)) {
+                        failures.push(
+                            "Lossless QP=0 controls (EncodeQP / MinQP+MaxQP) rejected".to_owned(),
+                        );
+                    }
+                }
+            }
+            if self.plan.keyframe_interval == 1 {
+                if !(self.gop_size_applied || self.max_keyframe_distance_applied) {
+                    failures.push(
+                        "All-Intra keyframe_interval=1 (MPVGOPSize / MaxKeyframeDistance) rejected"
+                            .to_owned(),
+                    );
+                } else if let Some(act_gop) = self.gop_size_readback {
+                    if act_gop != 1 {
+                        failures.push(format!(
+                            "CODECAPI_AVEncMPVGOPSize readback mismatch for All-Intra: requested 1, encoder reported {act_gop}"
+                        ));
+                    }
+                }
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Windows Media Foundation encoder rejected requested {} rate-control settings: {}",
+                self.plan.effective_rate_control.label(),
+                failures.join("; ")
+            ))
         }
     }
 }
@@ -919,6 +1143,7 @@ mod tests {
             keyframe_interval_frames: 60,
             codec: EncodeVideoCodec::H264,
             pixel_format: EncodePixelFormat::Nv12,
+            resource_mode: EncodeResourceMode::Standard,
         };
         assert_eq!(settings.bitrate_attr(), 8_000_000);
         assert_eq!(settings.max_bitrate_attr(), Some(12_000_000));
@@ -951,6 +1176,7 @@ mod tests {
             keyframe_interval_frames: 60,
             codec: EncodeVideoCodec::H264,
             pixel_format: EncodePixelFormat::Nv12,
+            resource_mode: EncodeResourceMode::Standard,
         };
 
         let cbr = base.mf_rate_control_plan();
@@ -1054,6 +1280,82 @@ mod tests {
         .mf_rate_control_plan();
         assert_eq!(all_intra.keyframe_interval, 1);
         assert_eq!(all_intra.bframes, 0);
+
+        // YOLO mode lifts both the 64 MiB queue ceiling and the 60-frame lookahead ceiling.
+        let yolo_vbr2 = VideoEncodeSettings {
+            rate_control: EncodeRateControl::VariableBitrate2Pass,
+            rate_control_passes: 2,
+            lookahead_frames: 600,
+            resource_mode: EncodeResourceMode::Yolo,
+            ..base
+        }
+        .mf_rate_control_plan();
+        assert_eq!(yolo_vbr2.two_pass_window_max_bytes, None);
+        assert_eq!(yolo_vbr2.lookahead_window_frames, 600);
+        assert_eq!(vbr2.two_pass_window_max_bytes, Some(64 * 1024 * 1024));
+    }
+
+    #[test]
+    fn mf_encoder_receipt_verification_refuses_ignored_rate_control_settings() {
+        let base = VideoEncodeSettings {
+            width: 1920,
+            height: 1080,
+            fps: 30,
+            bitrate_bps: 8_000_000,
+            max_bitrate_bps: Some(12_000_000),
+            rate_control: EncodeRateControl::VariableBitrate2Pass,
+            rate_control_passes: 2,
+            crf_quality: None,
+            lookahead_frames: 30,
+            bframes: 2,
+            keyframe_interval_frames: 60,
+            codec: EncodeVideoCodec::H264,
+            pixel_format: EncodePixelFormat::Nv12,
+            resource_mode: EncodeResourceMode::Standard,
+        };
+        let plan = base.mf_rate_control_plan();
+
+        // Both ICodecAPI and encoding_params missing -> must refuse.
+        let empty = MfEncoderReceipt::from_plan(plan);
+        assert!(empty.verify_requested_settings().is_err());
+
+        // ICodecAPI available, but rate control mode or max bitrate rejected -> must refuse.
+        let mut missing_max = MfEncoderReceipt::from_plan(plan);
+        missing_max.codec_api_available = true;
+        missing_max.rate_control_mode_applied = true;
+        missing_max.mean_bitrate_applied = true;
+        missing_max.max_bitrate_applied = false;
+        let err = missing_max.verify_requested_settings().unwrap_err();
+        assert!(err.contains("MaxBitRate"), "error should name rejected MaxBitRate: {err}");
+
+        // Readback mismatch -> must refuse.
+        let mut mismatch = MfEncoderReceipt::from_plan(plan);
+        mismatch.codec_api_available = true;
+        mismatch.rate_control_mode_applied = true;
+        mismatch.rate_control_mode_readback = Some(WindowsMfCodecApiRateMode::Cbr.as_u32());
+        mismatch.mean_bitrate_applied = true;
+        mismatch.max_bitrate_applied = true;
+        let err = mismatch.verify_requested_settings().unwrap_err();
+        assert!(err.contains("readback mismatch"), "error should flag readback mismatch: {err}");
+
+        // Matching properties + readback -> must succeed.
+        mismatch.rate_control_mode_readback = Some(WindowsMfCodecApiRateMode::PeakConstrainedVbr.as_u32());
+        assert!(mismatch.verify_requested_settings().is_ok());
+
+        // All-Intra with rejected GOP size -> must refuse.
+        let intra_plan = VideoEncodeSettings {
+            codec: EncodeVideoCodec::H264Intra,
+            ..base
+        }
+        .mf_rate_control_plan();
+        let mut intra_bad = MfEncoderReceipt::from_plan(intra_plan);
+        intra_bad.codec_api_available = true;
+        intra_bad.rate_control_mode_applied = true;
+        intra_bad.mean_bitrate_applied = true;
+        intra_bad.max_bitrate_applied = true;
+        assert!(intra_bad.verify_requested_settings().is_err());
+        intra_bad.gop_size_applied = true;
+        assert!(intra_bad.verify_requested_settings().is_ok());
     }
 
     #[test]

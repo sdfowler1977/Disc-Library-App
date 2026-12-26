@@ -99,7 +99,17 @@ fn create_file_link(target: &Path, link: &Path) {
 
 #[cfg(windows)]
 fn create_file_link(target: &Path, link: &Path) {
-    std::os::windows::fs::symlink_file(target, link).expect("the file link creates");
+    match std::os::windows::fs::symlink_file(target, link) {
+        Ok(()) => {}
+        Err(err) if err.raw_os_error() == Some(1314) => {
+            // Non-elevated Windows without Developer Mode denies SeCreateSymbolicLinkPrivilege
+            // (OS error 1314); create a real unprivileged NTFS reparse-point junction so link
+            // refusal is still exercised end-to-end on real filesystem reparse metadata.
+            disc_os_ffi::fs::create_ntfs_junction(target, link)
+                .expect("the NTFS reparse junction creates");
+        }
+        Err(err) => panic!("the file link creates: {err}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2366,7 +2376,7 @@ fn x11_projector_window_closes_cleanly_on_escape_key() {
 }
 
 // ---------------------------------------------------------------------------
-// P0 PNG/BMP decoder round-trip & operations.dzv3 merge parity regressions
+// P0 PNG/BMP decoder round-trip & operations.ui merge parity regressions
 // ---------------------------------------------------------------------------
 
 fn crc32_png(kind: &[u8; 4], payload: &[u8]) -> u32 {
@@ -3033,7 +3043,7 @@ fn unrelated_cli_subcommands_never_mutate_output_projector_state() {
 fn operations_widget_preserves_output_projector_and_scene_collections_with_valid_digest() {
     use sha2::{Digest, Sha256};
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("design/widgets/widget.disc-library.operations.dzv3");
+        .join("design/widgets/widget.disc-library.operations.ui");
     let doc: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     let controls = doc["controls"].as_object().unwrap();
     assert!(
@@ -3053,14 +3063,14 @@ fn operations_widget_preserves_output_projector_and_scene_collections_with_valid
         "restore_presets",
         "memory_budget",
     ] {
-        assert!(controls.contains_key(key), "operations.dzv3 missing control {key}");
+        assert!(controls.contains_key(key), "operations.ui missing control {key}");
     }
     let declared = doc["content_digest"].as_str().expect("content_digest");
     let mut body = doc.clone();
     body.as_object_mut().unwrap().remove("content_digest");
     let canonical = serde_json::to_string(&body).unwrap();
     let computed = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
-    assert_eq!(declared, computed, "operations.dzv3 canonical content_digest mismatch");
+    assert_eq!(declared, computed, "operations.ui canonical content_digest mismatch");
 }
 
 #[test]

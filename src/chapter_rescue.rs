@@ -1051,6 +1051,7 @@ impl Job {
                 audio_out: None,
                 pad: None,
                 neural: None,
+                encode_override: None,
                 progress: &mut render_report,
             };
             match parallel_pool.as_ref() {

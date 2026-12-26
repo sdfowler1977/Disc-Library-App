@@ -17,11 +17,11 @@ use std::fmt;
 /// The declaration of the capture monitor picker, embedded from the design
 /// tree so the binding and the widget can never drift apart.
 pub const DECLARATION: &str =
-    include_str!("../design/widgets/widget.disc-library.capture-monitor-picker.dzv3");
+    include_str!("../design/widgets/widget.disc-library.capture-monitor-picker.ui");
 
 /// The relative path of the shipped declaration inside `design/widgets`.
 pub const DOCUMENT_PATH: &str =
-    concat!("design", "/widgets/widget.disc-library.capture-monitor-picker.dzv3");
+    concat!("design", "/widgets/widget.disc-library.capture-monitor-picker.ui");
 
 /// The identifier of the widget this module binds.
 pub const WIDGET_ID: &str = "widget.disc-library.capture-monitor-picker";
@@ -769,7 +769,7 @@ const USER_TEXT_KEYS: [&str; 13] = [
 /// One validated node from the widget declaration's object tree, carrying
 /// its slot, component kind, widget class, layout order, action command,
 /// child indices, and typed text/number/boolean properties so the live UI
-/// renders directly from the `.dzv3` declaration without hardcoded drift.
+/// renders directly from the `.ui` declaration without hardcoded drift.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeclaredNode {
     pub id: String,
@@ -815,19 +815,19 @@ pub struct Declaration {
     pub actions: Vec<String>,
     /// The data contracts the widget consumes.
     pub data_contracts: Vec<String>,
-    /// Every node of the validated `.dzv3` object tree in walk order.
+    /// Every node of the validated `.ui` object tree in walk order.
     pub nodes: Vec<DeclaredNode>,
-    /// Every `_dip` and `_percent` layout token declared in the `.dzv3`.
+    /// Every `_dip` and `_percent` layout token declared in the `.ui`.
     pub tokens: BTreeMap<String, i64>,
 }
 
 impl Declaration {
-    /// Look up one declared node by its stable `.dzv3` node identifier.
+    /// Look up one declared node by its stable `.ui` node identifier.
     pub fn node(&self, id: &str) -> Option<&DeclaredNode> {
         self.nodes.iter().find(|n| n.id == id)
     }
 
-    /// Direct children of the root node bound to `slot`, sorted by `.dzv3` order.
+    /// Direct children of the root node bound to `slot`, sorted by `.ui` order.
     pub fn slot_children(&self, slot: &str) -> Vec<&DeclaredNode> {
         let Some(root) = self.nodes.first() else {
             return Vec::new();
@@ -842,7 +842,7 @@ impl Declaration {
         items
     }
 
-    /// Direct children of `parent`, sorted by `.dzv3` order.
+    /// Direct children of `parent`, sorted by `.ui` order.
     pub fn children_of<'a>(&'a self, parent: &DeclaredNode) -> Vec<&'a DeclaredNode> {
         let mut items: Vec<&DeclaredNode> = parent
             .children
@@ -2828,7 +2828,7 @@ mod tests {
             ]
         );
         // Every shipped picker control, overlay, status surface, and action button
-        // is declared in the .dzv3 object tree with its live runtime binding.
+        // is declared in the .ui object tree with its live runtime binding.
         for (node_id, expected_binding) in [
             ("control.disc-library.capture-monitor-picker.display-list", "cap_mon"),
             ("control.disc-library.capture-monitor-picker.source-list", "cap_src"),

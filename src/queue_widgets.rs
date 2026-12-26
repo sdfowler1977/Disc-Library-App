@@ -60,11 +60,11 @@ pub fn render_lines(response: &serde_json::Value) -> Vec<String> {
 
 /// The batch queue widget declaration, compiled into the binary.
 pub const BATCH_QUEUE_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.batch-queue.dzv3");
+    include_str!("../design/widgets/widget.disc-library.batch-queue.ui");
 
 /// The scene review widget declaration, compiled into the binary.
 pub const SCENE_QC_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.scene-qc.dzv3");
+    include_str!("../design/widgets/widget.disc-library.scene-qc.ui");
 
 /// The surface identity of the batch queue widget.
 pub const BATCH_QUEUE_ID: &str = "widget.disc-library.batch-queue";

@@ -565,6 +565,42 @@ mod platform {
         sz_device: [u16; 32],
     }
 
+    #[repr(C)]
+    struct DevModeW {
+        dm_device_name: [u16; 32],
+        dm_spec_version: u16,
+        dm_driver_version: u16,
+        dm_size: u16,
+        dm_driver_extra: u16,
+        dm_fields: u32,
+        dm_position_x: i32,
+        dm_position_y: i32,
+        dm_display_orientation: u32,
+        dm_display_fixed_output: u32,
+        dm_color: i16,
+        dm_duplex: i16,
+        dm_y_resolution: i16,
+        dm_tt_option: i16,
+        dm_collate: i16,
+        dm_form_name: [u16; 32],
+        dm_log_pixels: u16,
+        dm_bits_per_pel: u32,
+        dm_pels_width: u32,
+        dm_pels_height: u32,
+        dm_display_flags: u32,
+        dm_display_frequency: u32,
+        dm_icm_method: u32,
+        dm_icm_intent: u32,
+        dm_media_type: u32,
+        dm_dither_type: u32,
+        dm_reserved1: u32,
+        dm_reserved2: u32,
+        dm_panning_width: u32,
+        dm_panning_height: u32,
+    }
+    const _: () = assert!(std::mem::size_of::<DevModeW>() == 220);
+    const _: () = assert!(std::mem::offset_of!(DevModeW, dm_display_frequency) == 184);
+
     #[link(name = "user32")]
     extern "system" {
         fn EnumDisplayMonitors(
@@ -574,6 +610,11 @@ mod platform {
             data: isize,
         ) -> i32;
         fn GetMonitorInfoW(hmon: H, info: *mut MonitorInfoExW) -> i32;
+        fn EnumDisplaySettingsW(
+            device_name: *const u16,
+            mode_num: u32,
+            dev_mode: *mut DevModeW,
+        ) -> i32;
         fn EnumWindows(cb: unsafe extern "system" fn(H, isize) -> i32, lparam: isize) -> i32;
         fn IsWindowVisible(w: H) -> i32;
         fn GetWindowTextW(w: H, buf: *mut u16, max: i32) -> i32;
@@ -726,6 +767,24 @@ mod platform {
             });
         }
         1
+    }
+
+    /// Query the live display refresh rate in Hz via `EnumDisplaySettingsW`.
+    /// Passing `None` queries the primary desktop display.
+    pub fn display_refresh_rate_hz(device_name: Option<&str>) -> Option<u32> {
+        const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
+        // SAFETY: zeroed DevModeW with dm_size initialized is the documented EnumDisplaySettingsW contract.
+        let mut dm: DevModeW = unsafe { std::mem::zeroed() };
+        dm.dm_size = std::mem::size_of::<DevModeW>() as u16;
+        let wname = device_name.filter(|s| !s.trim().is_empty()).map(wide);
+        let ptr = wname.as_ref().map_or(std::ptr::null(), |w| w.as_ptr());
+        // SAFETY: ptr is either NULL or a NUL-terminated UTF-16 display name, and dm is writable.
+        let ok = unsafe { EnumDisplaySettingsW(ptr, ENUM_CURRENT_SETTINGS, &mut dm) };
+        if ok != 0 && dm.dm_display_frequency >= 15 {
+            Some(dm.dm_display_frequency)
+        } else {
+            None
+        }
     }
 
     /// Enumerate every display with bounds, primary flag and desktop scale.
@@ -2377,6 +2436,51 @@ pub fn desktop_dpi_x1000() -> Option<u32> {
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
+        None
+    }
+}
+
+/// Query the active display refresh rate in Hz (e.g. 60, 120, 144, 240) for
+/// Audials-style display refresh-rate matching (`capture.match_refresh_rate`).
+pub fn display_refresh_rate_hz(device_name: Option<&str>) -> Option<u32> {
+    #[cfg(windows)]
+    {
+        platform::display_refresh_rate_hz(device_name)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = device_name;
+        let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+            return None;
+        };
+        for entry in entries.flatten() {
+            let status_path = entry.path().join("status");
+            if std::fs::read_to_string(&status_path)
+                .map(|s| s.trim().eq_ignore_ascii_case("connected"))
+                .unwrap_or(false)
+            {
+                if let Ok(modes) = std::fs::read_to_string(entry.path().join("modes")) {
+                    if let Some(first) = modes.lines().next() {
+                        if let Some((_, hz_part)) = first.split_once('@') {
+                            let digits: String = hz_part
+                                .chars()
+                                .take_while(|c| c.is_ascii_digit())
+                                .collect();
+                            if let Ok(hz) = digits.parse::<u32>() {
+                                if hz >= 15 {
+                                    return Some(hz);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = device_name;
         None
     }
 }

@@ -405,3 +405,167 @@ pub fn terminate_stale_worker_pid(pid: u32) {
 
 #[cfg(not(windows))]
 pub fn terminate_stale_worker_pid(_pid: u32) {}
+
+/// Terminate a child worker process natively via Win32 `TerminateProcess` (on
+/// Windows) or `kill_process_group` (on Unix) without invoking external
+/// programs such as `taskkill.exe`.
+#[cfg(windows)]
+pub fn terminate_process_pid(pid: u32) {
+    use core::ffi::c_void;
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    // PROCESS_TERMINATE (0x0001) | SYNCHRONIZE (0x0010_0000)
+    // SAFETY: pid is a child process identifier; handle is closed before returning.
+    unsafe {
+        let handle = OpenProcess(0x0010_0001, 0, pid);
+        if !handle.is_null() {
+            let _ = TerminateProcess(handle, 1);
+            let _ = WaitForSingleObject(handle, 5_000);
+            CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn terminate_process_pid(pid: u32) {
+    kill_process_group(pid);
+}
+
+#[cfg(not(any(windows, unix)))]
+pub fn terminate_process_pid(_pid: u32) {}
+
+/// Create an unprivileged Windows NTFS mount-point junction (`IO_REPARSE_TAG_MOUNT_POINT`)
+/// at `junction` pointing to `target` without requiring `SeCreateSymbolicLinkPrivilege`
+/// or spawning any external program.
+#[cfg(windows)]
+pub fn create_ntfs_junction(
+    target: &std::path::Path,
+    junction: &std::path::Path,
+) -> std::io::Result<()> {
+    use core::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *mut c_void,
+            disposition: u32,
+            flags: u32,
+            template: isize,
+        ) -> isize;
+        fn DeviceIoControl(
+            device: isize,
+            code: u32,
+            in_buf: *const u8,
+            in_len: u32,
+            out_buf: *mut u8,
+            out_len: u32,
+            bytes_returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    std::fs::create_dir(junction)?;
+    let abs_target = std::path::absolute(target)?;
+    let target_str = abs_target.to_string_lossy();
+    let trimmed = target_str
+        .strip_prefix(r"\\?\")
+        .or_else(|| target_str.strip_prefix(r"\??\"))
+        .unwrap_or(&target_str);
+    let substitute = format!(r"\??\{trimmed}");
+    let print_name = trimmed.to_owned();
+
+    let sub_w: Vec<u16> = substitute.encode_utf16().collect();
+    let prn_w: Vec<u16> = print_name.encode_utf16().collect();
+    let sub_bytes = (sub_w.len() * 2) as u16;
+    let prn_bytes = (prn_w.len() * 2) as u16;
+    // REPARSE_DATA_BUFFER for MountPointReparseBuffer:
+    // 8-byte header (tag: u32, data_len: u16, reserved: u16)
+    // + 8-byte mount header (sub_off: u16, sub_len: u16, prn_off: u16, prn_len: u16)
+    // + sub_w + NUL + prn_w + NUL.
+    let path_buf_bytes = (sub_w.len() + 1 + prn_w.len() + 1) * 2;
+    let reparse_data_len = (8 + path_buf_bytes) as u16;
+    let mut buf = Vec::with_capacity(8 + reparse_data_len as usize);
+    buf.extend_from_slice(&IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buf.extend_from_slice(&reparse_data_len.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes()); // SubstituteNameOffset
+    buf.extend_from_slice(&sub_bytes.to_le_bytes());
+    buf.extend_from_slice(&(sub_bytes + 2).to_le_bytes()); // PrintNameOffset
+    buf.extend_from_slice(&prn_bytes.to_le_bytes());
+    for u in &sub_w {
+        buf.extend_from_slice(&u.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    for u in &prn_w {
+        buf.extend_from_slice(&u.to_le_bytes());
+    }
+    buf.extend_from_slice(&0u16.to_le_bytes());
+
+    let j_wide: Vec<u16> = junction
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: j_wide is NUL-terminated; handle is checked against INVALID_HANDLE_VALUE and closed.
+    let handle = unsafe {
+        CreateFileW(
+            j_wide.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            0,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle == 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_dir(junction);
+        return Err(err);
+    }
+    let mut returned = 0u32;
+    // SAFETY: buf holds a valid MountPoint REPARSE_DATA_BUFFER of length buf.len().
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_REPARSE_POINT,
+            buf.as_ptr(),
+            buf.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: handle is open and closed once.
+    unsafe {
+        CloseHandle(handle as *mut c_void);
+    }
+    if ok == 0 {
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_dir(junction);
+        return Err(err);
+    }
+    Ok(())
+}

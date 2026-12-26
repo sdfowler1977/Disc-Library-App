@@ -98,7 +98,7 @@ impl Config {
                 }
             },
             auto: next() == "true",
-            // 0.4.41 default: Eject after reading / saving is Off until saved On
+            // baseline default: Eject after reading / saving is Off until saved On
             // (settings inventory row 5; 017b249 src/queue.rs line 78).
             eject: next() == "true",
             hw: next() != "false",
@@ -1005,6 +1005,7 @@ impl Job {
                 audio_stream: None,
                 audio_out: None,
                 neural: None,
+                encode_override: None,
                 progress: &mut mkv_progress,
             };
             crate::media_pipeline::remux(&mut remux_req)?;
@@ -2043,7 +2044,7 @@ mod eject_path_tests {
         let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("eject-default");
         assert!(!dir.path.join("settings").exists());
-        assert!(!Config::load().eject, "0.4.41 default for a missing settings file is eject Off");
+        assert!(!Config::load().eject, "baseline default for a missing settings file is eject Off");
         settings_with_eject(&dir.path, "false");
         assert!(!Config::load().eject, "an explicit saved choice is kept");
         settings_with_eject(&dir.path, "true");
@@ -2125,14 +2126,14 @@ mod eject_path_tests {
 mod settings_default_tests {
     use super::*;
 
-    /// Every persisted setting of the inventory (the 67-row 0.4.41 base plus the
+    /// Every persisted setting of the inventory (the 67-row baseline base plus the
     /// upscaling and capture rows), with the default the GUI shows when the
     /// settings file or the line is missing.
     fn assert_0_4_41_defaults(c: &Config, case: &str) {
         let mut checked = Vec::new();
         macro_rules! row {
             ($n:expr, $ok:expr) => {{
-                assert!($ok, "{case}: inventory row {} differs from the 0.4.41 default", $n);
+                assert!($ok, "{case}: inventory row {} differs from the baseline default", $n);
                 checked.push($n);
             }};
         }

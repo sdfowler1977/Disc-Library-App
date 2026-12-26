@@ -21,11 +21,11 @@ use crate::vhs_restore::{
 };
 
 const RESTORE_PRESETS_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.restore-presets.dzv3");
+    include_str!("../design/widgets/widget.disc-library.restore-presets.ui");
 const VHS_RESTORE_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.vhs-restore.dzv3");
+    include_str!("../design/widgets/widget.disc-library.vhs-restore.ui");
 const RESTORE_PAGE_SOURCE: &str =
-    include_str!("../design/pages/page.disc-library.restore.dzv3");
+    include_str!("../design/pages/page.disc-library.restore.ui");
 
 fn verify_declaration_digest(doc: &Value, label: &str) -> R<()> {
     use sha2::{Digest, Sha256};
@@ -56,7 +56,7 @@ fn verify_declaration_digest(doc: &Value, label: &str) -> R<()> {
     Ok(())
 }
 
-/// Validate all shipped Restore page and widget `.dzv3` declarations embedded
+/// Validate all shipped Restore page and widget `.ui` declarations embedded
 /// at compile time via `include_str!`.
 pub fn validate_shipped_restore_declarations() -> R<()> {
     let page: Value = serde_json::from_str(RESTORE_PAGE_SOURCE)
@@ -1156,7 +1156,7 @@ mod tests {
     fn the_module_carries_no_unsafe_code() {
         // The check covers the product code only: the tests below carry the
         // word inside their own literals, and a literal is not code.
-        let source = include_str!("dazzle_restore_widgets.rs");
+        let source = include_str!("restore_widgets.rs");
         let product = source
             .split_once("#[cfg(test)]")
             .map_or(source, |(head, _)| head);
@@ -1171,6 +1171,6 @@ mod tests {
 
     #[test]
     fn shipped_restore_page_and_widget_declarations_are_embedded_and_valid() {
-        validate_shipped_restore_declarations().expect("embedded restore .dzv3 declarations valid");
+        validate_shipped_restore_declarations().expect("embedded restore .ui declarations valid");
     }
 }

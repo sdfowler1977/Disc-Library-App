@@ -247,7 +247,14 @@ fn validate_output_writable(path: &Path, overwrite: bool) -> R<std::path::PathBu
     };
     match fs::symlink_metadata(&target) {
         Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
+            #[cfg(windows)]
+            let is_link = {
+                use std::os::windows::fs::MetadataExt;
+                metadata.file_type().is_symlink() || (metadata.file_attributes() & 0x0400 != 0)
+            };
+            #[cfg(not(windows))]
+            let is_link = metadata.file_type().is_symlink();
+            if is_link {
                 return Err(format!("output {} is a symbolic link", target.display()));
             }
             if metadata.is_dir() {

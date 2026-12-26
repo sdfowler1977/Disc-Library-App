@@ -4,9 +4,9 @@
 //! the uncapped rate controls, the live record, stream and replay-save state,
 //! the configurable macro grid, the tally, the playbook and the instant clip.
 
-use disc_library::dazzle_capture_studio_widgets;
+use disc_library::capture_studio_widgets;
 
-use dazzle_capture_studio_widgets::{
+use capture_studio_widgets::{
     canonical_digest, classes_for, forbidden_label, validate_declaration, version_number,
     well_formed_stable_id, BindingError, CaptureStudioState, PadCommandOutcome, ProductMode,
     SceneTransition, SourceEntry, SourceKind, StudioCommandOutcome, StreamDeckPadState, TallyState,
@@ -75,7 +75,7 @@ fn sorted_strings(value: Option<&Value>) -> Vec<String> {
 
 #[test]
 fn capture_studio_declaration_validates_against_the_binding() {
-    let document = dazzle_capture_studio_widgets::capture_studio_declaration()
+    let document = capture_studio_widgets::capture_studio_declaration()
         .expect("the capture studio declaration validates");
     assert_eq!(
         document.get("id").and_then(|v| v.as_str()),
@@ -96,7 +96,7 @@ fn capture_studio_declaration_validates_against_the_binding() {
 
 #[test]
 fn stream_deck_pad_declaration_validates_against_the_binding() {
-    let document = dazzle_capture_studio_widgets::stream_deck_pad_declaration()
+    let document = capture_studio_widgets::stream_deck_pad_declaration()
         .expect("the macro pad declaration validates");
     assert_eq!(
         document.get("id").and_then(|v| v.as_str()),
@@ -1251,11 +1251,11 @@ fn the_widget_identities_and_fields_are_the_declared_ones() {
     assert_eq!(STREAM_DECK_PAD_WIDGET, "widget.disc-library.stream-deck-pad");
     assert_eq!(
         CAPTURE_STUDIO_DOCUMENT_PATH,
-        "design/widgets/widget.disc-library.capture-studio.dzv3"
+        "design/widgets/widget.disc-library.capture-studio.ui"
     );
     assert_eq!(
         STREAM_DECK_PAD_DOCUMENT_PATH,
-        "design/widgets/widget.disc-library.stream-deck-pad.dzv3"
+        "design/widgets/widget.disc-library.stream-deck-pad.ui"
     );
     assert_eq!(CAPTURE_STUDIO_FIELDS, ["frame_rate", "bitrate"]);
     // The declared text fields bind the declared fields.
@@ -1305,7 +1305,7 @@ fn the_widget_identities_and_fields_are_the_declared_ones() {
 
 // ---------------------------------------------------------------------------
 // End-to-end persistence, --serve binding, real media verification, and
-// relocated binary .dzv3 resolution
+// relocated binary .ui resolution
 // ---------------------------------------------------------------------------
 
 fn scratch_dir(tag: &str) -> std::path::PathBuf {
@@ -1361,7 +1361,25 @@ fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
         "media output is empty: {}",
         path.display()
     );
-    let probe = std::process::Command::new("ffprobe")
+    // Always verify container structure and video track geometry in pure Rust
+    // so verification works even on self-contained hosts without ffmpeg/ffprobe.
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(path)
+        .unwrap_or_else(|e| panic!("pure-Rust MP4 track verification failed on {}: {e}", path.display()));
+    let vid = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .unwrap_or_else(|| panic!("no video track in {}", path.display()));
+    assert!(
+        vid.width > 0 && vid.height > 0 && !vid.sizes.is_empty(),
+        "invalid video track in {}: {}x{}, {} samples",
+        path.display(),
+        vid.width,
+        vid.height,
+        vid.sizes.len()
+    );
+
+    // Additionally run external ffprobe + ffmpeg decode verification when available on PATH.
+    let probe = match std::process::Command::new("ffprobe")
         .args([
             "-v",
             "error",
@@ -1372,7 +1390,11 @@ fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
         ])
         .arg(path)
         .output()
-        .expect("ffprobe must be installed to verify media output");
+    {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => panic!("failed to run ffprobe on {}: {e}", path.display()),
+    };
     assert!(
         probe.status.success(),
         "ffprobe failed on {}: {}",
@@ -1389,12 +1411,16 @@ fn verify_mp4_with_ffprobe_and_ffmpeg(path: &std::path::Path) {
         video["width"].as_u64().unwrap_or(0) > 0 && video["height"].as_u64().unwrap_or(0) > 0,
         "invalid video dimensions: {video}"
     );
-    let decode = std::process::Command::new("ffmpeg")
+    let decode = match std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
         .arg(path)
         .args(["-f", "null", "-"])
         .output()
-        .expect("ffmpeg must be installed to decode-verify media output");
+    {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => panic!("failed to run ffmpeg on {}: {e}", path.display()),
+    };
     assert!(
         decode.status.success(),
         "ffmpeg decode failed on {}: {}",
@@ -1484,15 +1510,15 @@ fn wait_udp_bound(address: std::net::SocketAddr) {
 #[test]
 fn operations_and_pad_declarations_are_clean_and_uncapped() {
     // Operations widget includes capture_studio_widgets with valid digest.
-    let ops_source = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
-    let ops: Value = serde_json::from_str(ops_source).expect("operations.dzv3 parses");
+    let ops_source = include_str!("../design/widgets/widget.disc-library.operations.ui");
+    let ops: Value = serde_json::from_str(ops_source).expect("operations.ui parses");
     assert!(
         ops["controls"].get("capture_studio_widgets").is_some(),
-        "operations.dzv3 must declare capture_studio_widgets"
+        "operations.ui must declare capture_studio_widgets"
     );
     let stored = ops["content_digest"]
         .as_str()
-        .expect("operations.dzv3 carries content_digest");
+        .expect("operations.ui carries content_digest");
     assert_eq!(canonical_digest(ops_source), stored);
 
     // Macro Pad clip-window node carries no hardcoded 30s floor or 86,400s ceiling.
@@ -1873,12 +1899,12 @@ fn relocated_binary_binds_embedded_controls_across_cli_serve_and_gui() {
     let reloc_bin = reloc.join(src_bin.file_name().unwrap());
     std::fs::copy(src_bin, &reloc_bin).unwrap();
     std::fs::write(
-        widgets_dir.join("widget.disc-library.capture-studio.dzv3"),
+        widgets_dir.join("widget.disc-library.capture-studio.ui"),
         CAPTURE_STUDIO_SOURCE,
     )
     .unwrap();
     std::fs::write(
-        widgets_dir.join("widget.disc-library.stream-deck-pad.dzv3"),
+        widgets_dir.join("widget.disc-library.stream-deck-pad.ui"),
         STREAM_DECK_PAD_SOURCE,
     )
     .unwrap();
@@ -1919,12 +1945,12 @@ fn relocated_binary_binds_embedded_controls_across_cli_serve_and_gui() {
     // The development validator still detects a broken document. The shipped
     // controls must continue to operate without that external copy.
     std::fs::write(
-        widgets_dir.join("widget.disc-library.capture-studio.dzv3"),
+        widgets_dir.join("widget.disc-library.capture-studio.ui"),
         "{corrupt-widget-json",
     )
     .unwrap();
-    let invalid = std::fs::read_to_string(widgets_dir.join("widget.disc-library.capture-studio.dzv3")).unwrap();
-    assert!(dazzle_capture_studio_widgets::validate_declaration(
+    let invalid = std::fs::read_to_string(widgets_dir.join("widget.disc-library.capture-studio.ui")).unwrap();
+    assert!(capture_studio_widgets::validate_declaration(
         &invalid, CAPTURE_STUDIO_WIDGET, &CAPTURE_STUDIO_COMMANDS,
     ).is_err());
     assert_capture_entrypoints(&reloc_bin, &outside_cwd, &data, "invalid-design");
@@ -2102,7 +2128,7 @@ fn design_resolution_stays_local_and_runtime_uses_embedded_controls() {
     let empty_cwd = root.join("empty-widgets");
     std::fs::create_dir_all(empty_cwd.join("design").join("widgets")).unwrap();
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[empty_cwd.clone(), manifest.clone()],
             CAPTURE_STUDIO_DOCUMENT_PATH,
         ),
@@ -2116,12 +2142,12 @@ fn design_resolution_stays_local_and_runtime_uses_embedded_controls() {
     let incomplete_pad_dir = incomplete_pad.join("design").join("widgets");
     std::fs::create_dir_all(&incomplete_pad_dir).unwrap();
     std::fs::write(
-        incomplete_pad_dir.join("widget.disc-library.capture-studio.dzv3"),
+        incomplete_pad_dir.join("widget.disc-library.capture-studio.ui"),
         CAPTURE_STUDIO_SOURCE,
     )
     .unwrap();
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[incomplete_pad.clone(), manifest.clone()],
             STREAM_DECK_PAD_DOCUMENT_PATH,
         ),
@@ -2135,7 +2161,7 @@ fn design_resolution_stays_local_and_runtime_uses_embedded_controls() {
     let incomplete_studio_dir = incomplete_studio.join("design").join("widgets");
     std::fs::create_dir_all(&incomplete_studio_dir).unwrap();
     std::fs::write(
-        incomplete_studio_dir.join("widget.disc-library.stream-deck-pad.dzv3"),
+        incomplete_studio_dir.join("widget.disc-library.stream-deck-pad.ui"),
         STREAM_DECK_PAD_SOURCE,
     )
     .unwrap();
@@ -2146,7 +2172,7 @@ fn design_resolution_stays_local_and_runtime_uses_embedded_controls() {
     std::fs::create_dir_all(file_cwd.join("design")).unwrap();
     std::fs::write(file_cwd.join("design").join("widgets"), "not-a-directory").unwrap();
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[file_cwd.clone(), manifest.clone()],
             CAPTURE_STUDIO_DOCUMENT_PATH,
         ),
@@ -2166,7 +2192,7 @@ fn design_resolution_stays_local_and_runtime_uses_embedded_controls() {
         )
         .unwrap();
         assert_eq!(
-            dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+            capture_studio_widgets::resolve_widget_document_path_in(
                 &[broken_link_cwd.clone(), manifest.clone()],
                 CAPTURE_STUDIO_DOCUMENT_PATH,
             ),
@@ -2186,7 +2212,7 @@ fn design_resolution_stays_local_and_runtime_uses_embedded_controls() {
     std::fs::copy(bin, &standalone_bin).unwrap();
     assert_capture_entrypoints(&standalone_bin, &empty_cwd, &data, "standalone-empty-cwd");
     assert_eq!(
-        dazzle_capture_studio_widgets::resolve_widget_document_path_in(
+        capture_studio_widgets::resolve_widget_document_path_in(
             &[standalone_dir, clean_cwd],
             CAPTURE_STUDIO_DOCUMENT_PATH,
         ),

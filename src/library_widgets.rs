@@ -46,7 +46,7 @@ use crate::library_catalog::{Catalog, CatalogEntry, DuplicateReport, SaveReceipt
 use crate::media_pipeline::metadata::verify_clean_metadata;
 use crate::vhs_restore::CONTAINER_MAGIC;
 
-/// The declaration format every shipped `.dzv3` file carries.
+/// The declaration format every shipped `.ui` file carries.
 pub const WIDGET_FORMAT: &str = "dazzle.source.v3";
 
 /// The universal host the widget binds to.
@@ -80,10 +80,10 @@ pub const LIBRARY_GRID_WIDGET: &str = "widget.disc-library.library-grid";
 pub const DISC_DETAIL_WIDGET: &str = "widget.disc-library.disc-detail";
 
 /// The library grid declaration, relative to the package root.
-pub const LIBRARY_GRID_DOCUMENT: &str = "design/widgets/widget.disc-library.library-grid.dzv3";
+pub const LIBRARY_GRID_DOCUMENT: &str = "design/widgets/widget.disc-library.library-grid.ui";
 
 /// The disc detail declaration, relative to the package root.
-pub const DISC_DETAIL_DOCUMENT: &str = "design/widgets/widget.disc-library.disc-detail.dzv3";
+pub const DISC_DETAIL_DOCUMENT: &str = "design/widgets/widget.disc-library.disc-detail.ui";
 
 /// The commands the library grid's action nodes carry, in focus order.
 pub const LIBRARY_GRID_ACTIONS: [&str; 3] = ["play_selected", "upscale_selected", "open_detail"];
@@ -2759,7 +2759,7 @@ mod tests {
 
     #[test]
     fn the_binding_needs_no_unsafe_and_starts_no_program() {
-        let source = include_str!("dazzle_library_widgets.rs");
+        let source = include_str!("library_widgets.rs");
         // The production half of the module: everything before the test
         // module, which is where the words this test looks for also appear.
         let production = source

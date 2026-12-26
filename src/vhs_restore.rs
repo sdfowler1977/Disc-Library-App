@@ -4950,7 +4950,7 @@ mod tests {
         assert!(validate_defaults(&serde_json::json!({"workers": 256})).is_ok());
         assert!(validate_defaults(&serde_json::json!({"luma": 1.5})).is_err());
         assert!(validate_defaults(&serde_json::json!({"hiss": 2.0})).is_err());
-        // All four operations.dzv3 field_order choices must parse cleanly.
+        // All four operations.ui field_order choices must parse cleanly.
         assert_eq!(FieldOrder::parse("auto").unwrap(), FieldOrder::Unknown);
         assert_eq!(FieldOrder::parse("frames").unwrap(), FieldOrder::Progressive);
         assert_eq!(

@@ -33,16 +33,16 @@ use crate::series;
 
 /// The series planner declaration, relative to the design directory.
 pub const SERIES_PLANNER_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.series-planner.dzv3";
+    "design/widgets/widget.disc-library.series-planner.ui";
 
 /// The delivery profiles declaration, relative to the design directory.
 pub const DELIVERY_PROFILES_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.delivery-profiles.dzv3";
+    "design/widgets/widget.disc-library.delivery-profiles.ui";
 
 const SERIES_PLANNER_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.series-planner.dzv3");
+    include_str!("../design/widgets/widget.disc-library.series-planner.ui");
 const DELIVERY_PROFILES_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.delivery-profiles.dzv3");
+    include_str!("../design/widgets/widget.disc-library.delivery-profiles.ui");
 
 /// The stable identifier of the series planner widget.
 pub const SERIES_PLANNER_ID: &str = "widget.disc-library.series-planner";
@@ -1032,7 +1032,7 @@ impl DeliveryProfilesSurface {
 mod tests {
     use super::*;
     use crate::design_widgets;
-    use crate::dazzle_scaling_widgets::{load_widget, scan_user_text, validate_widget};
+    use crate::scaling_widgets::{load_widget, scan_user_text, validate_widget};
     use serde_json::json;
 
     /// One disc title of a synthetic series: a playable episode with its

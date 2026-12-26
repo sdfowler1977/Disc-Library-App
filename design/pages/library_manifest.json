@@ -7,7 +7,7 @@
       "adapter_requirements": "page.disc-library.import.adapter-requirements.json",
       "content_digest": "sha256:5b4baf03351c09028c554a166709b03ca4b2f6335269ff892f7b67a5e8493c05",
       "id": "page.disc-library.import",
-      "source": "page.disc-library.import.dzv3",
+      "source": "page.disc-library.import.ui",
       "surface_class": "main_page",
       "title": "Disc Library",
       "web_policy": "page.disc-library.import.web-policy.json"
@@ -17,7 +17,7 @@
       "adapter_requirements": "page.disc-library.review.adapter-requirements.json",
       "content_digest": "sha256:75d33a78073939a3045332ee3f06be60d09ecbb2e8c8e660b13017523803043f",
       "id": "page.disc-library.review",
-      "source": "page.disc-library.review.dzv3",
+      "source": "page.disc-library.review.ui",
       "surface_class": "main_page",
       "title": "Review",
       "web_policy": "page.disc-library.review.web-policy.json"
@@ -27,7 +27,7 @@
       "adapter_requirements": "page.disc-library.preview.adapter-requirements.json",
       "content_digest": "sha256:57240fbf7c77d1837a6881ed0287205bb3ccbcb0f13308330f8165c9b7d818da",
       "id": "page.disc-library.preview",
-      "source": "page.disc-library.preview.dzv3",
+      "source": "page.disc-library.preview.ui",
       "surface_class": "main_page",
       "title": "Preview",
       "web_policy": "page.disc-library.preview.web-policy.json"
@@ -37,7 +37,7 @@
       "adapter_requirements": "page.disc-library.connections.adapter-requirements.json",
       "content_digest": "sha256:3f4a9dc3cbd1878dbe43aaad05b70000096c2a0cccb720bff064de49bc5356e8",
       "id": "page.disc-library.connections",
-      "source": "page.disc-library.connections.dzv3",
+      "source": "page.disc-library.connections.ui",
       "surface_class": "main_page",
       "title": "Connections",
       "web_policy": "page.disc-library.connections.web-policy.json"

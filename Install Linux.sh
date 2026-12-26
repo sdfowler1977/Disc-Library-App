@@ -67,7 +67,6 @@ StartupWMClass=DiscLibrary
 Terminal=false
 Categories=AudioVideo;Video;
 EOF
-if [ -f "Linux 0.4.41.md" ]; then cp "Linux 0.4.41.md" "$root/"; fi
-echo "Disc Library 0.4.41 installed. Open Disc Library in Applications or run $root/engine/disc-library."
+echo "Disc Library installed. Open Disc Library in Applications or run $root/engine/disc-library."
 echo "Run $root/engine/disc-library --hw-verify to inspect GPU/NVENC/Vulkan/VA-API & VSR capabilities."
 echo "Previous engine files saved in $backup."

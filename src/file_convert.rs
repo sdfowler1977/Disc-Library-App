@@ -98,6 +98,16 @@ pub struct ConvertRequest {
     pub split_chapters: bool,
     /// Metadata tags embedded into FLAC (`VORBIS_COMMENT`), WAV (`LIST/INFO`), and M4A.
     pub tags: AudioTags,
+    /// Optional explicit video rate-control mode (`Vbr`, `Vbr2Pass`, `Cbr`, `Cqp`, `Crf`, `Lossless`).
+    pub rate_control: Option<crate::media_pipeline::h264::RateControlMode>,
+    /// Optional explicit target video bitrate in kbps (`None` = quality tier default).
+    pub video_bitrate_kbps: Option<u32>,
+    /// Optional explicit peak/maximum video bitrate in kbps for VBR/2-pass VBR/CRF VBV ceiling.
+    pub max_bitrate_kbps: Option<u32>,
+    /// Emit edit-ready All-Intra mezzanine H.264 frames (every frame is an IDR keyframe).
+    pub intraframe: bool,
+    /// Optional explicit constant frame rate `(num, den)` override for edit-ready CFR ingest.
+    pub frame_rate: Option<(u32, u32)>,
 }
 
 impl ConvertRequest {
@@ -118,6 +128,11 @@ impl ConvertRequest {
             audio_restore: AudioRestorePreset::Off,
             split_chapters: false,
             tags: AudioTags::default(),
+            rate_control: None,
+            video_bitrate_kbps: None,
+            max_bitrate_kbps: None,
+            intraframe: false,
+            frame_rate: None,
         }
     }
 }
@@ -350,7 +365,13 @@ pub fn convert_file(
         }
     };
 
-    let needs_reencode = !req.lossless && (eff_height > 0 || req.quality.cleanup() || req.detail);
+    let explicit_encode_opts = req.rate_control.is_some()
+        || req.video_bitrate_kbps.is_some()
+        || req.max_bitrate_kbps.is_some()
+        || req.intraframe
+        || req.frame_rate.is_some();
+    let needs_reencode = !req.lossless
+        && (eff_height > 0 || req.quality.cleanup() || req.detail || explicit_encode_opts);
 
     // 1. Fast bit-exact lossless container remux whenever no scaling or cleanup is needed.
     if !needs_reencode {
@@ -381,6 +402,7 @@ pub fn convert_file(
             audio_stream: None,
             audio_out: None,
             neural: None,
+            encode_override: None,
             progress: &mut progress,
         };
         if let Ok(desc) = media_pipeline::remux(&mut remux_req) {
@@ -391,8 +413,8 @@ pub fn convert_file(
         }
     }
 
-    // 2. Full AI-enhanced transcode / upscale via quality::encode_with_upscale_mode
-    //    (ParallelNeuralPool + never-downgrade resolution floor + 8K bitrate tier).
+    // 2. Full AI-enhanced transcode / upscale / Premiere-ingest encode via quality::encode_with_options
+    //    (ParallelNeuralPool + full-file 2-pass VBR + never-downgrade resolution floor + 8K bitrate tier).
     let out_is_mkv = fmt == TargetFormat::Mkv;
     let stage_mp4 = if out_is_mkv {
         req.output.with_extension("convert-stage.mp4")
@@ -407,9 +429,14 @@ pub fn convert_file(
         video: info.video,
         audio: info.audio,
     };
+    let encode_override = explicit_encode_opts.then_some(media_pipeline::VideoEncodeOverride {
+        rate_control: req.rate_control,
+        max_bitrate_kbps: req.max_bitrate_kbps,
+        intraframe: req.intraframe,
+    });
     let transcode_res = (|| -> R<String> {
         let mut p1 = |f: f32| progress(if out_is_mkv { f * 0.9 } else { f });
-        let desc = crate::quality::encode_with_upscale_mode(
+        let desc = crate::quality::encode_with_options(
             &req.source,
             &stage_mp4,
             &media_info,
@@ -417,6 +444,9 @@ pub fn convert_file(
             req.quality,
             req.detail,
             req.upscale_mode.as_deref(),
+            req.video_bitrate_kbps,
+            encode_override,
+            req.frame_rate,
             &mut p1,
         )?;
         if out_is_mkv {
@@ -3125,6 +3155,86 @@ mod tests {
         assert!(srt_txt.contains("00:00:01,500 -->"), "{srt_txt}");
         assert!(srt_txt.contains("Hello pure-Rust subtitles!"), "{srt_txt}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn convert_file_wires_full_file_two_pass_vbr_all_intra_and_rate_modes_end_to_end() {
+        use crate::media_pipeline::compute::ComputeTopology;
+        use crate::media_pipeline::h264::{RateControlMode, RealH264Encoder};
+        use crate::media_pipeline::mp4::{self, Mp4Writer};
+        use crate::media_pipeline::types::{MediaTags, MemoryPolicy};
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("disc-file-convert-2p-{stamp}"));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src_mp4 = dir.join("source.mp4");
+        let w = 64usize;
+        let h = 48usize;
+        let mut enc = RealH264Encoder::new(w, h, 24, 600);
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut writer =
+            Mp4Writer::create(&src_mp4, w as u32, h as u32, 24, &MediaTags::default(), &[])
+                .unwrap();
+        writer.set_video_config(enc.avcc_record());
+        for idx in 0..10usize {
+            let mut y = vec![0u8; w * h];
+            for row in 0..h {
+                for col in 0..w {
+                    y[row * w + col] = ((col * 3 + row * 2 + idx * 17) & 0xFF) as u8;
+                }
+            }
+            let u = vec![128u8; (w / 2) * (h / 2)];
+            let v = vec![128u8; (w / 2) * (h / 2)];
+            let (frame, _) =
+                enc.encode_yuv420p(&topo, &y, &u, &v, (idx as u64) * 41_667, idx == 0);
+            writer
+                .write_video_sample(&frame.avcc_sample, frame.keyframe)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+
+        let out_2p_intra = dir.join("out_2p_intra.mp4");
+        let mut req = ConvertRequest::new(src_mp4.clone(), out_2p_intra.clone());
+        req.rate_control = Some(RateControlMode::Vbr2Pass);
+        req.video_bitrate_kbps = Some(1_200);
+        req.max_bitrate_kbps = Some(2_000);
+        req.intraframe = true;
+        req.frame_rate = Some((30, 1));
+        let desc = convert_file(&req, |_| Ok(())).expect("ConvertRequest 2-pass VBR + All-Intra");
+        assert!(
+            desc.contains("2-pass VBR"),
+            "ConvertRequest must invoke full-file 2-pass VBR: {desc}"
+        );
+        let tracks = mp4::read_tracks(&out_2p_intra).unwrap();
+        let vid = tracks.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!(vid.sizes.len(), 10);
+        assert_eq!(vid.sync_samples.len(), vid.sizes.len(), "All-Intra sync samples");
+        assert_eq!(vid.timescale / vid.sample_delta.max(1), 30, "CFR 30 fps");
+
+        for (tag, rc) in [
+            ("cbr", RateControlMode::Cbr),
+            ("cqp", RateControlMode::Cqp { qp: 22 }),
+            ("crf", RateControlMode::Crf { crf: 20 }),
+            ("lossless", RateControlMode::Lossless),
+        ] {
+            let out_rc = dir.join(format!("out_{tag}.mp4"));
+            let mut r = ConvertRequest::new(src_mp4.clone(), out_rc.clone());
+            r.rate_control = Some(rc);
+            r.video_bitrate_kbps = Some(800);
+            convert_file(&r, |_| Ok(()))
+                .unwrap_or_else(|e| panic!("convert_file({tag}) failed: {e}"));
+            let tr = mp4::read_tracks(&out_rc).unwrap();
+            assert!(
+                tr.iter().any(|t| t.is_video() && t.sizes.len() == 10),
+                "{tag} output missing video frames"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

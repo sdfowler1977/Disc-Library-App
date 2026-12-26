@@ -1869,7 +1869,7 @@ mod tests {
         let mut loaded = ExtraSettings::default();
         loaded.load_from_lines(text.lines());
         assert_eq!(loaded, full);
-        // The 0.4.41 inventory rows 1-70 keep their exact meaning: the new capture rows are
+        // The baseline inventory rows 1-70 keep their exact meaning: the new capture rows are
         // additive and never rewrite an earlier row.
         assert_eq!(def.capture_mode, "");
         assert_eq!(def.capture_scene, "");

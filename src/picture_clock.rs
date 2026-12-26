@@ -1,6 +1,6 @@
 //! DVD picture/field clock for chapter times.
 //!
-//! 0.4.41 writes chapters.ffmeta on the decoded picture/field clock rather than
+//! baseline writes chapters.ffmeta on the decoded picture/field clock rather than
 //! the NAV presentation clock. It demuxes the title's MPEG-2 video elementary
 //! stream, records (pictures, fields) at every GOP header (fields = 2 +
 //! repeat_first_field from each picture coding extension), and maps each
@@ -175,7 +175,7 @@ pub struct PictureClockResult {
     pub markers_omitted: usize,
 }
 
-/// Map navigation chapter starts to the picture/field clock, as 0.4.41 does.
+/// Map navigation chapter starts to the picture/field clock, as baseline does.
 pub fn picture_clock_chapters(
     counts: &PictureTimeline,
     input: &PictureClockInput<'_>,
@@ -345,7 +345,7 @@ mod tests {
 
 use std::path::Path;
 
-/// Format chapters as FFMETADATA1, byte-identical to the 0.4.41 writer.
+/// Format chapters as FFMETADATA1, byte-identical to the baseline writer.
 pub fn format_ffmetadata(chapters: &[(u64, u64)]) -> String {
     let mut meta = String::from(";FFMETADATA1\n");
     for (i, (begin, end)) in chapters.iter().enumerate() {
@@ -364,7 +364,7 @@ pub fn format_ffmetadata(chapters: &[(u64, u64)]) -> String {
 /// chapters.ffmeta on the decoded picture/field clock and records
 /// picture-clock-step.json. Returns Err when the step cannot run (for
 /// example an episode cut or a missing index), in which case the caller leaves
-/// chapter writing to the existing 0.4.41 path.
+/// chapter writing to the existing baseline path.
 pub fn write_job_picture_clock_chapters(job: &Path) -> Result<(), String> {
     use std::io::BufReader;
     let idx: serde_json::Value = serde_json::from_slice(
@@ -399,7 +399,7 @@ pub fn write_job_picture_clock_chapters(job: &Path) -> Result<(), String> {
     };
     let result = picture_clock_chapters(&timeline, &input)?;
     if !result.adjusted {
-        // Without the field-clock correction 0.4.41 writes the uniform picture
+        // Without the field-clock correction baseline writes the uniform picture
         // clock; leave that case to the existing path.
         return Err("uniform picture clock uses the existing chapter path".into());
     }

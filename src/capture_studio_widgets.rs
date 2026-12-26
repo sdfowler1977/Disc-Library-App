@@ -45,19 +45,19 @@ pub const SLOT_CATALOG_SCHEMA_VERSION: u64 = 2;
 pub const CAPTURE_STUDIO_WIDGET: &str = "widget.disc-library.capture-studio";
 /// The capture studio declaration's path in the work tree.
 pub const CAPTURE_STUDIO_DOCUMENT_PATH: &str =
-    concat!("design", "/widgets/widget.disc-library.capture-studio.dzv3");
+    concat!("design", "/widgets/widget.disc-library.capture-studio.ui");
 /// The capture studio declaration, embedded at build time.
 pub const CAPTURE_STUDIO_SOURCE: &str =
-    include_str!(concat!("../", "design", "/widgets/widget.disc-library.capture-studio.dzv3"));
+    include_str!(concat!("../", "design", "/widgets/widget.disc-library.capture-studio.ui"));
 
 /// The macro pad widget identity.
 pub const STREAM_DECK_PAD_WIDGET: &str = "widget.disc-library.stream-deck-pad";
 /// The macro pad declaration's path in the work tree.
 pub const STREAM_DECK_PAD_DOCUMENT_PATH: &str =
-    concat!("design", "/widgets/widget.disc-library.stream-deck-pad.dzv3");
+    concat!("design", "/widgets/widget.disc-library.stream-deck-pad.ui");
 /// The macro pad declaration, embedded at build time.
 pub const STREAM_DECK_PAD_SOURCE: &str =
-    include_str!(concat!("../", "design", "/widgets/widget.disc-library.stream-deck-pad.dzv3"));
+    include_str!(concat!("../", "design", "/widgets/widget.disc-library.stream-deck-pad.ui"));
 
 /// The commands the capture studio binding answers.
 pub const CAPTURE_STUDIO_COMMANDS: [&str; 13] = [

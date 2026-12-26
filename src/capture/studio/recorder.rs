@@ -697,19 +697,58 @@ fn run(
     let endpoints = collect_stream_endpoints(&endpoint_text, &extra_endpoints_raw);
     let mut destination_failures: Vec<(String, Arc<Mutex<Option<String>>>)> = Vec::new();
     let enc_cfg = *session.encoder_config();
-    let requested_live_codec = if has_replay {
+    let stream_encoder_independent = runtime_reg
+        .as_ref()
+        .and_then(|r| r.get_bool("stream.encoder_independent").ok())
+        .unwrap_or(false);
+    let stream_video_bitrate_kbps = if stream_encoder_independent {
+        runtime_reg
+            .as_ref()
+            .and_then(|r| r.get_int("stream.video_bitrate_kbps").ok())
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(settings.studio.video_bitrate_kbps)
+    } else {
+        settings.studio.video_bitrate_kbps
+    };
+    let stream_video_codec_str = if stream_encoder_independent {
+        runtime_reg
+            .as_ref()
+            .and_then(|r| r.get_text("stream.video_codec").ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| settings.studio.video_codec.clone())
+    } else {
+        settings.studio.video_codec.clone()
+    };
+    let stream_encoder_pref = if stream_encoder_independent {
+        match runtime_reg
+            .as_ref()
+            .and_then(|r| r.get_text("stream.encoder").ok())
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "hardware" => super::super::config::EncoderPreference::Hardware,
+            "software" => super::super::config::EncoderPreference::Software,
+            _ => super::super::config::EncoderPreference::Auto,
+        }
+    } else {
+        settings.studio.encoder
+    };
+    let requested_live_codec = if has_replay && !stream_encoder_independent {
         // ReplayBuffer (avc1/avcC MP4) carries H.264; WHIP & E-RTMP v2 natively support H.264/HEVC/AV1.
         disc_os_ffi::h264_annexb::LiveVideoCodec::H264
     } else {
-        parse_live_video_codec(&settings.studio.video_codec)
+        parse_live_video_codec(&stream_video_codec_str)
     };
     let live_encoder = if !endpoints.is_empty() || !program.0.is_empty() {
         Some(LiveVideoEncoder::open_codec(
             enc_cfg.width as usize,
             enc_cfg.height as usize,
             settings.studio.fps,
-            settings.studio.video_bitrate_kbps.max(128),
-            settings.studio.encoder,
+            stream_video_bitrate_kbps.max(128),
+            stream_encoder_pref,
             requested_live_codec,
         ))
     } else {
@@ -724,7 +763,7 @@ fn run(
         width: enc_cfg.width,
         height: enc_cfg.height,
         fps: settings.studio.fps.max(1),
-        video_bitrate_kbps: settings.studio.video_bitrate_kbps,
+        video_bitrate_kbps: stream_video_bitrate_kbps,
         audio_bitrate_kbps: settings.studio.audio_bitrate_kbps.max(64),
         video_codec: active_rtmp_codec,
     };
@@ -753,7 +792,7 @@ fn run(
                     &endpoint,
                     StreamTracks::BOTH,
                     active_live_codec,
-                    settings.studio.video_bitrate_kbps.max(128),
+                    stream_video_bitrate_kbps.max(128),
                     whip_bearer_token.as_deref(),
                     whip_feedback.clone(),
                     Duration::from_secs(12),

@@ -108,6 +108,7 @@ fn encode_sample(dir: &Path, name: &str) -> (PathBuf, Vec<u8>) {
         audio_stream: None,
         audio_out: None,
         pad: None,
+        encode_override: None,
         progress: &mut progress,
     };
     let report = super::encode(&mut request).expect("encode");
@@ -439,4 +440,153 @@ fn mixed_ntsc_field_clock_produces_exact_zero_drift_durations() {
     let total_ticks: u64 = durs.iter().map(|&d| u64::from(d)).sum();
     let expected_ticks: u64 = fields.iter().map(|&f| u64::from(f) * 2002).sum();
     assert_eq!(total_ticks, expected_ticks, "exact zero cumulative drift");
+}
+
+#[test]
+fn production_conversion_wires_full_file_two_pass_vbr_and_all_intra_end_to_end() {
+    let dir = scratch("two-pass-vbr-e2e");
+    let source = dir.join("source.mpg");
+    let stream = program_stream(12, 8);
+    std::fs::write(&source, &stream).expect("write source mpg");
+
+    // 1. Production MPEG-2 program stream -> MP4 via full-file two-pass VBR.
+    let out_2pass = dir.join("out_2pass.mp4");
+    let mut progress_samples = Vec::new();
+    let mut progress = |f: f32| {
+        progress_samples.push(f);
+        Ok(())
+    };
+    let mut request = super::EncodeRequest {
+        source: &source,
+        output: &out_2pass,
+        height: 0,
+        bitrate_kbps: 800,
+        tags: MediaTags {
+            title: "Two Pass Test".into(),
+            ..MediaTags::default()
+        },
+        chapters: Vec::new(),
+        cleanup: Cleanup::default(),
+        target: None,
+        neural: None,
+        deinterlace: None,
+        resampler: super::scale::Resampler::Bicubic,
+        frame_rate: None,
+        detail: false,
+        grain: None,
+        audio_stream: None,
+        audio_out: None,
+        pad: None,
+        encode_override: Some(super::VideoEncodeOverride {
+            rate_control: Some(super::h264::RateControlMode::Vbr2Pass),
+            max_bitrate_kbps: Some(1_200),
+            intraframe: false,
+        }),
+        progress: &mut progress,
+    };
+    let report = super::encode(&mut request).expect("2-pass program stream encode");
+    assert!(
+        report.contains("2-pass VBR"),
+        "production 2-pass VBR must report two-pass execution: {report}"
+    );
+    let tracks_2p = super::mp4::read_tracks(&out_2pass).expect("read 2-pass mp4");
+    let vid_2p = tracks_2p
+        .iter()
+        .find(|t| t.is_video())
+        .expect("2-pass video track");
+    assert_eq!(vid_2p.codec, "avc1");
+    assert_eq!(vid_2p.sizes.len(), 12);
+    assert!(
+        progress_samples.iter().any(|&p| p <= 0.35) && progress_samples.last().copied().unwrap_or(0.0) >= 0.99,
+        "2-pass VBR must report both Pass 1 and Pass 2 progress: {progress_samples:?}"
+    );
+
+    // 2. Movie H.264 MP4 -> MP4 via production full-file 2-pass VBR + All-Intra mezzanine + CFR 30 fps.
+    let out_intra = dir.join("out_intra.mp4");
+    let mut noop = |_: f32| Ok(());
+    let mut intra_req = super::EncodeRequest {
+        source: &out_2pass,
+        output: &out_intra,
+        height: 0,
+        bitrate_kbps: 1_500,
+        tags: MediaTags {
+            title: "All Intra Mezzanine".into(),
+            ..MediaTags::default()
+        },
+        chapters: Vec::new(),
+        cleanup: Cleanup::default(),
+        target: None,
+        neural: None,
+        deinterlace: None,
+        resampler: super::scale::Resampler::Bicubic,
+        frame_rate: Some((30, 1)),
+        detail: false,
+        grain: None,
+        audio_stream: None,
+        audio_out: None,
+        pad: None,
+        encode_override: Some(super::VideoEncodeOverride {
+            rate_control: Some(super::h264::RateControlMode::Vbr2Pass),
+            max_bitrate_kbps: Some(2_400),
+            intraframe: true,
+        }),
+        progress: &mut noop,
+    };
+    let conv_desc = super::encode(&mut intra_req).expect("movie 2-pass VBR + All-Intra");
+    assert!(
+        conv_desc.contains("2-pass VBR"),
+        "encode_movie must execute full-file 2-pass VBR: {conv_desc}"
+    );
+    let tracks_intra = super::mp4::read_tracks(&out_intra).expect("read all-intra mp4");
+    let vid_intra = tracks_intra
+        .iter()
+        .find(|t| t.is_video())
+        .expect("all-intra video track");
+    assert_eq!(vid_intra.sizes.len(), 12);
+    assert_eq!(
+        vid_intra.sync_samples.len(),
+        vid_intra.sizes.len(),
+        "All-Intra mezzanine MP4 must mark every single frame as a sync/IDR sample"
+    );
+    assert_eq!(vid_intra.timescale / vid_intra.sample_delta.max(1), 30, "CFR 30 fps honored");
+
+    // 3. Movie CBR, CQP, CRF, and Lossless all execute cleanly through production encode.
+    for (tag, rc) in [
+        ("cbr", super::h264::RateControlMode::Cbr),
+        ("cqp", super::h264::RateControlMode::Cqp { qp: 20 }),
+        ("crf", super::h264::RateControlMode::Crf { crf: 18 }),
+        ("lossless", super::h264::RateControlMode::Lossless),
+    ] {
+        let out_rc = dir.join(format!("out_{tag}.mp4"));
+        let mut p = |_: f32| Ok(());
+        let mut r = super::EncodeRequest {
+            source: &out_2pass,
+            output: &out_rc,
+            height: 0,
+            bitrate_kbps: 900,
+            tags: MediaTags::default(),
+            chapters: Vec::new(),
+            cleanup: Cleanup::default(),
+            target: None,
+            neural: None,
+            deinterlace: None,
+            resampler: super::scale::Resampler::Bicubic,
+            frame_rate: None,
+            detail: false,
+            grain: None,
+            audio_stream: None,
+            audio_out: None,
+            pad: None,
+            encode_override: Some(super::VideoEncodeOverride {
+                rate_control: Some(rc),
+                max_bitrate_kbps: None,
+                intraframe: false,
+            }),
+            progress: &mut p,
+        };
+        super::encode(&mut r).unwrap_or_else(|e| panic!("encode({tag}) failed: {e}"));
+        let tr = super::mp4::read_tracks(&out_rc).expect("read mode mp4");
+        assert!(tr.iter().any(|t| t.is_video() && t.sizes.len() == 12), "{tag} missing video frames");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -327,6 +327,7 @@ extern "system" {
     fn CoUninitialize();
     fn CoCreateInstance(c: *const u8, u: H, f: u32, i: *const u8, o: *mut H) -> i32;
     fn CoTaskMemFree(p: *mut u16);
+    fn PropVariantClear(value: P) -> i32;
 }
 #[link(name = "mfplat")]
 extern "system" {
@@ -1565,6 +1566,7 @@ fn set_guid(t: &Com, k: G, v: G) -> R<()> {
 }
 
 #[repr(C)]
+#[derive(Default)]
 struct CodecApiVariant {
     vt: u16,
     w1: u16,
@@ -1612,6 +1614,33 @@ fn codec_api_set(api: &Com, key: &G, val: CodecApiVariant) -> bool {
         *const G => key,
         *const CodecApiVariant => &val
     ) >= 0
+}
+
+fn codec_api_get_u32(api: &Com, key: &G) -> Option<u32> {
+    if api.0.is_null() {
+        return None;
+    }
+    let mut val = CodecApiVariant::default();
+    // SAFETY: slot 8 on ICodecAPI is GetValue(const GUID*, VARIANT*).
+    let hr = vcall!(
+        api,
+        8,
+        *const G => key,
+        *mut CodecApiVariant => &mut val
+    );
+    if hr < 0 {
+        return None;
+    }
+    let parsed = match val.vt {
+        3 | 19 => Some(val.val as u32), // VT_I4 | VT_UI4
+        20 | 21 => u32::try_from(val.val).ok(), // VT_I8 | VT_UI8
+        _ => None,
+    };
+    // SAFETY: val was initialized by ICodecAPI::GetValue; PropVariantClear frees any payload.
+    unsafe {
+        let _ = PropVariantClear((&mut val as *mut CodecApiVariant).cast());
+    }
+    parsed
 }
 
 /// Capture frame size: the window rect for a window source, otherwise the selected
@@ -1729,8 +1758,6 @@ impl Drop for MfSession {
     }
 }
 
-const MAX_TWO_PASS_WINDOW_BYTES: usize = 64 * 1024 * 1024;
-
 struct PendingTwoPassFrame {
     picture: Vec<u8>,
     ts: i64,
@@ -1743,6 +1770,7 @@ struct TwoPassLookaheadState {
     height: u32,
     pixel_format: EncodePixelFormat,
     max_window_frames: usize,
+    max_window_bytes: Option<usize>,
     target_bps: u32,
     max_bps: u32,
     all_intra: bool,
@@ -1854,7 +1882,7 @@ impl Mp4SinkWriter {
         let mut params = Com::default();
         // SAFETY: params.0 is a valid out pointer for IMFAttributes.
         ck(
-            unsafe { MFCreateAttributes(&mut params.0, 14) },
+            unsafe { MFCreateAttributes(&mut params.0, 12) },
             "MFCreateAttributes enc_params",
         )?;
         let _ = set_u32(
@@ -1862,11 +1890,17 @@ impl Mp4SinkWriter {
             CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
             plan.codecapi_rc_mode.as_u32(),
         );
-        let _ = set_u32(
-            &params,
-            CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
-            plan.mean_bitrate_bps,
+        let is_quality_mode = matches!(
+            plan.codecapi_rc_mode,
+            crate::encode_settings::WindowsMfCodecApiRateMode::Quality
         );
+        if !is_quality_mode {
+            let _ = set_u32(
+                &params,
+                CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
+                plan.mean_bitrate_bps,
+            );
+        }
         if let Some(max_bps) = plan.max_bitrate_bps {
             let _ = set_u32(&params, CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE, max_bps);
         }
@@ -1876,17 +1910,14 @@ impl Mp4SinkWriter {
         if let Some(quality) = plan.quality_0_100 {
             let _ = set_u32(&params, CODECAPI_AV_ENC_COMMON_QUALITY, quality);
         }
-        if let Some(qp) = plan.encode_qp {
-            let _ = set_u64(&params, CODECAPI_AV_ENC_VIDEO_ENCODE_QP, qp);
-        }
-        if let Some(ft_qp) = plan.frame_type_qp {
-            let _ = set_u64(&params, CODECAPI_AV_ENC_VIDEO_ENCODE_FRAME_TYPE_QP, ft_qp);
-        }
-        if let Some(min_qp) = plan.min_qp {
-            let _ = set_u32(&params, CODECAPI_AV_ENC_VIDEO_MIN_QP, min_qp);
-        }
-        if let Some(max_qp) = plan.max_qp {
-            let _ = set_u32(&params, CODECAPI_AV_ENC_VIDEO_MAX_QP, max_qp);
+        // Only pass QP bounds in pEncodingParameters when min_qp < max_qp and min_qp > 0;
+        // Microsoft's H.264 MFT rejects SetInputMediaType(enc_params) when MinQP == MaxQP
+        // or MinQP == 0 in pEncodingParameters, which otherwise drops Quality mode entirely.
+        if let (Some(min_qp), Some(max_qp)) = (plan.min_qp, plan.max_qp) {
+            if min_qp >= 1 && max_qp > min_qp {
+                let _ = set_u32(&params, CODECAPI_AV_ENC_VIDEO_MIN_QP, min_qp);
+                let _ = set_u32(&params, CODECAPI_AV_ENC_VIDEO_MAX_QP, max_qp);
+            }
         }
         let _ = set_u32(
             &params,
@@ -1900,11 +1931,6 @@ impl Mp4SinkWriter {
         );
         if plan.keyframe_interval > 0 {
             let _ = set_u32(&params, CODECAPI_AV_ENC_MPV_GOP_SIZE, plan.keyframe_interval);
-            let _ = set_u32(
-                &params,
-                CODECAPI_AV_ENC_VIDEO_MAX_KEYFRAME_DISTANCE,
-                plan.keyframe_interval,
-            );
         }
         Ok(params)
     }
@@ -1935,96 +1961,161 @@ impl Mp4SinkWriter {
             return;
         };
         receipt.codec_api_available = true;
-        receipt.rate_control_mode_applied = codec_api_set(
-            &api,
-            &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
-            CodecApiVariant::u32(plan.codecapi_rc_mode.as_u32()),
-        );
-        receipt.mean_bitrate_applied = codec_api_set(
-            &api,
-            &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
-            CodecApiVariant::u32(plan.mean_bitrate_bps),
-        );
-        if let Some(max_bps) = plan.max_bitrate_bps {
-            receipt.max_bitrate_applied = codec_api_set(
+        receipt.rejected_properties.clear();
+        let mut record = |name: &str, ok: bool| -> bool {
+            if !ok {
+                receipt.rejected_properties.push(name.to_owned());
+            }
+            ok
+        };
+        receipt.rate_control_mode_applied = record(
+            "AVEncCommonRateControlMode",
+            codec_api_set(
                 &api,
-                &CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE,
-                CodecApiVariant::u32(max_bps),
+                &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE,
+                CodecApiVariant::u32(plan.codecapi_rc_mode.as_u32()),
+            ),
+        );
+        let is_quality_mode = matches!(
+            plan.codecapi_rc_mode,
+            crate::encode_settings::WindowsMfCodecApiRateMode::Quality
+        );
+        if !is_quality_mode {
+            receipt.mean_bitrate_applied = record(
+                "AVEncCommonMeanBitRate",
+                codec_api_set(
+                    &api,
+                    &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
+                    CodecApiVariant::u32(plan.mean_bitrate_bps),
+                ),
+            );
+        }
+        if let Some(max_bps) = plan.max_bitrate_bps {
+            receipt.max_bitrate_applied = record(
+                "AVEncCommonMaxBitRate",
+                codec_api_set(
+                    &api,
+                    &CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE,
+                    CodecApiVariant::u32(max_bps),
+                ),
             );
         }
         if let Some(buf_bytes) = plan.buffer_size_bytes {
-            receipt.buffer_size_applied = codec_api_set(
-                &api,
-                &CODECAPI_AV_ENC_COMMON_BUFFER_SIZE,
-                CodecApiVariant::u32(buf_bytes),
+            receipt.buffer_size_applied = record(
+                "AVEncCommonBufferSize",
+                codec_api_set(
+                    &api,
+                    &CODECAPI_AV_ENC_COMMON_BUFFER_SIZE,
+                    CodecApiVariant::u32(buf_bytes),
+                ),
             );
         }
         if let Some(quality) = plan.quality_0_100 {
-            receipt.quality_applied = codec_api_set(
-                &api,
-                &CODECAPI_AV_ENC_COMMON_QUALITY,
-                CodecApiVariant::u32(quality),
+            receipt.quality_applied = record(
+                "AVEncCommonQuality",
+                codec_api_set(
+                    &api,
+                    &CODECAPI_AV_ENC_COMMON_QUALITY,
+                    CodecApiVariant::u32(quality),
+                ),
             );
         }
         if let Some(qp) = plan.encode_qp {
-            receipt.encode_qp_applied = codec_api_set(
-                &api,
-                &CODECAPI_AV_ENC_VIDEO_ENCODE_QP,
-                CodecApiVariant::u64(qp),
+            receipt.encode_qp_applied = record(
+                "AVEncVideoEncodeQP",
+                codec_api_set(
+                    &api,
+                    &CODECAPI_AV_ENC_VIDEO_ENCODE_QP,
+                    CodecApiVariant::u64(qp),
+                ),
             );
         }
         if let Some(ft_qp) = plan.frame_type_qp {
-            receipt.frame_type_qp_applied = codec_api_set(
-                &api,
-                &CODECAPI_AV_ENC_VIDEO_ENCODE_FRAME_TYPE_QP,
-                CodecApiVariant::u64(ft_qp),
+            receipt.frame_type_qp_applied = record(
+                "AVEncVideoEncodeFrameTypeQP",
+                codec_api_set(
+                    &api,
+                    &CODECAPI_AV_ENC_VIDEO_ENCODE_FRAME_TYPE_QP,
+                    CodecApiVariant::u64(ft_qp),
+                ),
             );
         }
         if let Some(min_qp) = plan.min_qp {
-            receipt.min_qp_applied = codec_api_set(
-                &api,
-                &CODECAPI_AV_ENC_VIDEO_MIN_QP,
-                CodecApiVariant::u32(min_qp),
+            receipt.min_qp_applied = record(
+                "AVEncVideoMinQP",
+                codec_api_set(
+                    &api,
+                    &CODECAPI_AV_ENC_VIDEO_MIN_QP,
+                    CodecApiVariant::u32(min_qp),
+                ),
             );
         }
         if let Some(max_qp) = plan.max_qp {
-            receipt.max_qp_applied = codec_api_set(
-                &api,
-                &CODECAPI_AV_ENC_VIDEO_MAX_QP,
-                CodecApiVariant::u32(max_qp),
+            receipt.max_qp_applied = record(
+                "AVEncVideoMaxQP",
+                codec_api_set(
+                    &api,
+                    &CODECAPI_AV_ENC_VIDEO_MAX_QP,
+                    CodecApiVariant::u32(max_qp),
+                ),
             );
         }
-        receipt.quality_vs_speed_applied = codec_api_set(
-            &api,
-            &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED,
-            CodecApiVariant::u32(plan.quality_vs_speed),
+        receipt.quality_vs_speed_applied = record(
+            "AVEncCommonQualityVsSpeed",
+            codec_api_set(
+                &api,
+                &CODECAPI_AV_ENC_COMMON_QUALITY_VS_SPEED,
+                CodecApiVariant::u32(plan.quality_vs_speed),
+            ),
         );
-        receipt.bframes_applied = codec_api_set(
-            &api,
-            &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT,
-            CodecApiVariant::u32(plan.bframes),
+        receipt.bframes_applied = record(
+            "AVEncMPVDefaultBPictureCount",
+            codec_api_set(
+                &api,
+                &CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT,
+                CodecApiVariant::u32(plan.bframes),
+            ),
         );
         if plan.keyframe_interval > 0 {
-            receipt.gop_size_applied = codec_api_set(
-                &api,
-                &CODECAPI_AV_ENC_MPV_GOP_SIZE,
-                CodecApiVariant::u32(plan.keyframe_interval),
+            receipt.gop_size_applied = record(
+                "AVEncMPVGOPSize",
+                codec_api_set(
+                    &api,
+                    &CODECAPI_AV_ENC_MPV_GOP_SIZE,
+                    CodecApiVariant::u32(plan.keyframe_interval),
+                ),
             );
-            receipt.max_keyframe_distance_applied = codec_api_set(
-                &api,
-                &CODECAPI_AV_ENC_VIDEO_MAX_KEYFRAME_DISTANCE,
-                CodecApiVariant::u32(plan.keyframe_interval),
+            receipt.max_keyframe_distance_applied = record(
+                "AVEncVideoMaxKeyframeDistance",
+                codec_api_set(
+                    &api,
+                    &CODECAPI_AV_ENC_VIDEO_MAX_KEYFRAME_DISTANCE,
+                    CodecApiVariant::u32(plan.keyframe_interval),
+                ),
             );
         }
+        // Read back key rate-control and GOP properties from ICodecAPI to verify
+        // the encoder transform did not silently ignore or coerce our requests.
+        receipt.rate_control_mode_readback =
+            codec_api_get_u32(&api, &CODECAPI_AV_ENC_COMMON_RATE_CONTROL_MODE);
+        receipt.mean_bitrate_readback =
+            codec_api_get_u32(&api, &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE);
+        receipt.max_bitrate_readback =
+            codec_api_get_u32(&api, &CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE);
+        receipt.quality_readback = codec_api_get_u32(&api, &CODECAPI_AV_ENC_COMMON_QUALITY);
+        receipt.gop_size_readback = codec_api_get_u32(&api, &CODECAPI_AV_ENC_MPV_GOP_SIZE);
     }
 
     /// Add the video output stream and set the picture type and full `ICodecAPI`
     /// rate-control/GOP configuration entirely from runtime settings.
     ///
     /// Configures distinct Windows Media Foundation semantics for CBR, 1-pass
-    /// VBR (peak-constrained or unconstrained), 2-pass VBR (bounded lookahead
+    /// VBR (peak-constrained or unconstrained), 2-pass VBR (live rolling lookahead
     /// complexity analysis + dynamic complexity-weighted bit allocation), CQP,
-    /// CRF, lossless, and all-intra mezzanine streams.
+    /// CRF, lossless, and all-intra mezzanine streams. Verifies encoder
+    /// acceptance immediately when `ICodecAPI` is live (and again in
+    /// `begin_writing` for deferred MFT instantiation) so requested rate-control
+    /// settings are never silently ignored.
     pub fn configure_video(&mut self, settings: &VideoEncodeSettings) -> R<()> {
         let plan = settings.mf_rate_control_plan();
         let mut receipt = MfEncoderReceipt::from_plan(plan);
@@ -2036,7 +2127,13 @@ impl Mp4SinkWriter {
         set_pair(&v_out, SIZE, settings.width, settings.height)?;
         set_pair(&v_out, RATE, settings.fps, 1)?;
         set_pair(&v_out, PAR, 1, 1)?;
-        set_u32(&v_out, RC_MODES, plan.mf_rc_mode_flag)?;
+        let is_quality_mode = matches!(
+            plan.codecapi_rc_mode,
+            crate::encode_settings::WindowsMfCodecApiRateMode::Quality
+        );
+        if !is_quality_mode {
+            set_u32(&v_out, RC_MODES, plan.mf_rc_mode_flag)?;
+        }
         if plan.keyframe_interval > 0 {
             set_u32(&v_out, KEYFRAME, plan.keyframe_interval)?;
         }
@@ -2075,16 +2172,23 @@ impl Mp4SinkWriter {
         }
 
         // Apply every planned ICodecAPI property directly onto the instantiated
-        // encoder MFT and record exact driver acceptance in the receipt.
+        // encoder MFT and verify acceptance + readback before allowing encode.
         self.apply_codec_api_plan(&plan, &mut receipt);
+        if receipt.codec_api_available {
+            let verify_res = receipt.verify_requested_settings();
+            *self.receipt.borrow_mut() = Some(receipt);
+            verify_res?;
+        } else {
+            *self.receipt.borrow_mut() = Some(receipt);
+        }
         self.all_intra = plan.keyframe_interval == 1;
-        *self.receipt.borrow_mut() = Some(receipt);
         *self.two_pass.borrow_mut() = if plan.two_pass_lookahead {
             Some(TwoPassLookaheadState {
                 width: settings.width,
                 height: settings.height,
                 pixel_format: settings.pixel_format,
                 max_window_frames: (plan.lookahead_window_frames as usize).max(4),
+                max_window_bytes: plan.two_pass_window_max_bytes,
                 target_bps: plan.mean_bitrate_bps,
                 max_bps: plan.max_bitrate_bps.unwrap_or(plan.mean_bitrate_bps),
                 all_intra: plan.keyframe_interval == 1,
@@ -2150,7 +2254,8 @@ impl Mp4SinkWriter {
     pub fn begin_writing(&self) -> R<()> {
         ck(vcall!(self.writer, 5), "BeginWriting")?;
         // Some Windows Media Foundation versions instantiate the video MFT only
-        // on BeginWriting; re-apply the ICodecAPI plan if it was not yet live.
+        // on BeginWriting; apply the ICodecAPI plan if it was not yet live, and
+        // enforce truthful rate-control verification before any frame is written.
         let need_apply = self
             .receipt
             .borrow()
@@ -2161,6 +2266,9 @@ impl Mp4SinkWriter {
                 let plan = receipt.plan;
                 self.apply_codec_api_plan(&plan, receipt);
             }
+        }
+        if let Some(ref receipt) = *self.receipt.borrow() {
+            receipt.verify_requested_settings()?;
         }
         Ok(())
     }
@@ -2215,19 +2323,26 @@ impl Mp4SinkWriter {
         let api = self.query_video_codec_api();
         let mut last_bps = target_bps;
         let mut scene_cuts = 0u64;
+        let mut updates_applied = 0u64;
+        let mut updates_rejected = 0u64;
         for (frame, bps) in frames.into_iter().zip(allocated_bps.into_iter()) {
             last_bps = bps;
             if let Some(ref api) = api {
-                let _ = codec_api_set(
+                let mean_ok = codec_api_set(
                     api,
                     &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE,
                     CodecApiVariant::u32(bps),
                 );
-                let _ = codec_api_set(
+                let max_ok = codec_api_set(
                     api,
                     &CODECAPI_AV_ENC_COMMON_MAX_BIT_RATE,
                     CodecApiVariant::u32(max_bps),
                 );
+                if mean_ok && max_ok {
+                    updates_applied += 1;
+                } else {
+                    updates_rejected += 1;
+                }
             }
             if frame.stat.scene_cut && !all_intra {
                 let _ = self.request_keyframe();
@@ -2244,6 +2359,17 @@ impl Mp4SinkWriter {
             receipt.two_pass_scene_cuts_flagged =
                 receipt.two_pass_scene_cuts_flagged.saturating_add(scene_cuts);
             receipt.two_pass_last_allocated_bps = last_bps;
+            receipt.two_pass_bitrate_updates_applied = receipt
+                .two_pass_bitrate_updates_applied
+                .saturating_add(updates_applied);
+            receipt.two_pass_bitrate_updates_rejected = receipt
+                .two_pass_bitrate_updates_rejected
+                .saturating_add(updates_rejected);
+        }
+        if api.is_some() && updates_applied == 0 && updates_rejected > 0 {
+            return Err(format!(
+                "Windows Media Foundation encoder rejected all {updates_rejected} live 2-pass VBR dynamic bitrate updates"
+            ));
         }
         Ok(())
     }
@@ -2251,12 +2377,14 @@ impl Mp4SinkWriter {
     /// Write one picture to the video stream.
     ///
     /// The bytes are the picture in the format the input type was set to, so
-    /// a ten bit stream carries one sixteen bit word per sample. When 2-pass
-    /// VBR is configured, buffers a bounded lookahead window, analyzes Pass-1
-    /// spatial/temporal complexity and scene cuts, and runs Pass-2 bit
-    /// allocation strictly clamped within `[floor, max_bitrate]` before encode.
+    /// a ten bit stream carries one sixteen bit word per sample. When live 2-pass
+    /// VBR lookahead is configured, buffers the lookahead window (bounded by
+    /// `max_window_bytes` in Standard/Performance modes and uncapped in YOLO
+    /// mode until physical allocation bounds), analyzes Pass-1 spatial/temporal
+    /// complexity and scene cuts, and runs Pass-2 bit allocation strictly
+    /// clamped within `[floor, max_bitrate]` before encode.
     pub fn write_video(&self, picture: &[u8], ts: i64, dur: i64) -> R<()> {
-        let should_flush = {
+        let (should_flush, queued_after) = {
             let mut guard = self.two_pass.borrow_mut();
             if let Some(ref mut state) = *guard {
                 let stat = measure_picture_complexity(
@@ -2266,22 +2394,43 @@ impl Mp4SinkWriter {
                     state.height,
                     state.pixel_format,
                 );
-                let copy = picture.to_vec();
-                state.prev_picture = Some(copy.clone());
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(picture.len()).map_err(|_| {
+                    format!(
+                        "Live 2-pass lookahead queue exhausted available memory allocating {} bytes ({} bytes already queued)",
+                        picture.len(),
+                        state.queued_bytes
+                    )
+                })?;
+                copy.extend_from_slice(picture);
+                let mut prev_copy = Vec::new();
+                prev_copy
+                    .try_reserve_exact(picture.len())
+                    .map_err(|_| "Live 2-pass lookahead exhausted memory for reference frame".to_owned())?;
+                prev_copy.extend_from_slice(picture);
+                state.prev_picture = Some(prev_copy);
                 state.queued_bytes = state.queued_bytes.saturating_add(copy.len());
+                let queued_now = state.queued_bytes;
                 state.queue.push(PendingTwoPassFrame {
                     picture: copy,
                     ts,
                     dur,
                     stat,
                 });
-                state.queue.len() >= state.max_window_frames
-                    || state.queued_bytes >= MAX_TWO_PASS_WINDOW_BYTES
+                let cap_hit = state
+                    .max_window_bytes
+                    .is_some_and(|cap| state.queued_bytes >= cap);
+                (state.queue.len() >= state.max_window_frames || cap_hit, queued_now)
             } else {
                 drop(guard);
                 return self.write_video_direct(picture, ts, dur);
             }
         };
+        if let Some(ref mut receipt) = *self.receipt.borrow_mut() {
+            if queued_after > receipt.two_pass_peak_queued_bytes {
+                receipt.two_pass_peak_queued_bytes = queued_after;
+            }
+        }
         if should_flush {
             self.flush_two_pass_window()?;
         }
@@ -2508,29 +2657,30 @@ mod tests {
     fn mf_sink_writer_honors_all_rate_control_modes_and_two_pass_vbr_live() {
         use crate::encode_settings::{
             cfr_frame_duration_hns, cfr_frame_timestamp_hns, EncodeRateControl,
-            WindowsMfCodecApiRateMode,
+            EncodeResourceMode, WindowsMfCodecApiRateMode,
         };
         let _mf = MfSession::start().expect("MFStartup");
-        let w = 160u32;
-        let h = 120u32;
+        // Build 12 320x240 NV12 frames with rich spatial texture and a sharp scene
+        // cut halfway through so rate-control modes (CBR low vs high, CQP QP=12 vs
+        // QP=38, 2-pass VBR Pass-1 complexity analysis + Pass-2 allocation) produce
+        // clearly measurable bitstream differences.
+        let w = 320u32;
+        let h = 240u32;
         let fps = 30u32;
         let y_len = (w * h) as usize;
         let uv_len = y_len / 2;
 
-        // Build 12 NV12 frames with a sharp scene cut halfway through so
-        // 2-pass VBR Pass-1 complexity analysis + Pass-2 allocation exercises
-        // both low-complexity and high-complexity scene-cut frames.
         let mut frames: Vec<Vec<u8>> = Vec::with_capacity(12);
         for i in 0..12usize {
             let mut nv12 = vec![128u8; y_len + uv_len];
             for row in 0..h as usize {
                 for col in 0..w as usize {
                     nv12[row * w as usize + col] = if i < 6 {
-                        (32 + (i * 4)) as u8
-                    } else if ((row / 2) + (col / 2) + i) % 2 == 0 {
-                        230
+                        let hash = ((row.wrapping_mul(31) ^ col.wrapping_mul(17) ^ i.wrapping_mul(13)) & 0x3F) as u8;
+                        (32 + (i * 4) as u8).wrapping_add(hash / 4)
                     } else {
-                        20
+                        let hash = ((row.wrapping_mul(131) ^ col.wrapping_mul(97) ^ i.wrapping_mul(53)) & 0xFF) as u8;
+                        16u8.saturating_add(hash.min(219))
                     };
                 }
             }
@@ -2539,13 +2689,13 @@ mod tests {
 
         let cases: &[(&str, VideoEncodeSettings, WindowsMfCodecApiRateMode)] = &[
             (
-                "cbr",
+                "cbr_low",
                 VideoEncodeSettings {
                     width: w,
                     height: h,
                     fps,
-                    bitrate_bps: 1_500_000,
-                    max_bitrate_bps: Some(1_500_000),
+                    bitrate_bps: 300_000,
+                    max_bitrate_bps: Some(300_000),
                     rate_control: EncodeRateControl::ConstantBitrate,
                     rate_control_passes: 1,
                     crf_quality: None,
@@ -2554,6 +2704,27 @@ mod tests {
                     keyframe_interval_frames: 30,
                     codec: EncodeVideoCodec::H264,
                     pixel_format: EncodePixelFormat::Nv12,
+                    resource_mode: EncodeResourceMode::Standard,
+                },
+                WindowsMfCodecApiRateMode::Cbr,
+            ),
+            (
+                "cbr_high",
+                VideoEncodeSettings {
+                    width: w,
+                    height: h,
+                    fps,
+                    bitrate_bps: 3_000_000,
+                    max_bitrate_bps: Some(3_000_000),
+                    rate_control: EncodeRateControl::ConstantBitrate,
+                    rate_control_passes: 1,
+                    crf_quality: None,
+                    lookahead_frames: 4,
+                    bframes: 0,
+                    keyframe_interval_frames: 30,
+                    codec: EncodeVideoCodec::H264,
+                    pixel_format: EncodePixelFormat::Nv12,
+                    resource_mode: EncodeResourceMode::Standard,
                 },
                 WindowsMfCodecApiRateMode::Cbr,
             ),
@@ -2573,6 +2744,7 @@ mod tests {
                     keyframe_interval_frames: 30,
                     codec: EncodeVideoCodec::H264,
                     pixel_format: EncodePixelFormat::Nv12,
+                    resource_mode: EncodeResourceMode::Standard,
                 },
                 WindowsMfCodecApiRateMode::PeakConstrainedVbr,
             ),
@@ -2592,11 +2764,12 @@ mod tests {
                     keyframe_interval_frames: 30,
                     codec: EncodeVideoCodec::H264,
                     pixel_format: EncodePixelFormat::Nv12,
+                    resource_mode: EncodeResourceMode::Standard,
                 },
                 WindowsMfCodecApiRateMode::PeakConstrainedVbr,
             ),
             (
-                "cqp",
+                "cqp_high_q",
                 VideoEncodeSettings {
                     width: w,
                     height: h,
@@ -2605,12 +2778,33 @@ mod tests {
                     max_bitrate_bps: None,
                     rate_control: EncodeRateControl::ConstantQuantizer,
                     rate_control_passes: 1,
-                    crf_quality: Some(22),
+                    crf_quality: Some(12),
                     lookahead_frames: 0,
                     bframes: 0,
                     keyframe_interval_frames: 30,
                     codec: EncodeVideoCodec::H264,
                     pixel_format: EncodePixelFormat::Nv12,
+                    resource_mode: EncodeResourceMode::Standard,
+                },
+                WindowsMfCodecApiRateMode::Quality,
+            ),
+            (
+                "cqp_low_q",
+                VideoEncodeSettings {
+                    width: w,
+                    height: h,
+                    fps,
+                    bitrate_bps: 2_000_000,
+                    max_bitrate_bps: None,
+                    rate_control: EncodeRateControl::ConstantQuantizer,
+                    rate_control_passes: 1,
+                    crf_quality: Some(38),
+                    lookahead_frames: 0,
+                    bframes: 0,
+                    keyframe_interval_frames: 30,
+                    codec: EncodeVideoCodec::H264,
+                    pixel_format: EncodePixelFormat::Nv12,
+                    resource_mode: EncodeResourceMode::Standard,
                 },
                 WindowsMfCodecApiRateMode::Quality,
             ),
@@ -2630,6 +2824,7 @@ mod tests {
                     keyframe_interval_frames: 30,
                     codec: EncodeVideoCodec::H264,
                     pixel_format: EncodePixelFormat::Nv12,
+                    resource_mode: EncodeResourceMode::Standard,
                 },
                 WindowsMfCodecApiRateMode::Quality,
             ),
@@ -2649,6 +2844,7 @@ mod tests {
                     keyframe_interval_frames: 30,
                     codec: EncodeVideoCodec::H264,
                     pixel_format: EncodePixelFormat::Nv12,
+                    resource_mode: EncodeResourceMode::Standard,
                 },
                 WindowsMfCodecApiRateMode::Quality,
             ),
@@ -2668,6 +2864,7 @@ mod tests {
                     keyframe_interval_frames: 60,
                     codec: EncodeVideoCodec::H264Intra,
                     pixel_format: EncodePixelFormat::Nv12,
+                    resource_mode: EncodeResourceMode::Standard,
                 },
                 WindowsMfCodecApiRateMode::PeakConstrainedVbr,
             ),
@@ -2678,6 +2875,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
+        let mut sizes: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
 
         for (label, cfg, expected_rc) in cases {
             let out = dir.join(format!("{label}.mp4"));
@@ -2698,22 +2896,56 @@ mod tests {
                 .unwrap_or_else(|e| panic!("finalize({label}) failed: {e}"));
 
             let receipt = sink.encoder_receipt().expect("encoder_receipt present");
+            receipt
+                .verify_requested_settings()
+                .unwrap_or_else(|e| panic!("{label}: receipt verification failed: {e}"));
             assert_eq!(receipt.plan.codecapi_rc_mode, *expected_rc, "mode {label}");
-            assert!(
-                receipt.codec_api_available || receipt.encoding_params_accepted,
-                "{label}: Windows MF SinkWriter must accept ICodecAPI or encoding parameters"
-            );
-            if *label == "vbr2" {
-                assert_eq!(receipt.plan.passes, 2);
-                assert!(receipt.plan.two_pass_lookahead);
-                assert_eq!(receipt.two_pass_frames_analyzed, frames.len() as u64);
-                assert!(receipt.two_pass_windows_allocated >= 1);
-                assert!(receipt.two_pass_scene_cuts_flagged >= 1);
-                assert!(receipt.two_pass_last_allocated_bps <= 3_000_000);
+            assert!(receipt.codec_api_available, "{label}: ICodecAPI must be live");
+            assert!(receipt.rate_control_mode_applied, "{label}: rate control mode must be applied");
+            if let Some(actual_rc) = receipt.rate_control_mode_readback {
+                assert_eq!(actual_rc, expected_rc.as_u32(), "{label}: ICodecAPI readback mismatch");
+            }
+            match cfg.effective_rate_control() {
+                EncodeRateControl::ConstantBitrate => {
+                    assert!(receipt.mean_bitrate_applied, "{label}: mean bitrate must be applied");
+                    assert!(receipt.encoding_params_accepted, "{label}: encoding params must be accepted");
+                }
+                EncodeRateControl::VariableBitrate => {
+                    assert!(receipt.mean_bitrate_applied);
+                    assert!(receipt.max_bitrate_applied);
+                }
+                EncodeRateControl::VariableBitrate2Pass => {
+                    assert_eq!(receipt.plan.passes, 2);
+                    assert!(receipt.plan.two_pass_lookahead);
+                    assert!(receipt.mean_bitrate_applied);
+                    assert!(receipt.max_bitrate_applied);
+                    assert_eq!(receipt.two_pass_frames_analyzed, frames.len() as u64);
+                    assert!(receipt.two_pass_windows_allocated >= 1);
+                    assert!(receipt.two_pass_scene_cuts_flagged >= 1);
+                    assert!(receipt.two_pass_last_allocated_bps <= 3_000_000);
+                    assert_eq!(receipt.two_pass_bitrate_updates_applied, frames.len() as u64);
+                    assert_eq!(receipt.two_pass_bitrate_updates_rejected, 0);
+                    assert!(receipt.two_pass_peak_queued_bytes > 0);
+                }
+                EncodeRateControl::ConstantQuantizer => {
+                    assert!(receipt.encode_qp_applied, "{label}: CQP EncodeQP must be applied");
+                    assert!(receipt.min_qp_applied && receipt.max_qp_applied, "{label}: CQP Min/MaxQP must be applied");
+                }
+                EncodeRateControl::ConstantRateFactor => {
+                    assert!(receipt.quality_applied, "{label}: CRF quality must be applied");
+                    assert!(receipt.min_qp_applied && receipt.max_qp_applied, "{label}: CRF QP bounds must be applied");
+                    assert!(receipt.max_bitrate_applied, "{label}: CRF max bitrate must be applied");
+                }
+                EncodeRateControl::Lossless => {
+                    assert!(receipt.quality_applied, "{label}: Lossless quality=100 must be applied");
+                    assert!(receipt.encode_qp_applied, "{label}: Lossless EncodeQP=0 must be applied");
+                    assert!(receipt.min_qp_applied && receipt.max_qp_applied, "{label}: Lossless Min/MaxQP=0 must be applied");
+                }
             }
             if *label == "h264_intra" {
                 assert_eq!(receipt.plan.keyframe_interval, 1);
                 assert_eq!(receipt.plan.bframes, 0);
+                assert!(receipt.gop_size_applied, "h264_intra: GOP=1 must be applied");
             }
             let bytes = std::fs::read(&out).expect("read output mp4");
             assert!(bytes.len() > 256, "{label}: output MP4 too small ({} bytes)", bytes.len());
@@ -2723,8 +2955,84 @@ mod tests {
                     && bytes.windows(4).any(|w| w == b"mdat"),
                 "{label}: output is not a finalized MP4"
             );
+            sizes.insert(*label, bytes.len());
             let _ = std::fs::remove_file(&out);
         }
+
+        // Verify actual bitstream size responds to requested rate-control parameters
+        // rather than ignoring them and emitting identical defaults.
+        assert!(
+            sizes["cbr_high"] > sizes["cbr_low"],
+            "3 Mbps CBR ({}) must exceed 300 kbps CBR ({})",
+            sizes["cbr_high"],
+            sizes["cbr_low"]
+        );
+        assert!(
+            sizes["cqp_high_q"] > sizes["cqp_low_q"],
+            "CQP QP=12 ({}) must exceed CQP QP=38 ({})",
+            sizes["cqp_high_q"],
+            sizes["cqp_low_q"]
+        );
+        assert!(
+            sizes["lossless"] > sizes["cqp_high_q"],
+            "Lossless ({}) must exceed CQP QP=12 ({})",
+            sizes["lossless"],
+            sizes["cqp_high_q"]
+        );
+        assert!(
+            sizes["h264_intra"] > sizes["vbr1_peak"],
+            "All-Intra ({}) must exceed inter-coded VBR ({})",
+            sizes["h264_intra"],
+            sizes["vbr1_peak"]
+        );
+
+        // Verify YOLO resource mode lifts the 64 MiB live 2-pass lookahead queue ceiling.
+        let yolo_w = 1920u32;
+        let yolo_h = 1080u32;
+        let frame_1080p_bytes = (yolo_w * yolo_h * 3 / 2) as usize; // 3,110,400 bytes (~2.97 MiB)
+        let mut frame_1080p = vec![96u8; frame_1080p_bytes];
+        for row in 0..yolo_h as usize {
+            let v = ((row * 3) % 240) as u8;
+            frame_1080p[row * yolo_w as usize..(row + 1) * yolo_w as usize].fill(v);
+        }
+        let yolo_out = dir.join("vbr2_yolo_uncapped.mp4");
+        let _ = std::fs::remove_file(&yolo_out);
+        let yolo_cfg = VideoEncodeSettings {
+            width: yolo_w,
+            height: yolo_h,
+            fps: 30,
+            bitrate_bps: 6_000_000,
+            max_bitrate_bps: Some(9_000_000),
+            rate_control: EncodeRateControl::VariableBitrate2Pass,
+            rate_control_passes: 2,
+            crf_quality: None,
+            lookahead_frames: 24, // 24 * 3.11 MB = 74.6 MiB > 64 MiB Standard cap
+            bframes: 0,
+            keyframe_interval_frames: 30,
+            codec: EncodeVideoCodec::H264,
+            pixel_format: EncodePixelFormat::Nv12,
+            resource_mode: EncodeResourceMode::Yolo,
+        };
+        let mut yolo_sink = Mp4SinkWriter::create().expect("create YOLO Mp4SinkWriter");
+        yolo_sink.open_url(&yolo_out).expect("open YOLO out");
+        yolo_sink.configure_video(&yolo_cfg).expect("configure YOLO vbr2");
+        yolo_sink.begin_writing().expect("begin YOLO writing");
+        for idx in 0..24u64 {
+            let ts = cfr_frame_timestamp_hns(idx, 30);
+            let dur = cfr_frame_duration_hns(idx, 30);
+            yolo_sink.write_video(&frame_1080p, ts, dur).expect("write YOLO 1080p frame");
+        }
+        yolo_sink.finalize().expect("finalize YOLO mp4");
+        let yolo_receipt = yolo_sink.encoder_receipt().expect("YOLO receipt");
+        assert_eq!(yolo_receipt.two_pass_window_cap_bytes, None);
+        assert!(
+            yolo_receipt.two_pass_peak_queued_bytes > 64 * 1024 * 1024,
+            "YOLO live 2-pass queue must exceed 64 MiB without artificial flush cap, peaked at {} bytes",
+            yolo_receipt.two_pass_peak_queued_bytes
+        );
+        assert_eq!(yolo_receipt.two_pass_windows_allocated, 1);
+        assert_eq!(yolo_receipt.two_pass_frames_analyzed, 24);
+        let _ = std::fs::remove_file(&yolo_out);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

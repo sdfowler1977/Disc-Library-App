@@ -75,3 +75,90 @@ pub fn mci_send_string(command: &str) -> u32 {
     // SAFETY: w is a NUL-terminated UTF-16 command string and return buffer length is 0 (NULL buffer).
     unsafe { mciSendStringW(w.as_ptr(), 0, 0, 0) }
 }
+
+/// Eject a Linux optical drive natively via kernel syscalls (`umount2`,
+/// `CDROM_LOCKDOOR`, `CDROMEJECT`, and `CDROM_SEND_PACKET` SCSI `START STOP UNIT`)
+/// with zero external `eject` binary dependency.
+#[cfg(target_os = "linux")]
+pub fn eject_optical_drive(
+    device: &std::path::Path,
+    mount_root: &std::path::Path,
+) -> Result<(), String> {
+    use std::ffi::{c_char, c_int, c_uchar, c_uint, c_ulong, c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+
+    const O_RDONLY: c_int = 0;
+    const O_NONBLOCK: c_int = 0o4000;
+    const MNT_DETACH: c_int = 2;
+    const CDROMEJECT: c_ulong = 0x5309;
+    const CDROM_LOCKDOOR: c_ulong = 0x5329;
+    const CDROM_SEND_PACKET: c_ulong = 0x5393;
+    const CGC_DATA_NONE: c_uchar = 3;
+
+    #[repr(C)]
+    struct CdromGenericCommand {
+        cmd: [c_uchar; 12],
+        buffer: *mut c_uchar,
+        buflen: c_uint,
+        stat: c_int,
+        sense: *mut c_void,
+        data_direction: c_uchar,
+        quiet: c_int,
+        timeout: c_int,
+        reserved: [*mut c_void; 1],
+    }
+
+    extern "C" {
+        fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+        fn close(fd: c_int) -> c_int;
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+        fn umount2(target: *const c_char, flags: c_int) -> c_int;
+    }
+
+    if let Ok(mount_c) = CString::new(mount_root.as_os_str().as_bytes()) {
+        // Best-effort lazy unmount before opening the block device to eject.
+        // SAFETY: mount_c is a valid NUL-terminated path; MNT_DETACH is a valid flag.
+        unsafe {
+            let _ = umount2(mount_c.as_ptr(), MNT_DETACH);
+        }
+    }
+
+    let dev_c = CString::new(device.as_os_str().as_bytes())
+        .map_err(|_| "Invalid optical device path".to_owned())?;
+    // SAFETY: dev_c is a valid NUL-terminated device path; O_RDONLY | O_NONBLOCK requires no mode argument.
+    let fd = unsafe { open(dev_c.as_ptr(), O_RDONLY | O_NONBLOCK) };
+    if fd < 0 {
+        return Err("Please eject manually".into());
+    }
+
+    // SAFETY: fd is a live optical block device descriptor; CDROM_LOCKDOOR(0) and CDROMEJECT(0) take scalar args.
+    let ejected = unsafe {
+        let _ = ioctl(fd, CDROM_LOCKDOOR, 0 as c_int);
+        if ioctl(fd, CDROMEJECT, 0 as c_int) == 0 {
+            true
+        } else {
+            // SCSI MMC START STOP UNIT (0x1B): LoEj=1, Start=0 -> eject tray.
+            let mut cgc = CdromGenericCommand {
+                cmd: [0x1B, 0, 0, 0, 0x02, 0, 0, 0, 0, 0, 0, 0],
+                buffer: std::ptr::null_mut(),
+                buflen: 0,
+                stat: 0,
+                sense: std::ptr::null_mut(),
+                data_direction: CGC_DATA_NONE,
+                quiet: 1,
+                timeout: 10_000,
+                reserved: [std::ptr::null_mut()],
+            };
+            ioctl(fd, CDROM_SEND_PACKET, &mut cgc as *mut CdromGenericCommand) == 0
+        }
+    };
+    // SAFETY: fd was opened above and is closed exactly once.
+    unsafe {
+        let _ = close(fd);
+    }
+    if ejected {
+        Ok(())
+    } else {
+        Err("Please eject manually".into())
+    }
+}

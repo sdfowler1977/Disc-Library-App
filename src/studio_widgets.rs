@@ -3,8 +3,8 @@
 //! This module does three jobs, and only these three:
 //!
 //! 1.  It reads the two shipped widget declarations
-//!     (`design/widgets/widget.disc-library.studio-scenes.dzv3` and
-//!     `design/widgets/widget.disc-library.studio-mixer.dzv3`), recomputes
+//!     (`design/widgets/widget.disc-library.studio-scenes.ui` and
+//!     `design/widgets/widget.disc-library.studio-mixer.ui`), recomputes
 //!     each content digest, and refuses the declaration when the document,
 //!     its catalog claim, its slot bounds, its drawn text or its digest
 //!     disagree with what the binding carries.
@@ -61,8 +61,8 @@ pub const SLOT_CATALOG_SCHEMA_VERSION: u64 = 2;
 /// are shipped in.
 pub const STUDIO_SCENES_WIDGET: &str = "widget.disc-library.studio-scenes";
 pub const STUDIO_MIXER_WIDGET: &str = "widget.disc-library.studio-mixer";
-pub const STUDIO_SCENES_DOCUMENT: &str = "design/widgets/widget.disc-library.studio-scenes.dzv3";
-pub const STUDIO_MIXER_DOCUMENT: &str = "design/widgets/widget.disc-library.studio-mixer.dzv3";
+pub const STUDIO_SCENES_DOCUMENT: &str = "design/widgets/widget.disc-library.studio-scenes.ui";
+pub const STUDIO_MIXER_DOCUMENT: &str = "design/widgets/widget.disc-library.studio-mixer.ui";
 
 /// The commands the studio scenes declaration draws, in the order the
 /// action nodes appear. The binding dispatches exactly these and no others.
@@ -2233,14 +2233,14 @@ mod tests {
     fn a_non_json_body_is_refused() {
         let dir = scratch("parse");
         let name = dir.file_name().unwrap().to_string_lossy().into_owned();
-        let relative = format!("target/lane46-widget-scratch/{name}/broken.dzv3");
-        fs::write(dir.join("broken.dzv3"), "{ not json").unwrap();
+        let relative = format!("target/lane46-widget-scratch/{name}/broken.ui");
+        fs::write(dir.join("broken.ui"), "{ not json").unwrap();
         let refused = load_widget(&relative);
         assert!(matches!(refused, Err(BindingError::Parse { .. })), "{refused:?}");
 
-        let good = format!("target/lane46-widget-scratch/{name}/good.dzv3");
+        let good = format!("target/lane46-widget-scratch/{name}/good.ui");
         fs::write(
-            dir.join("good.dzv3"),
+            dir.join("good.ui"),
             r#"{"id": "widget.disc-library.studio-scenes"}"#,
         )
         .unwrap();
@@ -2251,8 +2251,8 @@ mod tests {
         );
 
         let shipped = fs::read_to_string(widget_document_path(STUDIO_SCENES_DOCUMENT)).unwrap();
-        fs::write(dir.join("whole.dzv3"), shipped.as_bytes()).unwrap();
-        let whole = format!("target/lane46-widget-scratch/{name}/whole.dzv3");
+        fs::write(dir.join("whole.ui"), shipped.as_bytes()).unwrap();
+        let whole = format!("target/lane46-widget-scratch/{name}/whole.ui");
         let loaded = load_widget(&whole);
         assert!(loaded.is_ok(), "{:?}", loaded.err());
     }
@@ -2622,7 +2622,7 @@ mod tests {
 
     #[test]
     fn the_binding_needs_no_unsafe_and_starts_no_program() {
-        let source = include_str!("dazzle_studio_widgets.rs");
+        let source = include_str!("studio_widgets.rs");
         // The production half of the module: everything before the test
         // module, which is where the words this test looks for also appear.
         let production = source

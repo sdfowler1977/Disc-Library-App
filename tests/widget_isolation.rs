@@ -38,7 +38,7 @@ fn unrelated_operations_ignore_missing_and_stale_widget_declarations() {
     let binary = env!("CARGO_BIN_EXE_disc-library");
     let root = workspace();
     silent_wave(&root.join("sample.wav"));
-    let widget = root.join("design/widgets/widget.disc-library.capture-studio.dzv3");
+    let widget = root.join("design/widgets/widget.disc-library.capture-studio.ui");
     for declaration in [
         None,
         Some(r#"{"content_digest":"sha256:stale"}"#),
@@ -80,7 +80,7 @@ fn unrelated_operations_ignore_missing_and_stale_widget_declarations() {
 fn capture_operation_uses_its_embedded_binding_when_disk_copy_drifts() {
     let root = workspace();
     fs::write(
-        root.join("design/widgets/widget.disc-library.capture-studio.dzv3"),
+        root.join("design/widgets/widget.disc-library.capture-studio.ui"),
         r#"{"content_digest":"sha256:stale"}"#,
     )
     .unwrap();
@@ -110,13 +110,13 @@ fn codec_restore_and_drive_operations_never_gate_on_declaration_digests() {
     // Plant stale and malformed declaration artifacts in CWD across restore,
     // codec, and drive widget files. None may block runtime execution.
     for rel in [
-        "design/pages/page.disc-library.restore.dzv3",
-        "design/widgets/widget.disc-library.restore-presets.dzv3",
-        "design/widgets/widget.disc-library.vhs-restore.dzv3",
-        "design/widgets/widget.disc-library.hdr-color.dzv3",
-        "design/widgets/widget.disc-library.encoder-telemetry.dzv3",
-        "design/widgets/widget.disc-library.drive-health.dzv3",
-        "design/widgets/widget.disc-library.network-delivery.dzv3",
+        "design/pages/page.disc-library.restore.ui",
+        "design/widgets/widget.disc-library.restore-presets.ui",
+        "design/widgets/widget.disc-library.vhs-restore.ui",
+        "design/widgets/widget.disc-library.hdr-color.ui",
+        "design/widgets/widget.disc-library.encoder-telemetry.ui",
+        "design/widgets/widget.disc-library.drive-health.ui",
+        "design/widgets/widget.disc-library.network-delivery.ui",
     ] {
         fs::write(root.join(rel), r#"{"content_digest":"sha256:stale"}"#).unwrap();
     }

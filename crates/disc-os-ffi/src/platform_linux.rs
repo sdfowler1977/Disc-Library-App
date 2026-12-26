@@ -1004,6 +1004,88 @@ pub fn safe_ungrab_key(d: P, keycode: i32, modifiers: u32, grab_window: H) {
     }
 }
 
+/// Convert a canonical filesystem path into a percent-encoded `file://` URI.
+pub fn path_to_file_uri(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut uri = String::with_capacity(raw.len() + 16);
+    uri.push_str("file://");
+    for &b in raw.as_bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if safe {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri
+}
+
+/// Open a local folder in the desktop file manager via dynamically loaded OS
+/// desktop libraries (`libgio-2.0.so.0` `g_app_info_launch_default_for_uri` or
+/// `libgtk-3.so.0` `gtk_show_uri_on_window`) without spawning external programs.
+pub fn shell_open_folder(path: &std::path::Path) -> Result<(), String> {
+    if !path.is_dir() {
+        return Err("Choose a connected movie folder first".into());
+    }
+    let canon = path
+        .canonicalize()
+        .map_err(|e| format!("Cannot resolve folder {}: {e}", path.display()))?;
+    let uri = CString::new(path_to_file_uri(&canon))
+        .map_err(|_| "Folder path contains an interior NUL byte".to_owned())?;
+
+    // Try GIO (`libgio-2.0.so.0`) first, which launches the desktop default handler
+    // directly without needing an active GTK window.
+    // SAFETY: `dlopen`/`dlsym` probe standard Linux desktop libraries; null checks guard missing libs/symbols.
+    unsafe {
+        let gio = library("libgio-2.0.so.0");
+        if !gio.is_null() {
+            let sym = dlsym(gio, b"g_app_info_launch_default_for_uri\0".as_ptr());
+            if !sym.is_null() {
+                let launch: unsafe extern "C" fn(*const c_char, P, *mut P) -> c_int =
+                    std::mem::transmute(sym);
+                let mut err: P = null_mut();
+                let ok = launch(uri.as_ptr(), null_mut(), &mut err);
+                if ok != 0 {
+                    return Ok(());
+                }
+                if !err.is_null() {
+                    let g_error_free = dlsym(gio, b"g_error_free\0".as_ptr());
+                    if !g_error_free.is_null() {
+                        let free_fn: unsafe extern "C" fn(P) = std::mem::transmute(g_error_free);
+                        free_fn(err);
+                    }
+                }
+            }
+        }
+
+        // Fallback: GTK3 `gtk_show_uri_on_window(NULL, uri, 0, &err)`.
+        let gtk_lib = library("libgtk-3.so.0");
+        if !gtk_lib.is_null() {
+            let sym = dlsym(gtk_lib, b"gtk_show_uri_on_window\0".as_ptr());
+            if !sym.is_null() {
+                let show: unsafe extern "C" fn(P, *const c_char, u32, *mut P) -> c_int =
+                    std::mem::transmute(sym);
+                let mut err: P = null_mut();
+                let ok = show(null_mut(), uri.as_ptr(), 0, &mut err);
+                if ok != 0 {
+                    return Ok(());
+                }
+                if !err.is_null() {
+                    let g_error_free = dlsym(gtk_lib, b"g_error_free\0".as_ptr());
+                    if !g_error_free.is_null() {
+                        let free_fn: unsafe extern "C" fn(P) = std::mem::transmute(g_error_free);
+                        free_fn(err);
+                    }
+                }
+            }
+        }
+    }
+    Err(format!(
+        "Desktop URI handler unavailable for {}",
+        canon.display()
+    ))
+}
+
 #[cfg(test)]
 mod x11_abi_tests {
     use super::*;

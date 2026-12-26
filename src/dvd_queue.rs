@@ -52,15 +52,7 @@ impl Drop for Tasks {
     fn drop(&mut self) {
         for c in &mut self.0 {
             if c.try_wait().ok().flatten().is_none() {
-                #[cfg(unix)]
-                disc_os_ffi::fs::kill_process_group(c.id());
-                #[cfg(windows)]
-                if let Some(root) = std::env::var_os("SystemRoot") {
-                    let _ = Command::new(PathBuf::from(root).join("System32/taskkill.exe"))
-                        .creation_flags(0x08000000)
-                        .args(["/PID", &c.id().to_string(), "/T", "/F"])
-                        .output();
-                }
+                disc_os_ffi::fs::terminate_process_pid(c.id());
                 let _ = c.kill();
                 let _ = c.wait();
             }
@@ -602,7 +594,7 @@ impl Job {
         }
         crate::reliability::step(self,"read_complete","");
         // Picture/field-clock chapters from the decrypted feature.mpg the read
-        // stage just wrote. On any failure the existing 0.4.41 chapter path in
+        // stage just wrote. On any failure the existing baseline chapter path in
         // the planner writes chapters.ffmeta as before.
         match crate::picture_clock::write_job_picture_clock_chapters(&job) {
             Ok(()) => crate::reliability::step(self, "picture_clock_chapters", ""),

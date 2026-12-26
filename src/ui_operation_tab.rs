@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 const OPERATION_WIDGET: &str =
-    include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+    include_str!("../design/widgets/widget.disc-library.operations.ui");
 fn operation_widget() -> &'static OperationValue {
     static DECLARATION: OnceLock<OperationValue> = OnceLock::new();
     DECLARATION.get_or_init(|| {
@@ -4003,7 +4003,7 @@ fn operation_result_lines(
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
         if kind == "render_queue" && resp["jobs"].is_array() {
-            return Some((crate::dazzle_queue_widgets::render_lines(resp), "Jobs"));
+            return Some((crate::queue_widgets::render_lines(resp), "Jobs"));
         }
         if kind == "disc_mastering" {
             let lines = format_disc_mastering_lines(resp);
@@ -4173,7 +4173,7 @@ fn operation_result_lines(
             {
                 push_wrapped(&mut lines, format!("Source: {path}"));
             }
-            for line in crate::dazzle_drive_widgets::render_lines(resp) {
+            for line in crate::drive_widgets::render_lines(resp) {
                 push_wrapped(&mut lines, line);
             }
             return Some((lines, "Lines"));
@@ -4296,7 +4296,7 @@ fn operation_names() -> Vec<&'static str> {
     let controls = operation_widget()["controls"]
         .as_object()
         .expect("Operation fields");
-    let primary = crate::dazzle_viewport::operations_page()["layout"]["primary"]
+    let primary = crate::viewport_surface::operations_page()["layout"]["primary"]
         .as_array()
         .into_iter()
         .flatten()
@@ -6521,7 +6521,7 @@ impl App {
             x + 24,
             106,
             width - 48,
-            crate::dazzle_viewport::operations_page()["title"]
+            crate::viewport_surface::operations_page()["title"]
                 .as_str()
                 .unwrap_or("Operations"),
             24,
@@ -11081,7 +11081,7 @@ mod operation_tests {
         );
 
         // 2. vhs_restore (source stays populated across operation switches; replace output)
-        // Also exercise the operations.dzv3 field_order choice `top_field_first`.
+        // Also exercise the operations.ui field_order choice `top_field_first`.
         app.action("op:kind:vhs_restore").unwrap();
         app.action("op:choice:field_order:top_field_first").unwrap();
         app.operation.output.clear();

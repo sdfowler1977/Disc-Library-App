@@ -40,19 +40,19 @@ use crate::network_delivery::{Delivery, DeliveryOptions, DeliveryReceipt, Recove
 
 /// The path of the drive health widget declaration.
 pub const DRIVE_HEALTH_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.drive-health.dzv3";
+    "design/widgets/widget.disc-library.drive-health.ui";
 
 /// The path of the network delivery widget declaration.
 pub const NETWORK_DELIVERY_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.network-delivery.dzv3";
+    "design/widgets/widget.disc-library.network-delivery.ui";
 
 /// The drive health widget declaration, compiled into the program.
 pub const DRIVE_HEALTH_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.drive-health.dzv3");
+    include_str!("../design/widgets/widget.disc-library.drive-health.ui");
 
 /// The network delivery widget declaration, compiled into the program.
 pub const NETWORK_DELIVERY_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.network-delivery.dzv3");
+    include_str!("../design/widgets/widget.disc-library.network-delivery.ui");
 
 /// The identifier of the drive health widget.
 pub const DRIVE_HEALTH_ID: &str = "widget.disc-library.drive-health";
@@ -887,7 +887,7 @@ impl NetworkDeliverySurface {
 mod tests {
     use super::*;
     use crate::design_widgets;
-    use crate::dazzle_scaling_widgets::{load_widget, scan_user_text, validate_widget};
+    use crate::scaling_widgets::{load_widget, scan_user_text, validate_widget};
     use crate::network_delivery::RecoveryAction;
     use serde_json::json;
 

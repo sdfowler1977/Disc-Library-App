@@ -20,7 +20,7 @@ use super::engine::EngineMode;
 use crate::overrides::{self, ExtraSettings};
 use disc_os_ffi::encode_settings::{
     AudioTrackSettings, EncodeAudioCodec, EncodePixelFormat, EncodeRateControl,
-    EncodeVideoCodec, VideoEncodeSettings,
+    EncodeResourceMode, EncodeVideoCodec, VideoEncodeSettings,
 };
 
 /// The capture-settings file's name as it appears in an override source.
@@ -441,6 +441,12 @@ pub fn apply_studio(
             ("capture.dpi_framing", SettingValue::Bool(v)) => {
                 engine.basic.dpi_framing = v;
             }
+            ("capture.match_refresh_rate", SettingValue::Bool(true)) => {
+                if let Some(hz) = disc_os_ffi::capture_devices::display_refresh_rate_hz(None) {
+                    engine.basic.fps = hz;
+                    studio.fps = hz;
+                }
+            }
             ("cap.basic.fps", SettingValue::Int(v)) => engine.basic.fps = pixels_or_rate(key, v)?,
             ("cap.pro.fps", SettingValue::Int(v)) => studio.fps = pixels_or_rate(key, v)?,
             ("cap.pro.video_kbps", SettingValue::Int(v)) => studio.video_bitrate_kbps = pixels_or_rate(key, v)?,
@@ -646,6 +652,11 @@ pub fn video_settings(
         (other, _) => other,
     };
     let parsed_codec = EncodeVideoCodec::parse(codec).unwrap_or(EncodeVideoCodec::H264);
+    let resource_mode = match crate::memory_budget::shared_policy().mode {
+        crate::memory_budget::ResourceMode::Standard => EncodeResourceMode::Standard,
+        crate::memory_budget::ResourceMode::Performance => EncodeResourceMode::Performance,
+        crate::memory_budget::ResourceMode::Yolo => EncodeResourceMode::Yolo,
+    };
     VideoEncodeSettings {
         width,
         height,
@@ -664,6 +675,7 @@ pub fn video_settings(
         keyframe_interval_frames: if parsed_codec.is_intraframe() { 1 } else { keyframes },
         codec: parsed_codec,
         pixel_format,
+        resource_mode,
     }
 }
 
@@ -919,6 +931,7 @@ mod tests {
                 keyframe_interval_frames: 0,
                 codec: EncodeVideoCodec::H264,
                 pixel_format: EncodePixelFormat::Nv12,
+                resource_mode: EncodeResourceMode::Standard,
             };
             assert_eq!(video.frame_timestamp_hns(0), 0);
             assert_eq!(video.frame_timestamp_hns(fps as u64), 10_000_000);

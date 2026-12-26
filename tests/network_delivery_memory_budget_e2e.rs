@@ -1906,10 +1906,10 @@ fn yolo_serve_mcp_dotted_rpc_zero_split_brain_and_strict_validation() {
         json!("standard")
     );
 
-    // 7. Verify both .dzv3 widget declarations include yolo and self-verify content_digest.
+    // 7. Verify both .ui widget declarations include yolo and self-verify content_digest.
     for rel in [
-        "design/widgets/widget.disc-library.operations.dzv3",
-        "design/widgets/widget.disc-library.memory-budget.dzv3",
+        "design/widgets/widget.disc-library.operations.ui",
+        "design/widgets/widget.disc-library.memory-budget.ui",
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
         let raw = fs::read_to_string(&path).expect("read dzv3");

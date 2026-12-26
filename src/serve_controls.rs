@@ -2,7 +2,7 @@
 //! network, overlay and mDNS discovery and binding they run over.
 //!
 //! The serve surface is declared once, in
-//! `design/widgets/widget.disc-library.serve.dzv3`, and that declaration is
+//! `design/widgets/widget.disc-library.serve.ui`, and that declaration is
 //! what fixes its geometry, its controls and its labels: the numbers and the
 //! control inventory below are read from it, never restated here.
 //!
@@ -658,7 +658,7 @@ impl ServeControls {
     /// the page can bind pointer events to them.
     ///
     /// The panel is painted from the declaration: every label and every number
-    /// comes from `design/widgets/widget.disc-library.serve.dzv3`, so a control
+    /// comes from `design/widgets/widget.disc-library.serve.ui`, so a control
     /// the declaration adds appears here without a change to this file.
     pub fn draw(
         &mut self,

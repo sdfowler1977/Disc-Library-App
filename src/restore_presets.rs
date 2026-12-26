@@ -4864,7 +4864,7 @@ mod tests {
     }
 
     fn forbidden_tokens() -> Vec<String> {
-        let gates = include_str!("../tests/release_gates.rs");
+        let gates = include_str!("../tests/product_quality_invariants.rs");
         let start = gates
             .find("const NEUTRAL_FORBIDDEN")
             .expect("the gate carries the forbidden list");

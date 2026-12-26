@@ -36,19 +36,19 @@ use std::collections::BTreeMap;
 
 /// The file the tone map declaration is read from.
 pub const HDR_TONEMAP_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.hdr-tonemap.dzv3";
+    "design/widgets/widget.disc-library.hdr-tonemap.ui";
 
 /// The file the replay clip declaration is read from.
 pub const REPLAY_CLIP_WIDGET_FILE: &str =
-    "design/widgets/widget.disc-library.replay-clip.dzv3";
+    "design/widgets/widget.disc-library.replay-clip.ui";
 
 /// The tone map declaration as this tree ships it.
 pub const HDR_TONEMAP_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.hdr-tonemap.dzv3");
+    include_str!("../design/widgets/widget.disc-library.hdr-tonemap.ui");
 
 /// The replay clip declaration as this tree ships it.
 pub const REPLAY_CLIP_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.replay-clip.dzv3");
+    include_str!("../design/widgets/widget.disc-library.replay-clip.ui");
 
 /// The identifier of the tone map declaration.
 pub const HDR_TONEMAP_WIDGET_ID: &str = "widget.disc-library.hdr-tonemap";

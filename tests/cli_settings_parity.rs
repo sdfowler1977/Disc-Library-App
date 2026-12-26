@@ -1,10 +1,10 @@
-//! The CLI/settings parity gate for the 0.4.41 settings inventory.
+//! The CLI/settings parity gate for the baseline settings inventory.
 //!
 //! The inventory numbers 67 rows (plus the upscaling rows 68-70 added after
 //! the base). This gate holds four contracts of the shipped product at once:
 //!
 //! 1. Every setting that is omitted - no command line, no environment
-//!    variable, no config file, no interface edit - resolves to the 0.4.41
+//!    variable, no config file, no interface edit - resolves to the baseline
 //!    GUI default. The 14 base rows are observed through the shipped
 //!    binary's own `--export` surface; the advanced rows are observed by
 //!    running the real resolver module; the derived rows carry no persisted
@@ -209,7 +209,7 @@ fn quoted_field(line: &str, key: &str) -> String {
 
 /// Parse the SETTINGS_INVENTORY table out of the catalog source.
 fn parse_inventory() -> Vec<ParsedRow> {
-    let text = source("src/dazzle_catalog_widgets.rs");
+    let text = source("src/catalog_widgets.rs");
     let start = text
         .find("pub const SETTINGS_INVENTORY")
         .expect("the inventory const exists");
@@ -267,7 +267,7 @@ fn parse_inventory() -> Vec<ParsedRow> {
 /// carries the kind, field, group and source set the product documents.
 #[test]
 fn the_inventory_numbers_all_sixty_seven_rows_exactly_once() {
-    let text = source("src/dazzle_catalog_widgets.rs");
+    let text = source("src/catalog_widgets.rs");
     assert!(
         text.contains("numbers rows 1 to 67"),
         "the inventory doc must state that it numbers rows 1 to 67"
@@ -428,14 +428,14 @@ fn the_inventory_numbers_all_sixty_seven_rows_exactly_once() {
     }
 
     // Every numbered row 1-67 appears exactly once, and rows 68-70 are the
-    // post-0.4.41 upscaling additions.
+    // later upscaling additions.
     let mut numbered: Vec<u32> = rows.iter().filter(|r| r.row <= 67).map(|r| r.row).collect();
     numbered.sort_unstable();
     numbered.dedup();
     assert_eq!(
         numbered,
         (1..=67).collect::<Vec<u32>>(),
-        "the 0.4.41 base inventory numbers rows 1 to 67"
+        "the baseline base inventory numbers rows 1 to 67"
     );
     let mut all_rows: Vec<u32> = rows.iter().map(|r| r.row).collect();
     all_rows.sort_unstable();
@@ -447,10 +447,10 @@ fn the_inventory_numbers_all_sixty_seven_rows_exactly_once() {
     );
 }
 
-/// Contract 1b: every omitted base setting holds its 0.4.41 GUI default.
+/// Contract 1b: every omitted base setting holds its baseline GUI default.
 ///
 /// The shipped binary's `--export` surface is the observable: with a clean
-/// data folder the export is exactly the 16 base values at their 0.4.41
+/// data folder the export is exactly the 16 base values at their baseline
 /// defaults (the 14 base rows; row 7 carries detail, remote and queen) and
 /// carries no `adv.*` rows, so the 18 advanced rows 50-67 all resolve to
 /// their defaults and are omitted, and the 35 derived rows have no persisted
@@ -471,7 +471,7 @@ fn every_omitted_base_setting_holds_its_0_4_41_default() {
     let text = fs::read_to_string(&export).expect("read the export file");
     let rows: Vec<&str> = text.lines().collect();
 
-    // The 0.4.41 defaults Config::data() serializes, in serialization order:
+    // The baseline defaults Config::data() serializes, in serialization order:
     // dest, height, auto, eject, hw, detail, watch, ai, remote, mcp, share,
     // advertise, device, queen, quality rate, quality texture. Each value is
     // the default of the inventory row it maps to.
@@ -495,7 +495,7 @@ fn every_omitted_base_setting_holds_its_0_4_41_default() {
     ];
     assert_eq!(
         rows, base_defaults,
-        "a clean data folder must export the 16 base 0.4.41 defaults"
+        "a clean data folder must export the 16 base baseline defaults"
     );
 
     // The export must map onto the inventory: every base row's field holds
@@ -535,7 +535,7 @@ fn every_omitted_base_setting_holds_its_0_4_41_default() {
     );
 }
 
-/// Contract 1c: every omitted advanced setting resolves to its 0.4.41 GUI
+/// Contract 1c: every omitted advanced setting resolves to its baseline GUI
 /// default, through the real resolver module.
 #[test]
 fn every_omitted_advanced_setting_resolves_to_its_0_4_41_default() {
@@ -651,7 +651,7 @@ fn every_omitted_advanced_setting_resolves_to_its_0_4_41_default() {
         "row 62: the specials map override must default to empty"
     );
 
-    // Row 63: the node settings keep their 0.4.41 defaults.
+    // Row 63: the node settings keep their baseline defaults.
     assert_eq!(
         default(overrides::resolve_node_home(&extra)),
         "state",
@@ -1125,7 +1125,7 @@ fn live_config_sits_only_in_the_settings_tab() {
 
     // The settings design page carries the Live Config declaration and is
     // compiled into the design surface.
-    let page = source("design/pages/page.disc-library.settings.dzv3");
+    let page = source("design/pages/page.disc-library.settings.ui");
     let page: serde_json::Value =
         serde_json::from_str(&page).expect("the settings page must be valid JSON");
     assert_eq!(page["title"], serde_json::json!("Settings"));

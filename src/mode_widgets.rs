@@ -20,16 +20,16 @@
 //!
 //! The binding is standalone: it carries its own document reading, slot
 //! checks and digest recomputation, and it is verified with
-//! `rustc --test --edition 2021 src/dazzle_mode_widgets.rs` with no
+//! `rustc --test --edition 2021 src/mode_widgets.rs` with no
 //! external crates. The declarations are embedded, so a changed file fails
 //! the checks here rather than drifting apart from the binding.
 
 // The declarations are embedded so the binding and the files cannot drift
 // apart.
 const MODE_SELECTOR_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.mode-selector.dzv3");
+    include_str!("../design/widgets/widget.disc-library.mode-selector.ui");
 const MINI_CONTROL_PANEL_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.mini-control-panel.dzv3");
+    include_str!("../design/widgets/widget.disc-library.mini-control-panel.ui");
 
 // The product's own mode vocabulary and its saved-value migration, included
 // so the migration tests verify the shipped code rather than a copy of it.

@@ -370,6 +370,56 @@ pub fn cli(a: &[String]) -> R<String> {
      if let Some(i)=a.iter().position(|s|s=="--upscale-mode") {
          req.upscale_mode=Some(arg(i+1)?.to_owned());
      }
+     let qp_opt = if let Some(i)=a.iter().position(|s|s=="--qp") {
+         let v = arg(i+1)?.parse::<u8>().map_err(|_|"Invalid --qp value (0..=51)")?;
+         if v > 51 { return Err("--qp must be between 0 and 51".into()); }
+         Some(v)
+     } else { None };
+     let crf_opt = if let Some(i)=a.iter().position(|s|s=="--crf") {
+         let v = arg(i+1)?.parse::<u8>().map_err(|_|"Invalid --crf value (0..=51)")?;
+         if v > 51 { return Err("--crf must be between 0 and 51".into()); }
+         Some(v)
+     } else { None };
+     if let Some(i)=a.iter().position(|s|s=="--rate-control") {
+         let raw = arg(i+1)?;
+         let mode = crate::media_pipeline::h264::RateControlMode::parse(
+             raw,
+             qp_opt.unwrap_or(18),
+             crf_opt.unwrap_or(18),
+         ).ok_or_else(|| format!(
+             "Invalid --rate-control {raw:?}. Use vbr, vbr_1pass, vbr_2pass, cbr, cqp, crf, or lossless"
+         ))?;
+         req.rate_control = Some(mode);
+     } else if let Some(crf) = crf_opt {
+         req.rate_control = Some(crate::media_pipeline::h264::RateControlMode::Crf { crf });
+     } else if let Some(qp) = qp_opt {
+         req.rate_control = Some(crate::media_pipeline::h264::RateControlMode::Cqp { qp });
+     }
+     if let Some(i)=a.iter().position(|s|s=="--bitrate") {
+         let kbps = arg(i+1)?.parse::<u32>().map_err(|_|"Invalid --bitrate value (kbps)")?;
+         if kbps == 0 { return Err("--bitrate must be positive".into()); }
+         req.video_bitrate_kbps = Some(kbps);
+     }
+     if let Some(i)=a.iter().position(|s|s=="--max-bitrate") {
+         let kbps = arg(i+1)?.parse::<u32>().map_err(|_|"Invalid --max-bitrate value (kbps)")?;
+         if kbps == 0 { return Err("--max-bitrate must be positive".into()); }
+         req.max_bitrate_kbps = Some(kbps);
+     }
+     req.intraframe = a.iter().any(|s| s == "--intraframe" || s == "--all-intra");
+     if let Some(i)=a.iter().position(|s|s=="--fps" || s=="--cfr") {
+         let raw = arg(i+1)?;
+         let parsed = if let Some((n, d)) = raw.split_once('/') {
+             let num = n.parse::<u32>().map_err(|_|"Invalid --fps numerator")?;
+             let den = d.parse::<u32>().map_err(|_|"Invalid --fps denominator")?;
+             if num == 0 || den == 0 { return Err("--fps ratio must be positive".into()); }
+             (num, den)
+         } else {
+             let num = raw.parse::<u32>().map_err(|_|"Invalid --fps value")?;
+             if num == 0 { return Err("--fps must be positive".into()); }
+             (num, 1)
+         };
+         req.frame_rate = Some(parsed);
+     }
      if let Some(i)=a.iter().position(|s|s=="--bit-depth") {
          let bits=arg(i+1)?.parse::<u16>().map_err(|_|"Invalid --bit-depth value (use 16 or 24)")?;
          if bits != 16 && bits != 24 { return Err("--bit-depth must be 16 or 24".into()); }

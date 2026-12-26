@@ -23,8 +23,9 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::media_organizer::{self, MediaKind};
 
@@ -94,6 +95,18 @@ pub struct StreamIngestConfig {
     pub max_segments: Option<usize>,
     /// Stop after at most this many bytes on continuous TS/RTSP streams (`None` = unlimited).
     pub max_bytes: Option<usize>,
+    /// Number of parallel segment download workers for HLS/DASH segmented capture.
+    /// Defaults to `4` (4x parallel segmented capture); `0` auto-scales to host concurrency
+    /// and YOLO resource mode lifts any artificial upper worker cap.
+    pub parallel_segments: usize,
+    /// Acquire companion subtitle renditions (`#EXT-X-MEDIA:TYPE=SUBTITLES`, DASH text/WebVTT) as `.srt`.
+    pub capture_subtitles: bool,
+    /// Acquire companion alternate audio tracks (`#EXT-X-MEDIA:TYPE=AUDIO`, DASH audio AdaptationSets).
+    pub capture_extra_audio_tracks: bool,
+    /// Optional scheduled start time as Unix epoch seconds (waits cooperatively before starting).
+    pub schedule_start_unix_secs: Option<u64>,
+    /// Optional scheduled capture duration in seconds (cleanly stops once elapsed).
+    pub schedule_duration_secs: Option<u64>,
     /// Network read/connect timeout.
     pub timeout: Duration,
     /// Optional extra HTTP headers (e.g. `Authorization`, `Referer`, `User-Agent`).
@@ -110,9 +123,34 @@ impl StreamIngestConfig {
             min_episode_secs: 0.0,
             max_segments: None,
             max_bytes: None,
+            parallel_segments: 4,
+            capture_subtitles: true,
+            capture_extra_audio_tracks: true,
+            schedule_start_unix_secs: None,
+            schedule_duration_secs: None,
             timeout: Duration::from_secs(15),
             headers: Vec::new(),
         }
+    }
+
+    /// Resolve effective concurrent segment workers (`>= 1`).
+    /// Defaults to 4x parallel capture; YOLO mode lifts any artificial ceiling so
+    /// caller-requested worker counts run uncapped.
+    pub fn effective_parallel_workers(&self, pending_count: usize) -> usize {
+        if pending_count <= 1 {
+            return 1;
+        }
+        let yolo = crate::memory_budget::shared_policy().mode == crate::memory_budget::ResourceMode::Yolo;
+        let requested = if self.parallel_segments == 0 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .max(4)
+        } else {
+            self.parallel_segments
+        };
+        let bounded = if yolo { requested } else { requested.min(32) };
+        bounded.max(1).min(pending_count)
     }
 }
 
@@ -122,7 +160,10 @@ pub struct StreamIngestSummary {
     pub protocol: StreamProtocol,
     pub selected_variant: Option<String>,
     pub output_files: Vec<PathBuf>,
+    pub subtitle_files: Vec<PathBuf>,
+    pub extra_audio_files: Vec<PathBuf>,
     pub segments_captured: usize,
+    pub parallel_workers_used: usize,
     pub bytes_written: u64,
     pub aes128_decrypted_segments: usize,
     pub episodes_split: usize,
@@ -541,6 +582,7 @@ fn fetch_http_plain(
         .ok_or_else(|| format!("Host {} resolved to no addresses", parsed.host))?;
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("Connect {}:{}: {e}", parsed.host, parsed.port))?;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
@@ -709,15 +751,143 @@ pub struct HlsSegment {
     pub discontinuity_before: bool,
 }
 
+/// HLS `#EXT-X-MEDIA` rendition (alternate audio track or subtitle playlist).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HlsMediaRendition {
+    pub media_type: String,
+    pub group_id: String,
+    pub name: String,
+    pub language: Option<String>,
+    pub uri: String,
+}
+
 #[derive(Clone, Debug)]
 pub enum HlsPlaylist {
-    Master { variants: Vec<HlsVariant> },
+    Master {
+        variants: Vec<HlsVariant>,
+        renditions: Vec<HlsMediaRendition>,
+    },
     Media {
         target_duration: f64,
         media_sequence: u64,
         endlist: bool,
         segments: Vec<HlsSegment>,
     },
+}
+
+/// Fetch a slice of segment URIs concurrently across `workers` threads while
+/// returning results in exact original index order.
+fn fetch_urls_parallel(
+    uris: &[String],
+    headers: &[(String, String)],
+    timeout: Duration,
+    workers: usize,
+    stop: &AtomicBool,
+    deadline: Option<Instant>,
+) -> (Vec<Option<R<Vec<u8>>>>, usize) {
+    let n = uris.len();
+    if n == 0 {
+        return (Vec::new(), 1);
+    }
+    let eff_workers = workers.max(1).min(n);
+    if eff_workers == 1 {
+        let mut out = Vec::with_capacity(n);
+        for u in uris {
+            if stop.load(Ordering::Relaxed)
+                || deadline.is_some_and(|d| Instant::now() >= d)
+            {
+                out.push(None);
+                continue;
+            }
+            out.push(Some(fetch_url(u, headers, timeout)));
+        }
+        return (out, 1);
+    }
+    let next = AtomicUsize::new(0);
+    let results: Vec<Mutex<Option<R<Vec<u8>>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..eff_workers {
+            let next_ref = &next;
+            let res_ref = &results;
+            scope.spawn(move || loop {
+                if stop.load(Ordering::Relaxed)
+                    || deadline.is_some_and(|d| Instant::now() >= d)
+                {
+                    break;
+                }
+                let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                if idx >= n {
+                    break;
+                }
+                let fetched = fetch_url(&uris[idx], headers, timeout);
+                if let Ok(mut slot) = res_ref[idx].lock() {
+                    *slot = Some(fetched);
+                }
+            });
+        }
+    });
+    let ordered = results
+        .into_iter()
+        .map(|m| m.into_inner().ok().flatten())
+        .collect();
+    (ordered, eff_workers)
+}
+
+/// Convert raw WebVTT (or plain SRT) text into normalized numbered SRT cues.
+pub fn webvtt_to_srt(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut cues: Vec<(String, String)> = Vec::new();
+    let lines: Vec<&str> = normalized.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        if line.contains("-->") {
+            let timing = line.replace('.', ",");
+            let timing_clean = timing
+                .split_whitespace()
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" ");
+            i += 1;
+            let mut body = Vec::new();
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                body.push(lines[i].trim());
+                i += 1;
+            }
+            if !body.is_empty() {
+                cues.push((timing_clean, body.join("\n")));
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let mut out = String::new();
+    for (idx, (timing, text)) in cues.into_iter().enumerate() {
+        out.push_str(&format!("{}\n{timing}\n{text}\n\n", idx + 1));
+    }
+    out
+}
+
+fn sanitize_lang_tag(lang: Option<&str>, fallback: &str) -> String {
+    let raw = lang.unwrap_or(fallback).trim();
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if clean.is_empty() {
+        fallback.to_owned()
+    } else {
+        clean.to_ascii_lowercase()
+    }
+}
+
+fn companion_path(primary: &Path, lang: &str, ext: &str) -> PathBuf {
+    let stem = primary
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("capture");
+    let parent = primary.parent().unwrap_or_else(|| Path::new("."));
+    parent.join(format!("{stem}.{lang}.{ext}"))
 }
 
 fn parse_attr_list(raw: &str) -> Vec<(String, String)> {
@@ -780,9 +950,44 @@ fn parse_hex_iv(raw: &str) -> Option<[u8; 16]> {
 pub fn parse_hls_playlist(text: &str, base_url: &str) -> R<HlsPlaylist> {
     if text.contains("#EXT-X-STREAM-INF:") {
         let mut variants = Vec::new();
+        let mut renditions = Vec::new();
         let mut pending: Option<(u64, Option<u32>, Option<u32>, Option<String>)> = None;
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+            if let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") {
+                let attrs = parse_attr_list(rest);
+                let media_type = attrs
+                    .iter()
+                    .find(|(k, _)| k == "TYPE")
+                    .map(|(_, v)| v.to_ascii_uppercase())
+                    .unwrap_or_default();
+                if let Some((_, raw_uri)) = attrs.iter().find(|(k, _)| k == "URI") {
+                    if !raw_uri.trim().is_empty()
+                        && matches!(media_type.as_str(), "AUDIO" | "SUBTITLES")
+                    {
+                        let group_id = attrs
+                            .iter()
+                            .find(|(k, _)| k == "GROUP-ID")
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default();
+                        let name = attrs
+                            .iter()
+                            .find(|(k, _)| k == "NAME")
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_else(|| media_type.to_ascii_lowercase());
+                        let language = attrs
+                            .iter()
+                            .find(|(k, _)| k == "LANGUAGE")
+                            .map(|(_, v)| v.clone());
+                        renditions.push(HlsMediaRendition {
+                            media_type,
+                            group_id,
+                            name,
+                            language,
+                            uri: resolve_url(base_url, raw_uri)?,
+                        });
+                    }
+                }
+            } else if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
                 let attrs = parse_attr_list(rest);
                 let mut bw = 0u64;
                 let mut w = None;
@@ -814,7 +1019,10 @@ pub fn parse_hls_playlist(text: &str, base_url: &str) -> R<HlsPlaylist> {
                 }
             }
         }
-        return Ok(HlsPlaylist::Master { variants });
+        return Ok(HlsPlaylist::Master {
+            variants,
+            renditions,
+        });
     }
 
     let mut target_duration = 6.0f64;
@@ -924,36 +1132,43 @@ fn ingest_hls(
     url: &str,
     config: &StreamIngestConfig,
     stop: &AtomicBool,
+    deadline: Option<Instant>,
 ) -> R<StreamIngestSummary> {
     let first_bytes = fetch_url(url, &config.headers, config.timeout)?;
     let first_text = String::from_utf8_lossy(&first_bytes).into_owned();
-    let (media_url, selected_variant) = match parse_hls_playlist(&first_text, url)? {
-        HlsPlaylist::Master { variants } => {
+    let (media_url, selected_variant, renditions) = match parse_hls_playlist(&first_text, url)? {
+        HlsPlaylist::Master {
+            variants,
+            renditions,
+        } => {
             let chosen = select_hls_variant(&variants, config.max_height)
                 .ok_or("HLS master playlist contains no playable variants")?;
             let label = match (chosen.width, chosen.height) {
                 (Some(w), Some(h)) => format!("{w}x{h} @ {} kbps", chosen.bandwidth / 1000),
                 _ => format!("{} kbps", chosen.bandwidth / 1000),
             };
-            (chosen.uri.clone(), Some(label))
+            (chosen.uri.clone(), Some(label), renditions)
         }
-        HlsPlaylist::Media { .. } => (url.to_owned(), None),
+        HlsPlaylist::Media { .. } => (url.to_owned(), None, Vec::new()),
     };
 
     let mut seen_seq = HashSet::<u64>::new();
     let mut cached_key: Option<(String, [u8; 16])> = None;
     let mut output_files: Vec<PathBuf> = Vec::new();
+    let mut subtitle_files: Vec<PathBuf> = Vec::new();
+    let mut extra_audio_files: Vec<PathBuf> = Vec::new();
     let mut current_file: Option<File> = None;
     let mut written_init_for_file: Option<String> = None;
     let mut episode_index = 0usize;
     let mut episode_secs = 0.0f64;
     let mut segments_captured = 0usize;
+    let mut parallel_workers_used = 1usize;
     let mut bytes_written = 0u64;
     let mut aes128_decrypted_segments = 0usize;
     let mut is_fmp4 = false;
 
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d) {
             break;
         }
         let m_bytes = if media_url == url && segments_captured == 0 {
@@ -972,12 +1187,13 @@ fn ingest_hls(
             return Err("Expected HLS media playlist after resolving variant".into());
         };
 
-        let mut added_this_poll = 0usize;
+        // Select unseen segments up to max_segments and validate DRM upfront before parallel fetch.
+        let mut batch: Vec<HlsSegment> = Vec::new();
         for seg in segments {
-            if stop.load(Ordering::Relaxed) {
-                break;
-            }
-            if config.max_segments.is_some_and(|m| segments_captured >= m) {
+            if config
+                .max_segments
+                .is_some_and(|m| segments_captured + batch.len() >= m)
+            {
                 break;
             }
             if !seen_seq.insert(seg.sequence) {
@@ -986,6 +1202,27 @@ fn ingest_hls(
             if let HlsKeyMethod::DrmUnsupported(reason) = &seg.key {
                 return Err(reason.clone());
             }
+            batch.push(seg);
+        }
+
+        let batch_uris: Vec<String> = batch.iter().map(|s| s.uri.clone()).collect();
+        let workers = config.effective_parallel_workers(batch_uris.len());
+        let (fetched_batch, used_workers) = fetch_urls_parallel(
+            &batch_uris,
+            &config.headers,
+            config.timeout,
+            workers,
+            stop,
+            deadline,
+        );
+        parallel_workers_used = parallel_workers_used.max(used_workers);
+
+        let mut added_this_poll = 0usize;
+        for (seg, maybe_raw) in batch.into_iter().zip(fetched_batch.into_iter()) {
+            let Some(raw_res) = maybe_raw else {
+                break;
+            };
+            let raw_seg = raw_res?;
             if seg.map_uri.is_some() {
                 is_fmp4 = true;
             }
@@ -1030,7 +1267,6 @@ fn ingest_hls(
                 }
             }
 
-            let raw_seg = fetch_url(&seg.uri, &config.headers, config.timeout)?;
             let plain_seg = match &seg.key {
                 HlsKeyMethod::None => raw_seg,
                 HlsKeyMethod::Aes128 { uri, iv } => {
@@ -1072,7 +1308,10 @@ fn ingest_hls(
             added_this_poll += 1;
         }
 
-        if endlist || config.max_segments.is_some_and(|m| segments_captured >= m) {
+        if endlist
+            || config.max_segments.is_some_and(|m| segments_captured >= m)
+            || deadline.is_some_and(|d| Instant::now() >= d)
+        {
             break;
         }
         if added_this_poll == 0 {
@@ -1081,12 +1320,111 @@ fn ingest_hls(
         }
     }
 
+    // Acquire companion HLS subtitle & alternate audio renditions when declared in master playlist.
+    if let Some(primary) = output_files.first().cloned() {
+        for (idx, rend) in renditions.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d) {
+                break;
+            }
+            if rend.media_type == "SUBTITLES" && config.capture_subtitles {
+                if let Ok(sub_pl_bytes) = fetch_url(&rend.uri, &config.headers, config.timeout) {
+                    let sub_pl_text = String::from_utf8_lossy(&sub_pl_bytes);
+                    if let Ok(HlsPlaylist::Media { segments, .. }) =
+                        parse_hls_playlist(&sub_pl_text, &rend.uri)
+                    {
+                        let uris: Vec<String> = segments.into_iter().map(|s| s.uri).collect();
+                        let w = config.effective_parallel_workers(uris.len());
+                        let (fetched, _) = fetch_urls_parallel(
+                            &uris,
+                            &config.headers,
+                            config.timeout,
+                            w,
+                            stop,
+                            deadline,
+                        );
+                        let mut combined_vtt = String::new();
+                        for res in fetched.into_iter().flatten() {
+                            if let Ok(seg_bytes) = res {
+                                combined_vtt.push_str(&String::from_utf8_lossy(&seg_bytes));
+                                combined_vtt.push('\n');
+                            }
+                        }
+                        let srt = webvtt_to_srt(&combined_vtt);
+                        if !srt.trim().is_empty() {
+                            let tag = sanitize_lang_tag(
+                                rend.language.as_deref(),
+                                &format!("sub{}", idx + 1),
+                            );
+                            let sub_path = companion_path(&primary, &tag, "srt");
+                            if fs::write(&sub_path, srt.as_bytes()).is_ok() {
+                                bytes_written += srt.len() as u64;
+                                subtitle_files.push(sub_path);
+                            }
+                        }
+                    }
+                }
+            } else if rend.media_type == "AUDIO" && config.capture_extra_audio_tracks {
+                if let Ok(aud_pl_bytes) = fetch_url(&rend.uri, &config.headers, config.timeout) {
+                    let aud_pl_text = String::from_utf8_lossy(&aud_pl_bytes);
+                    if let Ok(HlsPlaylist::Media { segments, .. }) =
+                        parse_hls_playlist(&aud_pl_text, &rend.uri)
+                    {
+                        let has_map = segments.iter().any(|s| s.map_uri.is_some());
+                        let map_uri = segments.first().and_then(|s| s.map_uri.clone());
+                        let uris: Vec<String> = segments.into_iter().map(|s| s.uri).collect();
+                        let w = config.effective_parallel_workers(uris.len());
+                        let (fetched, _) = fetch_urls_parallel(
+                            &uris,
+                            &config.headers,
+                            config.timeout,
+                            w,
+                            stop,
+                            deadline,
+                        );
+                        let tag = sanitize_lang_tag(
+                            rend.language.as_deref(),
+                            &format!("audio{}", idx + 1),
+                        );
+                        let ext = if has_map { "m4a" } else { "ts" };
+                        let aud_path = companion_path(&primary, &tag, ext);
+                        if let Ok(mut f) = File::create(&aud_path) {
+                            let mut wrote = 0u64;
+                            if let Some(ref mu) = map_uri {
+                                if let Ok(init) = fetch_url(mu, &config.headers, config.timeout) {
+                                    if f.write_all(&init).is_ok() {
+                                        wrote += init.len() as u64;
+                                    }
+                                }
+                            }
+                            for res in fetched.into_iter().flatten() {
+                                if let Ok(seg_bytes) = res {
+                                    if f.write_all(&seg_bytes).is_ok() {
+                                        wrote += seg_bytes.len() as u64;
+                                    }
+                                }
+                            }
+                            if wrote > 0 {
+                                bytes_written += wrote;
+                                extra_audio_files.push(aud_path);
+                            } else {
+                                let _ = fs::remove_file(&aud_path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Ok(StreamIngestSummary {
         protocol: StreamProtocol::Hls,
         selected_variant,
         episodes_split: output_files.len(),
         output_files,
+        subtitle_files,
+        extra_audio_files,
         segments_captured,
+        parallel_workers_used,
         bytes_written,
         aes128_decrypted_segments,
     })
@@ -1359,14 +1697,138 @@ fn parse_segment_template_block(xml: &str) -> Option<SegmentTemplateSpec> {
     })
 }
 
+/// Parse companion audio and subtitle/text AdaptationSets from a DASH `<MPD>` manifest.
+pub fn parse_dash_aux_tracks(
+    mpd_xml: &str,
+    base_url: &str,
+) -> R<(Vec<(String, DashRepresentation)>, Vec<(String, DashRepresentation)>)> {
+    check_dash_drm(mpd_xml)?;
+    let mut base = base_url.to_owned();
+    if let Some(s) = mpd_xml.find("<BaseURL>") {
+        if let Some(e) = mpd_xml[s + 9..].find("</BaseURL>") {
+            let raw_b = mpd_xml[s + 9..s + 9 + e].trim();
+            if !raw_b.is_empty() {
+                base = resolve_url(base_url, raw_b)?;
+            }
+        }
+    }
+    let mut audio_tracks = Vec::new();
+    let mut sub_tracks = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(as_rel) = mpd_xml[cursor..].find("<AdaptationSet") {
+        let as_start = cursor + as_rel;
+        let as_end = mpd_xml[as_start..]
+            .find("</AdaptationSet>")
+            .map(|e| as_start + e + "</AdaptationSet>".len())
+            .unwrap_or(mpd_xml.len());
+        let as_block = &mpd_xml[as_start..as_end];
+        cursor = as_end;
+
+        let as_tag_end = as_block.find('>').unwrap_or(as_block.len());
+        let as_tag = &as_block[..as_tag_end];
+        let as_mime = xml_attr(as_tag, "mimeType").unwrap_or("").to_owned();
+        let as_content = xml_attr(as_tag, "contentType").unwrap_or("");
+        let lang = xml_attr(as_tag, "lang").unwrap_or("und").to_owned();
+        let is_audio = as_mime.starts_with("audio") || as_content == "audio";
+        let is_sub = as_mime.starts_with("text")
+            || as_mime.contains("vtt")
+            || as_mime.contains("ttml")
+            || as_content == "text";
+        if !is_audio && !is_sub {
+            continue;
+        }
+        let as_tpl = parse_segment_template_block(as_block);
+        let mut r_cur = 0usize;
+        while let Some(r_rel) = as_block[r_cur..].find("<Representation") {
+            let r_start = r_cur + r_rel;
+            let r_tag_end = as_block[r_start..]
+                .find('>')
+                .map(|i| r_start + i)
+                .unwrap_or(as_block.len());
+            let self_closing = as_block[..=r_tag_end].ends_with("/>");
+            let r_end = if self_closing {
+                r_tag_end + 1
+            } else {
+                as_block[r_start..]
+                    .find("</Representation>")
+                    .map(|e| r_start + e + "</Representation>".len())
+                    .unwrap_or(as_block.len())
+            };
+            let r_block = &as_block[r_start..r_end];
+            r_cur = r_end;
+
+            let r_tag = &as_block[r_start..=r_tag_end];
+            let id = xml_attr(r_tag, "id").unwrap_or("0").to_owned();
+            let mime = xml_attr(r_tag, "mimeType")
+                .map(str::to_owned)
+                .unwrap_or_else(|| as_mime.clone());
+            let bandwidth = xml_attr(r_tag, "bandwidth")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let tpl = parse_segment_template_block(r_block).or_else(|| as_tpl.clone());
+            let mut init_url = None;
+            let mut seg_urls = Vec::new();
+            if let Some(t) = tpl {
+                if let Some(ref init_t) = t.initialization {
+                    let expanded = expand_dash_template(init_t, &id, t.start_number, 0);
+                    init_url = Some(resolve_url(&base, &expanded)?);
+                }
+                if let Some(ref media_t) = t.media {
+                    if !t.timeline.is_empty() {
+                        let mut num = t.start_number;
+                        for &time in &t.timeline {
+                            let expanded = expand_dash_template(media_t, &id, num, time);
+                            seg_urls.push(resolve_url(&base, &expanded)?);
+                            num += 1;
+                        }
+                    } else {
+                        for k in 0..t.fallback_count {
+                            let num = t.start_number + k;
+                            let time = k * t.duration;
+                            let expanded = expand_dash_template(media_t, &id, num, time);
+                            seg_urls.push(resolve_url(&base, &expanded)?);
+                        }
+                    }
+                }
+            } else if let Some(s) = r_block.find("<BaseURL>") {
+                if let Some(e) = r_block[s + 9..].find("</BaseURL>") {
+                    let u = r_block[s + 9..s + 9 + e].trim();
+                    if !u.is_empty() {
+                        seg_urls.push(resolve_url(&base, u)?);
+                    }
+                }
+            }
+            if !seg_urls.is_empty() {
+                let rep = DashRepresentation {
+                    id,
+                    mime_type: mime,
+                    bandwidth,
+                    width: None,
+                    height: None,
+                    init_url,
+                    segment_urls: seg_urls,
+                };
+                if is_audio {
+                    audio_tracks.push((lang.clone(), rep));
+                } else {
+                    sub_tracks.push((lang.clone(), rep));
+                }
+            }
+        }
+    }
+    Ok((audio_tracks, sub_tracks))
+}
+
 fn ingest_dash(
     url: &str,
     config: &StreamIngestConfig,
     stop: &AtomicBool,
+    deadline: Option<Instant>,
 ) -> R<StreamIngestSummary> {
     let mpd_bytes = fetch_url(url, &config.headers, config.timeout)?;
     let mpd_xml = String::from_utf8_lossy(&mpd_bytes);
     let reps = parse_dash_mpd(&mpd_xml, url)?;
+    let (dash_audio, dash_subs) = parse_dash_aux_tracks(&mpd_xml, url)?;
     let chosen = reps
         .iter()
         .filter(|r| match (config.max_height, r.height) {
@@ -1390,20 +1852,106 @@ fn ingest_dash(
             .map_err(|e| format!("Write DASH init segment: {e}"))?;
         bytes_written += init_bytes.len() as u64;
     }
+
+    let limit = config
+        .max_segments
+        .map_or(chosen.segment_urls.len(), |m| m.min(chosen.segment_urls.len()));
+    let seg_slice = &chosen.segment_urls[..limit];
+    let workers = config.effective_parallel_workers(seg_slice.len());
+    let (fetched, parallel_workers_used) = fetch_urls_parallel(
+        seg_slice,
+        &config.headers,
+        config.timeout,
+        workers,
+        stop,
+        deadline,
+    );
     let mut segments_captured = 0usize;
-    for seg_u in &chosen.segment_urls {
-        if stop.load(Ordering::Relaxed) {
-            break;
-        }
-        if config.max_segments.is_some_and(|m| segments_captured >= m) {
-            break;
-        }
-        let seg_bytes = fetch_url(seg_u, &config.headers, config.timeout)?;
+    for res in fetched.into_iter().flatten() {
+        let seg_bytes = res?;
         out.write_all(&seg_bytes)
             .map_err(|e| format!("Write DASH segment: {e}"))?;
         bytes_written += seg_bytes.len() as u64;
         segments_captured += 1;
     }
+
+    let mut extra_audio_files = Vec::new();
+    if config.capture_extra_audio_tracks {
+        for (idx, (lang, arep)) in dash_audio.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d) {
+                break;
+            }
+            let tag = sanitize_lang_tag(Some(lang.as_str()), &format!("audio{}", idx + 1));
+            let aud_path = companion_path(&path, &tag, "m4a");
+            if let Ok(mut af) = File::create(&aud_path) {
+                let mut wrote = 0u64;
+                if let Some(ref init_u) = arep.init_url {
+                    if let Ok(init) = fetch_url(init_u, &config.headers, config.timeout) {
+                        if af.write_all(&init).is_ok() {
+                            wrote += init.len() as u64;
+                        }
+                    }
+                }
+                let aw = config.effective_parallel_workers(arep.segment_urls.len());
+                let (afetched, _) = fetch_urls_parallel(
+                    &arep.segment_urls,
+                    &config.headers,
+                    config.timeout,
+                    aw,
+                    stop,
+                    deadline,
+                );
+                for res in afetched.into_iter().flatten() {
+                    if let Ok(seg_bytes) = res {
+                        if af.write_all(&seg_bytes).is_ok() {
+                            wrote += seg_bytes.len() as u64;
+                        }
+                    }
+                }
+                if wrote > 0 {
+                    bytes_written += wrote;
+                    extra_audio_files.push(aud_path);
+                } else {
+                    let _ = fs::remove_file(&aud_path);
+                }
+            }
+        }
+    }
+
+    let mut subtitle_files = Vec::new();
+    if config.capture_subtitles {
+        for (idx, (lang, srep)) in dash_subs.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) || deadline.is_some_and(|d| Instant::now() >= d) {
+                break;
+            }
+            let sw = config.effective_parallel_workers(srep.segment_urls.len());
+            let (sfetched, _) = fetch_urls_parallel(
+                &srep.segment_urls,
+                &config.headers,
+                config.timeout,
+                sw,
+                stop,
+                deadline,
+            );
+            let mut combined = String::new();
+            for res in sfetched.into_iter().flatten() {
+                if let Ok(seg_bytes) = res {
+                    combined.push_str(&String::from_utf8_lossy(&seg_bytes));
+                    combined.push('\n');
+                }
+            }
+            let srt = webvtt_to_srt(&combined);
+            if !srt.trim().is_empty() {
+                let tag = sanitize_lang_tag(Some(lang.as_str()), &format!("sub{}", idx + 1));
+                let sub_path = companion_path(&path, &tag, "srt");
+                if fs::write(&sub_path, srt.as_bytes()).is_ok() {
+                    bytes_written += srt.len() as u64;
+                    subtitle_files.push(sub_path);
+                }
+            }
+        }
+    }
+
     let selected_variant = Some(match (chosen.width, chosen.height) {
         (Some(w), Some(h)) => format!("{} ({w}x{h} @ {} kbps)", chosen.id, chosen.bandwidth / 1000),
         _ => format!("{} ({} kbps)", chosen.id, chosen.bandwidth / 1000),
@@ -1412,7 +1960,10 @@ fn ingest_dash(
         protocol: StreamProtocol::Dash,
         selected_variant,
         output_files: vec![path],
+        subtitle_files,
+        extra_audio_files,
         segments_captured,
+        parallel_workers_used,
         bytes_written,
         aes128_decrypted_segments: 0,
         episodes_split: 1,
@@ -1474,7 +2025,10 @@ fn ingest_mpegts_http(
             protocol: StreamProtocol::MpegTsHttp,
             selected_variant: None,
             output_files: Vec::new(),
+            subtitle_files: Vec::new(),
+            extra_audio_files: Vec::new(),
             segments_captured: 0,
+            parallel_workers_used: 1,
             bytes_written: 0,
             aes128_decrypted_segments: 0,
             episodes_split: 0,
@@ -1497,7 +2051,10 @@ fn ingest_mpegts_http(
         protocol: StreamProtocol::MpegTsHttp,
         selected_variant: Some("MPEG-TS".into()),
         output_files: vec![path],
+        subtitle_files: Vec::new(),
+        extra_audio_files: Vec::new(),
         segments_captured: 1,
+        parallel_workers_used: 1,
         bytes_written: payload.len() as u64,
         aes128_decrypted_segments: 0,
         episodes_split: 1,
@@ -1550,7 +2107,10 @@ fn ingest_mpegts_udp(
         protocol: StreamProtocol::MpegTsUdp,
         selected_variant: Some("UDP MPEG-TS".into()),
         output_files: vec![path],
+        subtitle_files: Vec::new(),
+        extra_audio_files: Vec::new(),
         segments_captured: packets,
+        parallel_workers_used: 1,
         bytes_written,
         aes128_decrypted_segments: 0,
         episodes_split: 1,
@@ -1864,7 +2424,10 @@ fn ingest_rtsp(
         protocol: StreamProtocol::Rtsp,
         selected_variant: Some(if is_mp2t { "RTP/MP2T" } else { "RTP/H264" }.into()),
         output_files: vec![path],
+        subtitle_files: Vec::new(),
+        extra_audio_files: Vec::new(),
         segments_captured: packets,
+        parallel_workers_used: 1,
         bytes_written,
         aes128_decrypted_segments: 0,
         episodes_split: 1,
@@ -1883,14 +2446,34 @@ pub struct StreamProgress {
 
 /// Execute a direct network stream capture (`HLS`, `DASH`, `RTSP`, or `MPEG-TS`)
 /// and write organized output files into `config.library_root`.
+/// Honors optional scheduled start (`schedule_start_unix_secs`) and scheduled
+/// stop duration (`schedule_duration_secs`) cooperatively.
 pub fn capture_stream(
     url: &str,
     config: &StreamIngestConfig,
     stop: &AtomicBool,
 ) -> R<StreamIngestSummary> {
+    if let Some(start_unix) = config.schedule_start_unix_secs {
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err("Scheduled stream capture cancelled before start time".into());
+            }
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if now >= start_unix {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+    let deadline = config
+        .schedule_duration_secs
+        .map(|s| Instant::now() + Duration::from_secs(s));
     match StreamProtocol::detect(url)? {
-        StreamProtocol::Hls => ingest_hls(url, config, stop),
-        StreamProtocol::Dash => ingest_dash(url, config, stop),
+        StreamProtocol::Hls => ingest_hls(url, config, stop, deadline),
+        StreamProtocol::Dash => ingest_dash(url, config, stop, deadline),
         StreamProtocol::Rtsp => ingest_rtsp(url, config, stop),
         StreamProtocol::MpegTsHttp => ingest_mpegts_http(url, config, stop),
         StreamProtocol::MpegTsUdp => ingest_mpegts_udp(url, config, stop),
@@ -2029,10 +2612,10 @@ pub fn cli(args: &[String]) -> R<String> {
     let url = args
         .get(2)
         .filter(|s| !s.starts_with("--"))
-        .ok_or("Usage: disc-library --stream-ingest <url> [--out <library_dir>] [--title <name>] [--max-segments <n>]")?;
+        .ok_or("Usage: disc-library --stream-ingest <url> [--out <library_dir>] [--title <name>] [--parallel <n>] [--max-height <h>] [--max-segments <n>] [--duration <secs>] [--start-at <unix_secs>] [--no-subtitles] [--no-extra-audio]")?;
     let mut out_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut title = "Stream Capture".to_owned();
-    let mut max_segments = None;
+    let mut cfg = StreamIngestConfig::new(out_dir.clone(), title.clone());
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
@@ -2045,24 +2628,61 @@ pub fn cli(args: &[String]) -> R<String> {
                 i += 2;
             }
             "--max-segments" if i + 1 < args.len() => {
-                max_segments = args[i + 1].parse().ok();
+                cfg.max_segments = args[i + 1].parse().ok();
                 i += 2;
+            }
+            "--parallel" if i + 1 < args.len() => {
+                cfg.parallel_segments = args[i + 1]
+                    .parse::<usize>()
+                    .map_err(|_| "Invalid --parallel worker count")?;
+                i += 2;
+            }
+            "--max-height" if i + 1 < args.len() => {
+                cfg.max_height = args[i + 1].parse().ok();
+                i += 2;
+            }
+            "--duration" if i + 1 < args.len() => {
+                cfg.schedule_duration_secs = Some(
+                    args[i + 1]
+                        .parse::<u64>()
+                        .map_err(|_| "Invalid --duration seconds")?,
+                );
+                i += 2;
+            }
+            "--start-at" if i + 1 < args.len() => {
+                cfg.schedule_start_unix_secs = Some(
+                    args[i + 1]
+                        .parse::<u64>()
+                        .map_err(|_| "Invalid --start-at unix timestamp")?,
+                );
+                i += 2;
+            }
+            "--no-subtitles" => {
+                cfg.capture_subtitles = false;
+                i += 1;
+            }
+            "--no-extra-audio" => {
+                cfg.capture_extra_audio_tracks = false;
+                i += 1;
             }
             _ => i += 1,
         }
     }
-    let mut cfg = StreamIngestConfig::new(out_dir, title);
-    cfg.max_segments = max_segments;
+    cfg.library_root = out_dir;
+    cfg.title = title;
     let stop = AtomicBool::new(false);
     let summary = capture_stream(url, &cfg, &stop)?;
     Ok(serde_json::json!({
         "protocol": summary.protocol.label(),
         "variant": summary.selected_variant,
         "segments_captured": summary.segments_captured,
+        "parallel_workers_used": summary.parallel_workers_used,
         "bytes_written": summary.bytes_written,
         "aes128_decrypted_segments": summary.aes128_decrypted_segments,
         "episodes_split": summary.episodes_split,
         "output_files": summary.output_files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "subtitle_files": summary.subtitle_files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "extra_audio_files": summary.extra_audio_files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
     })
     .to_string())
 }
@@ -2345,5 +2965,176 @@ seg0.ts
         let err = guard.observe(2, 4, true).unwrap_err();
         assert!(err.contains("DRM black-frame guard tripped"));
         assert!(guard.is_tripped());
+    }
+
+    fn spawn_concurrent_http_server(
+        routes: HashMap<String, Vec<u8>>,
+        max_requests: usize,
+        per_segment_delay: Duration,
+    ) -> (u16, std::sync::Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let routes = std::sync::Arc::new(routes);
+        let active = std::sync::Arc::new(AtomicUsize::new(0));
+        let max_concurrent = std::sync::Arc::new(AtomicUsize::new(0));
+        let max_c_ret = max_concurrent.clone();
+        let handle = std::thread::spawn(move || {
+            let mut workers = Vec::with_capacity(max_requests);
+            for _ in 0..max_requests {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = s.set_nodelay(true);
+                let r = routes.clone();
+                let act = active.clone();
+                let peak = max_concurrent.clone();
+                workers.push(std::thread::spawn(move || {
+                    let mut req = [0u8; 2048];
+                    let n = s.read(&mut req).unwrap_or(0);
+                    let first_line = String::from_utf8_lossy(&req[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_owned();
+                    let path = first_line
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("/")
+                        .to_owned();
+                    if path.contains("seg") && !per_segment_delay.is_zero() {
+                        let cur = act.fetch_add(1, Ordering::SeqCst) + 1;
+                        let mut prev = peak.load(Ordering::SeqCst);
+                        while cur > prev {
+                            match peak.compare_exchange(
+                                prev,
+                                cur,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            ) {
+                                Ok(_) => break,
+                                Err(p) => prev = p,
+                            }
+                        }
+                        std::thread::sleep(per_segment_delay);
+                        act.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    let mut resp = Vec::new();
+                    if let Some(body) = r.get(&path) {
+                        resp.extend_from_slice(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        );
+                        resp.extend_from_slice(body);
+                    } else {
+                        resp.extend_from_slice(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    }
+                    let _ = s.write_all(&resp);
+                }));
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+        });
+        (port, max_c_ret, handle)
+    }
+
+    #[test]
+    fn four_x_parallel_hls_and_dash_capture_with_subtitles_and_extra_audio_tracks() {
+        // 8 delayed HLS segments + WebVTT subtitle rendition + alternate Spanish audio rendition.
+        let mut routes = HashMap::new();
+        let master = "\
+#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"Spanish\",LANGUAGE=\"es\",URI=\"audio_es.m3u8\"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",LANGUAGE=\"en\",URI=\"sub_en.m3u8\"
+#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,AUDIO=\"aud\",SUBTITLES=\"subs\"
+video.m3u8
+";
+        let mut video_pl = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:4\n");
+        let mut expected_video = Vec::new();
+        for i in 0..8usize {
+            let pkt = make_ts_packet(0x0100, 0, (0x10 + i) as u8);
+            expected_video.extend_from_slice(&pkt);
+            let name = format!("seg{i}.ts");
+            routes.insert(format!("/{name}"), pkt.to_vec());
+            video_pl.push_str(&format!("#EXTINF:4.0,\n{name}\n"));
+        }
+        video_pl.push_str("#EXT-X-ENDLIST\n");
+
+        let sub_pl = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nsub0.vtt\n#EXT-X-ENDLIST\n";
+        let sub_vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:03.500\nHello parallel world\n";
+        let aud_pl = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\naud_es0.ts\n#EXT-X-ENDLIST\n";
+        let aud_pkt = make_ts_packet(0x0101, 0, 0xCC);
+
+        routes.insert("/master.m3u8".into(), master.as_bytes().to_vec());
+        routes.insert("/video.m3u8".into(), video_pl.as_bytes().to_vec());
+        routes.insert("/sub_en.m3u8".into(), sub_pl.as_bytes().to_vec());
+        routes.insert("/sub0.vtt".into(), sub_vtt.as_bytes().to_vec());
+        routes.insert("/audio_es.m3u8".into(), aud_pl.as_bytes().to_vec());
+        routes.insert("/aud_es0.ts".into(), aud_pkt.to_vec());
+
+        // 1x sequential baseline vs 4x parallel with 120 ms server segment latency:
+        // 1x takes >= 960 ms (peak concurrency 1); 4x parallel achieves peak concurrency == 4 and ~3-4x speedup!
+        let delay = Duration::from_millis(120);
+        let (port_1x, peak_1x, srv_1x) = spawn_concurrent_http_server(routes.clone(), 14, delay);
+        let dir_1x = temp_dir("hls-1x");
+        let mut cfg_1x = StreamIngestConfig::new(dir_1x.clone(), "Parallel Proof (2026)");
+        cfg_1x.parallel_segments = 1;
+        let stop = AtomicBool::new(false);
+        let t1 = Instant::now();
+        let sum_1x =
+            capture_stream(&format!("http://127.0.0.1:{port_1x}/master.m3u8"), &cfg_1x, &stop)
+                .expect("1x HLS capture");
+        let dur_1x = t1.elapsed();
+        srv_1x.join().unwrap();
+
+        let (port_4x, peak_4x, srv_4x) = spawn_concurrent_http_server(routes, 14, delay);
+        let dir_4x = temp_dir("hls-4x");
+        let cfg_4x = StreamIngestConfig::new(dir_4x.clone(), "Parallel Proof (2026)");
+        assert_eq!(cfg_4x.parallel_segments, 4);
+        let t4 = Instant::now();
+        let sum_4x =
+            capture_stream(&format!("http://127.0.0.1:{port_4x}/master.m3u8"), &cfg_4x, &stop)
+                .expect("4x HLS capture");
+        let dur_4x = t4.elapsed();
+        srv_4x.join().unwrap();
+
+        let p1 = peak_1x.load(Ordering::SeqCst);
+        let p4 = peak_4x.load(Ordering::SeqCst);
+        eprintln!(
+            "[4x PARALLEL STREAM BENCH] 1x={:.1}ms (peak_inflight={p1}) vs 4x={:.1}ms (peak_inflight={p4}, speedup={:.2}x)",
+            dur_1x.as_secs_f64() * 1000.0,
+            dur_4x.as_secs_f64() * 1000.0,
+            dur_1x.as_secs_f64() / dur_4x.as_secs_f64().max(0.001)
+        );
+        assert_eq!(p1, 1, "1x baseline must fetch strictly sequentially");
+        assert!(p4 >= 3, "4x parallel capture must sustain >= 3 concurrent in-flight fetches, got {p4}");
+        assert_eq!(sum_4x.parallel_workers_used, 4);
+        assert_eq!(sum_4x.segments_captured, 8);
+        assert_eq!(
+            fs::read(&sum_4x.output_files[0]).unwrap(),
+            expected_video,
+            "4x parallel segmented capture must assemble bytes in exact sequence order"
+        );
+        assert_eq!(
+            fs::read(&sum_1x.output_files[0]).unwrap(),
+            fs::read(&sum_4x.output_files[0]).unwrap()
+        );
+        assert!(
+            dur_4x * 2 < dur_1x,
+            "4x parallel capture ({dur_4x:?}) must achieve >2x measured speedup over 1x ({dur_1x:?})"
+        );
+        assert_eq!(sum_4x.subtitle_files.len(), 1);
+        let srt = fs::read_to_string(&sum_4x.subtitle_files[0]).unwrap();
+        assert!(srt.contains("00:00:01,000 --> 00:00:03,500") && srt.contains("Hello parallel world"));
+        assert_eq!(sum_4x.extra_audio_files.len(), 1);
+        assert_eq!(fs::read(&sum_4x.extra_audio_files[0]).unwrap(), aud_pkt);
+
+        let _ = fs::remove_dir_all(&dir_1x);
+        let _ = fs::remove_dir_all(&dir_4x);
     }
 }

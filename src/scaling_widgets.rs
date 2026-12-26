@@ -11,7 +11,7 @@
 //! This module is the binding layer between those declarations and the
 //! authoritative Rust state:
 //!
-//! - [`load_widget`] plus [`validate_widget`] load a `.dzv3` declaration and
+//! - [`load_widget`] plus [`validate_widget`] load a `.ui` declaration and
 //!   check it against the slot catalog, its canonical content digest, the
 //!   declared actions and data contracts, and the R15/R22 user-text rules;
 //! - [`capture_memory_budget`] derives the memory-budget widget view from the
@@ -51,19 +51,19 @@ pub const SLOT_CATALOG_SCHEMA_VERSION: u64 = 2;
 /// The memory-budget widget identity and its declaration path.
 pub const MEMORY_BUDGET_WIDGET_ID: &str = "widget.disc-library.memory-budget";
 pub const MEMORY_BUDGET_WIDGET_PATH: &str =
-    "design/widgets/widget.disc-library.memory-budget.dzv3";
+    "design/widgets/widget.disc-library.memory-budget.ui";
 /// Compile-time embedded memory-budget widget declaration so relocated binaries
 /// work without an on-disk `design/` tree.
 pub const MEMORY_BUDGET_WIDGET_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.memory-budget.dzv3");
+    include_str!("../design/widgets/widget.disc-library.memory-budget.ui");
 /// The display-scale widget identity and its declaration path.
 pub const DISPLAY_SCALE_WIDGET_ID: &str = "widget.disc-library.display-scale";
 pub const DISPLAY_SCALE_WIDGET_PATH: &str =
-    "design/widgets/widget.disc-library.display-scale.dzv3";
+    "design/widgets/widget.disc-library.display-scale.ui";
 /// Compile-time embedded display-scale widget declaration so relocated binaries
 /// work without an on-disk `design/` tree.
 pub const DISPLAY_SCALE_WIDGET_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.display-scale.dzv3");
+    include_str!("../design/widgets/widget.disc-library.display-scale.ui");
 
 /// The data contracts the two widgets bind, shared with the host.
 pub const MEMORY_BUDGET_DATA_CONTRACT: &str = "memory.budget.residency";
@@ -189,7 +189,7 @@ impl fmt::Display for ContractError {
 
 /// The canonical digest of a declaration: sha256 over the compact JSON with
 /// sorted object keys and the `content_digest` field removed, prefixed
-/// `sha256:`. This is the recipe the shipped `design/pages/*.dzv3` files
+/// `sha256:`. This is the recipe the shipped `design/pages/*.ui` files
 /// carry; recomputing it detects any tampering with a declaration.
 pub fn canonical_digest(document: &Value) -> String {
     let mut body = match document.as_object() {
@@ -218,7 +218,7 @@ pub fn embedded_widget_source(relative: &str) -> Option<&'static str> {
 }
 
 /// Resolve a design-document path for non-embedded declarations (used by tests
-/// that cross-check on-disk `.dzv3` files against embedded constants).
+/// that cross-check on-disk `.ui` files against embedded constants).
 pub fn widget_document_path(relative: &str) -> std::path::PathBuf {
     let from_manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
     if from_manifest.exists() {
@@ -3548,7 +3548,7 @@ mod tests {
             (DISPLAY_SCALE_WIDGET_PATH, DISPLAY_SCALE_WIDGET_SOURCE),
         ] {
             let disk = std::fs::read_to_string(widget_document_path(rel))
-                .expect("on-disk .dzv3 present in repository");
+                .expect("on-disk .ui present in repository");
             assert_eq!(embedded, disk, "{rel} embedded source drifted from disk");
         }
     }

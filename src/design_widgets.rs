@@ -1,7 +1,7 @@
 //! The Dazzle widget declarations this program renders.
 //!
 //! Every viewport and widget the program draws is declared once, in a
-//! `.dzv3` file under `design/widgets/`, and that file is the only place its
+//! `.ui` file under `design/widgets/`, and that file is the only place its
 //! geometry, its slot inventory and its labels live. Both declarations are
 //! compiled into the binary with `include_str!`, so a change to a declaration
 //! is a change to the program and a declaration the program cannot read fails
@@ -23,10 +23,10 @@ use std::sync::OnceLock;
 
 /// The preview viewport declaration, compiled into the binary.
 pub const VIEWPORT_SOURCE: &str =
-    include_str!("../design/widgets/viewport.disc-library.preview.dzv3");
+    include_str!("../design/widgets/viewport.disc-library.preview.ui");
 /// The serve controls declaration, compiled into the binary.
 pub const SERVE_SOURCE: &str =
-    include_str!("../design/widgets/widget.disc-library.serve.dzv3");
+    include_str!("../design/widgets/widget.disc-library.serve.ui");
 
 /// The source format every declaration this program reads carries.
 pub const SOURCE_FORMAT: &str = "dazzle.source.v3";

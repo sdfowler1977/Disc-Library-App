@@ -30,6 +30,38 @@ pub fn encode_with_upscale_mode(
     q: Quality,
     detail: bool,
     upscale_mode_override: Option<&str>,
+    progress: impl FnMut(f32) -> R<()>,
+) -> R<String> {
+    encode_with_options(
+        input,
+        out,
+        info,
+        height,
+        q,
+        detail,
+        upscale_mode_override,
+        None,
+        None,
+        None,
+        progress,
+    )
+}
+
+/// Encode a source into an MP4 file with full explicit Premiere-ingest and
+/// upscale options (rate-control mode including full-file 2-pass VBR, target
+/// and peak bitrate, CRF/CQP/CBR/Lossless, All-Intra mezzanine, and CFR rate).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_with_options(
+    input: &Path,
+    out: &Path,
+    info: &media::Info,
+    height: u32,
+    q: Quality,
+    detail: bool,
+    upscale_mode_override: Option<&str>,
+    bitrate_override_kbps: Option<u32>,
+    encode_override: Option<crate::media_pipeline::VideoEncodeOverride>,
+    frame_rate_override: Option<(u32, u32)>,
     mut progress: impl FnMut(f32) -> R<()>,
 ) -> R<String> {
     let (w, h) = media::target(info, height)?;
@@ -106,11 +138,14 @@ pub fn encode_with_upscale_mode(
     };
     let use_neural_callback = parallel_pool.is_none() && weights.is_some();
     let use_neural = parallel_pool.is_some() || use_neural_callback;
+    let target_bitrate = bitrate_override_kbps
+        .filter(|&k| k > 0)
+        .unwrap_or_else(|| q.kbps(h, false));
     let mut request = crate::media_pipeline::EncodeRequest {
         source: input,
         output: out,
         height,
-        bitrate_kbps: q.kbps(h, false),
+        bitrate_kbps: target_bitrate,
         tags: crate::media_pipeline::MediaTags::default(),
         chapters: Vec::new(),
         cleanup,
@@ -126,7 +161,7 @@ pub fn encode_with_upscale_mode(
         } else {
             crate::media_pipeline::scale::Resampler::Lanczos
         },
-        frame_rate: None,
+        frame_rate: frame_rate_override,
         detail: (detail || (upscaling && resolved_tier == crate::temporal_vsr::ResolvedUpscaleMode::Fast))
             && !q.grain()
             && !use_neural,
@@ -138,9 +173,10 @@ pub fn encode_with_upscale_mode(
         audio_stream: None,
         audio_out: None,
         pad: None,
+        encode_override,
         progress: &mut progress,
     };
-    match parallel_pool.as_ref() {
+    let pipeline_desc = match parallel_pool.as_ref() {
         Some(pool) => crate::media_pipeline::encode_with_neural_pool(&mut request, pool)?,
         None => crate::media_pipeline::encode(&mut request)?,
     };
@@ -152,10 +188,17 @@ pub fn encode_with_upscale_mode(
     } else {
         ""
     };
+    let rc_suffix = if pipeline_desc.contains("2-pass VBR") {
+        "  ·  2-pass VBR"
+    } else if encode_override.is_some_and(|o| o.intraframe) {
+        "  ·  All-Intra"
+    } else {
+        ""
+    };
     Ok(format!(
-        "{w} × {h}  ·  {}  ·  {} Mbps target  ·  Checked {pictures} frames{ai_suffix}  ·  in process",
+        "{w} × {h}  ·  {}  ·  {} Mbps target  ·  Checked {pictures} frames{rc_suffix}{ai_suffix}  ·  in process",
         TEXTURE_LABELS[q.texture_id],
-        q.kbps(h, false) as f32 / 1000.,
+        target_bitrate as f32 / 1000.,
     ))
 }
 
@@ -177,12 +220,12 @@ fn check(out: &Path, info: &media::Info, w: u32, h: u32) -> R<u64> {
     if video.sizes.is_empty() {
         return Err("The encoded file holds no pictures".into());
     }
-    let audio = tracks
-        .iter()
-        .find(|t| !t.is_video())
-        .ok_or("The encoded file has no audio track")?;
-    if !audio.is_ac3 && audio.codec != "mp4a" {
-        return Err("The encoded file does not hold a supported soundtrack".into());
+    if let Some(audio) = tracks.iter().find(|t| !t.is_video()) {
+        if !audio.is_ac3 && audio.codec != "mp4a" {
+            return Err("The encoded file does not hold a supported soundtrack".into());
+        }
+    } else if info.audio > 0 {
+        return Err("The encoded file has no audio track".into());
     }
     let ticks = (video.sizes.len() as u64 - 1) * u64::from(video.sample_delta) * 10_000_000
         / u64::from(video.timescale.max(1));

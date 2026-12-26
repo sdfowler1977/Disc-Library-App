@@ -100,7 +100,7 @@ extern "system" {
 extern "system" {
     fn CoInitializeEx(a: P, f: u32) -> i32;
     fn CoUninitialize();
-    fn PropVariantClear(value: *mut PropVariant) -> i32;
+    fn PropVariantClear(value: P) -> i32;
     // The allocator frees a block of memory the platform gave out; the
     // pointer it takes is the block itself, whatever the block holds.
     fn CoTaskMemFree(p: *mut u16);
@@ -390,7 +390,7 @@ impl C {
         let ticks = if val.vt == VT_UI8 { val.value } else { 0 };
         // SAFETY: GetPresentationAttribute succeeded and initialized the variant,
         // including any owned payload if the source returned a different type.
-        unsafe { PropVariantClear(&mut val) };
+        unsafe { PropVariantClear((&mut val as *mut PropVariant).cast()) };
         ticks
     }
     pub fn info(&self) -> R<Info> {
@@ -2352,6 +2352,14 @@ impl MfH264LiveEncoder {
             }
             if hr == MF_E_TRANSFORM_STREAM_CHANGE {
                 self.handle_output_stream_change()?;
+                if self.events.is_some() {
+                    // Asynchronous MFTs enforce a 1:1 contract between
+                    // METransformHaveOutput events and ProcessOutput calls.
+                    // Wait for the next METransformHaveOutput event instead of
+                    // calling ProcessOutput twice for one event (Intel QSV
+                    // returns E_UNEXPECTED / 0x8000FFFF otherwise).
+                    return Ok(None);
+                }
                 continue;
             }
             ck(hr, "MFT ProcessOutput")?;
@@ -2586,7 +2594,7 @@ impl MfH264LiveEncoder {
             // immediately (before any audio packet races ahead in ReplayBuffer/WHIP/RTMP),
             // and up to 20 ms on subsequent forced keyframes.
             let wait_limit = if !self.emitted_any {
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(80))
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(150))
             } else if force_keyframe {
                 Some(std::time::Instant::now() + std::time::Duration::from_millis(20))
             } else {
@@ -2657,7 +2665,7 @@ impl MfH264LiveEncoder {
         let _ = self.process_message(MFT_MESSAGE_NOTIFY_END_OF_STREAM);
         let _ = self.process_message(MFT_MESSAGE_COMMAND_DRAIN);
         if self.events.is_some() {
-            for _ in 0..64 {
+            for _ in 0..256 {
                 match self.poll_event_type(std::time::Duration::from_millis(250))? {
                     Some((ME_TRANSFORM_HAVE_OUTPUT, _)) => {
                         if let Some(frame) = self.pull_one_output()? {

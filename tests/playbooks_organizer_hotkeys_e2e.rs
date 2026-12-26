@@ -999,24 +999,24 @@ fn cli_rejects_unknown_flags_and_four_new_dzv3_declarations_verify_digests() {
         assert!(!title.trim().is_empty());
     }
 
-    // 3. All 4 new .dzv3 widget declarations exist on disk and match their canonical sha256 content_digest.
+    // 3. All 4 new .ui widget declarations exist on disk and match their canonical sha256 content_digest.
     use sha2::{Digest, Sha256};
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     for (file, expected_id) in [
         (
-            "design/widgets/widget.disc-library.capture-playbooks.dzv3",
+            "design/widgets/widget.disc-library.capture-playbooks.ui",
             "widget.disc-library.capture-playbooks",
         ),
         (
-            "design/widgets/widget.disc-library.hotkey-macros.dzv3",
+            "design/widgets/widget.disc-library.hotkey-macros.ui",
             "widget.disc-library.hotkey-macros",
         ),
         (
-            "design/widgets/widget.disc-library.organizer-catalog.dzv3",
+            "design/widgets/widget.disc-library.organizer-catalog.ui",
             "widget.disc-library.organizer-catalog",
         ),
         (
-            "design/widgets/widget.disc-library.library-formats.dzv3",
+            "design/widgets/widget.disc-library.library-formats.ui",
             "widget.disc-library.library-formats",
         ),
     ] {

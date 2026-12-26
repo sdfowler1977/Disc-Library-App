@@ -25,11 +25,12 @@ fi
 
 (cd "$OUT_DIR/shared/bin" && sha256sum disc-node disc-library > "$OUT_DIR/checksums.txt")
 
+BUILD_STAMP="$(date -u +%Y.%m.%d)"
 if command -v qbuild >/dev/null 2>&1; then
     echo "Running QDK qbuild..."
-    (cd "$OUT_DIR" && qbuild --build-version 0.4.41)
+    (cd "$OUT_DIR" && qbuild --build-version "$BUILD_STAMP")
 else
-    TARBALL="$REPO_ROOT/target/DiscLibrary-0.4.41-qnap-$ARCH.tar.gz"
+    TARBALL="$REPO_ROOT/target/DiscLibrary-${BUILD_STAMP}-qnap-$ARCH.tar.gz"
     tar -C "$OUT_DIR" -czf "$TARBALL" .
     echo "QDK qbuild not installed; created reproducible NAS bundle at $TARBALL"
 fi

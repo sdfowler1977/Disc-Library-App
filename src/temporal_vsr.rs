@@ -52,11 +52,17 @@ pub(crate) struct ProTuning {
     pub temporal_strength: f32,
     /// Optional custom `.safetensors` neural SR model weights file.
     pub weights_path: Option<std::path::PathBuf>,
-    /// H.264 rate control policy (`Vbr`, `Cbr`, or `Cqp { qp }`).
+    /// H.264 rate control policy (`Vbr`, `Vbr2Pass`, `Cbr`, `Cqp`, `Crf`, `Lossless`).
     pub rate_control: RateControlMode,
     /// Optional explicit target video bitrate in kbps (`Some(kbps)` when `enc.bitrate_kbps > 0`).
     pub custom_bitrate_kbps: Option<u32>,
-    /// Minimum H.264 quantizer (`1..=51`).
+    /// Optional explicit peak/maximum video bitrate in kbps (`Some(kbps)` when `enc.max_bitrate_kbps > 0`).
+    pub max_bitrate_kbps: Option<u32>,
+    /// Constant rate factor (`0..=51`) when `enc.rate_control == "crf"`.
+    pub crf: u8,
+    /// Edit-ready All-Intra mezzanine coding (`keyframe_interval = 1`, `b_frames = 0`).
+    pub intraframe: bool,
+    /// Minimum H.264 quantizer (`0..=51`).
     pub qp_min: u8,
     /// Maximum H.264 quantizer (`qp_min..=51`).
     pub qp_max: u8,
@@ -81,6 +87,9 @@ impl Default for ProTuning {
             weights_path: None,
             rate_control: RateControlMode::Vbr,
             custom_bitrate_kbps: None,
+            max_bitrate_kbps: None,
+            crf: 18,
+            intraframe: false,
             qp_min: 10,
             qp_max: 46,
         }
@@ -183,35 +192,54 @@ impl ProTuning {
                 }
             }
         }
-        let qp = reg.get_int("enc.qp").unwrap_or(18).clamp(1, 51) as u8;
+        let qp = reg.get_int("enc.qp").unwrap_or(18).clamp(0, 51) as u8;
+        let crf = reg.get_int("enc.crf").unwrap_or(18).clamp(0, 51) as u8;
+        tuning.crf = crf;
         if let Ok(rc) = reg.get_text("enc.rate_control") {
-            tuning.rate_control = match rc.trim().to_ascii_lowercase().as_str() {
-                "cbr" => RateControlMode::Cbr,
-                "cqp" => RateControlMode::Cqp { qp },
-                _ => RateControlMode::Vbr,
-            };
+            tuning.rate_control =
+                RateControlMode::parse(&rc, qp, crf).unwrap_or(RateControlMode::Vbr);
         }
         if let Ok(kbps) = reg.get_int("enc.bitrate_kbps") {
             if kbps > 0 {
                 tuning.custom_bitrate_kbps = Some(kbps.min(u32::MAX as i64) as u32);
             }
         }
-        let qmin = reg.get_int("enc.qp_min").unwrap_or(10).clamp(1, 51) as u8;
+        if let Ok(max_kbps) = reg.get_int("enc.max_bitrate_kbps") {
+            if max_kbps > 0 {
+                tuning.max_bitrate_kbps = Some(max_kbps.min(u32::MAX as i64) as u32);
+            }
+        }
+        if let Ok(intra) = reg.get_bool("enc.intraframe") {
+            tuning.intraframe = intra;
+        }
+        let qmin = reg.get_int("enc.qp_min").unwrap_or(10).clamp(0, 51) as u8;
         let qmax = reg.get_int("enc.qp_max").unwrap_or(46).clamp(1, 51) as u8;
         tuning.qp_min = qmin.min(qmax);
         tuning.qp_max = qmax.max(qmin);
         tuning
     }
 
-    /// Apply Professional Mode H.264 rate-control, bitrate, and QP bounds onto
-    /// an encoder configuration.
+    /// Apply Professional Mode H.264 rate-control, bitrate, peak-bitrate,
+    /// all-intra mezzanine, and QP bounds onto an encoder configuration.
     pub(crate) fn apply_to_h264(&self, cfg: &mut H264EncoderConfig) {
         if let Some(kbps) = self.custom_bitrate_kbps {
             cfg.bitrate_kbps = kbps;
         }
+        if let Some(max_kbps) = self.max_bitrate_kbps {
+            cfg.max_bitrate_kbps = Some(max_kbps.max(cfg.bitrate_kbps));
+        }
         cfg.rate_control = self.rate_control;
-        cfg.qp_min = self.qp_min;
-        cfg.qp_max = self.qp_max;
+        if self.rate_control == RateControlMode::Lossless {
+            cfg.qp_min = 0;
+            cfg.qp_max = 0;
+        } else {
+            cfg.qp_min = self.qp_min;
+            cfg.qp_max = self.qp_max;
+        }
+        if self.intraframe {
+            cfg.keyframe_interval = 1;
+            cfg.b_frames = 0;
+        }
     }
 }
 
