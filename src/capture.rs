@@ -1587,6 +1587,11 @@ pub fn start_capture_with_framing_and_container(
                     } else {
                         now_hns.max(last_v_ts + 1)
                     };
+                    // The next sample determines the previous CPU picture's
+                    // true duration. Keep it in nv12 until that time is known.
+                    if last_cpu_frame {
+                        sink.write_video(&nv12, last_v_ts, ts - last_v_ts)?;
+                    }
                     last_v_ts = ts;
                     (ts, frame_dur_hns)
                 };
@@ -1662,7 +1667,9 @@ pub fn start_capture_with_framing_and_container(
                     }
 
                     bgra_to_nv12(&bgra, w, h, &mut nv12);
-                    sink.write_video(&nv12, v_ts, v_dur)?;
+                    if cfr {
+                        sink.write_video(&nv12, v_ts, v_dur)?;
+                    }
                 }
                 last_cpu_frame = !wrote_gpu;
 
@@ -1706,11 +1713,7 @@ pub fn start_capture_with_framing_and_container(
                 hold_to(&mut v_idx, cfr_final_frame_target(active.as_nanos(), fps.into(), 1), &nv12)?;
             } else {
                 let end = (active.as_nanos() / 100) as i64;
-                let next = last_v_ts + frame_dur_hns;
-                if end > next {
-                    sink.write_video(&nv12, next, end - next)?;
-                    v_idx += 1;
-                }
+                sink.write_video(&nv12, last_v_ts, (end - last_v_ts).max(1))?;
             }
             frames_c.store(v_idx, Ordering::Relaxed);
         }

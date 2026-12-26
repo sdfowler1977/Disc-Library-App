@@ -22,7 +22,8 @@ impl Work {
             .unwrap()
             .as_nanos();
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("bloat").join("tmp")
+            .join("bloat")
+            .join("tmp")
             .join(format!("studio-media-{}-{stamp}", std::process::id()));
         fs::create_dir_all(&path).unwrap();
         let mut settings = [""; 11];
@@ -185,16 +186,28 @@ fn encrypted_live_packet_crosses_cli_and_served_transport() {
     let address = bind.local_addr().unwrap().to_string();
     drop(bind);
     let passphrase = "studio transport fixture phrase";
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let server = Server::start(&work);
+    // Both debug processes share the host with the other media encoders.
+    let timeout_ms = 30_000;
     std::thread::scope(|scope| {
         let receiver = scope.spawn(|| {
-            let server = Server::start(&work);
-            ready_tx.send(()).unwrap();
-            server.tool("transport_srt", json!({"action":"live-receive","role":"listener","bind":address,"passphrase":passphrase,"count":1,"timeout_ms":8000}))
+            server.tool("transport_srt", json!({
+                "action":"live-receive","role":"listener","bind":address,
+                "passphrase":passphrase,"count":1,"timeout_ms":timeout_ms
+            }))
         });
-        ready_rx.recv().unwrap();
-        std::thread::sleep(Duration::from_millis(150));
-        let sent = work.cli("transport_srt", json!({"action":"live-send","role":"caller","bind":"127.0.0.1:0","peer":address,"passphrase":passphrase,"timeout_ms":8000,"packets":[{"kind":1,"pts_ms":40,"payload_base64":base64::engine::general_purpose::STANDARD.encode(&encoded)}]}));
+        // The HTTP server is ready before the RPC has opened its UDP listener.
+        let started = std::time::Instant::now();
+        while UdpSocket::bind(&address).is_ok() {
+            assert!(started.elapsed() < Duration::from_secs(10), "listener did not bind");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sent = work.cli("transport_srt", json!({
+            "action":"live-send","role":"caller","bind":"127.0.0.1:0","peer":address,
+            "passphrase":passphrase,"timeout_ms":timeout_ms,
+            "packets":[{"kind":1,"pts_ms":40,
+                "payload_base64":base64::engine::general_purpose::STANDARD.encode(&encoded)}]
+        }));
         assert_eq!(sent["packets"], 1, "{sent}");
         let received = receiver.join().unwrap();
         let packet = &received["packets"][0];

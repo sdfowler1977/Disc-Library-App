@@ -252,9 +252,18 @@ fn ffprobe_json(path: &Path) -> Value {
 }
 
 fn assert_ffmpeg_decodes_cleanly(path: &Path) {
-    let out = Command::new("ffmpeg")
-        .args(["-v", "error", "-i"])
-        .arg(path)
+    assert_ffmpeg_decodes_on_clock(path, None);
+}
+
+fn assert_ffmpeg_decodes_on_clock(path: &Path, video_time_base: Option<&str>) {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-v", "error", "-i"]).arg(path);
+    if let Some(clock) = video_time_base {
+        // The null muxer's default nominal frame rate can round two distinct
+        // VFR timestamps to the same tick. Decode on the input stream clock.
+        cmd.args(["-fps_mode", "passthrough", "-enc_time_base:v", clock]);
+    }
+    let out = cmd
         .args(["-f", "null", "-"])
         .output()
         .expect("ffmpeg must be installed in test environment");
@@ -1166,7 +1175,24 @@ fn basic_capture_preserves_wall_clock_duration_for_cfr_and_vfr() {
                 "CFR 1s capture at 30fps must emit held frames to cover wall time, got {nb_frames} frames (dur={dur}s)"
             );
         }
-        assert_ffmpeg_decodes_cleanly(&target);
+        let packets = Command::new("ffprobe")
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries",
+                   "packet=dts,duration", "-of", "json"])
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(packets.status.success(), "{timing} packet probe failed");
+        let packets: Value = serde_json::from_slice(&packets.stdout).unwrap();
+        let video = packets["packets"].as_array().unwrap();
+        assert!(!video.is_empty(), "{timing} video packets missing");
+        let mut previous = None;
+        for packet in video {
+            let dts = packet["dts"].as_i64().unwrap();
+            assert!(previous.is_none_or(|prior| dts > prior), "{timing} non-increasing DTS: {packet}");
+            assert!(packet["duration"].as_i64().unwrap() > 0, "{timing} empty sample: {packet}");
+            previous = Some(dts);
+        }
+        assert_ffmpeg_decodes_on_clock(&target, Some(v_stream["time_base"].as_str().unwrap()));
     }
 }
 
