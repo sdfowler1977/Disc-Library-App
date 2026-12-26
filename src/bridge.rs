@@ -2480,6 +2480,7 @@ impl Studio {
                 ctrl.pending_transition = Some((tr_kind.clone(), tr_dur));
             }
             st.scenes.save()?;
+            crate::output_projector::notify_live_refresh();
             let event = self.log(
                 &mut st,
                 "scene_switched",
@@ -2551,6 +2552,7 @@ impl Studio {
             st.scenes.scenes.push(scene);
             st.scenes.active = st.scenes.scenes.len() - 1;
             st.scenes.save()?;
+            crate::output_projector::notify_live_refresh();
             let event = self.log(
                 &mut st,
                 "scene_created",
@@ -2613,6 +2615,7 @@ impl Studio {
                 canvas.1,
             ));
             st.scenes.save()?;
+            crate::output_projector::notify_live_refresh();
             if index == st.scenes.active {
                 st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(scene_name.clone());
             }
@@ -5272,6 +5275,44 @@ impl Desktop {
                     "tile_width": {"type": "integer"},
                     "tile_height": {"type": "integer"}
                 });
+            } else if name == "output_projector" {
+                // The bounds a projector request carries are the bounds the
+                // host and the renderer impose: a window edge is the edge
+                // the renderer draws, and a monitor index names one of the
+                // displays this host reports.
+                let edge = disc_library::projector_limits::MAX_PICTURE_EDGE;
+                let monitor = disc_library::projector_limits::live_display_count()
+                    .saturating_sub(1) as i64;
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["targets", "open", "render_frame", "configure", "close", "close_all", "status"]},
+                    "mode": {"type": "string", "enum": ["fullscreen", "windowed"]},
+                    "source": {"type": "string"},
+                    "monitor": {"type": ["string", "integer"]},
+                    "style": {"type": "string", "enum": ["borderless", "exclusive"]},
+                    "x": {"type": "integer"},
+                    "y": {"type": "integer"},
+                    "width": {"type": "integer", "minimum": 1, "maximum": edge},
+                    "height": {"type": "integer", "minimum": 1, "maximum": edge},
+                    "always_on_top": {"type": "boolean"},
+                    "hide_cursor": {"type": "boolean"},
+                    "save_on_exit": {"type": "boolean"},
+                    "resizable": {"type": "boolean"},
+                    "aspect_locked": {"type": "boolean"},
+                    "projector": {"type": "string"},
+                    "source_path": {"type": "string"},
+                    "output": {"type": "string"},
+                    "overwrite": {"type": "boolean"},
+                    "safe_guides": {"type": "boolean"},
+                    "badge": {"type": "string", "minLength": 0, "maxLength": disc_library::projector_limits::MAX_BADGE_LEN},
+                    "default_mode": {"type": "string", "enum": ["fullscreen", "windowed"]},
+                    "default_monitor": {"type": "integer", "minimum": 0, "maximum": monitor},
+                    "default_window_width": {"type": "integer", "minimum": 1, "maximum": edge},
+                    "default_window_height": {"type": "integer", "minimum": 1, "maximum": edge},
+                    "save_projectors_on_exit": {"type": "boolean"},
+                    "preserve_aspect_ratio": {"type": "boolean"}
+                });
             } else if name == "restore_presets" {
                 let containers = crate::restore_presets::containers();
                 let recipe_schema = json!({
@@ -6101,6 +6142,7 @@ impl App for Desktop {
                     | "library_catalog"
                     | "workload_scheduler"
                     | "accel_kernels"
+                    | "output_projector"
                     | "layout_scaling"
                     | "vhs_calibration"
                     | "vhs_restore"
@@ -6157,6 +6199,7 @@ impl App for Desktop {
                         "network_delivery"
                             | "memory_budget"
                             | "layout_scaling"
+                            | "output_projector"
                             | "captions"
                             | "restore_presets"
                             | "live_chapter_markers"
@@ -7160,11 +7203,13 @@ pub fn cli_macro_run(name: &str, profile: Option<&Path>, context: &V) -> R<V> {
 
 pub fn headless(port: Option<u64>) -> R<()> {
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
+    disc_os_ffi::fs::install_shutdown_handler();
+    crate::output_projector::restore_saved_layouts();
     let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
     let mut queue = crate::queue::history();
     println!("{}", s.address());
     let mut sync=Instant::now();
-    loop {
+    while !disc_os_ffi::fs::shutdown_requested() {
         if sync.elapsed()>=Duration::from_secs(2){
             sync=Instant::now();
             if crate::queue::sync_saved(&mut queue){s.update(&queue)}
@@ -7178,6 +7223,7 @@ pub fn headless(port: Option<u64>) -> R<()> {
             s.update(&queue)
         }
     }
+    Ok(())
 }
 
 fn civil_utc_components(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
