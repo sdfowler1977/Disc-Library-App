@@ -6,7 +6,9 @@
 //! decoder stays in charge, so a stream always decodes and the hardware only
 //! ever adds speed.
 
-use super::h264::{BaselineH264Decoder, DecodedYuvFrame, H264FieldOrder};
+use super::h264::{BaselineH264Decoder, DecodedYuvFrame};
+#[cfg(target_os = "linux")]
+use super::h264::H264FieldOrder;
 
 /// The decoder a stream is decoded with.
 pub struct VideoDecoder {
@@ -15,6 +17,7 @@ pub struct VideoDecoder {
     hardware: Option<disc_os_ffi::vulkan_video::VulkanVideoDecoder>,
     #[cfg(target_os = "linux")]
     parameter_sets: disc_os_ffi::vulkan_video::h264::H264ParameterSets,
+    #[cfg(target_os = "linux")]
     hardware_reported: bool,
 }
 
@@ -62,6 +65,7 @@ impl VideoDecoder {
             hardware,
             #[cfg(target_os = "linux")]
             parameter_sets,
+            #[cfg(target_os = "linux")]
             hardware_reported: false,
         })
     }
@@ -190,6 +194,7 @@ pub fn configuration_parameter_sets(config: &[u8]) -> Option<Vec<Vec<u8>>> {
 
 /// The configuration record of a stream, built from the parameter sets the
 /// product's own builder writes.
+#[cfg(target_os = "linux")]
 fn configuration_record() -> Vec<u8> {
     let sps = disc_os_ffi::h264_annexb::build_vaapi_h264_sps_annex_b(320, 180, 25);
     let pps = disc_os_ffi::h264_annexb::build_vaapi_h264_pps_annex_b(26);
