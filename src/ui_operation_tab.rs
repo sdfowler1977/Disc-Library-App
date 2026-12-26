@@ -24,8 +24,32 @@ fn widget_list(kind: &str, key: &str) -> Vec<&'static str> {
             _ => {}
         }
     }
+    if kind == "audio_track_splitter" && key == "fields" {
+        let mut expanded = Vec::with_capacity(items.len() + AUDIO_TRACK_SPLITTER_TAG_FIELDS.len());
+        for spec in items {
+            if spec == "tags:object" {
+                expanded.extend_from_slice(&AUDIO_TRACK_SPLITTER_TAG_FIELDS);
+            } else {
+                expanded.push(spec);
+            }
+        }
+        items = expanded;
+    }
     items
 }
+const AUDIO_TRACK_SPLITTER_TAG_FIELDS: [&str; 11] = [
+    "title:text",
+    "artist:text",
+    "album_artist:text",
+    "album:text",
+    "track_number:uint",
+    "track_total:uint",
+    "disc_number:uint",
+    "disc_total:uint",
+    "year:uint",
+    "genre:text",
+    "comment:text",
+];
 const MENU_FIELDS: [&str; 5] = [
     "state:choice:selected|activated|plain", "button:uint", "millis:uint",
     "menu_title:uint", "menu_number:uint",
@@ -1591,6 +1615,476 @@ fn format_library_catalog_lines(response: &OperationValue) -> Vec<String> {
                 push_wrapped(&mut lines, format!("Catalog folder: {catalog_dir}"));
             }
         }
+    }
+    lines
+}
+
+/// One value as the projector panel shows it, never as raw JSON.
+fn output_projector_value_text(value: &OperationValue) -> String {
+    match value {
+        OperationValue::String(text) => text.clone(),
+        OperationValue::Bool(flag) => flag.to_string(),
+        OperationValue::Number(number) => number.to_string(),
+        OperationValue::Null => "none".to_owned(),
+        OperationValue::Array(items) => format!("{} item(s)", items.len()),
+        OperationValue::Object(_) => "nested value".to_owned(),
+    }
+}
+
+/// The lines one projector session carries: its identity, its geometry, the
+/// switches it runs with and the frame it wrote last.
+fn format_output_projector_session_lines(label: &str, session: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let id = session["id"].as_str().unwrap_or("—");
+    let mode = session["mode"].as_str().unwrap_or("—");
+    let source = session["source"].as_str().unwrap_or("—");
+    lines.push(format!("{label}: {id}  ·  {mode}  ·  source: {source}"));
+    let width = session["width"].as_i64().unwrap_or(0);
+    let height = session["height"].as_i64().unwrap_or(0);
+    let x = session["x"].as_i64().unwrap_or(0);
+    let y = session["y"].as_i64().unwrap_or(0);
+    lines.push(format!("Geometry: {width}x{height} at {x},{y}"));
+    match &session["monitor"] {
+        OperationValue::Number(index) => lines.push(format!("Monitor: {index}")),
+        OperationValue::String(name) => lines.push(format!("Monitor: {name}")),
+        _ => {}
+    }
+    if let Some(style) = session["style"].as_str() {
+        lines.push(format!("Style: {style}"));
+    }
+    let mut flags = Vec::new();
+    for (key, name) in [
+        ("always_on_top", "always on top"),
+        ("hide_cursor", "hide cursor"),
+        ("save_on_exit", "save on exit"),
+        ("resizable", "resizable"),
+        ("aspect_locked", "aspect locked"),
+        ("safe_guides", "safe guides"),
+    ] {
+        if session[key].as_bool().unwrap_or(false) {
+            flags.push(name);
+        }
+    }
+    lines.push(format!(
+        "Flags: {}",
+        if flags.is_empty() {
+            "none".to_owned()
+        } else {
+            flags.join("  ·  ")
+        }
+    ));
+    let badge = session["badge"].as_str().unwrap_or("");
+    lines.push(format!(
+        "Badge: {}",
+        if badge.is_empty() {
+            "none".to_owned()
+        } else {
+            badge.to_owned()
+        }
+    ));
+    lines.push(format!(
+        "Frames: {}",
+        session["frames"].as_u64().unwrap_or(0)
+    ));
+    if let Some(frame) = session["last_frame"].as_object() {
+        let path = frame["path"].as_str().unwrap_or("—");
+        let width = frame["width"].as_u64().unwrap_or(0);
+        let height = frame["height"].as_u64().unwrap_or(0);
+        let format = frame["format"].as_str().unwrap_or("—");
+        let bytes = frame["bytes"].as_u64().unwrap_or(0);
+        lines.push(format!(
+            "Last frame: {path}  ·  {width}x{height} {format}  ·  {}",
+            format_bytes_human(bytes)
+        ));
+    }
+    lines
+}
+
+/// The lines the effective projector settings carry, each with the layer it
+/// came from.
+fn format_output_projector_settings_lines(settings: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(entries) = settings.as_object() {
+        for (field, entry) in entries {
+            let value = entry
+                .get("value")
+                .map(output_projector_value_text)
+                .unwrap_or_else(|| "—".to_owned());
+            let origin = entry
+                .get("origin")
+                .and_then(OperationValue::as_str)
+                .filter(|origin| !origin.is_empty())
+                .map(|origin| format!(" ({origin})"))
+                .unwrap_or_default();
+            lines.push(format!("Setting: {field} = {value}{origin}"));
+        }
+    }
+    lines
+}
+
+/// The lines the native window report carries: the window the projector
+/// owns on the display server, and the switches that window runs with.
+fn format_output_projector_window_lines(window: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if window.get("native").and_then(OperationValue::as_bool) != Some(true) {
+        let reason = window["reason"]
+            .as_str()
+            .unwrap_or("this host offers no display for it");
+        lines.push(format!("Window: none  ·  {reason}"));
+        return lines;
+    }
+    let id = window["window_id"].as_u64().unwrap_or(0);
+    let style = window["style"].as_str().unwrap_or("—");
+    let shown = if window["shown"].as_bool().unwrap_or(false) {
+        "shown"
+    } else {
+        "not shown"
+    };
+    lines.push(format!("Window: 0x{id:x}  ·  {style}  ·  {shown}"));
+    let mut flags = Vec::new();
+    for (key, name) in [
+        ("always_on_top", "always on top"),
+        ("hide_cursor", "hide cursor"),
+        ("resizable", "resizable"),
+    ] {
+        if window[key].as_bool().unwrap_or(false) {
+            flags.push(name);
+        }
+    }
+    lines.push(format!(
+        "Window flags: {}",
+        if flags.is_empty() {
+            "none".to_owned()
+        } else {
+            flags.join("  ·  ")
+        }
+    ));
+    lines
+}
+
+/// The human-readable lines one output projector response carries. Every
+/// action of the operation is rendered as labeled lines: no raw JSON and no
+/// clipped content.
+fn format_output_projector_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(error) = response.get("error").and_then(OperationValue::as_str) {
+        lines.push(format!("Error: {error}"));
+        return lines;
+    }
+    match response["action"].as_str().unwrap_or("") {
+        "targets" => {
+            let displays = response["displays"].as_array().map_or(0, Vec::len);
+            let sources = response["sources"].as_array().map_or(0, Vec::len);
+            lines.push(format!(
+                "Targets: {displays} display(s)  ·  {sources} source(s)"
+            ));
+            let catalog = response["scene_catalog"].as_str().unwrap_or("absent");
+            lines.push(format!("Scene catalog: {catalog}"));
+            if let Some(list) = response["displays"].as_array() {
+                for display in list {
+                    let index = display["index"].as_i64().unwrap_or(0);
+                    let id = display["id"].as_str().unwrap_or("—");
+                    let name = display["name"].as_str().unwrap_or("—");
+                    let width = display["width"].as_i64().unwrap_or(0);
+                    let height = display["height"].as_i64().unwrap_or(0);
+                    let x = display["x"].as_i64().unwrap_or(0);
+                    let y = display["y"].as_i64().unwrap_or(0);
+                    let primary = if display["primary"].as_bool().unwrap_or(false) {
+                        "  ·  primary"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!(
+                        "Display {index}: {name}  ·  {id}  ·  {width}x{height} at {x},{y}{primary}"
+                    ));
+                }
+            }
+            if let Some(list) = response["sources"].as_array() {
+                for source in list {
+                    if let Some(source) = source.as_str() {
+                        lines.push(format!("Source: {source}"));
+                    }
+                }
+            }
+        }
+        "open" => {
+            let active = response["active_projectors"].as_u64().unwrap_or(0);
+            let saved = response["saved_layouts"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Opened a projector  ·  {active} active  ·  {saved} saved layout(s)"
+            ));
+            if response["projector"].is_object() {
+                lines.extend(format_output_projector_session_lines(
+                    "Opened",
+                    &response["projector"],
+                ));
+            }
+            if response.get("window").is_some() {
+                lines.extend(format_output_projector_window_lines(
+                    &response["window"],
+                ));
+            }
+        }
+        "render_frame" => {
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            let format = response["format"].as_str().unwrap_or("—");
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            let frames = response["frames"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Rendered: {width}x{height} {format}  ·  {}  ·  frame {frames}",
+                format_bytes_human(bytes)
+            ));
+            lines.push(format!(
+                "Projector: {}",
+                response["projector"].as_str().unwrap_or("—")
+            ));
+            lines.push(format!(
+                "Source: {}",
+                response["source"].as_str().unwrap_or("—")
+            ));
+            lines.push(format!(
+                "Input: {}",
+                response["input"].as_str().unwrap_or("—")
+            ));
+            lines.push(format!(
+                "Output: {}",
+                response["output"].as_str().unwrap_or("—")
+            ));
+            let framing = &response["framing"];
+            let mode = framing["mode"].as_str().unwrap_or("—");
+            let top = framing["top"].as_u64().unwrap_or(0);
+            let bottom = framing["bottom"].as_u64().unwrap_or(0);
+            let left = framing["left"].as_u64().unwrap_or(0);
+            let right = framing["right"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Framing: {mode}  ·  top {top}  ·  bottom {bottom}  ·  left {left}  ·  right {right}"
+            ));
+            lines.push(format!(
+                "Safe guides: {}",
+                if response["safe_guides"].as_bool().unwrap_or(false) {
+                    "on"
+                } else {
+                    "off"
+                }
+            ));
+            let badge = response["badge"].as_str().unwrap_or("");
+            lines.push(format!(
+                "Badge: {}",
+                if badge.is_empty() {
+                    "none".to_owned()
+                } else {
+                    badge.to_owned()
+                }
+            ));
+            if response.get("window").is_some() {
+                lines.extend(format_output_projector_window_lines(
+                    &response["window"],
+                ));
+            }
+        }
+        "configure" => {
+            let written = response["saved"].as_array().map_or(0, Vec::len);
+            lines.push(format!("Configured: {written} setting(s) saved"));
+            if let Some(entries) = response["settings"].as_object() {
+                for (field, value) in entries {
+                    lines.push(format!(
+                        "Setting: {field} = {}",
+                        output_projector_value_text(value)
+                    ));
+                }
+            }
+            if let Some(list) = response["saved"].as_array() {
+                for key in list {
+                    if let Some(key) = key.as_str() {
+                        lines.push(format!("Saved key: {key}"));
+                    }
+                }
+            }
+            lines.extend(format_output_projector_settings_lines(
+                &response["defaults"],
+            ));
+        }
+        "close" => {
+            let active = response["active_projectors"].as_u64().unwrap_or(0);
+            let saved = response["saved_layouts"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Closed a projector  ·  {active} active  ·  {saved} saved layout(s)"
+            ));
+            if response["closed"].is_object() {
+                lines.extend(format_output_projector_session_lines(
+                    "Closed",
+                    &response["closed"],
+                ));
+            }
+        }
+        "close_all" => {
+            let closed = response["closed_count"].as_u64().unwrap_or(0);
+            let active = response["active_projectors"].as_u64().unwrap_or(0);
+            let saved = response["saved_layouts"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Closed {closed} projector(s)  ·  {active} active  ·  {saved} saved layout(s)"
+            ));
+            if let Some(list) = response["closed"].as_array() {
+                for id in list {
+                    if let Some(id) = id.as_str() {
+                        lines.push(format!("Closed: {id}"));
+                    }
+                }
+            }
+        }
+        "status" => {
+            let active = response["active_count"].as_u64().unwrap_or(0);
+            let saved = response["saved_layout_count"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Status: {active} active projector(s)  ·  {saved} saved layout(s)"
+            ));
+            if let Some(list) = response["projectors"].as_array() {
+                for session in list {
+                    lines.extend(format_output_projector_session_lines("Active", session));
+                }
+            }
+            if let Some(list) = response["saved_layouts"].as_array() {
+                for session in list {
+                    lines.extend(format_output_projector_session_lines(
+                        "Saved layout",
+                        session,
+                    ));
+                }
+            }
+            lines.extend(format_output_projector_settings_lines(
+                &response["settings"],
+            ));
+        }
+        _ => {
+            lines.push(format!(
+                "Output projector response  ·  action: {}",
+                response["action"].as_str().unwrap_or("none")
+            ));
+            if let Some(entries) = response.as_object() {
+                for (field, value) in entries {
+                    if field == "action" {
+                        continue;
+                    }
+                    lines.push(format!(
+                        "Field: {field} = {}",
+                        output_projector_value_text(value)
+                    ));
+                }
+            }
+        }
+    }
+    lines
+}
+
+fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str().unwrap_or("") {
+        "analyze" => {
+            if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Analyzed: {input}"));
+            }
+            let summary = format!(
+                "{}  ·  {} track(s)  ·  {:.1}s  ·  {} Hz / {} ch / {} bit",
+                response["format"].as_str().unwrap_or("audio"),
+                response["track_count"].as_u64().unwrap_or(0),
+                response["duration_seconds"].as_f64().unwrap_or(0.0),
+                response["sample_rate"].as_u64().unwrap_or(0),
+                response["channels"].as_u64().unwrap_or(0),
+                response["bit_depth"].as_u64().unwrap_or(0),
+            );
+            push_wrapped(&mut lines, summary);
+            if let Some(tracks) = response["tracks"].as_array() {
+                for track in tracks {
+                    let index = track["index"].as_u64().unwrap_or(0);
+                    let start = track["start_seconds"].as_f64().unwrap_or(0.0);
+                    let end = track["end_seconds"].as_f64().unwrap_or(0.0);
+                    let boundary = track["end_boundary"].as_str().unwrap_or("");
+                    push_wrapped(
+                        &mut lines,
+                        format!("Track {index}: {start:.1}s - {end:.1}s  ·  cut at {boundary}"),
+                    );
+                }
+            }
+        }
+        "split" => {
+            if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Split: {input}"));
+            }
+            let summary = format!(
+                "{} track(s) written as {}",
+                response["track_count"].as_u64().unwrap_or(0),
+                response["output_format"].as_str().unwrap_or("source"),
+            );
+            push_wrapped(&mut lines, summary);
+            if let Some(files) = response["files"].as_array() {
+                for file in files {
+                    let index = file["index"].as_u64().unwrap_or(0);
+                    let name = file["file_name"].as_str().unwrap_or("");
+                    let duration = file["duration_seconds"].as_f64().unwrap_or(0.0);
+                    push_wrapped(
+                        &mut lines,
+                        format!("Track {index}: {name}  ·  {duration:.1}s"),
+                    );
+                }
+            }
+            if let Some(sheet) = response["track_sheet"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Track sheet: {sheet}"));
+            }
+        }
+        "tag" => {
+            if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Retagged: {input}"));
+            }
+            if response["tagged"].as_bool().unwrap_or(false) {
+                let output = response["output"].as_str().unwrap_or("the input");
+                let fields = response["fields_written"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("{}  ·  {fields} field(s) written", output),
+                );
+            } else if let Some(note) = response["note"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, note.to_owned());
+            }
+        }
+        "status" => {
+            if let Some(formats) = response["output_formats"].as_array() {
+                let summary = formats
+                    .iter()
+                    .filter_map(OperationValue::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                push_wrapped(&mut lines, format!("Output formats: {summary}"));
+            }
+            if let Some(defaults) = response["defaults"].as_object() {
+                let summary = defaults
+                    .iter()
+                    .map(|(key, value)| {
+                        let text = if let Some(text) = value.as_str() {
+                            text.to_owned()
+                        } else if let Some(flag) = value.as_bool() {
+                            flag.to_string()
+                        } else if let Some(number) = value.as_f64() {
+                            format!("{number}")
+                        } else {
+                            value.to_string()
+                        };
+                        format!("{key}: {text}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ·  ");
+                push_wrapped(&mut lines, format!("Defaults: {summary}"));
+            }
+            if let Some(registry) = response["format_registry"].as_array() {
+                let summary = registry
+                    .iter()
+                    .filter_map(|entry| entry["format"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                push_wrapped(&mut lines, format!("Codec formats: {summary}"));
+            }
+        }
+        _ => {}
     }
     lines
 }
@@ -3478,6 +3972,18 @@ fn operation_result_lines(
                 return Some((lines, "Rows"));
             }
         }
+        if kind == "output_projector" {
+            let lines = format_output_projector_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "audio_track_splitter" {
+            let lines = format_audio_track_splitter_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "vhs_calibration" {
             let lines = format_vhs_calibration_lines(resp);
             if !lines.is_empty() {
@@ -3581,6 +4087,8 @@ fn operation_result_lines(
                 | "accel_kernels"
                 | "codec_widgets"
                 | "library_catalog"
+                | "output_projector"
+                | "audio_track_splitter"
                 | "layout_scaling"
                 | "vhs_calibration"
                 | "vhs_restore"
@@ -3794,6 +4302,102 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "output_projector" {
+            // Every projector action carries its own field set, and the
+            // engine refuses a request that names a field the action does
+            // not accept. The panel shows and sends exactly one set.
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "open" => {
+                        // A projector honours a different set of fields per
+                        // mode, and the operation refuses a field the
+                        // chosen mode cannot take. The panel shows the
+                        // fields the mode honours, so the request it builds
+                        // is one the projector can open.
+                        let mode = self.effective_projector_mode();
+                        match key {
+                            "monitor" | "style" => mode == "fullscreen",
+                            "x" | "y" | "width" | "height" | "resizable" => mode == "windowed",
+                            "mode" | "source" | "always_on_top" | "hide_cursor"
+                            | "save_on_exit" | "aspect_locked" | "safe_guides" | "badge" => true,
+                            // A file is not a projector, and the open action
+                            // refuses a source path it cannot honour.
+                            _ => false,
+                        }
+                    }
+                    "render_frame" => matches!(
+                        key,
+                        "projector"
+                            | "source"
+                            | "source_path"
+                            | "output"
+                            | "overwrite"
+                            | "safe_guides"
+                            | "badge"
+                    ),
+                    "close" => key == "projector",
+                    "configure" => matches!(
+                        key,
+                        "default_mode"
+                            | "always_on_top"
+                            | "save_projectors_on_exit"
+                            | "hide_cursor"
+                            | "preserve_aspect_ratio"
+                            | "default_monitor"
+                            | "default_window_width"
+                            | "default_window_height"
+                    ),
+                    _ => false,
+                }
+            });
+        } else if self.kind == "audio_track_splitter" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "analyze" => matches!(
+                        key,
+                        "input"
+                            | "silence_threshold_db"
+                            | "min_silence_seconds"
+                            | "detect_fades"
+                            | "padding_ms"
+                            | "manual_splits"
+                    ),
+                    "split" => matches!(
+                        key,
+                        "input"
+                            | "output_dir"
+                            | "output_format"
+                            | "name_template"
+                            | "write_tags"
+                            | "track_sheet"
+                            | "silence_threshold_db"
+                            | "min_silence_seconds"
+                            | "detect_fades"
+                            | "padding_ms"
+                            | "manual_splits"
+                    ),
+                    "tag" => matches!(
+                        key,
+                        "input"
+                            | "output"
+                            | "write_tags"
+                            | "title"
+                            | "artist"
+                            | "album_artist"
+                            | "album"
+                            | "track_number"
+                            | "track_total"
+                            | "disc_number"
+                            | "disc_total"
+                            | "year"
+                            | "genre"
+                            | "comment"
+                    ),
+                    _ => false,
+                }
+            });
         } else if self.kind == "captions" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -3952,6 +4556,12 @@ impl OperationPanel {
         }
         fields
     }
+    fn effective_projector_mode(&self) -> &'static str {
+        match self.field("mode") {
+            "windowed" => "windowed",
+            _ => "fullscreen",
+        }
+    }
     fn effective_bool(&self, key: &str) -> bool {
         self.fields.get(key).map(|value| value == "true")
             .or_else(|| self.bool_defaults.get(key).copied()).unwrap_or(false)
@@ -4015,6 +4625,8 @@ impl OperationPanel {
                 | "network_delivery"
                 | "memory_budget"
                 | "library_catalog"
+                | "output_projector"
+                | "audio_track_splitter"
                 | "recording_pause"
                 | "captions"
                 | "streaming_outputs"
@@ -4160,6 +4772,54 @@ impl OperationPanel {
                     continue;
                 }
             }
+            if self.kind == "audio_track_splitter" {
+                let keep = match self.action {
+                    "analyze" => matches!(
+                        key,
+                        "input"
+                            | "silence_threshold_db"
+                            | "min_silence_seconds"
+                            | "detect_fades"
+                            | "padding_ms"
+                            | "manual_splits"
+                    ),
+                    "split" => matches!(
+                        key,
+                        "input"
+                            | "output_dir"
+                            | "output_format"
+                            | "silence_threshold_db"
+                            | "min_silence_seconds"
+                            | "detect_fades"
+                            | "padding_ms"
+                            | "manual_splits"
+                            | "name_template"
+                            | "write_tags"
+                            | "track_sheet"
+                    ),
+                    "tag" => matches!(
+                        key,
+                        "input"
+                            | "output"
+                            | "write_tags"
+                            | "title"
+                            | "artist"
+                            | "album_artist"
+                            | "album"
+                            | "track_number"
+                            | "track_total"
+                            | "disc_number"
+                            | "disc_total"
+                            | "year"
+                            | "genre"
+                            | "comment"
+                    ),
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
             if self.kind == "streaming_outputs" {
                 if !crate::streaming_outputs::allowed_fields(self.action).contains(&key) {
                     continue;
@@ -4242,6 +4902,7 @@ impl OperationPanel {
         }
         for (key, rows) in &self.rows {
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
+            if self.kind == "audio_track_splitter" && !matches!(self.action, "analyze" | "split") { continue; }
             if self.kind == "streaming_outputs" {
                 let keep_rows = match self.action {
                     "fanout" => key == "targets",
@@ -4400,6 +5061,26 @@ impl OperationPanel {
                             .collect(),
                     ),
                 );
+            }
+        }
+        if self.kind == "audio_track_splitter" && self.action == "tag" {
+            // The tag action carries one nested tag object: gather the flat
+            // tag fields into it and drop the ones left empty.
+            let mut tags = serde_json::Map::new();
+            for name in ["title", "artist", "album_artist", "album", "genre", "comment"] {
+                if let Some(OperationValue::String(v)) = values.remove(name) {
+                    if !v.is_empty() {
+                        tags.insert(name.into(), OperationValue::String(v));
+                    }
+                }
+            }
+            for name in ["track_number", "track_total", "disc_number", "disc_total", "year"] {
+                if let Some(value) = values.remove(name) {
+                    tags.insert(name.into(), value);
+                }
+            }
+            if !tags.is_empty() {
+                values.insert("tags".into(), OperationValue::Object(tags));
             }
         }
         if self.kind == "legacy_intake" {
@@ -4651,6 +5332,11 @@ impl App {
                 .enumerate()
                 .find(|(_, entry)| *entry == value)
                 .ok_or("Unknown operation")?;
+            if self.operation.kind == "output_projector" && selected != "output_projector" {
+                // A projector source names a live target, not a path, and
+                // must not reach another operation's source field.
+                self.operation.source.clear();
+            }
             self.operation.kind = selected;
             self.operation.choices_page = index / 4;
             self.operation.action_explicit = false;
@@ -4663,6 +5349,8 @@ impl App {
                 "deliver"
             } else if value == "memory_budget"
                 || value == "library_catalog"
+                || value == "output_projector"
+                || value == "audio_track_splitter"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
             {
@@ -4763,6 +5451,30 @@ impl App {
                     configured["hardware"].as_bool().unwrap_or(true),
                 );
             }
+            if value == "audio_track_splitter" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for key in ["write_tags", "detect_fades"] {
+                    let mut effective = configured[key].as_bool().unwrap_or(true);
+                    let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some();
+                    let dotted_key = format!("audio_track_splitter.{key}");
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(flag) = dotted_val.as_bool() {
+                                effective = flag;
+                                configured_any = true;
+                            }
+                        }
+                    }
+                    if configured_any {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(key.into(), effective);
+                }
+            }
             if value == "vhs_calibration" {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
@@ -4815,6 +5527,75 @@ impl App {
                 self.operation.bool_defaults.insert("ask".into(), default_ask);
             }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
+            if value == "output_projector" {
+                // A projector source names a live target, not a file, and a
+                // frame is written to a path of the user's own. Start from
+                // the engine's own defaults so a path typed for another
+                // operation never reaches a projector.
+                self.operation.source = "program".to_owned();
+                self.operation.output.clear();
+                let settings = crate::engine_cli::runtime_settings()?;
+                let mode = settings
+                    .get_text("output_projector.default_mode")
+                    .map_err(|e| e.to_string())?;
+                self.operation.fields.insert("default_mode".into(), mode.clone());
+                // The projector opens with the saved mode, so the panel
+                // shows that mode selected and sends it, rather than
+                // leaving the operator to guess which one will be used.
+                if matches!(mode.as_str(), "fullscreen" | "windowed") {
+                    self.operation.fields.insert("mode".into(), mode);
+                }
+                for (field, key) in [
+                    ("default_monitor", "output_projector.default_monitor"),
+                    (
+                        "default_window_width",
+                        "output_projector.default_window_width",
+                    ),
+                    (
+                        "default_window_height",
+                        "output_projector.default_window_height",
+                    ),
+                ] {
+                    let value = settings.get_int(key).map_err(|e| e.to_string())?;
+                    self.operation
+                        .fields
+                        .insert(field.into(), value.to_string());
+                }
+                // The switches show the saved configuration. They are sent
+                // only once the operator changes one, so an untouched
+                // request never rewrites a saved setting.
+                for (field, key) in [
+                    ("always_on_top", "output_projector.always_on_top"),
+                    (
+                        "save_projectors_on_exit",
+                        "output_projector.save_projectors_on_exit",
+                    ),
+                    ("hide_cursor", "output_projector.hide_cursor"),
+                    (
+                        "preserve_aspect_ratio",
+                        "output_projector.preserve_aspect_ratio",
+                    ),
+                ] {
+                    let value = settings.get_bool(key).map_err(|e| e.to_string())?;
+                    self.operation.bool_defaults.insert(field.into(), value);
+                }
+                // The open action reads the same two switches under the
+                // names it uses. They show the saved value, so the operator
+                // sees what the projector will do, and stay editable, so one
+                // open can differ from the saved setting.
+                let save_on_exit = settings
+                    .get_bool("output_projector.save_projectors_on_exit")
+                    .map_err(|e| e.to_string())?;
+                let aspect_locked = settings
+                    .get_bool("output_projector.preserve_aspect_ratio")
+                    .map_err(|e| e.to_string())?;
+                self.operation
+                    .bool_defaults
+                    .insert("save_on_exit".into(), save_on_exit);
+                self.operation
+                    .bool_defaults
+                    .insert("aspect_locked".into(), aspect_locked);
+            }
             if value == "layout_scaling" { self.operation.fields.insert("action".into(), "profile".into()); }
             self.operation.rows.clear();
             self.operation.job_page = 0;
@@ -4946,6 +5727,14 @@ impl App {
                 "scan" => "scan",
                 "report" => "report",
                 "save" => "save",
+                "targets" => "targets",
+                "open" => "open",
+                "render_frame" => "render_frame",
+                "close" => "close",
+                "close_all" => "close_all",
+                "analyze" => "analyze",
+                "split" => "split",
+                "tag" => "tag",
                 // The captions operation's own actions: every one of them
                 // reads a real caption file or a real media file and, except
                 // for the report, writes a real caption file back.
@@ -5213,7 +6002,10 @@ impl App {
                     }
                     Err(e) => {
                         self.operation.last_response = None;
-                        if matches!(self.operation.kind, "network_delivery" | "memory_budget") {
+                        if matches!(
+                            self.operation.kind,
+                            "network_delivery" | "memory_budget" | "output_projector"
+                        ) {
                             if let Ok(parsed) = serde_json::from_str::<OperationValue>(&e) {
                                 if parsed.is_object() {
                                     self.operation.last_response = Some(parsed);
@@ -5565,6 +6357,13 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                ("output_projector", "targets") => "Targets",
+                ("output_projector", "open") => "Open",
+                ("output_projector", "render_frame") => "Render frame",
+                ("output_projector", "configure") => "Configure",
+                ("output_projector", "close") => "Close",
+                ("output_projector", "close_all") => "Close all",
+                ("output_projector", "status") => "Status",
                 (_, "watch_start") => "Start watch",
                 (_, "watch_status") => "Watch status",
                 (_, "watch_stop") => "Stop watch",
@@ -5735,7 +6534,18 @@ impl App {
                 );
             } else if kind == "choice" {
                 c.txt(fx, fy, col, &key.replace('_', " "), 14, true, SOFT);
-                let choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
+                let mut choices: Vec<_> = parts.get(2).copied().unwrap_or("").split('|').collect();
+                if key == "output_format" {
+                    // The format cycle presents the codec layer's canonical
+                    // order; identifiers the cycle does not name keep their
+                    // relative position at the end.
+                    choices.sort_by_key(|choice| {
+                        crate::audio_track_splitter::audio_codecs::FORMAT_CYCLE
+                            .iter()
+                            .position(|format| *format == *choice)
+                            .unwrap_or(usize::MAX)
+                    });
+                }
                 let compact_segmented =
                     self.operation.kind == "streaming_outputs" && key == "protocol";
                 if choices.len() > 3 && !compact_segmented {
@@ -6130,6 +6940,7 @@ impl App {
                                     | "accel_kernels"
                                     | "codec_widgets"
                                     | "library_catalog"
+                                    | "output_projector"
                                     | "layout_scaling"
                                     | "vhs_calibration"
                                     | "vhs_restore"
@@ -8339,6 +9150,791 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_some());
         assert!(!app.operation.result.starts_with("Error:"));
+    }
+
+    #[test]
+    fn output_projector_actions_dispatch_and_carry_their_action() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("output-projector-ui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:output_projector").unwrap();
+        // The panel opens on the state of the projectors, not on a write.
+        assert_eq!(app.operation.action, "status");
+        app.draw(&mut canvas);
+        for action in [
+            "targets",
+            "open",
+            "render_frame",
+            "configure",
+            "close",
+            "close_all",
+            "status",
+        ] {
+            assert!(
+                app.hits
+                    .iter()
+                    .any(|hit| hit.action == format!("op:action:{action}")),
+                "the {action} button must be on the panel"
+            );
+            app.action(&format!("op:action:{action}"))
+                .unwrap_or_else(|e| panic!("{action} must dispatch: {e}"));
+            assert_eq!(app.operation.action, action);
+            let payload: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(payload["action"], action, "{action} payload: {payload}");
+        }
+        // The real operation answers the status action and the panel shows it
+        // as labeled lines rather than as raw JSON.
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the status action answers with a response");
+        assert_eq!(response["action"], "status");
+        let lines = format_output_projector_lines(response);
+        assert!(
+            lines.iter().any(|line| line.starts_with("Status:")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("Setting:")),
+            "{lines:?}"
+        );
+        assert!(lines
+            .iter()
+            .all(|line| !line.contains('{') && !line.contains('}')));
+        // The result pane renders the same labeled lines.
+        let (rendered, label) =
+            operation_result_lines("output_projector", Some(response), "").expect("details");
+        assert_eq!(label, "Details");
+        assert!(rendered.iter().any(|line| line.starts_with("Status:")));
+    }
+
+    #[test]
+    fn output_projector_payloads_pass_the_engine_field_gate() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("output-projector-gate");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:output_projector").unwrap();
+        for action in [
+            "targets",
+            "open",
+            "render_frame",
+            "configure",
+            "close",
+            "close_all",
+            "status",
+        ] {
+            app.action(&format!("op:action:{action}"))
+                .unwrap_or_else(|e| panic!("{action} must dispatch: {e}"));
+            let payload: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            let fields = payload.as_object().expect("the payload is an object");
+            // The engine refuses a request that names a field the action does
+            // not accept, so every payload the panel sends has to pass the
+            // same gate the request passes on its way to the operation.
+            crate::output_projector::validate_request_fields(fields)
+                .unwrap_or_else(|e| panic!("the {action} payload {payload} is refused: {e}"));
+            assert_eq!(
+                fields.get("action").and_then(|value| value.as_str()),
+                Some(action)
+            );
+        }
+        // A value the operator changes reaches the request as a typed field.
+        app.action("op:action:render_frame").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input("/tmp/frame.png");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["output"], "/tmp/frame.png");
+        crate::output_projector::validate_request_fields(
+            payload.as_object().expect("the payload is an object"),
+        )
+        .unwrap_or_else(|e| panic!("the render_frame payload {payload} is refused: {e}"));
+    }
+
+    fn projector_field_keys(fields: &[&'static str]) -> Vec<String> {
+        fields
+            .iter()
+            .map(|spec| spec.split(':').next().unwrap_or("").to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn output_projector_open_panel_offers_the_fields_the_mode_honours() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("output-projector-open");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:output_projector").unwrap();
+        app.action("op:action:open").unwrap();
+        // The projector opens with the saved mode, so the panel shows that
+        // mode and sends it.
+        assert_eq!(app.operation.effective_projector_mode(), "fullscreen");
+        let fullscreen = projector_field_keys(&app.operation.visible_fields());
+        for field in ["mode", "source", "monitor", "style"] {
+            assert!(fullscreen.contains(&field.to_owned()), "{fullscreen:?}");
+        }
+        for field in [
+            "x",
+            "y",
+            "width",
+            "height",
+            "resizable",
+            "source_path",
+            "projector",
+            "output",
+        ] {
+            assert!(
+                !fullscreen.contains(&field.to_owned()),
+                "a fullscreen projector takes no {field}: {fullscreen:?}"
+            );
+        }
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["mode"], "fullscreen");
+        assert_eq!(payload["source"], "program");
+        crate::output_projector::validate_request_fields(
+            payload.as_object().expect("the payload is an object"),
+        )
+        .unwrap_or_else(|e| panic!("the open payload {payload} is refused: {e}"));
+
+        // A windowed projector takes the geometry instead, and the panel
+        // offers it.
+        app.action("op:choice:mode:windowed").unwrap();
+        assert_eq!(app.operation.effective_projector_mode(), "windowed");
+        let windowed = projector_field_keys(&app.operation.visible_fields());
+        for field in ["x", "y", "width", "height", "resizable"] {
+            assert!(windowed.contains(&field.to_owned()), "{windowed:?}");
+        }
+        for field in ["monitor", "style", "source_path"] {
+            assert!(
+                !windowed.contains(&field.to_owned()),
+                "a windowed projector takes no {field}: {windowed:?}"
+            );
+        }
+        app.action("op:field:width").unwrap();
+        app.input("1920");
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["mode"], "windowed");
+        assert_eq!(payload["width"], 1920);
+        crate::output_projector::validate_request_fields(
+            payload.as_object().expect("the payload is an object"),
+        )
+        .unwrap_or_else(|e| panic!("the open payload {payload} is refused: {e}"));
+
+        // A geometry typed for one mode is not carried into the other, so
+        // the request the panel builds is one the projector can open.
+        app.action("op:choice:mode:fullscreen").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["mode"], "fullscreen");
+        assert!(payload.get("width").is_none(), "{payload}");
+        crate::output_projector::validate_request_fields(
+            payload.as_object().expect("the payload is an object"),
+        )
+        .unwrap_or_else(|e| panic!("the open payload {payload} is refused: {e}"));
+    }
+
+    #[test]
+    fn output_projector_results_render_as_labeled_lines() {
+        let session = serde_json::json!({
+            "id": "projector-1",
+            "mode": "fullscreen",
+            "source": "program",
+            "badge": "LIVE",
+            "safe_guides": true,
+            "monitor": 0,
+            "style": "borderless",
+            "x": 0,
+            "y": 0,
+            "width": 1920,
+            "height": 1080,
+            "always_on_top": true,
+            "hide_cursor": false,
+            "save_on_exit": false,
+            "resizable": false,
+            "aspect_locked": true,
+            "monitor_live": true,
+            "opened_ms": 1700000000000u64,
+            "frames": 2,
+            "last_frame": {
+                "path": "/tmp/frame.png",
+                "width": 1920,
+                "height": 1080,
+                "format": "png",
+                "bytes": 2048,
+                "rendered_ms": 1700000000100u64
+            }
+        });
+        let settings = serde_json::json!({
+            "default_mode": {"value": "fullscreen", "origin": "User"},
+            "always_on_top": {"value": true, "origin": "BuiltInDefault"}
+        });
+        let cases: Vec<(&str, OperationValue, Vec<&str>)> = vec![
+            (
+                "targets",
+                serde_json::json!({
+                    "action": "targets",
+                    "displays": [{
+                        "index": 0,
+                        "id": "DP-1",
+                        "name": "Desk",
+                        "x": 0,
+                        "y": 0,
+                        "width": 1920,
+                        "height": 1080,
+                        "primary": true
+                    }],
+                    "sources": ["program", "preview", "multiview"],
+                    "scene_catalog": "loaded"
+                }),
+                vec![
+                    "Targets:",
+                    "Display 0:",
+                    "Source: program",
+                    "Scene catalog: loaded",
+                ],
+            ),
+            (
+                "open",
+                serde_json::json!({
+                    "action": "open",
+                    "projector": session,
+                    "active_projectors": 1,
+                    "saved_layouts": 2
+                }),
+                vec![
+                    "Opened a projector",
+                    "Opened: projector-1",
+                    "Geometry: 1920x1080 at 0,0",
+                    "Monitor: 0",
+                    "Flags:",
+                    "Last frame:",
+                ],
+            ),
+            (
+                "render_frame",
+                serde_json::json!({
+                    "action": "render_frame",
+                    "projector": "projector-1",
+                    "source": "program",
+                    "input": "preview pattern",
+                    "width": 1920,
+                    "height": 1080,
+                    "format": "png",
+                    "bytes": 2048,
+                    "output": "/tmp/frame.png",
+                    "framing": {
+                        "mode": "exact",
+                        "top": 0,
+                        "bottom": 0,
+                        "left": 0,
+                        "right": 0
+                    },
+                    "safe_guides": true,
+                    "badge": "LIVE",
+                    "frames": 3,
+                    "rendered_ms": 1700000000100u64
+                }),
+                vec![
+                    "Rendered: 1920x1080 png",
+                    "Projector: projector-1",
+                    "Source: program",
+                    "Input: preview pattern",
+                    "Output: /tmp/frame.png",
+                    "Framing: exact",
+                    "Safe guides: on",
+                    "Badge: LIVE",
+                ],
+            ),
+            (
+                "configure",
+                serde_json::json!({
+                    "action": "configure",
+                    "settings": {"default_mode": "fullscreen", "always_on_top": true},
+                    "saved": ["output_projector.default_mode", "output_projector.always_on_top"],
+                    "defaults": settings
+                }),
+                vec![
+                    "Configured: 2 setting(s) saved",
+                    "Setting: default_mode = fullscreen",
+                    "Saved key: output_projector.default_mode",
+                ],
+            ),
+            (
+                "close",
+                serde_json::json!({
+                    "action": "close",
+                    "closed": session,
+                    "active_projectors": 0,
+                    "saved_layouts": 2
+                }),
+                vec![
+                    "Closed a projector",
+                    "Closed: projector-1",
+                    "Geometry: 1920x1080 at 0,0",
+                ],
+            ),
+            (
+                "close_all",
+                serde_json::json!({
+                    "action": "close_all",
+                    "closed": ["projector-1", "projector-2"],
+                    "closed_count": 2,
+                    "active_projectors": 0,
+                    "saved_layouts": 1
+                }),
+                vec![
+                    "Closed 2 projector(s)",
+                    "Closed: projector-1",
+                    "Closed: projector-2",
+                ],
+            ),
+            (
+                "status",
+                serde_json::json!({
+                    "action": "status",
+                    "projectors": [session],
+                    "saved_layouts": [session],
+                    "settings": settings,
+                    "active_count": 1,
+                    "saved_layout_count": 1
+                }),
+                vec![
+                    "Status: 1 active projector(s)",
+                    "Active: projector-1",
+                    "Saved layout: projector-1",
+                    "Setting: default_mode = fullscreen (User)",
+                ],
+            ),
+            (
+                "error",
+                serde_json::json!({"error": "no active projector; open one first"}),
+                vec!["Error: no active projector; open one first"],
+            ),
+        ];
+        for (action, response, expected) in cases {
+            let lines = format_output_projector_lines(&response);
+            assert!(lines.len() >= expected.len(), "{action} lines {lines:?}");
+            for prefix in expected {
+                assert!(
+                    lines.iter().any(|line| line.starts_with(prefix)),
+                    "{action} lines {lines:?} lack {prefix}"
+                );
+            }
+            for line in &lines {
+                assert!(
+                    !line.contains('{'),
+                    "{action} line carries raw JSON: {line}"
+                );
+                assert!(
+                    !line.contains('}'),
+                    "{action} line carries raw JSON: {line}"
+                );
+                assert!(
+                    !line.contains('"'),
+                    "{action} line carries raw JSON: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn output_projector_render_frame_panel_exposes_overwrite_toggle() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("output-projector-overwrite-ui");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:output_projector").unwrap();
+        app.action("op:action:render_frame").unwrap();
+        assert!(
+            app.operation.visible_fields().contains(&"overwrite:bool"),
+            "render_frame panel must expose overwrite:bool; got {:?}",
+            app.operation.visible_fields()
+        );
+        app.action("op:toggle:overwrite").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().expect("render_frame payload")).unwrap();
+        assert_eq!(payload["overwrite"], serde_json::json!(true));
+        crate::output_projector::validate_request_fields(payload.as_object().unwrap())
+            .expect("render_frame payload with overwrite must pass engine validation");
+    }
+
+    #[test]
+    fn output_projector_settings_tab_monitor_index_stepper_clamps_to_live_display_bounds() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("output-projector-monitor-stepper");
+        let mut app = App::new(start(true));
+
+        let max_monitor =
+            disc_library::projector_limits::live_display_count().saturating_sub(1) as i64;
+        app.action(&format!(
+            "cfg:set:output_projector.default_monitor:{max_monitor}"
+        ))
+        .expect("setting max live monitor index must succeed");
+        app.action("cfg:inc:output_projector.default_monitor")
+            .expect("clicking + at upper monitor bound must clamp cleanly instead of failing");
+        assert_eq!(
+            app.studio_settings
+                .get_int("output_projector.default_monitor")
+                .unwrap(),
+            max_monitor,
+            "monitor index + stepper must stay clamped at live display ceiling"
+        );
+
+        app.action("cfg:set:output_projector.default_monitor:0")
+            .expect("setting monitor index 0 must succeed");
+        app.action("cfg:dec:output_projector.default_monitor")
+            .expect("clicking - at 0 must clamp cleanly");
+        assert_eq!(
+            app.studio_settings
+                .get_int("output_projector.default_monitor")
+                .unwrap(),
+            0,
+            "monitor index - stepper must stay clamped at 0"
+        );
+
+        let max_edge = disc_library::projector_limits::MAX_PICTURE_EDGE;
+        app.action(&format!(
+            "cfg:set:output_projector.default_window_width:{max_edge}"
+        ))
+        .expect("setting MAX_PICTURE_EDGE must succeed");
+        app.action("cfg:inc:output_projector.default_window_width")
+            .expect("clicking + at MAX_PICTURE_EDGE must clamp cleanly");
+        assert_eq!(
+            app.studio_settings
+                .get_int("output_projector.default_window_width")
+                .unwrap(),
+            max_edge
+        );
+
+        // Explicit out-of-range writes are still strictly refused by the registry.
+        assert!(
+            app.action(&format!(
+                "cfg:set:output_projector.default_monitor:{}",
+                max_monitor + 1
+            ))
+            .is_err(),
+            "explicit out-of-range monitor index must still be refused"
+        );
+    }
+
+    #[test]
+    fn audio_track_splitter_gui_filters_visible_fields_per_action() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("ats-gui-filter");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_track_splitter").unwrap();
+
+        // Default action is status: shows zero input fields.
+        assert_eq!(app.operation.action, "status");
+        assert!(
+            app.operation.visible_fields().is_empty(),
+            "status action should show no fields: {:?}",
+            app.operation.visible_fields()
+        );
+
+        app.action("op:action:analyze").unwrap();
+        let analyze_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|spec| spec.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(analyze_keys.contains(&"input"));
+        assert!(analyze_keys.contains(&"silence_threshold_db"));
+        assert!(!analyze_keys.contains(&"output_dir"));
+        assert!(!analyze_keys.contains(&"title"));
+
+        app.action("op:action:split").unwrap();
+        let split_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|spec| spec.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(split_keys.contains(&"input"));
+        assert!(split_keys.contains(&"output_dir"));
+        assert!(split_keys.contains(&"output_format"));
+        assert!(!split_keys.contains(&"title"));
+
+        app.operation.field_page = 2;
+        app.action("op:action:tag").unwrap();
+        assert_eq!(app.operation.field_page, 0);
+        let tag_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|spec| spec.split(':').next().unwrap_or(""))
+            .collect();
+        assert!(tag_keys.contains(&"input"));
+        assert!(tag_keys.contains(&"output"));
+        assert!(tag_keys.contains(&"title"));
+        assert!(!tag_keys.contains(&"output_dir"));
+        assert!(!tag_keys.contains(&"silence_threshold_db"));
+    }
+
+    #[test]
+    fn audio_track_splitter_settings_tab_validates_dotted_keys_and_preserves_studio_json() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ats-settings-tab-dotted");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        // Valid dotted settings persist cleanly through the Settings tab UI.
+        app.action("cfg:set:audio_track_splitter.silence_threshold_db:-46.0")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.min_silence_seconds:0.5")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.padding_ms:40")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.output_format:flac")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.name_template:{index:03} - {title}")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.detect_fades:false")
+            .unwrap();
+
+        let studio_path = data.path.join("studio.json");
+        let saved_bytes = fs::read(&studio_path).expect("studio.json persisted by Settings tab");
+
+        // Invalid dotted settings via cfg:set: are refused without touching studio.json.
+        for bad_action in [
+            "cfg:set:audio_track_splitter.min_silence_seconds:50",
+            "cfg:set:audio_track_splitter.min_silence_seconds:0",
+            "cfg:set:audio_track_splitter.padding_ms:20000",
+            "cfg:set:audio_track_splitter.padding_ms:-5",
+            "cfg:set:audio_track_splitter.silence_threshold_db:-150",
+            "cfg:set:audio_track_splitter.silence_threshold_db:1",
+            "cfg:set:audio_track_splitter.output_format:mkv",
+            "cfg:set:audio_track_splitter.output_format:ac3",
+            "cfg:set:audio_track_splitter.name_template:{bad}",
+            "cfg:set:audio_track_splitter.name_template:{index",
+            "cfg:set:audio_track_splitter.name_template:{index:09}",
+        ] {
+            assert!(
+                app.action(bad_action).is_err(),
+                "Settings tab must refuse {bad_action}"
+            );
+            assert_eq!(
+                fs::read(&studio_path).expect("studio.json readable"),
+                saved_bytes,
+                "Settings tab refusal for {bad_action} must leave studio.json unchanged"
+            );
+        }
+
+        // Invalid dotted values typed into inline cfg:edit: are also refused without touching studio.json.
+        for (key, bad_value) in [
+            ("audio_track_splitter.min_silence_seconds", "50"),
+            ("audio_track_splitter.padding_ms", "20000"),
+            ("audio_track_splitter.silence_threshold_db", "-150"),
+            ("audio_track_splitter.output_format", "mkv"),
+            ("audio_track_splitter.name_template", "{bad}"),
+        ] {
+            app.action(&format!("cfg:edit:{key}")).unwrap();
+            app.settings_editing = Some((key.to_owned(), bad_value.to_owned()));
+            assert!(
+                app.action(&format!("cfg:edit:{key}")).is_err(),
+                "inline Settings tab edit must refuse {key}={bad_value}"
+            );
+            assert_eq!(
+                fs::read(&studio_path).expect("studio.json readable"),
+                saved_bytes,
+                "inline Settings tab refusal for {key}={bad_value} must leave studio.json unchanged"
+            );
+        }
+
+        // Cycling audio_track_splitter.output_format only visits valid OutputFormat options.
+        for _ in 0..crate::audio_track_splitter::OUTPUT_FORMAT_CHOICES.len() {
+            app.action("cfg:cycle:audio_track_splitter.output_format")
+                .unwrap();
+            let current = app
+                .studio_settings
+                .get_text("audio_track_splitter.output_format")
+                .unwrap();
+            crate::audio_track_splitter::stream::OutputFormat::from_option(&current)
+                .unwrap_or_else(|e| panic!("cycled output_format {current:?} invalid: {e}"));
+        }
+
+        // Stepper buttons clamp cleanly at the validate_defaults boundaries.
+        app.action("cfg:set:audio_track_splitter.padding_ms:10000")
+            .unwrap();
+        app.action("cfg:inc:audio_track_splitter.padding_ms")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_int("audio_track_splitter.padding_ms")
+                .unwrap(),
+            10_000
+        );
+        app.action("cfg:set:audio_track_splitter.min_silence_seconds:30")
+            .unwrap();
+        app.action("cfg:inc:audio_track_splitter.min_silence_seconds")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_float("audio_track_splitter.min_silence_seconds")
+                .unwrap(),
+            30.0
+        );
+        app.action("cfg:set:audio_track_splitter.silence_threshold_db:-120")
+            .unwrap();
+        app.action("cfg:dec:audio_track_splitter.silence_threshold_db")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_float("audio_track_splitter.silence_threshold_db")
+                .unwrap(),
+            -120.0
+        );
+
+        // Operations tab reflects dotted detect_fades=false and executes status cleanly.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_track_splitter").unwrap();
+        assert!(!app.operation.effective_bool("detect_fades"));
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("audio_track_splitter status must succeed after Settings tab updates");
+        assert_eq!(resp["action"], serde_json::json!("status"));
+        assert_eq!(resp["defaults"]["padding_ms"], serde_json::json!(10_000));
+        assert_eq!(resp["defaults"]["min_silence_seconds"], serde_json::json!(30.0));
+        assert_eq!(
+            resp["defaults"]["silence_threshold_db"],
+            serde_json::json!(-120.0)
+        );
+        assert_eq!(resp["defaults"]["detect_fades"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn audio_track_splitter_gui_explicit_inputs_override_saved_defaults() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ats-gui-explicit-precedence");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        // Persist conflicting saved defaults (both whole-JSON and dotted keys).
+        app.action("cfg:set:audio_track_splitter.detect_fades:false")
+            .unwrap();
+        app.action("cfg:set:audio_track_splitter.output_format:flac")
+            .unwrap();
+
+        // Synthesize a faded-pair WAV (2 tracks with detect_fades=true, 1 with false).
+        let rate = 44_100.0f64;
+        let mut samples = Vec::new();
+        for i in 0..44_100usize {
+            let v = (std::f64::consts::TAU * 440.0 * (i as f64 / rate)).sin() * 0.6;
+            samples.push(v as f32);
+        }
+        let ramp = (0.2 * rate).round() as usize;
+        let floor = (0.1 * rate).round() as usize;
+        for i in 0..ramp {
+            let amp = 0.6 - (0.6 - 0.025) * (i as f64 / (ramp - 1) as f64);
+            let t = samples.len() as f64 / rate;
+            samples.push(((std::f64::consts::TAU * 440.0 * t).sin() * amp) as f32);
+        }
+        for i in 0..floor {
+            let amp = 0.025 - 0.005 * (i as f64 / (floor - 1) as f64);
+            let t = samples.len() as f64 / rate;
+            samples.push(((std::f64::consts::TAU * 440.0 * t).sin() * amp) as f32);
+        }
+        for i in 0..ramp {
+            let amp = 0.025 + (0.6 - 0.025) * (i as f64 / (ramp - 1) as f64);
+            let t = samples.len() as f64 / rate;
+            samples.push(((std::f64::consts::TAU * 440.0 * t).sin() * amp) as f32);
+        }
+        for _ in 0..44_100usize {
+            let t = samples.len() as f64 / rate;
+            samples.push(((std::f64::consts::TAU * 440.0 * t).sin() * 0.6) as f32);
+        }
+        let mut pcm = crate::audio_track_splitter::audio_codecs::PcmTrack::new(44_100, 1, samples);
+        pcm.bit_depth = 16;
+        let wav_path = data.path.join("faded_gui.wav");
+        fs::write(
+            &wav_path,
+            crate::audio_track_splitter::stream::write_wav(&pcm).unwrap(),
+        )
+        .unwrap();
+
+        // 1. Analyze with explicit GUI detect_fades=true must beat persisted detect_fades=false.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_track_splitter").unwrap();
+        app.action("op:action:analyze").unwrap();
+        app.operation
+            .fields
+            .insert("input".into(), wav_path.display().to_string());
+        app.operation
+            .fields
+            .insert("detect_fades".into(), "true".into());
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI analyze response");
+        assert_eq!(resp["action"], serde_json::json!("analyze"));
+        assert_eq!(
+            resp["track_count"],
+            serde_json::json!(2),
+            "explicit GUI detect_fades=true must override saved detect_fades=false: {resp}"
+        );
+
+        // 2. Split with explicit GUI output_format=ogg must beat persisted output_format=flac.
+        let ogg_dir = data.path.join("gui-explicit-ogg");
+        app.action("op:action:split").unwrap();
+        app.operation
+            .fields
+            .insert("input".into(), wav_path.display().to_string());
+        app.operation
+            .fields
+            .insert("output_dir".into(), ogg_dir.display().to_string());
+        app.operation
+            .fields
+            .insert("output_format".into(), "ogg".into());
+        app.operation
+            .fields
+            .insert("detect_fades".into(), "true".into());
+        execute(&mut app, &mut canvas);
+        let split_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI split response");
+        assert_eq!(split_resp["action"], serde_json::json!("split"));
+        assert_eq!(
+            split_resp["output_format"],
+            serde_json::json!("ogg"),
+            "explicit GUI output_format=ogg must override saved output_format=flac: {split_resp}"
+        );
+        assert_eq!(split_resp["track_count"], serde_json::json!(2));
+
+        // 3. Leaving output_format unset in GUI still inherits saved output_format=flac.
+        let flac_dir = data.path.join("gui-saved-flac");
+        app.operation.fields.remove("output_format");
+        app.operation
+            .fields
+            .insert("output_dir".into(), flac_dir.display().to_string());
+        execute(&mut app, &mut canvas);
+        let default_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI default split response");
+        assert_eq!(
+            default_resp["output_format"],
+            serde_json::json!("flac"),
+            "omitted GUI output_format should inherit saved default: {default_resp}"
+        );
     }
 
     #[test]

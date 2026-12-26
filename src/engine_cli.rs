@@ -1305,7 +1305,7 @@ fn validate_strict_operation_fields(
                     .to_ascii_lowercase(),
             };
             let allowed: &[&str] = match action.as_str() {
-                "scan" => &["action", "root", "directory"],
+                "scan" => &["action", "root", "directory", "digest"],
                 "report" | "recover" | "status" => &["action", "directory"],
                 "save" => &["action", "source", "destination", "file_name", "directory"],
                 other => return Err(format!("The catalog operation has no {other} action.")),
@@ -1315,6 +1315,55 @@ fn validate_strict_operation_fields(
                 "library_catalog",
                 allowed,
             )?;
+            if let Some(digest) = fields.get("digest") {
+                if !digest.is_boolean() && !digest.is_null() {
+                    return Err("Invalid digest: expected a boolean or null.".into());
+                }
+            }
+        }
+        "output_projector" => {
+            crate::output_projector::validate_request_fields(fields)?;
+        }
+        "audio_track_splitter" => {
+            let action = match fields.get("action") {
+                None => "analyze",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The audio track splitter action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "analyze" => &[
+                    "action",
+                    "input",
+                    "silence_threshold_db",
+                    "min_silence_seconds",
+                    "detect_fades",
+                    "padding_ms",
+                    "manual_splits",
+                ],
+                "split" => &[
+                    "action",
+                    "input",
+                    "output_dir",
+                    "output_format",
+                    "silence_threshold_db",
+                    "min_silence_seconds",
+                    "detect_fades",
+                    "padding_ms",
+                    "manual_splits",
+                    "name_template",
+                    "write_tags",
+                    "track_sheet",
+                ],
+                "tag" => &["action", "input", "output", "write_tags", "tags"],
+                "status" => &["action"],
+                other => return Err(format!("Unknown audio track splitter action {other}")),
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown audio_track_splitter field {key:?}"));
+                }
+            }
         }
         "restore_presets" => {
             if let Some(action_value) = fields.get("action") {
@@ -4888,6 +4937,8 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "render_queue"
             | "network_delivery"
             | "memory_budget"
+            | "output_projector"
+            | "audio_track_splitter"
             | "restore_presets"
             | "recording_pause"
             | "captions"
@@ -5051,6 +5102,94 @@ pub(crate) fn sync_encode_device_from_settings(
         "enc.device",
         crate::settings_registry::SettingValue::Text(saved_device),
     );
+}
+
+pub(crate) fn is_daemon_endpoint_setting(key: &str) -> bool {
+    matches!(
+        key,
+        "daemon.mcp"
+            | "daemon.acp"
+            | "daemon.a2a"
+            | "daemon.share"
+            | "daemon.advertise"
+            | "daemon.serve_port"
+    )
+}
+
+pub(crate) fn sync_daemon_endpoints_from_settings(
+    settings: &mut crate::settings_registry::SettingsRegistry,
+) {
+    use crate::settings_registry::SettingValue;
+    if !crate::queue::home().join("settings").is_file() {
+        return;
+    }
+    let cfg = crate::queue::Config::load();
+    let pairs: [(&str, SettingValue); 6] = [
+        ("daemon.mcp", SettingValue::Bool(cfg.mcp)),
+        ("daemon.acp", SettingValue::Bool(cfg.extra.serve_acp)),
+        ("daemon.a2a", SettingValue::Bool(cfg.extra.serve_a2a)),
+        ("daemon.share", SettingValue::Bool(cfg.share)),
+        ("daemon.advertise", SettingValue::Bool(cfg.advertise)),
+        (
+            "daemon.serve_port",
+            SettingValue::Int(i64::from(
+                crate::overrides::resolve_serve_port(&cfg.extra)
+                    .value
+                    .unwrap_or(crate::serve_controls::SERVE_PORT),
+            )),
+        ),
+    ];
+    for (key, value) in pairs {
+        if settings.get(key).ok().as_ref() != Some(&value) {
+            let _ = settings.set_user(key, value);
+        }
+    }
+}
+
+pub(crate) fn save_daemon_setting_to_config(
+    key: &str,
+    value: &crate::settings_registry::SettingValue,
+) -> R<()> {
+    if !is_daemon_endpoint_setting(key) {
+        return Ok(());
+    }
+    let dir = crate::queue::home();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut cfg = crate::queue::Config::load();
+    match key {
+        "daemon.mcp" => {
+            if let Some(v) = value.as_bool() {
+                cfg.mcp = v;
+            }
+        }
+        "daemon.acp" => {
+            if let Some(v) = value.as_bool() {
+                cfg.extra.serve_acp = v;
+            }
+        }
+        "daemon.a2a" => {
+            if let Some(v) = value.as_bool() {
+                cfg.extra.serve_a2a = v;
+            }
+        }
+        "daemon.share" => {
+            if let Some(v) = value.as_bool() {
+                cfg.share = v;
+            }
+        }
+        "daemon.advertise" => {
+            if let Some(v) = value.as_bool() {
+                cfg.advertise = v;
+            }
+        }
+        "daemon.serve_port" => {
+            if let Some(v) = value.as_int().and_then(|p| u16::try_from(p).ok()) {
+                cfg.extra.serve_port = (v != crate::serve_controls::SERVE_PORT).then_some(v);
+            }
+        }
+        _ => {}
+    }
+    crate::queue::save(&dir.join("settings"), &cfg.data())
 }
 
 /// Content fingerprint of the shared `studio.json` document.
@@ -5235,6 +5374,9 @@ fn operation_defaults_inner(
     if name == "drive_watch" {
         validate_drive_watch_input(&Value::Object(values.clone()))?;
     }
+    if name == "audio_track_splitter" {
+        crate::audio_track_splitter::validate_defaults(&values)?;
+    }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
     }
@@ -5283,6 +5425,9 @@ fn operation_defaults_inner(
             }
         }
     }
+    if name == "output_projector" {
+        crate::output_projector::validate_persisted_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "layout_scaling" {
         crate::dazzle_scaling_widgets::validate_layout_scaling_input(
             &Value::Object(values.clone()),
@@ -5319,6 +5464,19 @@ fn operation_defaults_inner(
 /// and the Settings tab editor).
 pub(crate) fn validate_operation_defaults(name: &str, text: &str) -> R<()> {
     operation_defaults_inner(name, text, true).map(|_| ())
+}
+
+/// Validate a dotted operation setting key (such as
+/// `audio_track_splitter.<field>`) against the same saved-default rules
+/// enforced on whole-JSON operation defaults.
+pub(crate) fn validate_dotted_operation_setting(
+    key: &str,
+    value: &crate::settings_registry::SettingValue,
+) -> R<()> {
+    if let Some(field) = key.strip_prefix("audio_track_splitter.") {
+        crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    Ok(())
 }
 
 fn merge_widget_state_layer(
@@ -5481,6 +5639,8 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "network_delivery"
             | "memory_budget"
             | "library_catalog"
+            | "output_projector"
+            | "audio_track_splitter"
             | "restore_presets"
             | "recording_pause"
             | "captions"
@@ -5504,6 +5664,15 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("deliver")
+            .to_owned()
+    } else {
+        String::new()
+    };
+    let output_projector_action = if name == "output_projector" {
+        explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("status")
             .to_owned()
     } else {
         String::new()
@@ -5546,7 +5715,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             // panel left out and the panel's own values are re-applied over
             // them at the end of the merge.
             fields.extend(explicit.clone());
-        } else if name == "scene_collections" {
+        } else if name == "scene_collections" || name == "audio_track_splitter" {
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
@@ -5571,14 +5740,18 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 })?;
         if matches!(
             name,
-            "network_delivery" | "memory_budget" | "library_catalog" | "restore_presets"
+            "network_delivery"
+                | "memory_budget"
+                | "library_catalog"
+                | "restore_presets"
+                | "audio_track_splitter"
         ) {
-            let allowed_saved: &[&str] = if name == "network_delivery" {
-                &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
-            } else if name == "memory_budget" {
-                &["mode", "ceiling_bytes", "reserve_bytes"]
-            } else if name == "restore_presets" {
-                &[
+            let allowed_saved: &[&str] = match name {
+                "network_delivery" => {
+                    &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
+                }
+                "memory_budget" => &["mode", "ceiling_bytes", "reserve_bytes"],
+                "restore_presets" => &[
                     "default_preset",
                     "target_height",
                     "ai_refine",
@@ -5587,14 +5760,17 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     "height",
                     "target",
                     "ask",
-                ]
-            } else {
-                &["directory"]
+                ],
+                "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                _ => &["directory"],
             };
             for key in saved_map.keys() {
                 if !allowed_saved.contains(&key.as_str()) {
                     return Err(format!("studio.json: {name}: Unknown {name} field {key:?}"));
                 }
+            }
+            if name == "audio_track_splitter" {
+                crate::audio_track_splitter::validate_defaults(&saved_map)?;
             }
         } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
             validate_strict_operation_fields(name, &saved_map)
@@ -5615,6 +5791,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     fields.insert(k, v);
                 }
             }
+        } else if name == "output_projector" && output_projector_action == "configure" {
+            // `configure` writes only the settings explicitly supplied in this request;
+            // prior persisted defaults must never masquerade as newly configured fields.
         } else {
             fields.extend(saved_map);
         }
@@ -5623,8 +5802,10 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "render_queue" => Some("render."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        "audio_track_splitter" => Some("audio_track_splitter."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
@@ -5668,9 +5849,13 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     continue;
                 }
             }
+            // A field the request names itself is left alone. On the GUI path
+            // the request has already been merged into `fields`, so a field the
+            // panel carries is recognised there instead.
             if explicit.contains_key(field)
                 || named_request_keys.iter().any(|named| named == field)
                 || field == "passphrase_file"
+                || (name == "output_projector" && fields.contains_key(field))
             {
                 continue;
             }
@@ -5686,6 +5871,8 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                         .map_err(|e| format!("{variable}: {e}"))?;
                     settings_registry::validate_descriptor_value(descriptor, &value)
                         .map_err(|e| format!("{variable}: {e}"))?;
+                    validate_dotted_operation_setting(key, &value)
+                        .map_err(|e| format!("{variable}: {e}"))?;
                     value.to_json()
                 }
                 None if prefix == "audio."
@@ -5697,6 +5884,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 None if origin == Origin::BuiltInDefault
                     && (fields.contains_key(field)
                         || saved.to_json() == ""
+                        || name == "output_projector"
                         || (name == "network_delivery" && field == "chunk_bytes")
                         || (restore_presets_geometry_or_omitted && field == "default_preset")) =>
                 {
@@ -6100,7 +6288,12 @@ fn execute_operation(name: &str, input: &str, gui: bool) -> R<Value> {
         "drive_watch" => drive_watch_operation(&x),
         "disc_identify" => disc_identify_operation(&x),
         "network_delivery" => network_delivery_operation(&x),
+        "output_projector" => crate::output_projector::operation(&x),
         "memory_budget" => memory_budget_operation(&x),
+        "audio_track_splitter" => {
+            sync_memory_budget_settings()?;
+            crate::audio_track_splitter::operation(&x)
+        }
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
@@ -7501,6 +7694,7 @@ pub fn settings_command(args: &[String]) -> R<String> {
         Some("--settings-describe") => {
             picture_settings(&mut settings, None)?;
             sync_encode_device_from_settings(&mut settings);
+            sync_daemon_endpoints_from_settings(&mut settings);
         }
         Some("--settings-get") => {
             if let Some(key) = args.get(1) {
@@ -7508,6 +7702,8 @@ pub fn settings_command(args: &[String]) -> R<String> {
                     picture_settings(&mut settings, Some(key))?;
                 } else if key == "enc.device" {
                     sync_encode_device_from_settings(&mut settings);
+                } else if is_daemon_endpoint_setting(key) {
+                    sync_daemon_endpoints_from_settings(&mut settings);
                 }
             }
         }
@@ -7583,6 +7779,7 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 let defaults = settings.get_text(row.key).map_err(|e| e.to_string())?;
                 validate_operation_defaults(row.key, &defaults)?;
             }
+            validate_dotted_operation_setting(row.key, &row.value)?;
             if row.key == "memory_budget.mode" {
                 crate::overrides::remove_cli_override("memory_budget_mode");
             }
@@ -7618,6 +7815,9 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 if let Some(device) = final_row.value.as_text() {
                     crate::overrides::save_encode_device(device)?;
                 }
+            }
+            if is_daemon_endpoint_setting(final_row.key) {
+                save_daemon_setting_to_config(final_row.key, &final_row.value)?;
             }
             if final_row.key.starts_with("memory_budget.") {
                 sync_memory_budget_settings()?;
