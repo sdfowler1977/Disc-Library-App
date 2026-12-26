@@ -29,12 +29,12 @@ disc-library --hw-verify --soak --soak-quick --soak-iterations 4
 | Flag | What it asks for |
 | --- | --- |
 | `--soak-iterations N` | How many times the scenario runs |
-| `--soak-quick` | Stays on the quick verification path, which opens no hardware encoder |
-| `--soak-source PATH` | The optical drive or media file the movie scenario reads |
+| `--soak-quick[=true\|false]` | Stays on the quick verification path (`true`), which opens no hardware encoder, or runs the full probe (`false`) |
+| `--soak-source PATH` | The optical drive or media file (video or audio) the movie scenario reads |
 | `--soak-destination PATH` | The folder the run writes into |
-| `--soak-seconds N` | How long each capture iteration runs |
+| `--soak-seconds N` | How long each capture iteration runs (at least 1 second) |
 | `--soak-fps N` | The frame rate the capture scenario asks for |
-| `--soak-height N` | The picture height the capture scenario asks for |
+| `--soak-height N` | The picture height the capture or movie scenario asks for (positive even height for capture) |
 | `--soak-report PATH` | Where the JSON report is written |
 
 The report holds the host telemetry once - the operating system, the processor
@@ -43,15 +43,18 @@ resource mode in force, the measured system memory and the resident ceilings -
 and the measurement of every iteration: how long it took, whether the work ran
 on an accelerator that returned an execution receipt or fell back to the CPU,
 the bytes and pictures it produced, the accelerator route the product selected
-with the reason for the fallback, and the scenario's own facts.
+with the reason for the fallback, and the scenario's own facts. Live streaming
+endpoints recorded in capture facts are always redacted so stream keys and
+query tokens never appear in soak reports or responses.
 
-An iteration that fails is recorded with the reason and the run continues, so a
-soak reports the failures it found instead of stopping at the first one. The
-command exits with a failure when any iteration failed.
+An iteration that fails (including failed hardware verification checks or a
+failed live publish in studio mode) is recorded with the reason and the run
+continues, so a soak reports the failures it found instead of stopping at the
+first one. The command exits with a failure when any iteration failed.
 
 ## The headless surface
 
-The served MCP surface carries the same soak as `soak.run`:
+The served MCP and direct JSON-RPC surfaces carry the same soak as `soak.run`:
 
 ```text
 soak.run {"scenario": "verify", "iterations": 16, "quick": true, "report": "report.json"}

@@ -54,6 +54,16 @@ pub struct CaptureSummary {
     pub duration_ms: u64,
     /// What produced the picture and the sound.
     pub backend: String,
+    /// Actual recorded picture width, or 0 when no frames were written.
+    pub output_width: u32,
+    /// Actual recorded picture height, or 0 when no frames were written.
+    pub output_height: u32,
+    /// Whether a hardware encoder or neural accelerator actually executed.
+    pub hardware_accelerated: bool,
+    /// Measured encoder / accelerator receipt.
+    pub encoder_receipt: String,
+    /// Why execution stayed on the CPU when `hardware_accelerated` is false.
+    pub fallback_reason: Option<String>,
 }
 
 /// A running capture, whichever mode it runs.
@@ -116,6 +126,11 @@ impl CaptureHandle {
                     frames: summary.frames,
                     duration_ms: summary.duration_ms,
                     backend: summary.backend,
+                    output_width: summary.output_width,
+                    output_height: summary.output_height,
+                    hardware_accelerated: summary.hardware_accelerated,
+                    encoder_receipt: summary.encoder_receipt,
+                    fallback_reason: summary.fallback_reason,
                 })
             }
             Inner::Studio(handle) => {
@@ -126,6 +141,11 @@ impl CaptureHandle {
                     frames: summary.frames,
                     duration_ms: summary.duration_ms,
                     backend: summary.backend,
+                    output_width: summary.output_width,
+                    output_height: summary.output_height,
+                    hardware_accelerated: summary.hardware_accelerated,
+                    encoder_receipt: summary.encoder_receipt,
+                    fallback_reason: summary.fallback_reason,
                 })
             }
         }

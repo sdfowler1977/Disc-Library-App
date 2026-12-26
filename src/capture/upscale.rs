@@ -23,6 +23,8 @@ pub struct LiveVsrUpscaler {
     model: Option<Arc<SrModel>>,
     session: VsrSession,
     live_vsr_enabled: bool,
+    accelerator_frames: u64,
+    last_accelerator_backend: Option<String>,
 }
 
 impl LiveVsrUpscaler {
@@ -53,6 +55,8 @@ impl LiveVsrUpscaler {
             model: model_arc,
             session,
             live_vsr_enabled,
+            accelerator_frames: 0,
+            last_accelerator_backend: None,
         }
     }
 
@@ -72,6 +76,16 @@ impl LiveVsrUpscaler {
         self.session.effective_architecture()
     }
 
+    /// Truthful label of the hardware accelerator that executed at least one
+    /// live VSR frame, or `None` when every frame ran on the CPU or bypassed VSR.
+    pub(crate) fn executed_accelerator_label(&self) -> Option<String> {
+        if self.accelerator_frames > 0 {
+            self.last_accelerator_backend.clone()
+        } else {
+            None
+        }
+    }
+
     /// Upscale one live captured BGRA frame causally (0-frame lookahead).
     /// Frames already at or above `target_height` pass through untouched.
     pub fn upscale_frame(&mut self, frame: &Frame, target_height: Option<u32>) -> R<Frame> {
@@ -89,6 +103,13 @@ impl LiveVsrUpscaler {
             ow as usize,
             oh as usize,
         )?;
+        if res.device_dispatches > 0 && res.backend_used != ModelBackend::Cpu {
+            self.accelerator_frames = self.accelerator_frames.saturating_add(1);
+            self.last_accelerator_backend = Some(format!(
+                "live VSR {:?} ({} frames)",
+                res.backend_used, self.accelerator_frames
+            ));
+        }
         Frame::from_bgra(ow, oh, frame.pts_ms, rgb24_to_bgra(&res.rgb))
     }
 }

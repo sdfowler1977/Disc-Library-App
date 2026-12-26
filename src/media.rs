@@ -137,6 +137,7 @@ fn geometry(i: &Info, height: u32) -> R<((u32, u32), (u32, u32), (u32, u32))> {
     let oh = (height as f64).min(height as f64 * 16.0 / 9.0 / aspect);
     Ok(((even(oh * aspect), even(oh)), (1, 1), fps))
 }
+#[allow(dead_code)]
 pub fn encode(
     src: &Path,
     out: &Path,
@@ -144,8 +145,20 @@ pub fn encode(
     hw: bool,
     detail: bool,
     quality: crate::quality::Quality,
-    mut progress: impl FnMut(f32) -> R<()>,
+    progress: impl FnMut(f32) -> R<()>,
 ) -> R<String> {
+    encode_with_receipt(src, out, height, hw, detail, quality, progress).map(|(s, _)| s)
+}
+
+pub fn encode_with_receipt(
+    src: &Path,
+    out: &Path,
+    height: u32,
+    hw: bool,
+    detail: bool,
+    quality: crate::quality::Quality,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<(String, crate::quality::ExecutionReceipt)> {
     let _s = Session::new()?;
     let r = C::reader(src)?;
     let i = r.info()?;
@@ -317,14 +330,35 @@ pub fn encode(
         lookahead_frames: negotiated.lookahead_frames,
         adjustments,
     };
-    Ok(format!(
-        "{} × {}   ·   {:.1} s   ·   {} / {}   ·   {} Mbps target",
-        size.0,
-        size.1,
-        result.ticks as f64 / 1e7,
+    let hw_label = format!(
+        "Media Foundation {} {}",
         receipt.codec.label(),
-        receipt.pixel_format.label(),
-        bitrate as f32 / 1000.
+        receipt.pixel_format.label()
+    );
+    let exec_receipt = crate::quality::ExecutionReceipt {
+        used_accelerator: receipt.hardware,
+        engine: if receipt.hardware {
+            format!("HW {hw_label}")
+        } else {
+            format!("SW {hw_label}")
+        },
+        hardware_encoder: receipt.hardware.then_some(hw_label),
+        neural_accelerator: None,
+        fallback_reason: (!receipt.hardware).then(|| {
+            "Media Foundation software encoder carried the disc encode".to_owned()
+        }),
+    };
+    Ok((
+        format!(
+            "{} × {}   ·   {:.1} s   ·   {} / {}   ·   {} Mbps target",
+            size.0,
+            size.1,
+            result.ticks as f64 / 1e7,
+            receipt.codec.label(),
+            receipt.pixel_format.label(),
+            bitrate as f32 / 1000.
+        ),
+        exec_receipt,
     ))
 }
 

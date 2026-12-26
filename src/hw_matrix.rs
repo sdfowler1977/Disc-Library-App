@@ -257,7 +257,7 @@ fn probe_platform_encoders(quick: bool) -> Value {
             1200,
             30,
         ) {
-            json!({"ok": true, "encoder": hw.friendly_name(), "interface": "NVENC"})
+            json!({"ok": true, "hardware": true, "encoder": hw.friendly_name(), "interface": "NVENC"})
         } else if let Ok(hw) = disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder::open_codec(
             disc_os_ffi::media_linux::VideoCodec::H264,
             disc_os_ffi::media_linux::PixelFormat::Nv12,
@@ -267,7 +267,7 @@ fn probe_platform_encoders(quick: bool) -> Value {
             1200,
             30,
         ) {
-            json!({"ok": true, "encoder": hw.friendly_name(), "interface": "VulkanVideo"})
+            json!({"ok": true, "hardware": true, "encoder": hw.friendly_name(), "interface": "VulkanVideo"})
         } else if let Ok(hw) = disc_os_ffi::media_linux::VaapiLiveVideoEncoder::open_codec(
             disc_os_ffi::media_linux::VideoCodec::H264,
             disc_os_ffi::media_linux::PixelFormat::Nv12,
@@ -277,7 +277,7 @@ fn probe_platform_encoders(quick: bool) -> Value {
             1200,
             30,
         ) {
-            json!({"ok": true, "encoder": hw.friendly_name(), "interface": "VA-API"})
+            json!({"ok": true, "hardware": true, "encoder": hw.friendly_name(), "interface": "VA-API"})
         } else {
             json!({"ok": false, "fallback": "pure_rust_cabac"})
         };

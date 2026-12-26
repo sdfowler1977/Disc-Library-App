@@ -1010,6 +1010,12 @@ impl BasicSession {
         self.live_vsr.set_model(model);
     }
 
+    /// Truthful label of the hardware accelerator that executed at least one
+    /// live VSR frame during this Basic session, or `None` when none ran.
+    pub(crate) fn executed_accelerator_label(&self) -> Option<String> {
+        self.live_vsr.executed_accelerator_label()
+    }
+
     /// Apply new settings. Detection parameters (thresholds, crop, overlays,
     /// upscaling) take effect on the next frame; the frame-count thresholds
     /// belong to the controller policy and land on the next recording when
@@ -1379,6 +1385,11 @@ pub struct BasicSummary {
     pub duration_ms: u64,
     pub backend: String,
     pub last_stop_reason: Option<StopReason>,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub hardware_accelerated: bool,
+    pub encoder_receipt: String,
+    pub fallback_reason: Option<String>,
 }
 
 #[cfg(windows)]
@@ -1620,6 +1631,8 @@ pub fn start_basic_capture_with_pause(
         let mut recorder: Option<BasicRecorder> = None;
         let mut last_output: Option<PathBuf> = None;
         let mut last_stop_reason = None;
+        let mut last_output_dims: (u32, u32) = (0, 0);
+        let mut used_mf_writer = false;
         let session_started = Arc::new(Instant::now());
         let frame_interval = Duration::from_nanos(1_000_000_000 / fps as u64);
 
@@ -1785,7 +1798,7 @@ pub fn start_basic_capture_with_pause(
                 );
                 let audio = settings::audio_tracks(&settings, EngineMode::Basic);
                 let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
-                recorder = Some(open_basic_recorder(
+                let opened = open_basic_recorder(
                     &out_dir,
                     session.episode_title(),
                     &video,
@@ -1794,7 +1807,12 @@ pub fn start_basic_capture_with_pause(
                     encoder,
                     &settings.basic.container,
                     &pause_c,
-                )?);
+                )?;
+                last_output_dims = (opened.width as u32, opened.height as u32);
+                if matches!(opened.writer, BasicWriterBackend::Mf(_)) {
+                    used_mf_writer = true;
+                }
+                recorder = Some(opened);
             }
 
             let (paused, resume_key, recorded_hns) = {
@@ -1860,13 +1878,41 @@ pub fn start_basic_capture_with_pause(
             .lock()
             .map(|controller| controller.recorded_duration().as_millis() as u64)
             .unwrap_or_else(|_| session_started.elapsed().as_millis() as u64);
+        let recorded_frames = frames_c.load(Ordering::Relaxed);
+        let vsr_accel = session.executed_accelerator_label();
+        let mf_has_hw_encoder = used_mf_writer
+            && encoder != EncoderPreference::Software
+            && recorded_frames > 0
+            && disc_os_ffi::media_mf::encoder_families()
+                .iter()
+                .any(|f| f.hardware && f.codec == disc_os_ffi::media_mf::VideoCodec::H264);
+        let hardware_accelerated = mf_has_hw_encoder || vsr_accel.is_some();
+        let base_encoder_receipt = if mf_has_hw_encoder {
+            "Media Foundation hardware H.264/AAC".to_owned()
+        } else if used_mf_writer {
+            "Media Foundation software H.264/AAC".to_owned()
+        } else {
+            format!("Pure-Rust container encoder ({})", settings.basic.container)
+        };
+        let encoder_receipt = match &vsr_accel {
+            Some(vsr) => format!("{vsr} + {base_encoder_receipt}"),
+            None => base_encoder_receipt.clone(),
+        };
+        let fallback_reason = (!hardware_accelerated).then(|| {
+            format!("Basic capture ran on the CPU ({base_encoder_receipt})")
+        });
         Ok(BasicSummary {
             output: last_output.unwrap_or_else(|| out_dir.clone()),
-            frames: frames_c.load(Ordering::Relaxed),
+            frames: recorded_frames,
             duration_ms,
             backend: "Monitor region capture (GDI) + WASAPI loopback + Media Foundation H.264/AAC"
                 .into(),
             last_stop_reason,
+            output_width: last_output_dims.0,
+            output_height: last_output_dims.1,
+            hardware_accelerated,
+            encoder_receipt,
+            fallback_reason,
         })
     });
 
@@ -2224,6 +2270,7 @@ pub fn start_basic_capture_with_pause(
         let mut sink_opt: Option<ActiveBasicSink> = None;
         let mut last_output: Option<PathBuf> = None;
         let mut last_stop_reason = None;
+        let mut last_output_dims: (u32, u32) = (0, 0);
         let mut recorded_frames = 0u64;
 
         while !stop_c.load(Ordering::Relaxed) {
@@ -2299,6 +2346,7 @@ pub fn start_basic_capture_with_pause(
                 )?;
                 live_chapter_markers::attach_pause_controller(&markers, &pause_c);
                 created.attach_markers(markers)?;
+                last_output_dims = (w as u32, h as u32);
                 sink_opt = Some(ActiveBasicSink {
                     sink: created,
                     path: out_path,
@@ -2374,12 +2422,26 @@ pub fn start_basic_capture_with_pause(
             .lock()
             .map(|controller| controller.recorded_duration().as_millis() as u64)
             .unwrap_or_else(|_| started.elapsed().as_millis() as u64);
+        let vsr_accel = session.executed_accelerator_label();
+        let hardware_accelerated = vsr_accel.is_some();
+        let encoder_receipt = match &vsr_accel {
+            Some(vsr) => format!("{vsr} + {backend_label}"),
+            None => backend_label.clone(),
+        };
+        let fallback_reason = (!hardware_accelerated).then(|| {
+            format!("Basic capture ran on the CPU ({backend_label})")
+        });
         Ok(BasicSummary {
             output: last_output.unwrap_or(out_dir),
             frames: recorded_frames,
             duration_ms,
             backend: backend_label,
             last_stop_reason,
+            output_width: last_output_dims.0,
+            output_height: last_output_dims.1,
+            hardware_accelerated,
+            encoder_receipt,
+            fallback_reason,
         })
     });
 

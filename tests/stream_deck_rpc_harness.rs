@@ -354,6 +354,7 @@ fn stream_deck_rpc_harness() {
         "accelerator.probe",
         "accelerator.select",
         "accelerator.bench",
+        "soak.run",
         "denoise_grain.process",
         "get_capabilities",
         "begin_upload",

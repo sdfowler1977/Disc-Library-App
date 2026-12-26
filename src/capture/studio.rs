@@ -271,6 +271,12 @@ impl StudioSession {
         Self::load_with_scenes(settings, scenes)
     }
 
+    /// Truthful label of the hardware accelerator that executed at least one
+    /// live VSR frame during this Studio session, or `None` when none ran.
+    pub(crate) fn executed_accelerator_label(&self) -> Option<String> {
+        self.live_vsr.executed_accelerator_label()
+    }
+
     /// Trigger a live program transition from `from_scene` into the newly active scene.
     pub fn begin_transition(
         &mut self,

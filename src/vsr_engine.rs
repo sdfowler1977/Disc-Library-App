@@ -863,6 +863,8 @@ pub struct VsrFrameResult {
     pub recurrent_diag: Option<RecurrentDiagnostics>,
     pub kv_cache_frames: usize,
     pub budget_adapted: bool,
+    pub device_dispatches: usize,
+    pub backend_used: ModelBackend,
 }
 
 // ---------------------------------------------------------------------------
@@ -889,6 +891,8 @@ pub struct VsrSession {
     /// Rolling EMA frame time (ms) for real-time OBS capture budget protection.
     ema_frame_ms: f32,
     frames_processed: u64,
+    last_device_dispatches: usize,
+    last_backend_used: ModelBackend,
 }
 
 impl VsrSession {
@@ -943,6 +947,8 @@ impl VsrSession {
             kv_cache,
             ema_frame_ms: 0.0,
             frames_processed: 0,
+            last_device_dispatches: 0,
+            last_backend_used: ModelBackend::Cpu,
         }
     }
 
@@ -1147,6 +1153,8 @@ impl VsrSession {
         };
 
         let arch = self.effective_arch;
+        self.last_device_dispatches = 0;
+        self.last_backend_used = ModelBackend::Cpu;
         let (mut out_rgb, rec_diag) = match arch {
             VsrArchitecture::SrvggCompact => {
                 let hr = self.upscale_base(eff_rgb, sw, eff_sh, ow, eff_oh)?;
@@ -1211,13 +1219,15 @@ impl VsrSession {
             recurrent_diag: rec_diag,
             kv_cache_frames: self.kv_cache.len(),
             budget_adapted,
+            device_dispatches: self.last_device_dispatches,
+            backend_used: self.last_backend_used,
         })
     }
 
     /// Run the base neural upscaler (`SrModel` on NPU/GPU/CPU) or parallel
     /// bicubic + edge-directed resize when no `.safetensors` base model is loaded.
     fn upscale_base(
-        &self,
+        &mut self,
         rgb: &[u8],
         sw: usize,
         sh: usize,
@@ -1226,7 +1236,7 @@ impl VsrSession {
     ) -> R<Vec<u8>> {
         if let Some(ref model) = self.sr_model {
             if self.backend != ModelBackend::Cpu {
-                if let Ok((out, _)) = model.upscale_rgb24_on_backend(
+                if let Ok((out, receipt)) = model.upscale_rgb24_on_backend(
                     rgb,
                     sw,
                     sh,
@@ -1235,11 +1245,21 @@ impl VsrSession {
                     self.backend,
                     self.device_id.as_deref(),
                 ) {
+                    self.last_device_dispatches = receipt.device_dispatches;
+                    self.last_backend_used = if receipt.device_dispatches > 0 {
+                        receipt.backend
+                    } else {
+                        ModelBackend::Cpu
+                    };
                     return Ok(out);
                 }
             }
+            self.last_device_dispatches = 0;
+            self.last_backend_used = ModelBackend::Cpu;
             return model.upscale_rgb24(rgb, sw, sh, ow, oh);
         }
+        self.last_device_dispatches = 0;
+        self.last_backend_used = ModelBackend::Cpu;
         Ok(temporal_vsr::resize_rgb24_bicubic(rgb, sw, sh, ow, oh))
     }
 

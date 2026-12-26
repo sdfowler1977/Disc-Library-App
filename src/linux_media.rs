@@ -104,7 +104,21 @@ pub fn target(info: &Info, height: u32) -> R<(u32, u32)> {
 /// The pictures are decoded, cleaned up and encoded to H.264 in process and
 /// the audio is carried through unchanged. The finished file is read back
 /// and checked before it is accepted.
+#[allow(dead_code)]
 pub fn encode(
+    source: &Path,
+    output: &Path,
+    height: u32,
+    hardware: bool,
+    detail: bool,
+    quality: Quality,
+    progress: impl FnMut(f32) -> R<()>,
+) -> R<String> {
+    encode_with_receipt(source, output, height, hardware, detail, quality, progress)
+        .map(|(summary, _)| summary)
+}
+
+pub fn encode_with_receipt(
     source: &Path,
     output: &Path,
     height: u32,
@@ -112,11 +126,11 @@ pub fn encode(
     detail: bool,
     quality: Quality,
     mut progress: impl FnMut(f32) -> R<()>,
-) -> R<String> {
+) -> R<(String, crate::quality::ExecutionReceipt)> {
     let info = probe(source)?;
     let (_, h) = target(&info, height)?;
     let bitrate = quality.kbps(h, false);
-    let summary = crate::quality::encode(
+    let (summary, exec_receipt) = crate::quality::encode_with_receipt(
         source,
         output,
         &info,
@@ -129,7 +143,7 @@ pub fn encode(
     // used, so the record of the job never claims a picture was made in a
     // way it was not.
     let receipt = receipt(bitrate, RateControlMode::VariableBitrate);
-    Ok(format!("{summary}  ·  {}", receipt.summary()))
+    Ok((format!("{summary}  ·  {}", receipt.summary()), exec_receipt))
 }
 
 /// Show the first pictures of a source.

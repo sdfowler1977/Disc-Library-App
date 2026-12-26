@@ -211,6 +211,16 @@ pub struct BatchConvertReport {
     pub errors: Vec<String>,
 }
 
+/// Returns true if a file extension is recognized as an audio-only input.
+pub fn is_audio_only_input(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(ext.as_str(), "wav" | "flac" | "m4a" | "ac3")
+}
+
 /// Returns true if a file extension is recognized as a convertible video or audio input.
 pub fn is_convertible_input(path: &Path) -> bool {
     let ext = path
@@ -319,8 +329,17 @@ pub fn convert_batch(
 /// `.wav`, `.flac`, `.m4a`, or `.ac3` completely in-process in pure Rust.
 pub fn convert_file(
     req: &ConvertRequest,
-    mut progress: impl FnMut(f32) -> R<()>,
+    progress: impl FnMut(f32) -> R<()>,
 ) -> R<String> {
+    convert_file_with_receipt(req, progress).map(|(desc, _)| desc)
+}
+
+/// Converts any supported local media file completely in-process and returns
+/// both the description and a measured execution receipt.
+pub fn convert_file_with_receipt(
+    req: &ConvertRequest,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<(String, crate::quality::ExecutionReceipt)> {
     if !req.source.is_file() {
         return Err(format!("Source file does not exist: {}", req.source.display()));
     }
@@ -331,10 +350,34 @@ pub fn convert_file(
     }
     let fmt = TargetFormat::from_path(&req.output)?;
     if fmt == TargetFormat::Srt {
-        return extract_subtitles_srt(&req.source, &req.output, req.audio_track, progress);
+        let desc = extract_subtitles_srt(&req.source, &req.output, req.audio_track, progress)?;
+        return Ok((
+            desc,
+            crate::quality::ExecutionReceipt {
+                used_accelerator: false,
+                engine: "pure-rust CPU subtitles".to_owned(),
+                hardware_encoder: None,
+                neural_accelerator: None,
+                fallback_reason: Some(
+                    "Subtitle extraction ran on the CPU without accelerator offload".to_owned(),
+                ),
+            },
+        ));
     }
     if fmt.is_audio_only() {
-        return convert_audio_only(req, fmt, progress);
+        let desc = convert_audio_only(req, fmt, progress)?;
+        return Ok((
+            desc,
+            crate::quality::ExecutionReceipt {
+                used_accelerator: false,
+                engine: "pure-rust CPU audio".to_owned(),
+                hardware_encoder: None,
+                neural_accelerator: None,
+                fallback_reason: Some(
+                    "Pure-Rust CPU audio conversion ran without accelerator offload".to_owned(),
+                ),
+            },
+        ));
     }
 
     let info = source::probe(&req.source)?;
@@ -384,14 +427,26 @@ pub fn convert_file(
             progress: &mut progress,
         };
         if let Ok(desc) = media_pipeline::remux(&mut remux_req) {
-            return Ok(desc);
+            return Ok((
+                desc,
+                crate::quality::ExecutionReceipt {
+                    used_accelerator: false,
+                    engine: "pure-rust CPU remux".to_owned(),
+                    hardware_encoder: None,
+                    neural_accelerator: None,
+                    fallback_reason: Some(
+                        "Lossless container remux ran on the CPU without re-encoding or accelerator offload"
+                            .to_owned(),
+                    ),
+                },
+            ));
         }
         if req.lossless {
             return Err("Lossless remux is not compatible between these codecs and container; rerun without --lossless to transcode".into());
         }
     }
 
-    // 2. Full AI-enhanced transcode / upscale via quality::encode_with_upscale_mode
+    // 2. Full AI-enhanced transcode / upscale via quality::encode_with_upscale_mode_receipt
     //    (ParallelNeuralPool + never-downgrade resolution floor + 8K bitrate tier).
     let out_is_mkv = fmt == TargetFormat::Mkv;
     let stage_mp4 = if out_is_mkv {
@@ -407,9 +462,9 @@ pub fn convert_file(
         video: info.video,
         audio: info.audio,
     };
-    let transcode_res = (|| -> R<String> {
+    let transcode_res = (|| -> R<(String, crate::quality::ExecutionReceipt)> {
         let mut p1 = |f: f32| progress(if out_is_mkv { f * 0.9 } else { f });
-        let desc = crate::quality::encode_with_upscale_mode(
+        let (desc, receipt) = crate::quality::encode_with_upscale_mode_receipt(
             &req.source,
             &stage_mp4,
             &media_info,
@@ -433,9 +488,9 @@ pub fn convert_file(
                 &profile::Colour::default(),
                 |f| progress(0.9 + f * 0.1),
             )?;
-            Ok(format!("{desc}  ·  MKV ({frames} frames)"))
+            Ok((format!("{desc}  ·  MKV ({frames} frames)"), receipt))
         } else {
-            Ok(desc)
+            Ok((desc, receipt))
         }
     })();
     if out_is_mkv {

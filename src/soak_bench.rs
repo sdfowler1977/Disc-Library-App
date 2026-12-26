@@ -228,12 +228,25 @@ impl IterationTelemetry {
 
     /// Read the accelerator route the product selected for this iteration.
     fn read_accelerator_route(&mut self) {
-        let status = crate::accelerator::status();
+        let status = if disc_os_ffi::compute::cached_probe().is_some() {
+            crate::accelerator::status()
+        } else {
+            crate::accelerator::probe()
+        };
         self.accelerator_requested = status["requested"].as_str().unwrap_or("auto").to_owned();
-        self.accelerator_selected = status["selected"].as_str().unwrap_or("unknown").to_owned();
+        if self.accelerator_selected.is_empty() {
+            self.accelerator_selected = status["selected"].as_str().unwrap_or("cpu").to_owned();
+        }
         if self.path == ExecutionPath::CpuFallback && self.fallback_reason.is_none() {
-            if let Some(reason) = status["fallback_reason"].as_str() {
+            if let Some(reason) = status["fallback_reason"]
+                .as_str()
+                .filter(|r| !r.is_empty() && !r.contains("Accelerator probe pending"))
+            {
                 self.fallback_reason = Some(reason.to_owned());
+            } else {
+                self.fallback_reason = Some(
+                    "The iteration ran on the CPU baseline without accelerator offload".to_owned(),
+                );
             }
         }
     }
@@ -299,18 +312,84 @@ pub fn run(options: &SoakOptions) -> R<SoakReport> {
     if options.iterations == 0 {
         return Err("The soak needs at least one iteration".into());
     }
+    if options.scenario == SoakScenario::Capture && options.seconds == 0 {
+        return Err("The capture soak duration must be at least 1 second".into());
+    }
+    // Apply saved R16 resource mode settings (`studio.json`) and
+    // `DISC_LIBRARY_MEMORY_BUDGET_*` environment variables before snapshotting
+    // host telemetry so CLI and MCP runs enforce and report identical budgets.
+    crate::engine_cli::sync_memory_budget_settings()?;
+    // Populate compute discovery once before host telemetry and iterations so
+    // fresh CLI runs never report a stale "Accelerator probe pending" route.
+    let _ = crate::accelerator::probe();
+
+    // Validate static invocation preconditions upfront so misconfigured runs
+    // fail fast while mid-soak runtime errors are recorded per iteration.
+    match options.scenario {
+        SoakScenario::Verify => {}
+        SoakScenario::Movie => {
+            let source = options
+                .source
+                .as_ref()
+                .ok_or("The movie soak needs a source to process")?;
+            if !source.exists() {
+                return Err(format!(
+                    "The movie soak source does not exist: {}",
+                    source.display()
+                ));
+            }
+            if source.is_file() && !crate::file_convert::is_convertible_input(source) {
+                return Err(format!(
+                    "The movie soak source is not a media file the product converts: {}",
+                    source.display()
+                ));
+            }
+            let destination = movie_destination(options);
+            std::fs::create_dir_all(&destination).map_err(|e| {
+                format!(
+                    "The soak could not create the output folder {}: {e}",
+                    destination.display()
+                )
+            })?;
+        }
+        SoakScenario::Capture => {
+            let _ = capture_settings(options)?;
+            let destination = capture_destination(options);
+            std::fs::create_dir_all(&destination).map_err(|e| {
+                format!(
+                    "The soak could not create the capture folder {}: {e}",
+                    destination.display()
+                )
+            })?;
+        }
+    }
+
     let host = host_telemetry();
     let mut iterations = Vec::with_capacity(options.iterations);
     for index in 0..options.iterations {
         let mut iteration = match options.scenario {
             SoakScenario::Verify => verify_iteration(options, index),
-            SoakScenario::Movie => movie_iteration(options, index)?,
-            SoakScenario::Capture => capture_iteration(options, index)?,
+            SoakScenario::Movie => movie_iteration(options, index),
+            SoakScenario::Capture => capture_iteration(options, index),
         };
         iteration.read_memory();
         iterations.push(iteration);
     }
     Ok(summarize(options.scenario, host, iterations))
+}
+
+fn movie_destination(options: &SoakOptions) -> PathBuf {
+    options
+        .destination
+        .clone()
+        .unwrap_or_else(|| crate::queue::home().join("soak"))
+}
+
+fn capture_destination(options: &SoakOptions) -> PathBuf {
+    options
+        .destination
+        .clone()
+        .unwrap_or_else(|| crate::queue::home().join("soak").join("capture"))
 }
 
 fn summarize(
@@ -356,78 +435,184 @@ fn verify_iteration(options: &SoakOptions, index: usize) -> IterationTelemetry {
     match crate::hw_matrix::run_hw_verify(options.quick) {
         Ok(report) => {
             iteration.elapsed_ms = started.elapsed().as_millis() as u64;
-            iteration.fact("verified", report["verified"].clone());
-            iteration.fact("checks_passed", report["checks_passed"].clone());
-            iteration.fact("checks_total", report["checks_total"].clone());
-            iteration.fact("checks", report["checks"].clone());
-            iteration.fact("accelerator_devices", report["compute"]["devices"].clone());
-            iteration.fact("has_npu", report["compute"]["has_npu"].clone());
-            iteration.fact(
-                "live_capture_architecture",
-                report["vsr"]["resolved_live_capture_architecture"].clone(),
-            );
-            iteration.fact(
-                "measured_fps",
-                report["vsr"]["smoke_benchmark"]["measured_fps"].clone(),
-            );
-            let probe = report["encoders"]["hardware"]["live_hw_encoder_probe"].clone();
-            iteration.fact("hardware_encoder_probe", probe.clone());
-            if probe["ok"].as_bool().unwrap_or(false) {
-                iteration.path = ExecutionPath::Accelerator;
-                iteration.fact("hardware_encoder", probe["encoder"].clone());
-            } else {
-                iteration.path = ExecutionPath::CpuFallback;
-                iteration.fallback_reason = Some(if probe["skipped"].as_bool().unwrap_or(false) {
-                    "The live hardware encoder probe was skipped in the quick run".to_owned()
-                } else {
-                    probe["fallback"]
-                        .as_str()
-                        .unwrap_or("The software encoder carried the work")
-                        .to_owned()
-                });
-            }
+            apply_verify_report(&mut iteration, &report);
             iteration.read_accelerator_route();
         }
         Err(reason) => {
             iteration.elapsed_ms = started.elapsed().as_millis() as u64;
             iteration.failure = Some(reason);
+            iteration.read_accelerator_route();
         }
     }
     iteration
 }
 
-/// Repeat the product's full-movie processing path over a source.
-fn movie_iteration(options: &SoakOptions, index: usize) -> R<IterationTelemetry> {
-    let source = options
-        .source
-        .clone()
-        .ok_or("The movie soak needs a source to process")?;
-    if !source.exists() {
-        return Err(format!(
-            "The movie soak source does not exist: {}",
-            source.display()
-        ));
+/// Apply a hardware verification report to an iteration telemetry record,
+/// enforcing truthful hardware vs software encoder classification and
+/// non-zero failure reporting whenever `verified` is not `true`.
+fn apply_verify_report(iteration: &mut IterationTelemetry, report: &Value) {
+    iteration.fact("verified", report["verified"].clone());
+    iteration.fact("checks_passed", report["checks_passed"].clone());
+    iteration.fact("checks_total", report["checks_total"].clone());
+    iteration.fact("checks", report["checks"].clone());
+    iteration.fact("accelerator_devices", report["compute"]["devices"].clone());
+    iteration.fact("has_npu", report["compute"]["has_npu"].clone());
+    iteration.fact(
+        "live_capture_architecture",
+        report["vsr"]["resolved_live_capture_architecture"].clone(),
+    );
+    iteration.fact(
+        "measured_fps",
+        report["vsr"]["smoke_benchmark"]["measured_fps"].clone(),
+    );
+    let probe = report["encoders"]["hardware"]["live_hw_encoder_probe"].clone();
+    iteration.fact("hardware_encoder_probe", probe.clone());
+
+    let probe_ok = probe["ok"].as_bool() == Some(true);
+    let probe_hardware = probe["hardware"].as_bool();
+    if probe_ok && probe_hardware != Some(false) {
+        let encoder_name = probe["encoder"]
+            .as_str()
+            .unwrap_or("hardware encoder")
+            .to_owned();
+        let interface = probe["interface"]
+            .as_str()
+            .or_else(|| report["encoders"]["hardware"]["platform"].as_str())
+            .unwrap_or("hardware")
+            .to_owned();
+        iteration.path = ExecutionPath::Accelerator;
+        iteration.accelerator_selected = format!("{interface}:{encoder_name}");
+        iteration.fallback_reason = None;
+        iteration.fact("hardware_encoder", json!(encoder_name));
+        iteration.fact(
+            "execution_receipt",
+            json!({
+                "used_accelerator": true,
+                "engine": encoder_name,
+                "interface": interface,
+                "hardware": true,
+            }),
+        );
+    } else {
+        iteration.path = ExecutionPath::CpuFallback;
+        let reason = if probe["skipped"].as_bool().unwrap_or(false) {
+            "The live hardware encoder probe was skipped in the quick run".to_owned()
+        } else if probe_ok && probe_hardware == Some(false) {
+            let encoder_name = probe["encoder"].as_str().unwrap_or("software MFT");
+            iteration.fact("software_encoder", json!(encoder_name));
+            format!(
+                "Platform opened a software encoder ({encoder_name}); no hardware encoder executed"
+            )
+        } else {
+            probe["fallback"]
+                .as_str()
+                .unwrap_or("The software encoder carried the work")
+                .to_owned()
+        };
+        iteration.fallback_reason = Some(reason.clone());
+        iteration.fact(
+            "execution_receipt",
+            json!({
+                "used_accelerator": false,
+                "engine": "cpu",
+                "hardware": false,
+                "fallback_reason": reason,
+            }),
+        );
     }
-    let destination = options
-        .destination
-        .clone()
-        .unwrap_or_else(|| crate::queue::home().join("soak"));
-    std::fs::create_dir_all(&destination).map_err(|e| {
-        format!(
-            "The soak could not create the output folder {}: {e}",
-            destination.display()
-        )
-    })?;
+
+    if report["verified"].as_bool() != Some(true) {
+        let mut failed_checks: Vec<String> = report["checks"]
+            .as_object()
+            .map(|checks| {
+                checks
+                    .iter()
+                    .filter(|(_, passed)| passed.as_bool() != Some(true))
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        failed_checks.sort();
+        iteration.failure = Some(if failed_checks.is_empty() {
+            "Hardware verification checks failed (verified=false)".to_owned()
+        } else {
+            format!(
+                "Hardware verification failed checks: {}",
+                failed_checks.join(", ")
+            )
+        });
+    }
+}
+
+/// Apply a measured execution receipt from the product's conversion, disc, or
+/// capture paths onto an iteration telemetry record.
+fn apply_execution_receipt(
+    iteration: &mut IterationTelemetry,
+    receipt: &crate::quality::ExecutionReceipt,
+) {
+    if receipt.used_accelerator {
+        iteration.path = ExecutionPath::Accelerator;
+        iteration.accelerator_selected = receipt
+            .neural_accelerator
+            .clone()
+            .or_else(|| receipt.hardware_encoder.clone())
+            .unwrap_or_else(|| receipt.engine.clone());
+        iteration.fallback_reason = None;
+    } else {
+        iteration.path = ExecutionPath::CpuFallback;
+        iteration.fallback_reason = receipt
+            .fallback_reason
+            .clone()
+            .or_else(|| Some(format!("Executed on CPU ({})", receipt.engine)));
+    }
+    iteration.fact(
+        "execution_receipt",
+        json!({
+            "used_accelerator": receipt.used_accelerator,
+            "engine": receipt.engine,
+            "hardware_encoder": receipt.hardware_encoder,
+            "neural_accelerator": receipt.neural_accelerator,
+            "fallback_reason": receipt.fallback_reason,
+        }),
+    );
+}
+
+/// Repeat the product's full-movie processing path over a source.
+fn movie_iteration(options: &SoakOptions, index: usize) -> IterationTelemetry {
     let started = Instant::now();
     let mut iteration = IterationTelemetry::new(index + 1);
-    if source.is_dir() {
-        disc_iteration(options, &source, &destination, &mut iteration)?;
-    } else {
-        file_iteration(options, &source, &destination, index, &mut iteration)?;
+    let outcome = (|| -> R<()> {
+        let source = options
+            .source
+            .as_ref()
+            .ok_or("The movie soak needs a source to process")?;
+        if !source.exists() {
+            return Err(format!(
+                "The movie soak source does not exist: {}",
+                source.display()
+            ));
+        }
+        let destination = movie_destination(options);
+        std::fs::create_dir_all(&destination).map_err(|e| {
+            format!(
+                "The soak could not create the output folder {}: {e}",
+                destination.display()
+            )
+        })?;
+        if source.is_dir() {
+            disc_iteration(options, source, &destination, &mut iteration)
+        } else {
+            file_iteration(options, source, &destination, index, &mut iteration)
+        }
+    })();
+    if let Err(reason) = outcome {
+        if iteration.failure.is_none() {
+            iteration.failure = Some(reason);
+        }
     }
     iteration.elapsed_ms = started.elapsed().as_millis() as u64;
     iteration.read_accelerator_route();
-    Ok(iteration)
+    iteration
 }
 
 /// Process an optical disc with the product's own disc job.
@@ -470,7 +655,22 @@ fn disc_iteration(
     iteration.fact("title", update.label.clone().into());
     if update.phase == "Saved" {
         iteration.bytes_written = file_size(&update.saved);
+        iteration.frames = count_output_video_frames(&update.saved);
         iteration.fact("output", update.saved.display().to_string().into());
+        if let Some(receipt) = update.execution_receipt.as_ref() {
+            apply_execution_receipt(iteration, receipt);
+        } else {
+            let fallback_receipt = crate::quality::ExecutionReceipt {
+                used_accelerator: false,
+                engine: "cpu".to_owned(),
+                hardware_encoder: None,
+                neural_accelerator: None,
+                fallback_reason: Some(
+                    "Disc job completed without an accelerator execution receipt".to_owned(),
+                ),
+            };
+            apply_execution_receipt(iteration, &fallback_receipt);
+        }
     } else {
         iteration.failure = Some(format!(
             "The disc job ended in {}: {}",
@@ -499,65 +699,194 @@ fn file_iteration(
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let target = destination.join(format!("{stem}-soak-{}.mp4", index + 1));
+    let is_audio = crate::file_convert::is_audio_only_input(source);
+    let target_ext = if is_audio {
+        source
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .filter(|e| matches!(e.as_str(), "wav" | "flac" | "m4a" | "ac3"))
+            .unwrap_or_else(|| "flac".to_owned())
+    } else {
+        "mp4".to_owned()
+    };
+    let target = destination.join(format!("{stem}-soak-{}.{target_ext}", index + 1));
     let mut request = crate::file_convert::ConvertRequest::new(source.to_path_buf(), target.clone());
     request.quality = crate::restoration::Quality::parse("high", "balanced")?;
     request.height = options.height.unwrap_or(0);
     let mut last_stage = String::new();
-    let outcome = crate::file_convert::convert_file(&request, |pct| {
+    let outcome = crate::file_convert::convert_file_with_receipt(&request, |pct| {
         last_stage = format!("{pct:.0}%");
         Ok(())
     });
     match outcome {
-        Ok(message) => {
+        Ok((message, receipt)) => {
             iteration.bytes_written = file_size(&target);
+            iteration.frames = if is_audio {
+                0
+            } else {
+                count_output_video_frames(&target)
+            };
             iteration.fact("output", target.display().to_string().into());
+            iteration.fact("output_kind", json!(if is_audio { "audio" } else { "video" }));
             iteration.fact("stage", last_stage.into());
             iteration.fact("message", message.into());
+            apply_execution_receipt(iteration, &receipt);
         }
         Err(reason) => iteration.failure = Some(reason),
     }
     Ok(())
 }
 
+/// Count the encoded video pictures in an output file produced by the soak.
+fn count_output_video_frames(path: &Path) -> u64 {
+    if !path.is_file() {
+        return 0;
+    }
+    if let Ok(tracks) = crate::media_pipeline::mp4::read_tracks(path) {
+        if let Some(video) = tracks.iter().find(|t| t.is_video()) {
+            return video.sizes.len() as u64;
+        }
+    }
+    if let Ok(info) = crate::media_pipeline::source::probe(path) {
+        if info.video != 0 && info.ticks > 0 && info.fps.0 > 0 && info.fps.1 > 0 {
+            let estimated = (u128::from(info.ticks) * u128::from(info.fps.0))
+                / (10_000_000u128 * u128::from(info.fps.1));
+            return estimated.max(1) as u64;
+        }
+    }
+    0
+}
+
+struct ResolvedCaptureConfig {
+    settings: crate::screen_capture::config::EngineSettings,
+    raw_endpoints: Vec<String>,
+    redacted_endpoints: Vec<String>,
+}
+
+fn resolve_capture_route(raw_endpoints: &[String]) -> crate::screen_capture::engine::EngineMode {
+    if raw_endpoints.is_empty() {
+        crate::screen_capture::engine::EngineMode::Basic
+    } else {
+        crate::screen_capture::engine::EngineMode::Studio
+    }
+}
+
+fn redact_stream_field(raw: &str) -> String {
+    let parts = crate::screen_capture::studio::recorder::collect_stream_endpoints(raw, "");
+    if parts.is_empty() {
+        String::new()
+    } else {
+        parts
+            .iter()
+            .map(|url| crate::screen_capture::studio::recorder::redact_stream_url(url))
+            .collect::<Vec<String>>()
+            .join("; ")
+    }
+}
+
+/// Remove raw streaming URLs, RTMP/RTMPS stream keys, and query secrets from
+/// diagnostic text so credentials never leak into soak reports or responses.
+fn sanitize_stream_secrets(text: &str, raw_endpoints: &[String]) -> String {
+    let mut cleaned = text.to_owned();
+    for raw in raw_endpoints {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let redacted = crate::screen_capture::studio::recorder::redact_stream_url(trimmed);
+        cleaned = cleaned.replace(trimmed, &redacted);
+        if let Some((_, query)) = trimmed.split_once('?') {
+            if !query.is_empty() {
+                cleaned = cleaned.replace(query, "***");
+            }
+        }
+        let without_query = trimmed.split('?').next().unwrap_or(trimmed);
+        if let Some(after_scheme) = without_query.split_once("://").map(|(_, rest)| rest) {
+            let segments: Vec<&str> = after_scheme.split('/').collect();
+            // RTMP/RTMPS endpoints carry `host/app/stream_key` (3+ segments).
+            if segments.len() >= 3 {
+                let tail = segments[2..].join("/");
+                if !tail.is_empty() {
+                    cleaned = cleaned.replace(&tail, "***");
+                }
+            }
+        }
+    }
+    cleaned
+}
+
 /// Repeat the product's live capture and publish path.
-fn capture_iteration(options: &SoakOptions, index: usize) -> R<IterationTelemetry> {
+fn capture_iteration(options: &SoakOptions, index: usize) -> IterationTelemetry {
     let started = Instant::now();
     let mut iteration = IterationTelemetry::new(index + 1);
-    let settings = match capture_settings(options) {
-        Ok(settings) => settings,
+    let resolved = match capture_settings(options) {
+        Ok(resolved) => resolved,
         Err(reason) => {
             iteration.elapsed_ms = started.elapsed().as_millis() as u64;
             iteration.failure = Some(reason);
-            return Ok(iteration);
+            iteration.read_accelerator_route();
+            return iteration;
         }
     };
-    let destination = options.destination.clone().unwrap_or_else(|| {
-        crate::queue::home().join("soak").join("capture")
-    });
-    std::fs::create_dir_all(&destination).map_err(|e| {
-        format!(
+    let destination = capture_destination(options);
+    if let Err(e) = std::fs::create_dir_all(&destination) {
+        iteration.elapsed_ms = started.elapsed().as_millis() as u64;
+        iteration.failure = Some(format!(
             "The soak could not create the capture folder {}: {e}",
             destination.display()
-        )
-    })?;
-    let endpoint = settings.studio.stream_endpoint.clone();
-    iteration.fact("stream_endpoint", endpoint.clone().into());
-    iteration.fact("frames_per_second", settings.studio.fps.into());
-    iteration.fact("output_height", settings.studio.output_height.into());
-    if endpoint.trim().is_empty() {
-        basic_capture(&settings, &destination, index, options.seconds, &mut iteration);
-    } else {
-        studio_capture(&settings, &destination, index, options.seconds, &mut iteration);
+        ));
+        iteration.read_accelerator_route();
+        return iteration;
+    }
+
+    let mode = resolve_capture_route(&resolved.raw_endpoints);
+    let primary_redacted = resolved
+        .redacted_endpoints
+        .first()
+        .cloned()
+        .unwrap_or_default();
+    iteration.fact("capture_mode", json!(mode.label()));
+    iteration.fact("stream_endpoint", json!(primary_redacted));
+    iteration.fact("stream_endpoints", json!(resolved.redacted_endpoints));
+    match mode {
+        crate::screen_capture::engine::EngineMode::Basic => {
+            iteration.fact("frames_per_second", resolved.settings.basic.fps.into());
+            if let Some(height) = options.height {
+                iteration.fact("requested_height", height.into());
+            }
+            basic_capture(
+                &resolved.settings,
+                &destination,
+                index,
+                options.seconds,
+                &mut iteration,
+            );
+        }
+        crate::screen_capture::engine::EngineMode::Studio => {
+            iteration.fact("frames_per_second", resolved.settings.studio.fps.into());
+            iteration.fact(
+                "requested_height",
+                resolved.settings.studio.output_height.into(),
+            );
+            studio_capture(
+                &resolved.settings,
+                &resolved.raw_endpoints,
+                &destination,
+                index,
+                options.seconds,
+                &mut iteration,
+            );
+        }
     }
     iteration.elapsed_ms = started.elapsed().as_millis() as u64;
     iteration.read_accelerator_route();
-    Ok(iteration)
+    iteration
 }
 
 /// The capture settings the product resolves for the run, with the soak's own
 /// frame rate and picture height applied when the operator asked for them.
-fn capture_settings(options: &SoakOptions) -> R<crate::screen_capture::config::EngineSettings> {
+fn capture_settings(options: &SoakOptions) -> R<ResolvedCaptureConfig> {
     let mut settings = crate::screen_capture::config::EngineSettings::load();
     let config = crate::queue::Config::load();
     let runtime_reg = crate::engine_cli::runtime_settings()?;
@@ -569,10 +898,32 @@ fn capture_settings(options: &SoakOptions) -> R<crate::screen_capture::config::E
         settings.studio.fps = fps;
     }
     if let Some(height) = options.height {
+        if height == 0 || height % 2 != 0 {
+            return Err(format!(
+                "The soak picture height must be a positive even number: {height}"
+            ));
+        }
+        settings.basic.upscale_target = Some(height);
+        settings.studio.upscale_target = Some(height);
         settings.studio.output_height = height;
     }
     settings.validate()?;
-    Ok(settings)
+    let extra_endpoints_raw = runtime_reg
+        .get_text("stream.extra_endpoints")
+        .unwrap_or_default();
+    let raw_endpoints = crate::screen_capture::studio::recorder::collect_stream_endpoints(
+        &settings.studio.stream_endpoint,
+        &extra_endpoints_raw,
+    );
+    let redacted_endpoints = raw_endpoints
+        .iter()
+        .map(|url| crate::screen_capture::studio::recorder::redact_stream_url(url))
+        .collect();
+    Ok(ResolvedCaptureConfig {
+        settings,
+        raw_endpoints,
+        redacted_endpoints,
+    })
 }
 
 /// Record with the product's automatic capture mode.
@@ -593,14 +944,7 @@ fn basic_capture(
         Ok(handle) => {
             std::thread::sleep(std::time::Duration::from_secs(seconds));
             match handle.stop() {
-                Ok(summary) => {
-                    iteration.frames = summary.frames;
-                    iteration.bytes_written = file_size(&summary.output);
-                    iteration.fact("mode", summary.mode.label().into());
-                    iteration.fact("backend", summary.backend.into());
-                    iteration.fact("output", summary.output.display().to_string().into());
-                    iteration.fact("recorded_ms", summary.duration_ms.into());
-                }
+                Ok(summary) => apply_basic_summary(iteration, &summary),
                 Err(reason) => iteration.failure = Some(reason),
             }
         }
@@ -608,9 +952,36 @@ fn basic_capture(
     }
 }
 
+fn apply_basic_summary(
+    iteration: &mut IterationTelemetry,
+    summary: &crate::screen_capture::engine::CaptureSummary,
+) {
+    iteration.frames = summary.frames;
+    iteration.bytes_written = file_size(&summary.output);
+    iteration.fact("mode", summary.mode.label().into());
+    iteration.fact("backend", summary.backend.clone().into());
+    iteration.fact("output", summary.output.display().to_string().into());
+    iteration.fact("recorded_ms", summary.duration_ms.into());
+    if summary.output_width > 0 && summary.output_height > 0 {
+        iteration.fact("output_width", summary.output_width.into());
+        iteration.fact("output_height", summary.output_height.into());
+    }
+    let receipt = crate::quality::ExecutionReceipt {
+        used_accelerator: summary.hardware_accelerated,
+        engine: summary.encoder_receipt.clone(),
+        hardware_encoder: summary
+            .hardware_accelerated
+            .then(|| summary.encoder_receipt.clone()),
+        neural_accelerator: None,
+        fallback_reason: summary.fallback_reason.clone(),
+    };
+    apply_execution_receipt(iteration, &receipt);
+}
+
 /// Record with the product's studio mode, which carries the live publish path.
 fn studio_capture(
     settings: &crate::screen_capture::config::EngineSettings,
+    raw_endpoints: &[String],
     destination: &Path,
     index: usize,
     seconds: u64,
@@ -628,24 +999,74 @@ fn studio_capture(
         Ok(handle) => {
             std::thread::sleep(std::time::Duration::from_secs(seconds));
             match handle.stop() {
-                Ok(summary) => {
-                    iteration.frames = summary.frames;
-                    iteration.bytes_written = file_size(&summary.output);
-                    iteration.fact("backend", summary.backend.into());
-                    iteration.fact("output", summary.output.display().to_string().into());
-                    iteration.fact("recorded_ms", summary.duration_ms.into());
-                    iteration.fact("stream", summary.stream.clone().into());
-                    iteration.fact("stream_failure", summary.stream_failure.clone().into());
+                Ok(summary) => apply_studio_summary(iteration, &summary, raw_endpoints),
+                Err(reason) => {
+                    iteration.failure = Some(sanitize_stream_secrets(&reason, raw_endpoints));
                 }
-                Err(reason) => iteration.failure = Some(reason),
             }
         }
-        Err(reason) => iteration.failure = Some(reason),
+        Err(reason) => {
+            iteration.failure = Some(sanitize_stream_secrets(&reason, raw_endpoints));
+        }
     }
 }
 
+fn apply_studio_summary(
+    iteration: &mut IterationTelemetry,
+    summary: &crate::screen_capture::studio::recorder::StudioSummary,
+    raw_endpoints: &[String],
+) {
+    let mut all_raw: Vec<String> = raw_endpoints.to_vec();
+    if let Some(stream) = &summary.stream {
+        for ep in crate::screen_capture::studio::recorder::collect_stream_endpoints(stream, "") {
+            if !all_raw.contains(&ep) {
+                all_raw.push(ep);
+            }
+        }
+    }
+    let redacted_stream = summary
+        .stream
+        .as_deref()
+        .map(redact_stream_field)
+        .filter(|s| !s.is_empty());
+    let sanitized_failure = summary
+        .stream_failure
+        .as_deref()
+        .map(|reason| sanitize_stream_secrets(reason, &all_raw));
+    let sanitized_backend = sanitize_stream_secrets(&summary.backend, &all_raw);
+
+    iteration.frames = summary.frames;
+    iteration.bytes_written = file_size(&summary.output);
+    iteration.fact("backend", sanitized_backend.into());
+    iteration.fact("output", summary.output.display().to_string().into());
+    iteration.fact("recorded_ms", summary.duration_ms.into());
+    if summary.output_width > 0 && summary.output_height > 0 {
+        iteration.fact("output_width", summary.output_width.into());
+        iteration.fact("output_height", summary.output_height.into());
+    }
+    iteration.fact("stream", redacted_stream.into());
+    iteration.fact("stream_failure", sanitized_failure.clone().into());
+    if let Some(reason) = sanitized_failure {
+        iteration.failure = Some(format!("Live stream publish failed: {reason}"));
+    }
+    let receipt = crate::quality::ExecutionReceipt {
+        used_accelerator: summary.hardware_accelerated,
+        engine: summary.encoder_receipt.clone(),
+        hardware_encoder: summary
+            .hardware_accelerated
+            .then(|| summary.encoder_receipt.clone()),
+        neural_accelerator: None,
+        fallback_reason: summary.fallback_reason.clone(),
+    };
+    apply_execution_receipt(iteration, &receipt);
+}
+
 fn file_size(path: &Path) -> u64 {
-    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+    std::fs::metadata(path)
+        .ok()
+        .filter(|meta| meta.is_file())
+        .map(|meta| meta.len())
+        .unwrap_or(0)
 }
 
 /// The JSON report of a soak.
@@ -741,6 +1162,54 @@ pub fn summary_text(report: &SoakReport) -> String {
     lines.join("\n")
 }
 
+fn parse_rpc_u64(args: &Value, field: &str) -> R<Option<u64>> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| format!("The soak field {field} must be a non-negative integer")),
+    }
+}
+
+fn parse_rpc_u32(args: &Value, field: &str) -> R<Option<u32>> {
+    match parse_rpc_u64(args, field)? {
+        None => Ok(None),
+        Some(value) => u32::try_from(value)
+            .map(Some)
+            .map_err(|_| format!("The soak field {field} exceeds 32-bit unsigned integer range: {value}")),
+    }
+}
+
+fn parse_rpc_usize(args: &Value, field: &str) -> R<Option<usize>> {
+    match parse_rpc_u64(args, field)? {
+        None => Ok(None),
+        Some(value) => usize::try_from(value)
+            .map(Some)
+            .map_err(|_| format!("The soak field {field} exceeds supported integer range: {value}")),
+    }
+}
+
+fn parse_rpc_bool(args: &Value, field: &str) -> R<Option<bool>> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("The soak field {field} must be a boolean")),
+    }
+}
+
+fn parse_rpc_string(args: &Value, field: &str) -> R<Option<String>> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(|s| Some(s.to_owned()))
+            .ok_or_else(|| format!("The soak field {field} must be a string")),
+    }
+}
+
 /// Run a soak from the headless surface: the arguments name the scenario and
 /// the run, and the measurements come back as JSON.
 pub fn rpc(args: &Value) -> R<Value> {
@@ -752,28 +1221,28 @@ pub fn rpc(args: &Value) -> R<Value> {
         scenario,
         ..SoakOptions::default()
     };
-    if let Some(value) = args["iterations"].as_u64() {
-        options.iterations = usize::try_from(value).unwrap_or(1);
+    if let Some(value) = parse_rpc_usize(args, "iterations")? {
+        options.iterations = value;
     }
-    if let Some(value) = args["quick"].as_bool() {
+    if let Some(value) = parse_rpc_bool(args, "quick")? {
         options.quick = value;
     }
-    if let Some(value) = args["source"].as_str() {
+    if let Some(value) = parse_rpc_string(args, "source")? {
         options.source = Some(PathBuf::from(value));
     }
-    if let Some(value) = args["destination"].as_str() {
+    if let Some(value) = parse_rpc_string(args, "destination")? {
         options.destination = Some(PathBuf::from(value));
     }
-    if let Some(value) = args["seconds"].as_u64() {
+    if let Some(value) = parse_rpc_u64(args, "seconds")? {
         options.seconds = value;
     }
-    if let Some(value) = args["fps"].as_u64() {
-        options.fps = Some(u32::try_from(value).unwrap_or(0));
+    if let Some(value) = parse_rpc_u32(args, "fps")? {
+        options.fps = Some(value);
     }
-    if let Some(value) = args["height"].as_u64() {
-        options.height = Some(u32::try_from(value).unwrap_or(0));
+    if let Some(value) = parse_rpc_u32(args, "height")? {
+        options.height = Some(value);
     }
-    if let Some(value) = args["report"].as_str() {
+    if let Some(value) = parse_rpc_string(args, "report")? {
         options.report = Some(PathBuf::from(value));
     }
     let report = run(&options)?;
@@ -840,6 +1309,16 @@ pub fn write_report(path: &Path, report: &SoakReport) -> R<()> {
         .map_err(|e| format!("The soak could not write the report {}: {e}", path.display()))
 }
 
+fn parse_bool_flag(flag: &str, raw: &str) -> R<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(format!(
+            "{flag} expects a boolean value (true or false): {raw}"
+        )),
+    }
+}
+
 /// Read the flags of a soak run.
 fn options_from_args(scenario: SoakScenario, args: &[String]) -> R<SoakOptions> {
     let mut options = SoakOptions {
@@ -854,7 +1333,10 @@ fn options_from_args(scenario: SoakScenario, args: &[String]) -> R<SoakOptions> 
             None => (arg.clone(), None),
         };
         if name == "--soak-quick" || name == "--quick" {
-            options.quick = true;
+            options.quick = match inline.as_deref() {
+                None => true,
+                Some(raw) => parse_bool_flag(&name, raw)?,
+            };
             index += 1;
             continue;
         }
@@ -1020,6 +1502,8 @@ mod tests {
 
     #[test]
     fn the_verification_soak_measures_every_iteration_on_the_cpu() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("soak-verify-cpu");
         let options = SoakOptions {
             scenario: SoakScenario::Verify,
             iterations: 2,
@@ -1054,6 +1538,8 @@ mod tests {
 
     #[test]
     fn the_movie_soak_processes_a_source_through_the_product_pipeline() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("soak-movie-file");
         let root = std::env::temp_dir().join(format!("soak-bench-movie-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("the soak folder is created");
@@ -1090,8 +1576,21 @@ mod tests {
             iteration.failure
         );
         assert!(iteration.bytes_written > 0);
+        assert_eq!(
+            iteration.frames, 3,
+            "movie soak must count output video pictures"
+        );
         assert!(iteration.elapsed_ms > 0);
+        assert!(
+            !iteration
+                .fallback_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("Accelerator probe pending"),
+            "fresh soak must not report pending accelerator probe: {iteration:?}"
+        );
         assert!(root.join("out").join("title-soak-1.mp4").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1110,6 +1609,14 @@ mod tests {
         let report = run(&options).expect("the capture soak runs");
         assert_eq!(report.iterations.len(), 1);
         let iteration = &report.iterations[0];
+        assert!(
+            !iteration
+                .fallback_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("Accelerator probe pending"),
+            "fresh capture soak must not report pending accelerator probe: {iteration:?}"
+        );
         if crate::screen_capture::basic::recording_supported() {
             assert!(
                 iteration.failure.is_none(),
@@ -1122,7 +1629,13 @@ mod tests {
                 iteration.failure.is_some(),
                 "a host without a display must report the failure"
             );
+            assert!(
+                !iteration.facts.iter().any(|(k, _)| k == "output_height"),
+                "failed basic capture must not fabricate output_height: {:?}",
+                iteration.facts
+            );
         }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1138,10 +1651,13 @@ mod tests {
         assert_eq!(parsed["scenario"], json!("capture"));
         assert_eq!(parsed["summary"]["iterations"], json!(0));
         assert!(parsed["host"]["cpu_cores"].as_u64().unwrap_or(0) >= 1);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn the_command_line_soak_runs_the_verification() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("soak-cli-verify");
         let args = [
             "--soak-iterations".to_owned(),
             "1".to_owned(),
@@ -1154,6 +1670,8 @@ mod tests {
 
     #[test]
     fn the_headless_soak_reports_its_measurements() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("soak-rpc-verify");
         let args = json!({"scenario": "verify", "iterations": 1, "quick": true});
         let report = rpc(&args).expect("the soak runs");
         assert_eq!(report["scenario"], json!("verify"));
@@ -1169,7 +1687,7 @@ mod tests {
     }
 
     #[test]
-    fn the_soak_tool_is_served_over_the_product_mcp_surface() {
+    fn the_soak_tool_is_served_over_the_product_mcp_and_direct_jsonrpc_surfaces() {
         use std::io::{Read, Write};
         use std::net::TcpStream;
         let _lock = crate::overrides::test_env_lock();
@@ -1210,5 +1728,418 @@ mod tests {
         );
         assert!(call.contains("\"scenario\":\"verify\""), "{call}");
         assert!(call.contains("\"path\":\"cpu\""), "{call}");
+
+        // Direct JSON-RPC dispatch parity alongside accelerator.* and denoise_grain.process.
+        let direct = request(
+            r#"{"jsonrpc":"2.0","method":"soak.run","id":3,"params":{"scenario":"verify","iterations":1,"quick":true}}"#,
+        );
+        assert!(direct.contains("\"scenario\":\"verify\""), "{direct}");
+        assert!(direct.contains("\"path\":\"cpu\""), "{direct}");
+
+        // Overflowing u32 parameter rejected over direct JSON-RPC instead of silently coerced.
+        let overflow = request(
+            r#"{"jsonrpc":"2.0","method":"soak.run","id":4,"params":{"scenario":"capture","iterations":1,"seconds":1,"fps":5000000000}}"#,
+        );
+        assert!(overflow.contains("\"error\""), "{overflow}");
+        assert!(overflow.contains("-32602"), "{overflow}");
+    }
+
+    #[test]
+    fn run_syncs_saved_yolo_memory_budget_settings() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("soak-budget-sync");
+        let mut reg = crate::settings_registry::SettingsRegistry::default();
+        reg.set_user(
+            "memory_budget.mode",
+            crate::settings_registry::SettingValue::Text("yolo".to_owned()),
+        )
+        .expect("set yolo");
+        std::fs::write(
+            data.path.join("studio.json"),
+            serde_json::to_string_pretty(&reg.to_json()).expect("encode studio.json"),
+        )
+        .expect("write studio.json");
+
+        let options = SoakOptions {
+            scenario: SoakScenario::Verify,
+            iterations: 1,
+            quick: true,
+            ..SoakOptions::default()
+        };
+        let report = run(&options).expect("soak runs under saved YOLO budget");
+        assert_eq!(report.host.budget_mode, "YOLO");
+        assert!(report.host.software_caps_lifted);
+        assert!(report.host.parallel_encodes >= 32);
+
+        // Clean up back to standard so sibling in-process tests start cleanly.
+        reg.set_user(
+            "memory_budget.mode",
+            crate::settings_registry::SettingValue::Text("standard".to_owned()),
+        )
+        .expect("set standard");
+        std::fs::write(
+            data.path.join("studio.json"),
+            serde_json::to_string_pretty(&reg.to_json()).expect("encode studio.json"),
+        )
+        .expect("write studio.json");
+        let _ = crate::engine_cli::sync_memory_budget_settings();
+    }
+
+    #[test]
+    fn verify_classifies_windows_software_mft_as_cpu_and_true_hw_as_accelerator() {
+        let sw_mft_report = json!({
+            "verified": true,
+            "checks_passed": 5,
+            "checks_total": 5,
+            "checks": {"cpu_memory_budget": true},
+            "compute": {"devices": [], "has_npu": false},
+            "vsr": {
+                "resolved_live_capture_architecture": "srvgg",
+                "smoke_benchmark": {"measured_fps": 30.0}
+            },
+            "encoders": {
+                "hardware": {
+                    "platform": "windows_media_foundation",
+                    "live_hw_encoder_probe": {
+                        "ok": true,
+                        "hardware": false,
+                        "encoder": "H264 Encoder MFT",
+                        "codec": "H.264"
+                    }
+                }
+            }
+        });
+        let mut sw_iter = IterationTelemetry::new(1);
+        apply_verify_report(&mut sw_iter, &sw_mft_report);
+        assert_eq!(sw_iter.path, ExecutionPath::CpuFallback);
+        assert!(sw_iter.failure.is_none());
+        assert!(
+            sw_iter
+                .fallback_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("software encoder"),
+            "{sw_iter:?}"
+        );
+        assert!(!sw_iter.facts.iter().any(|(k, _)| k == "hardware_encoder"));
+        assert!(sw_iter.facts.iter().any(|(k, _)| k == "software_encoder"));
+
+        let hw_report = json!({
+            "verified": true,
+            "checks_passed": 5,
+            "checks_total": 5,
+            "checks": {"cpu_memory_budget": true},
+            "compute": {"devices": [], "has_npu": false},
+            "vsr": {
+                "resolved_live_capture_architecture": "srvgg",
+                "smoke_benchmark": {"measured_fps": 120.0}
+            },
+            "encoders": {
+                "hardware": {
+                    "platform": "linux_nvenc_vulkan_vaapi",
+                    "live_hw_encoder_probe": {
+                        "ok": true,
+                        "hardware": true,
+                        "encoder": "NVIDIA NVENC H.264",
+                        "interface": "NVENC"
+                    }
+                }
+            }
+        });
+        let mut hw_iter = IterationTelemetry::new(2);
+        apply_verify_report(&mut hw_iter, &hw_report);
+        assert_eq!(hw_iter.path, ExecutionPath::Accelerator);
+        assert!(hw_iter.fallback_reason.is_none());
+        assert!(hw_iter.accelerator_selected.contains("NVENC"));
+        assert!(hw_iter.facts.iter().any(|(k, _)| k == "hardware_encoder"));
+    }
+
+    #[test]
+    fn execution_receipt_sets_accelerator_and_cpu_paths_truthfully() {
+        let mut accel_iter = IterationTelemetry::new(1);
+        let accel_receipt = crate::quality::ExecutionReceipt {
+            used_accelerator: true,
+            engine: "gpu (12 frames) + pure-rust CPU H.264 CABAC".to_owned(),
+            hardware_encoder: None,
+            neural_accelerator: Some("gpu (12 frames)".to_owned()),
+            fallback_reason: None,
+        };
+        apply_execution_receipt(&mut accel_iter, &accel_receipt);
+        assert_eq!(accel_iter.path, ExecutionPath::Accelerator);
+        assert_eq!(accel_iter.accelerator_selected, "gpu (12 frames)");
+        assert!(accel_iter.fallback_reason.is_none());
+
+        let mut cpu_iter = IterationTelemetry::new(2);
+        let cpu_receipt = crate::quality::ExecutionReceipt {
+            used_accelerator: false,
+            engine: "pure-rust CPU H.264 CABAC".to_owned(),
+            hardware_encoder: None,
+            neural_accelerator: None,
+            fallback_reason: Some("Pure-Rust multicore CPU encode".to_owned()),
+        };
+        apply_execution_receipt(&mut cpu_iter, &cpu_receipt);
+        assert_eq!(cpu_iter.path, ExecutionPath::CpuFallback);
+        assert_eq!(
+            cpu_iter.fallback_reason.as_deref(),
+            Some("Pure-Rust multicore CPU encode")
+        );
+    }
+
+    #[test]
+    fn verify_failure_and_studio_stream_failure_mark_iteration_failed() {
+        let failed_verify = json!({
+            "verified": false,
+            "checks_passed": 3,
+            "checks_total": 5,
+            "checks": {
+                "cpu_memory_budget": true,
+                "compute_discovery": true,
+                "vsr_multiframe_upscale": true,
+                "h264_encode_decode_roundtrip": false,
+                "aac_stereo_encode": false
+            },
+            "compute": {"devices": [], "has_npu": false},
+            "vsr": {
+                "resolved_live_capture_architecture": "srvgg",
+                "smoke_benchmark": {"measured_fps": 10.0}
+            },
+            "encoders": {
+                "hardware": {
+                    "live_hw_encoder_probe": {"skipped": true}
+                }
+            }
+        });
+        let mut v_iter = IterationTelemetry::new(1);
+        apply_verify_report(&mut v_iter, &failed_verify);
+        let v_err = v_iter
+            .failure
+            .as_deref()
+            .expect("verified=false must record a failure");
+        assert!(v_err.contains("aac_stereo_encode"), "{v_err}");
+        assert!(v_err.contains("h264_encode_decode_roundtrip"), "{v_err}");
+        let v_report = summarize(SoakScenario::Verify, host_telemetry(), vec![v_iter]);
+        assert_eq!(v_report.failed_iterations, 1);
+        assert!(!v_report.succeeded());
+
+        let studio_summary = crate::screen_capture::studio::recorder::StudioSummary {
+            output: PathBuf::from("/tmp/nonexistent-soak-studio.mp4"),
+            frames: 45,
+            duration_ms: 1500,
+            backend: "Studio compositor; stream unavailable".to_owned(),
+            stream: Some("rtmps://live.example.invalid/app/SUPER_SECRET_STREAM_KEY_12345".to_owned()),
+            stream_failure: Some("RTMP connect failed for rtmps://live.example.invalid/app/SUPER_SECRET_STREAM_KEY_12345".to_owned()),
+            output_width: 1920,
+            output_height: 1080,
+            hardware_accelerated: true,
+            encoder_receipt: "live: HW NVENC (H.264); record: Pure-Rust MP4".to_owned(),
+            fallback_reason: None,
+        };
+        let mut s_iter = IterationTelemetry::new(1);
+        let raw_eps = vec![
+            "rtmps://live.example.invalid/app/SUPER_SECRET_STREAM_KEY_12345".to_owned(),
+        ];
+        apply_studio_summary(&mut s_iter, &studio_summary, &raw_eps);
+        assert_eq!(s_iter.path, ExecutionPath::Accelerator);
+        assert!(
+            s_iter.failure.is_some(),
+            "studio stream_failure must fail the iteration"
+        );
+        let s_report = summarize(SoakScenario::Capture, host_telemetry(), vec![s_iter]);
+        assert_eq!(s_report.failed_iterations, 1);
+        assert!(!s_report.succeeded());
+
+        // Secret stream key must never leak into JSON report or text summary.
+        let json_str = serde_json::to_string(&report_json(&s_report)).expect("serialize report");
+        let summary_str = summary_text(&s_report);
+        assert!(
+            !json_str.contains("SUPER_SECRET_STREAM_KEY_12345"),
+            "secret leaked into JSON report: {json_str}"
+        );
+        assert!(
+            !summary_str.contains("SUPER_SECRET_STREAM_KEY_12345"),
+            "secret leaked into summary text: {summary_str}"
+        );
+        assert!(json_str.contains("rtmps://live.example.invalid:443/app/***"), "{json_str}");
+    }
+
+    #[test]
+    fn simulcast_extra_endpoints_route_to_studio_and_redact_all_secrets() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("soak-extra-endpoints");
+        let mut reg = crate::settings_registry::SettingsRegistry::default();
+        reg.set_user(
+            "stream.extra_endpoints",
+            crate::settings_registry::SettingValue::Text(
+                "rtmp://ingest-a.example.invalid/live/SECRET_KEY_A; srt://ingest-b.example.invalid:9000?passphrase=SECRET_PASSPHRASE_B; https://ingest-c.example.invalid/whip?token=SECRET_WHIP_C"
+                    .to_owned(),
+            ),
+        )
+        .expect("set extra_endpoints");
+        std::fs::write(
+            data.path.join("studio.json"),
+            serde_json::to_string_pretty(&reg.to_json()).expect("encode studio.json"),
+        )
+        .expect("write studio.json");
+
+        let options = SoakOptions {
+            scenario: SoakScenario::Capture,
+            iterations: 1,
+            seconds: 1,
+            height: Some(2160),
+            ..SoakOptions::default()
+        };
+        let resolved = capture_settings(&options).expect("resolve capture settings");
+        assert_eq!(resolved.raw_endpoints.len(), 3);
+        assert_eq!(
+            resolve_capture_route(&resolved.raw_endpoints),
+            crate::screen_capture::engine::EngineMode::Studio,
+            "simulcast extra_endpoints must route to studio capture"
+        );
+        assert_eq!(resolved.settings.basic.upscale_target, Some(2160));
+        assert_eq!(resolved.settings.studio.upscale_target, Some(2160));
+        assert_eq!(resolved.settings.studio.output_height, 2160);
+        let joined = resolved.redacted_endpoints.join(" ");
+        assert!(!joined.contains("SECRET_KEY_A"), "{joined}");
+        assert!(!joined.contains("SECRET_PASSPHRASE_B"), "{joined}");
+        assert!(!joined.contains("SECRET_WHIP_C"), "{joined}");
+        assert!(joined.contains("rtmp://ingest-a.example.invalid:1935/live/***"), "{joined}");
+        assert!(joined.contains("srt://ingest-b.example.invalid:9000"), "{joined}");
+        assert!(joined.contains("whips://ingest-c.example.invalid:443/whip"), "{joined}");
+    }
+
+    #[test]
+    fn file_size_returns_zero_for_directories_and_exact_size_for_files() {
+        let root = std::env::temp_dir().join(format!("soak-filesize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("create dir");
+        assert_eq!(
+            file_size(&root),
+            0,
+            "directory inode size must not be reported as bytes_written"
+        );
+        let file = root.join("clip.mp4");
+        std::fs::write(&file, vec![0xABu8; 1337]).expect("write file");
+        assert_eq!(file_size(&file), 1337);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cli_soak_quick_boolean_and_rpc_validation_reject_overflow_and_zero_seconds() {
+        let parsed_false = options_from_args(
+            SoakScenario::Verify,
+            &["--soak-quick=false".to_owned(), "--soak-iterations=2".to_owned()],
+        )
+        .expect("parse --soak-quick=false");
+        assert!(!parsed_false.quick);
+        assert_eq!(parsed_false.iterations, 2);
+
+        let parsed_true = options_from_args(SoakScenario::Verify, &["--quick=true".to_owned()])
+            .expect("parse --quick=true");
+        assert!(parsed_true.quick);
+
+        assert!(
+            options_from_args(SoakScenario::Verify, &["--soak-quick=maybe".to_owned()]).is_err()
+        );
+
+        assert!(
+            rpc(&json!({"scenario": "capture", "iterations": 1, "seconds": 1, "fps": 5_000_000_000u64}))
+                .is_err(),
+            "overflowing fps must error instead of coercing to 0"
+        );
+        assert!(
+            rpc(&json!({"scenario": "movie", "iterations": 1, "height": 5_000_000_000u64}))
+                .is_err(),
+            "overflowing height must error instead of coercing to 0"
+        );
+        assert!(
+            rpc(&json!({"scenario": "verify", "iterations": -1})).is_err(),
+            "negative iterations must error"
+        );
+        assert!(
+            rpc(&json!({"scenario": "capture", "iterations": 1, "seconds": 0})).is_err(),
+            "zero capture seconds must error"
+        );
+        assert!(
+            run(&SoakOptions {
+                scenario: SoakScenario::Capture,
+                iterations: 1,
+                seconds: 0,
+                ..SoakOptions::default()
+            })
+            .is_err(),
+            "capture soak with seconds == 0 must be rejected"
+        );
+    }
+
+    #[test]
+    fn movie_soak_continues_across_iteration_failures_and_handles_audio_only_inputs() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("soak-movie-continuation");
+        let root = std::env::temp_dir().join(format!("soak-movie-cont-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let empty_dir = root.join("missing-drive");
+        let out_dir = root.join("out");
+        std::fs::create_dir_all(&empty_dir).expect("create dir");
+
+        // Mid-soak / per-iteration failures must be recorded across all iterations instead of aborting.
+        let fail_opts = SoakOptions {
+            scenario: SoakScenario::Movie,
+            iterations: 3,
+            source: Some(empty_dir.clone()),
+            destination: Some(out_dir.clone()),
+            ..SoakOptions::default()
+        };
+        let fail_report = run(&fail_opts).expect("soak continues and returns failure report");
+        assert_eq!(fail_report.iterations.len(), 3);
+        assert_eq!(fail_report.failed_iterations, 3);
+        assert!(!fail_report.succeeded());
+        for iter in &fail_report.iterations {
+            assert!(iter.failure.is_some());
+        }
+
+        // Audio-only WAV source converts cleanly to a matching audio output instead of .mp4.
+        let wav_path = root.join("tone.wav");
+        let sr = 48_000u32;
+        let channels = 2u16;
+        let samples_per_ch = 4_800usize; // 0.1s stereo
+        let data_bytes = (samples_per_ch * usize::from(channels) * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * u32::from(channels) * 2).to_le_bytes());
+        wav.extend_from_slice(&(channels * 2).to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..samples_per_ch {
+            let v = ((2.0 * std::f64::consts::PI * 440.0 * i as f64 / f64::from(sr)).sin()
+                * 12_000.0) as i16;
+            wav.extend_from_slice(&v.to_le_bytes());
+            wav.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(&wav_path, &wav).expect("write wav");
+
+        let audio_opts = SoakOptions {
+            scenario: SoakScenario::Movie,
+            iterations: 1,
+            source: Some(wav_path),
+            destination: Some(out_dir.clone()),
+            ..SoakOptions::default()
+        };
+        let audio_report = run(&audio_opts).expect("audio movie soak runs");
+        assert!(
+            audio_report.succeeded(),
+            "audio conversion failed: {:?}",
+            audio_report.iterations
+        );
+        assert_eq!(audio_report.iterations[0].frames, 0);
+        assert!(audio_report.iterations[0].bytes_written > 0);
+        assert!(out_dir.join("tone-soak-1.wav").is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

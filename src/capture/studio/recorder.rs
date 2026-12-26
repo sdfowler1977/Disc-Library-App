@@ -483,6 +483,16 @@ pub struct StudioSummary {
     pub stream: Option<String>,
     /// Why the stream stopped carrying packets, when it did.
     pub stream_failure: Option<String>,
+    /// Actual encoded picture width.
+    pub output_width: u32,
+    /// Actual encoded picture height.
+    pub output_height: u32,
+    /// Whether a hardware encoder or neural accelerator actually executed.
+    pub hardware_accelerated: bool,
+    /// Measured encoder / accelerator receipt.
+    pub encoder_receipt: String,
+    /// Why execution stayed on the CPU when `hardware_accelerated` is false.
+    pub fallback_reason: Option<String>,
 }
 
 /// A running studio capture.
@@ -585,6 +595,8 @@ struct Recording {
     sink: Box<dyn PacketSink>,
     output: PathBuf,
     backend: String,
+    hardware_accelerated: bool,
+    encoder_receipt: String,
     /// RAII guard for the live chapter marker session of a recording whose
     /// writer does not own its own `Drop` cleanup (Windows Media Foundation).
     markers: Option<live_chapter_markers::LiveSessionGuard>,
@@ -649,6 +661,8 @@ fn run(
     let recording = open_recording(&mut session, settings, &out_dir, name, &pause)?;
     let output = recording.output.clone();
     let mut backend = recording.backend.clone();
+    let recording_hardware = recording.hardware_accelerated;
+    let recording_encoder = recording.encoder_receipt.clone();
     let ad_skip_gate = Arc::new(AtomicBool::new(false));
     let trailing_markers = recording.markers;
     session.add_sink(Box::new(AdGateSink {
@@ -778,6 +792,7 @@ fn run(
         destination_failures.push((redact_stream_url(target_url), dest_failure));
     }
     let mut live_encoder_label: Option<String> = None;
+    let mut live_telemetry: Option<Arc<Mutex<LiveEncoderTelemetry>>> = None;
     if !program.0.is_empty() {
         let video = session.encoder_config();
         let encoder = live_encoder.unwrap_or_else(|| {
@@ -802,6 +817,7 @@ fn run(
             Some(whip_feedback.clone()),
         );
         live_encoder_label = Some(encoded.encoder_label().to_owned());
+        live_telemetry = Some(encoded.telemetry());
         session.add_sink(Box::new(encoded));
     }
     if !endpoints.is_empty() {
@@ -1261,6 +1277,45 @@ fn run(
         .lock()
         .map(|controller| controller.recorded_duration().as_millis() as u64)
         .unwrap_or_else(|_| start.elapsed().as_millis() as u64);
+    let vsr_accel = session.executed_accelerator_label();
+    let live_snapshot = live_telemetry
+        .as_ref()
+        .and_then(|slot| slot.lock().ok().map(|guard| guard.clone()));
+    let live_hw_executed = live_snapshot
+        .as_ref()
+        .is_some_and(|t| t.hardware_frames_encoded > 0);
+    let recording_hw_executed = recording_hardware && count > 0;
+    let hardware_accelerated = live_hw_executed || recording_hw_executed || vsr_accel.is_some();
+    let mut receipt_parts: Vec<String> = Vec::new();
+    if let Some(vsr) = &vsr_accel {
+        receipt_parts.push(vsr.clone());
+    }
+    if let Some(live) = &live_snapshot {
+        if live.hardware_frames_encoded > 0 && live.software_frames_encoded > 0 {
+            receipt_parts.push(format!(
+                "live: {} ({} HW frames, {} SW frames)",
+                live.encoder_label, live.hardware_frames_encoded, live.software_frames_encoded
+            ));
+        } else {
+            receipt_parts.push(format!("live: {}", live.encoder_label));
+        }
+    }
+    receipt_parts.push(format!("record: {recording_encoder}"));
+    let encoder_receipt = receipt_parts.join("; ");
+    let fallback_reason = if hardware_accelerated {
+        None
+    } else if let Some(reason) = live_snapshot.as_ref().and_then(|t| t.fallback_reason.clone()) {
+        Some(reason)
+    } else if let Some(live) = &live_snapshot {
+        Some(format!(
+            "Studio capture ran on the CPU (live: {}; record: {recording_encoder})",
+            live.encoder_label
+        ))
+    } else {
+        Some(format!(
+            "Studio capture ran on the CPU (record: {recording_encoder})"
+        ))
+    };
     Ok(StudioSummary {
         output,
         frames: count,
@@ -1274,6 +1329,11 @@ fn run(
             Some(endpoints.join("; "))
         },
         stream_failure,
+        output_width: enc_cfg.width,
+        output_height: enc_cfg.height,
+        hardware_accelerated,
+        encoder_receipt,
+        fallback_reason,
     })
 }
 
@@ -1291,7 +1351,7 @@ pub fn collect_stream_endpoints(primary: &str, extra: &str) -> Vec<String> {
 }
 
 /// Strip stream key or WHIP bearer token from an endpoint URL for safe diagnostic reporting.
-fn redact_stream_url(url: &str) -> String {
+pub(crate) fn redact_stream_url(url: &str) -> String {
     if let Ok(ep) = Endpoint::parse(url) {
         match ep {
             Endpoint::Rtmp { host, port, app, .. } => format!("rtmp://{host}:{port}/{app}/***"),
@@ -2636,7 +2696,8 @@ impl LiveVideoEncoder {
                 } else {
                     ""
                 };
-                format!("HW {} ({}{depth})", hw.friendly_name(), hw.codec().label())
+                let prefix = if hw.is_hardware() { "HW" } else { "SW" };
+                format!("{prefix} {} ({}{depth})", hw.friendly_name(), hw.codec().label())
             }
             #[cfg(target_os = "linux")]
             Self::HardwareNvenc(hw) => {
@@ -2687,12 +2748,31 @@ impl LiveVideoEncoder {
     pub(crate) fn is_hardware(&self) -> bool {
         !matches!(self, Self::SoftwareCabac(_))
     }
+
+    pub(crate) fn is_true_hardware(&self) -> bool {
+        match self {
+            #[cfg(windows)]
+            Self::HardwareMf(hw) => hw.is_hardware(),
+            #[cfg(target_os = "linux")]
+            Self::HardwareNvenc(_) | Self::HardwareVulkan(_) | Self::HardwareVaapi(_) => true,
+            Self::SoftwareCabac(_) => false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct LiveEncoderTelemetry {
+    encoder_label: String,
+    hardware_frames_encoded: u64,
+    software_frames_encoded: u64,
+    fallback_reason: Option<String>,
 }
 
 struct EncodedStreamSink {
     inner: Box<dyn PacketSink>,
     encoder: LiveVideoEncoder,
     encoder_label: String,
+    telemetry: Arc<Mutex<LiveEncoderTelemetry>>,
     topology: crate::media_pipeline::compute::ComputeTopology,
     pixel_buf: Vec<u8>,
     width: usize,
@@ -2770,6 +2850,15 @@ impl EncodedStreamSink {
     ) -> Self {
         let safe_br = bitrate.max(128);
         let encoder_label = encoder.label();
+        let initial_fallback = (!encoder.is_true_hardware()).then(|| {
+            format!("Live stream encoder ran on the CPU ({encoder_label})")
+        });
+        let telemetry = Arc::new(Mutex::new(LiveEncoderTelemetry {
+            encoder_label: encoder_label.clone(),
+            hardware_frames_encoded: 0,
+            software_frames_encoded: 0,
+            fallback_reason: initial_fallback,
+        }));
         let buf_len = if encoder.is_p010() {
             width * height * 3
         } else {
@@ -2779,6 +2868,7 @@ impl EncodedStreamSink {
             inner,
             encoder,
             encoder_label,
+            telemetry,
             topology: crate::media_pipeline::active_topology(false),
             pixel_buf: vec![0u8; buf_len],
             width,
@@ -2798,6 +2888,10 @@ impl EncodedStreamSink {
         &self.encoder_label
     }
 
+    fn telemetry(&self) -> Arc<Mutex<LiveEncoderTelemetry>> {
+        self.telemetry.clone()
+    }
+
     fn active_codec(&self) -> disc_os_ffi::h264_annexb::LiveVideoCodec {
         self.encoder.codec()
     }
@@ -2807,6 +2901,7 @@ impl EncodedStreamSink {
         frames: Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame>,
         pts_ms: u64,
     ) -> R<()> {
+        let emitted = frames.len() as u64;
         for frame in frames {
             if frame.keyframe || !self.sent_config {
                 if let Some(cfg) = frame.config_record {
@@ -2828,10 +2923,23 @@ impl EncodedStreamSink {
                 bytes: frame.sample,
             })?;
         }
+        if emitted > 0 {
+            let is_true_hw = self.encoder.is_true_hardware();
+            if let Ok(mut guard) = self.telemetry.lock() {
+                if is_true_hw {
+                    guard.hardware_frames_encoded =
+                        guard.hardware_frames_encoded.saturating_add(emitted);
+                } else {
+                    guard.software_frames_encoded =
+                        guard.software_frames_encoded.saturating_add(emitted);
+                }
+            }
+        }
         Ok(())
     }
 
     fn fallback_to_software(&mut self) {
+        let prev_label = self.encoder_label.clone();
         self.encoder = LiveVideoEncoder::SoftwareCabac(
             crate::media_pipeline::h264::RealH264Encoder::new(
                 self.width,
@@ -2842,6 +2950,13 @@ impl EncodedStreamSink {
         );
         self.encoder_label = self.encoder.label();
         self.sent_config = false;
+        if let Ok(mut guard) = self.telemetry.lock() {
+            guard.encoder_label = self.encoder_label.clone();
+            guard.fallback_reason = Some(format!(
+                "Live encoder ({prev_label}) fell back to software ({})",
+                self.encoder_label
+            ));
+        }
     }
 }
 
@@ -3000,6 +3115,10 @@ impl PacketSink for EncodedStreamSink {
                                 })?;
                                 self.sent_config = true;
                             }
+                            if let Ok(mut guard) = self.telemetry.lock() {
+                                guard.software_frames_encoded =
+                                    guard.software_frames_encoded.saturating_add(1);
+                            }
                             self.inner.write_packet(&Packet {
                                 kind: if compressed.keyframe {
                                     super::encoder::PacketKind::KeyFrame
@@ -3039,6 +3158,10 @@ impl PacketSink for EncodedStreamSink {
                             bytes: sw.avcc_record(),
                         })?;
                         self.sent_config = true;
+                    }
+                    if let Ok(mut guard) = self.telemetry.lock() {
+                        guard.software_frames_encoded =
+                            guard.software_frames_encoded.saturating_add(1);
                     }
                     self.inner.write_packet(&Packet {
                         kind: if compressed.keyframe {
@@ -3509,6 +3632,8 @@ fn open_recording(
             sink: Box::new(OwnedContainerSink { sink: Some(sink) }),
             output,
             backend: format!("Studio compositor + owned Rust {}", parsed_container.label()),
+            hardware_accelerated: false,
+            encoder_receipt: format!("Pure-Rust container encoder ({})", parsed_container.label()),
             markers: None,
         });
     }
@@ -3577,6 +3702,23 @@ fn open_recording(
         held.begin_segment(output.clone(), 0);
     }
     live_chapter_markers::register(markers.clone());
+    let mf_hw_available = config.preference != super::super::config::EncoderPreference::Software
+        && disc_os_ffi::media_mf::encoder_families().iter().any(|f| {
+            f.hardware
+                && matches!(
+                    (f.codec, profile.codec),
+                    (disc_os_ffi::media_mf::VideoCodec::H264, VideoCodec::H264)
+                        | (disc_os_ffi::media_mf::VideoCodec::Hevc, VideoCodec::Hevc)
+                        | (disc_os_ffi::media_mf::VideoCodec::Av1, VideoCodec::Av1)
+                )
+        });
+    let encoder_receipt = format!(
+        "Media Foundation {} {}/{} bit {}",
+        if mf_hw_available { "hardware" } else { "software" },
+        profile.codec.label(),
+        profile.bit_depth,
+        profile.pixel_format.label(),
+    );
     Ok(Recording {
         sink: Box::new(Mp4Sink::new(
             writer,
@@ -3588,6 +3730,8 @@ fn open_recording(
         )),
         output,
         backend,
+        hardware_accelerated: mf_hw_available,
+        encoder_receipt,
         markers: Some(live_chapter_markers::LiveSessionGuard::new(markers)),
     })
 }
@@ -3675,6 +3819,8 @@ fn open_recording(
         sink: Box::new(OwnedContainerSink { sink: Some(sink) }),
         output,
         backend: format!("Product video encoder ({})", container.label()),
+        hardware_accelerated: false,
+        encoder_receipt: format!("Pure-Rust container encoder ({})", container.label()),
         markers: None,
     })
 }

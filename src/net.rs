@@ -712,6 +712,7 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
         "accelerator.probe"
         | "accelerator.select"
         | "accelerator.bench"
+        | "soak.run"
         | "denoise_grain.process"
         | "settings.get"
         | "settings.set"

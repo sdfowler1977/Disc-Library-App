@@ -3,11 +3,24 @@
 use crate::{disc::R, media};
 use std::path::Path;
 pub use crate::restoration::*;
+
+/// Measured execution receipt reporting whether a hardware video encoder or
+/// neural compute accelerator actually executed work during an operation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExecutionReceipt {
+    pub used_accelerator: bool,
+    pub engine: String,
+    pub hardware_encoder: Option<String>,
+    pub neural_accelerator: Option<String>,
+    pub fallback_reason: Option<String>,
+}
+
 /// Encode a source into an MP4 file with the in-process pipeline.
 ///
 /// The pictures are decoded, cleaned up, scaled and encoded to H.264 without
 /// any external program being started. The finished file is read back and
 /// checked before it is accepted.
+#[allow(dead_code)]
 pub fn encode(
     input: &Path,
     out: &Path,
@@ -20,8 +33,23 @@ pub fn encode(
     encode_with_upscale_mode(input, out, info, height, q, detail, None, progress)
 }
 
+/// Encode a source into an MP4 file with the in-process pipeline and return
+/// both the human-readable summary and the measured execution receipt.
+pub fn encode_with_receipt(
+    input: &Path,
+    out: &Path,
+    info: &media::Info,
+    height: u32,
+    q: Quality,
+    detail: bool,
+    progress: impl FnMut(f32) -> R<()>,
+) -> R<(String, ExecutionReceipt)> {
+    encode_with_upscale_mode_receipt(input, out, info, height, q, detail, None, progress)
+}
+
 /// Encode a source into an MP4 file with an optional explicit AI upscale mode
 /// override (`fast`, `temporal_ai`, `deep_ai`, or `auto`).
+#[allow(dead_code)]
 pub fn encode_with_upscale_mode(
     input: &Path,
     out: &Path,
@@ -30,8 +58,33 @@ pub fn encode_with_upscale_mode(
     q: Quality,
     detail: bool,
     upscale_mode_override: Option<&str>,
-    mut progress: impl FnMut(f32) -> R<()>,
+    progress: impl FnMut(f32) -> R<()>,
 ) -> R<String> {
+    encode_with_upscale_mode_receipt(
+        input,
+        out,
+        info,
+        height,
+        q,
+        detail,
+        upscale_mode_override,
+        progress,
+    )
+    .map(|(summary, _)| summary)
+}
+
+/// Encode a source into an MP4 file with an optional explicit AI upscale mode
+/// override and return a measured execution receipt.
+pub fn encode_with_upscale_mode_receipt(
+    input: &Path,
+    out: &Path,
+    info: &media::Info,
+    height: u32,
+    q: Quality,
+    detail: bool,
+    upscale_mode_override: Option<&str>,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<(String, ExecutionReceipt)> {
     let (w, h) = media::target(info, height)?;
     let block = if q.cleanup() && info.size.0 >= 320 && info.size.1 >= 240 {
         crate::media_pipeline::calibrate_block(input)?
@@ -147,15 +200,45 @@ pub fn encode_with_upscale_mode(
     drop(request);
     drop(neural_fn);
     let pictures = check(out, info, w, h)?;
+    let neural_accelerator = parallel_pool
+        .as_ref()
+        .and_then(|pool| pool.executed_accelerator_label())
+        .or_else(|| {
+            neural_engine
+                .as_ref()
+                .and_then(|engine| engine.executed_accelerator_label())
+        });
+    let receipt = match neural_accelerator {
+        Some(accel) => ExecutionReceipt {
+            used_accelerator: true,
+            engine: format!("{accel} + pure-rust CPU H.264 CABAC"),
+            hardware_encoder: None,
+            neural_accelerator: Some(accel),
+            fallback_reason: None,
+        },
+        None => ExecutionReceipt {
+            used_accelerator: false,
+            engine: "pure-rust CPU H.264 CABAC".to_owned(),
+            hardware_encoder: None,
+            neural_accelerator: None,
+            fallback_reason: Some(
+                "In-process CPU video transcode (pure-Rust multicore CABAC; no neural accelerator or hardware video encoder executed)"
+                    .to_owned(),
+            ),
+        },
+    };
     let ai_suffix = if parallel_pool.is_some() || neural_engine.is_some() {
         "  ·  AI enhanced"
     } else {
         ""
     };
-    Ok(format!(
-        "{w} × {h}  ·  {}  ·  {} Mbps target  ·  Checked {pictures} frames{ai_suffix}  ·  in process",
-        TEXTURE_LABELS[q.texture_id],
-        q.kbps(h, false) as f32 / 1000.,
+    Ok((
+        format!(
+            "{w} × {h}  ·  {}  ·  {} Mbps target  ·  Checked {pictures} frames{ai_suffix}  ·  in process",
+            TEXTURE_LABELS[q.texture_id],
+            q.kbps(h, false) as f32 / 1000.,
+        ),
+        receipt,
     ))
 }
 

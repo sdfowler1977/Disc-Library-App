@@ -574,6 +574,10 @@ pub struct Engine {
     /// previous neural SR output in 0 ms.
     last_in_rgb: Vec<u8>,
     last_raw_out: Vec<u8>,
+    /// Measured frames whose neural or 2x enlargement pass executed on a
+    /// verified hardware accelerator (NPU, GPU, or DSP).
+    device_frames: u64,
+    last_device_backend: Option<String>,
 }
 
 impl Engine {
@@ -634,12 +638,26 @@ impl Engine {
             npu_scope,
             last_in_rgb: Vec::new(),
             last_raw_out: Vec::new(),
+            device_frames: 0,
+            last_device_backend: None,
         })
     }
 
     /// The configured route.
     pub fn enlargement_backend(&self) -> Option<&str> {
         self.enlargement_backend.as_deref()
+    }
+
+    /// Truthful label of the hardware accelerator that actually executed at
+    /// least one frame in this engine, or `None` when every frame ran on CPU.
+    pub(crate) fn executed_accelerator_label(&self) -> Option<String> {
+        if self.device_frames > 0 {
+            self.last_device_backend
+                .clone()
+                .or_else(|| self.enlargement_backend.clone())
+        } else {
+            None
+        }
     }
 
     pub fn route(&self) -> Route {
@@ -699,6 +717,11 @@ impl Engine {
         if let Some(model) = &self.model {
             let scaled = model.upscale_calibrated_report(frame, self.plan.sw, self.plan.sh, self.plan.ow, self.plan.oh, self.execution)
                 .map(|(pixels, receipt)| {
+                    if receipt.device_dispatches > 0 {
+                        self.device_frames = self.device_frames.saturating_add(1);
+                        self.last_device_backend =
+                            Some(format!("{:?}", receipt.backend).to_ascii_lowercase());
+                    }
                     self.note = format!("model backend {:?}{}: {} device operators, {} CPU operators", receipt.backend, if receipt.device_dispatches > 0 && receipt.cpu_dispatches > 0 { " + CPU (mixed)" } else { "" }, receipt.device_dispatches, receipt.cpu_dispatches);
                     if let Some(precision) = receipt.device_precision {
                         self.note.push_str(&format!("; device convolution precision {precision}, FP32 bias/activation"));
@@ -729,6 +752,8 @@ impl Engine {
         {
             match sr_engine::hardware_upscale_rgb24_report(frame, self.plan.sw, self.plan.sh) {
                 Ok(Some((filtered, backend))) => {
+                    self.device_frames = self.device_frames.saturating_add(1);
+                    self.last_device_backend = Some(backend.clone());
                     self.note = format!("2x enlargement ran on {backend}");
                     self.enlargement_backend = Some(backend);
                     return Ok(filtered);
@@ -848,6 +873,8 @@ pub struct ParallelNeuralPool {
     weights_path: Option<std::path::PathBuf>,
     os_accel: String,
     route_note: String,
+    npu_frames: std::sync::atomic::AtomicU64,
+    gpu_frames: std::sync::atomic::AtomicU64,
 }
 
 impl ParallelNeuralPool {
@@ -926,7 +953,25 @@ impl ParallelNeuralPool {
             weights_path: Some(path.to_path_buf()),
             os_accel: disc_os_ffi::accel::summary(),
             route_note,
+            npu_frames: std::sync::atomic::AtomicU64::new(0),
+            gpu_frames: std::sync::atomic::AtomicU64::new(0),
         }))
+    }
+
+    /// Truthful label naming the hardware accelerator(s) that executed at
+    /// least one neural frame in this pool, or `None` if all work ran on CPU.
+    pub(crate) fn executed_accelerator_label(&self) -> Option<String> {
+        let npu = self.npu_frames.load(std::sync::atomic::Ordering::Relaxed);
+        let gpu = self.gpu_frames.load(std::sync::atomic::Ordering::Relaxed);
+        if npu > 0 && gpu > 0 {
+            Some(format!("npu+gpu ({npu} NPU, {gpu} GPU frames)"))
+        } else if npu > 0 {
+            Some(format!("npu ({npu} frames)"))
+        } else if gpu > 0 {
+            Some(format!("gpu ({gpu} frames)"))
+        } else {
+            None
+        }
     }
 
     /// Create a stateful unified pure-Rust `VsrSession` sharing this pool's
@@ -994,13 +1039,27 @@ impl ParallelNeuralPool {
                 .model
                 .run_npu_raw_f16(eff_rgb, sw, eff_sh, device_id)
             {
+                self.npu_frames
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Ok(WorkerFrameOutput::NpuRaw { raw, crop });
             }
         }
-        let mut out = self
+        let (mut out, receipt) = self
             .model
-            .upscale_rgb24_on_backend(eff_rgb, sw, eff_sh, ow, eff_oh, backend, device_id)?
-            .0;
+            .upscale_rgb24_on_backend(eff_rgb, sw, eff_sh, ow, eff_oh, backend, device_id)?;
+        if receipt.device_dispatches > 0 {
+            match receipt.backend {
+                sr_engine::ModelBackend::Npu => {
+                    self.npu_frames
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                sr_engine::ModelBackend::Gpu | sr_engine::ModelBackend::Dsp => {
+                    self.gpu_frames
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                sr_engine::ModelBackend::Cpu => {}
+            }
+        }
         if let Some(c) = crop {
             out = crate::temporal_vsr::paste_active_rgb(&out, ow, oh, c);
         }

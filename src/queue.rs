@@ -452,6 +452,7 @@ pub struct Job {
     pub donor: Option<PathBuf>,
     pub program: Option<(usize,usize)>,
     pub duplicate_resolution: DuplicateResolution,
+    pub execution_receipt: Option<crate::quality::ExecutionReceipt>,
 }
 impl Job {
     pub fn new(p: PathBuf, d: Option<Drive>) -> Self {
@@ -872,6 +873,15 @@ impl Job {
             "Ready for the encoder. The disc is no longer needed.",
         );
         let note = if resume {
+            self.execution_receipt = Some(crate::quality::ExecutionReceipt {
+                used_accelerator: false,
+                engine: "cached verified MP4".to_owned(),
+                hardware_encoder: None,
+                neural_accelerator: None,
+                fallback_reason: Some(
+                    "Reused cached verified render on disk without running an encoder".to_owned(),
+                ),
+            });
             rows.next().unwrap_or("Verified MP4").to_owned()
         } else {
             let _permit = EncodePermit::acquire();
@@ -921,7 +931,7 @@ impl Job {
                     Ok(())
                 };
                 let result = if !cfg.remote && cfg.quality.cleanup() {
-                    crate::quality::encode(
+                    crate::quality::encode_with_receipt(
                         &input,
                         &local,
                         &info,
@@ -931,7 +941,7 @@ impl Job {
                         &mut notify,
                     )
                 } else {
-                    media::encode(
+                    media::encode_with_receipt(
                         &input,
                         &local,
                         h,
@@ -946,8 +956,9 @@ impl Job {
                     )
                 };
                 match result {
-                    Ok(desc) => {
+                    Ok((desc, exec_receipt)) => {
                         note = desc;
+                        self.execution_receipt = Some(exec_receipt);
                         break;
                     }
                     Err(e) => {
