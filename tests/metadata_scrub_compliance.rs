@@ -65,8 +65,12 @@ mod source;
 mod profile;
 #[path = "../src/media_pipeline/containers.rs"]
 mod containers;
+#[path = "../src/media_pipeline/picture_clock.rs"]
+mod picture_clock;
 #[path = "../src/media_pipeline/ps.rs"]
 mod ps;
+#[path = "../src/media_pipeline/analysis.rs"]
+mod analysis;
 
 #[path = "../src/output_audit.rs"]
 mod output_audit;
@@ -85,8 +89,10 @@ mod media_pipeline {
     pub(crate) use crate::mp4;
     pub(crate) use crate::mpeg2;
     pub(crate) use crate::ac3;
+    pub(crate) use crate::analysis;
     pub(crate) use crate::containers;
     pub(crate) use crate::ps;
+    pub(crate) use crate::transport;
 
     #[cfg(test)]
     pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {

@@ -1163,20 +1163,28 @@ pub fn cli(a: &[String]) -> Option<String> {
         Some(path) if !path.trim().is_empty() && !path.starts_with("--") => PathBuf::from(path),
         _ => return Some(json!({"error": "Name a source"}).to_string()),
     };
-    let pictures = match pictures_of(&path, 1) {
-        Ok(pictures) => pictures,
-        Err(fault) => return Some(json!({"error": fault}).to_string()),
+    let pictures = pictures_of(&path, 1);
+    let fallback;
+    let view = match pictures.as_ref().ok().and_then(|frames| frames.first()) {
+        Some(picture) => Frame::of_picture(picture),
+        None => match crate::engine_cli::crop_source_luma(&path) {
+            Ok((width, height, samples)) => {
+                fallback = samples;
+                Frame::new(width, height, &fallback)
+            }
+            Err(fault) => return Some(json!({"error": fault}).to_string()),
+        },
     };
-    let picture = match pictures.first() {
-        Some(picture) => picture,
-        None => return Some(json!({"error": "The source carries no picture"}).to_string()),
-    };
-    let view = match Frame::of_picture(picture) {
+    let view = match view {
         Ok(view) => view,
         Err(fault) => return Some(json!({"error": fault}).to_string()),
     };
-    let measured = detect(&view, &Settings::default());
-    let proposal = frame(&view, &Settings::default());
+    let settings = match crate::engine_cli::crop_defaults() {
+        Ok(settings) => settings,
+        Err(fault) => return Some(json!({"error": fault}).to_string()),
+    };
+    let measured = detect(&view, &settings);
+    let proposal = frame(&view, &settings);
     Some(
         json!({
             "label": label_of(&path),

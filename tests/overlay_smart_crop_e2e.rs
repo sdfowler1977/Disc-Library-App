@@ -260,13 +260,15 @@ impl Harness {
         stdout.read_line(&mut line).expect("read server address");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
+            let _ = child.kill();
+            let _ = child.wait();
             let mut err = String::new();
             if let Some(mut stderr) = child.stderr.take() {
                 let _ = stderr.read_to_string(&mut err);
             }
             panic!("server failed to start on loopback: {address:?} {err}");
         }
-        let key = fs::read_to_string(data.join("harness-v2.key"))
+        let key = fs::read_to_string(data.join("server.key"))
             .expect("bearer key exists once server starts")
             .trim()
             .to_string();
@@ -742,7 +744,11 @@ fn smart_crop_reads_saved_settings_request_overrides_and_layout() {
     fs::create_dir_all(&data).unwrap();
     let letterbox = bar_picture(dir.path(), "settings.ppm", 8, 8, 0, 0);
 
+    let positional = || cli_ok(&data, &["--smart-crop", letterbox.to_str().unwrap()]);
+    let before = positional();
+    assert_eq!(before["measured"]["borders"]["top"], 8);
     cli_ok(&data, &["--settings-set", "crop.min_bar=10"]);
+    assert_eq!(positional()["measured"]["borders"]["top"], 0);
     let report = cli_ok(
         &data,
         &[
@@ -782,6 +788,8 @@ fn smart_crop_reads_saved_settings_request_overrides_and_layout() {
         "crop.black_spread=300",
         "crop.max_bar_percent=101",
         "crop.peer_max_shrink_percent=101",
+        "crop.video_bitrate_kbps=0",
+        "overlay.video_bitrate_kbps=4294967296",
         "overlay.dilate_radius=65",
         "overlay.intermittent_min_frames=1",
         "overlay.relative_change=0",
@@ -964,6 +972,10 @@ fn mcp_tools_list_declares_strict_schemas_and_all_three_call_forms_work() {
     );
     assert!(error.contains("extension") || error.contains("format"), "{error}");
     assert!(!bogus.exists(), "MCP refusal leaves zero bytes");
+    assert_eq!(server.rpc_method("ping", json!({}))["result"], json!({}));
+    let recovered = server.ok("overlay_removal", json!({"frames": list}));
+    assert_eq!(recovered["region_count"], r_direct["region_count"]);
+    assert_eq!(server.tools(), tools);
 }
 
 #[test]
@@ -1274,6 +1286,10 @@ fn strict_refusal_of_invalid_inputs_duplicate_cli_flags_and_corrupt_sources() {
     let dup_crop_action = json!({"action": "detect", "source": letterbox.display().to_string()}).to_string();
     let layout_str = layout.display().to_string();
     let letterbox_str = letterbox.display().to_string();
+    let duplicated = format!(r#"{{"source":{},"min_bar":1,"min_bar":2}}"#, json!(letterbox));
+    cli_fail(&data, &["--smart-crop", "detect", &duplicated]);
+    cli_fail(&data, &["--smart-crop", &duplicated]);
+    server.fails("smart_crop", json!({"input": duplicated}));
     for bad_cli in [
         vec!["--overlay-removal", "--overlay-removal", valid_overlay_json.as_str()],
         vec!["--overlay-removal", "detect", dup_overlay_action.as_str()],
@@ -1357,6 +1373,7 @@ fn operations_widget_declares_both_operations_with_canonical_digest() {
         .collect();
     assert!(overlay_fields.contains(&"source:path"));
     assert!(overlay_fields.contains(&"frames:list:path.path"));
+    assert!(overlay_fields.contains(&"fps:text"));
     assert!(overlay_fields.contains(&"profile:choice:screen_capture|tape_restoration"));
     assert!(overlay_fields.contains(&"video_bitrate_kbps:uint"));
 
@@ -1377,6 +1394,7 @@ fn operations_widget_declares_both_operations_with_canonical_digest() {
     assert!(crop_fields.contains(&"source:path"));
     assert!(crop_fields.contains(&"output:path"));
     assert!(crop_fields.contains(&"min_bar:uint"));
+    assert!(crop_fields.contains(&"fps:text"));
     assert!(crop_fields.contains(&"video_bitrate_kbps:uint"));
 }
 

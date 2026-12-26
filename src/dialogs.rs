@@ -20,7 +20,13 @@ impl App {
             *p = (*p >> 2) & 0x3f3f3f
         }
         if matches!(self.page,Page::Library|Page::Batch){self.library_panel(c,w,h);return}
-        let width = if self.page == Page::Preview { 696 } else { 632 };
+        let width = if self.page == Page::Connections {
+            1020
+        } else if self.page == Page::Preview {
+            696
+        } else {
+            632
+        };
         let ht = if self.page == Page::Connections {
             654
         } else if self.page == Page::Preview {
@@ -94,15 +100,16 @@ impl App {
             self.btn(c, x + s - 226, t + 18, 138, 32, "adv:open", "Professional Mode", if self.adv_open { 2 } else { 0 });
         }
         if self.page == Page::Connections {
-            let paired = home().join("worker.peer").is_file();
+            let paired = self.serve_controls.paired();
             let watched = self.edit.watch.clone();
             let path = self.edit.ai.clone();
-            c.txt(x, t + 78, s, "Recording intake", 16, true, WHITE);
+            let lw = 516;
+            c.txt(x, t + 78, lw, "Recording intake", 16, true, WHITE);
             self.btn(
                 c,
                 x,
                 t + 108,
-                s - 92,
+                lw - 92,
                 36,
                 "watch",
                 if self.edit.watch.is_empty() {
@@ -112,13 +119,13 @@ impl App {
                 },
                 2,
             );
-            self.btn(c, x + s - 82, t + 108, 82, 36, "unwatch", "Clear", 0);
-            c.line(x, t + 158, x + s, t + 158, 1., LINE);
-            c.txt(x, t + 169, 220, "AI processing", 17, true, WHITE);
-            self.btn(c, x + 236, t + 166, 96, 32, "loadpeer", "Pair file", 0);
+            self.btn(c, x + lw - 82, t + 108, 82, 36, "unwatch", "Clear", 0);
+            c.line(x, t + 158, x + lw, t + 158, 1., LINE);
+            c.txt(x, t + 169, 176, "AI processing", 17, true, WHITE);
+            self.btn(c, x + 182, t + 166, 98, 32, "loadpeer", "Pair file", 0);
             self.btn(
                 c,
-                x + 342,
+                x + 288,
                 t + 166,
                 104,
                 32,
@@ -126,13 +133,13 @@ impl App {
                 "Test link",
                 0,
             );
-            self.btn(c, x + 456, t + 166, 120, 32, "unai", "Use local", 0);
+            self.btn(c, x + 400, t + 166, 116, 32, "unai", "Use local", 0);
             let selected = self.edit.ai == "@paired";
             self.btn(
                 c,
                 x,
                 t + 212,
-                272,
+                248,
                 36,
                 if paired { "usepeer" } else { "" },
                 if paired {
@@ -144,9 +151,9 @@ impl App {
             );
             self.btn(
                 c,
-                x + 282,
+                x + 258,
                 t + 212,
-                s - 282,
+                lw - 258,
                 36,
                 "ai",
                 if !selected && !self.edit.ai.is_empty() {
@@ -165,46 +172,29 @@ impl App {
             let (id, name) = position.and_then(|index| self.peer_devices.get(index))
                 .map(|(id, name)| (id.as_str(), name.as_str()))
                 .unwrap_or((self.edit.device.as_str(), "Unavailable on peer"));
-            c.txt(x + 52, t + 264, 230, &format!("{id}  {name}"), 13, true, SOFT);
-            self.btn(c, x + 288, t + 259, 44, 34, if selected { "peer:next" } else { "" }, "›", 0);
+            c.txt(x + 52, t + 264, 196, &format!("{id}  {name}"), 13, true, SOFT);
+            self.btn(c, x + 254, t + 259, 44, 34, if selected { "peer:next" } else { "" }, "›", 0);
             c.txt(
-                x + 332,
+                x + 308,
                 t + 265,
-                s - 332,
+                lw - 308,
                 "Real-ESRGAN   /   4× model",
                 14,
                 false,
                 SOFT,
             );
-            c.txt(x, t + 300, s, &self.peer_status, 14, false, CYAN);
-            c.line(x, t + 338, x + s, t + 338, 1., LINE);
-            c.txt(x, t + 350, s, "Harness access", 17, true, WHITE);
-            self.toggle(c, x, t + 385, 258, "mcp", "MCP server", self.edit.mcp);
-            self.toggle(
-                c,
-                x + 295,
-                t + 385,
-                s - 295,
-                "share",
-                "Allow Tailscale",
-                self.edit.share,
-            );
-            self.toggle(
-                c,
-                x,
-                t + 431,
-                258,
-                "announce",
-                "Advertise via mDNS",
-                self.edit.advertise,
-            );
+            c.txt(x, t + 300, lw, &self.peer_status, 14, false, CYAN);
+            c.line(x, t + 338, x + lw, t + 338, 1., LINE);
+            c.txt(x, t + 350, lw, "Server token & pairing", 17, true, WHITE);
+            let any_endpoint_active =
+                self.cfg.mcp || self.cfg.extra.serve_acp || self.cfg.extra.serve_a2a;
             self.btn(
                 c,
-                x + 295,
-                t + 431,
-                137,
+                x,
+                t + 385,
+                160,
                 37,
-                if self.cfg.mcp && !self.mcp.key.is_empty() {
+                if any_endpoint_active && !self.mcp.key.is_empty() {
                     "token"
                 } else {
                     ""
@@ -212,26 +202,73 @@ impl App {
                 "Copy token",
                 0,
             );
-            self.btn(c, x + 442, t + 431, 134, 37, "browse", "Discover", 0);
-            c.txt(x, t + 478, s, &self.network, 15, true, CYAN);
+            self.btn(c, x + 172, t + 385, 150, 37, "browse", "Discover", 0);
+            c.txt(x, t + 434, lw, &self.network, 14, true, CYAN);
             c.txt(
                 x,
-                t + 510,
-                s,
+                t + 468,
+                lw,
                 "Paired clients can read job data, submit media and download results.",
-                14,
+                13,
                 false,
                 SOFT,
             );
             c.txt(
                 x,
-                t + 536,
-                s,
+                t + 494,
+                lw,
                 "Keep the token private. Discovery announces addresses only.",
-                14,
+                13,
                 false,
                 SOFT,
             );
+            let bind_text = match self.serve_controls.binding {
+                crate::serve_controls::Binding::Loopback => format!(
+                    "Bind address: {} (port {})",
+                    self.serve_controls.binding.address(),
+                    self.serve_controls.port
+                ),
+                crate::serve_controls::Binding::Overlay(_) => format!(
+                    "Bind address: 127.0.0.1, {} (port {})",
+                    self.serve_controls.binding.address(),
+                    self.serve_controls.port
+                ),
+                crate::serve_controls::Binding::Lan(_) => format!(
+                    "Bind address: 127.0.0.1 (port {}) · LAN {} discovery-only",
+                    self.serve_controls.port,
+                    self.serve_controls.binding.address()
+                ),
+            };
+            c.txt(x, t + 520, lw, &bind_text, 12, false, MUTED);
+            c.line(x + lw + 18, t + 78, x + lw + 18, t + 566, 1., LINE);
+            let rx = x + lw + 36;
+            let rw = s - lw - 36;
+            let serve_area = crate::preview_viewport::Rect::new(rx, t + 78, rw, 480);
+            let live_addresses = self.mcp.addresses();
+            let binding_options = self.serve_controls.binding_options();
+            let regions = self.serve_controls.draw(c, serve_area, &live_addresses);
+            for (control, rect) in regions {
+                let key = match control {
+                    crate::serve_controls::Control::Endpoint(crate::serve_controls::Endpoint::Mcp) => "mcp".to_owned(),
+                    crate::serve_controls::Control::Endpoint(crate::serve_controls::Endpoint::Acp) => "acp".to_owned(),
+                    crate::serve_controls::Control::Endpoint(crate::serve_controls::Endpoint::A2a) => "a2a".to_owned(),
+                    crate::serve_controls::Control::Binding(index) => {
+                        if binding_options
+                            .get(index)
+                            .is_some_and(crate::serve_controls::Binding::bindable)
+                        {
+                            format!("serve:binding:{index}")
+                        } else {
+                            String::new()
+                        }
+                    }
+                    crate::serve_controls::Control::Discovery => "announce".to_owned(),
+                    crate::serve_controls::Control::PortDown => "serve:port_down".to_owned(),
+                    crate::serve_controls::Control::PortUp => "serve:port_up".to_owned(),
+                    crate::serve_controls::Control::Scan => "serve:scan".to_owned(),
+                };
+                self.hit(c, rect.x, rect.y, rect.w, rect.h, &key);
+            }
             self.btn(c, x, t + 586, 132, 42, "rekey", "Rotate key", 0);
             self.btn(c, x + s - 232, t + 586, 102, 42, "close", "Back", 0);
             self.btn(c, x + s - 120, t + 586, 120, 42, "apply", "Apply", 1);
@@ -418,26 +455,72 @@ impl App {
             false,
             SOFT,
         );
+        let is_duplicate = j.phase == "Duplicate";
+        let existing_dup_mp4 = if is_duplicate && !self.cfg.dest.trim().is_empty() {
+            crate::queue::find_existing_copy(std::path::Path::new(&self.cfg.dest), &j.name)
+                .ok()
+                .flatten()
+                .filter(|p| {
+                    p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+                })
+        } else {
+            None
+        };
         if !j.note.is_empty() {
-            self.btn(c, x, t + 341, 134, 36, "copy", "Copy details", 0)
+            self.btn(c, x, t + 341, if is_duplicate { 118 } else { 124 }, 36, "copy", "Copy details", 0)
         }
         if can {
-            self.btn(c, x + 144, t + 341, 126, 36, "archive", "Archive job", 0);
-            self.btn(c, x + 280, t + 341, 108, 36, "remove_job", "Remove", 0);
+            let ax = if is_duplicate { x + 126 } else { x + 134 };
+            let aw = if is_duplicate { 110 } else { 126 };
+            self.btn(c, ax, t + 341, aw, 36, "archive", "Archive job", 0);
+            self.btn(c, ax + aw + 8, t + 341, if is_duplicate { 92 } else { 108 }, 36, "remove_job", "Remove", 0);
+            if is_duplicate && existing_dup_mp4.is_some() {
+                self.btn(c, ax + aw + 108, t + 341, 134, 36, "duplicate_resync", "Resync existing", 2);
+            }
         } else if !j.active() {
             if !j.id.starts_with("folder:") {
-                self.btn(c, x + 144, t + 341, 134, 36, "remove_job", "Remove entry", 0);
+                self.btn(c, x + 132, t + 341, 108, 36, "remove_job", "Remove entry", 0);
             }
             if j.phase == "Saved" && j.saved.is_file() {
-                let dx = if j.id.starts_with("folder:") { x + 144 } else { x + 288 };
-                self.btn(c, dx, t + 341, 134, 36, "delete_saved_file", "Delete file", 4);
-                self.btn(c, dx + 144, t + 341, 122, 36, "convert_job", "Convert…", 2);
+                let is_mp4 = j
+                    .saved
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+                if j.id.starts_with("folder:") {
+                    self.btn(c, x + 132, t + 341, 116, 36, "delete_saved_file", "Delete file", 4);
+                    self.btn(c, x + 256, t + 341, 110, 36, "convert_job", "Convert…", 2);
+                    if is_mp4 {
+                        self.btn(c, x + 374, t + 341, 110, 36, "resync_saved_file", "Resync…", 2);
+                    }
+                } else {
+                    self.btn(c, x + 248, t + 341, 98, 36, "delete_saved_file", "Delete file", 4);
+                    self.btn(c, x + 354, t + 341, 98, 36, "convert_job", "Convert…", 2);
+                    if is_mp4 {
+                        self.btn(c, x + 460, t + 341, 104, 36, "resync_saved_file", "Resync…", 2);
+                    }
+                }
             }
         }
-        if self.cfg.queen && j.drive.as_ref().is_some_and(|d|d.kind=="DVD") && (can || Self::can_take_over(&j)){
+        if !is_duplicate && self.cfg.queen && j.drive.as_ref().is_some_and(|d|d.kind=="DVD") && (can || Self::can_take_over(&j)){
             self.btn(c,x+398,t+341,158,36,"job_menu","DVD menu",2);
         }
-        if can && j.can_repair() {
+        if is_duplicate {
+            self.btn(c, x, t + 383, 164, 36, "duplicate_replace", "Replace original", 4);
+            self.btn(c, x + 174, t + 383, 166, 36, "duplicate_side_by_side", "Save side-by-side", 2);
+            c.txt(
+                x + 350,
+                t + 393,
+                s - 350,
+                "Swaps only after full verify",
+                13,
+                false,
+                MUTED,
+            );
+        } else if can && j.can_repair() {
             self.btn(c,x,t+383,165,36,"donor","Match DVD folder",2);
             self.btn(c,x+174,t+383,162,36,"scene_search","Copy search link",0);
             c.txt(x+350,t+393,s-350,"Title and estimated chapter",13,false,MUTED);
@@ -502,6 +585,8 @@ impl App {
             ("close","Done")
         } else if j.phase == "Review" {
             ("retry", "Convert")
+        } else if j.phase == "Duplicate" && clean(&self.title) == j.name {
+            ("duplicate_side_by_side", "Save both")
         } else {
             ("retry", "Retry")
         };
@@ -588,6 +673,7 @@ impl App {
     /// Carries the persisted capture selection from unified `studio.json` into
     /// the picker: the picker shows what the product really runs with.
     pub(crate) fn load_cap_selection(&mut self) {
+        let stamp = crate::engine_cli::StudioSettingsStamp::current();
         let registry = match crate::capture_select::load_registry() {
             Ok(registry) => registry,
             Err(e) => {
@@ -598,7 +684,7 @@ impl App {
                 return;
             }
         };
-        self.studio_settings = registry.clone();
+        self.apply_loaded_studio_settings(registry.clone(), stamp);
         self.refresh_settings_validation();
         let (source, _) =
             crate::capture_select::capture_setting(&registry, crate::capture_select::SOURCE_KEY);
@@ -1293,6 +1379,7 @@ impl App {
             return;
         }
         if self.page == Page::Operations {self.operation.input(s);return}
+        if self.page == Page::Restore {self.restore_input(s);return}
         if self.page==Page::Batch{return self.batch_text(s)}
         if self.page == Page::Settings {
             if let Some((active_key, draft)) = self.settings_editing.as_mut() {
@@ -1356,6 +1443,29 @@ impl App {
                             Ok(()) => self.persist_capture_studio_widgets(),
                             Err(e) => self.status = format!("Macro pad error: {e}"),
                         }
+                    }
+                }
+            }
+            return;
+        }
+        // The audio mastering panel's two text controls: the soundtrack path
+        // and the target loudness. Both carry typed text; the target parses
+        // when its Set button runs.
+        if self.page == Page::Capture
+            && matches!(self.cap_editing.as_str(), "am_source" | "am_target")
+        {
+            for ch in s.chars() {
+                if ch == '\u{8}' {
+                    if self.cap_editing == "am_source" {
+                        self.am_source_buf.pop();
+                    } else {
+                        self.am_target_buf.pop();
+                    }
+                } else if !ch.is_control() {
+                    if self.cap_editing == "am_source" {
+                        self.am_source_buf.push(ch);
+                    } else {
+                        self.am_target_buf.push(ch);
                     }
                 }
             }
@@ -1517,6 +1627,10 @@ impl App {
         if !accelerator_only_without_folder && (!self.edit.dest.is_empty() || self.page != Page::Connections) {
             self.edit.validate()?;
         }
+        if self.page == Page::Connections {
+            self.serve_controls.validate()?;
+            self.serve_controls.store(&mut self.edit);
+        }
         let accelerator = &self.edit.extra;
         if let Some((key, value)) = accelerator.invalid_policy_rows.first() {
             return Err(format!("Invalid saved {key} value {value:?}. Enter a replacement in Settings."));
@@ -1531,6 +1645,33 @@ impl App {
         }
         fs::create_dir_all(home()).msg()?;
         save(&home().join("settings"), &self.edit.data())?;
+        let _ = self.studio_settings.set_user(
+            "daemon.mcp",
+            crate::settings_registry::SettingValue::Bool(self.edit.mcp),
+        );
+        let _ = self.studio_settings.set_user(
+            "daemon.acp",
+            crate::settings_registry::SettingValue::Bool(self.edit.extra.serve_acp),
+        );
+        let _ = self.studio_settings.set_user(
+            "daemon.a2a",
+            crate::settings_registry::SettingValue::Bool(self.edit.extra.serve_a2a),
+        );
+        let _ = self.studio_settings.set_user(
+            "daemon.share",
+            crate::settings_registry::SettingValue::Bool(self.edit.share),
+        );
+        let _ = self.studio_settings.set_user(
+            "daemon.advertise",
+            crate::settings_registry::SettingValue::Bool(self.edit.advertise),
+        );
+        let effective_port = crate::overrides::resolve_serve_port(&self.edit.extra)
+            .value
+            .unwrap_or(crate::serve_controls::SERVE_PORT);
+        let _ = self.studio_settings.set_user(
+            "daemon.serve_port",
+            crate::settings_registry::SettingValue::Int(i64::from(effective_port)),
+        );
         crate::engine_cli::save_runtime_settings(&self.studio_settings)?;
         crate::accelerator::configure(
             &accelerator.accelerator,
@@ -1541,7 +1682,11 @@ impl App {
         self.cfg = self.edit.clone();
         self.connect();
         self.page = Page::Main;
-        if self.cfg.mcp && !self.network.starts_with("http") {
+        let any_endpoint = self.cfg.mcp
+            || self.cfg.extra.serve_acp
+            || self.cfg.extra.serve_a2a
+            || self.serve_controls.enabled.iter().any(|on| *on);
+        if any_endpoint && !self.network.starts_with("http") {
             self.status = self.network.clone();
             return Ok(());
         }
@@ -1573,6 +1718,7 @@ impl App {
             self.settings_editing = None;
         }
         if key == "operations_page" || key.starts_with("op:") {return self.operation_action(key)}
+        if key == "restore_page" || key.starts_with("restore:") {return self.restore_action(key)}
         if let Some(res) = self.handle_advanced_action(key) {
             return res;
         }
@@ -1637,9 +1783,112 @@ impl App {
             "auto" => self.edit.auto = !self.edit.auto,
             "eject" => self.edit.eject = !self.edit.eject,
             "hw" => self.edit.hw = !self.edit.hw,
-            "mcp" => {self.edit.mcp=!self.edit.mcp;if !self.edit.mcp{self.edit.share=false;self.edit.advertise=false}},
- "share"=>{self.edit.share=!self.edit.share;if self.edit.share{self.edit.mcp=true}else{self.edit.advertise=false}},
- "announce"=>{self.edit.advertise=!self.edit.advertise;if self.edit.advertise{self.edit.share=true;self.edit.mcp=true}},
+            "mcp" => {
+                self.serve_controls.toggle(crate::serve_controls::Endpoint::Mcp);
+                if !self.serve_controls.enabled.iter().any(|on| *on) {
+                    self.serve_controls.set_binding(crate::serve_controls::Binding::Loopback);
+                    let _ = self.serve_controls.set_discovery(false);
+                }
+                self.serve_controls.store(&mut self.edit);
+            }
+            "acp" => {
+                self.serve_controls.toggle(crate::serve_controls::Endpoint::Acp);
+                if !self.serve_controls.enabled.iter().any(|on| *on) {
+                    self.serve_controls.set_binding(crate::serve_controls::Binding::Loopback);
+                    let _ = self.serve_controls.set_discovery(false);
+                }
+                self.serve_controls.store(&mut self.edit);
+            }
+            "a2a" => {
+                self.serve_controls.toggle(crate::serve_controls::Endpoint::A2a);
+                if !self.serve_controls.enabled.iter().any(|on| *on) {
+                    self.serve_controls.set_binding(crate::serve_controls::Binding::Loopback);
+                    let _ = self.serve_controls.set_discovery(false);
+                }
+                self.serve_controls.store(&mut self.edit);
+            }
+            "share" => {
+                self.edit.share = !self.edit.share;
+                if self.edit.share {
+                    if !(self.edit.mcp || self.edit.extra.serve_acp || self.edit.extra.serve_a2a) {
+                        self.edit.mcp = true;
+                    }
+                    self.serve_controls.set_binding(crate::serve_controls::Binding::detect());
+                } else {
+                    self.edit.advertise = false;
+                    self.serve_controls.set_binding(crate::serve_controls::Binding::Loopback);
+                    let _ = self.serve_controls.set_discovery(false);
+                }
+                self.serve_controls.enabled = [
+                    self.edit.mcp,
+                    self.edit.extra.serve_acp,
+                    self.edit.extra.serve_a2a,
+                ];
+                self.serve_controls.store(&mut self.edit);
+            }
+            "announce" => {
+                let next = !self.serve_controls.discovery.advertise;
+                if next && self.serve_controls.binding.listen_address().is_none() {
+                    if let Some(ip) = crate::serve_controls::Binding::overlay() {
+                        self.serve_controls.set_binding(crate::serve_controls::Binding::Overlay(ip));
+                    }
+                }
+                if let Err(err) = self.serve_controls.set_discovery(next) {
+                    return Err(err);
+                }
+                if next && !self.serve_controls.enabled.iter().any(|on| *on) {
+                    self.serve_controls.enabled[crate::serve_controls::Endpoint::Mcp as usize] = true;
+                }
+                self.serve_controls.store(&mut self.edit);
+            }
+            "serve:port_down" => {
+                self.serve_controls.step_port(-1)?;
+                self.serve_controls.store(&mut self.edit);
+            }
+            "serve:port_up" => {
+                self.serve_controls.step_port(1)?;
+                self.serve_controls.store(&mut self.edit);
+            }
+            "serve:scan" => {
+                let tx = self.notice_tx.clone();
+                let mut controls = self.serve_controls.clone();
+                self.peer_status = "Scanning local network for serving peers…".into();
+                thread::spawn(move || {
+                    let result = match controls.scan() {
+                        Ok(peers) if peers.is_empty() => {
+                            ("No serving peers found on this network.".to_owned(), None)
+                        }
+                        Ok(peers) => (
+                            peers
+                                .iter()
+                                .map(crate::serve_controls::Peer::url)
+                                .collect::<Vec<_>>()
+                                .join("   "),
+                            None,
+                        ),
+                        Err(err) => (err, None),
+                    };
+                    let _ = tx.send(result);
+                });
+            }
+            _ if key.starts_with("serve:binding:") => {
+                let index = key["serve:binding:".len()..]
+                    .parse::<usize>()
+                    .map_err(|_| "Invalid binding selection")?;
+                let options = self.serve_controls.binding_options();
+                let choice = *options.get(index).ok_or("Binding option is unavailable")?;
+                if !choice.bindable() {
+                    return Err(
+                        "Local network address is discovery-only; bind This machine or Private network."
+                            .into(),
+                    );
+                }
+                self.serve_controls.set_binding(choice);
+                if choice.listen_address().is_none() {
+                    let _ = self.serve_controls.set_discovery(false);
+                }
+                self.serve_controls.store(&mut self.edit);
+            }
  "usepeer"=>{self.edit.ai="@paired".into();self.edit.remote=true;self.edit.detail=false;self.edit.queen=false;if self.edit.height==0{self.edit.height=1080}},
  "loadpeer"=>if let Some(p)=pick(self.win,false,"Choose a private Disc Library .peer file"){
  let cl=crate::net::Client::load(&p)?;fs::create_dir_all(home()).msg()?;
@@ -1688,7 +1937,7 @@ impl App {
          self.edit.device = self.peer_devices[next].0.clone();
      }
  },
- "rekey"=>{if confirm(self.win,"Replace this server's token? All previously paired harnesses will need the new token."){self.mcp.set(false);fs::create_dir_all(home()).msg()?;save(&home().join("harness-v2.key"),&crate::net::random())?;self.connect()}},
+ "rekey"=>{if confirm(self.win,"Replace this server's token? All previously paired harnesses will need the new token."){self.mcp.set_endpoints([false; 3]);crate::bridge::rotate_server_key(&home())?;self.connect()}},
  "pause_job"=>{let j=&self.jobs[ii];if j.active(){j.control(false,!j.paused.load(Ordering::Relaxed))?;}},
             "unwatch" => self.edit.watch.clear(),
             "unai" => {
@@ -1709,11 +1958,10 @@ impl App {
             "destination" => self.open(self.cfg.dest.clone().into())?,
             "settings_page" => {
                 self.cap_editing.clear();
-                if self.settings_editing.is_none() {
-                    if let Ok(reg) = crate::engine_cli::runtime_settings() {
-                        self.studio_settings = reg;
-                        self.refresh_settings_validation();
-                    }
+                if self.settings_editing.is_none()
+                    && self.reload_studio_settings_from_disk().is_ok()
+                {
+                    self.refresh_settings_validation();
                 }
                 self.page = Page::Settings;
             }
@@ -1744,6 +1992,7 @@ impl App {
                 } else {
                     self.stream_deck.sync_playbooks(&self.mcp.studio_playbooks());
                 }
+                self.reload_audio_mastering_target();
                 self.page = Page::Capture;
             }
             "cap_pb_open" => {
@@ -2210,6 +2459,56 @@ impl App {
             }
             "cap_mode:studio" => {
                 self.cap_mode = crate::capture::CaptureMode::Studio;
+            }
+            "capture_pause_toggle" => {
+                let active_controller = self
+                    .capture
+                    .as_ref()
+                    .map(|cap| (cap.pause_controller(), Some(cap.frames())))
+                    .or_else(|| {
+                        crate::recording_pause::active_controller()
+                            .ok()
+                            .map(|controller| (controller, None))
+                    });
+                if let Some((controller, frames)) = active_controller {
+                    let pause_enabled = crate::engine_cli::runtime_settings()
+                        .ok()
+                        .and_then(|settings| settings.get_bool("recording.pause_enabled").ok())
+                        .unwrap_or(true);
+                    match crate::recording_pause::perform_action(
+                        &controller,
+                        crate::recording_pause::PauseAction::Toggle,
+                        pause_enabled,
+                    ) {
+                        Ok(status) => {
+                            if status.state == crate::recording_pause::PauseState::Paused {
+                                self.status = match frames {
+                                    Some(count) => format!(
+                                        "Recording paused at {} ({count} frames captured).",
+                                        crate::recording_pause::format_clock(
+                                            status.recorded_duration
+                                        ),
+                                    ),
+                                    None => format!(
+                                        "Recording paused at {}.",
+                                        crate::recording_pause::format_clock(
+                                            status.recorded_duration
+                                        ),
+                                    ),
+                                };
+                            } else {
+                                self.status = format!(
+                                    "Recording resumed after {} paused ({} recorded).",
+                                    crate::recording_pause::format_clock(status.paused_duration),
+                                    crate::recording_pause::format_clock(status.recorded_duration)
+                                );
+                            }
+                        }
+                        Err(e) => self.status = format!("Pause error: {e}"),
+                    }
+                } else {
+                    self.status = "No recording is active".into();
+                }
             }
             "capture_toggle" => {
                 if self.capture.is_some() {
@@ -2695,6 +2994,133 @@ impl App {
                     &mut self.stream_deck,
                 );
             }
+            // The audio mastering panel drives the mastering widget through
+            // the engine: load a real soundtrack, measure it, master it to the
+            // persisted target and save the report and the mastered file.
+            "am_load" => {
+                let path = self.am_source_buf.trim().to_owned();
+                if path.is_empty() {
+                    self.status = "Enter the soundtrack file to load.".into();
+                } else {
+                    let path = std::path::PathBuf::from(&path);
+                    match self.audio_mastering.load_media(&path) {
+                        Ok(()) => {
+                            let frames = self.audio_mastering.soundtrack().frames();
+                            self.status = format!("Loaded {frames} frames from {}.", path.display());
+                        }
+                        Err(e) => self.status = format!("Mastering error: {e}"),
+                    }
+                }
+            }
+            "am_format" => {
+                let cycle = disc_library::audio_codecs::FORMAT_CYCLE;
+                let current = self.audio_mastering.output_format();
+                let next_idx = cycle
+                    .iter()
+                    .position(|&item| item == current)
+                    .map(|idx| (idx + 1) % cycle.len())
+                    .unwrap_or(0);
+                let next = cycle[next_idx];
+                match self.audio_mastering.set_output_format(next) {
+                    Ok(()) => {
+                        self.persist_audio_mastering();
+                        self.status = format!("Mastering output format set to {next}.");
+                    }
+                    Err(e) => self.status = format!("Mastering error: {e}"),
+                }
+            }
+            "am_measure" => match self.audio_mastering.run("measure_loudness", None) {
+                Ok(_) => {
+                    self.status = self
+                        .audio_mastering
+                        .status_lines()
+                        .first()
+                        .cloned()
+                        .unwrap_or_default();
+                }
+                Err(e) => self.status = format!("Mastering error: {e}"),
+            },
+            "am_master" => match self.audio_mastering.run("apply_mastering", None) {
+                Ok(_) => {
+                    self.status = self.audio_mastering.result_lines().join(" ");
+                }
+                Err(e) => self.status = format!("Mastering error: {e}"),
+            },
+            "am_save" => {
+                if self.am_source_buf.trim().is_empty() {
+                    self.status = "Enter the soundtrack path before saving the mastered file.".into();
+                } else {
+                    let source = std::path::Path::new(self.am_source_buf.trim());
+                    let stem = source
+                        .file_stem()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "mastered".to_owned());
+                    let ext = if self.audio_mastering.output_format() != "auto" {
+                        self.audio_mastering.output_format().to_owned()
+                    } else {
+                        source
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .and_then(disc_library::audio_codecs::AudioFormat::from_extension)
+                            .map(|fmt| fmt.extension().to_owned())
+                            .unwrap_or_else(|| "flac".to_owned())
+                    };
+                    let mastered = source.with_file_name(format!("{stem}_mastered.{ext}"));
+                    match self.audio_mastering.save_mastered(&mastered) {
+                        Ok(()) => {
+                            self.status = format!("Mastered soundtrack saved to {}.", mastered.display());
+                        }
+                        Err(e) => self.status = format!("Mastering error: {e}"),
+                    }
+                }
+            }
+            "am_export" => match self.audio_mastering.run("export_report", None) {
+                Ok(Some(document)) => {
+                    let path = home().join("mastering_report.json");
+                    if let Err(e) = fs::create_dir_all(home()).and_then(|()| fs::write(&path, &document)) {
+                        self.status = format!("Mastering error: {e}");
+                    } else {
+                        self.status = format!("Mastering report saved to {}.", path.display());
+                    }
+                }
+                Ok(None) => self.status = "The mastering holds no report to export.".into(),
+                Err(e) => self.status = format!("Mastering error: {e}"),
+            },
+            "am_target_set" => match self.am_target_buf.trim().parse::<f64>() {
+                Ok(target) if target.is_finite() => {
+                    let args = serde_json::json!({"target_loudness": target}).to_string();
+                    match self.audio_mastering.run("set_target_loudness", Some(&args)) {
+                        Ok(_) => {
+                            self.persist_audio_mastering();
+                            self.status = format!("Mastering target set to {target} LUFS.");
+                        }
+                        Err(e) => self.status = format!("Mastering error: {e}"),
+                    }
+                }
+                _ => self.status = "The mastering target must be a number.".into(),
+            },
+            k if k.starts_with("am_arrangement:") => {
+                let name = &k["am_arrangement:".len()..];
+                let args = serde_json::json!({"arrangement": name}).to_string();
+                match self.audio_mastering.run("select_arrangement", Some(&args)) {
+                    Ok(_) => {
+                        self.persist_audio_mastering();
+                        self.status = format!("Mastering arrangement set to {name}.");
+                    }
+                    Err(e) => self.status = format!("Mastering error: {e}"),
+                }
+            }
+            k if k.starts_with("am_low_frequency:") => {
+                let name = &k["am_low_frequency:".len()..];
+                let args = serde_json::json!({"routing": name}).to_string();
+                match self.audio_mastering.run("select_low_frequency", Some(&args)) {
+                    Ok(_) => {
+                        self.persist_audio_mastering();
+                        self.status = format!("Low-frequency routing set to {name}.");
+                    }
+                    Err(e) => self.status = format!("Mastering error: {e}"),
+                }
+            }
             "disc_log" => {
                 let dir=crate::reliability::export()?;
                 self.open(dir)?;
@@ -2715,6 +3141,7 @@ impl App {
             }
             "reset" => {
                 self.edit = self.cfg.clone();
+                self.serve_controls = crate::serve_controls::ServeControls::load(&self.edit);
                 self.status = "Reverted pending changes.".into()
             }
             "nextdrive" => self.di = (self.di + 1) % self.drives.len().max(1),
@@ -2773,7 +3200,10 @@ impl App {
                     self.pair(ii, p)
                 }
             }
-            "connections" | "listen" => self.page = Page::Connections,
+            "connections" | "listen" => {
+                self.serve_controls = crate::serve_controls::ServeControls::load(&self.edit);
+                self.page = Page::Connections;
+            }
             "close" => self.close(),
             "scene_search"=>{
                 let url=self.jobs[ii].scene_search()?;
@@ -2866,6 +3296,66 @@ impl App {
             }
             "earlier" => self.jobs[ii].pick = self.jobs[ii].pick.saturating_sub(1),
             "later" => self.jobs[ii].pick += 1,
+            "resync_saved_file" => {
+                let p = self.jobs[ii].saved.clone();
+                if p.is_file() {
+                    self.open_audio_resync(Some(p));
+                }
+            }
+            "duplicate_resync" => {
+                let title = clean(&self.title);
+                let name = if title.is_empty() {
+                    self.jobs[ii].name.clone()
+                } else {
+                    title
+                };
+                if let Ok(Some(existing)) =
+                    crate::queue::find_existing_copy(std::path::Path::new(&self.cfg.dest), &name)
+                {
+                    if existing.is_file() {
+                        self.open_audio_resync(Some(existing));
+                    } else {
+                        return Err("Existing item is a folder; open Library → Audio Resync and pick the MP4 inside.".into());
+                    }
+                } else {
+                    return Err("Existing movie file was not found in your movie folder.".into());
+                }
+            }
+            "duplicate_replace" | "duplicate_side_by_side" => {
+                if self.cfg != self.edit {
+                    return Err("Apply your settings before retrying".into());
+                }
+                let title = clean(&self.title);
+                if title.is_empty() {
+                    return Err("Enter a valid movie name".into());
+                }
+                let mode = if key == "duplicate_replace" {
+                    crate::queue::DuplicateResolution::ReplaceExisting
+                } else {
+                    crate::queue::DuplicateResolution::SaveSideBySide
+                };
+                let j = &mut self.jobs[ii];
+                if !j.active() && j.phase != "Saved" {
+                    j.name = title;
+                    j.duplicate_resolution = mode;
+                    j.manual = Arc::new(AtomicBool::new(false));
+                    remember(&j.label, &j.name);
+                    j.stop = Arc::new(AtomicBool::new(false));
+                    j.paused = Arc::new(AtomicBool::new(false));
+                    j.phase = "Scanning".into();
+                    j.note = if mode == crate::queue::DuplicateResolution::ReplaceExisting {
+                        "Ripping verified replacement (original stays safe until verified)".into()
+                    } else {
+                        "Saving side-by-side copy alongside existing movie".into()
+                    };
+                    j.trigger = "retry";
+                    j.clone().spawn(self.tx.clone(), self.cfg.clone(), true);
+                    self.mcp.update(&self.jobs);
+                    self.close();
+                    self.tab = 0;
+                    self.offset = 0;
+                }
+            }
             "retry" => {
                 if self.cfg != self.edit {
                     return Err("Apply your settings before retrying".into());
@@ -2951,6 +3441,47 @@ impl App {
         {
             self.status = format!("Save widget state error: {e}");
         }
+    }
+
+    /// Store the mastering target the widget works with, the way the CLI and
+    /// the RPC persist it, so every surface reads the same delivery target.
+    fn persist_audio_mastering(&mut self) {
+        let target = self.audio_mastering.target().target_loudness;
+        let arrangement = self.audio_mastering.arrangement_name();
+        let routing = self.audio_mastering.low_frequency_name();
+        let format = self.audio_mastering.output_format();
+        if let Err(e) =
+            crate::engine_cli::save_audio_mastering_target(target, arrangement, routing, format)
+        {
+            self.status = format!("Save mastering target error: {e}");
+        }
+    }
+
+    /// Re-apply the persisted mastering target when the capture workspace
+    /// opens, so changes made through the CLI or the RPC reach the widget.
+    fn reload_audio_mastering_target(&mut self) {
+        let (target_lufs, arrangement, low_frequency, format) =
+            match crate::engine_cli::load_audio_mastering_target() {
+                Ok(values) => values,
+                Err(e) => {
+                    self.status = format!("Mastering target error: {e}");
+                    return;
+                }
+            };
+        let _ = self.audio_mastering.run(
+            "set_target_loudness",
+            Some(&serde_json::json!({"target_loudness": target_lufs}).to_string()),
+        );
+        let _ = self.audio_mastering.run(
+            "select_arrangement",
+            Some(&serde_json::json!({"arrangement": arrangement}).to_string()),
+        );
+        let _ = self.audio_mastering.run(
+            "select_low_frequency",
+            Some(&serde_json::json!({"routing": low_frequency}).to_string()),
+        );
+        let _ = self.audio_mastering.set_output_format(&format);
+        self.am_target_buf = target_lufs.to_string();
     }
 
     fn sync_selected_widget_source(&mut self) {

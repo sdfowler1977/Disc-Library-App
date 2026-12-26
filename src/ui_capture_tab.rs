@@ -940,25 +940,63 @@ impl App {
             if self.cap_is_tv { 2 } else { 0 },
         );
 
+        let capture_pause = self.capture.as_ref().and_then(|cap| cap.pause_status().ok());
+        let capture_paused = capture_pause
+            .as_ref()
+            .is_some_and(|status| status.state == crate::recording_pause::PauseState::Paused);
         let status_line = if let Some(ref cap) = self.capture {
-            let secs = cap.elapsed().as_secs();
+            let secs = capture_pause
+                .as_ref()
+                .map(|status| status.recorded_duration.as_secs())
+                .unwrap_or_else(|| cap.elapsed().as_secs());
             let frames = cap.frames();
-            format!("Recording {:02}:{:02}  ({frames} frames)", secs / 60, secs % 60)
+            if capture_paused {
+                let paused = capture_pause
+                    .as_ref()
+                    .map(|status| crate::recording_pause::format_clock(status.paused_duration))
+                    .unwrap_or_else(|| "00:00".into());
+                format!(
+                    "Paused {paused}  ({frames} frames, recorded {:02}:{:02})",
+                    secs / 60,
+                    secs % 60
+                )
+            } else {
+                format!("Recording {:02}:{:02}  ({frames} frames)", secs / 60, secs % 60)
+            }
         } else {
             let target_dir = self.capture_output_dir();
             format!("Folder: {}", target_dir.display())
         };
         let start_w = 136;
         let start_x = left + lw - pad - start_w;
+        let pause_w = 84;
+        let pause_gap = 6;
+        let pause_x = if self.capture.is_some() {
+            start_x - pause_gap - pause_w
+        } else {
+            start_x
+        };
         c.txt(
             left_x + 246,
             top + 213,
-            (start_x - (left_x + 252)).max(40),
+            (pause_x - pause_gap - (left_x + 246)).max(40),
             &status_line,
             11,
             false,
             SOFT,
         );
+        if self.capture.is_some() {
+            self.cap_btn(
+                c,
+                pause_x,
+                top + 210,
+                pause_w,
+                18,
+                "capture_pause_toggle",
+                if capture_paused { "Resume" } else { "Pause" },
+                if capture_paused { 2 } else { 0 },
+            );
+        }
         self.cap_btn(
             c,
             start_x,
@@ -1068,13 +1106,16 @@ impl App {
             MUTED,
         );
 
-        // Middle row: Capture Studio + Macro Pad dock panes.
+        // Middle row: Capture Studio, Audio Mastering, and Macro Pad dock panes.
         let strip_y = h - 178;
         let ws_y = top + top_h + 8;
         let ws_h = (strip_y - ws_y - 8).max(206);
-        let cs_w = ((full_w - gap) * 53) / 100;
-        let pad_x = left + cs_w + gap;
-        let pad_w = full_w - cs_w - gap;
+        let avail_w = full_w - 2 * gap;
+        let cs_w = (avail_w * 42) / 100;
+        let am_x = left + cs_w + gap;
+        let am_w = (avail_w * 28) / 100;
+        let pad_x = am_x + am_w + gap;
+        let pad_w = full_w - cs_w - am_w - 2 * gap;
 
         let cs_mode = self.capture_studio.mode();
         let cs_sel = self.capture_studio.selected_source_index();
@@ -1102,7 +1143,13 @@ impl App {
         } else {
             "Basic Mode"
         };
-        let cs_badge = if cs_recording {
+        let cs_pause = self.capture.as_ref().and_then(|cap| cap.pause_status().ok());
+        let cs_paused = cs_pause
+            .as_ref()
+            .is_some_and(|status| status.state == crate::recording_pause::PauseState::Paused);
+        let cs_badge = if cs_paused {
+            "PAUSED"
+        } else if cs_recording {
             "REC"
         } else if cs_streaming {
             "STREAM"
@@ -1185,7 +1232,7 @@ impl App {
             c,
             cs_ix + 202,
             ey,
-            (cs_iw - 202).max(220),
+            (cs_iw - 202).max(160),
             26,
             &[
                 ("cs_transition:cut", "Cut", cs_transition == crate::dazzle_capture_studio_widgets::SceneTransition::Cut),
@@ -1197,7 +1244,7 @@ impl App {
 
         // Transport row
         let ty = cs_body + 106;
-        let tbw = (cs_iw - 16) / 3;
+        let tbw = (cs_iw - 24) / 4;
         self.btn(
             c,
             cs_ix,
@@ -1208,9 +1255,30 @@ impl App {
             if cs_recording { "Stop recording" } else { "Record" },
             if cs_recording { 4 } else { 1 },
         );
+        let cs_pause_label = if cs_paused {
+            format!(
+                "Resume ({})",
+                cs_pause
+                    .as_ref()
+                    .map(|status| crate::recording_pause::format_clock(status.paused_duration))
+                    .unwrap_or_else(|| "00:00".into())
+            )
+        } else {
+            "Pause".to_string()
+        };
         self.btn(
             c,
             cs_ix + tbw + 8,
+            ty,
+            tbw,
+            28,
+            "capture_pause_toggle",
+            &cs_pause_label,
+            if cs_paused { 2 } else { 0 },
+        );
+        self.btn(
+            c,
+            cs_ix + (tbw + 8) * 2,
             ty,
             tbw,
             28,
@@ -1218,7 +1286,7 @@ impl App {
             if cs_streaming { "Stop stream" } else { "Stream" },
             if cs_streaming { 4 } else { 0 },
         );
-        self.btn(c, cs_ix + (tbw + 8) * 2, ty, tbw, 28, "cs_clip", "Save clip", 0);
+        self.btn(c, cs_ix + (tbw + 8) * 3, ty, tbw, 28, "cs_clip", "Save clip", 0);
 
         let cs_clip_note = match &cs_last_clip {
             Some(receipt) => format!("last clip {} s ({} pkts)", receipt.requested_seconds, receipt.packet_count),
@@ -1240,6 +1308,153 @@ impl App {
             11,
             false,
             MUTED,
+        );
+
+        // Center middle pane: Audio Mastering.
+        let am_fmt_label = if self.audio_mastering.output_format() == "auto" {
+            "AUTO".to_owned()
+        } else {
+            self.audio_mastering.output_format().to_ascii_uppercase()
+        };
+        let am_body = c.dock_pane(
+            am_x,
+            ws_y,
+            am_w,
+            ws_h,
+            "AUDIO MASTERING",
+            &am_fmt_label,
+            CYAN,
+        );
+        let am_ix = am_x + 10;
+        let am_iw = (am_w - 20).max(200);
+        let am_load_w = 56;
+        let am_src_w = (am_iw - am_load_w - 6).max(60);
+        let am_source_buf = self.am_source_buf.clone();
+        self.cap_field(
+            c,
+            am_ix,
+            am_body + 6,
+            am_src_w,
+            24,
+            "capedit:am_source",
+            &am_source_buf,
+            "soundtrack.flac",
+        );
+        self.btn(
+            c,
+            am_ix + am_iw - am_load_w,
+            am_body + 6,
+            am_load_w,
+            24,
+            "am_load",
+            "Load",
+            0,
+        );
+        let cur_arr = self.audio_mastering.arrangement_name();
+        self.seg_row(
+            c,
+            am_ix,
+            am_body + 36,
+            am_iw,
+            24,
+            &[
+                ("am_arrangement:source", "Src", cur_arr == "source"),
+                ("am_arrangement:mono", "Mono", cur_arr == "mono"),
+                ("am_arrangement:stereo", "Ster", cur_arr == "stereo"),
+                ("am_arrangement:surround_five", "5ch", cur_arr == "surround_five"),
+                ("am_arrangement:surround_seven", "7ch", cur_arr == "surround_seven"),
+            ],
+        );
+        let cur_lfr = self.audio_mastering.low_frequency_name();
+        self.seg_row(
+            c,
+            am_ix,
+            am_body + 66,
+            am_iw,
+            24,
+            &[
+                ("am_low_frequency:drop", "Drop", cur_lfr == "drop"),
+                ("am_low_frequency:to_surround", "To surr", cur_lfr == "to_surround"),
+                ("am_low_frequency:to_front", "To front", cur_lfr == "to_front"),
+            ],
+        );
+        let am_target_buf = self.am_target_buf.clone();
+        self.cap_field(
+            c,
+            am_ix,
+            am_body + 96,
+            60,
+            24,
+            "capedit:am_target",
+            &am_target_buf,
+            "-16",
+        );
+        self.btn(c, am_ix + 64, am_body + 96, 40, 24, "am_target_set", "Set", 0);
+        let am_fmt_btn = if self.audio_mastering.output_format() == "auto" {
+            "Auto".to_owned()
+        } else {
+            self.audio_mastering.output_format().to_ascii_uppercase()
+        };
+        self.btn(
+            c,
+            am_ix + 108,
+            am_body + 96,
+            64,
+            24,
+            "am_format",
+            &am_fmt_btn,
+            if self.audio_mastering.output_format() != "auto" {
+                2
+            } else {
+                0
+            },
+        );
+        self.btn(
+            c,
+            am_ix + 176,
+            am_body + 96,
+            (am_iw - 176).max(24),
+            24,
+            "am_export",
+            "Export",
+            0,
+        );
+        let am_bw = ((am_iw - 12) / 3).max(24);
+        self.btn(c, am_ix, am_body + 126, am_bw, 26, "am_measure", "Measure", 0);
+        self.btn(
+            c,
+            am_ix + am_bw + 6,
+            am_body + 126,
+            am_bw,
+            26,
+            "am_master",
+            "Master",
+            2,
+        );
+        self.btn(
+            c,
+            am_ix + (am_bw + 6) * 2,
+            am_body + 126,
+            (am_iw - (am_bw + 6) * 2).max(24),
+            26,
+            "am_save",
+            "Save",
+            0,
+        );
+        let am_status = self
+            .audio_mastering
+            .status_lines()
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        c.txt(
+            am_ix,
+            ws_y + ws_h - 20,
+            am_iw,
+            &am_status,
+            11,
+            false,
+            SOFT,
         );
 
         // Right middle pane: Macro Pad.
@@ -2253,6 +2468,11 @@ impl App {
             Operation::FlushReplayBuffer => "Save replay buffer".to_owned(),
             Operation::ToggleRecording => "Toggle recording".to_owned(),
             Operation::ToggleStreaming => "Toggle streaming".to_owned(),
+            Operation::AddChapterMarker { label } if label.is_empty() => {
+                "Add chapter marker".to_owned()
+            }
+            Operation::AddChapterMarker { label } => format!("Add chapter marker: {label}"),
+            Operation::SplitRecording => "Split recording".to_owned(),
             Operation::RunMacro { name } => format!("Run macro: {name}"),
         }
     }

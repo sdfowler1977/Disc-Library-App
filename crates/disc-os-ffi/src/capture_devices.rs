@@ -349,6 +349,40 @@ pub fn scale_from_dpi(dpi: u32) -> u32 {
     (((dpi as u64).saturating_mul(100)) / 96).clamp(50, 500) as u32
 }
 
+/// Parse `Xft.dpi` from an X11 `RESOURCE_MANAGER` text blob, returning
+/// milli-DPI (`dpi * 1000`). Follows Xrm precedence where later matching
+/// lines override earlier ones and `Xft.dpi` outranks wildcard `*dpi`.
+pub fn parse_xft_dpi_from_resources(text: &str) -> Option<u32> {
+    let mut exact: Option<u32> = None;
+    let mut wildcard: Option<u32> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('!') || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = value.trim();
+        let parsed = val
+            .parse::<f64>()
+            .ok()
+            .filter(|dpi| dpi.is_finite() && *dpi > 0.0)
+            .map(|dpi| (dpi * 1000.0).round() as u32)
+            .filter(|dpi_x1000| *dpi_x1000 > 0);
+        let Some(dpi_x1000) = parsed else {
+            continue;
+        };
+        if key == "Xft.dpi" {
+            exact = Some(dpi_x1000);
+        } else if matches!(key, "*Xft.dpi" | "*.dpi" | "*dpi") {
+            wildcard = Some(dpi_x1000);
+        }
+    }
+    exact.or(wildcard)
+}
+
 /// The display that owns a window: the one whose center the window center
 /// sits in, and failing that the one it overlaps most. A window outside
 /// every display owns none.
@@ -1405,6 +1439,7 @@ mod platform {
     /// Open `$DISPLAY`, retrying briefly when a local X server (such as Xvfb
     /// without `-noreset`) is mid-generation-reset after a prior client closed.
     unsafe fn open_display_resilient(x: &XLib) -> P {
+        crate::platform_linux::init_threads();
         let first = unsafe { (x.open_display)(std::ptr::null_mut()) };
         if !first.is_null() {
             return first;
@@ -1563,6 +1598,51 @@ mod platform {
     /// geometry is device pixels, so this reports the density, never a scale
     /// the geometry would be multiplied by.
     fn desktop_dpi_x1000(display: P, x: &XLib) -> u32 {
+        // SAFETY: display is a live X11 connection; reading RESOURCE_MANAGER on
+        // the root window observes live xrdb updates directly without relying on
+        // XGetDefault's connection-lifetime cache.
+        unsafe {
+            let screen = (x.default_screen)(display);
+            let root = (x.root_window)(display, screen) as u64;
+            let atom = (x.intern_atom)(display, c"RESOURCE_MANAGER".as_ptr(), 1);
+            if atom != 0 && root > 1 {
+                let mut actual_type = 0u64;
+                let mut actual_format = 0i32;
+                let mut nitems = 0u64;
+                let mut bytes_after = 0u64;
+                let mut prop: *mut u8 = std::ptr::null_mut();
+                let rc = (x.get_window_property)(
+                    display,
+                    root,
+                    atom,
+                    0,
+                    16384,
+                    0,
+                    0,
+                    &mut actual_type,
+                    &mut actual_format,
+                    &mut nitems,
+                    &mut bytes_after,
+                    &mut prop,
+                );
+                if rc == 0 && !prop.is_null() {
+                    let parsed = if actual_format == 8 && nitems > 0 {
+                        let slice = std::slice::from_raw_parts(prop, nitems as usize);
+                        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                        let text = String::from_utf8_lossy(&slice[..end]);
+                        super::parse_xft_dpi_from_resources(&text)
+                    } else {
+                        None
+                    };
+                    (x.free)(prop as P);
+                    if let Some(dpi_x1000) = parsed {
+                        return dpi_x1000;
+                    }
+                } else if !prop.is_null() {
+                    (x.free)(prop as P);
+                }
+            }
+        }
         let program = std::ffi::CString::new("Xft").expect("the program name has no NUL");
         let setting = std::ffi::CString::new("dpi").expect("the setting name has no NUL");
         // SAFETY: display is a live connection and both names are NUL-terminated;
@@ -1571,25 +1651,40 @@ mod platform {
         if text.is_null() {
             return 96_000;
         }
-        let mut end = 0usize;
-        // SAFETY: text points at a NUL-terminated C string; the scan stops at
-        // the terminator or at the first byte that cannot start a number.
-        unsafe {
-            while *text.add(end) != 0
-                && ((*text.add(end) as u8).is_ascii_digit() || *text.add(end) as u8 == b'.')
-            {
-                end += 1;
-            }
-        }
-        let parsed = std::str::from_utf8(unsafe {
-            std::slice::from_raw_parts(text as *const u8, end)
-        })
-        .ok()
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|dpi| dpi.is_finite() && *dpi > 0.0);
+        // SAFETY: text points at a NUL-terminated C string.
+        let raw = unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy();
+        let trimmed = raw.trim();
+        let numeric: String = trimmed
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        let parsed = numeric
+            .parse::<f64>()
+            .ok()
+            .filter(|dpi| dpi.is_finite() && *dpi > 0.0);
         match parsed {
             Some(dpi) => (dpi * 1000.0).round() as u32,
             None => 96_000,
+        }
+    }
+
+    static X11_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Read the active X11 desktop density (`Xft.dpi` in milli-DPI), or `None`
+    /// when no X11 display is reachable.
+    pub fn current_desktop_dpi_x1000() -> Option<u32> {
+        let _guard = X11_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let x = xlib()?;
+        // SAFETY: open_display_resilient connects to $DISPLAY and closes it once read.
+        unsafe {
+            let display = open_display_resilient(x);
+            if display.is_null() {
+                return None;
+            }
+            (x.set_error_handler)(Some(ignore_x_error));
+            let dpi = desktop_dpi_x1000(display, x);
+            (x.close_display)(display);
+            Some(dpi)
         }
     }
 
@@ -1599,6 +1694,7 @@ mod platform {
     /// `Xft.dpi` resource reports the density. A server without XRandr falls
     /// back to its primary screen as one entry.
     pub fn enumerate_monitors() -> Vec<MonitorInfo> {
+        let _guard = X11_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(x) = xlib() else {
             return Vec::new();
         };
@@ -2261,6 +2357,30 @@ mod platform {
     }
 }
 
+/// Read the live desktop density in thousandths of a DPI (`96_000` == 96 DPI),
+/// or `None` when no interactive display is reachable.
+pub fn desktop_dpi_x1000() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        let monitors = platform::enumerate_monitors();
+        if let Some(primary) = monitors.iter().find(|m| m.primary).or_else(|| monitors.first()) {
+            if primary.dpi_x1000 > 0 {
+                return Some(primary.dpi_x1000);
+            }
+        }
+        let sys = crate::platform_win::dpi_for_system();
+        (sys > 0).then(|| sys.saturating_mul(1000))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        platform::current_desktop_dpi_x1000()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
+}
+
 /// Enumerate every display with bounds, primary flag and desktop scale.
 pub fn enumerate_monitors() -> Vec<MonitorInfo> {
     #[cfg(windows)]
@@ -2747,5 +2867,34 @@ mod tests {
         let _ = enumerate_windows();
         let _ = set_keep_awake(true);
         assert!(!set_dpi_awareness());
+    }
+
+    #[test]
+    fn parse_xft_dpi_from_resources_honors_exact_precedence_and_rejects_junk() {
+        assert_eq!(parse_xft_dpi_from_resources("Xft.dpi:\t144\n"), Some(144_000));
+        assert_eq!(
+            parse_xft_dpi_from_resources("  Xft.dpi : 120.5  \n"),
+            Some(120_500)
+        );
+        // Later Xft.dpi overrides earlier entries (Xrm last-wins semantics).
+        assert_eq!(
+            parse_xft_dpi_from_resources("Xft.dpi: 96\n! Xft.dpi: 240\nXft.dpi: 192\n"),
+            Some(192_000)
+        );
+        // Explicit Xft.dpi beats wildcard *dpi regardless of order.
+        assert_eq!(
+            parse_xft_dpi_from_resources("Xft.dpi: 144\n*dpi: 288\n"),
+            Some(144_000)
+        );
+        assert_eq!(
+            parse_xft_dpi_from_resources("*dpi: 168\n"),
+            Some(168_000)
+        );
+        // Non-positive, blank, commented, or malformed values return None.
+        assert_eq!(parse_xft_dpi_from_resources(""), None);
+        assert_eq!(parse_xft_dpi_from_resources("! Xft.dpi: 144\n"), None);
+        assert_eq!(parse_xft_dpi_from_resources("Xft.dpi: 0\n"), None);
+        assert_eq!(parse_xft_dpi_from_resources("Xft.dpi: -96\n"), None);
+        assert_eq!(parse_xft_dpi_from_resources("Xft.dpi: nope\n"), None);
     }
 }

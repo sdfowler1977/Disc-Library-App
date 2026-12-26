@@ -11,8 +11,13 @@ mod bink;
 mod dv;
 #[path = "../../src/legacy_footage/smacker.rs"]
 mod smacker;
-#[path = "../../src/legacy_footage/hevc.rs"]
-pub(crate) mod hevc;
+pub(crate) use disc_library::media_pipeline::hevc;
+
+#[test]
+fn hevc_rejects_empty_annex_b_and_missing_configuration() {
+    assert!(hevc::decode_annexb_timed(&[]).is_err());
+    assert!(hevc::decode_hvcc_samples(&[], &[]).is_err());
+}
 
 fn u16le(data: &[u8], at: usize) -> Result<u16, String> {
     Ok(u16::from_le_bytes(
