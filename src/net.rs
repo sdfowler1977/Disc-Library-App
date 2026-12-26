@@ -248,6 +248,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "auto_reframe"
         ) {
             continue;
         }
@@ -258,7 +259,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             }
         }
         for field in fields["fields"].as_array().into_iter().flatten().filter_map(V::as_str) {
-            let mut parts = field.split(':');
+            let mut parts = field.splitn(3, ':');
             let key = parts.next().unwrap_or_default();
             let kind = parts.next().unwrap_or_default();
             match key {

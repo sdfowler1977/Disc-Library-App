@@ -4685,7 +4685,7 @@ impl OperationPanel {
             values.insert("role".into(), self.role.into());
         }
         for spec in self.visible_fields() {
-            let mut parts = spec.split(':');
+            let mut parts = spec.splitn(3, ':');
             let key = parts.next().unwrap_or("");
             let kind = parts.next().unwrap_or("text");
             if self.kind == "render_queue" {
@@ -6574,7 +6574,7 @@ impl App {
         let start = self.operation.field_page * 9;
         let visible = fields.len().saturating_sub(start).min(9);
         for (i, spec) in fields.iter().skip(start).take(visible).enumerate() {
-            let parts: Vec<_> = spec.split(':').collect();
+            let parts: Vec<_> = spec.splitn(3, ':').collect();
             let key = parts[0];
             let kind = parts.get(1).copied().unwrap_or("text");
             let fx = x + 24 + (i % 3) as i32 * (col + 8);
@@ -12504,5 +12504,31 @@ mod operation_tests {
         );
         let cea708_lines = format_captions_lines(&samples[7]);
         assert!(cea708_lines[0].contains("Decoded CEA-708"), "{cea708_lines:?}");
+    }
+    #[test]
+    fn the_reframe_panel_keeps_the_ratio_in_its_shape_choices() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("auto-reframe-choices");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:auto_reframe").unwrap();
+        app.draw(&mut canvas);
+        // A shape is named by its ratio, so the choice keeps the colon that
+        // names it.
+        assert!(
+            app.hits
+                .iter()
+                .any(|hit| hit.action == "op:choice:aspect:1:1"),
+            "the shape choices keep their ratio: {:?}",
+            app.hits
+                .iter()
+                .map(|hit| hit.action.clone())
+                .collect::<Vec<_>>()
+        );
+        app.action("op:choice:aspect:1:1").unwrap();
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["aspect"], "1:1");
+        assert_eq!(payload["fill"], "crop");
     }
 }

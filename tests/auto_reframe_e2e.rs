@@ -9,9 +9,11 @@ use disc_library::media_pipeline::{h264, mp4};
 use serde_json::{json, Value};
 use std::{
     fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
+    process::{Child, Command, Stdio},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 fn call(work: &Path, operation: &str, request: Value) -> Value {
@@ -376,5 +378,291 @@ fn a_reframe_without_a_file_is_refused() {
     assert!(
         message.contains("source") || message.contains("Source"),
         "the refusal must name what is missing: {message}"
+    );
+}
+
+#[test]
+fn a_request_that_names_another_field_is_refused_by_name() {
+    let work = work_dir("unknown-field");
+    let source = movie(&work);
+    let output = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &work)
+        .arg("--auto-reframe")
+        .arg(
+            json!({
+                "source": source,
+                "output": work.join("out.mp4"),
+                "smoothingg": 0.5,
+            })
+            .to_string(),
+        )
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        message.contains("unknown field") && message.contains("smoothingg"),
+        "the refusal must name the field: {message}"
+    );
+}
+
+/// The served MCP surface, so the operation can be proved over the wire.
+struct Mcp {
+    port: u16,
+    key: String,
+    data: PathBuf,
+    child: Child,
+}
+
+impl Mcp {
+    /// Start the server on a free loopback port.
+    ///
+    /// The MCP door is a saved setting, so the settings file is written with
+    /// the switch on, and the bearer key appears once the server has
+    /// configured itself.
+    fn start() -> Mcp {
+        let data = work_dir("mcp");
+        // The settings file is line based and the tenth line is the MCP
+        // switch.
+        fs::write(
+            data.join("settings"),
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+        )
+        .expect("the settings file is written");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port is found");
+        let port = listener
+            .local_addr()
+            .expect("the port is reported")
+            .port();
+        drop(listener);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .arg("--serve")
+            .arg(port.to_string())
+            .env("DISC_LIBRARY_DATA", &data)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the server starts");
+        let mut stdout = BufReader::new(child.stdout.take().expect("the server prints its address"));
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("the address line arrives");
+        assert!(
+            line.contains(&format!("127.0.0.1:{port}")),
+            "the server serves on its own port: {line}"
+        );
+        let mut key = String::new();
+        for _ in 0..200 {
+            if let Ok(text) = fs::read_to_string(data.join("server.key")) {
+                key = text.trim().to_string();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!key.is_empty(), "the bearer key is written once the server is ready");
+        Mcp {
+            port,
+            key,
+            data,
+            child,
+        }
+    }
+
+    /// One JSON-RPC request, answered with its parsed body.
+    fn post(&self, body: &Value) -> Value {
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .expect("the read timeout is set");
+        let payload = body.to_string();
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.port,
+            self.key,
+            payload.len()
+        );
+        stream.write_all(head.as_bytes()).expect("the request is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("the response arrives");
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("the response is a whole HTTP message");
+        serde_json::from_slice(&raw[split + 4..]).unwrap_or_else(|error| {
+            panic!(
+                "the response parses: {error}: {}",
+                String::from_utf8_lossy(&raw[split + 4..])
+            )
+        })
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.data);
+    }
+}
+
+#[test]
+fn the_operation_answers_over_the_rpc_surface() {
+    let work = work_dir("rpc");
+    let source = movie(&work);
+    let server = Mcp::start();
+
+    // The operation is in the tool catalog with the schema it reads.
+    let listed = server.post(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+    let tools = listed["result"]["tools"]
+        .as_array()
+        .expect("the tool list is an array");
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "auto_reframe")
+        .expect("the operation is in the catalog");
+    let schema = &tool["inputSchema"];
+    assert_eq!(schema["required"], json!(["source", "output"]));
+    assert_eq!(
+        schema["properties"]["aspect"]["enum"],
+        json!(["9:16", "1:1", "4:5", "16:9", "3:4", "4:3", "21:9", "2:3"])
+    );
+    // The served schema is the one the engine is held to.
+    assert_eq!(schema["properties"]["source"]["minLength"], json!(1));
+    assert_eq!(schema["properties"]["tracking_speed"]["maximum"], json!(1.0));
+    assert_eq!(
+        schema["properties"]["keyframes"]["items"]["required"],
+        json!(["time_ms", "center_x", "center_y", "width", "height"])
+    );
+
+    // The call reframes the picture and answers with the receipt.
+    let output = work.join("rpc.mp4");
+    let called = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "auto_reframe",
+            "arguments": {"input": {
+                "source": source,
+                "output": output,
+                "aspect": "9:16",
+            }},
+        },
+    }));
+    let result = &called["result"];
+    assert_ne!(
+        result["isError"],
+        json!(true),
+        "the call succeeds: {}",
+        result["content"][0]["text"]
+    );
+    let receipt = &result["structuredContent"];
+    assert_eq!(receipt["aspect"], "9:16");
+    assert_eq!(receipt["width"], 134);
+    assert_eq!(receipt["height"], 240);
+    let tracks = mp4::read_tracks(&output).expect("the finished file");
+    let video = tracks.iter().find(|track| track.is_video()).expect("the picture");
+    assert_eq!((video.width, video.height), (134, 240));
+
+    // The named form answers too, and the served schema is the one that
+    // decides what the named form may carry.
+    let named_output = work.join("named.mp4");
+    let named = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "auto_reframe",
+            "arguments": {
+                "source": source,
+                "output": named_output,
+                "aspect": "1:1",
+            },
+        },
+    }));
+    let named_result = &named["result"];
+    assert_ne!(
+        named_result["isError"],
+        json!(true),
+        "the named call succeeds: {}",
+        named_result["content"][0]["text"]
+    );
+    assert_eq!(named_result["structuredContent"]["aspect"], "1:1");
+
+    // A named call that names a shape the schema does not carry is refused.
+    let refused = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "auto_reframe",
+            "arguments": {
+                "source": source,
+                "output": work.join("refused.mp4"),
+                "aspect": "9x16",
+            },
+        },
+    }));
+    assert_eq!(
+        refused["result"]["isError"],
+        json!(true),
+        "the served schema refuses a shape it does not carry: {refused}"
+    );
+    assert!(
+        refused["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Invalid aspect"),
+        "the refusal names the field: {refused}"
+    );
+}
+
+#[test]
+fn the_operation_is_a_setting_that_can_be_described_and_saved() {
+    let work = work_dir("settings");
+    let described = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &work)
+        .arg("--settings-describe")
+        .output()
+        .unwrap();
+    assert!(described.status.success());
+    let rows: Value = serde_json::from_slice(&described.stdout).expect("the settings are described");
+    let row = rows
+        .as_array()
+        .expect("the settings are a list")
+        .iter()
+        .find(|row| row["key"] == "auto_reframe")
+        .expect("the operation is described as a setting");
+    assert!(
+        row["label"].as_str().unwrap_or_default().contains("Reframe"),
+        "the row names the operation: {row}"
+    );
+
+    // A saved default that names a shape the engine knows is kept.
+    let saved = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &work)
+        .arg("--settings-set")
+        .arg(r#"auto_reframe={"aspect":"1:1","smoothing":0.5}"#)
+        .output()
+        .unwrap();
+    assert!(saved.status.success());
+    let row: Value = serde_json::from_slice(&saved.stdout).expect("the saved default is answered");
+    assert_eq!(row["value"], json!(r#"{"aspect":"1:1","smoothing":0.5}"#));
+
+    // A default the engine cannot use is refused by name.
+    let refused = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &work)
+        .arg("--settings-set")
+        .arg(r#"auto_reframe={"smoothing":"quick"}"#)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        message.contains("smoothing"),
+        "the refusal must name the field: {message}"
     );
 }

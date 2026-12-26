@@ -155,6 +155,14 @@ pub struct Keyframe {
 impl Keyframe {
     /// A keyframe from the plain form the surfaces carry.
     pub fn from_json(value: &Value) -> R<Self> {
+        let map = value
+            .as_object()
+            .ok_or("A manual crop must be an object")?;
+        for key in map.keys() {
+            if !["time_ms", "center_x", "center_y", "width", "height"].contains(&key.as_str()) {
+                return Err(format!("A manual crop carries unknown field {key:?}").into());
+            }
+        }
         let time_ms = value
             .get("time_ms")
             .and_then(Value::as_u64)
@@ -242,34 +250,38 @@ impl Settings {
     /// The settings the plain form carries.
     pub fn from_json(value: &Value) -> R<Self> {
         let mut settings = Settings::default();
-        if let Some(raw) = value.get("aspect").and_then(Value::as_str) {
+        if let Some(raw) = word(value, "aspect")? {
             settings.aspect = Aspect::parse(raw)?;
         }
-        if let Some(raw) = value.get("fill").and_then(Value::as_str) {
+        if let Some(raw) = word(value, "fill")? {
             settings.fill = Fill::parse(raw)?;
         }
-        if let Some(raw) = value.get("tracking_speed").and_then(Value::as_f64) {
-            settings.tracking_speed = raw.clamp(0.0, 1.0);
+        if let Some(raw) = number(value, "tracking_speed", 0.0, 1.0)? {
+            settings.tracking_speed = raw;
         }
-        if let Some(raw) = value.get("smoothing").and_then(Value::as_f64) {
-            settings.smoothing = raw.clamp(0.0, 1.0);
+        if let Some(raw) = number(value, "smoothing", 0.0, 1.0)? {
+            settings.smoothing = raw;
         }
-        if let Some(raw) = value.get("safe_margin").and_then(Value::as_f64) {
-            settings.safe_margin = raw.clamp(0.0, 0.45);
+        if let Some(raw) = number(value, "safe_margin", 0.0, 0.45)? {
+            settings.safe_margin = raw;
         }
-        if let Some(raw) = value.get("output_width").and_then(Value::as_u64) {
-            settings.output_width = raw.min(8192) as u32;
+        if let Some(raw) = whole(value, "output_width", 8192)? {
+            settings.output_width = raw as u32;
         }
-        if let Some(raw) = value.get("output_height").and_then(Value::as_u64) {
-            settings.output_height = raw.min(4320) as u32;
+        if let Some(raw) = whole(value, "output_height", 4320)? {
+            settings.output_height = raw as u32;
         }
-        if let Some(raw) = value.get("keyframes").and_then(Value::as_array) {
-            let mut keyframes = Vec::new();
-            for item in raw {
-                keyframes.push(Keyframe::from_json(item)?);
+        match value.get("keyframes") {
+            None | Some(Value::Null) => {}
+            Some(raw) => {
+                let list = raw.as_array().ok_or("The keyframes must be a list")?;
+                let mut keyframes = Vec::new();
+                for item in list {
+                    keyframes.push(Keyframe::from_json(item)?);
+                }
+                keyframes.sort_by_key(|key| key.time_ms);
+                settings.keyframes = keyframes;
             }
-            keyframes.sort_by_key(|key| key.time_ms);
-            settings.keyframes = keyframes;
         }
         Ok(settings)
     }
@@ -941,6 +953,96 @@ pub const ASPECT_CHOICES: [&str; 8] = [
 /// The ways a picture can fill a shape.
 pub const FILL_CHOICES: [&str; 2] = ["crop", "blur"];
 
+/// The fields a reframe request carries.
+///
+/// A request that names another field is refused by name, so a mistake in the
+/// spelling is heard instead of being ignored.
+pub const FIELDS: [&str; 10] = [
+    "source",
+    "output",
+    "aspect",
+    "fill",
+    "tracking_speed",
+    "smoothing",
+    "safe_margin",
+    "output_width",
+    "output_height",
+    "keyframes",
+];
+
+/// The fields a saved default may hold.
+///
+/// A saved default holds the choices the user made and never a file.
+pub const DEFAULT_FIELDS: [&str; 8] = [
+    "aspect",
+    "fill",
+    "tracking_speed",
+    "smoothing",
+    "safe_margin",
+    "output_width",
+    "output_height",
+    "keyframes",
+];
+
+/// Refuse a request that names a field the operation does not read.
+fn reject_unknown_fields(value: &Value, allowed: &[&str]) -> R<()> {
+    let map = value
+        .as_object()
+        .ok_or("The reframe takes a JSON object")?;
+    for key in map.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("auto_reframe: unknown field {key:?}").into());
+        }
+    }
+    Ok(())
+}
+
+/// Read a number the operation holds.
+///
+/// A field that is there but is not a number is refused by name, and a
+/// number outside its bound is refused rather than pulled to the edge.
+fn number(value: &Value, name: &str, low: f64, high: f64) -> R<Option<f64>> {
+    match value.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => {
+            let number = raw
+                .as_f64()
+                .ok_or_else(|| format!("The {name} must be a number"))?;
+            if !number.is_finite() || !(low..=high).contains(&number) {
+                return Err(format!("The {name} must sit between {low} and {high}").into());
+            }
+            Ok(Some(number))
+        }
+    }
+}
+
+/// Read a whole number the operation holds.
+fn whole(value: &Value, name: &str, largest: u64) -> R<Option<u64>> {
+    match value.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => {
+            let number = raw
+                .as_u64()
+                .ok_or_else(|| format!("The {name} must be a whole number"))?;
+            if number > largest {
+                return Err(format!("The {name} must not be above {largest}").into());
+            }
+            Ok(Some(number))
+        }
+    }
+}
+
+/// Read a word the operation holds.
+fn word<'a>(value: &'a Value, name: &str) -> R<Option<&'a str>> {
+    match value.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => raw
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("The {name} must be a word")),
+    }
+}
+
 /// What one reframe request asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
@@ -957,6 +1059,7 @@ pub struct Options {
 /// The source and the output are needed for a conversion, and are left out
 /// when the saved defaults are checked: a saved default never names a file.
 pub fn parse_options(x: &Value, require_paths: bool) -> R<Options> {
+    reject_unknown_fields(x, &FIELDS)?;
     let file = |name: &str| -> R<Option<PathBuf>> {
         match x.get(name) {
             Some(Value::String(raw)) if !raw.trim().is_empty() => {
@@ -990,39 +1093,8 @@ pub fn parse_options(x: &Value, require_paths: bool) -> R<Options> {
 /// choices are held to the same bounds a request is held to, so a broken
 /// default is refused before it is stored rather than at the next run.
 pub fn validate_defaults(x: &Value) -> R<()> {
-    if let Some(raw) = x.get("aspect").and_then(Value::as_str) {
-        Aspect::parse(raw)?;
-    }
-    if let Some(raw) = x.get("fill").and_then(Value::as_str) {
-        Fill::parse(raw)?;
-    }
-    for name in ["tracking_speed", "smoothing"] {
-        if let Some(raw) = x.get(name).and_then(Value::as_f64) {
-            if !(0.0..=1.0).contains(&raw) {
-                return Err(format!("The {name} must sit between zero and one").into());
-            }
-        }
-    }
-    if let Some(raw) = x.get("safe_margin").and_then(Value::as_f64) {
-        if !(0.0..=0.45).contains(&raw) {
-            return Err("The safe margin must sit between zero and 0.45".into());
-        }
-    }
-    if let Some(raw) = x.get("output_width").and_then(Value::as_u64) {
-        if raw > 8192 {
-            return Err("The output width is too wide".into());
-        }
-    }
-    if let Some(raw) = x.get("output_height").and_then(Value::as_u64) {
-        if raw > 4320 {
-            return Err("The output height is too tall".into());
-        }
-    }
-    if let Some(raw) = x.get("keyframes").and_then(Value::as_array) {
-        for item in raw {
-            Keyframe::from_json(item)?;
-        }
-    }
+    reject_unknown_fields(x, &DEFAULT_FIELDS)?;
+    Settings::from_json(x)?;
     Ok(())
 }
 
@@ -1434,5 +1506,50 @@ mod tests {
             "keyframes": [{ "time_ms": 0, "center_x": 0.5, "center_y": 0.5, "width": 0.5 }],
         }))
         .is_err());
+    }
+
+    #[test]
+    fn a_request_that_names_another_field_is_refused_by_name() {
+        let request = json!({
+            "source": "/tmp/in.mp4",
+            "output": "/tmp/out.mp4",
+            "smoothingg": 0.5,
+        });
+        let error = parse_options(&request, true).expect_err("an unknown field is refused");
+        assert!(error.contains("unknown field"), "{error}");
+        assert!(error.contains("smoothingg"), "{error}");
+    }
+
+    #[test]
+    fn a_field_of_the_wrong_kind_is_refused() {
+        let request = json!({
+            "source": "/tmp/in.mp4",
+            "output": "/tmp/out.mp4",
+            "smoothing": "quick",
+        });
+        let error = parse_options(&request, true).expect_err("a wrong kind is refused");
+        assert!(error.contains("smoothing"), "{error}");
+        let request = json!({
+            "source": "/tmp/in.mp4",
+            "output": "/tmp/out.mp4",
+            "safe_margin": 0.9,
+        });
+        let error = parse_options(&request, true).expect_err("a number out of bounds is refused");
+        assert!(error.contains("safe_margin"), "{error}");
+        let request = json!({
+            "source": "/tmp/in.mp4",
+            "output": "/tmp/out.mp4",
+            "output_width": 9000,
+        });
+        let error = parse_options(&request, true).expect_err("a width that is too wide is refused");
+        assert!(error.contains("output_width"), "{error}");
+    }
+
+    #[test]
+    fn a_saved_default_that_names_another_field_is_refused() {
+        let error = validate_defaults(&json!({ "bogus": 1 })).expect_err("an unknown field is refused");
+        assert!(error.contains("unknown field"), "{error}");
+        let error = validate_defaults(&json!({ "smoothing": "quick" })).expect_err("a wrong kind is refused");
+        assert!(error.contains("smoothing"), "{error}");
     }
 }
