@@ -3588,7 +3588,17 @@ mod queue_device;
 
 pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 #[cfg(windows)]
-pub use disc_library::{monitor_picker, streaming_outputs, transport_srt};
+pub use disc_library::{captions_engine, monitor_picker, motion_graphics, streaming_outputs, transport_srt};
+
+#[cfg(windows)]
+#[path = "../src/color_scopes.rs"]
+mod color_scopes;
+#[cfg(windows)]
+#[path = "../src/captions_operation.rs"]
+mod captions_operation;
+#[cfg(windows)]
+#[path = "../src/caption_burn_in.rs"]
+mod caption_burn_in;
 
 #[cfg(windows)]
 #[path = "../src/streaming_backend/camera.rs"]
@@ -3624,12 +3634,13 @@ mod dvd_reader;
 #[cfg(windows)]
 #[path = "../src/css.rs"]
 mod css;
-// The legacy footage decoder, loaded through a shim copy of the source
-// file: a bare child declaration inside a path-loaded module resolves one
-// directory up, so the copy names each child with an explicit path instead.
 #[cfg(windows)]
-#[path = "support/legacy_footage_shim.rs"]
-mod legacy_footage;
+#[path = "../src"]
+mod readers {
+    pub mod legacy_footage;
+}
+#[cfg(windows)]
+use readers::legacy_footage;
 #[cfg(windows)]
 #[path = "../src/footage.rs"]
 mod footage;

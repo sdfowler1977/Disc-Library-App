@@ -422,8 +422,22 @@ impl StudioSession {
     }
 
     /// Attach an output: a recording file, a stream connection or a test
-    /// collector. Every sink receives every packet the session schedules.
+    /// collector. Every sink is wrapped in `CaptionBurnInPacketSink` so active
+    /// live captions burn into outgoing capture packets before encoding.
     pub fn add_sink(&mut self, sink: Box<dyn PacketSink>) {
+        let wrapped = crate::caption_burn_in::CaptionBurnInPacketSink::live(
+            sink,
+            self.encoder.width,
+            self.encoder.height,
+            None,
+        );
+        self.sinks.push(Box::new(wrapped));
+    }
+
+    /// Attach a sink that already manages its own `CaptionBurnInPacketSink`
+    /// stage (for example a recording sink wrapped inside `PausingSink` and
+    /// `AdGateSink` with its finalized recording output path).
+    pub fn add_sink_raw(&mut self, sink: Box<dyn PacketSink>) {
         self.sinks.push(sink);
     }
 
@@ -539,7 +553,6 @@ impl StudioSession {
                 composite_motion_surface_bgra(&mut canvas, surf);
             }
         }
-        crate::caption_burn_in::burn_active_live_frame(&mut canvas, pts_ms)?;
         self.prev_processed_frame = Some(canvas.clone());
 
         let kind = self.packetizer.next_video(pts_ms)?;
@@ -576,6 +589,10 @@ impl StudioSession {
             let returned = std::mem::take(&mut video.bytes);
             lease.set_bytes(canvas.width, canvas.height, canvas.pts_ms, returned)?;
         }
+        // Mirror active live captions onto the returned preview / virtual-camera
+        // canvas after packet sinks (which burn via `CaptionBurnInPacketSink`)
+        // have received the clean composited frame, without double-counting.
+        crate::caption_burn_in::burn_active_live_preview_frame(&mut canvas, pts_ms)?;
 
         let mut audio_scheduled = false;
         if let Some((audio_pts_ms, chunk)) = audio {

@@ -953,6 +953,58 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
     Ok(clean)
 }
 
+/// Strip the window-surface backend CLI flag (`--window-backend MODE`,
+/// `--window-backend=MODE`) from `args`, validate it strictly, and record the
+/// chosen backend as a CLI override. `auto` defers to desktop detection and
+/// takes precedence over the persisted `ui.window_backend` setting.
+pub fn configure_and_strip_window_backend_cli(args: &[String]) -> R<Vec<String>> {
+    let mut clean = Vec::with_capacity(args.len());
+    if let Some(first) = args.first() {
+        clean.push(first.clone());
+    }
+    let mut chosen: Option<String> = None;
+    let mut record = |flag: &str, value: &str| -> R<()> {
+        let normalized = value.trim().to_ascii_lowercase();
+        if !matches!(normalized.as_str(), "auto" | "x11" | "wayland") {
+            return Err(format!(
+                "Unknown window backend {value} (expected auto, x11, or wayland)"
+            ));
+        }
+        if chosen.is_some() {
+            return Err(format!("Duplicate window backend flag: {flag}"));
+        }
+        chosen = Some(normalized);
+        Ok(())
+    };
+    let mut i = 1usize;
+    while i < args.len() {
+        let token = &args[i];
+        if token == "--window-backend" {
+            let value = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or("Missing --window-backend value (expected auto, x11, or wayland)")?;
+            record("--window-backend", value)?;
+            i += 2;
+        } else if let Some(value) = token.strip_prefix("--window-backend=") {
+            if value.trim().is_empty() {
+                return Err(
+                    "Missing --window-backend value (expected auto, x11, or wayland)".into()
+                );
+            }
+            record("--window-backend", value)?;
+            i += 1;
+        } else {
+            clean.push(token.clone());
+            i += 1;
+        }
+    }
+    if let Some(value) = chosen {
+        crate::overrides::set_cli_override("window_backend", "--window-backend", &value);
+    }
+    Ok(clean)
+}
+
 /// Report the memory budget in force and the residency under it.
 ///
 /// `--memory-budget-status` answers with the resource mode, the resident
@@ -1654,6 +1706,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 .and_then(Value::as_str)
                 .ok_or("The streaming_outputs action must be text")?;
             crate::streaming_outputs::validate_request(action, fields)?;
+        }
+        "broadcast_capture" => {
+            crate::broadcast_capture::validate_request(fields)?;
         }
         "stream_health" => {
             // The stream health operation carries its own per-action field
@@ -4978,6 +5033,9 @@ pub fn help() -> String {
 --transport-srt listen  '{"bind":"127.0.0.1:9000","output":"received.m2v"}'
 --transport-srt send    '{"peer":"127.0.0.1:9000","source":"source.m2v"}'
 --transport-srt receive '{"role":"rendezvous","bind":"127.0.0.1:9001","peer":"127.0.0.1:9000","output":"received.m2v"}'
+--time-remap '{"source":"movie.mp4","output":"retimed.mp4","speed_points":[{"at_seconds":0,"speed":1},{"at_seconds":2,"speed":0.5}],"interpolation":"motion"}'
+--time-remap '{"source":"track.wav","output":"short.wav","speed":0.5}'
+Time remap settings include time_remap.speed, time_remap.direction, time_remap.ramp_shape, time_remap.interpolation, time_remap.refinements, time_remap.search_radius, time_remap.window_radius, time_remap.container, time_remap.video_codec, time_remap.audio_codec, time_remap.rate_control, time_remap.bitrate_kbps, time_remap.max_bitrate_kbps, time_remap.qp, time_remap.crf, time_remap.passes, time_remap.target_fps, time_remap.cfr, time_remap.bit_depth, time_remap.chroma, time_remap.preserve_alpha, time_remap.audio_mode, time_remap.audio_resync, time_remap.audio_sync_offset_ms, time_remap.audio_sync_max_offset_ms, time_remap.audio_resync_horizon_ms, time_remap.audio_bitrate_kbps, time_remap.audio_bit_depth and time_remap.accelerator.
 --render-queue render   '{"source":"source.m2v","output":"movie.mp4"}'
 --render-queue submit   '{"source":"source.m2v","output":"movie.mp4"}'
 --render-queue run
@@ -5005,6 +5063,13 @@ pub fn help() -> String {
 --disc-mastering verify '{"path":"archive.iso"}'
 --disc-mastering burn_disc '{"image":"archive.iso","device":"/dev/sr0"}'
 --disc-mastering burn_audio_cd '{"image":"album.cue","device":"/dev/sr0"}'
+--broadcast-capture radio_discover '{"directory_url":"https://example.org/stations.json","genre":"jazz"}'
+--broadcast-capture radio_record '{"stream_url":"https://example.org/stream","output_dir":"captures","duration_seconds":30,"auto_split":true,"write_tags":true}'
+--broadcast-capture radio_record_parallel '{"station_ids":["rad-1","rad-2"],"output_dir":"captures","duration_seconds":30}'
+--broadcast-capture wishlist_add '{"artist":"Miles Davis","title":"So What"}'
+--broadcast-capture podcast_subscribe '{"feed_url":"https://example.org/podcast.xml"}'
+--broadcast-capture podcast_sync '{"output_dir":"podcasts","max_episodes":5}'
+--broadcast-capture schedule_add '{"name":"Evening Jazz","station_id":"rad-1","schedule_kind":"weekly","weekdays":["mon","fri"],"time_of_day":"20:00","duration_seconds":1800}'
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous.
 Audio formats (input and output): WAV, FLAC, ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG, Opus, MP4, MKV, MOV (plus legacy container inputs).
@@ -5056,6 +5121,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "restore_presets"
             | "recording_pause"
             | "color_scopes"
+            | "caption_burn_in"
             | "captions"
             | "streaming_outputs"
             | "stream_health"
@@ -5063,6 +5129,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
+            | "broadcast_capture"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -5480,6 +5547,9 @@ fn operation_defaults_inner(
         validate_strict_operation_fields(name, &values)?;
         crate::sound::validate_saved_audio_operation_defaults(name, &values)?;
     }
+    if name == "time_remap" {
+        crate::sound::validate_remap_options(&values)?;
+    }
     if name == "dvd_remote" {
         crate::dvd_remote::validate_defaults(&values)?;
     }
@@ -5621,6 +5691,11 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("caption_burn_in.") {
         crate::caption_burn_in::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("time_remap.") {
+        let mut map = serde_json::Map::new();
+        map.insert(field.to_owned(), value.to_json());
+        crate::sound::validate_remap_options(&map)?;
     }
     Ok(())
 }
@@ -5793,6 +5868,19 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             .and_then(|_| crate::restore_presets::validate_options(request)),
         "captions" | "streaming_outputs" | "recording_pause" =>
             validate_strict_operation_fields(name, fields),
+        "time_remap" => {
+            let mut normalized = fields.clone();
+            if let Some(source) = normalized.remove("source_path") {
+                if normalized.get("source").is_some_and(|other| other != &source) {
+                    Err("Conflicting source and source_path".into())
+                } else {
+                    normalized.insert("source".into(), source);
+                    crate::sound::validate_remap_options(&normalized)
+                }
+            } else {
+                crate::sound::validate_remap_options(&normalized)
+            }
+        }
         _ => Ok(()),
     };
     match detail {
@@ -5834,6 +5922,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
+            | "broadcast_capture"
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
@@ -5929,7 +6018,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "caption_burn_in" | "disc_mastering" | "photo_slideshow" | "interchange_atoms") {
+    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "caption_burn_in" | "disc_mastering" | "photo_slideshow" | "time_remap" | "interchange_atoms") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -6043,6 +6132,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         "caption_burn_in" => Some("caption_burn_in."),
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
+        "broadcast_capture" => Some("broadcast_capture."),
         // The sound settings carry the output format, bitrate, delivery
         // loudness, peak ceiling and limiter timing; they drive loudness,
         // mastering and routing once the user has configured them.
@@ -6121,8 +6211,39 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 }
                 None if origin == Origin::BuiltInDefault
                     && (fields.contains_key(field)
+                        || (name == "time_remap"
+                            && matches!(
+                                field,
+                                "search_radius"
+                                    | "window_radius"
+                                    | "direction"
+                                    | "ramp_shape"
+                                    | "audio_mode"
+                                    | "audio_resync"
+                                    | "audio_sync_offset_ms"
+                                    | "audio_sync_max_offset_ms"
+                                    | "audio_resync_horizon_ms"
+                                    | "container"
+                                    | "video_codec"
+                                    | "audio_codec"
+                                    | "rate_control"
+                                    | "bitrate_kbps"
+                                    | "max_bitrate_kbps"
+                                    | "qp"
+                                    | "crf"
+                                    | "passes"
+                                    | "target_fps"
+                                    | "cfr"
+                                    | "bit_depth"
+                                    | "chroma"
+                                    | "preserve_alpha"
+                                    | "audio_bitrate_kbps"
+                                    | "audio_bit_depth"
+                                    | "accelerator"
+                            ))
                         || saved.to_json() == ""
                         || name == "output_projector"
+                        || name == "broadcast_capture"
                         || (name == "network_delivery" && field == "chunk_bytes")
                         || (restore_presets_geometry_or_omitted && field == "default_preset")) =>
                 {
@@ -6181,6 +6302,20 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 }
             }
             fields.insert(field.into(), value);
+        }
+    }
+    // A constant in the request replaces a saved curve/segment list. A curve
+    // or segment list supplied in the same request replaces conflicting saved curves.
+    if name == "time_remap" {
+        if explicit.contains_key("speed") {
+            fields.remove("speed_points");
+            fields.remove("segments");
+        }
+        if explicit.contains_key("speed_points") {
+            fields.remove("segments");
+        }
+        if explicit.contains_key("segments") {
+            fields.remove("speed_points");
         }
     }
     if name == "interchange_atoms" {
@@ -6364,7 +6499,7 @@ pub(crate) fn gui_layout_target_for(
 
     let dpi = explicit_dpi
         .or_else(|| {
-            disc_os_ffi::capture_devices::desktop_dpi_x1000()
+            crate::native::surface_dpi_x1000()
                 .filter(|&d| d > 0)
                 .map(|d| (d as f32 / 1000.0).clamp(MIN_DISPLAY_DPI, MAX_DISPLAY_DPI))
         })
@@ -6494,9 +6629,7 @@ fn live_layout_context(
 
     if monitors.is_empty() {
         let mut input = request.clone();
-        if let Some(dpi_x1000) =
-            disc_os_ffi::capture_devices::desktop_dpi_x1000().filter(|&d| d > 0)
-        {
+        if let Some(dpi_x1000) = crate::native::surface_dpi_x1000().filter(|&d| d > 0) {
             let os_dpi = (dpi_x1000 as f64 / 1000.0)
                 .clamp(f64::from(MIN_DISPLAY_DPI), f64::from(MAX_DISPLAY_DPI));
             input["display_dpi"] = json!(os_dpi);
@@ -6530,7 +6663,12 @@ fn execute_operation(
 ) -> R<Value> {
     let request = request_value(name, input)?;
     let x = operation_fields(name, &request, gui)?;
-    run_operation(name, x, &request, movie)
+    let caption_runtime = if gui {
+        crate::caption_burn_in::LiveRuntimeMode::InProcess
+    } else {
+        crate::caption_burn_in::LiveRuntimeMode::PersistedCli
+    };
+    run_operation_inner(name, x, &request, movie, caption_runtime)
 }
 
 pub(crate) fn run_operation(
@@ -6538,6 +6676,109 @@ pub(crate) fn run_operation(
     x: Value,
     input: &Value,
     movie: Option<&crate::photo_slideshow::Progress>,
+) -> R<Value> {
+    run_operation_inner(
+        name,
+        x,
+        input,
+        movie,
+        crate::caption_burn_in::LiveRuntimeMode::InProcess,
+    )
+}
+
+pub(crate) fn run_operation_in_server(
+    name: &str,
+    x: Value,
+    input: &Value,
+    movie: Option<&crate::photo_slideshow::Progress>,
+) -> R<Value> {
+    run_operation_inner(
+        name,
+        x,
+        input,
+        movie,
+        crate::caption_burn_in::LiveRuntimeMode::PersistentServer,
+    )
+}
+
+fn try_route_caption_burn_in_to_local_runtime(request: &Value) -> R<Option<Value>> {
+    let conn_path = crate::queue::home().join(crate::bridge::RUNTIME_CONNECTION_FILE);
+    if std::fs::symlink_metadata(&conn_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Ok(None);
+    }
+    if !conn_path.is_file() {
+        return Ok(None);
+    }
+    let Ok(client) = crate::net::Client::load(&conn_path) else {
+        return Ok(None);
+    };
+    if std::net::TcpStream::connect_timeout(
+        &client.addr,
+        std::time::Duration::from_millis(250),
+    )
+    .is_err()
+    {
+        return Ok(None);
+    }
+    client.rpc(
+        "initialize",
+        json!({"protocolVersion":crate::net::VERSION,"capabilities":{},"clientInfo":{"name":"Studio","version":crate::net::VERSION}}),
+    )?;
+    client.rpc("notifications/initialized", json!({}))?;
+    let mut response = client.call("caption_burn_in", request.clone())?;
+    if let Some(obj) = response.as_object_mut() {
+        obj.insert("routed".into(), json!(true));
+        if let Some(live) = obj.get_mut("live").and_then(Value::as_object_mut) {
+            live.insert("routed".into(), json!(true));
+        }
+    }
+    Ok(Some(response))
+}
+
+fn caption_burn_in_operation(
+    x: &Value,
+    runtime: crate::caption_burn_in::LiveRuntimeMode,
+) -> R<Value> {
+    let action = crate::caption_burn_in::validate_request(x)?;
+    if matches!(
+        action.as_str(),
+        "live_start" | "live_ingest" | "live_status" | "live_stop"
+    ) {
+        if let Some(connection) = x
+            .get("connection")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut forwarded = x.clone();
+            if let Some(map) = forwarded.as_object_mut() {
+                map.remove("connection");
+            }
+            let mut response = call_studio_connection(connection, "caption_burn_in", forwarded)?;
+            if let Some(obj) = response.as_object_mut() {
+                obj.insert("routed".into(), json!(true));
+                obj.insert("connection".into(), json!(connection));
+                if let Some(live) = obj.get_mut("live").and_then(Value::as_object_mut) {
+                    live.insert("routed".into(), json!(true));
+                }
+            }
+            return Ok(response);
+        }
+        if runtime == crate::caption_burn_in::LiveRuntimeMode::PersistedCli {
+            if let Some(routed) = try_route_caption_burn_in_to_local_runtime(x)? {
+                return Ok(routed);
+            }
+        }
+    }
+    crate::caption_burn_in::operation_with_runtime(x, runtime)
+}
+
+fn run_operation_inner(
+    name: &str,
+    x: Value,
+    input: &Value,
+    movie: Option<&crate::photo_slideshow::Progress>,
+    caption_runtime: crate::caption_burn_in::LiveRuntimeMode,
 ) -> R<Value> {
     use crate::*;
     sync_memory_budget_settings()?;
@@ -6604,6 +6845,11 @@ pub(crate) fn run_operation(
         "audiobook_hub" => crate::media_hub::audiobook_operation(&x),
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
+        "broadcast_capture" => {
+            sync_memory_budget_settings()?;
+            let mode = effective_memory_budget_policy()?.mode;
+            crate::broadcast_capture::operation_in(&x, &crate::queue::home(), mode)
+        }
         "crash_safe_recover" => crash_safe_mp4::operation(&x),
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
@@ -6627,7 +6873,7 @@ pub(crate) fn run_operation(
         "caption_burn_in" => {
             sync_memory_budget_settings()?;
             register_scope_codecs();
-            crate::caption_burn_in::operation(&x)
+            caption_burn_in_operation(&x, caption_runtime)
         }
         "captions" => crate::captions_operation::operation(&x),
         // The live actions reach the recording running in this process; the
@@ -8824,6 +9070,9 @@ pub fn settings_command(args: &[String]) -> R<String> {
             validate_dotted_operation_setting(row.key, &row.value)?;
             if row.key == "memory_budget.mode" {
                 crate::overrides::remove_cli_override("memory_budget_mode");
+            }
+            if row.key == "ui.window_backend" {
+                crate::overrides::remove_cli_override("window_backend");
             }
             let final_row = if crate::capture_select::is_capture_setting_key(row.key) {
                 let raw = args

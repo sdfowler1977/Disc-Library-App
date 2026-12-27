@@ -4696,6 +4696,15 @@ pub struct State {
     bound_configured_port: Option<u16>,
     /// Whether the running listener announces itself over mDNS.
     bound_advertise: bool,
+    /// Local runtime connection file (`runtime_server.connection`) written while
+    /// the MCP listener is running so one-shot CLI live commands can route here.
+    runtime_connection: Option<(PathBuf, String)>,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.clear_runtime_connection();
+    }
 }
 #[derive(Default)]
 struct Desktop {
@@ -4982,7 +4991,80 @@ impl State {
         if !address.starts_with("http") {
             return Err(address);
         }
+        let poll_ms = configured_broadcast_schedule_poll_ms();
+        let mode = crate::engine_cli::effective_memory_budget_policy()
+            .map(|p| p.mode)
+            .unwrap_or(crate::memory_budget::ResourceMode::Standard);
+        let _ = disc_library::broadcast_capture::ensure_schedule_runner(&home(), poll_ms, mode);
         Ok((s, rx))
+    }
+}
+
+pub(crate) fn configured_broadcast_schedule_poll_ms() -> u64 {
+    crate::engine_cli::runtime_settings()
+        .ok()
+        .and_then(|reg| reg.get_int("broadcast_capture.poll_interval_ms").ok())
+        .and_then(|v| u64::try_from(v).ok())
+        .filter(|&v| v >= 50)
+        .unwrap_or(1_000)
+}
+
+/// Neutral local runtime connection file published while the MCP listener
+/// is running so one-shot CLI live commands route directly to this process.
+pub const RUNTIME_CONNECTION_FILE: &str = "runtime_server.connection";
+
+impl State {
+    fn publish_runtime_connection(&mut self, host: std::net::Ipv4Addr, port: u16, mcp_enabled: bool) {
+        if !mcp_enabled || self.key.is_empty() {
+            self.clear_runtime_connection();
+            return;
+        }
+        let dir = home();
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let path = dir.join(RUNTIME_CONNECTION_FILE);
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return;
+        }
+        let url = format!("http://{host}:{port}/mcp");
+        let body = format!("{url}\n{}\n", self.key);
+        let part = path.with_file_name(format!(
+            ".runtime-server-conn-{}-{}.part",
+            std::process::id(),
+            port
+        ));
+        let mut opts = fs::File::options();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut file) = opts.open(&part) {
+            if std::io::Write::write_all(&mut file, body.as_bytes()).is_ok()
+                && file.sync_all().is_ok()
+                && fs::rename(&part, &path).is_ok()
+            {
+                self.runtime_connection = Some((path, url));
+                return;
+            }
+            let _ = fs::remove_file(&part);
+        }
+    }
+
+    fn clear_runtime_connection(&mut self) {
+        let Some((path, expected_url)) = self.runtime_connection.take() else {
+            return;
+        };
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return;
+        }
+        if let Ok(text) = fs::read_to_string(&path) {
+            if text.lines().next().map(str::trim) == Some(expected_url.as_str()) {
+                let _ = fs::remove_file(&path);
+            }
+        }
     }
 }
 
@@ -5171,6 +5253,7 @@ impl State {
             .unwrap_or_else(Config::load);
         if !any {
             self.endpoints.store(0, Ordering::Relaxed);
+            self.clear_runtime_connection();
             self.server = None;
             self.bind.clear();
             self.key.clear();
@@ -5184,6 +5267,7 @@ impl State {
                 Some(i) => Some(i),
                 None => {
                     self.endpoints.store(0, Ordering::Relaxed);
+                    self.clear_runtime_connection();
                     self.server = None;
                     self.bind.clear();
                     self.key.clear();
@@ -5221,6 +5305,7 @@ impl State {
                 && port_matches
             {
                 self.endpoints.store(mask, Ordering::Relaxed);
+                self.publish_runtime_connection(host, port, on[0]);
                 let urls = enabled_endpoint_urls(host, port, on);
                 let address = urls
                     .first()
@@ -5230,6 +5315,7 @@ impl State {
                 return address;
             }
         }
+        self.clear_runtime_connection();
         self.server = None;
         self.bind.clear();
         self.bound_host = None;
@@ -5251,16 +5337,18 @@ impl State {
             )
         }) {
             Ok(s) => {
-                let urls = enabled_endpoint_urls(host, s.port(), on);
+                let bound_port = s.port();
+                let urls = enabled_endpoint_urls(host, bound_port, on);
                 let address = urls
                     .first()
                     .cloned()
-                    .unwrap_or_else(|| format!("http://{host}:{}{primary_path}", s.port()));
+                    .unwrap_or_else(|| format!("http://{host}:{bound_port}{primary_path}"));
                 self.server = Some(s);
                 self.bind = format!("{address} {}", cfg.advertise);
                 self.bound_host = Some(host);
                 self.bound_configured_port = configured_port;
                 self.bound_advertise = cfg.advertise;
+                self.publish_runtime_connection(host, bound_port, on[0]);
                 address
             }
             Err(e) => format!("Serve unavailable. {e}"),
@@ -6123,6 +6211,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "embedded_output",
                     "burned_output",
                     "sidecar_dir",
+                    "connection",
                 ] {
                     props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
                 }
@@ -6662,6 +6751,61 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "token": {"type": "string"},
                     "yolo": {"type": "boolean"}
                 });
+            } else if name == "broadcast_capture" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut bc_props = serde_json::Map::new();
+                for (k, v) in [
+                    ("input", json!({"type": ["object", "string"]})),
+                    ("action", json!({"type": "string", "enum": disc_library::broadcast_capture::ACTIONS})),
+                    ("id", json!({"type": "string", "minLength": 1})),
+                    ("name", json!({"type": "string", "minLength": 1})),
+                    ("url", json!({"type": "string", "minLength": 1})),
+                    ("stream_url", json!({"type": "string", "minLength": 1})),
+                    ("directory_url", json!({"type": "string", "minLength": 1})),
+                    ("feed_url", json!({"type": "string", "minLength": 1})),
+                    ("enclosure_url", json!({"type": "string", "minLength": 1})),
+                    ("station_id", json!({"type": "string", "minLength": 1})),
+                    ("station_ids", json!({"type": "array", "items": {"type": "string", "minLength": 1}})),
+                    ("stations", json!({"type": "array", "items": {"type": "object"}})),
+                    ("podcast_id", json!({"type": "string", "minLength": 1})),
+                    ("episode_guid", json!({"type": "string", "minLength": 1})),
+                    ("episode_index", json!({"type": "integer", "minimum": 0})),
+                    ("query", json!({"type": "string"})),
+                    ("artist", json!({"type": "string"})),
+                    ("title", json!({"type": "string"})),
+                    ("genre", json!({"type": "string"})),
+                    ("country", json!({"type": "string"})),
+                    ("language", json!({"type": "string"})),
+                    ("codec", json!({"type": "string"})),
+                    ("min_bitrate_kbps", json!({"type": "integer", "minimum": 0})),
+                    ("bitrate_kbps", json!({"type": "integer", "minimum": 0})),
+                    ("limit", json!({"type": "integer", "minimum": 1})),
+                    ("max_episodes", json!({"type": "integer", "minimum": 1})),
+                    ("save_results", json!({"type": "boolean"})),
+                    ("output_dir", json!({"type": "string", "minLength": 1})),
+                    ("output_format", json!({"type": "string", "enum": ["source", "wav", "flac", "mp3", "mp2", "ogg", "opus", "m4a", "alac", "aiff"]})),
+                    ("duration_seconds", json!({"type": "integer", "minimum": 1})),
+                    ("max_bytes", json!({"type": "integer", "minimum": 1})),
+                    ("auto_split", json!({"type": "boolean"})),
+                    ("acoustic_split", json!({"type": "boolean"})),
+                    ("write_tags", json!({"type": "boolean"})),
+                    ("track_sheet", json!({"type": "boolean"})),
+                    ("apply_wishlist", json!({"type": "boolean"})),
+                    ("deduplicate", json!({"type": "boolean"})),
+                    ("enabled", json!({"type": "boolean"})),
+                    ("schedule_kind", json!({"type": "string", "enum": ["once", "one_time", "weekly"]})),
+                    ("start_utc", json!({"type": "string", "minLength": 1})),
+                    ("start_epoch_sec", json!({"type": "integer", "minimum": 0})),
+                    ("weekdays", json!({"type": "array", "items": {"type": "string", "minLength": 1}})),
+                    ("time_of_day", json!({"type": "string", "minLength": 1})),
+                    ("now_epoch_sec", json!({"type": "integer", "minimum": 0})),
+                    ("poll_interval_ms", json!({"type": "integer", "minimum": 50, "maximum": 60000})),
+                    ("timeout_ms", json!({"type": "integer", "minimum": 1})),
+                    ("data_dir", json!({"type": "string", "minLength": 1})),
+                ] {
+                    bc_props.insert(k.to_owned(), v);
+                }
+                entry["inputSchema"]["properties"] = V::Object(bc_props);
             } else if name == "stream_health" {
                 // The stream health tool is strict on the wire: the engine
                 // refuses a field or an action this schema does not declare,
@@ -6965,6 +7109,9 @@ impl App for Desktop {
                     }
                 }
                 return Ok(result);
+            }
+            if k == "caption_burn_in" {
+                return crate::engine_cli::run_operation_in_server(k, merged, x, None);
             }
             let out = crate::engine_cli::run_operation(k, merged, x, None)?;
             if k == "memory_budget" {
@@ -7962,6 +8109,7 @@ pub fn headless(port: Option<u64>) -> R<()> {
             s.update(&queue)
         }
     }
+    disc_library::broadcast_capture::stop_all_schedule_runners();
     Ok(())
 }
 

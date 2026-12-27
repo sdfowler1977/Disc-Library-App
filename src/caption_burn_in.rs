@@ -25,6 +25,7 @@
 //! answers. Container output carries no encoder signature and no playback
 //! metadata beyond the caption track itself.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -32,6 +33,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::captions_engine;
 use crate::screen_capture::frame::Frame as CaptureFrame;
@@ -83,7 +85,7 @@ const CELL_ROWS: u32 = 7;
 const CELL_ADVANCE: f64 = 6.0;
 
 /// The vertical band a caption block occupies on the picture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Position {
     Top,
     Middle,
@@ -91,7 +93,7 @@ pub enum Position {
 }
 
 /// The horizontal alignment of a caption block against the picture edge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Anchor {
     Left,
     Center,
@@ -127,7 +129,7 @@ impl Anchor {
 /// Every field is a runtime parameter. The defaults here are the shipped
 /// starting point; the settings registry, the command line, the RPC surface
 /// and the GUI all override them, and no field carries a ceiling of its own.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Style {
     /// The blank-canvas width in pixels. A decoded video picture supplies
     /// its own geometry instead.
@@ -477,6 +479,7 @@ const LIVE_START_FIELDS: &[&str] = &[
     "burn_in",
     "canvas_color",
     "cea_channel",
+    "connection",
     "edge_color",
     "edge_opacity",
     "edge_width",
@@ -514,6 +517,7 @@ const LIVE_INGEST_FIELDS: &[&str] = &[
     "box_padding_y",
     "canvas_color",
     "cea_channel",
+    "connection",
     "duration_ms",
     "edge_color",
     "edge_opacity",
@@ -550,6 +554,7 @@ const LIVE_STATUS_FIELDS: &[&str] = &[
     "box_padding_y",
     "canvas_color",
     "cea_channel",
+    "connection",
     "edge_color",
     "edge_opacity",
     "edge_width",
@@ -580,6 +585,7 @@ const LIVE_STOP_FIELDS: &[&str] = &[
     "box_padding_y",
     "canvas_color",
     "cea_channel",
+    "connection",
     "edge_color",
     "edge_opacity",
     "edge_width",
@@ -967,6 +973,9 @@ pub fn validate_request(input: &Value) -> R<String> {
         path
     };
     let _ = choice_field(input, "cea_channel", CEA_CHANNELS)?;
+    if let Some(ref conn_path) = path_field(input, "connection")? {
+        reject_traversal(conn_path, "connection")?;
+    }
     let video = path_field(input, "video")?;
     if let Some(ref video_path) = video {
         reject_traversal(video_path, "video")?;
@@ -1196,7 +1205,7 @@ pub fn validate_default_field(field: &str, value: Value) -> R<()> {
             let _ = sidecar_formats_field(&synthetic, field)?;
         }
         "source" | "output" | "video" | "embedded_output" | "burned_output" | "sidecar_dir"
-        | "packet_hex" | "sei_hex" | "text" => {
+        | "connection" | "packet_hex" | "sei_hex" | "text" => {
             let _ = text_field(&synthetic, field)?;
         }
         "background_box" | "strip_metadata" | "yolo" | "overwrite" | "embed_subtitle"
@@ -2256,8 +2265,35 @@ fn burn_mp4(
 // Live incoming capture packet burn-in
 // ---------------------------------------------------------------------------
 
+/// Execution context for live caption burn-in actions so status responses
+/// truthfully describe whether a persistent runtime holds the session in memory
+/// or a one-shot CLI process is operating on durable persisted session state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveRuntimeMode {
+    PersistentServer,
+    InProcess,
+    PersistedCli,
+}
+
+impl LiveRuntimeMode {
+    pub fn word(self) -> &'static str {
+        match self {
+            LiveRuntimeMode::PersistentServer => "server",
+            LiveRuntimeMode::InProcess => "in_process",
+            LiveRuntimeMode::PersistedCli => "persisted",
+        }
+    }
+
+    pub fn capture_attached(self) -> bool {
+        matches!(
+            self,
+            LiveRuntimeMode::PersistentServer | LiveRuntimeMode::InProcess
+        )
+    }
+}
+
 /// Runtime configuration for a live capture caption burn-in session.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LiveCaptionConfig {
     pub style: Style,
     pub cea_channel: String,
@@ -2270,6 +2306,192 @@ pub struct LiveCaptionConfig {
     pub strip_metadata: bool,
     pub overwrite: bool,
     pub yolo: bool,
+}
+
+/// One ordered live ingest event recorded for lossless cross-process replay of
+/// stateful CEA-608, CEA-708/DTVCC, SEI, and live cue decoders.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum PersistedIngestEvent {
+    Cea608 {
+        channel: u8,
+        payload_hex: String,
+        pts_ms: u64,
+    },
+    Cea708 {
+        service: u8,
+        payload_hex: String,
+        pts_ms: u64,
+    },
+    SeiTriplets {
+        triplets_hex: String,
+        pts_ms: u64,
+    },
+    LiveCue {
+        start_ms: u64,
+        end_ms: u64,
+        text: String,
+    },
+}
+
+/// Durable on-disk snapshot of an active live caption session under
+/// `DISC_LIBRARY_DATA/live_caption_session.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedLiveSession {
+    config: LiveCaptionConfig,
+    source_path: Option<PathBuf>,
+    ingest_log: Vec<PersistedIngestEvent>,
+    last_pts_ms: u64,
+    frames_processed: u64,
+    frames_burned: u64,
+    glyphs_burned: u64,
+    revision: u64,
+}
+
+fn encode_hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn live_session_state_path() -> PathBuf {
+    crate::queue::home().join("live_caption_session.json")
+}
+
+fn live_session_lock_path() -> PathBuf {
+    crate::queue::home().join("live_caption_session.lock")
+}
+
+fn lock_live_session_store() -> R<std::fs::File> {
+    let dir = crate::queue::home();
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let lock_path = live_session_lock_path();
+    let state_path = live_session_state_path();
+    for guarded in [&lock_path, &state_path] {
+        if std::fs::symlink_metadata(guarded)
+            .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(format!(
+                "{} must not be a symbolic link",
+                guarded.display()
+            ));
+        }
+    }
+    let lock = std::fs::File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|error| error.to_string())?;
+    lock.lock().map_err(|error| error.to_string())?;
+    Ok(lock)
+}
+
+fn save_persisted_live_session_unlocked(session: &LiveCaptionSession) -> R<PathBuf> {
+    let path = live_session_state_path();
+    let snapshot = PersistedLiveSession {
+        config: session.config.clone(),
+        source_path: session.source_path.clone(),
+        ingest_log: session.ingest_log.clone(),
+        last_pts_ms: session.last_pts_ms,
+        frames_processed: session.frames_processed,
+        frames_burned: session.frames_burned,
+        glyphs_burned: session.glyphs_burned,
+        revision: session.revision,
+    };
+    let bytes = serde_json::to_vec_pretty(&snapshot)
+        .map_err(|error| format!("Cannot serialize live caption session: {error}"))?;
+    let _ = staged_write(&path, &bytes, "live caption session", true)?;
+    Ok(path)
+}
+
+fn load_persisted_live_session_unlocked() -> R<Option<(LiveCaptionSession, PathBuf)>> {
+    let path = live_session_state_path();
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("{} must not be a symbolic link", path.display()));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Cannot inspect {}: {error}", path.display())),
+    }
+    let raw = std::fs::read(&path)
+        .map_err(|error| format!("Cannot read live caption session {}: {error}", path.display()))?;
+    let snapshot: PersistedLiveSession = serde_json::from_slice(&raw)
+        .map_err(|error| format!("Invalid live caption session {}: {error}", path.display()))?;
+    let mut session =
+        LiveCaptionSession::new(snapshot.config, snapshot.source_path.as_deref())?;
+    session.persisted = true;
+    session.persisted_path = Some(path.clone());
+    session.replaying = true;
+    for event in &snapshot.ingest_log {
+        match event {
+            PersistedIngestEvent::Cea608 {
+                channel,
+                payload_hex,
+                pts_ms,
+            } => {
+                if let Ok(payload) = parse_hex_bytes(payload_hex, "payload_hex") {
+                    let _ = session.ingest_cea608_packet(*channel, &payload, *pts_ms);
+                }
+            }
+            PersistedIngestEvent::Cea708 {
+                service,
+                payload_hex,
+                pts_ms,
+            } => {
+                if let Ok(payload) = parse_hex_bytes(payload_hex, "payload_hex") {
+                    let _ = session.ingest_cea708_packet(*service, &payload, *pts_ms);
+                }
+            }
+            PersistedIngestEvent::SeiTriplets {
+                triplets_hex,
+                pts_ms,
+            } => {
+                if let Ok(bytes) = parse_hex_bytes(triplets_hex, "triplets_hex") {
+                    let triplets: Vec<[u8; 3]> = bytes
+                        .chunks_exact(3)
+                        .map(|c| [c[0], c[1], c[2]])
+                        .collect();
+                    let _ = session.ingest_sei_triplets(&triplets, *pts_ms);
+                }
+            }
+            PersistedIngestEvent::LiveCue {
+                start_ms,
+                end_ms,
+                text,
+            } => {
+                session.ingest_live_cue(*start_ms, *end_ms, text.clone());
+            }
+        }
+    }
+    session.replaying = false;
+    session.ingest_log = snapshot.ingest_log;
+    session.last_pts_ms = session.last_pts_ms.max(snapshot.last_pts_ms);
+    session.frames_processed = snapshot.frames_processed;
+    session.frames_burned = snapshot.frames_burned;
+    session.glyphs_burned = snapshot.glyphs_burned;
+    session.revision = snapshot.revision;
+    Ok(Some((session, path)))
+}
+
+fn clear_persisted_live_session_unlocked() -> R<()> {
+    let path = live_session_state_path();
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("{} must not be a symbolic link", path.display()));
+            }
+            std::fs::remove_file(&path)
+                .map_err(|error| format!("Cannot remove {}: {error}", path.display()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Cannot inspect {}: {error}", path.display())),
+    }
 }
 
 impl Default for LiveCaptionConfig {
@@ -2302,6 +2524,12 @@ pub struct LiveCaptionSession {
     source_kind: TrackKind,
     preloaded_cues: Vec<LoadedCue>,
     completed_cues: Vec<LoadedCue>,
+    ingest_log: Vec<PersistedIngestEvent>,
+    replaying: bool,
+    persisted: bool,
+    persisted_path: Option<PathBuf>,
+    revision: u64,
+    last_counted_pts_ms: Option<u64>,
     cea608: [captions_engine::Cea608; 4],
     cea708: BTreeMap<u8, (captions_engine::Cea708, u64)>,
     dtvcc_buf: Vec<u8>,
@@ -2335,6 +2563,12 @@ impl LiveCaptionSession {
             source_kind,
             preloaded_cues,
             completed_cues: Vec::new(),
+            ingest_log: Vec::new(),
+            replaying: false,
+            persisted: false,
+            persisted_path: None,
+            revision: 1,
+            last_counted_pts_ms: None,
             cea608: [
                 captions_engine::Cea608::new(1),
                 captions_engine::Cea608::new(2),
@@ -2371,6 +2605,23 @@ impl LiveCaptionSession {
         payload: &[u8],
         pts_ms: u64,
     ) -> Vec<LoadedCue> {
+        if !self.replaying {
+            self.ingest_log.push(PersistedIngestEvent::Cea608 {
+                channel,
+                payload_hex: encode_hex_bytes(payload),
+                pts_ms,
+            });
+            self.revision = self.revision.saturating_add(1);
+        }
+        self.ingest_cea608_packet_inner(channel, payload, pts_ms)
+    }
+
+    fn ingest_cea608_packet_inner(
+        &mut self,
+        channel: u8,
+        payload: &[u8],
+        pts_ms: u64,
+    ) -> Vec<LoadedCue> {
         self.last_pts_ms = self.last_pts_ms.max(pts_ms);
         self.packets_ingested += 1;
         let idx = usize::from(channel.saturating_sub(1)).min(3);
@@ -2399,6 +2650,23 @@ impl LiveCaptionSession {
 
     /// Feed one live incoming CEA-708 service-block packet payload.
     pub fn ingest_cea708_packet(
+        &mut self,
+        service: u8,
+        payload: &[u8],
+        pts_ms: u64,
+    ) -> Vec<LoadedCue> {
+        if !self.replaying {
+            self.ingest_log.push(PersistedIngestEvent::Cea708 {
+                service,
+                payload_hex: encode_hex_bytes(payload),
+                pts_ms,
+            });
+            self.revision = self.revision.saturating_add(1);
+        }
+        self.ingest_cea708_packet_inner(service, payload, pts_ms)
+    }
+
+    fn ingest_cea708_packet_inner(
         &mut self,
         service: u8,
         payload: &[u8],
@@ -2460,7 +2728,7 @@ impl LiveCaptionSession {
                 break;
             };
             if block_len > 0 {
-                out.extend(self.ingest_cea708_packet(service, &buf[start..end], pts_ms));
+                out.extend(self.ingest_cea708_packet_inner(service, &buf[start..end], pts_ms));
             }
             pos = end;
         }
@@ -2469,6 +2737,17 @@ impl LiveCaptionSession {
     /// Feed live ATSC A/53 GA94 / CTA-708 `cc_data()` 3-byte triplets extracted
     /// from incoming H.264/HEVC/MPEG-2 capture packets.
     pub fn ingest_sei_triplets(&mut self, triplets: &[[u8; 3]], pts_ms: u64) -> Vec<LoadedCue> {
+        if !self.replaying && !triplets.is_empty() {
+            let mut flat = Vec::with_capacity(triplets.len() * 3);
+            for t in triplets {
+                flat.extend_from_slice(t);
+            }
+            self.ingest_log.push(PersistedIngestEvent::SeiTriplets {
+                triplets_hex: encode_hex_bytes(&flat),
+                pts_ms,
+            });
+            self.revision = self.revision.saturating_add(1);
+        }
         let mut f1 = Vec::new();
         let mut f2 = Vec::new();
         let mut out = Vec::new();
@@ -2510,21 +2789,29 @@ impl LiveCaptionSession {
             }
         }
         if !f1.is_empty() {
-            out.extend(self.ingest_cea608_packet(1, &f1, pts_ms));
-            out.extend(self.ingest_cea608_packet(2, &f1, pts_ms));
+            out.extend(self.ingest_cea608_packet_inner(1, &f1, pts_ms));
+            out.extend(self.ingest_cea608_packet_inner(2, &f1, pts_ms));
         }
         if !f2.is_empty() {
-            out.extend(self.ingest_cea608_packet(3, &f2, pts_ms));
-            out.extend(self.ingest_cea608_packet(4, &f2, pts_ms));
+            out.extend(self.ingest_cea608_packet_inner(3, &f2, pts_ms));
+            out.extend(self.ingest_cea608_packet_inner(4, &f2, pts_ms));
         }
         out
     }
 
     /// Feed an explicit timed live caption cue.
     pub fn ingest_live_cue(&mut self, start_ms: u64, end_ms: u64, text: String) {
-        self.last_pts_ms = self.last_pts_ms.max(end_ms.max(start_ms));
-        self.packets_ingested += 1;
         let end = end_ms.max(start_ms.saturating_add(1));
+        if !self.replaying {
+            self.ingest_log.push(PersistedIngestEvent::LiveCue {
+                start_ms,
+                end_ms: end,
+                text: text.clone(),
+            });
+            self.revision = self.revision.saturating_add(1);
+        }
+        self.last_pts_ms = self.last_pts_ms.max(end.max(start_ms));
+        self.packets_ingested += 1;
         self.completed_cues.push(LoadedCue {
             start_ms,
             end_ms: end,
@@ -2589,8 +2876,23 @@ impl LiveCaptionSession {
         bgra: &mut [u8],
         pts_ms: u64,
     ) -> R<RenderReport> {
-        self.last_pts_ms = self.last_pts_ms.max(pts_ms);
-        self.frames_processed += 1;
+        self.burn_into_bgra_counted(width, height, bgra, pts_ms, true)
+    }
+
+    fn burn_into_bgra_counted(
+        &mut self,
+        width: u32,
+        height: u32,
+        bgra: &mut [u8],
+        pts_ms: u64,
+        count_frame: bool,
+    ) -> R<RenderReport> {
+        let should_count = count_frame && self.last_counted_pts_ms != Some(pts_ms);
+        if should_count {
+            self.last_pts_ms = self.last_pts_ms.max(pts_ms);
+            self.frames_processed += 1;
+            self.last_counted_pts_ms = Some(pts_ms);
+        }
         if !self.config.burn_in {
             return Ok(RenderReport::default());
         }
@@ -2607,11 +2909,26 @@ impl LiveCaptionSession {
         let refs: Vec<&LoadedCue> = visible.iter().collect();
         let report = render_cues(&mut canvas, &self.config.style, &refs)?;
         canvas.write_bgra(bgra)?;
-        if report.glyphs > 0 || !report.blocks.is_empty() {
+        if should_count && (report.glyphs > 0 || !report.blocks.is_empty()) {
             self.frames_burned += 1;
             self.glyphs_burned += report.glyphs as u64;
         }
         Ok(report)
+    }
+
+    /// True when the session would burn visible caption pixels at `pts_ms`.
+    fn has_visible_burn_at(&self, pts_ms: u64) -> bool {
+        self.config.burn_in && !self.visible_at(pts_ms).is_empty()
+    }
+
+    /// Record that a video packet passed through the sink without needing any
+    /// pixel burn-in at `pts_ms`.
+    fn record_unburned_packet(&mut self, pts_ms: u64) {
+        if self.last_counted_pts_ms != Some(pts_ms) {
+            self.last_pts_ms = self.last_pts_ms.max(pts_ms);
+            self.frames_processed += 1;
+            self.last_counted_pts_ms = Some(pts_ms);
+        }
     }
 
     /// Burn active live captions directly into an incoming live capture `Packet`.
@@ -2722,11 +3039,30 @@ impl LiveCaptionSession {
 
     /// Report current live session status as JSON.
     pub fn status_json(&self, timestamp_ms: Option<u64>) -> Value {
+        self.status_json_with_runtime(
+            timestamp_ms,
+            LiveRuntimeMode::InProcess,
+            self.persisted_path.as_deref(),
+        )
+    }
+
+    /// Report current live session status with explicit runtime provenance.
+    pub fn status_json_with_runtime(
+        &self,
+        timestamp_ms: Option<u64>,
+        runtime: LiveRuntimeMode,
+        state_file: Option<&Path>,
+    ) -> Value {
         let ts = timestamp_ms.unwrap_or(self.last_pts_ms);
         let visible = self.visible_at(ts);
         let track = self.snapshot_track(ts);
+        let persisted_path = state_file.or(self.persisted_path.as_deref());
         json!({
             "active": true,
+            "persisted": self.persisted || persisted_path.is_some(),
+            "runtime": runtime.word(),
+            "capture_attached": runtime.capture_attached(),
+            "state_file": persisted_path.map(|p| p.display().to_string()),
             "cea_channel": self.config.cea_channel,
             "source_kind": self.source_kind.word(),
             "source": self.source_path.as_ref().map(|p| p.display().to_string()),
@@ -2751,15 +3087,19 @@ impl LiveCaptionSession {
 
 /// A `PacketSink` adapter that burns live captions into incoming BGRA capture
 /// packets before forwarding them to any downstream recording, streaming, or
-/// test sink, and optionally flushes companion sidecars on `finish()`.
+/// test sink, and flushes companion sidecars and embedded MP4 subtitle tracks
+/// on `finish()`.
 pub struct CaptionBurnInPacketSink {
     inner: Box<dyn PacketSink>,
-    session: Arc<Mutex<LiveCaptionSession>>,
+    session: Option<Arc<Mutex<LiveCaptionSession>>>,
+    recorded_path: Option<PathBuf>,
     width: u32,
     height: u32,
+    last_disk_poll: Option<Instant>,
 }
 
 impl CaptionBurnInPacketSink {
+    /// Wrap a sink with an explicit live caption burn-in session.
     pub fn new(
         inner: Box<dyn PacketSink>,
         session: Arc<Mutex<LiveCaptionSession>>,
@@ -2768,10 +3108,47 @@ impl CaptionBurnInPacketSink {
     ) -> Self {
         Self {
             inner,
-            session,
+            session: Some(session),
+            recorded_path: None,
             width,
             height,
+            last_disk_poll: None,
         }
+    }
+
+    /// Wrap a production recording, streaming, or replay sink so every live
+    /// video packet dynamically burns captions from the active (or persisted)
+    /// live caption session, and `finish()` flushes sidecars and embedded MP4
+    /// timed-text subtitles onto `recorded_path` when supplied.
+    pub fn live(
+        inner: Box<dyn PacketSink>,
+        width: u32,
+        height: u32,
+        recorded_path: Option<PathBuf>,
+    ) -> Self {
+        let _ = hydrate_live_session_from_disk();
+        Self {
+            inner,
+            session: None,
+            recorded_path,
+            width,
+            height,
+            last_disk_poll: Some(Instant::now()),
+        }
+    }
+
+    fn resolve_session(&mut self) -> Option<Arc<Mutex<LiveCaptionSession>>> {
+        if let Some(ref explicit) = self.session {
+            return Some(explicit.clone());
+        }
+        let should_poll = self
+            .last_disk_poll
+            .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(250));
+        if should_poll {
+            self.last_disk_poll = Some(Instant::now());
+            let _ = hydrate_live_session_from_disk();
+        }
+        active_live_session()
     }
 }
 
@@ -2779,15 +3156,23 @@ impl PacketSink for CaptionBurnInPacketSink {
     fn write_packet(&mut self, packet: &CapturePacket) -> R<()> {
         match packet.kind {
             CapturePacketKind::KeyFrame | CapturePacketKind::DeltaFrame => {
-                let mut burned = packet.clone();
-                {
-                    let mut guard = self
-                        .session
+                let expected = (self.width as usize) * (self.height as usize) * 4;
+                if packet.bytes.len() != expected {
+                    return self.inner.write_packet(packet);
+                }
+                if let Some(session) = self.resolve_session() {
+                    let mut guard = session
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    guard.burn_into_capture_packet(&mut burned, self.width, self.height)?;
+                    if guard.has_visible_burn_at(packet.pts_ms) {
+                        let mut burned = packet.clone();
+                        guard.burn_into_capture_packet(&mut burned, self.width, self.height)?;
+                        drop(guard);
+                        return self.inner.write_packet(&burned);
+                    }
+                    guard.record_unburned_packet(packet.pts_ms);
                 }
-                self.inner.write_packet(&burned)
+                self.inner.write_packet(packet)
             }
             CapturePacketKind::Config | CapturePacketKind::Audio => {
                 self.inner.write_packet(packet)
@@ -2797,13 +3182,23 @@ impl PacketSink for CaptionBurnInPacketSink {
 
     fn finish(&mut self) -> R<()> {
         self.inner.finish()?;
+        let session = match &self.session {
+            Some(explicit) => Some(explicit.clone()),
+            None => active_or_persisted_live_session(),
+        };
+        let Some(session) = session else {
+            return Ok(());
+        };
+        sync_persisted_counters_if_active(&session);
+        if let Some(ref recorded_path) = self.recorded_path {
+            return finalize_live_recording_for_session(&session, recorded_path);
+        }
         let (track, config, source_path) = {
-            let mut guard = self
-                .session
+            let mut guard = session
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let last_pts = guard.last_pts_ms;
-        let track = guard.flush(last_pts);
+            let track = guard.flush(last_pts);
             (track, guard.config.clone(), guard.source_path.clone())
         };
         if !track.cues.is_empty() && !config.sidecars.is_empty() {
@@ -2846,7 +3241,8 @@ fn live_session_slot() -> &'static Mutex<Option<Arc<Mutex<LiveCaptionSession>>>>
 }
 
 /// Register (or replace) the active live caption burn-in session used by
-/// `StudioSession`, `NetworkStreamFrameSource`, and `recorder`.
+/// `StudioSession`, `CaptionBurnInPacketSink`, `NetworkStreamFrameSource`,
+/// and `recorder`.
 pub fn set_active_live_session(session: Option<Arc<Mutex<LiveCaptionSession>>>) {
     let mut slot = live_session_slot()
         .lock()
@@ -2862,14 +3258,106 @@ pub fn active_live_session() -> Option<Arc<Mutex<LiveCaptionSession>>> {
         .clone()
 }
 
+/// Hydrate or refresh the in-process live caption session from the durable
+/// persisted session file (`DISC_LIBRARY_DATA/live_caption_session.json`) when
+/// one exists and is newer than the in-process copy (or when no in-process
+/// session is loaded yet). Never overwrites a non-persisted explicit in-memory
+/// session installed directly by library callers or unit tests.
+pub fn hydrate_live_session_from_disk() -> R<Option<Arc<Mutex<LiveCaptionSession>>>> {
+    let current = active_live_session();
+    let current_state = current.as_ref().map(|arc| {
+        let guard = arc.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.persisted,
+            guard.persisted_path.clone(),
+            guard.revision,
+            guard.frames_processed,
+            guard.frames_burned,
+            guard.glyphs_burned,
+            guard.last_pts_ms,
+        )
+    });
+    if let Some((false, _, _, _, _, _, _)) = current_state {
+        return Ok(current);
+    }
+    let state_path = live_session_state_path();
+    if !state_path.exists() {
+        if matches!(current_state, Some((true, Some(ref p), ..)) if p == &state_path) {
+            set_active_live_session(None);
+            return Ok(None);
+        }
+        return Ok(current);
+    }
+    let _lock = lock_live_session_store()?;
+    let Some((mut loaded, path)) = load_persisted_live_session_unlocked()? else {
+        if matches!(current_state, Some((true, Some(ref p), ..)) if p == &state_path) {
+            set_active_live_session(None);
+            return Ok(None);
+        }
+        return Ok(current);
+    };
+    if let Some((true, Some(ref prev_path), prev_rev, fp, fb, gb, lpts)) = current_state {
+        if prev_path == &path && loaded.revision <= prev_rev {
+            return Ok(current);
+        }
+        if prev_path == &path {
+            loaded.frames_processed = loaded.frames_processed.max(fp);
+            loaded.frames_burned = loaded.frames_burned.max(fb);
+            loaded.glyphs_burned = loaded.glyphs_burned.max(gb);
+            loaded.last_pts_ms = loaded.last_pts_ms.max(lpts);
+        }
+    }
+    let arc = Arc::new(Mutex::new(loaded));
+    set_active_live_session(Some(arc.clone()));
+    Ok(Some(arc))
+}
+
+/// Resolve the active live caption session, hydrating from disk if needed.
+pub fn active_or_persisted_live_session() -> Option<Arc<Mutex<LiveCaptionSession>>> {
+    if let Ok(Some(session)) = hydrate_live_session_from_disk() {
+        return Some(session);
+    }
+    active_live_session()
+}
+
+fn sync_persisted_counters_if_active(session: &Arc<Mutex<LiveCaptionSession>>) {
+    let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.persisted {
+        return;
+    }
+    if guard.persisted_path.as_deref() != Some(live_session_state_path().as_path()) {
+        return;
+    }
+    if !live_session_state_path().exists() {
+        return;
+    }
+    if let Ok(_lock) = lock_live_session_store() {
+        let _ = save_persisted_live_session_unlocked(&guard);
+    }
+}
+
 /// Burn captions from the active live session directly into a live `StudioSession`
-/// composited frame before packetization and sink fanout.
+/// composited frame.
+#[allow(dead_code)]
 pub fn burn_active_live_frame(frame: &mut CaptureFrame, pts_ms: u64) -> R<()> {
-    let Some(session) = active_live_session() else {
+    let Some(session) = active_or_persisted_live_session() else {
         return Ok(());
     };
     let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
     let _ = guard.burn_into_bgra(frame.width, frame.height, &mut frame.bgra, pts_ms)?;
+    Ok(())
+}
+
+/// Burn captions from the active live session onto a preview / virtual-camera
+/// canvas returned by `StudioSession::step_with_audio_pts` without mutating
+/// the packet-sink burn counters owned by `CaptionBurnInPacketSink`.
+pub fn burn_active_live_preview_frame(frame: &mut CaptureFrame, pts_ms: u64) -> R<()> {
+    let Some(session) = active_live_session() else {
+        return Ok(());
+    };
+    let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+    let _ =
+        guard.burn_into_bgra_counted(frame.width, frame.height, &mut frame.bgra, pts_ms, false)?;
     Ok(())
 }
 
@@ -2879,21 +3367,28 @@ pub fn ingest_active_live_sei_triplets(triplets: &[[u8; 3]], pts_ms: u64) {
     if triplets.is_empty() {
         return;
     }
-    let Some(session) = active_live_session() else {
+    let Some(session) = active_or_persisted_live_session() else {
         return;
     };
     let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
     let _ = guard.ingest_sei_triplets(triplets, pts_ms);
+    if guard.persisted
+        && guard.persisted_path.as_deref() == Some(live_session_state_path().as_path())
+    {
+        if let Ok(_lock) = lock_live_session_store() {
+            let _ = save_persisted_live_session_unlocked(&guard);
+        }
+    }
 }
 
-/// Flush the active live caption session when a live recording completes,
-/// writing requested companion sidecars and, when configured, embedding the
-/// decoded timed-text subtitle track into the finished MP4 recording via safe
-/// staged publication.
-pub fn finalize_active_live_recording(recorded_path: &Path) -> R<()> {
-    let Some(session) = active_live_session() else {
-        return Ok(());
-    };
+/// Flush a live caption session when a live recording completes, writing
+/// requested companion sidecars and, when configured, embedding the decoded
+/// timed-text subtitle track into the finished MP4 recording via safe staged
+/// publication.
+fn finalize_live_recording_for_session(
+    session: &Arc<Mutex<LiveCaptionSession>>,
+    recorded_path: &Path,
+) -> R<()> {
     let (track, config, source_path) = {
         let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
         let last_pts = guard.last_pts_ms;
@@ -2946,6 +3441,15 @@ pub fn finalize_active_live_recording(recorded_path: &Path) -> R<()> {
         }
     }
     Ok(())
+}
+
+/// Flush the active live caption session when a live recording completes.
+#[allow(dead_code)]
+pub fn finalize_active_live_recording(recorded_path: &Path) -> R<()> {
+    let Some(session) = active_or_persisted_live_session() else {
+        return Ok(());
+    };
+    finalize_live_recording_for_session(&session, recorded_path)
 }
 
 // ---------------------------------------------------------------------------
@@ -3048,14 +3552,8 @@ fn normalize_path(path: &Path) -> PathBuf {
 /// relative/absolute forms, symlinked parent directories, symlinks to the same
 /// target, and Unix hard links sharing the same `(dev, ino)`.
 fn same_path(left: &Path, right: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(lm), Ok(rm)) = (std::fs::metadata(left), std::fs::metadata(right)) {
-            if lm.dev() == rm.dev() && lm.ino() == rm.ino() {
-                return true;
-            }
-        }
+    if disc_os_ffi::fs::same_file_identity(left, right) {
+        return true;
     }
     normalize_path(left) == normalize_path(right)
 }
@@ -4188,8 +4686,9 @@ fn decode_cea_action(input: &Value) -> R<Value> {
     Ok(receipt)
 }
 
-/// Start (or reconfigure) the live capture caption burn-in session.
-fn live_start_action(input: &Value) -> R<Value> {
+/// Start (or reconfigure) the live capture caption burn-in session and persist
+/// it durably so subsequent CLI invocations and live capture sinks share it.
+fn live_start_action(input: &Value, runtime: LiveRuntimeMode) -> R<Value> {
     let source = path_field(input, "source")?;
     let config = LiveCaptionConfig {
         style: resolve_style(input)?,
@@ -4204,8 +4703,12 @@ fn live_start_action(input: &Value) -> R<Value> {
         overwrite: bool_field(input, "overwrite")?.unwrap_or(false),
         yolo: bool_field(input, "yolo")?.unwrap_or(false),
     };
-    let session = LiveCaptionSession::new(config, source.as_deref())?;
-    let status = session.status_json(None);
+    let _lock = lock_live_session_store()?;
+    let mut session = LiveCaptionSession::new(config, source.as_deref())?;
+    session.persisted = true;
+    let state_path = save_persisted_live_session_unlocked(&session)?;
+    session.persisted_path = Some(state_path.clone());
+    let status = session.status_json_with_runtime(None, runtime, Some(&state_path));
     set_active_live_session(Some(Arc::new(Mutex::new(session))));
     Ok(json!({
         "operation": "caption_burn_in",
@@ -4261,10 +4764,54 @@ fn ingest_one_live_item(
     Ok(ingested)
 }
 
+fn load_or_attach_live_session_unlocked() -> R<Option<(Arc<Mutex<LiveCaptionSession>>, Option<PathBuf>)>> {
+    if let Some(existing) = active_live_session() {
+        let state_path = live_session_state_path();
+        let (persisted, prev_path, prev_rev, fp, fb, gb, lpts) = {
+            let guard = existing.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.persisted,
+                guard.persisted_path.clone(),
+                guard.revision,
+                guard.frames_processed,
+                guard.frames_burned,
+                guard.glyphs_burned,
+                guard.last_pts_ms,
+            )
+        };
+        if !persisted {
+            return Ok(Some((existing, None)));
+        }
+        if prev_path.as_deref() == Some(state_path.as_path()) {
+            if let Some((mut disk, path)) = load_persisted_live_session_unlocked()? {
+                if disk.revision > prev_rev {
+                    disk.frames_processed = disk.frames_processed.max(fp);
+                    disk.frames_burned = disk.frames_burned.max(fb);
+                    disk.glyphs_burned = disk.glyphs_burned.max(gb);
+                    disk.last_pts_ms = disk.last_pts_ms.max(lpts);
+                    let arc = Arc::new(Mutex::new(disk));
+                    set_active_live_session(Some(arc.clone()));
+                    return Ok(Some((arc, Some(path))));
+                }
+                return Ok(Some((existing, Some(path))));
+            }
+            set_active_live_session(None);
+            return Ok(None);
+        }
+    }
+    if let Some((loaded, path)) = load_persisted_live_session_unlocked()? {
+        let arc = Arc::new(Mutex::new(loaded));
+        set_active_live_session(Some(arc.clone()));
+        return Ok(Some((arc, Some(path))));
+    }
+    Ok(None)
+}
+
 /// Ingest live incoming CEA-608/708 packets, SEI NAL bytes, or live text cues
-/// into the active live caption burn-in session.
-fn live_ingest_action(input: &Value) -> R<Value> {
-    let session = active_live_session()
+/// into the active (in-memory or persisted) live caption burn-in session.
+fn live_ingest_action(input: &Value, runtime: LiveRuntimeMode) -> R<Value> {
+    let _lock = lock_live_session_store()?;
+    let (session, state_path) = load_or_attach_live_session_unlocked()?
         .ok_or("No live caption burn-in session is active; start one with live_start")?;
     let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
     let default_channel = guard.config.cea_channel.clone();
@@ -4279,8 +4826,16 @@ fn live_ingest_action(input: &Value) -> R<Value> {
             "The live_ingest action requires packet_hex, sei_hex, text, or packets".into(),
         );
     }
+    let persisted_path = if guard.persisted || state_path.is_some() {
+        let saved = save_persisted_live_session_unlocked(&guard)?;
+        guard.persisted = true;
+        guard.persisted_path = Some(saved.clone());
+        Some(saved)
+    } else {
+        None
+    };
     let ts = uint_field(input, "timestamp_ms")?;
-    let status = guard.status_json(ts);
+    let status = guard.status_json_with_runtime(ts, runtime, persisted_path.as_deref());
     Ok(json!({
         "operation": "caption_burn_in",
         "action": "live_ingest",
@@ -4289,16 +4844,24 @@ fn live_ingest_action(input: &Value) -> R<Value> {
     }))
 }
 
-/// Report the active live caption burn-in session state.
-fn live_status_action(input: &Value) -> R<Value> {
+/// Report the active live caption burn-in session state truthfully across
+/// persistent runtimes and one-shot CLI invocations.
+fn live_status_action(input: &Value, runtime: LiveRuntimeMode) -> R<Value> {
     let ts = uint_field(input, "timestamp_ms")?;
-    match active_live_session() {
-        Some(session) => {
+    let state_path = live_session_state_path();
+    let active = if active_live_session().is_some() || state_path.exists() {
+        let _lock = lock_live_session_store()?;
+        load_or_attach_live_session_unlocked()?
+    } else {
+        None
+    };
+    match active {
+        Some((session, persisted_path)) => {
             let guard = session.lock().unwrap_or_else(|error| error.into_inner());
             Ok(json!({
                 "operation": "caption_burn_in",
                 "action": "live_status",
-                "live": guard.status_json(ts),
+                "live": guard.status_json_with_runtime(ts, runtime, persisted_path.as_deref()),
             }))
         }
         None => Ok(json!({
@@ -4306,6 +4869,9 @@ fn live_status_action(input: &Value) -> R<Value> {
             "action": "live_status",
             "live": {
                 "active": false,
+                "persisted": false,
+                "runtime": runtime.word(),
+                "capture_attached": false,
                 "packets_ingested": 0,
                 "frames_processed": 0,
                 "frames_burned": 0,
@@ -4319,54 +4885,60 @@ fn live_status_action(input: &Value) -> R<Value> {
 
 /// Stop and flush the active live caption burn-in session, writing any
 /// requested embedded MP4 subtitle track and companion sidecars simultaneously.
-fn live_stop_action(input: &Value) -> R<Value> {
-    let session = active_live_session();
-    set_active_live_session(None);
-    let Some(session) = session else {
+/// State is cleared only after all output preflight checks and writes succeed.
+fn live_stop_action(input: &Value, runtime: LiveRuntimeMode) -> R<Value> {
+    let _lock = lock_live_session_store()?;
+    let Some((session, persisted_path)) = load_or_attach_live_session_unlocked()? else {
         return Ok(json!({
             "operation": "caption_burn_in",
             "action": "live_stop",
             "was_active": false,
+            "runtime": runtime.word(),
             "cue_count": 0,
         }));
     };
-    let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
-    let flush_at = uint_field(input, "timestamp_ms")?.unwrap_or(guard.last_pts_ms);
-    let track = guard.flush(flush_at);
+    let (
+        track,
+        cfg,
+        source_path,
+        packets_ingested,
+        frames_processed,
+        frames_burned,
+        glyphs_burned,
+        was_persisted,
+    ) = {
+        let guard = session.lock().unwrap_or_else(|error| error.into_inner());
+        let flush_at = uint_field(input, "timestamp_ms")?.unwrap_or(guard.last_pts_ms);
+        let track = guard.snapshot_track(flush_at);
+        (
+            track,
+            guard.config.clone(),
+            guard.source_path.clone(),
+            guard.packets_ingested,
+            guard.frames_processed,
+            guard.frames_burned,
+            guard.glyphs_burned,
+            guard.persisted || persisted_path.is_some(),
+        )
+    };
     let video = path_field(input, "video")?;
-    let output = path_field(input, "output")?.or_else(|| guard.config.output.clone());
+    let output = path_field(input, "output")?.or_else(|| cfg.output.clone());
     let embedded_output =
-        path_field(input, "embedded_output")?.or_else(|| guard.config.embedded_output.clone());
+        path_field(input, "embedded_output")?.or_else(|| cfg.embedded_output.clone());
     let embed_subtitle =
-        bool_field(input, "embed_subtitle")?.unwrap_or(guard.config.embed_subtitle);
+        bool_field(input, "embed_subtitle")?.unwrap_or(cfg.embed_subtitle);
     let req_sidecars = sidecar_formats_field(input, "sidecars")?;
     let sidecars = if req_sidecars.is_empty() {
-        guard.config.sidecars.clone()
+        cfg.sidecars.clone()
     } else {
         req_sidecars
     };
-    let sidecar_dir = path_field(input, "sidecar_dir")?.or_else(|| guard.config.sidecar_dir.clone());
+    let sidecar_dir = path_field(input, "sidecar_dir")?.or_else(|| cfg.sidecar_dir.clone());
     let strip_metadata =
-        bool_field(input, "strip_metadata")?.unwrap_or(guard.config.strip_metadata);
-    let overwrite = bool_field(input, "overwrite")?.unwrap_or(guard.config.overwrite);
-    let yolo = bool_field(input, "yolo")?.unwrap_or(guard.config.yolo);
-    let style = guard.config.style.clone();
-    let source_path = guard.source_path.clone();
-
-    let mut receipt = json!({
-        "operation": "caption_burn_in",
-        "action": "live_stop",
-        "was_active": true,
-        "cea_channel": guard.config.cea_channel,
-        "source_kind": track.kind.word(),
-        "packets_ingested": guard.packets_ingested,
-        "frames_processed": guard.frames_processed,
-        "frames_burned": guard.frames_burned,
-        "glyphs_burned": guard.glyphs_burned,
-        "cue_count": track.cues.len(),
-        "cues": track.cues.iter().map(cue_json).collect::<Vec<_>>(),
-        "budget": if budget_unbounded(yolo) { "unbounded" } else { "charged" },
-    });
+        bool_field(input, "strip_metadata")?.unwrap_or(cfg.strip_metadata);
+    let overwrite = bool_field(input, "overwrite")?.unwrap_or(cfg.overwrite);
+    let yolo = bool_field(input, "yolo")?.unwrap_or(cfg.yolo);
+    let style = cfg.style.clone();
 
     let mp4_target = embedded_output.or_else(|| {
         if embed_subtitle {
@@ -4395,6 +4967,23 @@ fn live_stop_action(input: &Value) -> R<Value> {
         refuse_existing(path, &format!("sidecar ({fmt})"), overwrite)?;
     }
 
+    let mut receipt = json!({
+        "operation": "caption_burn_in",
+        "action": "live_stop",
+        "was_active": true,
+        "persisted_cleared": was_persisted,
+        "runtime": runtime.word(),
+        "cea_channel": cfg.cea_channel,
+        "source_kind": track.kind.word(),
+        "packets_ingested": packets_ingested,
+        "frames_processed": frames_processed,
+        "frames_burned": frames_burned,
+        "glyphs_burned": glyphs_burned,
+        "cue_count": track.cues.len(),
+        "cues": track.cues.iter().map(cue_json).collect::<Vec<_>>(),
+        "budget": if budget_unbounded(yolo) { "unbounded" } else { "charged" },
+    });
+
     if let Some(ref mp4_path) = mp4_target {
         let (report, written) =
             staged_inject_mp4(&track, video.as_deref(), mp4_path, &style, overwrite, yolo)?;
@@ -4419,11 +5008,23 @@ fn live_stop_action(input: &Value) -> R<Value> {
         )?;
         receipt["sidecars"] = Value::Array(sidecar_receipts);
     }
+
+    // Flush the live decoders and clear both in-memory and persisted state only
+    // after all outputs have been published safely.
+    {
+        let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+        let flush_at = uint_field(input, "timestamp_ms")?.unwrap_or(guard.last_pts_ms);
+        let _ = guard.flush(flush_at);
+    }
+    set_active_live_session(None);
+    if was_persisted {
+        clear_persisted_live_session_unlocked()?;
+    }
     Ok(receipt)
 }
 
-/// Run one caption burn-in request.
-pub fn operation(input: &Value) -> R<Value> {
+/// Run one caption burn-in request with explicit runtime context.
+pub fn operation_with_runtime(input: &Value, runtime: LiveRuntimeMode) -> R<Value> {
     let action = validate_request(input)?;
     match action.as_str() {
         "report" => report_action(input),
@@ -4431,12 +5032,17 @@ pub fn operation(input: &Value) -> R<Value> {
         "burn" => burn_action(input),
         "inject" => inject_action(input),
         "decode_cea" => decode_cea_action(input),
-        "live_start" => live_start_action(input),
-        "live_ingest" => live_ingest_action(input),
-        "live_status" => live_status_action(input),
-        "live_stop" => live_stop_action(input),
+        "live_start" => live_start_action(input, runtime),
+        "live_ingest" => live_ingest_action(input, runtime),
+        "live_status" => live_status_action(input, runtime),
+        "live_stop" => live_stop_action(input, runtime),
         other => Err(format!("Unknown caption burn-in action {other}")),
     }
+}
+
+/// Run one caption burn-in request in process.
+pub fn operation(input: &Value) -> R<Value> {
+    operation_with_runtime(input, LiveRuntimeMode::InProcess)
 }
 
 #[cfg(test)]
@@ -4699,8 +5305,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    static LIVE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn studio_session_step_burns_active_live_captions_onto_live_capture_packets() {
+        let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::screen_capture::config::EngineSettings;
         use crate::screen_capture::studio::encoder::MemorySink;
         use crate::screen_capture::studio::scene::SceneSet;
@@ -4776,5 +5385,181 @@ mod tests {
             count_white(&burned_pkt.bytes) > 15,
             "live capture packet delivered to sink must carry burned glyphs"
         );
+    }
+
+    #[test]
+    fn production_caption_burn_in_packet_sink_burns_real_mp4_recording_end_to_end() {
+        let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::container_recording::{
+            ContainerEncodeOptions, ContainerMediaSink, RecordingContainer, RecordingVideoCodec,
+        };
+        use crate::media_pipeline::{h264, mp4};
+        use crate::screen_capture::config::EngineSettings;
+        use crate::screen_capture::studio::scene::SceneSet;
+        use crate::screen_capture::studio::{backdrop_source, StudioSession};
+
+        let dir = std::env::temp_dir().join(format!(
+            "caption-burn-in-prod-mp4-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mp4_path = dir.join("live_burned_recording.mp4");
+
+        let mut settings = EngineSettings::default();
+        settings.studio.fps = 10;
+        let mut scenes = SceneSet::default_set();
+        scenes.scenes[0].width = 160;
+        scenes.scenes[0].height = 96;
+        let mut studio = StudioSession::new(&settings, scenes).unwrap();
+        studio.registry_mut().register(
+            "backdrop",
+            Box::new(backdrop_source([0, 0, 0, 255], 160, 96)),
+        );
+
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            160,
+            96,
+            (10, 1),
+            800,
+            None,
+        );
+        opts.video_codec = RecordingVideoCodec::H264;
+        let container_sink = ContainerMediaSink::create(&mp4_path, opts).unwrap();
+
+        struct RealMp4Sink(Option<ContainerMediaSink>);
+        impl PacketSink for RealMp4Sink {
+            fn write_packet(&mut self, packet: &CapturePacket) -> R<()> {
+                match packet.kind {
+                    CapturePacketKind::KeyFrame | CapturePacketKind::DeltaFrame => {
+                        self.0
+                            .as_mut()
+                            .ok_or("sink closed")?
+                            .push_bgra(&packet.bytes)
+                    }
+                    CapturePacketKind::Config | CapturePacketKind::Audio => Ok(()),
+                }
+            }
+            fn finish(&mut self) -> R<()> {
+                self.0.take().ok_or("sink closed")?.finish()
+            }
+        }
+
+        // Wire through the exact production CaptionBurnInPacketSink::live adapter
+        // with recorded_path so both live pixel burn-in and MP4 subtitle embedding
+        // + sidecar flushing happen on real media.
+        let burn_sink = CaptionBurnInPacketSink::live(
+            Box::new(RealMp4Sink(Some(container_sink))),
+            160,
+            96,
+            Some(mp4_path.clone()),
+        );
+        studio.add_sink_raw(Box::new(burn_sink));
+
+        let mut cfg = LiveCaptionConfig::default();
+        cfg.style.width = 160;
+        cfg.style.height = 96;
+        cfg.style.font_size = 14;
+        cfg.style.fill_color = [255, 255, 255];
+        cfg.style.position = Position::Bottom;
+        cfg.cea_channel = "cc1".into();
+        cfg.burn_in = true;
+        cfg.embed_subtitle = true;
+        cfg.sidecars = vec!["srt".into(), "vtt".into()];
+        cfg.overwrite = true;
+        let session = Arc::new(Mutex::new(LiveCaptionSession::new(cfg, None).unwrap()));
+        set_active_live_session(Some(session.clone()));
+
+        // Step 0 emits Config; steps at 100..500 ms have no caption yet.
+        let _ = studio.step(0, None).unwrap();
+        for ms in [100u64, 200, 300, 400, 500] {
+            let _ = studio.step(ms, None).unwrap();
+        }
+        // Ingest live CEA-608 pop-on caption "ON AIR" at 600..650 ms.
+        {
+            let mut guard = session.lock().unwrap();
+            guard.ingest_cea608_packet(1, &[0x14, 0x20], 600);
+            guard.ingest_cea608_packet(1, &[0x4F, 0x4E], 610);
+            guard.ingest_cea608_packet(1, &[0x20, 0x41], 620);
+            guard.ingest_cea608_packet(1, &[0x49, 0x52], 630);
+            guard.ingest_cea608_packet(1, &[0x14, 0x2F], 650);
+        }
+        // Steps at 700..1200 ms burn "ON AIR" live through CaptionBurnInPacketSink.
+        for ms in [700u64, 800, 900, 1000, 1100, 1200] {
+            let _ = studio.step(ms, None).unwrap();
+        }
+        studio.finish().unwrap();
+
+        let (processed, burned, glyphs) = {
+            let guard = session.lock().unwrap();
+            (guard.frames_processed, guard.frames_burned, guard.glyphs_burned)
+        };
+        set_active_live_session(None);
+
+        assert_eq!(processed, 11, "all 11 video frames passed through CaptionBurnInPacketSink");
+        assert_eq!(burned, 6, "only the 6 post-EOC frames burned live captions");
+        assert!(glyphs > 0, "glyphs burned counter must be positive");
+
+        // Decode the real H.264 MP4 from disk and verify burned-in pixels +
+        // embedded timed-text subtitle track + companion sidecars.
+        let tracks = mp4::read_tracks(&mp4_path).expect("real recorded MP4 parses");
+        let video_track = tracks.iter().find(|t| t.is_video()).expect("video track");
+        let sub_track = tracks
+            .iter()
+            .find(|t| t.is_subtitle())
+            .expect("embedded sbtl/tx3g subtitle track");
+        assert_eq!(video_track.sizes.len(), 11);
+
+        let mut file = std::fs::File::open(&mp4_path).unwrap();
+        let mut decoder = h264::BaselineH264Decoder::from_avcc(&video_track.avcc_record).unwrap();
+        let mut bright_before = 0usize;
+        let mut bright_after = 0usize;
+        for idx in 0..video_track.sizes.len() {
+            let sample = mp4::read_sample(&mut file, video_track, idx).unwrap();
+            let decoded = decoder.decode_avcc_sample(&sample).unwrap();
+            if idx == 0 || idx == 8 {
+                let mut count = 0usize;
+                for row in 60..decoded.height {
+                    for col in 0..decoded.width {
+                        if decoded.y[row * decoded.width + col] >= 200 {
+                            count += 1;
+                        }
+                    }
+                }
+                if idx == 0 {
+                    bright_before = count;
+                } else {
+                    bright_after = count;
+                }
+            }
+        }
+        assert_eq!(bright_before, 0, "pre-caption MP4 frame must stay dark");
+        assert!(
+            bright_after > 20,
+            "post-EOC MP4 frame must carry burned-in bright caption pixels (got {bright_after})"
+        );
+
+        let mut found_sub = false;
+        for idx in 0..sub_track.sizes.len() {
+            let sample = mp4::read_sample(&mut file, sub_track, idx).unwrap();
+            if sample.len() >= 2 {
+                let len = u16::from_be_bytes([sample[0], sample[1]]) as usize;
+                if sample.len() == 2 + len {
+                    let text = String::from_utf8(sample[2..].to_vec()).unwrap();
+                    if text.contains("ON AIR") {
+                        found_sub = true;
+                    }
+                }
+            }
+        }
+        assert!(found_sub, "embedded MP4 subtitle track must carry ON AIR");
+
+        let srt = std::fs::read_to_string(dir.join("live_burned_recording.srt")).unwrap();
+        let vtt = std::fs::read_to_string(dir.join("live_burned_recording.vtt")).unwrap();
+        assert!(srt.contains("ON AIR"), "SRT sidecar must contain ON AIR: {srt}");
+        assert!(vtt.contains("ON AIR"), "VTT sidecar must contain ON AIR: {vtt}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

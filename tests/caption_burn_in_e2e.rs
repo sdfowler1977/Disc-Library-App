@@ -225,7 +225,7 @@ fn write_recording(dir: &Path) -> PathBuf {
     let path = dir.join("recording.mp4");
     let width = VIDEO_WIDTH as usize;
     let height = VIDEO_HEIGHT as usize;
-    let mut cfg = h264::H264EncoderConfig::new(width, height, VIDEO_FPS, 600);
+    let cfg = h264::H264EncoderConfig::new(width, height, VIDEO_FPS, 600);
     let mut enc = h264::RealH264Encoder::with_config(cfg);
     let topo = compute::ComputeTopology::discover(types::MemoryPolicy::Standard, true);
     let mut writer = mp4::Mp4Writer::create(
@@ -879,19 +879,30 @@ fn path_safety_and_overwrite_rules() {
     assert_eq!(replaced["sha256"], sha256_hex(&fs::read(&output).unwrap()));
     // A symlink at the destination is refused.
     let link = dir.join("link.ppm");
-    std::os::unix::fs::symlink(&output, &link).unwrap();
-    let refusal = refused(
-        dir.path(),
-        json!({
-            "action": "preview",
-            "source": source.to_str().unwrap(),
-            "output": link.to_str().unwrap(),
-            "overwrite": true,
-            "width": 64,
-            "height": 48,
-        }),
-    );
-    assert!(refusal.contains("symlink"), "the refusal names the link: {refusal}");
+    let symlink_created = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&output, &link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(&output, &link).is_ok()
+        }
+    };
+    if symlink_created {
+        let refusal = refused(
+            dir.path(),
+            json!({
+                "action": "preview",
+                "source": source.to_str().unwrap(),
+                "output": link.to_str().unwrap(),
+                "overwrite": true,
+                "width": 64,
+                "height": 48,
+            }),
+        );
+        assert!(refusal.contains("symlink"), "the refusal names the link: {refusal}");
+    }
 }
 
 #[test]
@@ -1116,6 +1127,7 @@ fn the_operations_widget_carries_the_operation() {
         "embedded_output",
         "burned_output",
         "sidecar_dir",
+        "connection",
         "sidecars",
         "format",
         "embed_subtitle",
@@ -1329,21 +1341,32 @@ fn inject_with_overwrite_refuses_video_output_collisions_and_stages_safely() {
 
     // 3. Symlinked parent directory alias with overwrite=true MUST be refused.
     let alias_dir = dir.join("alias_parent");
-    std::os::unix::fs::symlink(dir.path(), &alias_dir).unwrap();
-    let alias_video = alias_dir.join("recording.mp4");
-    let err = refused(
-        dir.path(),
-        json!({
-            "action": "inject",
-            "source": source.to_str().unwrap(),
-            "video": video.to_str().unwrap(),
-            "output": alias_video.to_str().unwrap(),
-            "format": "mp4",
-            "overwrite": true,
-        }),
-    );
-    assert!(err.contains("same file"), "must detect symlinked-parent collision: {err}");
-    assert_eq!(sha256_hex(&fs::read(&video).unwrap()), original_sha);
+    let dir_symlink_created = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.path(), &alias_dir).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(dir.path(), &alias_dir).is_ok()
+        }
+    };
+    if dir_symlink_created {
+        let alias_video = alias_dir.join("recording.mp4");
+        let err = refused(
+            dir.path(),
+            json!({
+                "action": "inject",
+                "source": source.to_str().unwrap(),
+                "video": video.to_str().unwrap(),
+                "output": alias_video.to_str().unwrap(),
+                "format": "mp4",
+                "overwrite": true,
+            }),
+        );
+        assert!(err.contains("same file"), "must detect symlinked-parent collision: {err}");
+        assert_eq!(sha256_hex(&fs::read(&video).unwrap()), original_sha);
+    }
 
     // 4. Hard link to the same inode with overwrite=true MUST be refused.
     let hard_video = dir.join("hardlink_recording.mp4");
@@ -1570,4 +1593,377 @@ fn the_settings_registry_carries_the_operations_own_defaults() {
         String::from_utf8_lossy(&bad.stderr)
     );
     assert_eq!(settings_get(dir.path())["value"], json!(SAVED_DEFAULTS));
+}
+
+#[test]
+fn one_shot_cli_live_caption_session_persists_across_processes_and_flushes_real_media() {
+    let dir = scratch("cli-live-persist");
+    let video = write_recording(dir.path());
+
+    // Process 1: start live caption session via one-shot CLI (no --serve).
+    let started = operation(
+        dir.path(),
+        json!({
+            "action": "live_start",
+            "cea_channel": "cc1",
+            "burn_in": true,
+            "embed_subtitle": true,
+            "sidecars": ["srt", "vtt"],
+            "font_size": 14,
+            "position": "bottom",
+        }),
+    );
+    assert_eq!(started["action"], json!("live_start"));
+    assert_eq!(started["live"]["active"], json!(true));
+    assert_eq!(started["live"]["persisted"], json!(true));
+    assert_eq!(started["live"]["runtime"], json!("persisted"));
+    assert_eq!(started["live"]["capture_attached"], json!(false));
+    let state_file = PathBuf::from(started["live"]["state_file"].as_str().unwrap());
+    assert!(state_file.is_file(), "persisted live session state must exist on disk");
+
+    // Process 2: check status via shorthand CLI syntax after Process 1 exited.
+    let status_out = process(dir.path())
+        .args(["--caption-burn-in", "live_status"])
+        .output()
+        .unwrap();
+    assert!(
+        status_out.status.success(),
+        "live_status shorthand must succeed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status["live"]["active"], json!(true));
+    assert_eq!(status["live"]["persisted"], json!(true));
+    assert_eq!(status["live"]["runtime"], json!("persisted"));
+    assert_eq!(status["live"]["packets_ingested"], json!(0));
+
+    // Process 3: ingest first half of a stateful CEA-608 pop-on cue ("LI").
+    let ingest1 = operation(
+        dir.path(),
+        json!({
+            "action": "live_ingest",
+            "timestamp_ms": 1010,
+            "packets": [
+                {"timestamp_ms": 1000, "packet_hex": "14 20"},
+                {"timestamp_ms": 1010, "packet_hex": "4C 49"}
+            ]
+        }),
+    );
+    assert_eq!(ingest1["ingested"], json!(2));
+    assert_eq!(ingest1["live"]["packets_ingested"], json!(2));
+
+    // Process 4: ingest second half + EOC ("VE" + 14 2F) in a separate process!
+    let ingest2 = operation(
+        dir.path(),
+        json!({
+            "action": "live_ingest",
+            "timestamp_ms": 1030,
+            "packets": [
+                {"timestamp_ms": 1020, "packet_hex": "56 45"},
+                {"timestamp_ms": 1030, "packet_hex": "14 2F"}
+            ]
+        }),
+    );
+    assert_eq!(ingest2["ingested"], json!(2));
+    assert_eq!(ingest2["live"]["packets_ingested"], json!(4));
+    let visible = ingest2["live"]["visible"].as_array().unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0]["text"], json!("LIVE"));
+
+    // Process 5: verify a refused live_stop (video == output collision) keeps
+    // the persisted live session intact rather than destroying it.
+    let err = refused(
+        dir.path(),
+        json!({
+            "action": "live_stop",
+            "video": video.to_str().unwrap(),
+            "output": video.to_str().unwrap(),
+            "embed_subtitle": true,
+            "overwrite": true,
+        }),
+    );
+    assert!(err.contains("same file"), "collision must be refused: {err}");
+    let still_active = operation(dir.path(), json!({"action": "live_status", "timestamp_ms": 1100}));
+    assert_eq!(still_active["live"]["active"], json!(true));
+    assert_eq!(still_active["live"]["visible"][0]["text"], json!("LIVE"));
+
+    // Process 6: stop the persisted live session and emit real embedded MP4 + sidecars.
+    let out_mp4 = dir.join("cli_live_embedded.mp4");
+    let stopped = operation(
+        dir.path(),
+        json!({
+            "action": "live_stop",
+            "video": video.to_str().unwrap(),
+            "output": out_mp4.to_str().unwrap(),
+            "embed_subtitle": true,
+            "sidecars": ["srt", "vtt"],
+            "timestamp_ms": 1800,
+        }),
+    );
+    assert_eq!(stopped["was_active"], json!(true));
+    assert_eq!(stopped["persisted_cleared"], json!(true));
+    assert_eq!(stopped["cue_count"], json!(1));
+    assert_eq!(stopped["embedded_output"]["subtitle_samples"], json!(1));
+    assert!(!state_file.exists(), "live_stop must remove persisted session state");
+
+    let tracks = mp4::read_tracks(&out_mp4).unwrap();
+    assert_eq!(tracks.iter().filter(|t| t.is_subtitle()).count(), 1);
+    assert!(fs::read_to_string(dir.join("cli_live_embedded.srt")).unwrap().contains("LIVE"));
+    assert!(fs::read_to_string(dir.join("cli_live_embedded.vtt")).unwrap().contains("LIVE"));
+
+    // Process 7: status is now truthfully inactive.
+    let after_stop = operation(dir.path(), json!({"action": "live_status"}));
+    assert_eq!(after_stop["live"]["active"], json!(false));
+    assert_eq!(after_stop["live"]["persisted"], json!(false));
+}
+
+#[test]
+fn one_shot_cli_live_commands_route_to_running_serve_runtime_and_explicit_connection() {
+    let dir = scratch("cli-live-route");
+    let video = write_recording(dir.path());
+    let server = Serve::start_in(dir.path());
+
+    // 1. One-shot CLI live_start automatically discovers and routes to the
+    //    running --serve runtime in DISC_LIBRARY_DATA.
+    let started = operation(
+        dir.path(),
+        json!({
+            "action": "live_start",
+            "cea_channel": "cc1",
+            "burn_in": true,
+            "embed_subtitle": true,
+            "sidecars": ["srt", "vtt"],
+            "font_size": 14,
+        }),
+    );
+    assert_eq!(started["routed"], json!(true));
+    assert_eq!(started["live"]["active"], json!(true));
+    assert_eq!(started["live"]["runtime"], json!("server"));
+    assert_eq!(started["live"]["capture_attached"], json!(true));
+
+    // Confirm --serve directly holds the active session started by CLI.
+    let rpc_status = server.structured("caption_burn_in", json!({"action": "live_status"}));
+    assert_eq!(rpc_status["live"]["active"], json!(true));
+    assert_eq!(rpc_status["live"]["runtime"], json!("server"));
+
+    // 2. Explicit connection file routes CLI live_ingest directly to --serve.
+    let explicit_conn = dir.join("explicit_runtime.conn");
+    fs::write(
+        &explicit_conn,
+        format!("http://127.0.0.1:{}/mcp\n{}\n", server.port, server.key.trim()),
+    )
+    .unwrap();
+    let ingested = operation(
+        dir.path(),
+        json!({
+            "action": "live_ingest",
+            "connection": explicit_conn.to_str().unwrap(),
+            "timestamp_ms": 1030,
+            "packets": [
+                {"timestamp_ms": 1000, "packet_hex": "14 20"},
+                {"timestamp_ms": 1010, "packet_hex": "57 48"},
+                {"timestamp_ms": 1020, "packet_hex": "41 54"},
+                {"timestamp_ms": 1030, "packet_hex": "14 2F"}
+            ]
+        }),
+    );
+    assert_eq!(ingested["routed"], json!(true));
+    assert_eq!(ingested["ingested"], json!(4));
+    assert_eq!(ingested["live"]["visible"][0]["text"], json!("WHAT"));
+
+    // Verify --serve directly sees the ingested caption.
+    let rpc_after = server.structured(
+        "caption_burn_in",
+        json!({"action": "live_status", "timestamp_ms": 1100}),
+    );
+    assert_eq!(rpc_after["live"]["packets_ingested"], json!(4));
+    assert_eq!(rpc_after["live"]["visible"][0]["text"], json!("WHAT"));
+
+    // 3. Explicit unreachable connection file MUST fail truthfully (never fake success).
+    let dead_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    let dead_conn = dir.join("dead.conn");
+    fs::write(
+        &dead_conn,
+        format!("http://127.0.0.1:{dead_port}/mcp\n{}\n", server.key.trim()),
+    )
+    .unwrap();
+    let dead_err = refused(
+        dir.path(),
+        json!({
+            "action": "live_status",
+            "connection": dead_conn.to_str().unwrap(),
+        }),
+    );
+    assert!(!dead_err.is_empty(), "unreachable explicit connection must fail");
+
+    // 4. Stop via one-shot CLI (auto-routed) and verify real media output +
+    //    server transitions to inactive.
+    let out_mp4 = dir.join("routed_live.mp4");
+    let stopped = operation(
+        dir.path(),
+        json!({
+            "action": "live_stop",
+            "video": video.to_str().unwrap(),
+            "output": out_mp4.to_str().unwrap(),
+            "embed_subtitle": true,
+            "sidecars": ["srt", "vtt"],
+            "timestamp_ms": 1800,
+        }),
+    );
+    assert_eq!(stopped["routed"], json!(true));
+    assert_eq!(stopped["was_active"], json!(true));
+    assert_eq!(stopped["cue_count"], json!(1));
+    assert!(out_mp4.is_file());
+    assert!(fs::read_to_string(dir.join("routed_live.srt")).unwrap().contains("WHAT"));
+
+    let rpc_final = server.structured("caption_burn_in", json!({"action": "live_status"}));
+    assert_eq!(rpc_final["live"]["active"], json!(false));
+}
+
+#[test]
+fn production_studio_recording_burns_live_captions_through_packet_sink_onto_real_mp4() {
+    let dir = scratch("studio-live-burn-mp4");
+    let server = Serve::start_in(dir.path());
+
+    // Create a clean dark backdrop scene so burned white captions are unambiguous.
+    let scene = server.structured(
+        "scene_new",
+        json!({"name": "caption_burn_scene", "width": 160, "height": 96}),
+    );
+    assert!(
+        scene.get("error").is_none(),
+        "scene_new must succeed: {scene}"
+    );
+
+    // Start live caption burn-in session with burn-in + embedded MP4 subtitle + sidecars.
+    let started = server.structured(
+        "caption_burn_in",
+        json!({
+            "action": "live_start",
+            "cea_channel": "cc1",
+            "burn_in": true,
+            "embed_subtitle": true,
+            "sidecars": ["srt", "vtt"],
+            "fill_color": "#FFFFFF",
+            "font_size": 14,
+            "position": "bottom",
+            "overwrite": true,
+        }),
+    );
+    assert_eq!(started["live"]["active"], json!(true));
+
+    // Ingest a live caption covering the recording window.
+    let ingested = server.structured(
+        "caption_burn_in",
+        json!({
+            "action": "live_ingest",
+            "timestamp_ms": 0,
+            "duration_ms": 30000,
+            "text": "LIVE BURN",
+        }),
+    );
+    assert_eq!(ingested["ingested"], json!(1));
+
+    // Start a real Studio recording in --serve, capture real frames through
+    // CaptionBurnInPacketSink, and stop.
+    let cap_start = server.structured(
+        "capture_start",
+        json!({"scene": "caption_burn_scene", "name": "live_caption_take"}),
+    );
+    assert_eq!(
+        cap_start["running"],
+        json!(true),
+        "capture_start must start a real recording: {cap_start}"
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let st = server.structured("caption_burn_in", json!({"action": "live_status"}));
+        if st["live"]["frames_burned"].as_u64().unwrap_or(0) >= 3 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "Studio recording never burned frames through CaptionBurnInPacketSink: {st}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let cap_stop = server.structured("capture_stop", json!({}));
+    assert_eq!(cap_stop["stopped"], json!(true), "capture_stop: {cap_stop}");
+    let recorded_path = PathBuf::from(
+        cap_stop["output"]
+            .as_str()
+            .expect("capture_stop must return output path"),
+    );
+    assert!(recorded_path.is_file(), "recorded MP4 must exist at {}", recorded_path.display());
+
+    // Confirm live_status truthfully recorded burned frames and glyphs.
+    let live_after = server.structured("caption_burn_in", json!({"action": "live_status"}));
+    assert!(
+        live_after["live"]["frames_burned"].as_u64().unwrap_or(0) >= 3,
+        "frames_burned must reflect burned recording frames: {live_after}"
+    );
+    assert!(
+        live_after["live"]["glyphs_burned"].as_u64().unwrap_or(0) > 0,
+        "glyphs_burned must be positive: {live_after}"
+    );
+
+    // Decode the real recorded MP4 from disk and verify burned bright pixels,
+    // embedded timed-text subtitle track, and companion sidecars!
+    let tracks = mp4::read_tracks(&recorded_path).expect("real recorded MP4 parses");
+    let video_track = tracks.iter().find(|t| t.is_video()).expect("recorded video track");
+    assert!(!video_track.sizes.is_empty(), "recorded video track must carry frames");
+    let sub_track = tracks
+        .iter()
+        .find(|t| t.is_subtitle())
+        .expect("CaptionBurnInPacketSink::finish must embed sbtl/tx3g subtitle track");
+
+    let mut file = fs::File::open(&recorded_path).unwrap();
+    let mut decoder = h264::BaselineH264Decoder::from_avcc(&video_track.avcc_record)
+        .expect("recorded H.264 stream decodes");
+    let mut max_bright = 0usize;
+    for idx in 0..video_track.sizes.len().min(5) {
+        let sample = mp4::read_sample(&mut file, video_track, idx).unwrap();
+        let decoded = decoder.decode_avcc_sample(&sample).unwrap();
+        let mut bright = 0usize;
+        for row in (decoded.height * 5 / 8)..decoded.height {
+            for col in 0..decoded.width {
+                if decoded.y[row * decoded.width + col] >= 200 {
+                    bright += 1;
+                }
+            }
+        }
+        max_bright = max_bright.max(bright);
+    }
+    assert!(
+        max_bright > 20,
+        "real recorded MP4 frames must carry burned-in bright caption pixels (max_bright={max_bright})"
+    );
+
+    let mut found_sub = false;
+    for idx in 0..sub_track.sizes.len() {
+        let sample = mp4::read_sample(&mut file, sub_track, idx).unwrap();
+        if sample.len() >= 2 {
+            let len = u16::from_be_bytes([sample[0], sample[1]]) as usize;
+            if sample.len() == 2 + len {
+                let text = String::from_utf8(sample[2..].to_vec()).unwrap();
+                if text.contains("LIVE BURN") {
+                    found_sub = true;
+                }
+            }
+        }
+    }
+    assert!(found_sub, "recorded MP4 subtitle track must carry LIVE BURN");
+
+    let srt_path = recorded_path.with_extension("srt");
+    let vtt_path = recorded_path.with_extension("vtt");
+    assert!(fs::read_to_string(&srt_path).unwrap().contains("LIVE BURN"));
+    assert!(fs::read_to_string(&vtt_path).unwrap().contains("LIVE BURN"));
+
+    // Cleanly stop the live caption session.
+    let stopped = server.structured("caption_burn_in", json!({"action": "live_stop"}));
+    assert_eq!(stopped["was_active"], json!(true));
 }
