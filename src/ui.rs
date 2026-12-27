@@ -217,6 +217,7 @@ struct App {
     pro_collections_cache: Vec<String>,
     pro_collections_dir: Option<PathBuf>,
     pro_collections_synced: Option<Instant>,
+    text_caret: Option<TextCaret>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -400,6 +401,7 @@ impl App {
             pro_collections_cache: Vec::new(),
             pro_collections_dir: None,
             pro_collections_synced: None,
+            text_caret: None,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -424,21 +426,7 @@ impl App {
         Self::try_new(win).expect("initialize app")
     }
     fn is_text_input_focused(&self) -> bool {
-        self.page == Page::Operations
-            || self.page == Page::Batch
-            || (self.page == Page::Library
-                && (self.lib.formats_view
-                    || self.lib.library_view
-                    || self.lib.convert_view
-                    || self.lib.stream_view)
-                && !self.lib.field.is_empty())
-            || (self.page == Page::Settings
-                && (self.accelerator_editing.is_some() || self.settings_editing.is_some()))
-            || (self.page == Page::Capture && !self.cap_editing.is_empty())
-            || (self.page == Page::Restore && !self.restore.editing.is_empty())
-            || (self.page == Page::Details && self.index().is_some_and(|i| !self.jobs[i].active() && self.jobs[i].phase != "Saved"))
-            || (self.pb_open && !self.pb_editing.is_empty())
-            || (self.hk_open && !self.hk_editing.is_empty())
+        self.focused_text_field().is_some()
     }
     #[cfg(test)]
     fn dispatch_platform_hotkey(&mut self, event: &crate::hotkey_macros::KeyEvent) -> bool {
@@ -1266,6 +1254,7 @@ impl App {
         };
         debug_assert!(page_id.starts_with("page.disc-library."));
         self.hits.clear();
+        self.text_caret = None;
         c.data().fill(BG);
 
         // Unified Pro Studio Top Chrome Bar (integrated tab strip + segmented mode switcher).
@@ -4606,6 +4595,237 @@ audio_mute track=3 mute=true
                 }
             }
         }
+    }
+
+    #[test]
+    fn text_input_focus_switch_caret_tracking_and_preedit_placement_end_to_end() {
+        use disc_library::text_input::{buffer_rect_to_surface, TextInputOp, TextInputState};
+
+        let mut app = App::new(0);
+        let hwnd: H = 42;
+        let mut ti = TextInputState::default();
+        ti.enter(hwnd);
+
+        // 1. Restore tab: switch between two fields in the same window.
+        app.action("restore_page").unwrap();
+        app.action("restore:mode:presets").unwrap();
+        app.action("restore:presets:field:width").unwrap();
+        let field_a = app
+            .focused_text_field()
+            .expect("width field must report a focused field id");
+        let mut canvas = Canvas::new_scaled(1280, 750, 1.0);
+        app.draw(&mut canvas);
+
+        let width_hit = app
+            .hits
+            .iter()
+            .find(|h| h.action == "restore:presets:field:width")
+            .expect("width field hit");
+        let caret_empty = app.text_caret.expect("width field must record caret");
+        assert!(
+            caret_empty.x >= width_hit.x && caret_empty.x <= width_hit.x + width_hit.w,
+            "caret x={} outside width field {}..{}",
+            caret_empty.x,
+            width_hit.x,
+            width_hit.x + width_hit.w
+        );
+        assert!(
+            caret_empty.field_y >= width_hit.y && caret_empty.field_y <= width_hit.y + width_hit.h,
+            "caret y={} outside width field {}..{}",
+            caret_empty.field_y,
+            width_hit.y,
+            width_hit.y + width_hit.h
+        );
+
+        let sync = ti.set_editing(hwnd, Some(&field_a));
+        assert_eq!(sync.ops, vec![TextInputOp::Enable, TextInputOp::Commit]);
+        let surf_rect_empty =
+            buffer_rect_to_surface(app.text_caret_px().unwrap(), (1280, 750), (1280, 750));
+        let sync = ti.set_cursor_rect(hwnd, surf_rect_empty);
+        assert_eq!(
+            sync.ops,
+            vec![
+                TextInputOp::SetCursorRectangle(surf_rect_empty.unwrap()),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // Typing into the field advances the caret rectangle and sends a new set_cursor_rectangle.
+        app.input("1920");
+        app.draw(&mut canvas);
+        let caret_typed = app.text_caret.expect("typed caret");
+        assert!(
+            caret_typed.px_x > caret_empty.px_x,
+            "typing must move caret right: before={} after={}",
+            caret_empty.px_x,
+            caret_typed.px_x
+        );
+        let surf_rect_typed =
+            buffer_rect_to_surface(app.text_caret_px().unwrap(), (1280, 750), (1280, 750));
+        let sync = ti.set_cursor_rect(hwnd, surf_rect_typed);
+        assert_eq!(
+            sync.ops,
+            vec![
+                TextInputOp::SetCursorRectangle(surf_rect_typed.unwrap()),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // Simulate live IME preedit on field A and verify draw_preedit anchors at the caret,
+        // NOT at the legacy top-left (8, 4) banner.
+        ti.set_preview("かな".into(), 0, 3);
+        ti.set_commit("stale".into());
+        assert_eq!(ti.done(), Some((hwnd, 0, 0)));
+        let preview = ti.preedit_for(hwnd);
+        assert_eq!(preview, "[か]な");
+        let cw = canvas.w;
+        let ch = canvas.h;
+        let before_top_left = canvas.data()[(10 * cw + 16) as usize];
+        let preedit_px = app
+            .draw_preedit(&mut canvas, &preview)
+            .expect("preedit must draw at active caret");
+        let after_top_left = canvas.data()[(10 * cw + 16) as usize];
+        assert_eq!(
+            before_top_left, after_top_left,
+            "preedit must not paint the legacy top-left banner"
+        );
+        assert!(
+            (preedit_px[0] - caret_typed.px_x).abs() <= 4,
+            "preedit x={} should anchor beside caret x={}",
+            preedit_px[0],
+            caret_typed.px_x
+        );
+        assert!(
+            (preedit_px[1] - caret_typed.px_y).abs() <= 4,
+            "preedit y={} should align with field y={}",
+            preedit_px[1],
+            caret_typed.px_y
+        );
+        // Verify CYAN underline pixels were actually drawn inside the preedit box.
+        let underline_y = (preedit_px[1] + preedit_px[3] - 3).clamp(0, ch - 1);
+        let underline_x = (preedit_px[0] + 8).clamp(0, cw - 1);
+        assert_eq!(
+            canvas.data()[(underline_y * cw + underline_x) as usize],
+            CYAN,
+            "preedit underline must render at the caret box"
+        );
+
+        // Move focus to another field (height) in the SAME window.
+        app.action("restore:presets:field:height").unwrap();
+        let field_b = app
+            .focused_text_field()
+            .expect("height field must report a focused field id");
+        assert_ne!(field_a, field_b, "distinct fields must have distinct focus ids");
+
+        let switched = ti.set_editing(hwnd, Some(&field_b));
+        assert!(switched.preedit_changed);
+        assert!(switched.reset_compose);
+        assert_eq!(switched.clear_window_events, Some(hwnd));
+        assert_eq!(
+            switched.ops,
+            vec![
+                TextInputOp::Disable,
+                TextInputOp::Commit,
+                TextInputOp::Enable,
+                TextInputOp::Commit,
+            ]
+        );
+        assert!(ti.preedit_for(hwnd).is_empty());
+        assert!(ti.take_commit(hwnd).is_none());
+
+        app.draw(&mut canvas);
+        let height_hit = app
+            .hits
+            .iter()
+            .find(|h| h.action == "restore:presets:field:height")
+            .expect("height field hit");
+        let caret_b = app.text_caret.expect("height field must record caret");
+        assert!(
+            caret_b.x >= height_hit.x && caret_b.x <= height_hit.x + height_hit.w,
+            "caret_b x={} outside height field {}..{}",
+            caret_b.x,
+            height_hit.x,
+            height_hit.x + height_hit.w
+        );
+        assert_ne!(
+            app.text_caret_px(),
+            Some([caret_typed.px_x, caret_typed.px_y, caret_typed.px_w, caret_typed.px_h]),
+            "moving to height field must update caret rectangle"
+        );
+
+        // 2. Settings tab: switching between search, text field, and accelerator field
+        // also tracks distinct focus ids and records carets at 1.5x fractional scale.
+        app.action("settings_page").unwrap();
+        app.action("cfg:tab:1").unwrap();
+        app.action("cfg:search").unwrap();
+        let search_id = app.focused_text_field().expect("settings search focus id");
+        let mut hidpi = Canvas::new_scaled(1920, 1125, 1.5);
+        app.draw(&mut hidpi);
+        let search_caret = app.text_caret.expect("settings search caret");
+        let surf_hidpi = buffer_rect_to_surface(
+            app.text_caret_px().unwrap(),
+            (1920, 1125),
+            (1280, 750),
+        )
+        .expect("HiDPI surface rect");
+        assert!(
+            (surf_hidpi[0] - search_caret.x).abs() <= 1
+                && (surf_hidpi[1] - search_caret.field_y).abs() <= 1,
+            "fractional-scale buffer-to-surface rect {:?} should match logical ({}, {})",
+            surf_hidpi,
+            search_caret.x,
+            search_caret.field_y
+        );
+
+        app.action("cfg:edit:capture.region").unwrap();
+        let region_id = app.focused_text_field().expect("settings field focus id");
+        assert_ne!(search_id, region_id);
+        let switch_settings = ti.set_editing(hwnd, Some(&region_id));
+        assert_eq!(
+            switch_settings.ops,
+            vec![
+                TextInputOp::Disable,
+                TextInputOp::Commit,
+                TextInputOp::Enable,
+                TextInputOp::Commit,
+            ]
+        );
+
+        // 3. Capture tab: switching between cs_frame_rate and cs_bitrate fields
+        // (present in both Basic and Professional layouts).
+        app.action("capture_page").unwrap();
+        app.action("capedit:cs_frame_rate").unwrap();
+        let cap_fps = app.focused_text_field().expect("capture frame rate focus id");
+        app.draw(&mut canvas);
+        let fps_caret = app.text_caret.expect("capture frame rate caret");
+        app.action("capedit:cs_bitrate").unwrap();
+        let cap_br = app.focused_text_field().expect("capture bitrate focus id");
+        assert_ne!(cap_fps, cap_br);
+        app.draw(&mut canvas);
+        let br_caret = app.text_caret.expect("capture bitrate caret");
+        assert_ne!(fps_caret.x, br_caret.x);
+
+        // 4. Operations tab: switching between two operation fields in the same window.
+        app.action("operations_page").unwrap();
+        app.action("op:field:source").unwrap();
+        let op_src = app.focused_text_field().expect("operation source focus id");
+        app.draw(&mut canvas);
+        let op_src_caret = app.text_caret.expect("operation source caret");
+        app.action("op:field:output").unwrap();
+        let op_out = app.focused_text_field().expect("operation output focus id");
+        assert_ne!(op_src, op_out);
+        app.draw(&mut canvas);
+        let op_out_caret = app.text_caret.expect("operation output caret");
+        assert_ne!(
+            (op_src_caret.x, op_src_caret.field_y),
+            (op_out_caret.x, op_out_caret.field_y)
+        );
+
+        // 5. Leaving text input disables and commits cleanly.
+        app.action("nav_home").unwrap();
+        assert_eq!(app.focused_text_field(), None);
+        let off = ti.set_editing(hwnd, None);
+        assert_eq!(off.ops, vec![TextInputOp::Disable, TextInputOp::Commit]);
     }
 }
 

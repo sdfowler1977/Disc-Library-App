@@ -1824,12 +1824,8 @@ pub(crate) fn destroy_window(hwnd: H) {
             if s.shortcuts.keys.iter().any(|b| b.message.hwnd == hwnd) {
                 s.shortcuts.clear();
             }
-            if s.ime.focus == hwnd {
-                s.ime.wanted = 0;
-                s.ime.sync();
-                s.ime.focus = 0;
-            }
-            s.ime.commits.retain(|(h, _)| *h != hwnd);
+            let ime_sync = s.ime.state.destroy_window(hwnd);
+            apply_ime_sync(s, ime_sync);
             s.pending.retain(|msg| msg.hwnd != hwnd);
             let mut w = s.wins.remove(pos);
             destroy_win_assets(s, &mut w);

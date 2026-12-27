@@ -1511,6 +1511,34 @@ impl App {
             false,
             if text.is_empty() { MUTED } else { WHITE },
         );
+        if focused {
+            let caret_text = if text.is_empty() {
+                String::new()
+            } else if !self.all {
+                let len = (w / 8 - 2).max(2) as usize;
+                let keep = len.saturating_sub(1);
+                text.chars()
+                    .skip(text.chars().count().saturating_sub(keep))
+                    .collect()
+            } else {
+                text.to_owned()
+            };
+            self.record_text_caret(
+                c,
+                x,
+                y,
+                w,
+                34,
+                x + 8,
+                y + 5,
+                (w - 14).max(20),
+                22,
+                &caret_text,
+                14,
+                false,
+                false,
+            );
+        }
     }
     fn library_panel(&mut self, c: &mut Canvas, w: i32, h: i32) {
         let sw = (w - 44).min(960);

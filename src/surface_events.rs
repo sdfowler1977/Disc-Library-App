@@ -2,7 +2,9 @@ use std::ffi::c_char;
 use wl::{WlArgument as Arg, P};
 
 fn request(p: P, op: u32, args: &mut [Arg]) {
-    wl::marshal(p, op, null_mut(), 1, 0, args.as_mut_ptr());
+    if !p.is_null() {
+        wl::marshal(p, op, null_mut(), 1, 0, args.as_mut_ptr());
+    }
 }
 fn dispose(p: P) {
     if !p.is_null() {
@@ -290,20 +292,9 @@ pub(crate) fn sync_global_hotkeys(
 struct Input {
     manager: P,
     p: P,
-    focus: H,
-    wanted: H,
-    enabled: bool,
-    batch: Edit,
-    commits: VecDeque<(H, String)>,
-    preedit: String,
-}
-#[derive(Default)]
-struct Edit {
-    text: String,
-    preview: String,
-    range: (i32, i32),
-    before: u32,
-    after: u32,
+    state: disc_library::text_input::TextInputState,
+    #[cfg(test)]
+    sent_ops: Vec<disc_library::text_input::TextInputOp>,
 }
 impl Input {
     fn bind(&mut self, seat: P) {
@@ -321,17 +312,32 @@ impl Input {
         );
         listen(self.p, &INPUT);
     }
-    fn sync(&mut self) {
-        let enable = self.focus != 0 && self.focus == self.wanted;
-        if self.enabled == enable {
-            return;
-        }
-        self.enabled = enable;
-        self.preedit.clear();
-        self.batch = Edit::default();
-        request(self.p, if enable { 1 } else { 2 }, &mut []);
-        request(self.p, 7, &mut []);
+}
+fn apply_ime_sync(s: &mut WState, sync: disc_library::text_input::TextInputSync) -> (bool, bool) {
+    use disc_library::text_input::TextInputOp;
+    if sync.reset_compose {
+        s.compose.reset();
     }
+    if let Some(hwnd) = sync.clear_window_events {
+        s.pending
+            .retain(|msg| !(msg.hwnd == hwnd && msg.id == 0x8001));
+    }
+    let sent_any = !sync.ops.is_empty();
+    for op in sync.ops {
+        #[cfg(test)]
+        s.ime.sent_ops.push(op);
+        match op {
+            TextInputOp::Enable => request(s.ime.p, 1, &mut []),
+            TextInputOp::Disable => request(s.ime.p, 2, &mut []),
+            TextInputOp::SetCursorRectangle([x, y, w, h]) => request(
+                s.ime.p,
+                6,
+                &mut [Arg { i: x }, Arg { i: y }, Arg { i: w }, Arg { i: h }],
+            ),
+            TextInputOp::Commit => request(s.ime.p, 7, &mut []),
+        }
+    }
+    (sent_any, sync.preedit_changed)
 }
 #[repr(C)]
 struct InputListener(
@@ -344,75 +350,46 @@ struct InputListener(
 );
 extern "C" fn input_enter(_: P, _: P, surface: P) {
     state(|s| {
-        s.ime.focus = s
+        let hwnd = s
             .wins
             .iter()
             .find(|w| w.surface == surface && !w.closed)
             .map_or(0, |w| w.hwnd);
-        s.ime.sync();
+        let sync = s.ime.state.enter(hwnd);
+        apply_ime_sync(s, sync);
     });
 }
 extern "C" fn input_leave(_: P, _: P, _: P) {
     state(|s| {
-        s.ime.focus = 0;
-        s.ime.enabled = false;
-        s.ime.batch = Edit::default();
-        s.ime.preedit.clear();
+        let sync = s.ime.state.leave();
+        apply_ime_sync(s, sync);
     });
 }
 extern "C" fn preview(_: P, _: P, text: *const c_char, start: i32, end: i32) {
-    state(|s| {
-        s.ime.batch.preview = wl::c_to_string(text);
-        s.ime.batch.range = (start, end)
-    });
+    state(|s| s.ime.state.set_preview(wl::c_to_string(text), start, end));
 }
 extern "C" fn commit_text(_: P, _: P, text: *const c_char) {
-    state(|s| s.ime.batch.text = wl::c_to_string(text));
+    state(|s| s.ime.state.set_commit(wl::c_to_string(text)));
 }
 extern "C" fn delete_text(_: P, _: P, before: u32, after: u32) {
-    state(|s| {
-        s.ime.batch.before = before;
-        s.ime.batch.after = after
-    });
+    state(|s| s.ime.state.set_delete(before, after));
 }
 extern "C" fn input_done(_: P, _: P, _: u32) {
     state(|s| {
-        let edit = std::mem::take(&mut s.ime.batch);
-        if !s.ime.enabled {
+        let Some((hwnd, before, after)) = s.ime.state.done() else {
             return;
-        }
+        };
         s.compose.reset();
-        let mut preview = edit.preview;
-        let (a, b) = edit.range;
-        if !preview.is_empty()
-            && a >= 0
-            && b >= 0
-            && preview.is_char_boundary(a as usize)
-            && preview.is_char_boundary(b as usize)
-        {
-            if a != b {
-                preview.insert(a.max(b) as usize, ']');
-                preview.insert(a.min(b) as usize, '[')
-            } else {
-                preview.insert(a as usize, '|')
-            }
-        }
-        s.ime.preedit = preview;
-        let hwnd = s.ime.focus;
         s.pending.push_back(Msg {
             hwnd,
             id: 0x8001,
-            wp: edit.before as usize,
-            lp: edit.after as isize,
+            wp: before as usize,
+            lp: after as isize,
         });
-        s.ime.commits.push_back((hwnd, edit.text));
     });
 }
 pub(crate) fn take_commit(hwnd: H) -> Option<String> {
-    state(|s| {
-        let i = s.ime.commits.iter().position(|(h, _)| *h == hwnd)?;
-        s.ime.commits.remove(i).map(|(_, text)| text)
-    })
+    state(|s| s.ime.state.take_commit(hwnd))
 }
 static INPUT: InputListener = InputListener(
     input_enter,
@@ -422,20 +399,37 @@ static INPUT: InputListener = InputListener(
     delete_text,
     input_done,
 );
-pub(crate) fn editing(hwnd: H, active: bool) {
-    state(|s| {
-        s.ime.wanted = if active { hwnd } else { 0 };
-        s.ime.sync();
+pub(crate) fn editing(hwnd: H, field: Option<&str>) -> bool {
+    let (d, sent_any, preedit_changed) = state(|s| {
+        let sync = s.ime.state.set_editing(hwnd, field);
+        let (sent_any, preedit_changed) = apply_ime_sync(s, sync);
+        (s.d, sent_any, preedit_changed)
     });
+    if sent_any && !d.is_null() {
+        wl::flush(d);
+    }
+    preedit_changed
+}
+pub(crate) fn set_cursor_rectangle(hwnd: H, px_rect: Option<[i32; 4]>) {
+    let (d, sent_any) = state(|s| {
+        let surf_rect = px_rect.and_then(|rect| {
+            let win = s.wins.iter().find(|w| w.hwnd == hwnd && !w.closed)?;
+            disc_library::text_input::buffer_rect_to_surface(
+                rect,
+                (win.buf_w, win.buf_h),
+                (win.surf_w, win.surf_h),
+            )
+        });
+        let sync = s.ime.state.set_cursor_rect(hwnd, surf_rect);
+        let (sent_any, _) = apply_ime_sync(s, sync);
+        (s.d, sent_any)
+    });
+    if sent_any && !d.is_null() {
+        wl::flush(d);
+    }
 }
 pub(crate) fn preedit(hwnd: H) -> String {
-    state(|s| {
-        if s.ime.focus == hwnd {
-            s.ime.preedit.clone()
-        } else {
-            String::new()
-        }
-    })
+    state(|s| s.ime.state.preedit_for(hwnd))
 }
 
 #[cfg(test)]
@@ -501,8 +495,10 @@ mod wayland_input_tests {
     fn input_batch_is_atomic_and_leave_discards_stale_text() {
         let p = null_mut();
         state(|s| {
-            s.ime.enabled = true;
-            s.ime.focus = 9
+            s.ime = Input::default();
+            s.pending.clear();
+            s.ime.state.enabled = true;
+            s.ime.state.focus = 9
         });
         preview(p, p, c"かな".as_ptr(), 0, 3);
         delete_text(p, p, 3, 0);
@@ -519,6 +515,62 @@ mod wayland_input_tests {
         });
         assert_eq!(take_commit(9).as_deref(), Some("日本🍃é"));
         assert!(take_commit(9).is_none());
+    }
+    #[test]
+    fn switching_fields_in_same_window_resets_text_input_and_updates_cursor_rect() {
+        use disc_library::text_input::TextInputOp;
+        let p = null_mut();
+        let surf = std::ptr::dangling_mut::<u8>().cast();
+        state(|s| {
+            s.ime = Input::default();
+            s.pending.clear();
+            s.wins.clear();
+            let mut win = Win::new(12);
+            win.surface = surf;
+            win.surf_w = 1000;
+            win.surf_h = 700;
+            win.buf_w = 1500;
+            win.buf_h = 1050;
+            s.wins.push(win);
+        });
+        input_enter(p, p, surf);
+        assert!(!editing(12, Some("settings:json:@search")));
+        set_cursor_rectangle(12, Some([150, 300, 3, 39]));
+        preview(p, p, c"かな".as_ptr(), 0, 3);
+        commit_text(p, p, c"stale".as_ptr());
+        input_done(p, p, 1);
+        assert_eq!(preedit(12), "[か]な");
+
+        // Moving to another field in the same window must clear preedit, drop stale
+        // queued events/commits, and disable/commit then enable/commit.
+        assert!(editing(12, Some("settings:json:capture.region")));
+        assert!(preedit(12).is_empty());
+        assert!(take_commit(12).is_none());
+        state(|s| assert!(s.pending.is_empty()));
+
+        set_cursor_rectangle(12, Some([300, 450, 3, 39]));
+        // Identical rectangle should not re-commit.
+        set_cursor_rectangle(12, Some([300, 450, 3, 39]));
+
+        state(|s| {
+            assert_eq!(
+                s.ime.sent_ops,
+                vec![
+                    TextInputOp::Enable,
+                    TextInputOp::Commit,
+                    TextInputOp::SetCursorRectangle([100, 200, 2, 26]),
+                    TextInputOp::Commit,
+                    TextInputOp::Disable,
+                    TextInputOp::Commit,
+                    TextInputOp::Enable,
+                    TextInputOp::Commit,
+                    TextInputOp::SetCursorRectangle([200, 300, 2, 26]),
+                    TextInputOp::Commit,
+                ]
+            );
+            s.wins.clear();
+            s.ime = Input::default();
+        });
     }
     #[test]
     fn shortcut_requires_grant_and_release_and_stops_on_revocation() {

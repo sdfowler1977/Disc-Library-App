@@ -286,6 +286,25 @@ impl Canvas {
             ffi::gdi_flush();
         }
     }
+    /// Measure `s` in canvas buffer pixels using the same GDI font setup as [`Canvas::text`].
+    pub fn text_size(&mut self, s: &str, w: i32, size: i32, bold: bool) -> (i32, i32) {
+        let ht = self.px(size).max(9);
+        let weight = if bold { 620 } else { 400 };
+        let font = *self.fonts.entry((ht, weight)).or_insert_with(|| {
+            ffi::create_font(-ht, weight, &wide("Segoe UI"))
+        });
+        let prev = ffi::select_object(self.dc, font);
+        let mut r = Rect { l: 0, t: 0, r: 0, b: 0 };
+        let sample = if s.is_empty() { "|" } else { s };
+        ffi::draw_text(self.dc, &wide(sample), &mut r, 0x0400 | 32 | 2048);
+        ffi::select_object(self.dc, prev);
+        let tw = if s.is_empty() {
+            0
+        } else {
+            (r.r - r.l).clamp(0, self.px(w).max(1))
+        };
+        (tw, (r.b - r.t).max(ht))
+    }
 }
 
 #[allow(dead_code)] pub struct DvdWindow { pub hwnd:H, pub screen:H, pub scale:f32 }

@@ -167,9 +167,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     let mut down_pt = (-1i32, -1i32);
     let mut msg = Msg::default();
     let mut last = Instant::now();
+    #[cfg(target_os = "linux")]
+    let mut last_preedit = String::new();
     loop {
-        #[cfg(target_os="linux")]
-        wayland::editing(win, a.is_text_input_focused());
+        #[cfg(target_os = "linux")]
+        {
+            let focused_field = a.focused_text_field();
+            if wayland::editing(win, focused_field.as_deref()) {
+                dirty = true;
+            }
+        }
         while peek_message(&mut msg) {
             let mut hit = None;
             let ctrl = get_key_state(17) < 0;
@@ -371,6 +378,13 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     dirty = true
                 }
             }
+            #[cfg(target_os = "linux")]
+            {
+                let focused_field = a.focused_text_field();
+                if wayland::editing(win, focused_field.as_deref()) {
+                    dirty = true;
+                }
+            }
         }
         if QUIT.swap(false, Ordering::Relaxed) {
             if !a.jobs.iter().any(|j|j.active() && !j.external)||confirm(win,"Stop jobs started here and close Disc Library? Background workers will continue."){
@@ -431,6 +445,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         }
         dirty |= a.poll();
         if a.page == Page::Operations && a.operation.running { dirty = true; }
+        #[cfg(target_os = "linux")]
+        if wayland::preedit(win) != last_preedit {
+            dirty = true;
+        }
         if dirty || last.elapsed().as_secs() >= 3 {
             let r = get_client_rect(win);
             if r.r > 16 && r.b > 16 {
@@ -440,14 +458,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     c = Canvas::new_scaled(r.r, r.b, desired_scale);
                 }
                 a.draw(&mut c);
-                #[cfg(target_os="linux")]
+                #[cfg(target_os = "linux")]
                 {
                     let preview = wayland::preedit(win);
-                    if !preview.is_empty() {
-                        let width = (c.w as f32 / c.scale) as i32 - 32;
-                        c.fill_rect(8, 4, width + 16, 30, PANEL);
-                        c.txt(16, 8, width, &preview, 16, true, WHITE);
-                    }
+                    let preedit_px = if !preview.is_empty() {
+                        a.draw_preedit(&mut c, &preview)
+                    } else {
+                        None
+                    };
+                    last_preedit = preview;
+                    wayland::set_cursor_rectangle(win, preedit_px.or_else(|| a.text_caret_px()));
                 }
                 c.show(win)
             }

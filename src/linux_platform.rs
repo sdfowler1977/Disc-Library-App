@@ -462,6 +462,29 @@ impl Canvas {
             self.flush()
         }
     }
+    /// Measure `s` in canvas buffer pixels using the same Pango font setup as [`Canvas::text`].
+    pub fn text_size(&mut self, s: &str, w: i32, size: i32, bold: bool) -> (i32, i32) {
+        let layout = ffi::safe_pango_cairo_create_layout(self.cr);
+        let font = ffi::safe_pango_font_description_from_string(if bold {
+            c"Inter, Noto Sans, Liberation Sans, Sans Bold".as_ptr()
+        } else {
+            c"Inter, Noto Sans, Liberation Sans, Sans".as_ptr()
+        });
+        let ht = self.px(size).max(9);
+        ffi::safe_pango_font_description_set_absolute_size(font, ht as f64 * 960.);
+        ffi::safe_pango_layout_set_font_description(layout, font);
+        ffi::safe_pango_font_description_free(font);
+        ffi::safe_pango_layout_set_width(layout, self.px(w).max(1) * 1024);
+        ffi::safe_pango_layout_set_ellipsize(layout, 3);
+        ffi::safe_pango_layout_set_single_paragraph_mode(layout, 1);
+        let sample = if s.is_empty() { "|" } else { s };
+        ffi::safe_pango_layout_set_text(layout, cs(sample).as_ptr(), -1);
+        let (mut tw, mut th) = (0, 0);
+        ffi::safe_pango_layout_get_pixel_size(layout, &mut tw, &mut th);
+        ffi::safe_g_object_unref(layout);
+        let tw = if s.is_empty() { 0 } else { tw.max(0) };
+        (tw, th.max(ht))
+    }
 }
 
 pub fn peek_message(m: &mut Msg) -> bool {

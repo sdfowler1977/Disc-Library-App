@@ -3566,6 +3566,30 @@ impl App {
             },
             if active { 2 } else { 0 },
         );
+        if active {
+            let shown = if value.is_empty() {
+                ""
+            } else if key == "passphrase" {
+                "••••••••"
+            } else {
+                &value
+            };
+            self.record_text_caret(
+                c,
+                x,
+                y + 22,
+                entry_width,
+                35,
+                x + 4,
+                y + 22,
+                (entry_width - 8).max(20),
+                35,
+                shown,
+                13,
+                true,
+                true,
+            );
+        }
         if path_field && key != "output" {
             self.btn(
                 c,
@@ -3833,11 +3857,13 @@ impl App {
                     &value
                 };
                 let action = if toggle { "column" } else { "cell" };
+                let cell_w = col - if path { 80 } else { 0 };
+                let cell_active = !toggle && self.operation.dynamic_editing == key;
                 self.btn(
                     c,
                     left,
                     top + 22,
-                    col - if path { 80 } else { 0 },
+                    cell_w,
                     36,
                     &format!("op:{action}:{name}"),
                     label,
@@ -3847,6 +3873,23 @@ impl App {
                         0
                     },
                 );
+                if cell_active {
+                    self.record_text_caret(
+                        c,
+                        left,
+                        top + 22,
+                        cell_w,
+                        36,
+                        left + 4,
+                        top + 22,
+                        (cell_w - 8).max(20),
+                        36,
+                        &value,
+                        13,
+                        true,
+                        true,
+                    );
+                }
                 if path {
                     self.btn(
                         c,
