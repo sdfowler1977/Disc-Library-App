@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:c11abcad4f3f91715228aac3400190225a123e24d7ec8f0547cff16c4b2eaa7a",
+  "content_digest": "sha256:867d04788e6fd652240be8346ca0c129241b1285ed7cc556030bbd71a13508ad",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1731,6 +1731,44 @@
         "max_episodes_per_refresh:uint"
       ],
       "label": "Radio and podcasts"
+    },
+    "midi_control": {
+      "label": "MIDI control surface",
+      "actions": [
+        "devices",
+        "state",
+        "profiles",
+        "actions",
+        "profile_save",
+        "profile_delete",
+        "profile_activate",
+        "profile_export",
+        "profile_import",
+        "bind",
+        "unbind",
+        "learn_start",
+        "learn_cancel",
+        "feedback",
+        "run",
+        "listen"
+      ],
+      "fields": [
+        "input_device:text",
+        "output_device:text",
+        "feedback_enabled:bool",
+        "active_profile:text",
+        "profile:text",
+        "trigger:text",
+        "target:text",
+        "name:text",
+        "path:path",
+        "duration_ms:uint",
+        "learn_timeout_ms:uint",
+        "note_hold_ms:uint",
+        "enabled:bool",
+        "lights:bool",
+        "bytes:text"
+      ]
     },
     "premiere_ingest": {
       "label": "Premiere ingest",

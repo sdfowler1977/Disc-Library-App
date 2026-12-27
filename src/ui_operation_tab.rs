@@ -7063,6 +7063,24 @@ impl OperationPanel {
                     _ => true,
                 }
             });
+        } else if self.kind == "midi_control" {
+            fields.retain(|spec| {
+                let key = spec.split(':').next().unwrap_or_default();
+                match self.action {
+                    "devices" | "state" | "profiles" | "actions" | "learn_cancel" => false,
+                    "profile_save" => key == "name",
+                    "profile_delete" | "profile_activate" => key == "name",
+                    "profile_export" => matches!(key, "name" | "path"),
+                    "profile_import" => key == "path",
+                    "bind" => matches!(key, "profile" | "trigger" | "target"),
+                    "unbind" => matches!(key, "profile" | "trigger"),
+                    "learn_start" => matches!(key, "profile" | "target" | "learn_timeout_ms"),
+                    "feedback" => matches!(key, "enabled" | "lights" | "note_hold_ms"),
+                    "run" => matches!(key, "bytes" | "path" | "note_hold_ms"),
+                    "listen" => matches!(key, "duration_ms" | "learn_timeout_ms" | "note_hold_ms"),
+                    _ => false,
+                }
+            });
         }
         if self.kind == "autopilot" {
             fields.retain(|field| {
@@ -7193,6 +7211,7 @@ impl OperationPanel {
                 | "disc_mastering"
                 | "whep_studio"
                 | "radio_podcast"
+                | "midi_control"
                 | "premiere_ingest"
                 | "broadcast_capture"
         ) || self.kind == "legacy_intake"
@@ -8208,6 +8227,8 @@ impl App {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"
+            } else if value == "midi_control" {
+                "devices"
             } else {
                 "render"
             };
@@ -8221,6 +8242,13 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "midi_control" {
+                // The feedback switch belongs to the mapping. The panel
+                // shows it as on so an untouched request never switches the
+                // feedback off.
+                self.operation.bool_defaults.insert("enabled".into(), true);
+                self.operation.bool_defaults.insert("lights".into(), true);
+            }
             if value == "time_remap" {
                 let cfr = self
                     .operation

@@ -4102,7 +4102,7 @@ fn verify_output_artifact(
         video_keyframes = Some(kfs);
         all_intra_verified = Some(frames > 0 && kfs == frames);
         let total_video_bytes: u64 = vt.sizes.iter().map(|&s| u64::from(s)).sum();
-    let sync = crate::media_pipeline::audio_sync::analyze_mp4_sync(output)?;
+        let sync = crate::media_pipeline::audio_sync::analyze_mp4_sync(output)?;
         measured_fps = Some(sync.video_fps);
         constant_frame_rate_verified = Some(!sync.video_vfr);
         if sync.video_duration_ms > 0 {
