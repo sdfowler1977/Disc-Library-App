@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:43ad8bff0d11c75e811454fa45a7cdaa21c4d10d939ceecee0967ef105cb2052",
+  "content_digest": "sha256:8f650543dbd9edcc3efa6e29f7b792125385d0e76d534322d6e3e33b7a32904f",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path","bitrate_kbps:uint"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference","bitrate_kbps:uint"]},
@@ -148,6 +148,11 @@
       "label": "Radio recorder",
       "actions": ["status", "record", "record_multi", "schedule_add", "schedule_list", "schedule_remove", "schedule_due", "schedule_run_due", "scheduler_status", "scheduler_start", "scheduler_stop", "wishlist_add", "wishlist_list", "wishlist_remove"],
       "fields": ["store_path:path", "stream_url:text", "station_name:text", "output_dir:path", "output_format:choice:flac|mp3|m4a|alac|ogg|opus|wav|aiff|source", "duration_secs:uint", "max_bytes:uint", "max_tracks:uint", "split_songs:bool", "wishlist_only:bool", "write_tags:bool", "bitrate_kbps:uint", "max_concurrent:uint", "poll_interval_ms:uint", "id:uint", "start_epoch_secs:uint", "now_epoch_secs:uint", "repeat:choice:once|daily|weekly", "enabled:bool", "artist:text", "title:text", "genre:text", "stations:list:stream_url.text|station_name.text|output_dir.path|output_format.text|duration_secs.uint|split_songs.bool|wishlist_only.bool|write_tags.bool|bitrate_kbps.uint"]
+    },
+    "timecode_slate": {
+      "label": "Timecode burn-in, slate and safe areas",
+      "actions": ["burn", "slate", "guides"],
+      "fields": ["source:path", "output:path", "report:path", "burn_in:bool", "width:uint", "height:uint", "output_depth:choice:source|8|10|12|16", "codec:choice:auto|h264|prores|png", "bitrate_kbps:uint", "rate_control:choice:auto|crf|cqp|vbr|cbr", "quality:uint", "gop:uint", "timecode_position:choice:top_left|top_right|bottom_left|bottom_right|top_center|bottom_center|center", "timecode_height_pct:float", "timecode_box:bool", "timecode_opacity:float", "timecode_colour:text", "slate_frames:uint", "slate_title:text", "slate_subtitle:text", "slate_reel:text", "slate_date:text", "slate_operator:text", "slate_notes:text", "slate_background:choice:black|white|grey", "slate_title_pct:float", "slate_text_pct:float", "frame_rate_num:uint", "frame_rate_den:uint", "frame_rate_source:bool", "drop_frame:bool", "start_frame:uint", "start_timecode:text", "safe_areas:bool", "action_safe_width_pct:float", "action_safe_height_pct:float", "title_safe_width_pct:float", "title_safe_height_pct:float", "guide_style:choice:outline|corners|crosshair", "guide_width_pct:float", "guide_opacity:float", "guide_colour:text", "workers:uint", "yolo:bool"]
     },
     "radio_hub": {
       "label": "Internet radio",
