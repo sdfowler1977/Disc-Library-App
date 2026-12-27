@@ -114,7 +114,7 @@ impl App {
         } else if action == "cfg:transition_global" {
             self.transition_scope = None;
         } else if action == "cfg:transition_scene" {
-            let (scenes, _, _) = self.mcp.studio_scenes_snapshot();
+            let (scenes, _, _) = self.mcp.studio_scenes_snapshot()?;
             let name = scenes.get(self.pro_preview_scene).ok_or("Cue a scene in Preview")?.0.clone();
             let options = self.mcp.studio_transition_options(&name)?.unwrap_or_else(|| serde_json::json!({}));
             self.transition_scope = Some((name, options));
@@ -710,7 +710,7 @@ impl App {
             let um_items = [
                 ("auto", "Auto"),
                 ("fast", "Fast ~20m"),
-                ("temporal_ai", "Smart AI ~35m"),
+                ("temporal_ai", "Temporal AI ~35m"),
                 ("deep_ai", "Max AI"),
             ];
             for (i, (value, label)) in um_items.iter().enumerate() {
@@ -729,10 +729,10 @@ impl App {
                 );
             }
             let um_desc = match self.edit.extra.upscale_mode.as_str() {
-                "fast" => "SOTA Detail Recon + Lanczos-3 + CAS + Rec 709 (~18-25m per 90m film).",
-                "temporal_ai" => "Multi-Frame Recurrent / Temporal Neural VSR (~30-45m NPU, live on RTX/Spark).",
-                "deep_ai" => "Studio Max VSR: Deform+Mamba / FlashVSR 1-Step on RTX/Spark, full neural on NPU.",
-                _ => "Auto: Recurrent NPU-VSR on Hexagon, Deform+Mamba / FlashVSR on RTX/Spark, Fast on CPU.",
+                "fast" => "Detail Recon + Lanczos-3 + CAS + Rec 709 (~18-25m per 90m film).",
+                "temporal_ai" => "Multi-Frame Recurrent / Temporal Neural VSR (~30-45m NPU, live on NPU or GPU).",
+                "deep_ai" => "Studio Max VSR: Deform+Mamba / FlashVSR 1-Step on GPU, full neural on NPU.",
+                _ => "Auto: Recurrent NPU-VSR, Deform+Mamba / FlashVSR on GPU, Fast on CPU.",
             };
             c.txt(x2, rb1 + 272, sw2, um_desc, 11, false, MUTED);
 
@@ -1240,7 +1240,9 @@ impl App {
                     | crate::settings_registry::Rule::AudioBitrate
                     | crate::settings_registry::Rule::LimiterAttackMs
                     | crate::settings_registry::Rule::LimiterReleaseMs
-                    | crate::settings_registry::Rule::LimiterLookaheadMs => {
+                    | crate::settings_registry::Rule::LimiterLookaheadMs
+                    | crate::settings_registry::Rule::HoldTimeMs
+                    | crate::settings_registry::Rule::GainDb => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing
@@ -1273,7 +1275,11 @@ impl App {
                     | crate::settings_registry::Rule::OutputFolder
                     | crate::settings_registry::Rule::Accelerator
                     | crate::settings_registry::Rule::ComputeDevice
-                    | crate::settings_registry::Rule::LayoutScalePreference => {
+                    | crate::settings_registry::Rule::LayoutScalePreference
+                    | crate::settings_registry::Rule::WhipAudioTracks
+                    | crate::settings_registry::Rule::EqBandsJson
+                    | crate::settings_registry::Rule::SourceFiltersJson
+                    | crate::settings_registry::Rule::AudioTrackLanguages => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing

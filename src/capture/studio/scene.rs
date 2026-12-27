@@ -170,10 +170,27 @@ impl SceneSet {
         Self::load_from(&Self::path())
     }
 
+    /// The collection a session starts from: the persisted file when it is
+    /// there, and the starting collection when the file does not exist yet. A
+    /// file that exists but cannot be read is refused with its real reason, so
+    /// corruption is never silently replaced by a fresh studio.
+    pub fn load_or_default() -> R<Self> {
+        let path = Self::path();
+        match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default_set()),
+            Err(e) => Err(format!("Could not read the scene file: {e}")),
+            Ok(text) => Self::parse(&text),
+        }
+    }
+
     pub fn load_from(path: &std::path::Path) -> R<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("Could not read the scene file: {e}"))?;
-        let value: Value = serde_json::from_str(&text)
+        Self::parse(&text)
+    }
+
+    fn parse(text: &str) -> R<Self> {
+        let value: Value = serde_json::from_str(text)
             .map_err(|e| format!("The scene file holds unreadable JSON: {e}"))?;
         Self::from_json(&value)
     }
@@ -185,7 +202,8 @@ impl SceneSet {
     pub fn save_to(&self, path: &std::path::Path) -> R<()> {
         let text = serde_json::to_string_pretty(&self.to_json())
             .map_err(|e| format!("Could not serialise the scenes: {e}"))?;
-        std::fs::write(path, text).map_err(|e| format!("Could not save the scene file: {e}"))
+        disc_library::scene_collections::write_atomic(path, &text)
+            .map_err(|e| format!("Could not save the scene file: {e}"))
     }
 
     pub fn to_json(&self) -> Value {
@@ -632,5 +650,24 @@ mod tests {
         let path = SceneSet::path();
         assert!(path.ends_with("capture-scenes"));
         assert_eq!(path.parent().unwrap(), queue::home().as_path());
+    }
+
+    #[test]
+    fn load_or_default_starts_fresh_without_a_file_and_refuses_corruption() {
+        let _env = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("scene-load-or-default");
+        // No file yet: a fresh studio, not an error.
+        let set = SceneSet::load_or_default().unwrap();
+        assert_eq!(set.scenes.len(), 1);
+        assert_eq!(set.scenes[0].name, "Untitled");
+        // A file that exists but holds garbage is refused with its real reason.
+        std::fs::write(dir.path.join("capture-scenes"), "not json at all").unwrap();
+        let err = SceneSet::load_or_default().unwrap_err();
+        assert!(err.contains("unreadable JSON"), "{err}");
+        // A persisted collection loads back exactly.
+        let set = sample_set();
+        set.save().unwrap();
+        let restored = SceneSet::load_or_default().unwrap();
+        assert_eq!(restored, set);
     }
 }
