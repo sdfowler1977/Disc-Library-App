@@ -49,17 +49,34 @@ pub const MAX_METADATA_FETCH_BYTES: usize = 4 * 1024 * 1024;
 
 /// Bounded worker concurrency for radio/podcast fan-out governed by R16
 /// resource modes (`Standard` caps worker threads to `runtime_limits.parallel_encodes`
-/// clamped to `2..=4`; `Performance` scales up to usable CPU cores capped at 16;
-/// `YOLO` lifts software worker caps so all requested items run concurrently).
+/// clamped to `2..=4`; `Performance` scales across all usable CPU cores with no
+/// artificial fixed upper cap; `YOLO` lifts software worker caps so all
+/// requested items run concurrently).
 pub fn radio_worker_limit(requested: usize) -> usize {
+    let policy = crate::memory_budget::shared_system_policy();
+    let limits = policy.runtime_limits();
+    radio_worker_limit_for(
+        requested,
+        policy.mode,
+        limits.parallel_encodes,
+        limits.cpu_cores,
+    )
+}
+
+/// Pure worker-count resolution for a given R16 resource mode and measured
+/// host concurrency limits.
+pub fn radio_worker_limit_for(
+    requested: usize,
+    mode: crate::memory_budget::ResourceMode,
+    parallel_encodes: usize,
+    cpu_cores: usize,
+) -> usize {
     if requested == 0 {
         return 0;
     }
-    let policy = crate::memory_budget::shared_system_policy();
-    let limits = policy.runtime_limits();
-    let cap = match policy.mode {
-        crate::memory_budget::ResourceMode::Standard => limits.parallel_encodes.clamp(2, 4),
-        crate::memory_budget::ResourceMode::Performance => limits.cpu_cores.clamp(2, 16),
+    let cap = match mode {
+        crate::memory_budget::ResourceMode::Standard => parallel_encodes.clamp(2, 4),
+        crate::memory_budget::ResourceMode::Performance => cpu_cores.max(1),
         crate::memory_budget::ResourceMode::Yolo => requested,
     };
     requested.min(cap).max(1)
@@ -3583,6 +3600,40 @@ mod tests {
             "YOLO mode must lift software radio worker cap"
         );
 
+        memory_budget::apply_shared_config(prev);
+    }
+
+    #[test]
+    fn radio_worker_pool_performance_mode_scales_past_16_cores() {
+        use crate::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
+
+        // Performance mode must scale to all usable CPU cores with no fixed 16-worker cap.
+        assert_eq!(radio_worker_limit_for(0, ResourceMode::Performance, 2, 64), 0);
+        assert_eq!(radio_worker_limit_for(12, ResourceMode::Performance, 2, 1), 1);
+        assert_eq!(radio_worker_limit_for(12, ResourceMode::Performance, 2, 32), 12);
+        assert_eq!(radio_worker_limit_for(24, ResourceMode::Performance, 2, 24), 24);
+        assert_eq!(radio_worker_limit_for(64, ResourceMode::Performance, 2, 32), 32);
+        assert_eq!(radio_worker_limit_for(128, ResourceMode::Performance, 2, 64), 64);
+
+        // Standard mode remains bounded to 2..=4 and YOLO remains uncapped.
+        assert_eq!(radio_worker_limit_for(64, ResourceMode::Standard, 2, 64), 2);
+        assert_eq!(radio_worker_limit_for(64, ResourceMode::Standard, 8, 64), 4);
+        assert_eq!(radio_worker_limit_for(128, ResourceMode::Yolo, 2, 16), 128);
+
+        // Verify live shared-policy Performance resolution matches host CPU cores.
+        let prev = memory_budget::shared_config();
+        memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Performance,
+            ceiling: Ceiling::Auto,
+            reserve: None,
+        });
+        let limits = memory_budget::shared_system_policy().runtime_limits();
+        let requested = limits.cpu_cores.saturating_add(32);
+        assert_eq!(
+            radio_worker_limit(requested),
+            limits.cpu_cores.max(1),
+            "Performance mode must scale to all host CPU cores without an artificial cap"
+        );
         memory_budget::apply_shared_config(prev);
     }
 }

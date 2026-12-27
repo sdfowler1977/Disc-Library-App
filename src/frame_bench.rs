@@ -219,7 +219,12 @@ fn parsed_args(
         ("--accel-halo", "halo"),
         ("--accel-budget-ms", "budget"),
     ];
-    let frame = a.iter().any(|value| matches!(value.as_str(), "--accel-probe" | "--accel-bench"));
+    let frame = a.iter().any(|value| {
+        matches!(
+            value.as_str(),
+            "--accel-probe" | "--accel-bench" | "--accel-decode"
+        )
+    });
     let mut i = 1;
     while i < a.len() {
         let found = flags.iter().enumerate().chain(frame.then_some((0, &("--backend", "accelerator")))).find_map(|(n, (flag, field))| {
@@ -273,6 +278,307 @@ fn set_option(o: &mut crate::accelerator::Options, field: &str, value: &str) -> 
     }
     Ok(())
 }
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    hash
+}
+
+fn validate_decode_accelerator(policy: &str) -> Result<String, String> {
+    let trimmed = policy.trim();
+    if matches!(trimmed, "auto" | "npu" | "gpu" | "cpu" | "dsp") {
+        return Ok(trimmed.to_owned());
+    }
+    if let Some((kind, id)) = trimmed.split_once(':') {
+        if matches!(kind, "gpu" | "npu") && !id.trim().is_empty() {
+            return Ok(trimmed.to_owned());
+        }
+    }
+    Err(format!("unknown accelerator {policy:?}"))
+}
+
+fn write_planar_ppm(
+    frame: &disc_os_ffi::video_decode::PlanarFrame,
+    target: &Path,
+) -> Result<(), String> {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(target).map_err(|e| e.to_string())?;
+    match &frame.planes {
+        disc_os_ffi::video_decode::Planes::Eight { y, u, v } => {
+            let rgb = disc_library::media_pipeline::color::yuv420p_bt709_to_rgb24(y, u, v, w, h)?;
+            write!(file, "P6\n{w} {h}\n255\n")
+                .and_then(|_| file.write_all(&rgb))
+                .and_then(|_| file.sync_all())
+                .map_err(|e| e.to_string())?;
+        }
+        disc_os_ffi::video_decode::Planes::Ten { y, u, v } => {
+            let (r16, g16, b16) = disc_library::media_pipeline::color::yuv420p_matrix_to_rgb16(
+                y, u, v, w, h, 10, 1, false, None,
+            )?;
+            let mut be = Vec::with_capacity(w * h * 6);
+            for idx in 0..(w * h) {
+                be.extend_from_slice(&r16[idx].to_be_bytes());
+                be.extend_from_slice(&g16[idx].to_be_bytes());
+                be.extend_from_slice(&b16[idx].to_be_bytes());
+            }
+            write!(file, "P6\n{w} {h}\n65535\n")
+                .and_then(|_| file.write_all(&be))
+                .and_then(|_| file.sync_all())
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Decode a real encoded video media file (MP4/MOV carrying H.264, HEVC
+/// 8/10-bit, or AV1 8/10-bit) through the hardware-first / CPU-fallback video
+/// decoder pipeline and return deterministic decoded frame digests, optional
+/// clean PPM outputs, and measured hardware/software decode telemetry.
+pub fn decode_media(
+    input: &Path,
+    out: Option<&Path>,
+    start_frame: usize,
+    max_frames: Option<usize>,
+    include_frame_stats: bool,
+    requested_accelerator: Option<&str>,
+) -> Result<Value, String> {
+    crate::accelerator::configuration_check()?;
+    if max_frames == Some(0) {
+        return Err("max_frames must be positive".into());
+    }
+    let scoped_policy = match requested_accelerator {
+        Some(policy) => Some(validate_decode_accelerator(policy)?),
+        None => None,
+    };
+    let meta = input.symlink_metadata().map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() {
+        return Err("Input must be a regular file".into());
+    }
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(input)?;
+    let video = tracks
+        .iter()
+        .find(|track| track.is_video())
+        .ok_or("The file has no picture track")?;
+    if video.sizes.is_empty() {
+        return Err("The picture track has no frames".into());
+    }
+    if start_frame >= video.sizes.len() {
+        return Err(format!(
+            "start_frame ({start_frame}) exceeds available video sample count ({})",
+            video.sizes.len()
+        ));
+    }
+    let codec_label = match video.codec.as_str() {
+        "avc1" | "avc3" => "h264",
+        "hvc1" | "hev1" => "hevc",
+        "av01" => "av1",
+        other => return Err(format!("Unsupported MP4 video codec {other:?}")),
+    };
+    let out_is_single_ppm = out.is_some_and(|p| {
+        p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ppm"))
+    });
+    if let Some(out_path) = out {
+        if !out_is_single_ppm {
+            fs::create_dir_all(out_path).map_err(|e| e.to_string())?;
+            if !out_path
+                .symlink_metadata()
+                .map_err(|e| e.to_string())?
+                .file_type()
+                .is_dir()
+            {
+                return Err("Output must be a directory or a .ppm file path".into());
+            }
+        }
+    }
+
+    let run_decode = || -> Result<Value, String> {
+        let effective_policy = disc_library::media_pipeline::hw_decode::active_accelerator_policy();
+        let before = disc_library::media_pipeline::hw_decode::execution_telemetry();
+        let before_sessions = before
+            .sessions_hardware
+            .saturating_add(before.sessions_software);
+        let started = Instant::now();
+
+        let mut file = File::open(input).map_err(|e| format!("Cannot read the file: {e}"))?;
+        let mut frames_decoded: usize = 0;
+        let mut width: usize = video.width as usize;
+        let mut height: usize = video.height as usize;
+        let mut bit_depth: u8 = 8;
+        let mut track_digest: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut frame_stats: Vec<Value> = Vec::new();
+        let mut written_frames: Vec<String> = Vec::new();
+
+        disc_library::media_pipeline::video_track::stream_ordered_video_planar_from(
+            &mut file,
+            video,
+            start_frame,
+            |sample_idx, frame| {
+                let fw = frame.width as usize;
+                let fh = frame.height as usize;
+                if frames_decoded == 0 {
+                    width = fw;
+                    height = fh;
+                }
+                let mut fhash: u64 = 0xcbf2_9ce4_8422_2325;
+                fhash = fnv1a_update(fhash, &frame.width.to_le_bytes());
+                fhash = fnv1a_update(fhash, &frame.height.to_le_bytes());
+                let (bd, luma_min, luma_max, luma_mean) = match &frame.planes {
+                    disc_os_ffi::video_decode::Planes::Eight { y, u, v } => {
+                        fhash = fnv1a_update(fhash, &[8]);
+                        fhash = fnv1a_update(fhash, y);
+                        fhash = fnv1a_update(fhash, u);
+                        fhash = fnv1a_update(fhash, v);
+                        let mut min_v = u16::MAX;
+                        let mut max_v = 0u16;
+                        let mut sum = 0u64;
+                        for &px in y {
+                            let pv = u16::from(px);
+                            min_v = min_v.min(pv);
+                            max_v = max_v.max(pv);
+                            sum += u64::from(px);
+                        }
+                        let mean = if y.is_empty() {
+                            0.0
+                        } else {
+                            sum as f64 / y.len() as f64
+                        };
+                        (8u8, if y.is_empty() { 0 } else { min_v }, max_v, mean)
+                    }
+                    disc_os_ffi::video_decode::Planes::Ten { y, u, v } => {
+                        fhash = fnv1a_update(fhash, &[10]);
+                        let mut min_v = u16::MAX;
+                        let mut max_v = 0u16;
+                        let mut sum = 0u64;
+                        for &px in y {
+                            fhash = fnv1a_update(fhash, &px.to_le_bytes());
+                            min_v = min_v.min(px);
+                            max_v = max_v.max(px);
+                            sum += u64::from(px);
+                        }
+                        for &px in u {
+                            fhash = fnv1a_update(fhash, &px.to_le_bytes());
+                        }
+                        for &px in v {
+                            fhash = fnv1a_update(fhash, &px.to_le_bytes());
+                        }
+                        let mean = if y.is_empty() {
+                            0.0
+                        } else {
+                            sum as f64 / y.len() as f64
+                        };
+                        (10u8, if y.is_empty() { 0 } else { min_v }, max_v, mean)
+                    }
+                };
+                bit_depth = bd;
+                track_digest = fnv1a_update(track_digest, &fhash.to_le_bytes());
+
+                if let Some(out_path) = out {
+                    if out_is_single_ppm {
+                        if frames_decoded == 0 {
+                            write_planar_ppm(&frame, out_path)?;
+                            written_frames.push(out_path.display().to_string());
+                        }
+                    } else {
+                        let target = out_path.join(format!("frame_{frames_decoded:06}.ppm"));
+                        write_planar_ppm(&frame, &target)?;
+                        written_frames.push(target.display().to_string());
+                    }
+                }
+
+                if include_frame_stats {
+                    frame_stats.push(json!({
+                        "index": frames_decoded,
+                        "sample_index": sample_idx,
+                        "width": fw,
+                        "height": fh,
+                        "bit_depth": bd,
+                        "luma_min": luma_min,
+                        "luma_max": luma_max,
+                        "luma_mean": luma_mean,
+                        "digest_hex": format!("{fhash:016x}"),
+                    }));
+                }
+
+                frames_decoded += 1;
+                if let Some(limit) = max_frames {
+                    if frames_decoded >= limit {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+        )?;
+
+        if frames_decoded == 0 {
+            return Err("No frames were decoded from the picture track".into());
+        }
+
+        let after = disc_library::media_pipeline::hw_decode::execution_telemetry();
+        let after_sessions = after
+            .sessions_hardware
+            .saturating_add(after.sessions_software);
+        let receipt = if after_sessions > before_sessions {
+            after.last
+        } else {
+            None
+        };
+        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        let mut payload = json!({
+            "input": input.display().to_string(),
+            "codec": codec_label,
+            "fourcc": video.codec,
+            "width": width,
+            "height": height,
+            "bit_depth": bit_depth,
+            "frames_decoded": frames_decoded,
+            "start_frame": start_frame,
+            "requested_policy": effective_policy,
+            "planned_decoder": receipt.as_ref().map_or("software", |r| r.planned_decoder.as_str()),
+            "actual_decoder": receipt.as_ref().map_or("software", |r| r.actual_decoder.as_str()),
+            "adapter": receipt.as_ref().map_or("", |r| r.adapter.as_str()),
+            "adapter_luid": receipt.as_ref().map_or("", |r| r.adapter_luid.as_str()),
+            "transfer_mode": receipt.as_ref().map_or("cpu_software", |r| r.transfer_mode.as_str()),
+            "bytes_read_back": receipt.as_ref().map_or(0, |r| r.bytes_read_back),
+            "host_transfers": receipt.as_ref().map_or(0, |r| r.host_transfers),
+            "surface_pool_bytes": receipt.as_ref().map_or(0, |r| r.surface_pool_bytes),
+            "measured_residency_bytes": receipt.as_ref().map_or(0, |r| r.measured_residency_bytes),
+            "process_video_memory_usage_bytes": receipt.as_ref().map_or(0, |r| r.process_video_memory_usage_bytes),
+            "os_video_memory_budget_bytes": receipt.as_ref().map_or(0, |r| r.os_video_memory_budget_bytes),
+            "unified_memory": receipt.as_ref().is_some_and(|r| r.unified_memory),
+            "elapsed_ms": receipt.as_ref().map_or(wall_ms, |r| r.elapsed_ms),
+            "fallback_reason": receipt.as_ref().and_then(|r| r.fallback_reason.clone()),
+            "plane_digest_hex": format!("{track_digest:016x}"),
+            "written_frames": written_frames,
+        });
+        if include_frame_stats {
+            payload["frames"] = Value::Array(frame_stats);
+        }
+        Ok(payload)
+    };
+
+    if let Some(policy) = scoped_policy.as_deref() {
+        disc_os_ffi::compute::with_job_device(policy, run_decode)
+    } else {
+        run_decode()
+    }
+}
+
 pub fn cli(a: &[String]) -> Result<String, String> {
     crate::accelerator::configuration_check()?;
     let (_, request, explicit_accelerator) = parsed_args(a)?;
@@ -284,6 +590,48 @@ pub fn cli(a: &[String]) -> Result<String, String> {
     }
     if a.iter().any(|v| v == "--accel-probe") {
         return Ok(crate::accelerator::probe().to_string());
+    }
+    if let Some(i) = a.iter().position(|v| v == "--accel-decode") {
+        let input = a.get(i + 1).ok_or("Missing media input")?;
+        if input.starts_with("--") {
+            return Err("Missing media input".into());
+        }
+        let out = if let Some(j) = a.iter().position(|v| v == "--out") {
+            let value = a.get(j + 1).ok_or("Missing output path")?;
+            if value.starts_with("--") {
+                return Err("Missing output path".into());
+            }
+            Some(Path::new(value.as_str()))
+        } else {
+            None
+        };
+        let start_frame = if let Some(k) = a.iter().position(|v| v == "--start-frame") {
+            a.get(k + 1)
+                .ok_or("Missing --start-frame value")?
+                .parse::<usize>()
+                .map_err(|_| "Invalid --start-frame value")?
+        } else {
+            0
+        };
+        let max_frames = if let Some(k) = a.iter().position(|v| v == "--max-frames") {
+            Some(
+                a.get(k + 1)
+                    .ok_or("Missing --max-frames value")?
+                    .parse::<usize>()
+                    .map_err(|_| "Invalid --max-frames value")?,
+            )
+        } else {
+            None
+        };
+        return Ok(decode_media(
+            Path::new(input),
+            out,
+            start_frame,
+            max_frames,
+            true,
+            request.as_ref().map(|o| o.accelerator.as_str()),
+        )?
+        .to_string());
     }
     let i = a
         .iter()
@@ -371,6 +719,44 @@ pub fn rpc(name: &str, args: &Value) -> Result<Value, String> {
             scoped.then_some(&options),
         )
         },
+        "accelerator.decode" => {
+            let requested = match (args.get("backend"), args.get("accelerator")) {
+                (Some(_), Some(_)) => return Err("Duplicate accelerator selection".into()),
+                (Some(value), None) | (None, Some(value)) => {
+                    Some(value.as_str().ok_or("Invalid accelerator")?)
+                }
+                (None, None) => None,
+            };
+            let input = Path::new(args["input"].as_str().ok_or("Missing input")?);
+            let out = match args.get("out") {
+                Some(v) => Some(Path::new(v.as_str().ok_or("Invalid out")?)),
+                None => None,
+            };
+            let start_frame = match args.get("start_frame") {
+                Some(v) => usize::try_from(v.as_u64().ok_or("Invalid start_frame")?)
+                    .map_err(|_| "Invalid start_frame")?,
+                None => 0,
+            };
+            let max_frames = match args.get("max_frames") {
+                Some(v) => Some(
+                    usize::try_from(v.as_u64().ok_or("Invalid max_frames")?)
+                        .map_err(|_| "Invalid max_frames")?,
+                ),
+                None => None,
+            };
+            let include_frame_stats = match args.get("include_frame_stats") {
+                Some(v) => v.as_bool().ok_or("Invalid include_frame_stats")?,
+                None => true,
+            };
+            decode_media(
+                input,
+                out,
+                start_frame,
+                max_frames,
+                include_frame_stats,
+                requested,
+            )
+        }
         _ => Err("Unknown accelerator method".into()),
     }
 }
