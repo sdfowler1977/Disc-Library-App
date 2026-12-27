@@ -539,6 +539,7 @@ impl StudioSession {
                 composite_motion_surface_bgra(&mut canvas, surf);
             }
         }
+        crate::caption_burn_in::burn_active_live_frame(&mut canvas, pts_ms)?;
         self.prev_processed_frame = Some(canvas.clone());
 
         let kind = self.packetizer.next_video(pts_ms)?;

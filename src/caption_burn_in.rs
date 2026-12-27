@@ -28,11 +28,16 @@
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::captions_engine;
+use crate::screen_capture::frame::Frame as CaptureFrame;
+use crate::screen_capture::studio::encoder::{
+    Packet as CapturePacket, PacketKind as CapturePacketKind, PacketSink,
+};
 use crate::color_scopes::{self, VideoSelection};
 use crate::memory_budget;
 use crate::motion_graphics::{self as lettering, Font, Glyph, GlyphCoverage};
@@ -44,10 +49,23 @@ pub type R<T> = Result<T, String>;
 pub type Rgb = [u8; 3];
 
 /// The actions the operation answers.
-pub const ACTIONS: &[&str] = &["report", "preview", "burn", "inject", "decode_cea"];
+pub const ACTIONS: &[&str] = &[
+    "report",
+    "preview",
+    "burn",
+    "inject",
+    "decode_cea",
+    "live_start",
+    "live_ingest",
+    "live_status",
+    "live_stop",
+];
 
 /// The output formats the muxing actions write.
 pub const FORMATS: &[&str] = &["srt", "vtt", "ass", "ttml", "mp4"];
+
+/// The sidecar formats that can be requested as simultaneous companion outputs.
+pub const SIDECAR_FORMATS: &[&str] = &["srt", "vtt", "ass", "ttml"];
 
 /// The sidecar extensions a caption source may carry.
 const SIDECAR_EXTENSIONS: &[&str] = &["srt", "vtt", "ass", "ssa", "ttml", "xml", "scc", "mcc"];
@@ -240,72 +258,375 @@ impl Style {
     }
 }
 
-/// The fields every action reads, on top of `action` and `source`.
+/// The fields every action reads, in sorted allow-list order.
 const COMMON_FIELDS: &[&str] = &[
     "action",
-    "source",
-    "cea_channel",
-    "yolo",
-    "width",
-    "height",
-    "font_size",
-    "line_spacing",
-    "position",
     "anchor",
-    "margin_x",
-    "margin_y",
-    "offset_x",
-    "offset_y",
-    "wrap_chars",
-    "fill_color",
-    "fill_opacity",
-    "edge_color",
-    "edge_width",
-    "edge_opacity",
     "background_box",
     "background_color",
     "background_opacity",
     "box_padding_x",
     "box_padding_y",
     "canvas_color",
+    "cea_channel",
+    "edge_color",
+    "edge_opacity",
+    "edge_width",
+    "fill_color",
+    "fill_opacity",
+    "font_size",
+    "height",
+    "line_spacing",
+    "margin_x",
+    "margin_y",
+    "offset_x",
+    "offset_y",
+    "position",
+    "source",
+    "width",
+    "wrap_chars",
+    "yolo",
 ];
 
-/// The fields one action reads, in allow-list order.
+const REPORT_FIELDS: &[&str] = &[
+    "action",
+    "anchor",
+    "background_box",
+    "background_color",
+    "background_opacity",
+    "box_padding_x",
+    "box_padding_y",
+    "canvas_color",
+    "cea_channel",
+    "edge_color",
+    "edge_opacity",
+    "edge_width",
+    "fill_color",
+    "fill_opacity",
+    "font_size",
+    "height",
+    "line_spacing",
+    "margin_x",
+    "margin_y",
+    "offset_x",
+    "offset_y",
+    "position",
+    "source",
+    "timestamp_ms",
+    "width",
+    "wrap_chars",
+    "yolo",
+];
+
+const PREVIEW_FIELDS: &[&str] = &[
+    "action",
+    "anchor",
+    "background_box",
+    "background_color",
+    "background_opacity",
+    "box_padding_x",
+    "box_padding_y",
+    "canvas_color",
+    "cea_channel",
+    "edge_color",
+    "edge_opacity",
+    "edge_width",
+    "fill_color",
+    "fill_opacity",
+    "font_size",
+    "height",
+    "line_spacing",
+    "margin_x",
+    "margin_y",
+    "offset_x",
+    "offset_y",
+    "output",
+    "overwrite",
+    "position",
+    "source",
+    "timestamp_ms",
+    "video",
+    "width",
+    "wrap_chars",
+    "yolo",
+];
+
+const BURN_FIELDS: &[&str] = &[
+    "action",
+    "anchor",
+    "background_box",
+    "background_color",
+    "background_opacity",
+    "bitrate_kbps",
+    "box_padding_x",
+    "box_padding_y",
+    "canvas_color",
+    "cea_channel",
+    "edge_color",
+    "edge_opacity",
+    "edge_width",
+    "embed_subtitle",
+    "embedded_output",
+    "fill_color",
+    "fill_opacity",
+    "font_size",
+    "frame",
+    "height",
+    "line_spacing",
+    "margin_x",
+    "margin_y",
+    "offset_x",
+    "offset_y",
+    "output",
+    "overwrite",
+    "position",
+    "sidecar_dir",
+    "sidecars",
+    "source",
+    "strip_metadata",
+    "timestamp_ms",
+    "video",
+    "width",
+    "wrap_chars",
+    "yolo",
+];
+
+const INJECT_FIELDS: &[&str] = &[
+    "action",
+    "anchor",
+    "background_box",
+    "background_color",
+    "background_opacity",
+    "bitrate_kbps",
+    "box_padding_x",
+    "box_padding_y",
+    "burn_in",
+    "burned_output",
+    "canvas_color",
+    "cea_channel",
+    "edge_color",
+    "edge_opacity",
+    "edge_width",
+    "fill_color",
+    "fill_opacity",
+    "font_size",
+    "format",
+    "height",
+    "line_spacing",
+    "margin_x",
+    "margin_y",
+    "offset_x",
+    "offset_y",
+    "output",
+    "overwrite",
+    "position",
+    "sidecar_dir",
+    "sidecars",
+    "source",
+    "strip_metadata",
+    "video",
+    "width",
+    "wrap_chars",
+    "yolo",
+];
+
+const DECODE_CEA_FIELDS: &[&str] = &[
+    "action",
+    "anchor",
+    "background_box",
+    "background_color",
+    "background_opacity",
+    "box_padding_x",
+    "box_padding_y",
+    "canvas_color",
+    "cea_channel",
+    "edge_color",
+    "edge_opacity",
+    "edge_width",
+    "fill_color",
+    "fill_opacity",
+    "font_size",
+    "format",
+    "height",
+    "line_spacing",
+    "margin_x",
+    "margin_y",
+    "offset_x",
+    "offset_y",
+    "output",
+    "overwrite",
+    "position",
+    "sidecar_dir",
+    "sidecars",
+    "source",
+    "strip_metadata",
+    "width",
+    "wrap_chars",
+    "yolo",
+];
+
+const LIVE_START_FIELDS: &[&str] = &[
+    "action",
+    "anchor",
+    "background_box",
+    "background_color",
+    "background_opacity",
+    "bitrate_kbps",
+    "box_padding_x",
+    "box_padding_y",
+    "burn_in",
+    "canvas_color",
+    "cea_channel",
+    "edge_color",
+    "edge_opacity",
+    "edge_width",
+    "embed_subtitle",
+    "embedded_output",
+    "fill_color",
+    "fill_opacity",
+    "font_size",
+    "height",
+    "line_spacing",
+    "margin_x",
+    "margin_y",
+    "offset_x",
+    "offset_y",
+    "output",
+    "overwrite",
+    "position",
+    "sidecar_dir",
+    "sidecars",
+    "source",
+    "strip_metadata",
+    "video",
+    "width",
+    "wrap_chars",
+    "yolo",
+];
+
+const LIVE_INGEST_FIELDS: &[&str] = &[
+    "action",
+    "anchor",
+    "background_box",
+    "background_color",
+    "background_opacity",
+    "box_padding_x",
+    "box_padding_y",
+    "canvas_color",
+    "cea_channel",
+    "duration_ms",
+    "edge_color",
+    "edge_opacity",
+    "edge_width",
+    "fill_color",
+    "fill_opacity",
+    "font_size",
+    "height",
+    "line_spacing",
+    "margin_x",
+    "margin_y",
+    "offset_x",
+    "offset_y",
+    "packet_hex",
+    "packets",
+    "position",
+    "sei_hex",
+    "service",
+    "source",
+    "text",
+    "timestamp_ms",
+    "width",
+    "wrap_chars",
+    "yolo",
+];
+
+const LIVE_STATUS_FIELDS: &[&str] = &[
+    "action",
+    "anchor",
+    "background_box",
+    "background_color",
+    "background_opacity",
+    "box_padding_x",
+    "box_padding_y",
+    "canvas_color",
+    "cea_channel",
+    "edge_color",
+    "edge_opacity",
+    "edge_width",
+    "fill_color",
+    "fill_opacity",
+    "font_size",
+    "height",
+    "line_spacing",
+    "margin_x",
+    "margin_y",
+    "offset_x",
+    "offset_y",
+    "position",
+    "source",
+    "timestamp_ms",
+    "width",
+    "wrap_chars",
+    "yolo",
+];
+
+const LIVE_STOP_FIELDS: &[&str] = &[
+    "action",
+    "anchor",
+    "background_box",
+    "background_color",
+    "background_opacity",
+    "box_padding_x",
+    "box_padding_y",
+    "canvas_color",
+    "cea_channel",
+    "edge_color",
+    "edge_opacity",
+    "edge_width",
+    "embed_subtitle",
+    "embedded_output",
+    "fill_color",
+    "fill_opacity",
+    "font_size",
+    "height",
+    "line_spacing",
+    "margin_x",
+    "margin_y",
+    "offset_x",
+    "offset_y",
+    "output",
+    "overwrite",
+    "position",
+    "sidecar_dir",
+    "sidecars",
+    "source",
+    "strip_metadata",
+    "timestamp_ms",
+    "video",
+    "width",
+    "wrap_chars",
+    "yolo",
+];
+
+/// The fields one action reads, in static sorted allow-list order.
 ///
 /// The style fields ride along with every action so a persisted caption
 /// style survives a settings merge into any action; the actions that do not
-/// render simply do not read them.
+/// render simply do not read them. Returning a static slice guarantees zero
+/// heap allocations on UI redraws and repeated request validation.
 pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
-    let mut allowed: Vec<&'static str> = COMMON_FIELDS.to_vec();
     match action {
-        "report" => allowed.push("timestamp_ms"),
-        "preview" => allowed.extend_from_slice(&["video", "output", "timestamp_ms", "overwrite"]),
-        "burn" => allowed.extend_from_slice(&[
-            "video",
-            "output",
-            "frame",
-            "timestamp_ms",
-            "overwrite",
-        ]),
-        "inject" => allowed.extend_from_slice(&[
-            "video",
-            "output",
-            "format",
-            "strip_metadata",
-            "overwrite",
-        ]),
-        "decode_cea" => allowed.extend_from_slice(&[
-            "output",
-            "format",
-            "strip_metadata",
-            "overwrite",
-        ]),
-        other => return Err(format!("Unknown caption burn-in action {other}")),
+        "report" => Ok(REPORT_FIELDS),
+        "preview" => Ok(PREVIEW_FIELDS),
+        "burn" => Ok(BURN_FIELDS),
+        "inject" => Ok(INJECT_FIELDS),
+        "decode_cea" => Ok(DECODE_CEA_FIELDS),
+        "live_start" => Ok(LIVE_START_FIELDS),
+        "live_ingest" => Ok(LIVE_INGEST_FIELDS),
+        "live_status" => Ok(LIVE_STATUS_FIELDS),
+        "live_stop" => Ok(LIVE_STOP_FIELDS),
+        other => Err(format!("Unknown caption burn-in action {other}")),
     }
-    // The table is built in a fixed order; hand it back in that order so two
-    // callers never disagree about what the list contains.
-    allowed.sort_unstable();
-    Ok(Box::leak(allowed.into_boxed_slice()))
 }
 
 // ---------------------------------------------------------------------------
@@ -416,6 +737,96 @@ fn choice_field(input: &Value, key: &str, choices: &[&str]) -> R<Option<String>>
         ));
     }
     Ok(Some(text))
+}
+
+/// Read the requested companion sidecar format list (`srt`, `vtt`, `ass`, `ttml`).
+/// Accepts either a JSON array of format names or a comma-separated string.
+fn sidecar_formats_field(input: &Value, key: &str) -> R<Vec<String>> {
+    let raw: Vec<String> = match input.get(key) {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::String(text)) => text
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(|part| part.to_ascii_lowercase())
+            .collect(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let text = item
+                    .as_str()
+                    .ok_or_else(|| format!("Every entry in {key} must be a sidecar format name"))?;
+                let trimmed = text.trim().to_ascii_lowercase();
+                if trimmed.is_empty() {
+                    return Err(format!("Every entry in {key} must be non-empty"));
+                }
+                out.push(trimmed);
+            }
+            out
+        }
+        Some(_) => {
+            return Err(format!(
+                "The {key} field must be a list of sidecar formats or a comma-separated string"
+            ));
+        }
+    };
+    let mut unique = Vec::with_capacity(raw.len());
+    for fmt in raw {
+        if !SIDECAR_FORMATS.contains(&fmt.as_str()) {
+            return Err(format!(
+                "Unknown sidecar format {fmt:?}; the choices are {}",
+                SIDECAR_FORMATS.join(", ")
+            ));
+        }
+        if !unique.contains(&fmt) {
+            unique.push(fmt);
+        }
+    }
+    Ok(unique)
+}
+
+fn parse_hex_bytes(text: &str, key: &str) -> R<Vec<u8>> {
+    let hex: String = text.split_whitespace().collect();
+    if hex.is_empty() || hex.len() % 2 != 0 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("The {key} field must carry hex byte pairs"));
+    }
+    Ok((0..hex.len() / 2)
+        .map(|offset| u8::from_str_radix(&hex[offset * 2..offset * 2 + 2], 16).unwrap_or(0))
+        .collect())
+}
+
+/// Resolve companion sidecar paths alongside `primary` (or inside `sidecar_dir`).
+fn resolve_sidecar_paths(
+    primary: &Path,
+    sidecar_dir: Option<&Path>,
+    formats: &[String],
+) -> R<Vec<(String, PathBuf)>> {
+    if formats.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stem = primary
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
+        .unwrap_or("captions");
+    let base_dir: PathBuf = match sidecar_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => primary
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")),
+    };
+    Ok(formats
+        .iter()
+        .map(|format| (format.clone(), base_dir.join(format!("{stem}.{format}"))))
+        .collect())
+}
+
+/// Default sibling `.mp4` path when `embed_subtitle` is requested on a `.mov`/`.qt` burn
+/// without an explicit `embedded_output`.
+fn default_embedded_mp4_path(output: &Path) -> PathBuf {
+    output.with_extension("mp4")
 }
 
 /// Read the whole presentation style out of a request, one field at a time,
@@ -540,25 +951,103 @@ pub fn validate_request(input: &Value) -> R<String> {
             }
         }
     }
-    // The caption source is named by every action.
-    let source = required_path(input, "source", "caption burn-in")?;
-    reject_traversal(&source, "source")?;
+    // The caption source is required by offline actions and optional for live actions.
+    let source = if matches!(
+        action.as_str(),
+        "report" | "preview" | "burn" | "inject" | "decode_cea"
+    ) {
+        let path = required_path(input, "source", "caption burn-in")?;
+        reject_traversal(&path, "source")?;
+        Some(path)
+    } else {
+        let path = path_field(input, "source")?;
+        if let Some(ref p) = path {
+            reject_traversal(p, "source")?;
+        }
+        path
+    };
     let _ = choice_field(input, "cea_channel", CEA_CHANNELS)?;
-    if matches!(action.as_str(), "preview" | "burn" | "inject" | "decode_cea") {
-        let output = required_path(input, "output", "caption burn-in")?;
-        reject_traversal(&output, "output")?;
-        if same_path(&source, &output) {
-            return Err("The source and the output are the same file".into());
+    let video = path_field(input, "video")?;
+    if let Some(ref video_path) = video {
+        reject_traversal(video_path, "video")?;
+    }
+    let output = if matches!(action.as_str(), "preview" | "burn" | "inject" | "decode_cea") {
+        let path = required_path(input, "output", "caption burn-in")?;
+        reject_traversal(&path, "output")?;
+        Some(path)
+    } else {
+        let path = path_field(input, "output")?;
+        if let Some(ref p) = path {
+            reject_traversal(p, "output")?;
+        }
+        path
+    };
+    let embedded_output = path_field(input, "embedded_output")?;
+    if let Some(ref p) = embedded_output {
+        reject_traversal(p, "embedded_output")?;
+    }
+    let burned_output = path_field(input, "burned_output")?;
+    if let Some(ref p) = burned_output {
+        reject_traversal(p, "burned_output")?;
+    }
+    let sidecar_dir = path_field(input, "sidecar_dir")?;
+    if let Some(ref p) = sidecar_dir {
+        reject_traversal(p, "sidecar_dir")?;
+    }
+    let sidecars = sidecar_formats_field(input, "sidecars")?;
+
+    let embed_subtitle = bool_field(input, "embed_subtitle")?.unwrap_or(false);
+    let _ = bool_field(input, "burn_in")?;
+
+    // Check every input/output and output/output path collision upfront before
+    // any file is created, overwritten or deleted.
+    let mut inputs: Vec<(&str, PathBuf)> = Vec::new();
+    if let Some(ref p) = source {
+        inputs.push(("source", p.clone()));
+    }
+    if let Some(ref p) = video {
+        inputs.push(("video", p.clone()));
+    }
+    if let (Some(ref s), Some(ref v)) = (&source, &video) {
+        if same_path(s, v) {
+            return Err("The source and the video are the same file".into());
         }
     }
-    if matches!(action.as_str(), "preview" | "burn") {
-        if let Some(video) = path_field(input, "video")? {
-            reject_traversal(&video, "video")?;
-            if same_path(&source, &video) {
-                return Err("The source and the video are the same file".into());
+    let mut outputs: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(ref p) = output {
+        outputs.push(("output".to_string(), p.clone()));
+    }
+    if let Some(ref p) = embedded_output {
+        outputs.push(("embedded_output".to_string(), p.clone()));
+    } else if action == "burn" && embed_subtitle {
+        if let Some(ref out_path) = output {
+            let ext = out_path
+                .extension()
+                .and_then(|value| value.to_str())
+                .map(|value| value.to_ascii_lowercase())
+                .unwrap_or_default();
+            if matches!(ext.as_str(), "mov" | "qt") {
+                outputs.push(("embedded_output".to_string(), default_embedded_mp4_path(out_path)));
             }
         }
     }
+    if let Some(ref p) = burned_output {
+        outputs.push(("burned_output".to_string(), p.clone()));
+    }
+    if !sidecars.is_empty() {
+        let anchor_path = output
+            .as_deref()
+            .or(embedded_output.as_deref())
+            .or(burned_output.as_deref());
+        if let Some(anchor) = anchor_path {
+            for (fmt, path) in resolve_sidecar_paths(anchor, sidecar_dir.as_deref(), &sidecars)? {
+                reject_traversal(&path, &format!("sidecar ({fmt})"))?;
+                outputs.push((format!("sidecar ({fmt})"), path));
+            }
+        }
+    }
+    check_path_collisions(&inputs, &outputs)?;
+
     if matches!(action.as_str(), "inject" | "decode_cea") {
         let format = choice_field(input, "format", FORMATS)?
             .ok_or_else(|| format!("The {action} action names the output format with format"))?;
@@ -568,35 +1057,72 @@ pub fn validate_request(input: &Value) -> R<String> {
                     .into(),
             );
         }
-        if let Some(video) = path_field(input, "video")? {
-            reject_traversal(&video, "video")?;
-        }
     }
     if action == "decode_cea" {
-        // SCC and MCC are CEA captures in container clothing; a plain SRT,
-        // WebVTT, ASS or TTML sidecar is not one.
-        let extension = source
-            .extension()
-            .and_then(|value| value.to_str())
-            .map(|value| value.to_ascii_lowercase())
-            .unwrap_or_default();
-        if SIDECAR_EXTENSIONS.contains(&extension.as_str())
-            && !CEA_SOURCE_EXTENSIONS.contains(&extension.as_str())
-        {
-            return Err(
-                "The decode_cea action decodes a CEA capture; the source is a plain sidecar"
-                    .into(),
-            );
+        if let Some(ref source_path) = source {
+            // SCC and MCC are CEA captures in container clothing; a plain SRT,
+            // WebVTT, ASS or TTML sidecar is not one.
+            let extension = source_path
+                .extension()
+                .and_then(|value| value.to_str())
+                .map(|value| value.to_ascii_lowercase())
+                .unwrap_or_default();
+            if SIDECAR_EXTENSIONS.contains(&extension.as_str())
+                && !CEA_SOURCE_EXTENSIONS.contains(&extension.as_str())
+            {
+                return Err(
+                    "The decode_cea action decodes a CEA capture; the source is a plain sidecar"
+                        .into(),
+                );
+            }
         }
+    }
+    if action == "live_ingest" {
+        if let Some(hex) = text_field(input, "packet_hex")? {
+            let _ = parse_hex_bytes(&hex, "packet_hex")?;
+        }
+        if let Some(hex) = text_field(input, "sei_hex")? {
+            let _ = parse_hex_bytes(&hex, "sei_hex")?;
+        }
+        if let Some(packets) = input.get("packets") {
+            if !packets.is_null() {
+                let list = packets
+                    .as_array()
+                    .ok_or("The packets field must be an array of caption packet objects")?;
+                for item in list {
+                    if !item.is_object() {
+                        return Err("Every entry in packets must be a JSON object".into());
+                    }
+                    let _ = uint_field(item, "timestamp_ms")?;
+                    let _ = uint_field(item, "service")?;
+                    if let Some(hex) = text_field(item, "packet_hex")? {
+                        let _ = parse_hex_bytes(&hex, "packet_hex")?;
+                    }
+                    if let Some(hex) = text_field(item, "sei_hex")? {
+                        let _ = parse_hex_bytes(&hex, "sei_hex")?;
+                    }
+                    let _ = text_field(item, "text")?;
+                    let _ = uint_field(item, "duration_ms")?;
+                }
+            }
+        }
+        let _ = text_field(input, "text")?;
     }
     // Every field the request carries is type-checked even when the action
     // will not read it, so a malformed persisted value fails here instead of
     // somewhere deeper.
     let _ = resolve_style(input)?;
-    for key in ["timestamp_ms", "frame"] {
+    for key in ["timestamp_ms", "frame", "bitrate_kbps", "duration_ms", "service"] {
         let _ = uint_field(input, key)?;
     }
-    for key in ["strip_metadata", "yolo", "overwrite", "background_box"] {
+    for key in [
+        "strip_metadata",
+        "yolo",
+        "overwrite",
+        "background_box",
+        "embed_subtitle",
+        "burn_in",
+    ] {
         let _ = bool_field(input, key)?;
     }
     Ok(action)
@@ -606,12 +1132,20 @@ pub fn validate_request(input: &Value) -> R<String> {
 pub fn validate_saved_defaults(values: &Map<String, Value>) -> R<()> {
     let synthetic = Value::Object(values.clone());
     let _ = resolve_style(&synthetic)?;
-    for key in ["timestamp_ms", "frame"] {
+    for key in ["timestamp_ms", "frame", "bitrate_kbps", "duration_ms", "service"] {
         let _ = uint_field(&synthetic, key)?;
     }
-    for key in ["strip_metadata", "yolo", "overwrite", "background_box"] {
+    for key in [
+        "strip_metadata",
+        "yolo",
+        "overwrite",
+        "background_box",
+        "embed_subtitle",
+        "burn_in",
+    ] {
         let _ = bool_field(&synthetic, key)?;
     }
+    let _ = sidecar_formats_field(&synthetic, "sidecars")?;
     if let Some(format) = text_field(&synthetic, "format")? {
         if !FORMATS.contains(&format.as_str()) {
             return Err(format!("Unknown caption format {format:?}"));
@@ -634,7 +1168,7 @@ pub fn validate_default_field(field: &str, value: Value) -> R<()> {
         | "box_padding_y" => {
             let _ = resolve_style(&synthetic)?;
         }
-        "timestamp_ms" | "frame" => {
+        "timestamp_ms" | "frame" | "bitrate_kbps" | "duration_ms" | "service" => {
             let _ = uint_field(&synthetic, field)?;
         }
         "fill_opacity" | "edge_opacity" | "background_opacity" => {
@@ -658,10 +1192,15 @@ pub fn validate_default_field(field: &str, value: Value) -> R<()> {
         "action" => {
             let _ = choice_field(&synthetic, field, ACTIONS)?;
         }
-        "source" | "output" | "video" => {
+        "sidecars" => {
+            let _ = sidecar_formats_field(&synthetic, field)?;
+        }
+        "source" | "output" | "video" | "embedded_output" | "burned_output" | "sidecar_dir"
+        | "packet_hex" | "sei_hex" | "text" => {
             let _ = text_field(&synthetic, field)?;
         }
-        "background_box" | "strip_metadata" | "yolo" | "overwrite" => {
+        "background_box" | "strip_metadata" | "yolo" | "overwrite" | "embed_subtitle"
+        | "burn_in" => {
             let _ = bool_field(&synthetic, field)?;
         }
         other => return Err(format!("Unknown caption burn-in field {other:?}")),
@@ -971,6 +1510,49 @@ impl Canvas {
             height,
             rgb,
         })
+    }
+
+    /// A picture from a live BGRA capture buffer (`[B, G, R, A]` per pixel).
+    pub fn from_bgra(width: u32, height: u32, bgra: &[u8]) -> R<Canvas> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "Live capture picture geometry overflows".to_string())?;
+        if bgra.len() != expected {
+            return Err(format!(
+                "Live capture picture holds {} bytes, expected {expected} for {width}x{height}",
+                bgra.len()
+            ));
+        }
+        let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+        for pixel in bgra.chunks_exact(4) {
+            rgb.push(pixel[2]);
+            rgb.push(pixel[1]);
+            rgb.push(pixel[0]);
+        }
+        Ok(Canvas { width, height, rgb })
+    }
+
+    /// Write this RGB picture back into a live BGRA capture buffer, preserving alpha.
+    pub fn write_bgra(&self, bgra: &mut [u8]) -> R<()> {
+        let expected = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "Live capture picture geometry overflows".to_string())?;
+        if bgra.len() != expected {
+            return Err(format!(
+                "Live capture destination holds {} bytes, expected {expected} for {}x{}",
+                bgra.len(),
+                self.width,
+                self.height
+            ));
+        }
+        for (rgb, dst) in self.rgb.chunks_exact(3).zip(bgra.chunks_exact_mut(4)) {
+            dst[0] = rgb[2];
+            dst[1] = rgb[1];
+            dst[2] = rgb[0];
+        }
+        Ok(())
     }
 
     fn blend(&mut self, x: usize, y: usize, color: Rgb, opacity: f32) {
@@ -1413,7 +1995,7 @@ fn presentation_timestamps_ms(path: &Path) -> R<Vec<u64>> {
         .collect())
 }
 
-/// Burn the caption into every picture of a video and write the movie.
+/// Burn the caption into every picture of a video and write a lossless MOV.
 ///
 /// The movie writer is the product's own picture renderer, registered by the
 /// command line front end; it hands over the pictures in display order, and
@@ -1455,6 +2037,915 @@ fn burn_movie(
             &[],
         ))
     })
+}
+
+/// Burn captions into every decoded frame of a recording, encode to H.264 MP4
+/// using the product's in-house encoder, carry supported source audio tracks
+/// through unchanged, and optionally embed the MP4 `sbtl`/`tx3g` timed-text
+/// subtitle track into the exact same container.
+fn burn_mp4(
+    track: &LoadedTrack,
+    video_path: &Path,
+    staged_output: &Path,
+    style: &Style,
+    embed_subtitle: bool,
+    bitrate_kbps: Option<u32>,
+    yolo: bool,
+) -> R<InjectReport> {
+    if same_path(video_path, staged_output) {
+        return Err("The video and the output are the same file".into());
+    }
+    use crate::legacy_footage::hevc::dec::HvccStreamDecoder;
+    use crate::media_pipeline::color;
+    use crate::media_pipeline::h264::{BaselineH264Decoder, H264EncoderConfig, RealH264Encoder};
+    use crate::media_pipeline::mp4;
+
+    let tracks = mp4::read_tracks(video_path)?;
+    let video_track = tracks
+        .iter()
+        .find(|candidate| candidate.is_video())
+        .ok_or("The video carries no picture track")?;
+    let width = video_track.width.max(1);
+    let height = video_track.height.max(1);
+    if width % 2 != 0 || height % 2 != 0 {
+        return Err(format!(
+            "H.264 burned MP4 output requires even picture dimensions, got {width}x{height}"
+        ));
+    }
+    let rate = modal_sample_duration(video_track)
+        .map(|duration| (video_track.timescale.max(1), duration.max(1)))
+        .unwrap_or((30, 1));
+    let fps = (f64::from(rate.0) / f64::from(rate.1)).round().max(1.0) as u32;
+    let total_frames = video_track.sizes.len();
+    if total_frames == 0 {
+        return Err("The video carries no frames".into());
+    }
+    let target_bitrate = bitrate_kbps.unwrap_or_else(|| {
+        let total_bytes: u64 = video_track.sizes.iter().map(|&s| u64::from(s)).sum();
+        let secs = (total_frames as f64 / f64::from(fps)).max(0.1);
+        (((total_bytes as f64 * 8.0) / secs / 1000.0).round() as u32).max(1_000)
+    });
+
+    let mut avc = None;
+    let mut hevc = None;
+    match video_track.codec.as_str() {
+        "avc1" | "avc3" => avc = Some(BaselineH264Decoder::from_avcc(&video_track.avcc_record)?),
+        "hvc1" | "hev1" => hevc = Some(HvccStreamDecoder::from_hvcc(&video_track.avcc_record)?),
+        "png " | "jpeg" | "mjpg" => {}
+        other => {
+            return Err(format!(
+                "The video codec {other} cannot be decoded for burned MP4 output"
+            ));
+        }
+    }
+
+    let bt709 = video_track
+        .color_description
+        .is_some_and(|(_, _, matrix, _)| matrix == 1);
+    let timescale = f64::from(video_track.timescale.max(1));
+    let mut tick = 0f64;
+    let mut order: Vec<(f64, usize)> = video_track
+        .sample_durations
+        .iter()
+        .enumerate()
+        .map(|(index, &duration)| {
+            let pts =
+                tick + f64::from(video_track.composition_offsets.get(index).copied().unwrap_or(0));
+            tick += f64::from(duration);
+            (pts, index)
+        })
+        .collect();
+    order.sort_by(|left, right| left.0.partial_cmp(&right.0).unwrap_or(Ordering::Equal));
+
+    let topology = crate::media_pipeline::active_topology(yolo);
+    let enc_cfg = H264EncoderConfig::new(width as usize, height as usize, fps, target_bitrate.max(64));
+    let mut encoder = RealH264Encoder::with_config(enc_cfg);
+
+    let tags = crate::media_pipeline::MediaTags::default();
+    let mut writer = mp4::Mp4Writer::create_exclusive(staged_output, width, height, fps, &tags, &[])?;
+    let _ = writer.set_picture_rate(rate.0, rate.1);
+    writer.set_video_config(encoder.avcc_record());
+    if let Some((primaries, transfer, matrix, full_range)) = video_track.color_description {
+        let _ = writer.set_color_info(primaries, transfer, matrix, full_range.unwrap_or(true));
+    }
+
+    let mut report = InjectReport::default();
+    copy_audio_tracks_to_mp4(&tracks, video_path, &mut writer, yolo, &mut report)?;
+    if embed_subtitle {
+        write_subtitle_track_to_mp4(track, width, height, &mut writer, &mut report)?;
+    }
+
+    let mut input_file = std::fs::File::open(video_path)
+        .map_err(|error| format!("Cannot read video {}: {error}", video_path.display()))?;
+    let mut next = 0usize;
+    let mut pending: BTreeMap<usize, Canvas> = BTreeMap::new();
+    let mut ready: std::collections::VecDeque<Canvas> = std::collections::VecDeque::new();
+    let gop = usize::try_from(fps.max(1)).unwrap_or(30);
+
+    for (display_idx, (pts_ticks, target)) in order.into_iter().enumerate() {
+        let timestamp_ms = (pts_ticks * 1000.0 / timescale).round().max(0.0) as u64;
+        let mut canvas = if let Some(decoder) = &mut avc {
+            while next <= target {
+                let sample = mp4::read_sample(&mut input_file, video_track, next)?;
+                let decoded = decoder.decode_avcc_sample(&sample)?;
+                let rgb = if bt709 {
+                    color::yuv420p_bt709_to_rgb24(
+                        &decoded.y,
+                        &decoded.u,
+                        &decoded.v,
+                        decoded.width,
+                        decoded.height,
+                    )?
+                } else {
+                    color::yuv420p_to_rgb24(
+                        &decoded.y,
+                        &decoded.u,
+                        &decoded.v,
+                        decoded.width,
+                        decoded.height,
+                    )?
+                };
+                let _lease =
+                    reserve_budget(rgb.len() as u64 * 2, "caption burn-in decode frame", yolo)?;
+                pending.insert(
+                    next,
+                    Canvas {
+                        width: u32::try_from(decoded.width)
+                            .map_err(|_| "Picture width overflow".to_string())?,
+                        height: u32::try_from(decoded.height)
+                            .map_err(|_| "Picture height overflow".to_string())?,
+                        rgb,
+                    },
+                );
+                next += 1;
+            }
+            pending
+                .remove(&target)
+                .ok_or("Missing AVC presentation picture")?
+        } else if let Some(decoder) = &mut hevc {
+            while ready.is_empty() && next < total_frames {
+                let sample = mp4::read_sample(&mut input_file, video_track, next)?;
+                for pic in decoder.push_signal(&sample)? {
+                    let shift = pic.depth.saturating_sub(8);
+                    let y8: Vec<u8> = pic.y.iter().map(|&v| (v >> shift).min(255) as u8).collect();
+                    let u8p: Vec<u8> = pic.u.iter().map(|&v| (v >> shift).min(255) as u8).collect();
+                    let v8p: Vec<u8> = pic.v.iter().map(|&v| (v >> shift).min(255) as u8).collect();
+                    let rgb = if bt709 {
+                        color::yuv420p_bt709_to_rgb24(&y8, &u8p, &v8p, pic.width, pic.height)?
+                    } else {
+                        color::yuv420p_to_rgb24(&y8, &u8p, &v8p, pic.width, pic.height)?
+                    };
+                    ready.push_back(Canvas {
+                        width: u32::try_from(pic.width)
+                            .map_err(|_| "Picture width overflow".to_string())?,
+                        height: u32::try_from(pic.height)
+                            .map_err(|_| "Picture height overflow".to_string())?,
+                        rgb,
+                    });
+                }
+                next += 1;
+            }
+            if ready.is_empty() {
+                for pic in decoder.flush_signal() {
+                    let shift = pic.depth.saturating_sub(8);
+                    let y8: Vec<u8> = pic.y.iter().map(|&v| (v >> shift).min(255) as u8).collect();
+                    let u8p: Vec<u8> = pic.u.iter().map(|&v| (v >> shift).min(255) as u8).collect();
+                    let v8p: Vec<u8> = pic.v.iter().map(|&v| (v >> shift).min(255) as u8).collect();
+                    let rgb = if bt709 {
+                        color::yuv420p_bt709_to_rgb24(&y8, &u8p, &v8p, pic.width, pic.height)?
+                    } else {
+                        color::yuv420p_to_rgb24(&y8, &u8p, &v8p, pic.width, pic.height)?
+                    };
+                    ready.push_back(Canvas {
+                        width: u32::try_from(pic.width)
+                            .map_err(|_| "Picture width overflow".to_string())?,
+                        height: u32::try_from(pic.height)
+                            .map_err(|_| "Picture height overflow".to_string())?,
+                        rgb,
+                    });
+                }
+            }
+            ready.pop_front().ok_or("Missing HEVC presentation picture")?
+        } else {
+            let sample = mp4::read_sample(&mut input_file, video_track, target)?;
+            let frame = crate::color_scopes::decode_still_picture(video_path, &sample, false)?.0;
+            Canvas::from_video_frame(&frame)?
+        };
+
+        let _lease = reserve_budget(canvas.rgb.len() as u64 * 4, "caption burn-in frame", yolo)?;
+        let visible = track.visible_at(timestamp_ms);
+        let _ = render_cues(&mut canvas, style, &visible)?;
+        let (y, u, v) = if bt709 {
+            color::rgb24_to_yuv420p_bt709(&canvas.rgb, canvas.width as usize, canvas.height as usize)?
+        } else {
+            color::rgb24_to_yuv420p(&canvas.rgb, canvas.width as usize, canvas.height as usize)?
+        };
+        let is_key = display_idx == 0 || display_idx % gop == 0;
+        let pts_us = timestamp_ms.saturating_mul(1_000);
+        let (encoded, _) = encoder.try_encode_yuv420p(&topology, &y, &u, &v, pts_us, is_key)?;
+        writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
+        report.video_samples += 1;
+    }
+
+    writer.finish()?;
+    report.picture_rate = Some(rate);
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Live incoming capture packet burn-in
+// ---------------------------------------------------------------------------
+
+/// Runtime configuration for a live capture caption burn-in session.
+#[derive(Clone, Debug)]
+pub struct LiveCaptionConfig {
+    pub style: Style,
+    pub cea_channel: String,
+    pub burn_in: bool,
+    pub embed_subtitle: bool,
+    pub sidecars: Vec<String>,
+    pub sidecar_dir: Option<PathBuf>,
+    pub output: Option<PathBuf>,
+    pub embedded_output: Option<PathBuf>,
+    pub strip_metadata: bool,
+    pub overwrite: bool,
+    pub yolo: bool,
+}
+
+impl Default for LiveCaptionConfig {
+    fn default() -> Self {
+        Self {
+            style: Style::default(),
+            cea_channel: "cc1".to_string(),
+            burn_in: true,
+            embed_subtitle: false,
+            sidecars: Vec::new(),
+            sidecar_dir: None,
+            output: None,
+            embedded_output: None,
+            strip_metadata: true,
+            overwrite: false,
+            yolo: false,
+        }
+    }
+}
+
+/// Stateful live caption decoder and capture-packet burner.
+///
+/// Connects incoming live capture video frames/packets (`StudioSession`,
+/// `PacketSink`, `recorder`) and live incoming CEA-608/708 / SEI caption
+/// packets (`NetworkStreamFrameSource`, RPC/CLI `live_ingest`) into one
+/// live burn-in, embedded-subtitle, and sidecar pipeline.
+pub struct LiveCaptionSession {
+    pub config: LiveCaptionConfig,
+    source_path: Option<PathBuf>,
+    source_kind: TrackKind,
+    preloaded_cues: Vec<LoadedCue>,
+    completed_cues: Vec<LoadedCue>,
+    cea608: [captions_engine::Cea608; 4],
+    cea708: BTreeMap<u8, (captions_engine::Cea708, u64)>,
+    dtvcc_buf: Vec<u8>,
+    dtvcc_expected: usize,
+    dtvcc_pts_ms: u64,
+    last_pts_ms: u64,
+    packets_ingested: u64,
+    frames_processed: u64,
+    frames_burned: u64,
+    glyphs_burned: u64,
+}
+
+impl LiveCaptionSession {
+    /// Start a live caption session, optionally preloading cues from a sidecar
+    /// or CEA capture dump.
+    pub fn new(config: LiveCaptionConfig, source: Option<&Path>) -> R<Self> {
+        let (source_kind, preloaded_cues) = if let Some(path) = source {
+            let track = load_track(path, &config.cea_channel)?;
+            (track.kind, track.cues)
+        } else {
+            let kind = if config.cea_channel == "708" {
+                TrackKind::Cea708
+            } else {
+                TrackKind::Cea608
+            };
+            (kind, Vec::new())
+        };
+        Ok(Self {
+            config,
+            source_path: source.map(Path::to_path_buf),
+            source_kind,
+            preloaded_cues,
+            completed_cues: Vec::new(),
+            cea608: [
+                captions_engine::Cea608::new(1),
+                captions_engine::Cea608::new(2),
+                captions_engine::Cea608::new(1),
+                captions_engine::Cea608::new(2),
+            ],
+            cea708: BTreeMap::new(),
+            dtvcc_buf: Vec::new(),
+            dtvcc_expected: 0,
+            dtvcc_pts_ms: 0,
+            last_pts_ms: 0,
+            packets_ingested: 0,
+            frames_processed: 0,
+            frames_burned: 0,
+            glyphs_burned: 0,
+        })
+    }
+
+    fn selected_cea608_index(&self) -> Option<usize> {
+        match self.config.cea_channel.as_str() {
+            "cc1" => Some(0),
+            "cc2" => Some(1),
+            "cc3" => Some(2),
+            "cc4" => Some(3),
+            _ => None,
+        }
+    }
+
+    /// Feed one live incoming CEA-608 byte payload (`channel` in `1..=4`,
+    /// where 1/2 are Field 1 CC1/CC2 and 3/4 are Field 2 CC3/CC4).
+    pub fn ingest_cea608_packet(
+        &mut self,
+        channel: u8,
+        payload: &[u8],
+        pts_ms: u64,
+    ) -> Vec<LoadedCue> {
+        self.last_pts_ms = self.last_pts_ms.max(pts_ms);
+        self.packets_ingested += 1;
+        let idx = usize::from(channel.saturating_sub(1)).min(3);
+        let mut pairs = Vec::with_capacity(payload.len() / 2);
+        let mut i = 0usize;
+        while i + 1 < payload.len() {
+            pairs.push((payload[i], payload[i + 1]));
+            i += 2;
+        }
+        let emitted = self.cea608[idx].feed(&pairs, pts_ms);
+        let record_channel = self.selected_cea608_index() == Some(idx);
+        let mut out = Vec::new();
+        for cue in emitted {
+            let loaded = LoadedCue {
+                start_ms: cue.start_ms,
+                end_ms: cue.end_ms,
+                text: cue.rows.join("\n"),
+            };
+            if record_channel {
+                self.completed_cues.push(loaded.clone());
+                out.push(loaded);
+            }
+        }
+        out
+    }
+
+    /// Feed one live incoming CEA-708 service-block packet payload.
+    pub fn ingest_cea708_packet(
+        &mut self,
+        service: u8,
+        payload: &[u8],
+        pts_ms: u64,
+    ) -> Vec<LoadedCue> {
+        self.last_pts_ms = self.last_pts_ms.max(pts_ms);
+        self.packets_ingested += 1;
+        let entry = self
+            .cea708
+            .entry(service)
+            .or_insert_with(|| (captions_engine::Cea708::new(), pts_ms));
+        entry.1 = entry.1.max(pts_ms);
+        let emitted = entry.0.feed(payload, pts_ms, service);
+        let record_708 = self.config.cea_channel == "708";
+        let mut out = Vec::new();
+        for cue in emitted {
+            let loaded = LoadedCue {
+                start_ms: cue.start_ms,
+                end_ms: cue.end_ms,
+                text: cue.text,
+            };
+            if record_708 {
+                self.completed_cues.push(loaded.clone());
+                out.push(loaded);
+            }
+        }
+        out
+    }
+
+    fn flush_dtvcc(&mut self, out: &mut Vec<LoadedCue>) {
+        if self.dtvcc_expected == 0 || self.dtvcc_buf.len() < self.dtvcc_expected {
+            return;
+        }
+        self.dtvcc_buf.truncate(self.dtvcc_expected);
+        let buf = std::mem::take(&mut self.dtvcc_buf);
+        self.dtvcc_expected = 0;
+        let pts_ms = self.dtvcc_pts_ms;
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let start = pos;
+            let header = buf[pos];
+            pos += 1;
+            let mut service = (header >> 5) & 0x07;
+            let block_len = usize::from(header & 0x1F);
+            if service == 0 {
+                break;
+            }
+            if service == 7 {
+                let Some(&ext) = buf.get(pos) else {
+                    break;
+                };
+                service = ext & 0x3F;
+                pos += 1;
+                if service < 7 {
+                    break;
+                }
+            }
+            let Some(end) = pos.checked_add(block_len).filter(|&end| end <= buf.len()) else {
+                break;
+            };
+            if block_len > 0 {
+                out.extend(self.ingest_cea708_packet(service, &buf[start..end], pts_ms));
+            }
+            pos = end;
+        }
+    }
+
+    /// Feed live ATSC A/53 GA94 / CTA-708 `cc_data()` 3-byte triplets extracted
+    /// from incoming H.264/HEVC/MPEG-2 capture packets.
+    pub fn ingest_sei_triplets(&mut self, triplets: &[[u8; 3]], pts_ms: u64) -> Vec<LoadedCue> {
+        let mut f1 = Vec::new();
+        let mut f2 = Vec::new();
+        let mut out = Vec::new();
+        for &[hdr, d1, d2] in triplets {
+            if (hdr & 0x04) == 0 {
+                continue;
+            }
+            match hdr & 0x03 {
+                0 => {
+                    f1.push(d1);
+                    f1.push(d2);
+                }
+                1 => {
+                    f2.push(d1);
+                    f2.push(d2);
+                }
+                3 => {
+                    let size_code = usize::from(d1 & 0x3F);
+                    self.dtvcc_expected = if size_code == 0 { 127 } else { size_code * 2 - 1 };
+                    self.dtvcc_buf.clear();
+                    self.dtvcc_buf.push(d2);
+                    self.dtvcc_pts_ms = pts_ms;
+                    if self.dtvcc_buf.len() >= self.dtvcc_expected {
+                        self.flush_dtvcc(&mut out);
+                    }
+                }
+                2 => {
+                    if self.dtvcc_expected > 0 && self.dtvcc_buf.len() < self.dtvcc_expected {
+                        self.dtvcc_buf.push(d1);
+                        if self.dtvcc_buf.len() < self.dtvcc_expected {
+                            self.dtvcc_buf.push(d2);
+                        }
+                        if self.dtvcc_buf.len() >= self.dtvcc_expected {
+                            self.flush_dtvcc(&mut out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !f1.is_empty() {
+            out.extend(self.ingest_cea608_packet(1, &f1, pts_ms));
+            out.extend(self.ingest_cea608_packet(2, &f1, pts_ms));
+        }
+        if !f2.is_empty() {
+            out.extend(self.ingest_cea608_packet(3, &f2, pts_ms));
+            out.extend(self.ingest_cea608_packet(4, &f2, pts_ms));
+        }
+        out
+    }
+
+    /// Feed an explicit timed live caption cue.
+    pub fn ingest_live_cue(&mut self, start_ms: u64, end_ms: u64, text: String) {
+        self.last_pts_ms = self.last_pts_ms.max(end_ms.max(start_ms));
+        self.packets_ingested += 1;
+        let end = end_ms.max(start_ms.saturating_add(1));
+        self.completed_cues.push(LoadedCue {
+            start_ms,
+            end_ms: end,
+            text,
+        });
+    }
+
+    /// All captions currently on screen at `pts_ms` — combining preloaded cues,
+    /// completed live cues, and live in-flight CEA-608/708 screen state so
+    /// captions appear on the very first live frame after arrival.
+    pub fn visible_at(&self, pts_ms: u64) -> Vec<LoadedCue> {
+        let mut visible: Vec<LoadedCue> = self
+            .preloaded_cues
+            .iter()
+            .chain(self.completed_cues.iter())
+            .filter(|cue| cue.start_ms <= pts_ms && pts_ms < cue.end_ms)
+            .cloned()
+            .collect();
+        if let Some(idx) = self.selected_cea608_index() {
+            if let Some(live) = self.cea608[idx].current_visible(pts_ms) {
+                if live.start_ms <= pts_ms {
+                    let text = live.rows.join("\n");
+                    if !visible.iter().any(|c| c.text == text && c.start_ms == live.start_ms) {
+                        visible.push(LoadedCue {
+                            start_ms: live.start_ms,
+                            end_ms: live.end_ms,
+                            text,
+                        });
+                    }
+                }
+            }
+        } else if self.config.cea_channel == "708" {
+            for (&service, (decoder, _)) in &self.cea708 {
+                if let Some(live) = decoder.current_visible(pts_ms, service) {
+                    if live.start_ms <= pts_ms
+                        && !visible
+                            .iter()
+                            .any(|c| c.text == live.text && c.start_ms == live.start_ms)
+                    {
+                        visible.push(LoadedCue {
+                            start_ms: live.start_ms,
+                            end_ms: live.end_ms,
+                            text: live.text,
+                        });
+                    }
+                }
+            }
+        }
+        visible.sort_by(|left, right| {
+            left.start_ms
+                .cmp(&right.start_ms)
+                .then(left.end_ms.cmp(&right.end_ms))
+        });
+        visible
+    }
+
+    /// Burn active live captions directly onto a live BGRA frame buffer.
+    pub fn burn_into_bgra(
+        &mut self,
+        width: u32,
+        height: u32,
+        bgra: &mut [u8],
+        pts_ms: u64,
+    ) -> R<RenderReport> {
+        self.last_pts_ms = self.last_pts_ms.max(pts_ms);
+        self.frames_processed += 1;
+        if !self.config.burn_in {
+            return Ok(RenderReport::default());
+        }
+        let visible = self.visible_at(pts_ms);
+        if visible.is_empty() {
+            return Ok(RenderReport::default());
+        }
+        let mut canvas = Canvas::from_bgra(width, height, bgra)?;
+        let _lease = reserve_budget(
+            canvas.rgb.len() as u64 * 4,
+            "live caption burn-in frame",
+            self.config.yolo,
+        )?;
+        let refs: Vec<&LoadedCue> = visible.iter().collect();
+        let report = render_cues(&mut canvas, &self.config.style, &refs)?;
+        canvas.write_bgra(bgra)?;
+        if report.glyphs > 0 || !report.blocks.is_empty() {
+            self.frames_burned += 1;
+            self.glyphs_burned += report.glyphs as u64;
+        }
+        Ok(report)
+    }
+
+    /// Burn active live captions directly into an incoming live capture `Packet`.
+    pub fn burn_into_capture_packet(
+        &mut self,
+        packet: &mut CapturePacket,
+        width: u32,
+        height: u32,
+    ) -> R<RenderReport> {
+        match packet.kind {
+            CapturePacketKind::KeyFrame | CapturePacketKind::DeltaFrame => {
+                let expected = (width as usize) * (height as usize) * 4;
+                if packet.bytes.len() != expected {
+                    return Ok(RenderReport::default());
+                }
+                self.burn_into_bgra(width, height, &mut packet.bytes, packet.pts_ms)
+            }
+            CapturePacketKind::Config | CapturePacketKind::Audio => Ok(RenderReport::default()),
+        }
+    }
+
+    /// Snapshot all cues (completed + currently visible live captions) as a
+    /// sorted `LoadedTrack` without mutating decoder state.
+    pub fn snapshot_track(&self, at_ms: u64) -> LoadedTrack {
+        let mut cues = self.preloaded_cues.clone();
+        cues.extend(self.completed_cues.iter().cloned());
+        let end_ts = at_ms.max(self.last_pts_ms).saturating_add(1);
+        if let Some(idx) = self.selected_cea608_index() {
+            if let Some(live) = self.cea608[idx].current_visible(end_ts) {
+                let text = live.rows.join("\n");
+                if !cues.iter().any(|c| c.start_ms == live.start_ms && c.text == text) {
+                    cues.push(LoadedCue {
+                        start_ms: live.start_ms,
+                        end_ms: live.end_ms,
+                        text,
+                    });
+                }
+            }
+        } else if self.config.cea_channel == "708" {
+            for (&service, (decoder, last)) in &self.cea708 {
+                if let Some(live) = decoder.current_visible(end_ts.max(*last + 1), service) {
+                    if !cues
+                        .iter()
+                        .any(|c| c.start_ms == live.start_ms && c.text == live.text)
+                    {
+                        cues.push(LoadedCue {
+                            start_ms: live.start_ms,
+                            end_ms: live.end_ms,
+                            text: live.text,
+                        });
+                    }
+                }
+            }
+        }
+        cues.sort_by(|left, right| {
+            left.start_ms
+                .cmp(&right.start_ms)
+                .then(left.end_ms.cmp(&right.end_ms))
+        });
+        LoadedTrack {
+            kind: self.source_kind,
+            cues,
+        }
+    }
+
+    /// Flush all stateful CEA-608/708 decoders at `at_ms` and return the
+    /// complete `LoadedTrack`.
+    pub fn flush(&mut self, at_ms: u64) -> LoadedTrack {
+        let end_ts = at_ms.max(self.last_pts_ms).saturating_add(1);
+        if let Some(idx) = self.selected_cea608_index() {
+            for cue in self.cea608[idx].flush(end_ts) {
+                let text = cue.rows.join("\n");
+                if !self
+                    .completed_cues
+                    .iter()
+                    .any(|c| c.start_ms == cue.start_ms && c.text == text)
+                {
+                    self.completed_cues.push(LoadedCue {
+                        start_ms: cue.start_ms,
+                        end_ms: cue.end_ms,
+                        text,
+                    });
+                }
+            }
+        } else if self.config.cea_channel == "708" {
+            let mut flushed = Vec::new();
+            for (&service, (decoder, last)) in &mut self.cea708 {
+                for cue in decoder.flush(end_ts.max(*last + 1), service) {
+                    flushed.push(LoadedCue {
+                        start_ms: cue.start_ms,
+                        end_ms: cue.end_ms,
+                        text: cue.text,
+                    });
+                }
+            }
+            for cue in flushed {
+                if !self
+                    .completed_cues
+                    .iter()
+                    .any(|c| c.start_ms == cue.start_ms && c.text == cue.text)
+                {
+                    self.completed_cues.push(cue);
+                }
+            }
+        }
+        self.snapshot_track(end_ts)
+    }
+
+    /// Report current live session status as JSON.
+    pub fn status_json(&self, timestamp_ms: Option<u64>) -> Value {
+        let ts = timestamp_ms.unwrap_or(self.last_pts_ms);
+        let visible = self.visible_at(ts);
+        let track = self.snapshot_track(ts);
+        json!({
+            "active": true,
+            "cea_channel": self.config.cea_channel,
+            "source_kind": self.source_kind.word(),
+            "source": self.source_path.as_ref().map(|p| p.display().to_string()),
+            "burn_in": self.config.burn_in,
+            "embed_subtitle": self.config.embed_subtitle,
+            "sidecars": self.config.sidecars,
+            "sidecar_dir": self.config.sidecar_dir.as_ref().map(|p| p.display().to_string()),
+            "output": self.config.output.as_ref().map(|p| p.display().to_string()),
+            "embedded_output": self.config.embedded_output.as_ref().map(|p| p.display().to_string()),
+            "packets_ingested": self.packets_ingested,
+            "frames_processed": self.frames_processed,
+            "frames_burned": self.frames_burned,
+            "glyphs_burned": self.glyphs_burned,
+            "last_pts_ms": self.last_pts_ms,
+            "cue_count": track.cues.len(),
+            "visible": visible.iter().map(cue_json).collect::<Vec<_>>(),
+            "style": self.config.style.to_json(),
+            "budget": if budget_unbounded(self.config.yolo) { "unbounded" } else { "charged" },
+        })
+    }
+}
+
+/// A `PacketSink` adapter that burns live captions into incoming BGRA capture
+/// packets before forwarding them to any downstream recording, streaming, or
+/// test sink, and optionally flushes companion sidecars on `finish()`.
+pub struct CaptionBurnInPacketSink {
+    inner: Box<dyn PacketSink>,
+    session: Arc<Mutex<LiveCaptionSession>>,
+    width: u32,
+    height: u32,
+}
+
+impl CaptionBurnInPacketSink {
+    pub fn new(
+        inner: Box<dyn PacketSink>,
+        session: Arc<Mutex<LiveCaptionSession>>,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        Self {
+            inner,
+            session,
+            width,
+            height,
+        }
+    }
+}
+
+impl PacketSink for CaptionBurnInPacketSink {
+    fn write_packet(&mut self, packet: &CapturePacket) -> R<()> {
+        match packet.kind {
+            CapturePacketKind::KeyFrame | CapturePacketKind::DeltaFrame => {
+                let mut burned = packet.clone();
+                {
+                    let mut guard = self
+                        .session
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner());
+                    guard.burn_into_capture_packet(&mut burned, self.width, self.height)?;
+                }
+                self.inner.write_packet(&burned)
+            }
+            CapturePacketKind::Config | CapturePacketKind::Audio => {
+                self.inner.write_packet(packet)
+            }
+        }
+    }
+
+    fn finish(&mut self) -> R<()> {
+        self.inner.finish()?;
+        let (track, config, source_path) = {
+            let mut guard = self
+                .session
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let last_pts = guard.last_pts_ms;
+        let track = guard.flush(last_pts);
+            (track, guard.config.clone(), guard.source_path.clone())
+        };
+        if !track.cues.is_empty() && !config.sidecars.is_empty() {
+            if let Some(anchor) = config.output.as_deref().or(config.embedded_output.as_deref()) {
+                let sidecar_paths =
+                    resolve_sidecar_paths(anchor, config.sidecar_dir.as_deref(), &config.sidecars)?;
+                for (fmt, path) in sidecar_paths {
+                    write_sidecar(
+                        &track,
+                        source_path.as_deref().unwrap_or(Path::new("")),
+                        &path,
+                        &fmt,
+                        config.strip_metadata,
+                        config.overwrite,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn request_keyframe(&mut self) {
+        self.inner.request_keyframe();
+    }
+
+    fn set_paused_offset_ms(&mut self, offset_ms: u64) {
+        self.inner.set_paused_offset_ms(offset_ms);
+    }
+
+    fn discard_dropped_packet(&mut self, kind: CapturePacketKind) {
+        self.inner.discard_dropped_packet(kind);
+    }
+}
+
+static ACTIVE_LIVE_SESSION: OnceLock<Mutex<Option<Arc<Mutex<LiveCaptionSession>>>>> =
+    OnceLock::new();
+
+fn live_session_slot() -> &'static Mutex<Option<Arc<Mutex<LiveCaptionSession>>>> {
+    ACTIVE_LIVE_SESSION.get_or_init(|| Mutex::new(None))
+}
+
+/// Register (or replace) the active live caption burn-in session used by
+/// `StudioSession`, `NetworkStreamFrameSource`, and `recorder`.
+pub fn set_active_live_session(session: Option<Arc<Mutex<LiveCaptionSession>>>) {
+    let mut slot = live_session_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    *slot = session;
+}
+
+/// Clone the currently registered live caption burn-in session, if any.
+pub fn active_live_session() -> Option<Arc<Mutex<LiveCaptionSession>>> {
+    live_session_slot()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+/// Burn captions from the active live session directly into a live `StudioSession`
+/// composited frame before packetization and sink fanout.
+pub fn burn_active_live_frame(frame: &mut CaptureFrame, pts_ms: u64) -> R<()> {
+    let Some(session) = active_live_session() else {
+        return Ok(());
+    };
+    let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+    let _ = guard.burn_into_bgra(frame.width, frame.height, &mut frame.bgra, pts_ms)?;
+    Ok(())
+}
+
+/// Feed live ATSC A/53 / CTA-708 SEI caption triplets extracted from incoming
+/// capture stream packets into the active live caption session.
+pub fn ingest_active_live_sei_triplets(triplets: &[[u8; 3]], pts_ms: u64) {
+    if triplets.is_empty() {
+        return;
+    }
+    let Some(session) = active_live_session() else {
+        return;
+    };
+    let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+    let _ = guard.ingest_sei_triplets(triplets, pts_ms);
+}
+
+/// Flush the active live caption session when a live recording completes,
+/// writing requested companion sidecars and, when configured, embedding the
+/// decoded timed-text subtitle track into the finished MP4 recording via safe
+/// staged publication.
+pub fn finalize_active_live_recording(recorded_path: &Path) -> R<()> {
+    let Some(session) = active_live_session() else {
+        return Ok(());
+    };
+    let (track, config, source_path) = {
+        let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+        let last_pts = guard.last_pts_ms;
+        let track = guard.flush(last_pts);
+        (track, guard.config.clone(), guard.source_path.clone())
+    };
+    if track.cues.is_empty() {
+        return Ok(());
+    }
+    if !config.sidecars.is_empty() {
+        let sidecar_paths = resolve_sidecar_paths(
+            recorded_path,
+            config.sidecar_dir.as_deref(),
+            &config.sidecars,
+        )?;
+        for (fmt, path) in sidecar_paths {
+            write_sidecar(
+                &track,
+                source_path.as_deref().unwrap_or(Path::new("")),
+                &path,
+                &fmt,
+                config.strip_metadata,
+                config.overwrite,
+            )?;
+        }
+    }
+    if config.embed_subtitle {
+        let ext = recorded_path
+            .extension()
+            .and_then(|v| v.to_str())
+            .map(|v| v.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext == "mp4" && recorded_path.is_file() {
+            let target = config
+                .embedded_output
+                .clone()
+                .unwrap_or_else(|| recorded_path.to_path_buf());
+            let staged = unique_staged_path(&target, "live-mp4")?;
+            let mux = inject_mp4(&track, Some(recorded_path), &staged, &config.style, config.yolo);
+            match mux {
+                Ok(_) => {
+                    let allow_overwrite = config.overwrite || same_path(&target, recorded_path);
+                    publish_staged_file(&staged, &target, "live caption mp4", allow_overwrite)?;
+                }
+                Err(error) => {
+                    let _ = std::fs::remove_file(&staged);
+                    return Err(error);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1512,18 +3003,84 @@ fn reserve_budget(bytes: u64, what: &str, yolo: bool) -> R<BudgetLease> {
 // Output safety
 // ---------------------------------------------------------------------------
 
-/// True when two paths name the same file.
-fn same_path(left: &Path, right: &Path) -> bool {
-    let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if canonical(left) == canonical(right) {
-        return true;
-    }
-    let parent_of = |path: &Path| {
-        path.parent()
-            .map(|parent| canonical(parent).join(path.file_name().unwrap_or_default()))
-            .unwrap_or_else(|| canonical(path))
+/// Normalize a path to a canonicalized absolute form, resolving symlinks on the
+/// deepest existing ancestor and collapsing `.` components even when the final
+/// path does not yet exist on disk.
+fn normalize_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
     };
-    parent_of(left) == parent_of(right)
+    if let Ok(canon) = std::fs::canonicalize(&absolute) {
+        return canon;
+    }
+    let mut cleaned = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            other => cleaned.push(other.as_os_str()),
+        }
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = cleaned.as_path();
+    while !cursor.exists() {
+        if let Some(name) = cursor.file_name() {
+            tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+        match cursor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() && parent != cursor => cursor = parent,
+            _ => break,
+        }
+    }
+    let mut resolved = std::fs::canonicalize(cursor).unwrap_or_else(|_| cursor.to_path_buf());
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
+/// True when two paths name the same underlying file, including equivalent
+/// relative/absolute forms, symlinked parent directories, symlinks to the same
+/// target, and Unix hard links sharing the same `(dev, ino)`.
+fn same_path(left: &Path, right: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(lm), Ok(rm)) = (std::fs::metadata(left), std::fs::metadata(right)) {
+            if lm.dev() == rm.dev() && lm.ino() == rm.ino() {
+                return true;
+            }
+        }
+    }
+    normalize_path(left) == normalize_path(right)
+}
+
+/// Refuse any collision between inputs and planned outputs or between two
+/// planned outputs before any file is written or replaced.
+fn check_path_collisions(inputs: &[(&str, PathBuf)], outputs: &[(String, PathBuf)]) -> R<()> {
+    for (in_key, in_path) in inputs {
+        for (out_key, out_path) in outputs {
+            if same_path(in_path, out_path) {
+                return Err(format!("The {in_key} and the {out_key} are the same file"));
+            }
+        }
+    }
+    for i in 0..outputs.len() {
+        for j in (i + 1)..outputs.len() {
+            if same_path(&outputs[i].1, &outputs[j].1) {
+                return Err(format!(
+                    "The {} and the {} are the same file",
+                    outputs[i].0, outputs[j].0
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Refuse a `..` component in a path the operation was handed.
@@ -1563,62 +3120,70 @@ fn refuse_existing(path: &Path, key: &str, overwrite: bool) -> R<()> {
     }
 }
 
-/// Write bytes through a staged file, publish it, and prove the result.
-///
-/// The bytes land in a uniquely named temporary file beside the destination
-/// and are published with a hard link, so the destination appears finished
-/// or not at all. An existing destination is removed first only when
-/// overwriting is allowed.
-fn staged_write(path: &Path, bytes: &[u8], key: &str, overwrite: bool) -> R<u64> {
-    if let Some(parent) = path.parent() {
+/// Create parent directories if needed and return a unique sibling staging path.
+fn unique_staged_path(target: &Path, label: &str) -> R<PathBuf> {
+    if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("Cannot create {}: {error}", parent.display()))?;
         }
     }
     let mut nonce = [0u8; 16];
-    getrandom::fill(&mut nonce).map_err(|error| format!("Cannot stage {key}: {error}"))?;
-    let temporary = path.with_file_name(format!(
-        ".caption-burn-in-{:032x}.part",
+    getrandom::fill(&mut nonce).map_err(|error| format!("Cannot stage {label}: {error}"))?;
+    Ok(target.with_file_name(format!(
+        ".caption-burn-in-{label}-{:032x}.part",
         u128::from_ne_bytes(nonce)
-    ));
+    )))
+}
+
+/// Atomically publish a completed staged sibling file to `target` without ever
+/// pre-deleting an existing destination before the new output is finished.
+fn publish_staged_file(staged: &Path, target: &Path, key: &str, overwrite: bool) -> R<u64> {
+    if let Err(error) = refuse_existing(target, key, overwrite) {
+        let _ = std::fs::remove_file(staged);
+        return Err(error);
+    }
+    if overwrite {
+        if let Err(error) = std::fs::rename(staged, target) {
+            let _ = std::fs::remove_file(staged);
+            return Err(format!(
+                "Cannot publish {key} at {}: {error}",
+                target.display()
+            ));
+        }
+    } else {
+        std::fs::hard_link(staged, target).map_err(|error| {
+            let _ = std::fs::remove_file(staged);
+            format!("Cannot publish {key} at {}: {error}", target.display())
+        })?;
+        let _ = std::fs::remove_file(staged);
+    }
+    std::fs::metadata(target)
+        .map(|meta| meta.len())
+        .map_err(|error| format!("Cannot verify {key} at {}: {error}", target.display()))
+}
+
+/// Write bytes through a staged file, publish it atomically, and prove the result.
+fn staged_write(path: &Path, bytes: &[u8], key: &str, overwrite: bool) -> R<u64> {
+    let temporary = unique_staged_path(path, "file")?;
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temporary)
         .map_err(|error| format!("Cannot stage {key} at {}: {error}", path.display()))?;
-    let publish = (|| -> R<()> {
+    let write_res = (|| -> R<()> {
         file.write_all(bytes)
             .map_err(|error| format!("Cannot write {key} at {}: {error}", path.display()))?;
         file.sync_all()
             .map_err(|error| format!("Cannot sync {key} at {}: {error}", path.display()))?;
         Ok(())
     })();
-    if let Err(error) = publish {
-        drop(file);
+    drop(file);
+    if let Err(error) = write_res {
         let _ = std::fs::remove_file(&temporary);
         return Err(error);
     }
-    drop(file);
-    if overwrite {
-        match std::fs::symlink_metadata(path) {
-            Ok(_) => std::fs::remove_file(path)
-                .map_err(|error| format!("Cannot replace {}: {error}", path.display()))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                let _ = std::fs::remove_file(&temporary);
-                return Err(format!("Cannot inspect {}: {error}", path.display()));
-            }
-        }
-    }
-    std::fs::hard_link(&temporary, path).map_err(|error| {
-        let _ = std::fs::remove_file(&temporary);
-        format!("Cannot publish {key} at {}: {error}", path.display())
-    })?;
-    let _ = std::fs::remove_file(&temporary);
-    let written = std::fs::metadata(path)
-        .map_err(|error| format!("Cannot verify {key} at {}: {error}", path.display()))?
-        .len();
+    let written = publish_staged_file(&temporary, path, key, overwrite)?;
     if written != bytes.len() as u64 {
         return Err(format!(
             "The {key} {} holds {written} bytes and {} were written",
@@ -1713,7 +3278,107 @@ struct InjectReport {
     picture_rate: Option<(u32, u32)>,
 }
 
-/// Mux a caption track into an MP4, carrying the video and audio of a
+/// Copy supported audio tracks (`mp4a`, `ac-3`) sample for sample into `writer`.
+fn copy_audio_tracks_to_mp4(
+    tracks: &[crate::media_pipeline::mp4::Mp4Track],
+    video_path: &Path,
+    writer: &mut crate::media_pipeline::mp4::Mp4Writer,
+    yolo: bool,
+    report: &mut InjectReport,
+) -> R<()> {
+    for audio_track in tracks.iter().filter(|candidate| candidate.is_audio()) {
+        match audio_track.codec.as_str() {
+            "mp4a" => {
+                let config = audio_track.aac_config();
+                if config.len() < 2 {
+                    report.audio_skipped += 1;
+                    continue;
+                }
+                let spec = crate::media_pipeline::mp4::AudioTrackSpec::aac(
+                    "Audio",
+                    audio_track.language,
+                    audio_track.sample_rate.max(1),
+                    audio_track.channels.max(1),
+                    [config[0], config[1]],
+                );
+                let index = writer.add_audio(spec);
+                writer.set_audio_frame_samples(index, 1024);
+                report.audio_tracks += 1;
+                let mut file = std::fs::File::open(video_path)
+                    .map_err(|error| format!("Cannot read video: {error}"))?;
+                for sample in 0..audio_track.sizes.len() {
+                    let bytes =
+                        crate::media_pipeline::mp4::read_sample(&mut file, audio_track, sample)?;
+                    let _lease =
+                        reserve_budget(bytes.len() as u64 * 2, "caption mux sample", yolo)?;
+                    writer.write_audio_sample(index, &bytes)?;
+                    report.audio_samples += 1;
+                }
+            }
+            "ac-3" => {
+                let spec = crate::media_pipeline::mp4::AudioTrackSpec::ac3(
+                    "Audio",
+                    audio_track.language,
+                    audio_track.sample_rate.max(1),
+                    audio_track.channels.max(1),
+                );
+                let index = writer.add_audio(spec);
+                writer.set_audio_frame_samples(index, 1536);
+                report.audio_tracks += 1;
+                let mut file = std::fs::File::open(video_path)
+                    .map_err(|error| format!("Cannot read video: {error}"))?;
+                for sample in 0..audio_track.sizes.len() {
+                    let bytes =
+                        crate::media_pipeline::mp4::read_sample(&mut file, audio_track, sample)?;
+                    let _lease =
+                        reserve_budget(bytes.len() as u64 * 2, "caption mux sample", yolo)?;
+                    writer.write_audio_sample(index, &bytes)?;
+                    report.audio_samples += 1;
+                }
+            }
+            _ => report.audio_skipped += 1,
+        }
+    }
+    Ok(())
+}
+
+/// Write one timed-text (`sbtl`/`tx3g`) subtitle track into `writer`.
+fn write_subtitle_track_to_mp4(
+    track: &LoadedTrack,
+    width: u32,
+    height: u32,
+    writer: &mut crate::media_pipeline::mp4::Mp4Writer,
+    report: &mut InjectReport,
+) -> R<()> {
+    let subtitle = writer.add_text_subtitle(crate::media_pipeline::mp4::SubtitleTrackSpec {
+        name: "Captions".to_string(),
+        language_iso639_2: *b"und",
+        width,
+        height,
+        palette_yuv: [0u8; 64],
+        enabled: true,
+    });
+    let mut cues = track.to_cues();
+    cues.sort_by(|left, right| left.start_ms.cmp(&right.start_ms));
+    for cue in &cues {
+        let text = cue.text.as_bytes();
+        let length = u16::try_from(text.len()).map_err(|_| {
+            format!(
+                "The caption line at {} ms is wider than the timed-text record carries",
+                cue.start_ms
+            )
+        })?;
+        let mut sample = Vec::with_capacity(2 + text.len());
+        sample.extend_from_slice(&length.to_be_bytes());
+        sample.extend_from_slice(text);
+        let duration = cue.end_ms.saturating_sub(cue.start_ms).max(1);
+        writer.write_subtitle_sample(subtitle, cue.start_ms, duration, &sample)?;
+        report.subtitle_samples += 1;
+    }
+    Ok(())
+}
+
+/// Mux a caption track into a staged MP4, carrying the video and audio of a
 /// recording through unchanged.
 ///
 /// The container carries playback-only metadata: no encoder string, no tool
@@ -1723,10 +3388,15 @@ struct InjectReport {
 fn inject_mp4(
     track: &LoadedTrack,
     video: Option<&Path>,
-    output: &Path,
+    staged_output: &Path,
     style: &Style,
     yolo: bool,
 ) -> R<InjectReport> {
+    if let Some(video_path) = video {
+        if same_path(video_path, staged_output) {
+            return Err("The video and the output are the same file".into());
+        }
+    }
     let mut report = InjectReport::default();
     let mut width = style.width.max(1);
     let mut height = style.height.max(1);
@@ -1759,7 +3429,7 @@ fn inject_mp4(
         (0, 0)
     };
     let mut writer = crate::media_pipeline::mp4::Mp4Writer::create_exclusive(
-        output,
+        staged_output,
         raster_width,
         raster_height,
         fps,
@@ -1767,7 +3437,7 @@ fn inject_mp4(
         &[],
     )?;
     let _ = writer.set_picture_rate(rate.0, rate.1);
-    if let Some(tracks) = &source_tracks {
+    if let (Some(tracks), Some(video_path)) = (&source_tracks, video) {
         if let Some(video_track) = tracks.iter().find(|candidate| candidate.is_video()) {
             match video_track.codec.as_str() {
                 "avc1" | "avc3" => writer.set_video_config(video_track.avcc_record.clone()),
@@ -1786,92 +3456,10 @@ fn inject_mp4(
                     writer.set_color_info(primaries, transfer, matrix, full_range.unwrap_or(true));
             }
         }
-        for audio_track in tracks.iter().filter(|candidate| candidate.is_audio()) {
-            match audio_track.codec.as_str() {
-                "mp4a" => {
-                    let config = audio_track.aac_config();
-                    if config.len() < 2 {
-                        report.audio_skipped += 1;
-                        continue;
-                    }
-                    let spec = crate::media_pipeline::mp4::AudioTrackSpec::aac(
-                        "Audio",
-                        audio_track.language,
-                        audio_track.sample_rate.max(1),
-                        audio_track.channels.max(1),
-                        [config[0], config[1]],
-                    );
-                    let index = writer.add_audio(spec);
-                    writer.set_audio_frame_samples(index, 1024);
-                    report.audio_tracks += 1;
-                    let mut file = std::fs::File::open(video.unwrap_or(output))
-                        .map_err(|error| format!("Cannot read video: {error}"))?;
-                    for sample in 0..audio_track.sizes.len() {
-                        let bytes = crate::media_pipeline::mp4::read_sample(
-                            &mut file,
-                            audio_track,
-                            sample,
-                        )?;
-                        let _lease =
-                            reserve_budget(bytes.len() as u64 * 2, "caption mux sample", yolo)?;
-                        writer.write_audio_sample(index, &bytes)?;
-                        report.audio_samples += 1;
-                    }
-                }
-                "ac-3" => {
-                    let spec = crate::media_pipeline::mp4::AudioTrackSpec::ac3(
-                        "Audio",
-                        audio_track.language,
-                        audio_track.sample_rate.max(1),
-                        audio_track.channels.max(1),
-                    );
-                    let index = writer.add_audio(spec);
-                    writer.set_audio_frame_samples(index, 1536);
-                    report.audio_tracks += 1;
-                    let mut file = std::fs::File::open(video.unwrap_or(output))
-                        .map_err(|error| format!("Cannot read video: {error}"))?;
-                    for sample in 0..audio_track.sizes.len() {
-                        let bytes = crate::media_pipeline::mp4::read_sample(
-                            &mut file,
-                            audio_track,
-                            sample,
-                        )?;
-                        let _lease =
-                            reserve_budget(bytes.len() as u64 * 2, "caption mux sample", yolo)?;
-                        writer.write_audio_sample(index, &bytes)?;
-                        report.audio_samples += 1;
-                    }
-                }
-                _ => report.audio_skipped += 1,
-            }
-        }
+        copy_audio_tracks_to_mp4(tracks, video_path, &mut writer, yolo, &mut report)?;
     }
     // The caption track itself: one timed-text record per cue.
-    let subtitle = writer.add_text_subtitle(crate::media_pipeline::mp4::SubtitleTrackSpec {
-        name: "Captions".to_string(),
-        language_iso639_2: *b"und",
-        width,
-        height,
-        palette_yuv: [0u8; 64],
-        enabled: true,
-    });
-    let mut cues = track.to_cues();
-    cues.sort_by(|left, right| left.start_ms.cmp(&right.start_ms));
-    for cue in &cues {
-        let text = cue.text.as_bytes();
-        let length = u16::try_from(text.len()).map_err(|_| {
-            format!(
-                "The caption line at {} ms is wider than the timed-text record carries",
-                cue.start_ms
-            )
-        })?;
-        let mut sample = Vec::with_capacity(2 + text.len());
-        sample.extend_from_slice(&length.to_be_bytes());
-        sample.extend_from_slice(text);
-        let duration = cue.end_ms.saturating_sub(cue.start_ms).max(1);
-        writer.write_subtitle_sample(subtitle, cue.start_ms, duration, &sample)?;
-        report.subtitle_samples += 1;
-    }
+    write_subtitle_track_to_mp4(track, width, height, &mut writer, &mut report)?;
     // The recorded pictures, copied sample for sample.
     if let (Some(tracks), Some(video_path)) = (&source_tracks, video) {
         if let Some(video_track) = tracks.iter().find(|candidate| candidate.is_video()) {
@@ -1894,6 +3482,136 @@ fn inject_mp4(
     writer.finish()?;
     report.picture_rate = Some(rate);
     Ok(report)
+}
+
+/// Stage and atomically publish an MP4 subtitle injection, refusing any input
+/// collision before touching disk and preserving any pre-existing destination
+/// on error.
+fn staged_inject_mp4(
+    track: &LoadedTrack,
+    video: Option<&Path>,
+    output: &Path,
+    style: &Style,
+    overwrite: bool,
+    yolo: bool,
+) -> R<(InjectReport, u64)> {
+    if let Some(video_path) = video {
+        if same_path(video_path, output) {
+            return Err("The video and the output are the same file".into());
+        }
+    }
+    refuse_existing(output, "output", overwrite)?;
+    let staged = unique_staged_path(output, "mp4")?;
+    let report = match inject_mp4(track, video, &staged, style, yolo) {
+        Ok(report) => report,
+        Err(error) => {
+            let _ = std::fs::remove_file(&staged);
+            return Err(error);
+        }
+    };
+    let written = publish_staged_file(&staged, output, "caption mp4", overwrite)?;
+    Ok((report, written))
+}
+
+/// Stage and atomically publish a burned H.264 MP4 (optionally embedding the
+/// MP4 `sbtl`/`tx3g` timed-text subtitle track in the same container).
+fn staged_burn_mp4(
+    track: &LoadedTrack,
+    video_path: &Path,
+    output: &Path,
+    style: &Style,
+    embed_subtitle: bool,
+    bitrate_kbps: Option<u32>,
+    overwrite: bool,
+    yolo: bool,
+) -> R<(InjectReport, u64)> {
+    if same_path(video_path, output) {
+        return Err("The video and the output are the same file".into());
+    }
+    refuse_existing(output, "output", overwrite)?;
+    let staged = unique_staged_path(output, "burn-mp4")?;
+    let report = match burn_mp4(
+        track,
+        video_path,
+        &staged,
+        style,
+        embed_subtitle,
+        bitrate_kbps,
+        yolo,
+    ) {
+        Ok(report) => report,
+        Err(error) => {
+            let _ = std::fs::remove_file(&staged);
+            return Err(error);
+        }
+    };
+    let written = publish_staged_file(&staged, output, "burned caption mp4", overwrite)?;
+    Ok((report, written))
+}
+
+/// Stage and atomically publish a lossless burned MOV movie via `burn_movie`.
+fn staged_burn_mov(
+    track: &LoadedTrack,
+    video_path: &Path,
+    output: &Path,
+    style: &Style,
+    overwrite: bool,
+    yolo: bool,
+) -> R<(usize, u64)> {
+    if same_path(video_path, output) {
+        return Err("The video and the output are the same file".into());
+    }
+    refuse_existing(output, "output", overwrite)?;
+    let staged = unique_staged_path(output, "movie")?;
+    let mut staged_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged)
+        .map_err(|error| format!("Cannot stage {}: {error}", staged.display()))?;
+    let _lease = reserve_budget(
+        u64::from(style.width)
+            .saturating_mul(u64::from(style.height))
+            .saturating_mul(12),
+        "caption movie",
+        yolo,
+    )?;
+    let render = burn_movie(video_path, &mut staged_file, style, track, yolo, &|| false);
+    drop(staged_file);
+    match render {
+        Ok(frames) => {
+            let written = publish_staged_file(&staged, output, "caption movie", overwrite)?;
+            Ok((frames, written))
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&staged);
+            Err(error)
+        }
+    }
+}
+
+/// Write a set of companion sidecars (`srt`, `vtt`, `ass`, `ttml`) and return
+/// measured per-file receipts.
+fn write_sidecar_set(
+    track: &LoadedTrack,
+    source: &Path,
+    sidecars: &[(String, PathBuf)],
+    strip_metadata: bool,
+    overwrite: bool,
+) -> R<Vec<Value>> {
+    let mut receipts = Vec::with_capacity(sidecars.len());
+    for (fmt, path) in sidecars {
+        write_sidecar(track, source, path, fmt, strip_metadata, overwrite)?;
+        let written = std::fs::metadata(path)
+            .map_err(|error| format!("Cannot verify {}: {error}", path.display()))?
+            .len();
+        receipts.push(json!({
+            "format": fmt,
+            "output": path.display().to_string(),
+            "bytes": written,
+            "sha256": sha256_file(path)?,
+        }));
+    }
+    Ok(receipts)
 }
 
 /// The most frequent sample duration of a track, when one stands out.
@@ -2055,7 +3773,9 @@ fn preview_action(input: &Value) -> R<Value> {
     }))
 }
 
-/// Burn the caption into video pictures and write a picture or a movie.
+/// Burn the caption into video pictures and write a picture or a movie,
+/// optionally producing an embedded MP4 subtitle track and any requested
+/// sidecar set simultaneously in one operation.
 fn burn_action(input: &Value) -> R<Value> {
     let source = required_path(input, "source", "caption burn-in")?;
     let output = required_path(input, "output", "caption burn-in")?;
@@ -2066,89 +3786,135 @@ fn burn_action(input: &Value) -> R<Value> {
     let _ = uint_field(input, "frame")?;
     let overwrite = bool_field(input, "overwrite")?.unwrap_or(false);
     let yolo = bool_field(input, "yolo")?.unwrap_or(false);
+    let strip_metadata = bool_field(input, "strip_metadata")?.unwrap_or(true);
+    let embed_subtitle = bool_field(input, "embed_subtitle")?.unwrap_or(false);
+    let explicit_embedded_output = path_field(input, "embedded_output")?;
+    let sidecar_dir = path_field(input, "sidecar_dir")?;
+    let sidecar_formats = sidecar_formats_field(input, "sidecars")?;
+    let bitrate_kbps = uint_field(input, "bitrate_kbps")?
+        .map(|value| clamp_u64_to_u32(value, "bitrate_kbps"))
+        .transpose()?;
     let video = path_field(input, "video")?;
-    refuse_existing(&output, "output", overwrite)?;
+
     let extension = output
         .extension()
         .and_then(|value| value.to_str())
         .map(|value| value.to_ascii_lowercase())
         .unwrap_or_default();
     let movie = matches!(extension.as_str(), "mov" | "mp4" | "qt");
+    let separate_embedded_output = match explicit_embedded_output {
+        Some(path) => Some(path),
+        None if embed_subtitle && matches!(extension.as_str(), "mov" | "qt") => {
+            Some(default_embedded_mp4_path(&output))
+        }
+        None => None,
+    };
+    let sidecar_paths =
+        resolve_sidecar_paths(&output, sidecar_dir.as_deref(), &sidecar_formats)?;
+
+    // Preflight every destination before writing any file.
+    refuse_existing(&output, "output", overwrite)?;
+    if let Some(ref emb) = separate_embedded_output {
+        refuse_existing(emb, "embedded_output", overwrite)?;
+    }
+    for (fmt, path) in &sidecar_paths {
+        refuse_existing(path, &format!("sidecar ({fmt})"), overwrite)?;
+    }
+
     if movie {
         let video_path = video.as_ref().ok_or_else(|| {
             "The burn action writes a movie; the video names the recording to burn into".to_string()
         })?;
-        if same_path(video_path, &output) {
-            return Err("The video and the output are the same file".into());
+        let mut receipt = if extension == "mp4" {
+            let embed_in_primary = embed_subtitle;
+            let (report, written) = staged_burn_mp4(
+                &track,
+                video_path,
+                &output,
+                &style,
+                embed_in_primary,
+                bitrate_kbps,
+                overwrite,
+                yolo,
+            )?;
+            json!({
+                "operation": "caption_burn_in",
+                "action": "burn",
+                "source": source.display().to_string(),
+                "source_kind": track.kind.word(),
+                "video": video_path.display().to_string(),
+                "output": output.display().to_string(),
+                "output_format": "mp4",
+                "burned": true,
+                "embedded_subtitle": embed_in_primary,
+                "frames": report.video_samples,
+                "video_samples": report.video_samples,
+                "audio_tracks": report.audio_tracks,
+                "audio_samples": report.audio_samples,
+                "audio_skipped": report.audio_skipped,
+                "subtitle_samples": report.subtitle_samples,
+                "picture_rate": report.picture_rate.map(|(numerator, denominator)| {
+                    json!({ "numerator": numerator, "denominator": denominator })
+                }),
+                "timestamp_ms": timestamp_ms,
+                "cue_count": track.cues.len(),
+                "strip_metadata": strip_metadata,
+                "bytes": written,
+                "sha256": sha256_file(&output)?,
+                "budget": if budget_unbounded(yolo) { "unbounded" } else { "charged" },
+            })
+        } else {
+            let (frames, written) =
+                staged_burn_mov(&track, video_path, &output, &style, overwrite, yolo)?;
+            json!({
+                "operation": "caption_burn_in",
+                "action": "burn",
+                "source": source.display().to_string(),
+                "source_kind": track.kind.word(),
+                "video": video_path.display().to_string(),
+                "output": output.display().to_string(),
+                "output_format": "mov",
+                "burned": true,
+                "embedded_subtitle": separate_embedded_output.is_some(),
+                "frames": frames,
+                "timestamp_ms": timestamp_ms,
+                "cue_count": track.cues.len(),
+                "bytes": written,
+                "sha256": sha256_file(&output)?,
+                "budget": if budget_unbounded(yolo) { "unbounded" } else { "charged" },
+            })
+        };
+
+        if let Some(ref emb_path) = separate_embedded_output {
+            let (emb_report, emb_written) = staged_inject_mp4(
+                &track,
+                Some(video_path.as_path()),
+                emb_path,
+                &style,
+                overwrite,
+                yolo,
+            )?;
+            receipt["embedded_output"] = json!({
+                "output": emb_path.display().to_string(),
+                "output_format": "mp4",
+                "video_samples": emb_report.video_samples,
+                "audio_tracks": emb_report.audio_tracks,
+                "audio_samples": emb_report.audio_samples,
+                "audio_skipped": emb_report.audio_skipped,
+                "subtitle_samples": emb_report.subtitle_samples,
+                "picture_rate": emb_report.picture_rate.map(|(numerator, denominator)| {
+                    json!({ "numerator": numerator, "denominator": denominator })
+                }),
+                "bytes": emb_written,
+                "sha256": sha256_file(emb_path)?,
+            });
         }
-        // The movie road stages through a temporary file so a failed render
-        // never leaves a half-written movie at the destination.
-        let staged = output.with_file_name(format!(
-            ".caption-burn-in-movie-{}.part",
-            std::process::id()
-        ));
-        let mut staged_file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged)
-            .map_err(|error| format!("Cannot stage {}: {error}", staged.display()))?;
-        let _lease = reserve_budget(
-            u64::from(style.width)
-                .saturating_mul(u64::from(style.height))
-                .saturating_mul(12),
-            "caption movie",
-            yolo,
-        )?;
-        let render = burn_movie(video_path, &mut staged_file, &style, &track, yolo, &|| false);
-        match render {
-            Ok(frames) => {
-                drop(staged_file);
-                if overwrite {
-                    match std::fs::symlink_metadata(&output) {
-                        Ok(_) => std::fs::remove_file(&output).map_err(|error| {
-                            let _ = std::fs::remove_file(&staged);
-                            format!("Cannot replace {}: {error}", output.display())
-                        })?,
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            let _ = std::fs::remove_file(&staged);
-                            return Err(format!(
-                                "Cannot inspect {}: {error}",
-                                output.display()
-                            ));
-                        }
-                    }
-                }
-                std::fs::hard_link(&staged, &output).map_err(|error| {
-                    let _ = std::fs::remove_file(&staged);
-                    format!("Cannot publish {}: {error}", output.display())
-                })?;
-                let _ = std::fs::remove_file(&staged);
-                let written = std::fs::metadata(&output)
-                    .map_err(|error| format!("Cannot verify {}: {error}", output.display()))?
-                    .len();
-                return Ok(json!({
-                    "operation": "caption_burn_in",
-                    "action": "burn",
-                    "source": source.display().to_string(),
-                    "source_kind": track.kind.word(),
-                    "video": video_path.display().to_string(),
-                    "output": output.display().to_string(),
-                    "output_format": "mov",
-                    "frames": frames,
-                    "timestamp_ms": timestamp_ms,
-                    "cue_count": track.cues.len(),
-                    "bytes": written,
-                    "sha256": sha256_file(&output)?,
-                    "budget": if budget_unbounded(yolo) { "unbounded" } else { "charged" },
-                }));
-            }
-            Err(error) => {
-                drop(staged_file);
-                let _ = std::fs::remove_file(&staged);
-                return Err(error);
-            }
+        if !sidecar_paths.is_empty() {
+            let sidecar_receipts =
+                write_sidecar_set(&track, &source, &sidecar_paths, strip_metadata, overwrite)?;
+            receipt["sidecars"] = Value::Array(sidecar_receipts);
         }
+        return Ok(receipt);
     }
     if !movie && extension != "ppm" {
         return Err(format!(
@@ -2159,12 +3925,12 @@ fn burn_action(input: &Value) -> R<Value> {
     let _lease = reserve_budget(rendered.canvas.rgb.len() as u64 * 4, "caption picture", yolo)?;
     let bytes = rendered.canvas.to_ppm();
     let written = staged_write(&output, &bytes, "caption picture", overwrite)?;
-    Ok(json!({
+    let mut receipt = json!({
         "operation": "caption_burn_in",
         "action": "burn",
         "source": source.display().to_string(),
         "source_kind": track.kind.word(),
-        "video": video.map(|path| path.display().to_string()),
+        "video": video.as_ref().map(|path| path.display().to_string()),
         "output": output.display().to_string(),
         "output_format": "ppm",
         "picture_source": if rendered.from_video { "video" } else { "canvas" },
@@ -2181,10 +3947,38 @@ fn burn_action(input: &Value) -> R<Value> {
         "bytes": written,
         "sha256": sha256_file(&output)?,
         "budget": if budget_unbounded(yolo) { "unbounded" } else { "charged" },
-    }))
+    });
+    if let Some(ref emb_path) = separate_embedded_output {
+        let (emb_report, emb_written) = staged_inject_mp4(
+            &track,
+            video.as_deref(),
+            emb_path,
+            &style,
+            overwrite,
+            yolo,
+        )?;
+        receipt["embedded_output"] = json!({
+            "output": emb_path.display().to_string(),
+            "output_format": "mp4",
+            "video_samples": emb_report.video_samples,
+            "audio_tracks": emb_report.audio_tracks,
+            "audio_samples": emb_report.audio_samples,
+            "audio_skipped": emb_report.audio_skipped,
+            "subtitle_samples": emb_report.subtitle_samples,
+            "bytes": emb_written,
+            "sha256": sha256_file(emb_path)?,
+        });
+    }
+    if !sidecar_paths.is_empty() {
+        let sidecar_receipts =
+            write_sidecar_set(&track, &source, &sidecar_paths, strip_metadata, overwrite)?;
+        receipt["sidecars"] = Value::Array(sidecar_receipts);
+    }
+    Ok(receipt)
 }
 
-/// Mux the caption track into a sidecar or an MP4.
+/// Mux the caption track into a sidecar or an MP4, optionally burning captions
+/// into video and emitting any requested sidecar set simultaneously.
 fn inject_action(input: &Value) -> R<Value> {
     let source = required_path(input, "source", "caption burn-in")?;
     let output = required_path(input, "output", "caption burn-in")?;
@@ -2194,35 +3988,58 @@ fn inject_action(input: &Value) -> R<Value> {
     let strip_metadata = bool_field(input, "strip_metadata")?.unwrap_or(true);
     let overwrite = bool_field(input, "overwrite")?.unwrap_or(false);
     let yolo = bool_field(input, "yolo")?.unwrap_or(false);
+    let burn_in = bool_field(input, "burn_in")?.unwrap_or(false);
+    let burned_output = path_field(input, "burned_output")?;
+    let sidecar_dir = path_field(input, "sidecar_dir")?;
+    let sidecar_formats = sidecar_formats_field(input, "sidecars")?;
+    let bitrate_kbps = uint_field(input, "bitrate_kbps")?
+        .map(|value| clamp_u64_to_u32(value, "bitrate_kbps"))
+        .transpose()?;
     let video = path_field(input, "video")?;
+
+    let sidecar_paths =
+        resolve_sidecar_paths(&output, sidecar_dir.as_deref(), &sidecar_formats)?;
+
+    // Preflight all destinations before touching disk.
     refuse_existing(&output, "output", overwrite)?;
+    if let Some(ref b_out) = burned_output {
+        refuse_existing(b_out, "burned_output", overwrite)?;
+    }
+    for (fmt, path) in &sidecar_paths {
+        refuse_existing(path, &format!("sidecar ({fmt})"), overwrite)?;
+    }
+
     let style = resolve_style(input)?;
     let track = load_track(&source, &channel)?;
     if format == "mp4" {
-        // The container writer refuses any pre-existing destination, so an
-        // allowed overwrite clears the way first.
-        if overwrite {
-            match std::fs::symlink_metadata(&output) {
-                Ok(_) => std::fs::remove_file(&output)
-                    .map_err(|error| format!("Cannot replace {}: {error}", output.display()))?,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(format!("Cannot inspect {}: {error}", output.display()))
-                }
-            }
-        }
-        let report = inject_mp4(&track, video.as_deref(), &output, &style, yolo)?;
-        let written = std::fs::metadata(&output)
-            .map_err(|error| format!("Cannot verify {}: {error}", output.display()))?
-            .len();
-        return Ok(json!({
+        let burn_into_primary = burn_in && burned_output.is_none();
+        let (report, written) = if burn_into_primary {
+            let video_path = video.as_deref().ok_or_else(|| {
+                "Burning captions into an injected MP4 requires video".to_string()
+            })?;
+            staged_burn_mp4(
+                &track,
+                video_path,
+                &output,
+                &style,
+                true,
+                bitrate_kbps,
+                overwrite,
+                yolo,
+            )?
+        } else {
+            staged_inject_mp4(&track, video.as_deref(), &output, &style, overwrite, yolo)?
+        };
+        let mut receipt = json!({
             "operation": "caption_burn_in",
             "action": "inject",
             "source": source.display().to_string(),
             "source_kind": track.kind.word(),
-            "video": video.map(|path| path.display().to_string()),
+            "video": video.as_ref().map(|path| path.display().to_string()),
             "output": output.display().to_string(),
             "output_format": "mp4",
+            "burned": burn_into_primary || burned_output.is_some(),
+            "embedded_subtitle": true,
             "cue_count": track.cues.len(),
             "video_samples": report.video_samples,
             "audio_tracks": report.audio_tracks,
@@ -2236,18 +4053,67 @@ fn inject_action(input: &Value) -> R<Value> {
             "bytes": written,
             "sha256": sha256_file(&output)?,
             "budget": if budget_unbounded(yolo) { "unbounded" } else { "charged" },
-        }));
+        });
+        if let Some(ref b_out) = burned_output {
+            let video_path = video.as_deref().ok_or_else(|| {
+                "Writing burned_output requires video".to_string()
+            })?;
+            let b_ext = b_out
+                .extension()
+                .and_then(|v| v.to_str())
+                .map(|v| v.to_ascii_lowercase())
+                .unwrap_or_default();
+            if b_ext == "mp4" {
+                let (b_report, b_written) = staged_burn_mp4(
+                    &track,
+                    video_path,
+                    b_out,
+                    &style,
+                    false,
+                    bitrate_kbps,
+                    overwrite,
+                    yolo,
+                )?;
+                receipt["burned_output"] = json!({
+                    "output": b_out.display().to_string(),
+                    "output_format": "mp4",
+                    "frames": b_report.video_samples,
+                    "bytes": b_written,
+                    "sha256": sha256_file(b_out)?,
+                });
+            } else if matches!(b_ext.as_str(), "mov" | "qt") {
+                let (frames, b_written) =
+                    staged_burn_mov(&track, video_path, b_out, &style, overwrite, yolo)?;
+                receipt["burned_output"] = json!({
+                    "output": b_out.display().to_string(),
+                    "output_format": "mov",
+                    "frames": frames,
+                    "bytes": b_written,
+                    "sha256": sha256_file(b_out)?,
+                });
+            } else {
+                return Err(format!(
+                    "The burned_output path must end in .mp4, .mov or .qt, got {b_ext:?}"
+                ));
+            }
+        }
+        if !sidecar_paths.is_empty() {
+            let sidecar_receipts =
+                write_sidecar_set(&track, &source, &sidecar_paths, strip_metadata, overwrite)?;
+            receipt["sidecars"] = Value::Array(sidecar_receipts);
+        }
+        return Ok(receipt);
     }
     write_sidecar(&track, &source, &output, &format, strip_metadata, overwrite)?;
     let written = std::fs::metadata(&output)
         .map_err(|error| format!("Cannot verify {}: {error}", output.display()))?
         .len();
-    Ok(json!({
+    let mut receipt = json!({
         "operation": "caption_burn_in",
         "action": "inject",
         "source": source.display().to_string(),
         "source_kind": track.kind.word(),
-        "video": video.map(|path| path.display().to_string()),
+        "video": video.as_ref().map(|path| path.display().to_string()),
         "output": output.display().to_string(),
         "output_format": format,
         "cue_count": track.cues.len(),
@@ -2256,10 +4122,16 @@ fn inject_action(input: &Value) -> R<Value> {
         "bytes": written,
         "sha256": sha256_file(&output)?,
         "budget": if budget_unbounded(yolo) { "unbounded" } else { "charged" },
-    }))
+    });
+    if !sidecar_paths.is_empty() {
+        let sidecar_receipts =
+            write_sidecar_set(&track, &source, &sidecar_paths, strip_metadata, overwrite)?;
+        receipt["sidecars"] = Value::Array(sidecar_receipts);
+    }
+    Ok(receipt)
 }
 
-/// Decode a CEA capture into a caption sidecar.
+/// Decode a CEA capture into a caption sidecar (and optional companion sidecars).
 fn decode_cea_action(input: &Value) -> R<Value> {
     let source = required_path(input, "source", "caption burn-in")?;
     let output = required_path(input, "output", "caption burn-in")?;
@@ -2269,7 +4141,14 @@ fn decode_cea_action(input: &Value) -> R<Value> {
     let strip_metadata = bool_field(input, "strip_metadata")?.unwrap_or(true);
     let overwrite = bool_field(input, "overwrite")?.unwrap_or(false);
     let yolo = bool_field(input, "yolo")?.unwrap_or(false);
+    let sidecar_dir = path_field(input, "sidecar_dir")?;
+    let sidecar_formats = sidecar_formats_field(input, "sidecars")?;
+    let sidecar_paths =
+        resolve_sidecar_paths(&output, sidecar_dir.as_deref(), &sidecar_formats)?;
     refuse_existing(&output, "output", overwrite)?;
+    for (fmt, path) in &sidecar_paths {
+        refuse_existing(path, &format!("sidecar ({fmt})"), overwrite)?;
+    }
     let track = load_track(&source, &channel)?;
     let packet_count = match track.kind {
         TrackKind::Sidecar => 0,
@@ -2287,7 +4166,7 @@ fn decode_cea_action(input: &Value) -> R<Value> {
     let written = std::fs::metadata(&output)
         .map_err(|error| format!("Cannot verify {}: {error}", output.display()))?
         .len();
-    Ok(json!({
+    let mut receipt = json!({
         "operation": "caption_burn_in",
         "action": "decode_cea",
         "source": source.display().to_string(),
@@ -2300,7 +4179,247 @@ fn decode_cea_action(input: &Value) -> R<Value> {
         "bytes": written,
         "sha256": sha256_file(&output)?,
         "budget": if budget_unbounded(yolo) { "unbounded" } else { "charged" },
+    });
+    if !sidecar_paths.is_empty() {
+        let sidecar_receipts =
+            write_sidecar_set(&track, &source, &sidecar_paths, strip_metadata, overwrite)?;
+        receipt["sidecars"] = Value::Array(sidecar_receipts);
+    }
+    Ok(receipt)
+}
+
+/// Start (or reconfigure) the live capture caption burn-in session.
+fn live_start_action(input: &Value) -> R<Value> {
+    let source = path_field(input, "source")?;
+    let config = LiveCaptionConfig {
+        style: resolve_style(input)?,
+        cea_channel: text_field(input, "cea_channel")?.unwrap_or_else(|| "cc1".into()),
+        burn_in: bool_field(input, "burn_in")?.unwrap_or(true),
+        embed_subtitle: bool_field(input, "embed_subtitle")?.unwrap_or(false),
+        sidecars: sidecar_formats_field(input, "sidecars")?,
+        sidecar_dir: path_field(input, "sidecar_dir")?,
+        output: path_field(input, "output")?,
+        embedded_output: path_field(input, "embedded_output")?,
+        strip_metadata: bool_field(input, "strip_metadata")?.unwrap_or(true),
+        overwrite: bool_field(input, "overwrite")?.unwrap_or(false),
+        yolo: bool_field(input, "yolo")?.unwrap_or(false),
+    };
+    let session = LiveCaptionSession::new(config, source.as_deref())?;
+    let status = session.status_json(None);
+    set_active_live_session(Some(Arc::new(Mutex::new(session))));
+    Ok(json!({
+        "operation": "caption_burn_in",
+        "action": "live_start",
+        "live": status,
     }))
+}
+
+fn ingest_one_live_item(
+    session: &mut LiveCaptionSession,
+    item: &Value,
+    default_channel: &str,
+) -> R<usize> {
+    let timestamp_ms = uint_field(item, "timestamp_ms")?.unwrap_or(session.last_pts_ms);
+    let channel = text_field(item, "cea_channel")?
+        .unwrap_or_else(|| default_channel.to_string());
+    let mut ingested = 0usize;
+    if let Some(sei_hex) = text_field(item, "sei_hex")? {
+        let bytes = parse_hex_bytes(&sei_hex, "sei_hex")?;
+        let mut triplets = crate::captions_operation::extract_annexb_sei_triplets(&bytes, false);
+        if triplets.is_empty() {
+            triplets = crate::captions_operation::extract_length_prefixed_sei_triplets(&bytes, 4, false);
+        }
+        if !triplets.is_empty() {
+            let _ = session.ingest_sei_triplets(&triplets, timestamp_ms);
+            ingested += 1;
+        }
+    }
+    if let Some(packet_hex) = text_field(item, "packet_hex")? {
+        let payload = parse_hex_bytes(&packet_hex, "packet_hex")?;
+        if channel == "708" {
+            let service = uint_field(item, "service")?
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or(1);
+            let _ = session.ingest_cea708_packet(service, &payload, timestamp_ms);
+        } else {
+            let ch_num = match channel.as_str() {
+                "cc1" => 1u8,
+                "cc2" => 2,
+                "cc3" => 3,
+                "cc4" => 4,
+                _ => 1,
+            };
+            let _ = session.ingest_cea608_packet(ch_num, &payload, timestamp_ms);
+        }
+        ingested += 1;
+    }
+    if let Some(text) = text_field(item, "text")? {
+        let duration_ms = uint_field(item, "duration_ms")?.unwrap_or(2_000).max(1);
+        session.ingest_live_cue(timestamp_ms, timestamp_ms.saturating_add(duration_ms), text);
+        ingested += 1;
+    }
+    Ok(ingested)
+}
+
+/// Ingest live incoming CEA-608/708 packets, SEI NAL bytes, or live text cues
+/// into the active live caption burn-in session.
+fn live_ingest_action(input: &Value) -> R<Value> {
+    let session = active_live_session()
+        .ok_or("No live caption burn-in session is active; start one with live_start")?;
+    let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+    let default_channel = guard.config.cea_channel.clone();
+    let mut count = ingest_one_live_item(&mut guard, input, &default_channel)?;
+    if let Some(Value::Array(items)) = input.get("packets") {
+        for item in items {
+            count += ingest_one_live_item(&mut guard, item, &default_channel)?;
+        }
+    }
+    if count == 0 {
+        return Err(
+            "The live_ingest action requires packet_hex, sei_hex, text, or packets".into(),
+        );
+    }
+    let ts = uint_field(input, "timestamp_ms")?;
+    let status = guard.status_json(ts);
+    Ok(json!({
+        "operation": "caption_burn_in",
+        "action": "live_ingest",
+        "ingested": count,
+        "live": status,
+    }))
+}
+
+/// Report the active live caption burn-in session state.
+fn live_status_action(input: &Value) -> R<Value> {
+    let ts = uint_field(input, "timestamp_ms")?;
+    match active_live_session() {
+        Some(session) => {
+            let guard = session.lock().unwrap_or_else(|error| error.into_inner());
+            Ok(json!({
+                "operation": "caption_burn_in",
+                "action": "live_status",
+                "live": guard.status_json(ts),
+            }))
+        }
+        None => Ok(json!({
+            "operation": "caption_burn_in",
+            "action": "live_status",
+            "live": {
+                "active": false,
+                "packets_ingested": 0,
+                "frames_processed": 0,
+                "frames_burned": 0,
+                "glyphs_burned": 0,
+                "cue_count": 0,
+                "visible": [],
+            },
+        })),
+    }
+}
+
+/// Stop and flush the active live caption burn-in session, writing any
+/// requested embedded MP4 subtitle track and companion sidecars simultaneously.
+fn live_stop_action(input: &Value) -> R<Value> {
+    let session = active_live_session();
+    set_active_live_session(None);
+    let Some(session) = session else {
+        return Ok(json!({
+            "operation": "caption_burn_in",
+            "action": "live_stop",
+            "was_active": false,
+            "cue_count": 0,
+        }));
+    };
+    let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+    let flush_at = uint_field(input, "timestamp_ms")?.unwrap_or(guard.last_pts_ms);
+    let track = guard.flush(flush_at);
+    let video = path_field(input, "video")?;
+    let output = path_field(input, "output")?.or_else(|| guard.config.output.clone());
+    let embedded_output =
+        path_field(input, "embedded_output")?.or_else(|| guard.config.embedded_output.clone());
+    let embed_subtitle =
+        bool_field(input, "embed_subtitle")?.unwrap_or(guard.config.embed_subtitle);
+    let req_sidecars = sidecar_formats_field(input, "sidecars")?;
+    let sidecars = if req_sidecars.is_empty() {
+        guard.config.sidecars.clone()
+    } else {
+        req_sidecars
+    };
+    let sidecar_dir = path_field(input, "sidecar_dir")?.or_else(|| guard.config.sidecar_dir.clone());
+    let strip_metadata =
+        bool_field(input, "strip_metadata")?.unwrap_or(guard.config.strip_metadata);
+    let overwrite = bool_field(input, "overwrite")?.unwrap_or(guard.config.overwrite);
+    let yolo = bool_field(input, "yolo")?.unwrap_or(guard.config.yolo);
+    let style = guard.config.style.clone();
+    let source_path = guard.source_path.clone();
+
+    let mut receipt = json!({
+        "operation": "caption_burn_in",
+        "action": "live_stop",
+        "was_active": true,
+        "cea_channel": guard.config.cea_channel,
+        "source_kind": track.kind.word(),
+        "packets_ingested": guard.packets_ingested,
+        "frames_processed": guard.frames_processed,
+        "frames_burned": guard.frames_burned,
+        "glyphs_burned": guard.glyphs_burned,
+        "cue_count": track.cues.len(),
+        "cues": track.cues.iter().map(cue_json).collect::<Vec<_>>(),
+        "budget": if budget_unbounded(yolo) { "unbounded" } else { "charged" },
+    });
+
+    let mp4_target = embedded_output.or_else(|| {
+        if embed_subtitle {
+            output.clone()
+        } else {
+            None
+        }
+    });
+    let sidecar_anchor = output.as_deref().or(mp4_target.as_deref());
+    let sidecar_paths = match sidecar_anchor {
+        Some(anchor) if !sidecars.is_empty() => {
+            resolve_sidecar_paths(anchor, sidecar_dir.as_deref(), &sidecars)?
+        }
+        _ => Vec::new(),
+    };
+
+    if let Some(ref mp4_path) = mp4_target {
+        if let Some(ref vid) = video {
+            if same_path(vid, mp4_path) {
+                return Err("The video and the output are the same file".into());
+            }
+        }
+        refuse_existing(mp4_path, "output", overwrite)?;
+    }
+    for (fmt, path) in &sidecar_paths {
+        refuse_existing(path, &format!("sidecar ({fmt})"), overwrite)?;
+    }
+
+    if let Some(ref mp4_path) = mp4_target {
+        let (report, written) =
+            staged_inject_mp4(&track, video.as_deref(), mp4_path, &style, overwrite, yolo)?;
+        receipt["embedded_output"] = json!({
+            "output": mp4_path.display().to_string(),
+            "output_format": "mp4",
+            "video_samples": report.video_samples,
+            "audio_tracks": report.audio_tracks,
+            "audio_samples": report.audio_samples,
+            "subtitle_samples": report.subtitle_samples,
+            "bytes": written,
+            "sha256": sha256_file(mp4_path)?,
+        });
+    }
+    if !sidecar_paths.is_empty() {
+        let sidecar_receipts = write_sidecar_set(
+            &track,
+            source_path.as_deref().unwrap_or(Path::new("")),
+            &sidecar_paths,
+            strip_metadata,
+            overwrite,
+        )?;
+        receipt["sidecars"] = Value::Array(sidecar_receipts);
+    }
+    Ok(receipt)
 }
 
 /// Run one caption burn-in request.
@@ -2312,6 +4431,10 @@ pub fn operation(input: &Value) -> R<Value> {
         "burn" => burn_action(input),
         "inject" => inject_action(input),
         "decode_cea" => decode_cea_action(input),
+        "live_start" => live_start_action(input),
+        "live_ingest" => live_ingest_action(input),
+        "live_status" => live_status_action(input),
+        "live_stop" => live_stop_action(input),
         other => Err(format!("Unknown caption burn-in action {other}")),
     }
 }
@@ -2428,16 +4551,230 @@ mod tests {
     }
 
     #[test]
-    fn action_allow_lists_cover_the_shared_style() {
+    fn action_allow_lists_cover_the_shared_style_and_do_not_leak() {
         for action in ACTIONS {
-            let allowed = allowed_fields_for_action(action).unwrap();
+            let first = allowed_fields_for_action(action).unwrap();
+            let second = allowed_fields_for_action(action).unwrap();
+            assert!(
+                std::ptr::eq(first.as_ptr(), second.as_ptr()),
+                "{action} allow-list must return a static slice without heap allocation"
+            );
+            assert!(
+                first.windows(2).all(|w| w[0] < w[1]),
+                "{action} allow-list must be strictly sorted with no duplicates"
+            );
             for field in COMMON_FIELDS {
                 assert!(
-                    allowed.contains(field),
+                    first.contains(field),
                     "{action} is missing the shared field {field}"
                 );
             }
         }
         assert!(allowed_fields_for_action("nope").is_err());
+    }
+
+    #[test]
+    fn same_path_detects_equivalent_paths_symlinks_and_hardlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "caption-burn-in-same-path-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real_sub = dir.join("real");
+        std::fs::create_dir_all(&real_sub).unwrap();
+        let file = real_sub.join("clip.mp4");
+        std::fs::write(&file, b"mp4").unwrap();
+
+        // CurDir segment `./` equivalence.
+        assert!(same_path(&file, &real_sub.join(".").join("clip.mp4")));
+
+        #[cfg(unix)]
+        {
+            // Symlinked parent directory equivalence.
+            let link_dir = dir.join("alias");
+            std::os::unix::fs::symlink(&real_sub, &link_dir).unwrap();
+            assert!(same_path(&file, &link_dir.join("clip.mp4")));
+            // Equivalent non-existent output through symlinked directory.
+            assert!(same_path(
+                &real_sub.join("future.mp4"),
+                &link_dir.join("future.mp4")
+            ));
+            // Hard link equivalence.
+            let hard = real_sub.join("hard.mp4");
+            std::fs::hard_link(&file, &hard).unwrap();
+            assert!(same_path(&file, &hard));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_capture_packet_sink_burns_incoming_cea608_packets_and_writes_sidecars() {
+        use crate::screen_capture::studio::encoder::MemorySink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "caption-burn-in-live-pkt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_anchor = dir.join("live_capture.mp4");
+
+        let mut cfg = LiveCaptionConfig::default();
+        cfg.style.width = 160;
+        cfg.style.height = 96;
+        cfg.style.font_size = 14;
+        cfg.style.fill_color = [255, 255, 255];
+        cfg.style.position = Position::Bottom;
+        cfg.cea_channel = "cc1".into();
+        cfg.burn_in = true;
+        cfg.sidecars = vec!["srt".into(), "vtt".into()];
+        cfg.output = Some(out_anchor.clone());
+        cfg.overwrite = true;
+
+        let session = Arc::new(Mutex::new(LiveCaptionSession::new(cfg, None).unwrap()));
+        // Feed live CEA-608 pop-on packets ("HI") at 1000..1030 ms.
+        {
+            let mut guard = session.lock().unwrap();
+            guard.ingest_cea608_packet(1, &[0x14, 0x20], 1000);
+            guard.ingest_cea608_packet(1, &[0x48, 0x49], 1010);
+            guard.ingest_cea608_packet(1, &[0x14, 0x2F], 1030);
+        }
+
+        let collector = Arc::new(Mutex::new(Vec::<CapturePacket>::new()));
+        struct SharedSink(Arc<Mutex<Vec<CapturePacket>>>, MemorySink);
+        impl PacketSink for SharedSink {
+            fn write_packet(&mut self, packet: &CapturePacket) -> R<()> {
+                self.0.lock().unwrap().push(packet.clone());
+                self.1.write_packet(packet)
+            }
+            fn finish(&mut self) -> R<()> {
+                self.1.finish()
+            }
+        }
+
+        let mut sink = CaptionBurnInPacketSink::new(
+            Box::new(SharedSink(collector.clone(), MemorySink::default())),
+            session.clone(),
+            160,
+            96,
+        );
+
+        let black = vec![0u8; 160 * 96 * 4];
+        // Frame before EOC stays untouched.
+        sink.write_packet(&CapturePacket {
+            kind: CapturePacketKind::KeyFrame,
+            pts_ms: 500,
+            bytes: black.clone(),
+        })
+        .unwrap();
+        // Frame after EOC gets burned live.
+        sink.write_packet(&CapturePacket {
+            kind: CapturePacketKind::DeltaFrame,
+            pts_ms: 1100,
+            bytes: black,
+        })
+        .unwrap();
+        sink.finish().unwrap();
+
+        let packets = collector.lock().unwrap();
+        assert_eq!(packets.len(), 2);
+        let white_before = packets[0]
+            .bytes
+            .chunks_exact(4)
+            .filter(|px| px[0] == 255 && px[1] == 255 && px[2] == 255)
+            .count();
+        let white_after = packets[1]
+            .bytes
+            .chunks_exact(4)
+            .filter(|px| px[0] == 255 && px[1] == 255 && px[2] == 255)
+            .count();
+        assert_eq!(white_before, 0, "frame before live caption arrival stays black");
+        assert!(white_after > 10, "live capture packet after CEA-608 EOC must carry burned glyphs");
+
+        let srt = std::fs::read_to_string(dir.join("live_capture.srt")).unwrap();
+        let vtt = std::fs::read_to_string(dir.join("live_capture.vtt")).unwrap();
+        assert!(srt.contains("HI"), "live SRT sidecar carries decoded cue: {srt}");
+        assert!(vtt.starts_with("WEBVTT") && vtt.contains("HI"), "live VTT sidecar carries decoded cue: {vtt}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn studio_session_step_burns_active_live_captions_onto_live_capture_packets() {
+        use crate::screen_capture::config::EngineSettings;
+        use crate::screen_capture::studio::encoder::MemorySink;
+        use crate::screen_capture::studio::scene::SceneSet;
+        use crate::screen_capture::studio::{backdrop_source, StudioSession};
+
+        let mut settings = EngineSettings::default();
+        settings.studio.fps = 25;
+        let mut scenes = SceneSet::default_set();
+        scenes.scenes[0].width = 160;
+        scenes.scenes[0].height = 96;
+        let mut studio = StudioSession::new(&settings, scenes).unwrap();
+        studio.registry_mut().register(
+            "backdrop",
+            Box::new(backdrop_source([0, 0, 0, 255], 160, 96)),
+        );
+
+        let collector = Arc::new(Mutex::new(Vec::<CapturePacket>::new()));
+        struct SharedSink(Arc<Mutex<Vec<CapturePacket>>>, MemorySink);
+        impl PacketSink for SharedSink {
+            fn write_packet(&mut self, packet: &CapturePacket) -> R<()> {
+                self.0.lock().unwrap().push(packet.clone());
+                self.1.write_packet(packet)
+            }
+            fn finish(&mut self) -> R<()> {
+                self.1.finish()
+            }
+        }
+        studio.add_sink(Box::new(SharedSink(collector.clone(), MemorySink::default())));
+
+        let mut cfg = LiveCaptionConfig::default();
+        cfg.style.width = 160;
+        cfg.style.height = 96;
+        cfg.style.font_size = 14;
+        cfg.style.fill_color = [255, 255, 255];
+        cfg.style.position = Position::Bottom;
+        cfg.burn_in = true;
+        let session = Arc::new(Mutex::new(LiveCaptionSession::new(cfg, None).unwrap()));
+        set_active_live_session(Some(session.clone()));
+
+        // First step emits Config packet (no pixels).
+        let _ = studio.step(100, None).unwrap();
+        // Second step emits KeyFrame at 500 ms before captions arrive.
+        let before = studio.step(500, None).unwrap();
+        // Ingest live CEA-608 pop-on caption "LIVE" at 1000..1030 ms.
+        {
+            let mut guard = session.lock().unwrap();
+            guard.ingest_cea608_packet(1, &[0x14, 0x20], 1000);
+            guard.ingest_cea608_packet(1, &[0x4C, 0x49], 1010);
+            guard.ingest_cea608_packet(1, &[0x56, 0x45], 1020);
+            guard.ingest_cea608_packet(1, &[0x14, 0x2F], 1030);
+        }
+        // Third step emits DeltaFrame at 1200 ms with burned live caption.
+        let after = studio.step(1200, None).unwrap();
+        studio.finish().unwrap();
+        set_active_live_session(None);
+
+        let count_white = |bgra: &[u8]| {
+            bgra.chunks_exact(4)
+                .filter(|px| px[0] == 255 && px[1] == 255 && px[2] == 255)
+                .count()
+        };
+        assert_eq!(count_white(&before.canvas.bgra), 0);
+        assert!(
+            count_white(&after.canvas.bgra) > 15,
+            "StudioSession live canvas must carry burned live CEA-608 glyphs"
+        );
+        let packets = collector.lock().unwrap();
+        let burned_pkt = packets
+            .iter()
+            .find(|p| p.pts_ms == 1200 && p.kind == CapturePacketKind::DeltaFrame)
+            .expect("live DeltaFrame packet reached sink");
+        assert!(
+            count_white(&burned_pkt.bytes) > 15,
+            "live capture packet delivered to sink must carry burned glyphs"
+        );
     }
 }

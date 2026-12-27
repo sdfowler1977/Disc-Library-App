@@ -1731,6 +1731,11 @@ impl Cea608 {
         out
     }
 
+    /// Inspect the caption currently visible on screen without mutating state.
+    pub fn current_visible(&self, at_ms: u64) -> Option<Cea608Cue> {
+        self.emit_visible(at_ms)
+    }
+
     /// Release the caption still on screen (call once at end of stream).
     pub fn flush(&mut self, at_ms: u64) -> Vec<Cea608Cue> {
         let mut out = Vec::new();
@@ -2403,6 +2408,21 @@ impl Cea708 {
         }
         self.commit(at_ms, service, &mut out);
         out
+    }
+
+    /// Inspect the caption composition currently visible on screen without mutating state.
+    pub fn current_visible(&self, at_ms: u64, service: u8) -> Option<Cea708Cue> {
+        if self.started && !self.prev_text.is_empty() {
+            Some(Cea708Cue {
+                start_ms: self.prev_start_ms,
+                end_ms: at_ms.max(self.prev_start_ms.saturating_add(1)),
+                service,
+                text: self.prev_text.clone(),
+                color: self.pen_color,
+            })
+        } else {
+            None
+        }
     }
 
     /// Release the composition still on screen (call once at end of stream).
