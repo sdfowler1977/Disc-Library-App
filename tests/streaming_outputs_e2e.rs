@@ -627,7 +627,15 @@ const ACTION_FIELDS: [&[&str]; 11] = [
     &["id", "name"],
     &[],
     &["id"],
-    &["targets", "frames", "source", "test_pattern", "media_source"],
+    &[
+        "targets",
+        "frames",
+        "max_frames",
+        "yolo",
+        "source",
+        "test_pattern",
+        "media_source",
+    ],
     &[
         "direction",
         "rung",
@@ -659,6 +667,7 @@ const ACTION_FIELDS: [&[&str]; 11] = [
         "source",
         "test_pattern",
         "media_source",
+        "yolo",
     ],
     &[
         "chord",

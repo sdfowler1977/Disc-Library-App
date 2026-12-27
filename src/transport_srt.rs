@@ -3887,6 +3887,18 @@ impl SocketLink {
     /// without blocking, then flush any resulting acknowledgements, loss
     /// reports, or retransmissions.
     pub fn pump_nonblocking(&mut self) -> R<Vec<ReassembledMessage>> {
+        self.pump_nonblocking_inner(false)
+    }
+
+    /// Non-blocking pump for an established live output link that surfaces
+    /// ICMP Port Unreachable (`ConnectionReset` / `ConnectionRefused`) as a
+    /// link-loss error so mid-stream failover triggers promptly when the peer
+    /// socket closes.
+    pub fn pump_nonblocking_live(&mut self) -> R<Vec<ReassembledMessage>> {
+        self.pump_nonblocking_inner(true)
+    }
+
+    fn pump_nonblocking_inner(&mut self, fail_on_peer_reset: bool) -> R<Vec<ReassembledMessage>> {
         self.socket
             .set_nonblocking(true)
             .map_err(|error| format!("set nonblocking mode on socket: {error}"))?;
@@ -3916,6 +3928,15 @@ impl SocketLink {
                     }
                 }
                 Err(error) if wait_expired(&error) => break Ok(()),
+                Err(error)
+                    if fail_on_peer_reset
+                        && matches!(
+                            error.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                        ) =>
+                {
+                    break Err(format!("SRT peer unreachable: {error}"));
+                }
                 Err(error) if transient_udp_error(&error) => {
                     drained += 1;
                     continue;

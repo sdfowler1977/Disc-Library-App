@@ -580,6 +580,11 @@ impl Packetizer {
 pub trait PacketSink {
     /// Accept one packet.
     fn write_packet(&mut self, packet: &Packet) -> R<()>;
+    /// The recording sink receives a program packet and its aligned float
+    /// stems together. Network sinks receive only their selected mix.
+    fn write_bundle(&mut self, packet: &Packet, _stems: &[&[f32]]) -> R<()> {
+        self.write_packet(packet)
+    }
     /// Flush and close. Idempotent.
     fn finish(&mut self) -> R<()>;
     /// Ask the next encoded picture to be a keyframe, where the sink encodes.

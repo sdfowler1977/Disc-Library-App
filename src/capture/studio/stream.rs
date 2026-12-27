@@ -1550,6 +1550,9 @@ impl RtmpStreamSink {
         audio_tracks: u32,
         timeout: Duration,
     ) -> R<Self> {
+        if audio_tracks > u32::from(u8::MAX) + 1 {
+            return Err("RTMP audio track IDs must fit in one byte".into());
+        }
         let open_conn = |ep: &Endpoint| -> R<RtmpConnection> {
             let mut conn = RtmpConnection::connect_endpoint(ep, timeout)?;
             conn.publish_with_capabilities(
@@ -1625,7 +1628,7 @@ impl RtmpStreamSink {
         );
         let mut aux_audio_tracks = std::collections::BTreeMap::new();
         if tracks.audio && audio_tracks > 1 {
-            for track_idx in 1..audio_tracks.min(8) {
+            for track_idx in 1..audio_tracks {
                 let aux_aac = crate::media_pipeline::aac::AacPcmStream::new(
                     crate::media_pipeline::aac::AacEncoder::new(48_000, 2, aac_bitrate),
                 );
@@ -2600,9 +2603,12 @@ impl SrtStreamSink {
         )
     }
 
-    /// Carry an auxiliary multi-track audio packet (`track_id` in `1..=7`) using
+    /// Carry an auxiliary multi-track audio packet (`track_id` in `1..=127`) using
     /// the product's canonical high-bit audio track kind (`0x80 | track_id`).
     pub fn send_aux_audio(&mut self, track_id: u8, pts_ms: u64, bytes: Vec<u8>) -> R<()> {
+        if track_id > 0x7f {
+            return Err("The live audio track ID must fit in seven bits".into());
+        }
         if !self.tracks.audio || track_id == 0 {
             return Ok(());
         }
@@ -2619,7 +2625,7 @@ impl SrtStreamSink {
         if self.needs_keyframe {
             return Ok(());
         }
-        self.send_live_kind(0x80 | track_id.min(7), pts_ms, bytes)
+        self.send_live_kind(0x80 | track_id, pts_ms, bytes)
     }
 
     fn handle_srt_link_loss(&mut self, reason: String) -> R<String> {

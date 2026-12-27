@@ -3420,7 +3420,15 @@ pub fn allowed_fields(action: &str) -> &'static [&'static str] {
         "remove" => &["id", "name"],
         "list" => &[],
         "status" => &["id"],
-        "fanout" => &["targets", "frames", "source", "test_pattern", "media_source"],
+        "fanout" => &[
+            "targets",
+            "frames",
+            "max_frames",
+            "yolo",
+            "source",
+            "test_pattern",
+            "media_source",
+        ],
         "failover" => &[
             "id",
             "command",
@@ -3459,6 +3467,7 @@ pub fn allowed_fields(action: &str) -> &'static [&'static str] {
             "source",
             "test_pattern",
             "media_source",
+            "yolo",
         ],
         "hotkey" => &[
             "chord",
@@ -3514,9 +3523,10 @@ pub const MAX_DIMENSION: u32 = 16_384;
 pub const MAX_BITRATE_KBPS: u32 = 1_000_000;
 pub const MAX_FRAME_RATE: u32 = 1_000;
 pub const MAX_BUFFER_FRAMES: u32 = 1_024;
-pub const MAX_FANOUT_FRAMES: u32 = 10_000;
 pub const MAX_KEYFRAME_INTERVAL_SECONDS: u32 = 60;
-pub const MAX_AUDIO_TRACKS: u32 = 8;
+/// RTMP carries a one-byte track ID. The live packet transport uses
+/// the high bit to signal audio, leaving seven bits for its track ID.
+pub const MAX_AUDIO_TRACKS: u32 = u8::MAX as u32 + 1;
 
 /// Every recording container extension accepted by the unified recording
 /// pipeline and advertised by the strict closed MCP schema: MP4, Matroska,
@@ -3773,10 +3783,12 @@ fn validate_keyframe_interval(value: u32) -> R<u32> {
     Ok(value)
 }
 
-fn validate_audio_tracks(value: u32) -> R<u32> {
-    if value > MAX_AUDIO_TRACKS {
+pub fn validate_audio_tracks(value: u32, protocol: StreamProtocol) -> R<u32> {
+    let limit = if protocol == StreamProtocol::Srt { 128 } else { MAX_AUDIO_TRACKS };
+    if value > limit {
         return Err(format!(
-            "the streaming_outputs field 'audio_tracks' must be between 0 and {MAX_AUDIO_TRACKS}"
+            "the streaming_outputs field 'audio_tracks' must be between 0 and {limit} for {}",
+            protocol.id()
         ));
     }
     Ok(value)
@@ -4141,7 +4153,7 @@ impl TargetRecord {
         };
         let audio_tracks = match get_optional_u32("audio_tracks")? {
             None => 2,
-            Some(v) => validate_audio_tracks(v)?,
+            Some(v) => validate_audio_tracks(v, protocol)?,
         };
         let backup_url = get_text("backup_url")?.unwrap_or_default();
         let backup_url = backup_url.trim().to_string();
@@ -5443,6 +5455,8 @@ pub struct OperationOutput {
 #[derive(Clone, Debug)]
 pub struct FanoutPlan {
     pub frames: u32,
+    pub max_frames_limit: Option<u32>,
+    pub yolo: bool,
     pub bitrate_kbps: u32,
     pub default_fps: u32,
     pub reconnect: ReconnectRecord,
@@ -5993,7 +6007,7 @@ fn action_add(
     };
     let audio_tracks = match optional_u32(object, "audio_tracks")? {
         None => 2,
-        Some(v) => validate_audio_tracks(v)?,
+        Some(v) => validate_audio_tracks(v, protocol)?,
     };
     let backup_url = optional_text(object, "backup_url")?.unwrap_or_default();
     let backup_url = backup_url.trim().to_string();
@@ -6273,6 +6287,22 @@ pub fn prepare_fanout_with_health(
     state: &OperationState,
     health: &crate::stream_health::StreamHealthState,
 ) -> R<FanoutPlan> {
+    let global_yolo = crate::memory_budget::shared_config().mode.is_yolo();
+    prepare_fanout_with_policy(input, state, health, None, global_yolo)
+}
+
+/// Validate a `fanout` request with explicit runtime frame-limit and YOLO
+/// policy. A configured positive limit (`stream.fanout_max_frames` or
+/// per-request `max_frames`) bounds `frames` outside YOLO mode; setting either
+/// to `0` or enabling YOLO (`yolo: true` or `memory_budget.mode=yolo`) lifts
+/// the frame ceiling completely.
+pub fn prepare_fanout_with_policy(
+    input: &Value,
+    state: &OperationState,
+    health: &crate::stream_health::StreamHealthState,
+    configured_max_frames: Option<u32>,
+    global_yolo: bool,
+) -> R<FanoutPlan> {
     let object = input
         .as_object()
         .ok_or("the streaming_outputs request must be an object")?;
@@ -6330,10 +6360,28 @@ pub fn prepare_fanout_with_health(
         }
     };
     let frames = optional_u32(object, "frames")?.unwrap_or(1);
-    if frames == 0 || frames > MAX_FANOUT_FRAMES {
-        return Err(format!(
-            "the streaming_outputs fan-out 'frames' must be between 1 and {MAX_FANOUT_FRAMES}"
-        ));
+    if frames == 0 {
+        return Err("the streaming_outputs fan-out 'frames' must be at least 1".into());
+    }
+    let request_yolo = optional_bool(object, "yolo")?.unwrap_or(false);
+    let effective_yolo =
+        request_yolo || global_yolo || crate::memory_budget::shared_config().mode.is_yolo();
+    let request_max_frames = optional_u32(object, "max_frames")?;
+    let effective_max_frames = if effective_yolo {
+        None
+    } else {
+        match request_max_frames {
+            Some(0) => None,
+            Some(limit) => Some(limit),
+            None => configured_max_frames.filter(|&limit| limit > 0),
+        }
+    };
+    if let Some(limit) = effective_max_frames {
+        if frames > limit {
+            return Err(format!(
+                "the streaming_outputs fan-out 'frames' ({frames}) exceeds the configured frame limit ({limit}); raise stream.fanout_max_frames, pass max_frames: 0, or enable YOLO mode"
+            ));
+        }
     }
     let targets: Vec<TargetRecord> = match &wanted {
         None => state
@@ -6366,6 +6414,8 @@ pub fn prepare_fanout_with_health(
     let media_source = parse_media_source(object)?;
     Ok(FanoutPlan {
         frames,
+        max_frames_limit: effective_max_frames,
+        yolo: effective_yolo,
         bitrate_kbps,
         default_fps: state.vcam.frame_rate.max(1),
         reconnect: state.reconnect.clone(),

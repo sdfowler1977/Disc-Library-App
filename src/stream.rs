@@ -85,7 +85,9 @@ impl LiveLink {
     pub fn send(&mut self, packet: &LivePacket) -> Result<usize, String> {
         // Pump acknowledgements and loss requests even on a one-way output
         // without blocking or starving behind heavy retransmission flushes.
-        self.socket.pump_nonblocking()?;
+        // Surface ICMP peer-unreachable resets before sending the next packet
+        // so established live streams fail over immediately when the peer closes.
+        self.socket.pump_nonblocking_live()?;
         let mut bytes = Vec::with_capacity(9 + packet.payload.len());
         bytes.push(packet.kind);
         bytes.extend_from_slice(&packet.pts_ms.to_be_bytes());

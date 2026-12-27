@@ -2008,6 +2008,8 @@ fn the_operations_widget_carries_the_failover_contract() {
         "promote_after_failures:uint",
         "hold_ms:uint",
         "command:choice:promote|failback|status",
+        "max_frames:uint",
+        "yolo:bool",
     ] {
         assert!(fields.contains(&field), "the widget declares '{field}': {fields:?}");
     }
@@ -2430,4 +2432,357 @@ fn encoder_sharing_opens_one_encoder_per_matching_group_and_honors_runtime_failo
     assert_eq!(cap1.video_messages.len(), 4);
     assert_eq!(cap2.video_messages.len(), 4);
     assert_eq!(cap3.video_messages.len(), 4);
+}
+
+// ---------------------------------------------------------------------------
+// Public-path SRT mid-stream failover on real playable MP4 media
+// ---------------------------------------------------------------------------
+
+/// Loopback SRT listener backed by `disc_library::transport_srt::SocketLink`
+/// that stays open until `stop_and_join()` is called, capturing every live
+/// packet `(kind, pts_ms, payload)` delivered over the authenticated SRT wire
+/// protocol.
+struct LoopbackSrtCapture {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<Vec<(u8, u64, Vec<u8>)>>>,
+}
+
+impl LoopbackSrtCapture {
+    fn stop_and_join(mut self) -> Vec<(u8, u64, Vec<u8>)> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.handle
+            .take()
+            .expect("srt listener thread")
+            .join()
+            .expect("srt listener joined cleanly")
+    }
+}
+
+fn spawn_loopback_srt_listener(passphrase: &str) -> LoopbackSrtCapture {
+    use disc_library::transport_srt::{FecMatrix, PeerRole, SocketLink, SocketOptions, TransportConfig};
+    let probe = UdpSocket::bind("127.0.0.1:0").expect("reserve loopback udp port");
+    let addr = probe.local_addr().expect("loopback udp addr");
+    let port = addr.port();
+    drop(probe);
+
+    let pass = passphrase.to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        let cfg = TransportConfig::new(
+            120,
+            15_000,
+            1_400,
+            0,
+            FecMatrix::new(2, 2).expect("fec matrix"),
+            256,
+        )
+        .expect("srt config");
+        let opts = SocketOptions::new(PeerRole::Listener, addr, 0x51A7_0001, 0x51A7_0002);
+        let mut link = SocketLink::bind(opts, cfg).expect("srt listener bind");
+        link.handshake(Duration::from_secs(15)).expect("srt handshake");
+        link.negotiate_passphrase(&pass, Duration::from_secs(15))
+            .expect("srt passphrase");
+        let mut packets = Vec::new();
+        while !stop_flag.load(Ordering::SeqCst) {
+            match link.receive(Duration::from_millis(20)) {
+                Ok(batch) => {
+                    for msg in batch {
+                        if msg.payload.len() >= 9 {
+                            let kind = msg.payload[0];
+                            let pts_ms = u64::from_be_bytes(
+                                msg.payload[1..9].try_into().expect("pts bytes"),
+                            );
+                            packets.push((kind, pts_ms, msg.payload[9..].to_vec()));
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        packets
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while UdpSocket::bind(addr).is_ok() {
+        assert!(Instant::now() < deadline, "loopback SRT listener did not bind {addr}");
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    LoopbackSrtCapture {
+        port,
+        stop,
+        handle: Some(handle),
+    }
+}
+
+#[test]
+fn established_srt_destination_fails_over_to_backup_mid_stream_on_real_media() {
+    let scratch = Scratch::new("obs-failover-midstream-srt");
+    let data = scratch.data();
+    seed_settings(data);
+    // Tighten SRT idle timeout so even if ICMP reset is delayed, peer loss
+    // is detected cleanly mid-stream.
+    let status = command(data)
+        .args(["--settings-set", "srt.timeout_ms=500"])
+        .status()
+        .expect("set srt.timeout_ms");
+    assert!(status.success());
+
+    let real_media = write_real_mp4_fixture(data, "midstream_srt_real.mp4", 640, 360, 6);
+    let primary_key = "sk_srt_mid_primary_11aa";
+    let backup_key = "sk_srt_mid_backup_99zz";
+
+    // Primary SRT listener is the compiled disc-library binary: it accepts
+    // config + first video frame (2 packets), then exits and closes its UDP
+    // socket mid-stream.
+    let (primary_port, primary_child) = spawn_srt_binary_listener(data, primary_key, 2);
+    // Backup SRT listener stays open for the entire 24-frame run so every
+    // frame after failover delivers cleanly without premature socket close.
+    let backup_srt = spawn_loopback_srt_listener(backup_key);
+
+    cli_ok(
+        data,
+        json!({
+            "action": "add",
+            "id": "srt-mid",
+            "name": "srt-mid",
+            "url": format!("srt://127.0.0.1:{primary_port}"),
+            "stream_key": primary_key,
+            "backup_url": format!("srt://127.0.0.1:{}", backup_srt.port),
+            "backup_stream_key": backup_key,
+            "bitrate_kbps": 4000,
+            "width": 640,
+            "height": 360,
+            "audio_tracks": 1,
+        }),
+    );
+
+    let fanout = cli_ok(
+        data,
+        json!({
+            "action": "fanout",
+            "targets": ["srt-mid"],
+            "frames": 24,
+            "source": real_media.to_string_lossy(),
+        }),
+    );
+    assert_eq!(fanout["video_source"], json!("media_file"));
+    assert_eq!(fanout["audio_source"], json!("media_file"));
+    let target = target_by_id(&fanout, "srt-mid");
+    assert_eq!(
+        target["endpoint"],
+        json!("backup"),
+        "established SRT destination must switch to backup mid-stream: {fanout}"
+    );
+    assert_eq!(target["failover"]["active"], json!("backup"));
+    assert_eq!(target["failover"]["failovers"], json!(1));
+    assert!(
+        target["failover_event"]
+            .as_str()
+            .is_some_and(|ev| ev.starts_with("failed over:")),
+        "mid-stream SRT failover event must be reported: {target}"
+    );
+    assert_eq!(
+        fanout["published"],
+        json!(24),
+        "all 24 real-media frames delivered across SRT mid-stream failover"
+    );
+
+    let primary_out = primary_child
+        .wait_with_output()
+        .expect("primary SRT listener exits cleanly");
+    assert!(
+        primary_out.status.success(),
+        "primary SRT listener exited cleanly: {}\n{}",
+        String::from_utf8_lossy(&primary_out.stdout),
+        String::from_utf8_lossy(&primary_out.stderr)
+    );
+    let primary_report: Value =
+        serde_json::from_slice(&primary_out.stdout).expect("primary SRT report JSON");
+    assert!(
+        primary_report["packets"]
+            .as_array()
+            .is_some_and(|p| p.len() >= 2),
+        "primary SRT listener received initial packets before dropping: {primary_report}"
+    );
+
+    let backup_packets = backup_srt.stop_and_join();
+    assert!(
+        backup_packets.len() >= 6,
+        "backup SRT listener captured config + video + audio after failover (got {})",
+        backup_packets.len()
+    );
+    assert!(
+        backup_packets.iter().any(|(kind, _, payload)| *kind == 0 && payload.len() >= 11 && payload[0] == 1),
+        "backup SRT stream opens with valid AVCC config packet"
+    );
+    assert!(
+        backup_packets.iter().any(|(kind, _, _)| *kind == 1),
+        "backup SRT stream carries an H.264 IDR keyframe after failover"
+    );
+    assert!(
+        backup_packets.iter().any(|(kind, _, _)| *kind == 2),
+        "backup SRT stream carries subsequent H.264 delta frames after failover"
+    );
+    assert!(
+        backup_packets.iter().any(|(kind, _, _)| *kind == 3),
+        "backup SRT stream carries real media audio after failover"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Runtime-configurable fan-out frame limit + uncapped default + YOLO override
+// and runtime memory-budget enforcement on real media
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fanout_frame_limit_and_media_memory_budget_are_runtime_configurable_and_lifted_by_yolo() {
+    let scratch = Scratch::new("obs-failover-frame-limit-yolo");
+    let data = scratch.data();
+    seed_settings(data);
+    let real_media = write_real_mp4_fixture(data, "limit_real.mp4", 160, 120, 6);
+
+    // 1. Default planning accepts > 10,000 frames (no fixed 10,000-frame ceiling).
+    let mut state = streaming_outputs::OperationState::from_value(&json!({
+        "targets": [{
+            "id": "uncapped-check",
+            "name": "uncapped-check",
+            "url": "rtmp://127.0.0.1:1935/live",
+            "protocol": "rtmp",
+            "has_stream_key": true,
+            "enabled": true,
+            "bitrate_kbps": 2000,
+            "width": 160,
+            "height": 120,
+            "frame_rate": 30,
+            "codec": "h264",
+            "keyframe_interval_seconds": 2,
+            "audio_tracks": 1
+        }]
+    }))
+    .expect("state parsed");
+    state.targets[0].stream_key = "sk_check".to_string();
+    let health = disc_library::stream_health::StreamHealthState::default();
+    let plan = streaming_outputs::prepare_fanout_with_policy(
+        &json!({
+            "action": "fanout",
+            "targets": ["uncapped-check"],
+            "frames": 25_000,
+            "source": real_media.to_string_lossy(),
+        }),
+        &state,
+        &health,
+        None,
+        false,
+    )
+    .expect("fanout above 10,000 frames must be allowed when uncapped");
+    assert_eq!(plan.frames, 25_000);
+    assert_eq!(plan.max_frames_limit, None);
+
+    // 2. Public CLI: configure stream.fanout_max_frames=2 and verify refusal,
+    //    per-request YOLO override, per-request max_frames=0 override, and global YOLO.
+    let rtmp = spawn_loopback_rtmp_fake();
+    cli_ok(
+        data,
+        json!({
+            "action": "add",
+            "id": "cfg-limit",
+            "name": "cfg-limit",
+            "url": format!("rtmp://127.0.0.1:{}/live", rtmp.port),
+            "stream_key": "sk_cfg_limit",
+            "width": 160,
+            "height": 120,
+            "audio_tracks": 1,
+        }),
+    );
+
+    let set_limit = command(data)
+        .args(["--settings-set", "stream.fanout_max_frames=2"])
+        .status()
+        .expect("set stream.fanout_max_frames");
+    assert!(set_limit.success());
+
+    let refused = cli_err(
+        data,
+        json!({
+            "action": "fanout",
+            "targets": ["cfg-limit"],
+            "frames": 3,
+            "source": real_media.to_string_lossy(),
+        }),
+    );
+    assert!(
+        refused.contains("exceeds the configured frame limit (2)"),
+        "configured stream.fanout_max_frames=2 must refuse 3 frames: {refused}"
+    );
+
+    // Per-request yolo=true lifts the configured frame limit.
+    let with_yolo = cli_ok(
+        data,
+        json!({
+            "action": "fanout",
+            "targets": ["cfg-limit"],
+            "frames": 3,
+            "yolo": true,
+            "source": real_media.to_string_lossy(),
+        }),
+    );
+    assert_eq!(with_yolo["published"], json!(3));
+
+    // Per-request max_frames=0 lifts the configured frame limit explicitly.
+    let with_zero = cli_ok(
+        data,
+        json!({
+            "action": "fanout",
+            "targets": ["cfg-limit"],
+            "frames": 3,
+            "max_frames": 0,
+            "source": real_media.to_string_lossy(),
+        }),
+    );
+    assert_eq!(with_zero["published"], json!(3));
+
+    // Tight runtime memory_budget.ceiling_bytes refuses Standard-mode media
+    // loading truthfully, and yolo=true lifts it on the same public path.
+    let set_mem = command(data)
+        .args(["--settings-set", "memory_budget.ceiling_bytes=4096"])
+        .status()
+        .expect("set memory_budget.ceiling_bytes");
+    assert!(set_mem.success());
+    let mem_refused = cli_err(
+        data,
+        json!({
+            "action": "fanout",
+            "targets": ["cfg-limit"],
+            "frames": 2,
+            "source": real_media.to_string_lossy(),
+        }),
+    );
+    assert!(
+        mem_refused.to_ascii_lowercase().contains("memory"),
+        "tight memory ceiling must refuse media fan-out truthfully: {mem_refused}"
+    );
+
+    // Global YOLO mode lifts BOTH stream.fanout_max_frames and memory_budget ceiling.
+    let set_yolo = command(data)
+        .args(["--settings-set", "memory_budget.mode=yolo"])
+        .status()
+        .expect("set memory_budget.mode=yolo");
+    assert!(set_yolo.success());
+    let global_yolo_ok = cli_ok(
+        data,
+        json!({
+            "action": "fanout",
+            "targets": ["cfg-limit"],
+            "frames": 3,
+            "source": real_media.to_string_lossy(),
+        }),
+    );
+    assert_eq!(global_yolo_ok["published"], json!(3));
+    assert_eq!(global_yolo_ok["video_source"], json!("media_file"));
+    assert_eq!(global_yolo_ok["audio_source"], json!("media_file"));
+
+    let _ = rtmp.stop_and_join();
 }
