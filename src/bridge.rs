@@ -7642,8 +7642,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "lut_edge".into(),
                     json!({
                         "type": "integer",
-                        "minimum": 2,
-                        "maximum": crate::color_scopes::MAX_LUT_EDGE
+                        "minimum": 2
                     }),
                 );
                 props.insert("lut_intensity".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
@@ -7709,35 +7708,16 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     json!({"type": "string", "enum": crate::clip_color_match::CONSISTENCY_MODES}),
                 );
                 props.insert("consistency_window".into(), json!({"type": "integer", "minimum": 1}));
-                props.insert(
-                    "distribution_bins".into(),
-                    json!({
-                        "type": "integer",
-                        "minimum": 2,
-                        "maximum": crate::clip_color_match::MAX_DISTRIBUTION_BINS
-                    }),
-                );
-                props.insert(
-                    "analysis_frames".into(),
-                    json!({
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": crate::clip_color_match::MAX_ANALYSIS_FRAMES
-                    }),
-                );
-                props.insert(
-                    "iterations".into(),
-                    json!({
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": crate::clip_color_match::MAX_ITERATIONS
-                    }),
-                );
-                let mut workers = json!({"type":"integer","minimum":0});
-                if !crate::memory_budget::shared_config().mode.is_yolo() {
-                    workers["maximum"] = json!(crate::color_scopes::MAX_WORKERS);
+                for field in ["distribution_bins", "lut_edge"] {
+                    props.insert(field.into(), json!({"type":"integer","minimum":2}));
                 }
-                props.insert("workers".into(), workers);
+                for field in ["analysis_frames", "iterations"] {
+                    props.insert(field.into(), json!({"type":"integer","minimum":1}));
+                }
+                for field in ["damping", "contrast_damping"] {
+                    props.insert(field.into(), json!({"type":"number","exclusiveMinimum":0,"maximum":1}));
+                }
+                props.insert("workers".into(), json!({"type":"integer","minimum":0}));
                 props.insert("alpha".into(), json!({"type":"string","enum":["black","preserve"]}));
                 props.insert("output_depth".into(), json!({"type":"integer","enum":[8,16]}));
                 entry["inputSchema"]["properties"] = V::Object(props);

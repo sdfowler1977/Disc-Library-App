@@ -73,6 +73,7 @@ pub type VideoDecoderFn = fn(&Path, VideoSelection, bool) -> R<VideoSourceFrame>
 
 type MovieWriter = fn(
     &Path,
+    &Path,
     &mut std::fs::File,
     bool,
     &dyn Fn() -> bool,
@@ -149,7 +150,7 @@ fn frame_bytes_for(samples: usize) -> R<u64> {
         .ok_or_else(|| "Picture byte count overflows memory accounting".into())
 }
 
-fn frame_resident_bytes(frame: &Frame) -> u64 {
+pub(crate) fn frame_resident_bytes(frame: &Frame) -> u64 {
     (frame.red.len() as u64)
         .saturating_mul(std::mem::size_of::<u16>() as u64)
         .saturating_mul(if frame.alpha.is_some() { 4 } else { 3 })
@@ -2520,9 +2521,6 @@ pub const MAX_VECTORSCOPE_CELLS: usize = 1024;
 /// distinct sixteen bit level.
 pub const MAX_HISTOGRAM_BINS: usize = LEVELS;
 
-/// The largest number of samples along one edge of an exported cube table.
-pub const MAX_LUT_EDGE: usize = 256;
-
 /// The largest worker count a request may ask for.
 pub const MAX_WORKERS: usize = 1024;
 
@@ -2980,21 +2978,10 @@ pub(crate) fn refuse_existing_destination(path: &Path, key: &str) -> R<()> {
     }
 }
 
-/// Refuses parent-directory traversal and enforces `.ppm`, `.png`, `.bmp`,
-/// `.jpg`, or `.jpeg` (case-insensitive) on a graded picture destination path.
+/// A MOV requests the entire timeline. The movie reader identifies the
+/// container from the source bytes, including files without a suffix.
 fn validate_grade_destination(input: &Value, path: &Path) -> R<&'static str> {
-    if path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
-        && path_of(input, "source")?
-            .as_deref()
-            .and_then(Path::extension)
-            .is_some_and(|e| {
-                ["mov", "mp4", "m4v", "qt"]
-                    .iter()
-                    .any(|ext| e.eq_ignore_ascii_case(ext))
-            })
-    {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov")) {
         refuse_parent_traversal(path, "output")?;
         if validate_video_selection(input)? != VideoSelection::Default {
             return Err(
@@ -3183,18 +3170,12 @@ fn validate_histogram_bins(input: &Value) -> R<usize> {
     Ok(bins)
 }
 
-fn validate_lut_edge(input: &Value) -> R<usize> {
+pub(crate) fn validate_lut_edge(input: &Value) -> R<usize> {
     let edge = count_of(input, "lut_edge")?.unwrap_or(EXPORTED_TABLE_EDGE);
     if edge < 2 {
         return Err(format!(
             "An exported table carries {edge} samples along one edge and needs at least two to \
              describe a range"
-        ));
-    }
-    if edge > MAX_LUT_EDGE {
-        return Err(format!(
-            "lut_edge carries {edge}, which exceeds the maximum of {MAX_LUT_EDGE} samples along \
-             one edge"
         ));
     }
     edge.checked_mul(edge)
@@ -4236,7 +4217,7 @@ fn grade(input: &Value, workers: usize, cancelled: &dyn Fn() -> bool) -> R<Value
         let mut dimensions = (0usize, 0usize);
         let mut depth = 0;
         let stage = Staged::new(&output, "output", |file| {
-            count = writer(&source, file, graph.preserve, cancelled, &mut |picture| {
+            count = writer(&source, &output, file, graph.preserve, cancelled, &mut |picture| {
                 let _working = reserve_budget(
                     frame_resident_bytes(&picture)
                         .saturating_mul(10)

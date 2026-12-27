@@ -4001,6 +4001,14 @@ fn format_clip_color_match_lines(response: &OperationValue) -> Vec<String> {
     for output in outputs {
         if let Some(path) = output["output"].as_str() {
             push_wrapped(&mut lines, format!("Matched clip: {path}"));
+            if let (Some(frames), Some(depth), Some(format)) = (
+                output["frames"].as_u64(),
+                output["output_depth"].as_u64(),
+                output["output_format"].as_str(),
+            ) {
+                let unit = if frames == 1 { "frame" } else { "frames" };
+                push_wrapped(&mut lines, format!("  {}  ·  {frames} {unit}  ·  {depth}-bit", format.to_uppercase()));
+            }
         }
     }
     if let Some(path) = response["lut"].as_str() {
@@ -18636,6 +18644,16 @@ mod operation_tests {
         assert_eq!(payload["reference"], reference.to_str().unwrap());
         assert_eq!(payload["targets"][0]["path"], target.to_str().unwrap());
 
+        for (key, value) in [
+            ("distribution_bins", "360"),
+            ("analysis_frames", "300"),
+            ("iterations", "70"),
+            ("damping", "0.85"),
+            ("contrast_damping", "0.5"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
         // The panel runs the real operation over the real pictures.
         execute(&mut app, &mut canvas);
         let (lines, label) = operation_result_lines(
@@ -18644,6 +18662,12 @@ mod operation_tests {
             &app.operation.result,
         )
         .expect("the match formats readable lines");
+        let response = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(response["distribution_bins"], 360);
+        assert_eq!(response["analysis_frames"], 300);
+        assert_eq!(response["iterations"], 70);
+        assert_eq!(response["damping"], 0.85);
+        assert_eq!(response["contrast_damping"], 0.5);
         assert_eq!(label, "Match");
         assert!(lines[0].starts_with("Clip colour match"), "{lines:?}");
         assert!(
@@ -18676,6 +18700,22 @@ mod operation_tests {
             lines.iter().any(|l| l.starts_with("Matched clip:")),
             "{lines:?}"
         );
+        assert!(lines.iter().any(|l| l.contains("1 frame")), "{lines:?}");
+        if let Some(folder) = std::env::var_os("DISC_CLIP_MATCH_SNAPSHOTS") {
+            app.draw(&mut canvas);
+            let path = PathBuf::from(folder).join("clip-match.png");
+            canvas.save_snapshot(path.to_str().unwrap(), "Clip colour match");
+        }
+
+        app.action("op:action:export_lut").unwrap();
+        app.operation.output.clear();
+        let table = data.path.join("match.cube");
+        app.action("op:field:output").unwrap();
+        app.input(table.to_str().unwrap());
+        app.action("op:field:lut_edge").unwrap();
+        app.input("5");
+        execute(&mut app, &mut canvas);
+        assert!(fs::read_to_string(table).unwrap().contains("LUT_3D_SIZE 5"));
     }
 
     #[test]

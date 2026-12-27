@@ -7453,6 +7453,7 @@ pub(crate) fn run_operation(
 
 #[path = "scope_movie.rs"]
 mod scope_movie;
+pub(crate) use scope_movie::samples as scope_samples;
 
 fn register_scope_codecs() {
     let _ = crate::color_scopes::VIDEO_DECODER.set(decode_color_scopes_video);
@@ -7678,11 +7679,7 @@ fn select_color_scopes_video_frame(
     Ok((selected, timestamp_ms))
 }
 
-fn decode_color_scopes_video(
-    path: &std::path::Path,
-    selection: crate::color_scopes::VideoSelection,
-    preserve: bool,
-) -> R<crate::color_scopes::VideoSourceFrame> {
+fn scope_container(path: &std::path::Path) -> R<&'static str> {
     use std::io::Read;
     let mut head = [0u8; 16];
     let head_len = std::fs::File::open(path)
@@ -7700,9 +7697,7 @@ fn decode_color_scopes_video(
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("mov") || e.eq_ignore_ascii_case("qt"));
 
-    let file_len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
     if looks_iso_bmff || ext_mov {
-        let _index = scope_movie::index_budget(path)?;
         let format = if (probe.len() >= 12 && &probe[4..8] == b"ftyp" && &probe[8..12] == b"qt  ")
             || (probe.len() >= 8 && matches!(&probe[4..8], b"wide" | b"pnot"))
             || ext_mov
@@ -7711,6 +7706,119 @@ fn decode_color_scopes_video(
         } else {
             "mp4"
         };
+        return Ok(format);
+    }
+    let format = match crate::media_pipeline::source::detect(path) {
+        Ok(crate::media_pipeline::source::SourceKind::Matroska) => "mkv",
+        Ok(crate::media_pipeline::source::SourceKind::Avi) => "avi",
+        Ok(crate::media_pipeline::source::SourceKind::Asf) => "asf",
+        Ok(crate::media_pipeline::source::SourceKind::ProgramStream) => "mpeg_ps",
+        Ok(crate::media_pipeline::source::SourceKind::TransportStream) => "mpeg_ts",
+        Ok(crate::media_pipeline::source::SourceKind::Mpeg2Elementary) => "mpeg2",
+        _ => "video",
+    };
+
+    Ok(format)
+}
+
+fn scope_matroska_tags(track: &crate::legacy_footage::MatroskaVideoPackets) -> R<SignalTags> {
+    let code = |v: Option<u64>| {
+        v.map(u16::try_from)
+            .transpose()
+            .map_err(|_| "Invalid Matroska colour code")
+    };
+    let c = track.colour;
+    let tags = (
+        code(c.primaries)?,
+        code(c.transfer)?,
+        code(c.matrix)?,
+        match c.range {
+            Some(1) => Some(false),
+            Some(2) => Some(true),
+            _ => None,
+        },
+    );
+    Ok(tags)
+}
+
+fn scope_legacy_clip(path: &std::path::Path, format: &str, file_len: u64)
+    -> R<(crate::footage::Clip, [crate::color_scopes::BudgetLease; 2])> {
+    use std::io::Read;
+    // The remaining legacy readers return a complete RGB clip. Charge their
+    // decoded timeline before asking for it, independently of compression.
+    let estimate = match crate::media_pipeline::source::probe(path) {
+        Ok(info) => {
+            let pixels = u64::from(info.size.0).saturating_mul(u64::from(info.size.1));
+            let frames = u128::from(info.ticks)
+                .saturating_mul(u128::from(info.fps.0))
+                .div_ceil(10_000_000 * u128::from(info.fps.1.max(1)));
+            let frames = if format == "mpeg2" && frames == 0 {
+                // Elementary video has no duration table. Count picture headers
+                // incrementally, including prefixes that straddle a read.
+                let mut input = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                let mut buf = [0u8; 16384];
+                let mut window = u32::MAX;
+                let mut count = 0u64;
+                loop {
+                    let n = input.read(&mut buf).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    for &byte in &buf[..n] {
+                        window = (window << 8) | u32::from(byte);
+                        if window == 0x100 {
+                            count += 1;
+                        }
+                    }
+                }
+                count
+            } else {
+                u64::try_from(frames).unwrap_or(u64::MAX)
+            };
+            pixels
+                .saturating_mul(3)
+                .saturating_mul(frames.max(1).saturating_add(8))
+                .saturating_add(frames.saturating_mul(64))
+        }
+        Err(_) => file_len.saturating_mul(8),
+    };
+    let _decoded = crate::color_scopes::reserve_budget(estimate)?;
+    let clip = crate::footage::read_picture_only(path).map_err(|e| {
+        format!(
+            "The source at {} could not be decoded as a supported image or video: {e}",
+            path.display()
+        )
+    })?;
+    if clip.frames.is_empty() || clip.width == 0 || clip.height == 0 {
+        return Err(format!(
+            "The source at {} contains no decodable video frames",
+            path.display()
+        ));
+    }
+    let backing = clip
+        .frames
+        .iter()
+        .fold(0u64, |n, f| {
+            n.saturating_add(f.capacity() as u64).saturating_add(64)
+        })
+        .saturating_add(
+            (clip.width as u64)
+                .saturating_mul(clip.height as u64)
+                .saturating_mul(9),
+        );
+    let _extra = crate::color_scopes::reserve_budget(backing.saturating_sub(estimate))?;
+    Ok((clip, [_decoded, _extra]))
+}
+
+fn decode_color_scopes_video(
+    path: &std::path::Path,
+    selection: crate::color_scopes::VideoSelection,
+    preserve: bool,
+) -> R<crate::color_scopes::VideoSourceFrame> {
+    let format = scope_container(path)?;
+    let file_len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if matches!(format, "mp4" | "mov") {
+        let _index = scope_movie::index_budget(path)?;
         let tracks = crate::media_pipeline::mp4::read_tracks(path)
             .map_err(|e| format!("Cannot read {format} container at {}: {e}", path.display()))?;
         let video = tracks.iter().find(|t| t.is_video()).ok_or_else(|| {
@@ -7816,16 +7924,6 @@ fn decode_color_scopes_video(
         });
     }
 
-    let format = match crate::media_pipeline::source::detect(path) {
-        Ok(crate::media_pipeline::source::SourceKind::Matroska) => "mkv",
-        Ok(crate::media_pipeline::source::SourceKind::Avi) => "avi",
-        Ok(crate::media_pipeline::source::SourceKind::Asf) => "asf",
-        Ok(crate::media_pipeline::source::SourceKind::ProgramStream) => "mpeg_ps",
-        Ok(crate::media_pipeline::source::SourceKind::TransportStream) => "mpeg_ts",
-        Ok(crate::media_pipeline::source::SourceKind::Mpeg2Elementary) => "mpeg2",
-        _ => "video",
-    };
-
     let _container = crate::color_scopes::reserve_budget(file_len.saturating_mul(3))?;
     if format == "mkv" {
         let track = crate::legacy_footage::matroska_video_packets(path)?;
@@ -7843,22 +7941,7 @@ fn decode_color_scopes_video(
             &pts,
             track.duration_ns.unwrap_or_default(),
         )?;
-        let code = |v: Option<u64>| {
-            v.map(u16::try_from)
-                .transpose()
-                .map_err(|_| "Invalid Matroska colour code")
-        };
-        let c = track.colour;
-        let tags = (
-            code(c.primaries)?,
-            code(c.transfer)?,
-            code(c.matrix)?,
-            match c.range {
-                Some(1) => Some(false),
-                Some(2) => Some(true),
-                _ => None,
-            },
-        );
+        let tags = scope_matroska_tags(&track)?;
         let hevc = track.codec == "V_MPEGH/ISO/HEVC";
         let _pictures = scope_decode_budget(track.width as u64, track.height as u64, hevc)?;
         let frame = if hevc {
@@ -7883,69 +7966,7 @@ fn decode_color_scopes_video(
         });
     }
 
-    // The remaining legacy readers return a complete RGB clip. Charge their
-    // decoded timeline before asking for it, independently of compression.
-    let estimate = match crate::media_pipeline::source::probe(path) {
-        Ok(info) => {
-            let pixels = u64::from(info.size.0).saturating_mul(u64::from(info.size.1));
-            let frames = u128::from(info.ticks)
-                .saturating_mul(u128::from(info.fps.0))
-                .div_ceil(10_000_000 * u128::from(info.fps.1.max(1)));
-            let frames = if format == "mpeg2" && frames == 0 {
-                // Elementary video has no duration table. Count picture headers
-                // incrementally, including prefixes that straddle a read.
-                let mut input = std::fs::File::open(path).map_err(|e| e.to_string())?;
-                let mut buf = [0u8; 16384];
-                let mut window = u32::MAX;
-                let mut count = 0u64;
-                loop {
-                    let n = input.read(&mut buf).map_err(|e| e.to_string())?;
-                    if n == 0 {
-                        break;
-                    }
-                    for &byte in &buf[..n] {
-                        window = (window << 8) | u32::from(byte);
-                        if window == 0x100 {
-                            count += 1;
-                        }
-                    }
-                }
-                count
-            } else {
-                u64::try_from(frames).unwrap_or(u64::MAX)
-            };
-            pixels
-                .saturating_mul(3)
-                .saturating_mul(frames.max(1).saturating_add(8))
-                .saturating_add(frames.saturating_mul(64))
-        }
-        Err(_) => file_len.saturating_mul(8),
-    };
-    let _decoded = crate::color_scopes::reserve_budget(estimate)?;
-    let clip = crate::footage::read_picture_only(path).map_err(|e| {
-        format!(
-            "The source at {} could not be decoded as a supported image or video: {e}",
-            path.display()
-        )
-    })?;
-    if clip.frames.is_empty() || clip.width == 0 || clip.height == 0 {
-        return Err(format!(
-            "The source at {} contains no decodable video frames",
-            path.display()
-        ));
-    }
-    let backing = clip
-        .frames
-        .iter()
-        .fold(0u64, |n, f| {
-            n.saturating_add(f.capacity() as u64).saturating_add(64)
-        })
-        .saturating_add(
-            (clip.width as u64)
-                .saturating_mul(clip.height as u64)
-                .saturating_mul(9),
-        );
-    let _extra = crate::color_scopes::reserve_budget(backing.saturating_sub(estimate))?;
+    let (clip, _leases) = scope_legacy_clip(path, format, file_len)?;
     let total_frames = clip.frames.len();
     let fps_num = u128::from(clip.fps.0.max(1));
     let fps_den = u128::from(clip.fps.1.max(1));

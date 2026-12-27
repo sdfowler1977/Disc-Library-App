@@ -65,18 +65,6 @@ pub const DEFAULT_CONSISTENCY_WINDOW: usize = 3;
 /// The default strength of a match: the whole correction.
 pub const DEFAULT_MATCH_STRENGTH: f64 = 1.0;
 
-/// The largest number of hue bands a distribution may be measured in.
-///
-/// The bands are a resolution of the colour circle, not a limit on the work:
-/// a request may ask for as many as the picture can carry.
-pub const MAX_DISTRIBUTION_BINS: usize = 256;
-
-/// The largest number of frames a clip may be measured over.
-pub const MAX_ANALYSIS_FRAMES: usize = 256;
-
-/// The largest number of solver passes a request may ask for.
-pub const MAX_ITERATIONS: usize = 64;
-
 /// The result of an operation that can fail.
 pub type R<T> = Result<T, String>;
 
@@ -141,7 +129,8 @@ pub struct Measurement {
     frames: usize,
     samples: u64,
     luma: f64,
-    luma_square: f64,
+    mean_luma: f64,
+    luma_deviation: f64,
     channel: [f64; 3],
     saturation: f64,
     histogram: Vec<f64>,
@@ -150,18 +139,24 @@ pub struct Measurement {
 
 impl Measurement {
     /// A measurement over an empty set of frames.
-    pub fn new(bins: usize) -> Measurement {
-        Measurement {
-            bins: bins.max(1),
+    fn new(bins: usize) -> R<Measurement> {
+        let mut histogram = Vec::new();
+        histogram
+            .try_reserve_exact(bins)
+            .map_err(|e| format!("Cannot allocate distribution_bins: {e}"))?;
+        histogram.resize(bins, 0.0);
+        Ok(Measurement {
+            bins,
             frames: 0,
             samples: 0,
             luma: 0.0,
-            luma_square: 0.0,
+            mean_luma: 0.0,
+            luma_deviation: 0.0,
             channel: [0.0; 3],
             saturation: 0.0,
-            histogram: vec![0.0; bins.max(1)],
+            histogram,
             colour_weight: 0.0,
-        }
+        })
     }
 
     /// Adds one frame to the measurement.
@@ -174,7 +169,11 @@ impl Measurement {
             let blue = color_scopes::unit(frame.blue[index]);
             let luma = weights[0] * red + weights[1] * green + weights[2] * blue;
             self.luma += luma;
-            self.luma_square += luma * luma;
+            // Online variance remains stable for flat and nearly flat clips.
+            self.samples += 1;
+            let delta = luma - self.mean_luma;
+            self.mean_luma += delta / self.samples as f64;
+            self.luma_deviation += delta * (luma - self.mean_luma);
             self.channel[0] += red;
             self.channel[1] += green;
             self.channel[2] += blue;
@@ -187,12 +186,11 @@ impl Measurement {
                 self.colour_weight += weight;
             }
         }
-        self.samples += frame.red.len() as u64;
         self.frames += 1;
     }
 
     /// The measurement of everything added so far.
-    pub fn signature(&self) -> ColorSignature {
+    fn signature(self) -> ColorSignature {
         let samples = self.samples.max(1) as f64;
         let exposure = self.luma / samples;
         let mean_rgb = [
@@ -200,19 +198,19 @@ impl Measurement {
             self.channel[1] / samples,
             self.channel[2] / samples,
         ];
-        let variance = (self.luma_square / samples - exposure * exposure).max(0.0);
+        let variance = (self.luma_deviation / samples).max(0.0);
         // A picture with no light in it carries no cast to correct, so the
         // white balance of a black picture reads as neutral.
-        let level = if exposure > 1e-9 { exposure } else { 1.0 };
+        let level = if exposure > 0.0 { exposure } else { 1.0 };
         let white_balance = [
             mean_rgb[0] / level,
             mean_rgb[1] / level,
             mean_rgb[2] / level,
         ];
-        let mut distribution = vec![0.0; self.bins];
+        let mut distribution = self.histogram;
         if self.colour_weight > 0.0 {
-            for (slot, value) in distribution.iter_mut().zip(self.histogram.iter()) {
-                *slot = value / self.colour_weight;
+            for weight in &mut distribution {
+                *weight /= self.colour_weight;
             }
         }
         ColorSignature {
@@ -280,22 +278,22 @@ impl MatchParameters {
     /// everything takes the whole correction. The factors that scale the
     /// picture are blended in the logarithmic scale, because a factor of two
     /// and a factor of half are the same distance apart.
-    pub fn blended(neutral: &MatchParameters, solved: &MatchParameters, strength: f64) -> MatchParameters {
+    pub fn blended(
+        neutral: &MatchParameters,
+        solved: &MatchParameters,
+        strength: f64,
+    ) -> MatchParameters {
         let share = strength.clamp(0.0, 1.0);
-        let geometric = |solved: f64| solved.max(1e-6).powf(share);
+        let geometric = |solved: f64| solved.powf(share);
         let mut band_saturation = Vec::with_capacity(solved.band_saturation.len());
         for (index, factor) in solved.band_saturation.iter().enumerate() {
-            let base = neutral
-                .band_saturation
-                .get(index)
-                .copied()
-                .unwrap_or(1.0);
-            band_saturation.push(base.powf(1.0 - share) * factor.max(1e-6).powf(share));
+            let base = neutral.band_saturation.get(index).copied().unwrap_or(1.0);
+            band_saturation.push(base.powf(1.0 - share) * factor.powf(share));
         }
         let mut band_luminance = Vec::with_capacity(solved.band_luminance.len());
         for (index, factor) in solved.band_luminance.iter().enumerate() {
             let base = neutral.band_luminance.get(index).copied().unwrap_or(1.0);
-            band_luminance.push(base.powf(1.0 - share) * factor.max(1e-6).powf(share));
+            band_luminance.push(base.powf(1.0 - share) * factor.powf(share));
         }
         MatchParameters {
             gain: [
@@ -336,15 +334,11 @@ impl MatchParameters {
             let step = 360.0 / bins as f64;
             for band in 0..bins {
                 let saturation = self.band_saturation[band];
-                let luminance = self
-                    .band_luminance
-                    .get(band)
-                    .copied()
-                    .unwrap_or(1.0);
+                let luminance = self.band_luminance.get(band).copied().unwrap_or(1.0);
                 if (saturation - 1.0).abs() < 1e-9 && (luminance - 1.0).abs() < 1e-9 {
                     continue;
                 }
-                let centre = band as f64 * step;
+                let centre = (band as f64 + 0.5) * step;
                 keys.push(Key {
                     range: HslRange {
                         hue_low: centre - step * 0.5,
@@ -479,6 +473,9 @@ pub struct MatchOptions {
     pub analysis_frames: usize,
     /// The number of solver passes the match takes.
     pub iterations: usize,
+    /// Fraction of the measured log correction taken on each pass.
+    pub damping: f64,
+    pub contrast_damping: f64,
     /// The number of workers the picture is worked on.
     pub workers: usize,
 }
@@ -575,24 +572,6 @@ const DAMPING: f64 = 0.7;
 /// contrast.
 const CONTRAST_DAMPING: f64 = 0.6;
 
-/// The smallest gain a solver pass will leave behind.
-const MIN_GAIN: f64 = 0.05;
-
-/// The largest gain a solver pass will leave behind.
-const MAX_GAIN: f64 = 20.0;
-
-/// The smallest exponent a solver pass will leave behind.
-const MIN_EXPONENT: f64 = 0.2;
-
-/// The largest exponent a solver pass will leave behind.
-const MAX_EXPONENT: f64 = 5.0;
-
-/// The largest correction a solver pass will make in one go.
-const MAX_STEP: f64 = 1.4;
-
-/// The smallest correction a solver pass will make in one go.
-const MIN_STEP: f64 = 1.0 / MAX_STEP;
-
 /// A solved match.
 #[derive(Clone, Debug)]
 pub struct SolvedMatch {
@@ -603,22 +582,25 @@ pub struct SolvedMatch {
 }
 
 /// Measures the frames and reads the measurement.
-fn measure_frames(frames: &[Frame], bins: usize) -> ColorSignature {
-    let mut measurement = Measurement::new(bins);
+fn measure_frames<'a>(
+    frames: impl IntoIterator<Item = &'a Frame>,
+    bins: usize,
+) -> R<ColorSignature> {
+    let mut measurement = Measurement::new(bins)?;
     for frame in frames {
         measurement.add(frame);
     }
-    measurement.signature()
+    Ok(measurement.signature())
 }
 
 /// Measures the frames once the grading has been applied.
-fn measure_graded(
-    frames: &[Frame],
+fn measure_graded<'a>(
+    frames: impl IntoIterator<Item = &'a Frame>,
     parameters: &MatchParameters,
     options: &MatchOptions,
 ) -> R<ColorSignature> {
     let pipeline = parameters.to_pipeline();
-    let mut measurement = Measurement::new(options.bins);
+    let mut measurement = Measurement::new(options.bins)?;
     for frame in frames {
         let graded = pipeline.apply(frame, options.workers)?;
         measurement.add(&graded);
@@ -633,87 +615,124 @@ fn measure_graded(
 /// measurement showed. Every pass therefore reads the picture the pipeline
 /// really produces, and the answer is the one the grading reaches rather
 /// than the one a formula predicts.
-pub fn solve(
+fn solve<'a>(
     reference: &ColorSignature,
-    frames: &[Frame],
+    frames: impl IntoIterator<Item = &'a Frame> + Clone,
     options: &MatchOptions,
 ) -> R<SolvedMatch> {
-    let target = measure_frames(frames, options.bins);
+    let target = measure_frames(frames.clone(), options.bins)?;
     let mut parameters = MatchParameters::neutral(options.bins);
+    let score = |signature: &ColorSignature| {
+        let residual = Residual::between(reference, signature);
+        options
+            .attributes
+            .iter()
+            .map(|attribute| match attribute.as_str() {
+                "exposure" => residual.exposure,
+                "white_balance" => residual.white_balance.iter().sum::<f64>() / 3.0,
+                "contrast" => residual.contrast,
+                "saturation" => residual.saturation,
+                "color_distribution" => residual.distribution,
+                _ => unreachable!("attributes are validated before solving"),
+            })
+            .sum::<f64>()
+    };
+    let mut best_score = score(&target);
+    let mut best = SolvedMatch {
+        parameters: parameters.clone(),
+        corrected: target.clone(),
+    };
+    if best_score == 0.0 {
+        return Ok(best);
+    }
 
-    // The first candidate comes from the ratios the attributes show.
-    if options.carries("exposure") && target.exposure > 1e-9 {
-        let scale = (reference.exposure / target.exposure).clamp(MIN_GAIN, MAX_GAIN);
-        for slot in parameters.gain.iter_mut() {
-            *slot = scale;
-        }
+    // A ratio is undefined for an absent signal. Zero is valid for a
+    // gain or saturation, but the midtone wheel requires a positive power.
+    let ratio = |want: f64, have: f64| if have > 0.0 { want / have } else { 1.0 };
+    if options.carries("exposure") {
+        parameters
+            .gain
+            .fill(ratio(reference.exposure, target.exposure));
     }
     if options.carries("white_balance") {
-        for channel in 0..3 {
-            if target.white_balance[channel] > 1e-9 {
-                let ratio =
-                    (reference.white_balance[channel] / target.white_balance[channel]).clamp(MIN_GAIN, MAX_GAIN);
-                parameters.gain[channel] *= ratio;
-            }
+        for i in 0..3 {
+            parameters.gain[i] *= ratio(reference.white_balance[i], target.white_balance[i]);
         }
     }
-    if options.carries("contrast") && target.contrast > 1e-9 {
-        let ratio = (reference.contrast / target.contrast).clamp(MIN_EXPONENT, MAX_EXPONENT);
-        for slot in parameters.exponent.iter_mut() {
-            *slot = ratio;
-        }
+    if options.carries("contrast") && reference.contrast > 0.0 {
+        parameters
+            .exponent
+            .fill(ratio(reference.contrast, target.contrast));
     }
 
-    let mut corrected = measure_graded(frames, &parameters, options)?;
-    for _ in 0..options.iterations {
-        if options.carries("exposure") && corrected.exposure > 1e-9 {
-            let scale = (reference.exposure / corrected.exposure)
-                .clamp(MIN_STEP, MAX_STEP)
-                .powf(DAMPING);
-            for slot in parameters.gain.iter_mut() {
-                *slot = (*slot * scale).clamp(MIN_GAIN, MAX_GAIN);
+    // The initial estimate and each refinement are evaluated on the original
+    // frames. Keep the best measured result if gamut clipping causes a later
+    // pass to overshoot. No gain or step ceiling is imposed.
+    for pass in 0..=options.iterations {
+        if !parameters
+            .gain
+            .iter()
+            .chain(&parameters.exponent)
+            .chain(&parameters.band_saturation)
+            .chain([&parameters.saturation])
+            .all(|n| n.is_finite())
+            || parameters.exponent.iter().any(|n| 1.0 + (n - 1.0) <= 0.0)
+        {
+            // This candidate is outside the representable wheel domain.
+            break;
+        }
+        let corrected = measure_graded(frames.clone(), &parameters, options)?;
+        let error = score(&corrected);
+        if error < best_score {
+            best_score = error;
+            best = SolvedMatch {
+                parameters: parameters.clone(),
+                corrected: corrected.clone(),
+            };
+        }
+        if best_score == 0.0 || pass == options.iterations {
+            break;
+        }
+        let previous = parameters.clone();
+        let step = |want, have| ratio(want, have).powf(options.damping);
+        if options.carries("exposure") {
+            let scale = step(reference.exposure, corrected.exposure);
+            for gain in &mut parameters.gain {
+                *gain *= scale;
             }
         }
         if options.carries("white_balance") {
-            for channel in 0..3 {
-                if corrected.white_balance[channel] > 1e-9 {
-                    let ratio = (reference.white_balance[channel] / corrected.white_balance[channel])
-                        .clamp(MIN_STEP, MAX_STEP)
-                        .powf(DAMPING);
-                    parameters.gain[channel] =
-                        (parameters.gain[channel] * ratio).clamp(MIN_GAIN, MAX_GAIN);
-                }
+            for i in 0..3 {
+                parameters.gain[i] *= step(reference.white_balance[i], corrected.white_balance[i]);
             }
         }
-        if options.carries("contrast") && corrected.contrast > 1e-9 {
-            let ratio = (reference.contrast / corrected.contrast)
-                .clamp(MIN_STEP, MAX_STEP)
-                .powf(CONTRAST_DAMPING);
-            for slot in parameters.exponent.iter_mut() {
-                *slot = (*slot * ratio).clamp(MIN_EXPONENT, MAX_EXPONENT);
+        if options.carries("contrast") && reference.contrast > 0.0 {
+            let scale =
+                ratio(reference.contrast, corrected.contrast).powf(options.contrast_damping);
+            for exponent in &mut parameters.exponent {
+                *exponent *= scale;
             }
         }
-        if options.carries("saturation") && corrected.saturation > 1e-9 {
-            let ratio = (reference.saturation / corrected.saturation)
-                .clamp(MIN_STEP, MAX_STEP)
-                .powf(DAMPING);
-            parameters.saturation = (parameters.saturation * ratio).clamp(0.0, 8.0);
+        if options.carries("saturation") {
+            parameters.saturation *= step(reference.saturation, corrected.saturation);
         }
         if options.carries("color_distribution") {
-            let (turn, bands) = distribution_correction(&reference.distribution, &corrected.distribution);
-            parameters.hue_turn = turn;
-            parameters.band_saturation = bands;
-            parameters.band_luminance = vec![1.0; options.bins];
+            let (turn, bands) =
+                distribution_correction(&reference.distribution, &corrected.distribution);
+            // Keys operate before the global rotation, whereas the residual
+            // is measured after it. Map the correction back to source hues.
+            let offset = (parameters.hue_turn.rem_euclid(360.0) * options.bins as f64 / 360.0)
+                .round() as usize;
+            for (i, factor) in parameters.band_saturation.iter_mut().enumerate() {
+                *factor *= bands[(i + offset) % options.bins].powf(options.damping);
+            }
+            parameters.hue_turn = (parameters.hue_turn + turn + 180.0).rem_euclid(360.0) - 180.0;
+        }
+        if parameters == previous {
+            break;
         }
     }
-
-    // The last pass measures the candidate it has, so the picture the
-    // operation reports is the picture the grading really carries.
-    corrected = measure_graded(frames, &parameters, options)?;
-    Ok(SolvedMatch {
-        parameters,
-        corrected,
-    })
+    Ok(best)
 }
 
 /// The turn and the per-band factors that carry a colour distribution onto
@@ -729,27 +748,28 @@ fn distribution_correction(reference: &[f64], target: &[f64]) -> (f64, Vec<f64>)
     if bins == 0 {
         return (0.0, Vec::new());
     }
-    let score = |rotation: usize| -> f64 {
-        let mut total = 0.0;
-        for index in 0..bins {
-            let rotated = (index + bins - rotation % bins) % bins;
-            total += reference[index] * target[rotated];
-        }
-        total
-    };
-    let mut best = 0usize;
-    let mut best_score = f64::MIN;
-    for rotation in 0..bins {
-        let value = score(rotation);
-        if value > best_score {
-            best_score = value;
-            best = rotation;
+    // Sparse histograms need work proportional to populated pairs, not
+    // every possible pair of bins in a high-resolution request.
+    let populated: Vec<_> = target
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| **n > 0.0)
+        .collect();
+    let mut scores = vec![0.0; bins];
+    for (i, &weight) in reference.iter().enumerate().filter(|(_, n)| **n > 0.0) {
+        for &(j, &amount) in &populated {
+            scores[(i + bins - j) % bins] += weight * amount;
         }
     }
-    // The agreement rises and falls around the best rotation, so the place
-    // between two bands that agrees most is read off the curve.
-    let before = score((best + bins - 1) % bins);
-    let after = score((best + 1) % bins);
+    let mut best = 0;
+    for i in 1..bins {
+        if scores[i] > scores[best] {
+            best = i;
+        }
+    }
+    let best_score = scores[best];
+    let before = scores[(best + bins - 1) % bins];
+    let after = scores[(best + 1) % bins];
     let curve = before - 2.0 * best_score + after;
     let shift = if curve.abs() > 1e-12 {
         (0.5 * (before - after) / curve).clamp(-0.5, 0.5)
@@ -762,9 +782,9 @@ fn distribution_correction(reference: &[f64], target: &[f64]) -> (f64, Vec<f64>)
     for index in 0..bins {
         let landed = (index + best) % bins;
         let have = target[index];
-        if have > 1e-9 {
+        if have > 0.0 {
             let want = reference[landed];
-            bands[index] = (want / have).sqrt().clamp(0.25, 4.0);
+            bands[index] = (want / have).sqrt();
         }
     }
     // The factors are scaled so that they move the colour between the bands
@@ -777,7 +797,7 @@ fn distribution_correction(reference: &[f64], target: &[f64]) -> (f64, Vec<f64>)
         / bands.len().max(1) as f64;
     let scale = mean.exp();
     for factor in bands.iter_mut() {
-        *factor = (*factor / scale).clamp(0.25, 4.0);
+        *factor /= scale;
     }
     (turn, bands)
 }
@@ -789,7 +809,7 @@ fn distribution_correction(reference: &[f64], target: &[f64]) -> (f64, Vec<f64>)
 /// One shot of the sequence: a target clip and the grading it carries.
 struct Shot {
     path: PathBuf,
-    frames: Vec<Frame>,
+    samples: Samples,
     before: ColorSignature,
     parameters: MatchParameters,
     after: ColorSignature,
@@ -805,38 +825,31 @@ struct Shot {
 /// - `smoothed` solves every shot on its own and then evens the
 ///   corrections out along the sequence, so the correction moves from shot
 ///   to shot without jumping.
-fn solve_sequence(
-    reference: &ColorSignature,
-    shots: &mut [Shot],
-    options: &MatchOptions,
-) -> R<()> {
+fn solve_sequence(reference: &ColorSignature, shots: &mut [Shot], options: &MatchOptions) -> R<()> {
     match options.consistency.as_str() {
         "sequence" => {
-            let mut pooled = Vec::new();
-            for shot in shots.iter() {
-                pooled.extend(shot.frames.iter().cloned());
-            }
-            let solved = solve(reference, &pooled, options)?;
+            let pooled = shots.iter().flat_map(|shot| &shot.samples.frames);
+            let solved = solve(reference, pooled, options)?;
             for shot in shots.iter_mut() {
                 shot.parameters = solved.parameters.clone();
-                shot.after = measure_graded(&shot.frames, &shot.parameters, options)?;
+                shot.after = measure_graded(&shot.samples.frames, &shot.parameters, options)?;
             }
         }
         "smoothed" => {
             for shot in shots.iter_mut() {
-                let solved = solve(reference, &shot.frames, options)?;
+                let solved = solve(reference, &shot.samples.frames, options)?;
                 shot.parameters = solved.parameters;
                 shot.after = solved.corrected;
             }
             let smoothed = smooth_parameters(shots, options.consistency_window);
             for (shot, parameters) in shots.iter_mut().zip(smoothed.into_iter()) {
                 shot.parameters = parameters;
-                shot.after = measure_graded(&shot.frames, &shot.parameters, options)?;
+                shot.after = measure_graded(&shot.samples.frames, &shot.parameters, options)?;
             }
         }
         _ => {
             for shot in shots.iter_mut() {
-                let solved = solve(reference, &shot.frames, options)?;
+                let solved = solve(reference, &shot.samples.frames, options)?;
                 shot.parameters = solved.parameters;
                 shot.after = solved.corrected;
             }
@@ -860,23 +873,23 @@ fn smooth_parameters(shots: &[Shot], window: usize) -> Vec<MatchParameters> {
             let mut exponent = [0.0f64; 3];
             let mut lift = [0.0f64; 3];
             let mut saturation = 0.0f64;
-            let mut hue_turn = 0.0f64;
+            let (mut hue_x, mut hue_y) = (0.0, 0.0);
             let mut band_saturation = vec![0.0f64; shots[0].parameters.band_saturation.len()];
             let mut band_luminance = vec![0.0f64; shots[0].parameters.band_luminance.len()];
             let mut count = 0usize;
-            for offset in -(radius as isize)..=(radius as isize) {
-                let at = index as isize + offset;
-                if at < 0 || at as usize >= shots.len() {
-                    continue;
-                }
-                let parameters = &shots[at as usize].parameters;
+            let start = index.saturating_sub(radius);
+            let end = index.saturating_add(window - radius).min(shots.len());
+            for shot in &shots[start..end] {
+                let parameters = &shot.parameters;
                 for channel in 0..3 {
                     gain[channel] += parameters.gain[channel].ln();
                     exponent[channel] += parameters.exponent[channel].ln();
                     lift[channel] += parameters.lift[channel];
                 }
                 saturation += parameters.saturation.ln();
-                hue_turn += parameters.hue_turn;
+                let (sin, cos) = parameters.hue_turn.to_radians().sin_cos();
+                hue_x += cos;
+                hue_y += sin;
                 for band in 0..band_saturation.len() {
                     band_saturation[band] += parameters
                         .band_saturation
@@ -908,7 +921,7 @@ fn smooth_parameters(shots: &[Shot], window: usize) -> Vec<MatchParameters> {
                 lift: [lift[0] / count, lift[1] / count, lift[2] / count],
                 pivot: shots[index].parameters.pivot,
                 saturation: (saturation / count).exp(),
-                hue_turn: hue_turn / count,
+                hue_turn: hue_y.atan2(hue_x).to_degrees(),
                 band_saturation: band_saturation
                     .iter()
                     .map(|value| (value / count).exp())
@@ -941,6 +954,8 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "distribution_bins",
             "analysis_frames",
             "iterations",
+            "damping",
+            "contrast_damping",
             "workers",
         ],
         "preview" => &[
@@ -955,6 +970,8 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "distribution_bins",
             "analysis_frames",
             "iterations",
+            "damping",
+            "contrast_damping",
             "workers",
             "frame",
             "timestamp_ms",
@@ -974,6 +991,8 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "distribution_bins",
             "analysis_frames",
             "iterations",
+            "damping",
+            "contrast_damping",
             "workers",
             "alpha",
             "output_depth",
@@ -991,7 +1010,10 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
             "distribution_bins",
             "analysis_frames",
             "iterations",
+            "damping",
+            "contrast_damping",
             "workers",
+            "lut_edge",
         ],
         other => {
             return Err(format!(
@@ -1030,7 +1052,11 @@ pub fn validate_request(input: &Value) -> R<String> {
         ));
     }
     let allowed = allowed_fields_for_action(&action)?;
-    refuse_unknown(object, allowed, &format!("the {action} action does not read"))?;
+    refuse_unknown(
+        object,
+        allowed,
+        &format!("the {action} action does not read"),
+    )?;
     Ok(action)
 }
 
@@ -1069,7 +1095,10 @@ fn all_fields() -> Vec<&'static str> {
 }
 
 /// The fields a saved default may carry: the runtime controls only.
-const DEFAULT_FIELDS: [&str; 8] = [
+const DEFAULT_FIELDS: [&str; 11] = [
+    "damping",
+    "contrast_damping",
+    "lut_edge",
     "match_strength",
     "attributes",
     "consistency",
@@ -1122,6 +1151,7 @@ pub fn validate_defaults(input: &Value) -> R<()> {
         ));
     }
     let _ = options_of(input)?;
+    color_scopes::validate_lut_edge(input)?;
     Ok(())
 }
 
@@ -1132,9 +1162,7 @@ fn options_of(input: &Value) -> R<MatchOptions> {
         Some(Value::Array(rows)) => {
             let mut names = Vec::with_capacity(rows.len());
             for row in rows.iter() {
-                let name = row
-                    .as_str()
-                    .ok_or("Every attribute must be text")?;
+                let name = row.as_str().ok_or("Every attribute must be text")?;
                 names.push(name.to_string());
             }
             names
@@ -1206,24 +1234,17 @@ fn options_of(input: &Value) -> R<MatchOptions> {
         None => DEFAULT_DISTRIBUTION_BINS,
         Some(value) => value,
     };
-    if !(2..=MAX_DISTRIBUTION_BINS).contains(&bins) {
-        return Err(format!(
-            "distribution_bins carries {bins}, which is outside the range from two to \
-             {MAX_DISTRIBUTION_BINS}"
-        ));
+    if bins < 2 {
+        return Err("distribution_bins must be at least two".into());
     }
+    std::alloc::Layout::array::<f64>(bins)
+        .map_err(|_| "distribution_bins exceeds the addressable sample range")?;
     let analysis_frames = match color_scopes::count_of(input, "analysis_frames")? {
         None => DEFAULT_ANALYSIS_FRAMES,
         Some(value) => value,
     };
     if analysis_frames == 0 {
         return Err("analysis_frames carries nothing, which measures no frame".into());
-    }
-    if analysis_frames > MAX_ANALYSIS_FRAMES {
-        return Err(format!(
-            "analysis_frames carries {analysis_frames}, which is more than the \
-             {MAX_ANALYSIS_FRAMES} frames a clip may be measured over"
-        ));
     }
     let iterations = match color_scopes::count_of(input, "iterations")? {
         None => DEFAULT_ITERATIONS,
@@ -1232,12 +1253,13 @@ fn options_of(input: &Value) -> R<MatchOptions> {
     if iterations == 0 {
         return Err("iterations carries nothing, which solves no match".into());
     }
-    if iterations > MAX_ITERATIONS {
-        return Err(format!(
-            "iterations carries {iterations}, which is more than the {MAX_ITERATIONS} passes a \
-             match may take"
-        ));
-    }
+    let damping = |name: &str, default| -> R<f64> {
+        let value = color_scopes::number_of(input, name)?.unwrap_or(default);
+        if !(value > 0.0 && value <= 1.0) {
+            return Err(format!("{name} must be greater than zero and at most one"));
+        }
+        Ok(value)
+    };
     let workers = match color_scopes::count_of(input, "workers")? {
         None => 0,
         Some(value) => value,
@@ -1250,6 +1272,8 @@ fn options_of(input: &Value) -> R<MatchOptions> {
         bins,
         analysis_frames,
         iterations,
+        damping: damping("damping", DAMPING)?,
+        contrast_damping: damping("contrast_damping", CONTRAST_DAMPING)?,
         workers: color_scopes::worker_count(workers),
     })
 }
@@ -1266,21 +1290,19 @@ fn targets_of(input: &Value) -> R<Vec<PathBuf>> {
             // one path written as text or as one row holding that path.
             let text = match row {
                 Value::String(text) => text.as_str(),
-                Value::Object(fields) => fields
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .ok_or("Every target must name a path")?,
+                Value::Object(fields) => {
+                    refuse_unknown(fields, &["path"], "a target row does not read")?;
+                    fields
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .ok_or("Every target must name a path")?
+                }
                 _ => return Err("Every target must be a path written as text".into()),
             };
             if text.trim().is_empty() {
                 return Err("A target carries empty text".into());
             }
             targets.push(PathBuf::from(text));
-        }
-    }
-    if targets.is_empty() {
-        if let Some(path) = color_scopes::path_of(input, "target")? {
-            targets.push(path);
         }
     }
     if targets.is_empty() {
@@ -1311,7 +1333,9 @@ fn selection_of(input: &Value) -> R<VideoSelection> {
         )),
         (None, None, Some(seconds)) => {
             if seconds < 0.0 {
-                return Err(format!("timestamp_seconds carries {seconds}, which is negative"));
+                return Err(format!(
+                    "timestamp_seconds carries {seconds}, which is negative"
+                ));
             }
             Ok(VideoSelection::TimestampNs(
                 (seconds * 1_000_000_000.0) as u64,
@@ -1321,23 +1345,34 @@ fn selection_of(input: &Value) -> R<VideoSelection> {
     }
 }
 
-/// Reads the frames a clip is measured over.
-///
-/// The frames are spread across the clip, so a clip whose colour changes
-/// over its length is measured over the length rather than at its head
-/// alone. A still picture carries one frame and is measured over it.
-fn sample_frames(path: &Path, count: usize, preserve: bool) -> R<Vec<Frame>> {
+struct Samples {
+    frames: Vec<Frame>,
+    movie: bool,
+    _lease: color_scopes::BudgetLease,
+}
+
+/// Classify the decoded content, including one-frame movies and sources
+/// without a conventional extension. Never duplicate short clips to fill
+/// a sampling request.
+fn sample_frames(path: &Path, count: usize, preserve: bool) -> R<Samples> {
     let first = color_scopes::read_source(path, VideoSelection::Default, preserve)?;
-    let total = first.total_frames.max(1);
-    let mut frames = vec![first.frame];
-    if count > 1 && total > 1 {
-        for index in 1..count {
-            let at = index * (total - 1) / (count - 1);
-            let decoded = color_scopes::read_source(path, VideoSelection::Frame(at), preserve)?;
-            frames.push(decoded.frame);
-        }
-    }
-    Ok(frames)
+    let movie = !matches!(first.format, "ppm" | "png" | "jpeg" | "bmp");
+    let count = count.min(first.total_frames);
+    let bytes = color_scopes::frame_resident_bytes(&first.frame)
+        .checked_mul(count as u64)
+        .ok_or("Analysis frame storage overflows")?;
+    let lease = color_scopes::reserve_budget(bytes)?;
+    let frames = if count > 1 {
+        drop(first.frame);
+        crate::engine_cli::scope_samples(path, first.format, first.total_frames, count, preserve)?
+    } else {
+        vec![first.frame]
+    };
+    Ok(Samples {
+        frames,
+        movie,
+        _lease: lease,
+    })
 }
 
 /// Reads the frame a request selects out of a clip.
@@ -1371,17 +1406,30 @@ pub fn operation(input: &Value) -> R<Value> {
         color_scopes::refuse_existing_destination(path, "report")?;
     }
 
-    let reference_frames =
-        sample_frames(&reference_path, options.analysis_frames, preserve)?;
-    let reference = measure_frames(&reference_frames, options.bins);
+    // Account for retained per-shot signatures and factors, plus the
+    // solver's working distributions. Respect the active resource policy.
+    let rows = targets
+        .len()
+        .checked_mul(8)
+        .and_then(|n| n.checked_add(16))
+        .ok_or("Too many clips to address")?;
+    let bytes = rows
+        .checked_mul(options.bins)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<f64>()))
+        .ok_or("distribution_bins overflows analysis storage")?;
+    let _distributions = color_scopes::reserve_budget(bytes as u64)?;
+    let reference = {
+        let samples = sample_frames(&reference_path, options.analysis_frames, preserve)?;
+        measure_frames(&samples.frames, options.bins)?
+    };
 
     let mut shots = Vec::with_capacity(targets.len());
     for target in targets.iter() {
-        let frames = sample_frames(target, options.analysis_frames, preserve)?;
-        let before = measure_frames(&frames, options.bins);
+        let samples = sample_frames(target, options.analysis_frames, preserve)?;
+        let before = measure_frames(&samples.frames, options.bins)?;
         shots.push(Shot {
             path: target.clone(),
-            frames,
+            samples,
             parameters: MatchParameters::neutral(options.bins),
             after: before.clone(),
             before,
@@ -1397,7 +1445,7 @@ pub fn operation(input: &Value) -> R<Value> {
         for shot in shots.iter_mut() {
             shot.parameters =
                 MatchParameters::blended(&neutral, &shot.parameters, options.strength);
-            shot.after = measure_graded(&shot.frames, &shot.parameters, &options)?;
+            shot.after = measure_graded(&shot.samples.frames, &shot.parameters, &options)?;
         }
     }
 
@@ -1407,12 +1455,20 @@ pub fn operation(input: &Value) -> R<Value> {
             report,
         ),
         "preview" => publish(
-            preview_result(input, &action, &options, &reference_path, &reference, &shots)?,
+            preview_result(
+                input,
+                &action,
+                &options,
+                &reference_path,
+                &reference,
+                &shots,
+            )?,
             report,
         ),
         "match" => {
             let outputs = match_targets(input, &options, &shots)?;
-            let mut result = analysis_result(&action, &options, &reference_path, &reference, &shots);
+            let mut result =
+                analysis_result(&action, &options, &reference_path, &reference, &shots);
             result["outputs"] = json!(outputs);
             publish(result, report)
         }
@@ -1420,18 +1476,20 @@ pub fn operation(input: &Value) -> R<Value> {
             let output = color_scopes::required_write_path(input, "output")?;
             color_scopes::validate_cube_output_path(&output)?;
             color_scopes::refuse_existing_destination(&output, "output")?;
-            let grading = shots
-                .first()
-                .map(|shot| shot.parameters.to_json())
-                .unwrap_or_else(|| Value::Object(Map::new()));
+            let grading = shots[0].parameters.to_json();
             let mut request = grading.as_object().cloned().unwrap_or_default();
             request.insert("action".into(), json!("export_lut"));
+            request.insert(
+                "lut_edge".into(),
+                json!(color_scopes::validate_lut_edge(input)?),
+            );
             request.insert("output".into(), json!(output));
             request.insert("workers".into(), json!(options.workers));
             let graded = color_scopes::operation(&Value::Object(request))?;
             let mut result =
                 analysis_result(&action, &options, &reference_path, &reference, &shots);
-            result["lut"] = graded.get("output").cloned().unwrap_or(json!(output));
+            result["lut"] = graded["output"].clone();
+            result["lut_edge"] = graded["lut_edge"].clone();
             publish(result, report)
         }
         other => Err(format!("Unknown clip colour match action {other}")),
@@ -1471,6 +1529,8 @@ fn analysis_result(
         "distribution_bins": options.bins,
         "analysis_frames": options.analysis_frames,
         "iterations": options.iterations,
+        "damping": options.damping,
+        "contrast_damping": options.contrast_damping,
         "shots": entries,
         "workers": options.workers,
     })
@@ -1490,10 +1550,10 @@ fn preview_result(
     let mut entries = Vec::with_capacity(shots.len());
     for shot in shots.iter() {
         let frame = selected_frame(&shot.path, selection, false)?;
-        let before = measure_frames(&[frame.clone()], options.bins);
+        let before = measure_frames(std::slice::from_ref(&frame), options.bins)?;
         let pipeline = shot.parameters.to_pipeline();
         let graded = pipeline.apply(&frame, options.workers)?;
-        let after = measure_frames(&[graded], options.bins);
+        let after = measure_frames(&[graded], options.bins)?;
         entries.push(json!({
             "target": shot.path,
             "before": before.to_json(),
@@ -1507,7 +1567,7 @@ fn preview_result(
 }
 
 /// The output path a matched clip is written to.
-fn output_for(input: &Value, options: &MatchOptions, shots: &[Shot]) -> R<Vec<(PathBuf, PathBuf)>> {
+fn output_for(input: &Value, shots: &[Shot]) -> R<Vec<(PathBuf, PathBuf)>> {
     let directory = color_scopes::write_path_of(input, "output_dir")?;
     let output = color_scopes::write_path_of(input, "output")?;
     if directory.is_some() && output.is_some() {
@@ -1521,13 +1581,16 @@ fn output_for(input: &Value, options: &MatchOptions, shots: &[Shot]) -> R<Vec<(P
             (None, Some(output)) => output.join(output_name(shot)),
             (None, None) => {
                 return Err(
-                    "The clip colour match request names no output to write the match to".into()
+                    "The clip colour match request names no output to write the match to".into(),
                 )
             }
         };
+        color_scopes::refuse_existing_destination(&path, "output")?;
+        if written.iter().any(|(_, previous)| previous == &path) {
+            return Err(format!("Multiple targets would write {}", path.display()));
+        }
         written.push((shot.path.clone(), path));
     }
-    let _ = options;
     Ok(written)
 }
 
@@ -1538,14 +1601,7 @@ fn output_name(shot: &Shot) -> String {
         .file_stem()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| "clip".to_string());
-    let extension = shot
-        .path
-        .extension()
-        .map(|name| name.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    // A movie is written as a movie, and everything else as a picture of
-    // the frame the colour operation grades.
-    if ["mov", "mp4", "m4v", "qt"].contains(&extension.as_str()) {
+    if shot.samples.movie {
         format!("{stem}.matched.mov")
     } else {
         format!("{stem}.matched.png")
@@ -1553,12 +1609,8 @@ fn output_name(shot: &Shot) -> String {
 }
 
 /// Writes the matched clips through the colour operation.
-fn match_targets(
-    input: &Value,
-    options: &MatchOptions,
-    shots: &[Shot],
-) -> R<Vec<Value>> {
-    let written = output_for(input, options, shots)?;
+fn match_targets(input: &Value, options: &MatchOptions, shots: &[Shot]) -> R<Vec<Value>> {
+    let written = output_for(input, shots)?;
     let mut results = Vec::with_capacity(written.len());
     for (shot, (source, output)) in shots.iter().zip(written.iter()) {
         let request = shot.parameters.to_json();
@@ -1578,8 +1630,9 @@ fn match_targets(
         results.push(json!({
             "target": source,
             "output": output,
-            "output_format": graded.get("output_format").cloned().unwrap_or(Value::Null),
-            "frames": graded.get("frames").cloned().unwrap_or(Value::Null),
+            "output_format": graded["output_format"],
+            "frames": if graded["output_format"] == "mov" { graded["frames"].clone() } else { json!(1) },
+            "output_depth": graded["output_depth"],
         }));
     }
     Ok(results)

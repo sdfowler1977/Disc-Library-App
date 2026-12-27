@@ -462,11 +462,16 @@ pub(super) fn index_budget(source: &Path) -> R<crate::color_scopes::BudgetLease>
 /// every compressed audio track and retaining its edit and sample timing tables.
 pub(super) fn render(
     source: &Path,
+    output: &Path,
     out: &mut File,
     preserve: bool,
     cancelled: &dyn Fn() -> bool,
     grade: &mut dyn FnMut(Frame) -> R<Vec<u8>>,
 ) -> R<usize> {
+    let format = super::scope_container(source)?;
+    if !matches!(format, "mp4" | "mov") {
+        return render_timeline(source, output, out, format, cancelled, grade);
+    }
     let mut input = File::open(source).map_err(|e| e.to_string())?;
     let len = input.metadata().map_err(|e| e.to_string())?.len();
     let mut media = Vec::new();
@@ -533,108 +538,28 @@ pub(super) fn render(
     let video_header = out.stream_position().map_err(|e| e.to_string())?;
     out.write_all(&[0; 16]).map_err(|e| e.to_string())?;
     let video_offset = video_header + 16;
-    // Decode the source once. AVC returns the just-decoded picture while
-    // HEVC drains a display queue. Keep only pending reorder pictures.
-    use crate::legacy_footage::hevc::dec::HvccStreamDecoder;
-    use crate::media_pipeline::h264::BaselineH264Decoder;
-    use crate::media_pipeline::mp4;
-    let tracks = mp4::read_tracks(source)?;
-    let video = tracks
-        .iter()
-        .find(|t| t.is_video())
-        .ok_or("Movie has no video track")?;
-    if video.sizes.len() != durations.len() || video.sample_durations.len() != durations.len() {
-        return Err("Movie sample tables disagree".into());
-    }
-    let mut avc = None;
-    let mut hevc = None;
-    match video.codec.as_str() {
-        "avc1" | "avc3" => avc = Some(BaselineH264Decoder::from_avcc(&video.avcc_record)?),
-        "hvc1" | "hev1" => hevc = Some(HvccStreamDecoder::from_hvcc(&video.avcc_record)?),
-        "png " | "jpeg" | "mjpg" => (),
-        _ => return Err(format!("Unsupported movie codec {}", video.codec)),
-    }
-    let _decode =
-        super::scope_decode_budget(video.width.into(), video.height.into(), hevc.is_some())?;
-    let _packet = reserve_budget(
-        u64::from(video.sizes.iter().copied().max().unwrap_or_default()).saturating_mul(3),
-    )?;
-    let tags = video
-        .color_description
-        .map(|(p, t, m, f)| (Some(p), Some(t), Some(m), f))
-        .unwrap_or_default();
-    let mut tick = 0i128;
-    let mut order: Vec<_> = video
-        .sample_durations
-        .iter()
-        .enumerate()
-        .map(|(i, &delta)| {
-            let pts = tick
-                + i128::from(
-                    video
-                        .composition_offsets
-                        .get(i)
-                        .copied()
-                        .unwrap_or_default(),
-                );
-            tick += i128::from(delta);
-            (pts, i)
-        })
-        .collect();
-    order.sort_unstable();
-    let mut next = 0;
-    let mut pending = HashMap::new();
-    let mut ready = VecDeque::new();
     let mut sizes = Vec::with_capacity(durations.len());
     let mut dimensions = None;
-    for (_, target) in order {
-        if cancelled() {
-            return Err("Movie grade cancelled".into());
-        }
-        let picture = if let Some(decoder) = &mut avc {
-            while next <= target {
-                let sample = mp4::read_sample(&mut input, video, next)?;
-                let decoded = decoder.decode_avcc_sample(&sample)?;
-                let lease = reserve_budget((decoded.y.len() as u64).saturating_mul(6))?;
-                pending.insert(
-                    next,
-                    (super::scope_avc_picture(decoder, decoded, tags)?, lease),
-                );
-                next += 1;
+    visit_iso(
+        source,
+        &mut input,
+        preserve,
+        durations.len(),
+        cancelled,
+        &mut |picture| {
+            let p = grade(picture)?;
+            let dim = png_size(&p)?;
+            if let Some(old) = dimensions {
+                if old != dim {
+                    return Err("movie frame dimensions changed".into());
+                }
+            } else {
+                dimensions = Some(dim)
             }
-            pending
-                .remove(&target)
-                .ok_or("Missing AVC presentation picture")?
-                .0
-        } else if let Some(decoder) = &mut hevc {
-            while ready.is_empty() && next < durations.len() {
-                let sample = mp4::read_sample(&mut input, video, next)?;
-                ready.extend(decoder.push_signal(&sample)?);
-                next += 1;
-            }
-            if ready.is_empty() {
-                ready.extend(decoder.flush_signal());
-            }
-            let p = ready
-                .pop_front()
-                .ok_or("Missing HEVC presentation picture")?;
-            super::scope_signal(p.width, p.height, &p.y, &p.u, &p.v, p.depth, p.color, tags)?
-        } else {
-            let sample = mp4::read_sample(&mut input, video, target)?;
-            crate::color_scopes::decode_still_picture(source, &sample, preserve)?.0
-        };
-        let p = grade(picture)?;
-        let dim = png_size(&p)?;
-        if let Some(old) = dimensions {
-            if old != dim {
-                return Err("movie frame dimensions changed".into());
-            }
-        } else {
-            dimensions = Some(dim)
-        }
-        sizes.push(u32::try_from(p.len()).map_err(|_| "PNG sample exceeds 4 GiB")?);
-        out.write_all(&p).map_err(|e| e.to_string())?
-    }
+            sizes.push(u32::try_from(p.len()).map_err(|_| "PNG sample exceeds 4 GiB")?);
+            out.write_all(&p).map_err(|e| e.to_string())
+        },
+    )?;
     chunks.sort_unstable_by_key(|c| c.0);
     let mut mapping = HashMap::new();
     for (old, bytes) in chunks {
@@ -697,4 +622,386 @@ pub(super) fn render(
     out.write_all(&atom(b"moov", &body)?)
         .map_err(|e| e.to_string())?;
     Ok(sizes.len())
+}
+
+fn visit_iso(
+    source: &Path,
+    input: &mut File,
+    preserve: bool,
+    count: usize,
+    cancelled: &dyn Fn() -> bool,
+    visit: &mut dyn FnMut(Frame) -> R<()>,
+) -> R<()> {
+    use crate::media_pipeline::mp4;
+    let tracks = mp4::read_tracks(source)?;
+    let video = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .ok_or("Movie has no video track")?;
+    if video.sizes.len() != count || video.sample_durations.len() != count {
+        return Err("Movie sample tables disagree".into());
+    }
+    let _packet = reserve_budget(
+        u64::from(video.sizes.iter().copied().max().unwrap_or_default()).saturating_mul(3),
+    )?;
+    let tags = video
+        .color_description
+        .map(|(p, t, m, f)| (Some(p), Some(t), Some(m), f))
+        .unwrap_or_default();
+    let mut tick = 0i128;
+    let mut order: Vec<_> = video
+        .sample_durations
+        .iter()
+        .enumerate()
+        .map(|(i, &delta)| {
+            let pts = tick
+                + i128::from(
+                    video
+                        .composition_offsets
+                        .get(i)
+                        .copied()
+                        .unwrap_or_default(),
+                );
+            tick += i128::from(delta);
+            (pts, i)
+        })
+        .collect();
+    order.sort_unstable();
+
+    visit_ordered(
+        source,
+        preserve,
+        &video.codec,
+        &video.avcc_record,
+        tags,
+        (video.width.into(), video.height.into()),
+        order.into_iter().map(|(_, i)| i),
+        |i| mp4::read_sample(input, video, i),
+        cancelled,
+        visit,
+    )
+}
+
+/// Decode once in packet order and deliver each picture in presentation
+/// order. Only reordered pictures need to stay resident between callbacks.
+fn visit_ordered(
+    source: &Path,
+    preserve: bool,
+    codec: &str,
+    config: &[u8],
+    tags: super::SignalTags,
+    dimensions: (u64, u64),
+    order: impl ExactSizeIterator<Item = usize>,
+    mut packet: impl FnMut(usize) -> R<Vec<u8>>,
+    cancelled: &dyn Fn() -> bool,
+    visit: &mut dyn FnMut(Frame) -> R<()>,
+) -> R<()> {
+    use crate::legacy_footage::hevc::dec::HvccStreamDecoder;
+    use crate::media_pipeline::h264::BaselineH264Decoder;
+    let count = order.len();
+    let mut avc = None;
+    let mut hevc = None;
+    match codec {
+        "avc1" | "avc3" => avc = Some(BaselineH264Decoder::from_avcc(config)?),
+        "hvc1" | "hev1" => hevc = Some(HvccStreamDecoder::from_hvcc(config)?),
+        "png " | "jpeg" | "mjpg" => (),
+        _ => return Err(format!("Unsupported movie codec {}", codec)),
+    }
+    let _decode = super::scope_decode_budget(dimensions.0, dimensions.1, hevc.is_some())?;
+    let mut next = 0;
+    let mut pending = HashMap::new();
+    let mut ready = VecDeque::new();
+    for target in order {
+        if cancelled() {
+            return Err("Movie grade cancelled".into());
+        }
+        let picture = if let Some(decoder) = &mut avc {
+            while next <= target {
+                let sample = packet(next)?;
+                let decoded = decoder.decode_avcc_sample(&sample)?;
+                let lease = reserve_budget((decoded.y.len() as u64).saturating_mul(6))?;
+                pending.insert(
+                    next,
+                    (super::scope_avc_picture(decoder, decoded, tags)?, lease),
+                );
+                next += 1;
+            }
+            pending
+                .remove(&target)
+                .ok_or("Missing AVC presentation picture")?
+                .0
+        } else if let Some(decoder) = &mut hevc {
+            while ready.is_empty() && next < count {
+                let sample = packet(next)?;
+                ready.extend(decoder.push_signal(&sample)?);
+                next += 1;
+            }
+            if ready.is_empty() {
+                ready.extend(decoder.flush_signal());
+            }
+            let p = ready
+                .pop_front()
+                .ok_or("Missing HEVC presentation picture")?;
+            super::scope_signal(p.width, p.height, &p.y, &p.u, &p.v, p.depth, p.color, tags)?
+        } else {
+            let sample = packet(target)?;
+            crate::color_scopes::decode_still_picture(source, &sample, preserve)?.0
+        };
+        visit(picture)?;
+    }
+    Ok(())
+}
+
+fn visit_matroska(
+    source: &Path,
+    track: &crate::legacy_footage::MatroskaVideoPackets,
+    cancelled: &dyn Fn() -> bool,
+    visit: &mut dyn FnMut(Frame) -> R<()>,
+) -> R<()> {
+    let codec = match track.codec.as_str() {
+        "V_MPEGH/ISO/HEVC" => "hvc1",
+        "V_MPEG4/ISO/AVC" => "avc1",
+        other => return Err(format!("Unsupported Matroska video codec {other}")),
+    };
+    visit_ordered(
+        source,
+        false,
+        codec,
+        &track.config,
+        super::scope_matroska_tags(track)?,
+        (track.width as u64, track.height as u64),
+        track.display_to_decode.iter().copied(),
+        |i| Ok(track.packets[i].clone()),
+        cancelled,
+        visit,
+    )
+}
+
+use crate::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer, PcmDepth};
+
+/// Keep the original presentation timestamps, including the last picture's
+/// duration. A common tick avoids overflowing a 32-bit sample delta for a
+/// long hold while retaining nanosecond resolution when the clock needs it.
+fn matroska_clock(track: &crate::legacy_footage::MatroskaVideoPackets) -> R<(u32, Vec<u32>)> {
+    let end = track.duration_ns.ok_or("Matroska has no end timestamp")?;
+    let mut tick_ns = 1_000_000u64; // also retain millisecond edit offsets
+    let mut intervals = Vec::new();
+    intervals
+        .try_reserve_exact(track.packets.len())
+        .map_err(|e| e.to_string())?;
+    let mut next = end;
+    for &i in track.display_to_decode.iter().rev() {
+        let start = u64::try_from(track.pts_ns[i]).map_err(|_| "Negative Matroska timestamp")?;
+        let duration = next
+            .checked_sub(start)
+            .filter(|&n| n > 0)
+            .ok_or("Matroska presentation times must increase")?;
+        intervals.push(duration);
+        next = start;
+        let mut b = duration;
+        while b != 0 {
+            (tick_ns, b) = (b, tick_ns % b);
+        }
+    }
+    let durations = intervals
+        .into_iter()
+        .rev()
+        .map(|v| {
+            u32::try_from(v / tick_ns)
+                .map_err(|_| "Matroska picture interval exceeds MOV precision")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(((1_000_000_000 / tick_ns) as u32, durations))
+}
+
+fn write_sound(
+    writer: &mut Mp4Writer,
+    audio: &[crate::audio_mastering::Soundtrack],
+    cancelled: &dyn Fn() -> bool,
+) -> R<()> {
+    for sound in audio {
+        if sound.channels == 0
+            || sound.sample_rate == 0
+            || sound.samples.is_empty()
+            || sound.samples.len() % sound.channels != 0
+        {
+            return Err("Invalid soundtrack geometry".into());
+        }
+        let id = writer.add_audio(AudioTrackSpec::pcm(
+            "",
+            sound.language,
+            sound.sample_rate,
+            u16::try_from(sound.channels).map_err(|_| "Too many audio channels for MOV")?,
+            if sound.source_pcm_bits == Some(16) {
+                PcmDepth::Bits16
+            } else {
+                PcmDepth::Bits24
+            },
+        ));
+        for chunk in sound.samples.chunks(4096 * sound.channels) {
+            if cancelled() {
+                return Err("Movie grade cancelled".into());
+            }
+            writer.write_pcm_samples(id, chunk)?;
+        }
+    }
+    Ok(())
+}
+
+/// Non-ISO containers have no source movie atoms to rewrite. Mux the same
+/// graded lossless samples into a new MOV on the exclusive staging handle.
+fn render_timeline(
+    source: &Path,
+    output: &Path,
+    out: &File,
+    format: &str,
+    cancelled: &dyn Fn() -> bool,
+    grade: &mut dyn FnMut(Frame) -> R<Vec<u8>>,
+) -> R<usize> {
+    let len = std::fs::metadata(source).map_err(|e| e.to_string())?.len();
+    let _container = reserve_budget(len.saturating_mul(3))?;
+    let mut writer = None;
+    let mut dimensions = None;
+    let mut count = 0;
+    let mut emit = |picture: Frame| -> R<()> {
+        if cancelled() {
+            return Err("Movie grade cancelled".into());
+        }
+        let png = grade(picture)?;
+        let dim = png_size(&png)?;
+        if dimensions.is_some_and(|old| old != dim) {
+            return Err("Movie frame dimensions changed".into());
+        }
+        if dim.0 > u16::MAX as u32 || dim.1 > u16::MAX as u32 {
+            return Err("Picture dimensions exceed the MOV sample entry".into());
+        }
+        if writer.is_none() {
+            let mut movie = Mp4Writer::create_with_file(
+                output,
+                out.try_clone().map_err(|e| e.to_string())?,
+                dim.0,
+                dim.1,
+                1,
+                &Default::default(),
+                &[],
+            )?;
+            movie.set_yolo(crate::memory_budget::shared_config().mode.is_yolo())?;
+            movie.set_video_codec(*b"png ", [0; 4], Vec::new());
+            movie.set_video_sample_depth(dim.2);
+            dimensions = Some(dim);
+            writer = Some(movie);
+        }
+        writer
+            .as_mut()
+            .ok_or("Movie has no video track")?
+            .write_video_sample(&png, true)?;
+        count += 1;
+        Ok(())
+    };
+    let movie = if format == "mkv" {
+        let track = crate::legacy_footage::matroska_video_packets(source)?;
+        let (scale, durations) = matroska_clock(&track)?;
+        visit_matroska(source, &track, cancelled, &mut emit)?;
+        drop(track);
+        let mut movie = writer.ok_or("Matroska contains no pictures")?;
+        movie.set_picture_rate(scale, durations[0])?;
+        movie.set_video_durations(&durations)?;
+        match crate::legacy_footage::matroska_compressed_audio(source)? {
+            Some(tracks) => {
+                let delay = tracks.iter().map(|t| t.video_delay_ms).max().unwrap_or(0);
+                movie.set_video_delay_ms(delay)?;
+                for track in tracks {
+                    let id = movie.add_audio(track.spec);
+                    movie.set_audio_lead_ms(id, delay - track.video_delay_ms);
+                    movie.set_audio_media_start(id, track.media_start)?;
+                    if track.samples.len() != track.durations.len() {
+                        return Err("Audio timing count mismatch".into());
+                    }
+                    for (sample, duration) in track.samples.iter().zip(track.durations) {
+                        if cancelled() {
+                            return Err("Movie grade cancelled".into());
+                        }
+                        movie.write_audio_sample_with_duration(id, sample, duration)?;
+                    }
+                }
+            }
+            None => write_sound(
+                &mut movie,
+                &crate::legacy_footage::read_matroska_audio_only(source)?,
+                cancelled,
+            )?,
+        }
+        movie
+    } else {
+        let (clip, _leases) = super::scope_legacy_clip(source, format, len)?;
+        for rgb in &clip.frames {
+            emit(super::color_scopes_frame_from_rgb24(
+                clip.width,
+                clip.height,
+                rgb,
+            )?)?;
+        }
+        let mut movie = writer.ok_or("Movie contains no pictures")?;
+        movie.set_picture_rate(clip.fps.0, clip.fps.1)?;
+        write_sound(&mut movie, &clip.audio, cancelled)?;
+        movie
+    };
+    if cancelled() {
+        return Err("Movie grade cancelled".into());
+    }
+    movie.finish()?;
+    Ok(count)
+}
+
+/// Sample distinct presentation frames without restarting a decoder for
+/// each request. The first and last frame are included for any count >= 2.
+pub(crate) fn samples(
+    path: &Path,
+    format: &str,
+    total: usize,
+    count: usize,
+    preserve: bool,
+) -> R<Vec<Frame>> {
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(count)
+        .map_err(|e| e.to_string())?;
+    let index = |n: usize| ((n as u128 * (total - 1) as u128) / (count - 1) as u128) as usize;
+    let mut ordinal = 0;
+    let mut collect = |frame: Frame| -> R<()> {
+        if samples.len() < count && ordinal == index(samples.len()) {
+            samples.push(frame);
+        }
+        ordinal += 1;
+        Ok(())
+    };
+    if matches!(format, "mov" | "mp4") {
+        let _index = index_budget(path)?;
+        let _timeline = reserve_budget((total as u64).saturating_mul(96))?;
+        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        visit_iso(path, &mut file, preserve, total, &|| false, &mut collect)?;
+    } else {
+        let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+        let _container = reserve_budget(len.saturating_mul(3))?;
+        if format == "mkv" {
+            let track = crate::legacy_footage::matroska_video_packets(path)?;
+            visit_matroska(path, &track, &|| false, &mut collect)?;
+        } else {
+            let (clip, _leases) = super::scope_legacy_clip(path, format, len)?;
+            if clip.frames.len() != total {
+                return Err("Clip length changed during analysis".into());
+            }
+            for n in 0..count {
+                samples.push(super::color_scopes_frame_from_rgb24(
+                    clip.width,
+                    clip.height,
+                    &clip.frames[index(n)],
+                )?);
+            }
+        }
+    }
+    if samples.len() != count {
+        return Err("Clip length changed during analysis".into());
+    }
+    Ok(samples)
 }

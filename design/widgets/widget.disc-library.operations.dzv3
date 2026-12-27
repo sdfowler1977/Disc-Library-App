@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:41fda5e4ea3f520b6de85f308f97223da51f3e18aa38eaab0bbdce8c6b0a25db",
+  "content_digest": "sha256:687623ca16d3f50584fd913315dd1690d509d5b1fcb76e4a68d7afe0204e9f79",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1472,7 +1472,7 @@
     "clip_color_match": {
       "label": "Clip colour match",
       "actions": ["analyze", "preview", "match", "export_lut"],
-      "fields": ["reference:path", "targets:list:path.path", "output:path", "output_dir:path", "report:path", "match_strength:float", "attributes:text", "consistency:choice:off|sequence|smoothed", "consistency_window:uint", "distribution_bins:uint", "analysis_frames:uint", "iterations:uint", "workers:uint", "frame:uint", "timestamp_ms:uint", "timestamp_seconds:float", "alpha:choice:preserve|black", "output_depth:choice:8|16"]
+      "fields": ["reference:path", "targets:list:path.path", "output:path", "output_dir:path", "report:path", "match_strength:float", "attributes:text", "consistency:choice:off|sequence|smoothed", "consistency_window:uint", "distribution_bins:uint", "analysis_frames:uint", "iterations:uint", "damping:float", "contrast_damping:float", "lut_edge:uint", "workers:uint", "frame:uint", "timestamp_ms:uint", "timestamp_seconds:float", "alpha:choice:preserve|black", "output_depth:choice:8|16"]
     },
     "timecode_slate": {
       "label": "Timecode burn-in, slate and safe areas",

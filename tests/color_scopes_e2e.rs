@@ -2199,3 +2199,43 @@ fn transparent_rgba_grayscale_alpha_and_trns_png_pixels_premultiply_over_black()
     assert_eq!(r_idx["scopes"]["parade"]["red"]["statistics"]["high"], json!(0));
     assert_eq!(r_idx["scopes"]["parade"]["green"]["statistics"]["high"], json!(65_535));
 }
+
+
+#[test]
+fn clip_color_match_keeps_each_display_picture_and_the_matroska_clock() {
+    let dir = ScratchDir::new("clip-timeline");
+    let colors = [[20, 38, 57], [101, 76, 34], [180, 142, 102], [33, 130, 200]];
+    let (mp4, mov, mkv) = build_multi_frame_video_fixtures(&dir, 64, 32, &colors);
+    let (config, samples) = extract_mp4_avc_samples(&fs::read(&mp4).unwrap());
+    let times = [0, 40, 400, 440];
+    fs::write(&mkv, mux_matroska_h264(64, 32, &config, &samples, 40, &times)).unwrap();
+    let avi = dir.join("raw_source.avi");
+    let unnamed = dir.join("capture");
+    fs::copy(&mkv, &unnamed).unwrap();
+    for (source, tag) in [(&avi,"avi"), (&mkv,"mkv"), (&mov,"mov"), (&mp4,"mp4"), (&unnamed,"mkv")] {
+        let folder = dir.join(format!("out-{}-{tag}",source.file_name().unwrap().to_string_lossy()));
+        fs::create_dir(&folder).unwrap();
+        let matched = folder.join(format!("{}.matched.mov",source.file_stem().unwrap().to_string_lossy()));
+        let raw = bin_cmd(&dir).args(["--clip-color-match", &json!({
+            "action":"match","reference":mp4,"targets":[source],"output_dir":folder,
+            "analysis_frames":300,"match_strength":0,"output_depth":16,"workers":1
+        }).to_string()]).output().unwrap();
+        assert!(raw.status.success(), "{tag}: {}", String::from_utf8_lossy(&raw.stderr));
+        let result: Value = serde_json::from_slice(&raw.stdout).unwrap();
+        assert_eq!(result["outputs"][0]["output"],json!(matched));
+        assert_eq!(result["outputs"][0]["frames"],4);
+        assert_eq!(result["outputs"][0]["output_depth"],16);
+        assert_eq!(result["shots"][0]["before"]["frames"],4);
+        for i in 0..colors.len() {
+            let measure = |path:&Path| cli_ok(&dir, &json!({
+                "action":"measure","source":path,"frame":i,"scopes":"parade"
+            }));
+            let before = measure(source);
+            let after = measure(&matched);
+            assert_eq!(after["frames"],4);
+            assert_eq!(after["source_format"],"mov");
+            assert_eq!(after["timestamp_ms"],before["timestamp_ms"]);
+            assert_eq!(after["scopes"],before["scopes"],"{tag} frame {i}");
+        }
+    }
+}
