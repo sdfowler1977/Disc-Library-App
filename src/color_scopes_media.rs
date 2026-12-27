@@ -177,7 +177,7 @@ pub(super) fn decode_ppm(path: &Path, bytes: &[u8]) -> R<Frame> {
     }
 }
 
-pub(super) fn encode_ppm(frame: &Frame) -> R<Vec<u8>> {
+pub(crate) fn encode_ppm(frame: &Frame) -> R<Vec<u8>> {
     let deep = frame.depth > 8;
     let total = frame
         .width
@@ -426,7 +426,7 @@ fn zlib_compress_fixed(raw: &[u8]) -> Vec<u8> {
 }
 
 /// Encodes RGB or straight-alpha RGBA with the frame's source precision.
-pub(super) fn encode_png(frame: &Frame) -> R<Vec<u8>> {
+pub(crate) fn encode_png(frame: &Frame) -> R<Vec<u8>> {
     let w = u32::try_from(frame.width).map_err(|_| "PNG width exceeds 32-bit range")?;
     let h = u32::try_from(frame.height).map_err(|_| "PNG height exceeds 32-bit range")?;
     let deep = frame.depth > 8;
@@ -1437,7 +1437,7 @@ pub(super) fn decode_bmp(path: &Path, bytes: &[u8]) -> R<Frame> {
     Frame::from_eight_bit(width, height, &red, &green, &blue)
 }
 
-pub(super) fn encode_bmp(frame: &Frame) -> R<Vec<u8>> {
+pub(crate) fn encode_bmp(frame: &Frame) -> R<Vec<u8>> {
     let w = i32::try_from(frame.width).map_err(|_| "BMP width exceeds 31-bit signed range")?;
     let h = i32::try_from(frame.height).map_err(|_| "BMP height exceeds 31-bit signed range")?;
     let row_bytes = frame
@@ -2556,7 +2556,7 @@ fn encode_jpeg_block(
     }
 }
 
-pub(super) fn encode_jpeg(frame: &Frame) -> R<Vec<u8>> {
+pub(crate) fn encode_jpeg(frame: &Frame) -> R<Vec<u8>> {
     let w = u16::try_from(frame.width)
         .map_err(|_| "JPEG width exceeds 16-bit baseline SOF0 limit")? as usize;
     let h = u16::try_from(frame.height)

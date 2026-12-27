@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 #[path = "color_scopes_media.rs"]
-mod media;
+pub(crate) mod media;
 
 /// Frame or timestamp selector when reading a multi-frame video container.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,7 +71,7 @@ pub struct VideoSourceFrame {
 /// Pure-Rust in-process video decoder callback registered by the binary crate.
 pub type VideoDecoderFn = fn(&Path, VideoSelection, bool) -> R<VideoSourceFrame>;
 
-type MovieWriter = fn(
+pub(crate) type MovieWriter = fn(
     &Path,
     &mut std::fs::File,
     bool,
@@ -149,7 +149,7 @@ fn frame_bytes_for(samples: usize) -> R<u64> {
         .ok_or_else(|| "Picture byte count overflows memory accounting".into())
 }
 
-fn frame_resident_bytes(frame: &Frame) -> u64 {
+pub(crate) fn frame_resident_bytes(frame: &Frame) -> u64 {
     (frame.red.len() as u64)
         .saturating_mul(std::mem::size_of::<u16>() as u64)
         .saturating_mul(if frame.alpha.is_some() { 4 } else { 3 })
@@ -327,7 +327,7 @@ impl Frame {
         Ok(frame)
     }
 
-    fn weights(&self) -> [f64; 3] {
+    pub(crate) fn weights(&self) -> [f64; 3] {
         match self
             .matrix
             .filter(|&code| code != 0 && code != 2)
@@ -2819,7 +2819,7 @@ pub fn operation(input: &Value) -> R<Value> {
 
 /// Refuses any key outside `allowed`, naming every offending key in sorted
 /// order.
-fn refuse_unknown_keys(
+pub(crate) fn refuse_unknown_keys(
     map: &serde_json::Map<String, Value>,
     allowed: &[&str],
     subject: &str,
@@ -2860,12 +2860,12 @@ fn text_of(input: &Value, key: &str) -> R<Option<String>> {
 }
 
 /// The path a request carries for a field, when it carries one.
-fn path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
+pub(crate) fn path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
     Ok(text_of(input, key)?.map(PathBuf::from))
 }
 
 /// The path a request must carry for a field.
-fn required_path(input: &Value, key: &str) -> R<PathBuf> {
+pub(crate) fn required_path(input: &Value, key: &str) -> R<PathBuf> {
     path_of(input, key)?.ok_or_else(|| format!("The request carries no {key}"))
 }
 
@@ -2897,14 +2897,14 @@ fn write_path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
 }
 
 /// The destination path a request must carry for a write field, refusing `..`.
-fn required_write_path(input: &Value, key: &str) -> R<PathBuf> {
+pub(crate) fn required_write_path(input: &Value, key: &str) -> R<PathBuf> {
     write_path_of(input, key)?.ok_or_else(|| format!("The request carries no {key}"))
 }
 
 /// Enforces one of `allowed` case-insensitive file extensions on a destination
 /// path before any file is created or written, returning the matched lowercase
 /// extension name from `allowed`.
-fn require_named_extensions<'a>(
+pub(crate) fn require_named_extensions<'a>(
     path: &Path,
     key: &str,
     allowed: &[&'a str],
@@ -2953,7 +2953,7 @@ fn require_named_extensions<'a>(
 
 /// Refuses to overwrite any existing regular file, directory, or symlink
 /// (including broken symlinks) by inspecting `symlink_metadata` directly.
-fn refuse_existing_destination(path: &Path, key: &str) -> R<()> {
+pub(crate) fn refuse_existing_destination(path: &Path, key: &str) -> R<()> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Err(format!(
             "The {key} at {} already exists; existing files and symlinks are never overwritten",
@@ -3052,7 +3052,7 @@ fn scope_output_path_of(input: &Value) -> R<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-fn report_output_path_of(input: &Value) -> R<Option<PathBuf>> {
+pub(crate) fn report_output_path_of(input: &Value) -> R<Option<PathBuf>> {
     let Some(path) = write_path_of(input, "report")? else {
         return Ok(None);
     };
@@ -3098,7 +3098,7 @@ fn count_of(input: &Value, key: &str) -> R<Option<usize>> {
     }
 }
 
-fn validate_video_selection(input: &Value) -> R<VideoSelection> {
+pub(crate) fn validate_video_selection(input: &Value) -> R<VideoSelection> {
     let frame = count_of(input, "frame")?;
     let ts_ms = count_of(input, "timestamp_ms")?;
     let ts_sec = number_of(input, "timestamp_seconds")?;
@@ -3709,7 +3709,7 @@ pub(crate) fn decode_still_picture(
 
 /// Reads a still picture (PNG, JPEG, BMP, or P6 PPM) or a selected frame from
 /// a real video container (MP4, MOV, MKV, AVI, MPEG-2) in pure Rust.
-fn read_source(path: &Path, selection: VideoSelection, preserve: bool) -> R<VideoSourceFrame> {
+pub(crate) fn read_source(path: &Path, selection: VideoSelection, preserve: bool) -> R<VideoSourceFrame> {
     use std::io::Read;
     let meta = std::fs::metadata(path).map_err(|error| {
         format!(
@@ -3826,9 +3826,9 @@ fn read_source(path: &Path, selection: VideoSelection, preserve: bool) -> R<Vide
 
 /// Staging and publication share a filesystem. Only a complete, synced
 /// inode is ever bound to the requested name, without replacing a racer.
-struct Staged {
-    temporary: PathBuf,
-    destination: PathBuf,
+pub(crate) struct Staged {
+    pub(crate) temporary: PathBuf,
+    pub(crate) destination: PathBuf,
 }
 
 impl Drop for Staged {
@@ -3838,7 +3838,7 @@ impl Drop for Staged {
 }
 
 impl Staged {
-    fn new(path: &Path, key: &str, write: impl FnOnce(&mut std::fs::File) -> R<()>) -> R<Self> {
+    pub(crate) fn new(path: &Path, key: &str, write: impl FnOnce(&mut std::fs::File) -> R<()>) -> R<Self> {
         refuse_existing_destination(path, key)?;
         let mut nonce = [0u8; 16];
         getrandom::fill(&mut nonce).map_err(|e| format!("Cannot allocate temporary name: {e}"))?;
@@ -3860,7 +3860,7 @@ impl Staged {
         Ok(stage)
     }
 
-    fn publish(self) -> R<()> {
+    pub(crate) fn publish(self) -> R<()> {
         std::fs::hard_link(&self.temporary, &self.destination).map_err(|e| {
             format!(
                 "Cannot publish {} without overwriting: {e}",
@@ -3956,7 +3956,7 @@ fn probe_frame(edge: usize) -> R<Frame> {
 
 /// Stage both files before publishing either. An independent report race
 /// after the primary commit must not turn a completed grade into a failure.
-fn publish_result(
+pub(crate) fn publish_result(
     input: &Value,
     mut result: Value,
     primary: Option<Staged>,

@@ -5531,6 +5531,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "lens_correction" {
+            if let Ok(allowed) = crate::lens_correction::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -5610,6 +5618,7 @@ impl OperationPanel {
                 | "audiobook_hub"
                 | "recording_pause"
                 | "color_scopes"
+                | "lens_correction"
                 | "captions"
                 | "streaming_outputs"
                 | "stream_health"
@@ -5894,6 +5903,12 @@ impl OperationPanel {
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
             if self.kind == "color_scopes"
                 && !crate::color_scopes::allowed_fields_for_action(self.action)
+                    .is_ok_and(|allowed| allowed.contains(&key.as_str()))
+            {
+                continue;
+            }
+            if self.kind == "lens_correction"
+                && !crate::lens_correction::allowed_fields_for_action(self.action)
                     .is_ok_and(|allowed| allowed.contains(&key.as_str()))
             {
                 continue;
@@ -6441,6 +6456,8 @@ impl App {
                 "inspect"
             } else if value == "color_scopes" {
                 "measure"
+            } else if value == "lens_correction" {
+                "correct"
             } else if value == "captions" {
                 "report"
             } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections" {
@@ -6874,6 +6891,11 @@ impl App {
                 "close" => "close",
                 "close_all" => "close_all",
                 "analyze" => "analyze",
+                // The lens correction operation's own actions: analyze measures
+                // the distortion geometry, correct transforms a picture or movie,
+                // and preset writes a reusable correction document.
+                "correct" => "correct",
+                "preset" => "preset",
                 "split" => "split",
                 "tag" => "tag",
                 // The captions operation's own actions: every one of them

@@ -374,6 +374,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "restore_presets"
                 | "recording_pause"
                 | "color_scopes"
+                | "lens_correction"
                 | "streaming_outputs"
                 | "stream_health"
                 | "live_chapter_markers"

@@ -4313,6 +4313,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Colour grading, cube look up tables and picture scopes across MP4/MOV/MKV video and PNG/JPEG/BMP/PPM pictures (measure, grade or export_lut; source, output, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, lut, lut_edge, lut_intensity, workers, scopes, vectorscope_cells, histogram_bins, the shadow, midtone and highlight wheels, pivot, curve_points, keys)",
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
     ),
+    (
+        "lens_correction",
+        "Lens correction and perspective geometry across MP4/MOV/MKV video and PNG/JPEG/BMP/PPM pictures (analyze, correct or preset; source, output, report, preset, mode, frame, timestamp_ms, timestamp_seconds, alpha, workers, radial_k1, radial_k2, radial_k3, tangential_p1, tangential_p2, principal_x, principal_y, zoom, chromatic_red, chromatic_green, chromatic_blue, vignette, vignette_falloff, corner_pins, keystone_x, keystone_y, mesh_columns, mesh_rows, mesh_points, keyframes, easing)",
+        r#"{"mode":"correct","radial_k1":0,"radial_k2":0,"radial_k3":0,"tangential_p1":0,"tangential_p2":0,"principal_x":0,"principal_y":0,"zoom":1,"chromatic_red":1,"chromatic_green":1,"chromatic_blue":1,"vignette":0,"vignette_falloff":2,"keystone_x":0,"keystone_y":0,"mesh_columns":0,"mesh_rows":0,"workers":0}"#,
+    ),
 ];
 
 pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;
@@ -4506,6 +4511,72 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         entries.push(descriptor(
             key, label, ValueType::Int, Unit::Pixels,
             SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+        ));
+    }
+    // Lens correction and perspective geometry. Every coefficient is a real
+    // number a lens or a framing carries, so no coefficient is bounded here;
+    // the operation reads them at run time and refuses a value it cannot use.
+    entries.push(descriptor(
+        "lens.mode", "Apply the lens model to remove distortion, or to put it into the picture", ValueType::Text, Unit::Choice,
+        SettingValue::Text("correct".into()),
+        Rule::Choice(&["correct", "distort"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "lens.alpha", "Keep the alpha channel of a source picture that carries one", ValueType::Text, Unit::Choice,
+        SettingValue::Text("preserve".into()),
+        Rule::Choice(&["black", "preserve"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "lens.easing", "Easing of a keyframe segment that names none", ValueType::Text, Unit::Choice,
+        SettingValue::Text("linear".into()),
+        Rule::Choice(&["linear", "ease_in", "ease_out", "ease_in_out"]),
+        BOTH_MODES, 2,
+    ));
+    for (key, label, value) in [
+        ("lens.radial_k1", "Radial distortion coefficient of the first order", 0.0),
+        ("lens.radial_k2", "Radial distortion coefficient of the second order", 0.0),
+        ("lens.radial_k3", "Radial distortion coefficient of the third order", 0.0),
+        ("lens.tangential_p1", "Tangential decentering coefficient of the first order", 0.0),
+        ("lens.tangential_p2", "Tangential decentering coefficient of the second order", 0.0),
+        ("lens.principal_x", "Horizontal offset of the principal point", 0.0),
+        ("lens.principal_y", "Vertical offset of the principal point", 0.0),
+        ("lens.zoom", "Zoom carried after the distortion is removed", 1.0),
+        ("lens.chromatic_red", "Radial scale of the red channel", 1.0),
+        ("lens.chromatic_green", "Radial scale of the green channel", 1.0),
+        ("lens.chromatic_blue", "Radial scale of the blue channel", 1.0),
+        ("lens.vignette", "Vignetting the lens loses toward the edge of the picture", 0.0),
+        ("lens.vignette_falloff", "Exponent the vignetting follows", 2.0),
+        ("lens.keystone_x", "Horizontal keystone shear", 0.0),
+        ("lens.keystone_y", "Vertical keystone shear", 0.0),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Float, Unit::None,
+            SettingValue::Float(value), Rule::Text, BOTH_MODES, 2,
+        ));
+    }
+    for (key, label) in [
+        ("lens.mesh_columns", "Control columns of the mesh warp"),
+        ("lens.mesh_rows", "Control rows of the mesh warp"),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Int, Unit::Count,
+            SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+        ));
+    }
+    for (key, label, value) in [
+        (
+            "lens.corner_pins",
+            "The four corners of the picture, top left, top right, bottom right and bottom left",
+            "[[0.0,0.0],[1.0,0.0],[1.0,1.0],[0.0,1.0]]",
+        ),
+        ("lens.mesh_points", "Displacement of the mesh control points", "[]"),
+        ("lens.keyframes", "Keyframes that animate the correction over a timeline", "[]"),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Text, Unit::None,
+            SettingValue::Text(value.into()), Rule::Text, BOTH_MODES, 2,
         ));
     }
     for (key, label, value, rule) in [

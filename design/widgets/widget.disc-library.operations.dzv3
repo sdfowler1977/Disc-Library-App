@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:d2091559baaccfdc63ad590f084215f37e07362ca41642dbf5a80658bbac650b",
+  "content_digest": "sha256:62743720aa8dd0d6d141c843c8f0a4eb2b467a04530dc9c10b738acfff66f11f",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path","bitrate_kbps:uint"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference","bitrate_kbps:uint"]},
@@ -137,6 +137,11 @@
       "label": "Colour grading",
       "actions": ["measure", "grade", "export_lut"],
       "fields": ["source:path", "output:path", "report:path", "lut:path", "scopes:choice:all|parade|waveform|vectorscope|histogram", "alpha:choice:preserve|black", "output_depth:choice:8|16", "vectorscope_cells:uint", "histogram_bins:uint", "lut_edge:uint", "lut_intensity:float", "workers:uint", "frame:uint", "timestamp_ms:uint", "timestamp_seconds:float", "shadow_red:float", "shadow_green:float", "shadow_blue:float", "midtone_red:float", "midtone_green:float", "midtone_blue:float", "highlight_red:float", "highlight_green:float", "highlight_blue:float", "pivot:float", "curve_points:list:channel.text|position.float|value.float", "keys:list:hue_low.float|hue_high.float|hue_softness.float|saturation_low.float|saturation_high.float|saturation_softness.float|luminance_low.float|luminance_high.float|luminance_softness.float|hue_turn.float|saturation.float|luminance.float"]
+    },
+    "lens_correction": {
+      "label": "Lens correction",
+      "actions": ["analyze", "correct", "preset"],
+      "fields": ["source:path", "output:path", "report:path", "preset:path", "mode:choice:correct|distort", "workers:uint", "alpha:choice:preserve|black", "frame:uint", "timestamp_ms:uint", "timestamp_seconds:float", "radial_k1:float", "radial_k2:float", "radial_k3:float", "tangential_p1:float", "tangential_p2:float", "principal_x:float", "principal_y:float", "zoom:float", "chromatic_red:float", "chromatic_green:float", "chromatic_blue:float", "vignette:float", "vignette_falloff:float", "corner_pins:list:x.float|y.float", "keystone_x:float", "keystone_y:float", "mesh_columns:uint", "mesh_rows:uint", "mesh_points:list:column.uint|row.uint|offset_x.float|offset_y.float", "keyframes:text", "easing:choice:linear|ease_in|ease_out|ease_in_out"]
     },
     "radio_hub": {
       "label": "Internet radio",

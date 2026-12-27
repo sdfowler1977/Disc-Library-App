@@ -1636,6 +1636,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "color_scopes" => {
             crate::color_scopes::validate_request(&Value::Object(fields.clone()))?;
         }
+        "lens_correction" => {
+            crate::lens_correction::validate_request(&Value::Object(fields.clone()))?;
+        }
         "captions" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "report",
@@ -5118,6 +5121,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "restore_presets"
             | "recording_pause"
             | "color_scopes"
+            | "lens_correction"
             | "captions"
             | "streaming_outputs"
             | "stream_health"
@@ -5650,6 +5654,9 @@ fn operation_defaults_inner(
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "lens_correction" {
+        crate::lens_correction::validate_saved_defaults(&values)?;
+    }
     if name == "scene_collections" {
         crate::scene_collections::validate_saved_defaults(&values)?;
     }
@@ -5884,9 +5891,18 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     use settings_registry::{Origin, OPERATIONS};
     let settings = runtime_settings()?;
     let built_in = OPERATIONS.iter().find(|op| op.0 == name).ok_or("Unknown operation")?;
-    let mut fields = serde_json::from_str::<serde_json::Map<String, Value>>(built_in.2)
-        .map_err(|e| e.to_string())?;
     let mut explicit = request.as_object().ok_or("Expected an argument object")?.clone();
+    // A lens correction request that names a preset carries its own
+    // correction document: the built-in defaults of the operation step aside
+    // for it, so the values the preset file holds reach the operation
+    // instead of being overridden by defaults the caller never named.
+    let preset_named = name == "lens_correction" && explicit.contains_key("preset");
+    let mut fields = if preset_named {
+        serde_json::Map::new()
+    } else {
+        serde_json::from_str::<serde_json::Map<String, Value>>(built_in.2)
+            .map_err(|e| e.to_string())?
+    };
     // Report unknown keys even when an action-specific validator would
     // otherwise stop at a missing discriminator.
     if matches!(name, "library_catalog" | "streaming_outputs") && !explicit.contains_key("action") {
@@ -5905,6 +5921,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "restore_presets"
             | "recording_pause"
             | "color_scopes"
+            | "lens_correction"
             | "captions"
             | "streaming_outputs"
             | "stream_health"
@@ -5936,12 +5953,16 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             explicit.insert("source".into(), source);
         }
     }
-    let color_scopes_allowed = if name == "color_scopes" {
+    let action_allowed = if name == "color_scopes" || name == "lens_correction" {
         let action = explicit
             .get("action")
             .and_then(Value::as_str)
             .ok_or("The request carries no action")?;
-        let allowed = crate::color_scopes::allowed_fields_for_action(action)?;
+        let allowed = if name == "color_scopes" {
+            crate::color_scopes::allowed_fields_for_action(action)?
+        } else {
+            crate::lens_correction::allowed_fields_for_action(action)?
+        };
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -5993,7 +6014,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "disc_mastering" | "photo_slideshow" | "time_remap" | "interchange_atoms") {
+    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "lens_correction" | "disc_mastering" | "photo_slideshow" | "time_remap" | "interchange_atoms") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -6065,7 +6086,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             validate_strict_operation_fields(name, &saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
-        if let Some(allowed) = color_scopes_allowed {
+        if let Some(allowed) = action_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if name == "capture_studio_widgets" {
@@ -6095,6 +6116,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         "photo_slideshow" => Some("slideshow."),
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
+        "lens_correction" => Some("lens."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
@@ -6182,6 +6204,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 }
                 None if origin == Origin::BuiltInDefault
                     && (fields.contains_key(field)
+                        || (name == "lens_correction" && preset_named)
                         || (name == "time_remap"
                             && matches!(
                                 field,
@@ -6733,6 +6756,11 @@ pub(crate) fn run_operation(
             register_scope_codecs();
             color_scopes::operation(&x)
         }
+        "lens_correction" => {
+            sync_memory_budget_settings()?;
+            register_scope_codecs();
+            lens_correction::operation(&x)
+        }
         "captions" => crate::captions_operation::operation(&x),
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.
@@ -6779,7 +6807,7 @@ pub(crate) fn run_operation(
 #[path = "scope_movie.rs"]
 mod scope_movie;
 
-fn register_scope_codecs() {
+pub(crate) fn register_scope_codecs() {
     let _ = crate::color_scopes::VIDEO_DECODER.set(decode_color_scopes_video);
     let _ = crate::color_scopes::MOVIE_WRITER.set(scope_movie::render);
 }

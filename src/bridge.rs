@@ -6116,6 +6116,122 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 props.insert("curve_points".into(), curve_points_schema);
                 props.insert("keys".into(), keys_schema);
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "lens_correction" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let pins_schema = json!({
+                    "type": "array",
+                    "minItems": 4,
+                    "maxItems": 4,
+                    "items": {
+                        "oneOf": [
+                            {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2},
+                            {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["x", "y"],
+                                "properties": {"x": {"type": "number"}, "y": {"type": "number"}}
+                            }
+                        ]
+                    }
+                });
+                let mesh_schema = json!({
+                    "type": "array",
+                    "items": {
+                        "oneOf": [
+                            {
+                                "type": "array",
+                                "items": {"type": ["integer", "number"]},
+                                "minItems": 4,
+                                "maxItems": 4
+                            },
+                            {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["column", "row", "offset_x", "offset_y"],
+                                "properties": {
+                                    "column": {"type": "integer", "minimum": 0},
+                                    "row": {"type": "integer", "minimum": 0},
+                                    "offset_x": {"type": "number"},
+                                    "offset_y": {"type": "number"}
+                                }
+                            }
+                        ]
+                    }
+                });
+                let keyframe_schema = json!({
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["frame"],
+                        "properties": {
+                            "frame": {"type": "integer", "minimum": 0},
+                            "easing": {"type": "string", "enum": ["linear", "ease_in", "ease_out", "ease_in_out"]},
+                            "radial_k1": {"type": "number"},
+                            "radial_k2": {"type": "number"},
+                            "radial_k3": {"type": "number"},
+                            "tangential_p1": {"type": "number"},
+                            "tangential_p2": {"type": "number"},
+                            "zoom": {"type": "number"},
+                            "keystone_x": {"type": "number"},
+                            "keystone_y": {"type": "number"},
+                            "vignette": {"type": "number"},
+                            "chromatic_red": {"type": "number"},
+                            "chromatic_green": {"type": "number"},
+                            "chromatic_blue": {"type": "number"}
+                        }
+                    }
+                });
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert(
+                    "action".into(),
+                    json!({"type": "string", "enum": crate::lens_correction::ACTIONS}),
+                );
+                for path_key in ["source", "output", "report", "preset"] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "mode".into(),
+                    json!({"type": "string", "enum": ["correct", "distort"]}),
+                );
+                props.insert("alpha".into(), json!({"type": "string", "enum": ["black", "preserve"]}));
+                props.insert("easing".into(), json!({"type": "string", "enum": ["linear", "ease_in", "ease_out", "ease_in_out"]}));
+                for selector in ["frame", "timestamp_ms"] {
+                    props.insert(selector.into(), json!({"type": "integer", "minimum": 0}));
+                }
+                props.insert("timestamp_seconds".into(), json!({"type": "number", "minimum": 0}));
+                let mut workers = json!({"type": "integer", "minimum": 0});
+                if !crate::memory_budget::shared_config().mode.is_yolo() {
+                    workers["maximum"] = json!(crate::color_scopes::MAX_WORKERS);
+                }
+                props.insert("workers".into(), workers);
+                for number_key in [
+                    "radial_k1",
+                    "radial_k2",
+                    "radial_k3",
+                    "tangential_p1",
+                    "tangential_p2",
+                    "principal_x",
+                    "principal_y",
+                    "zoom",
+                    "chromatic_red",
+                    "chromatic_green",
+                    "chromatic_blue",
+                    "vignette",
+                    "vignette_falloff",
+                    "keystone_x",
+                    "keystone_y",
+                ] {
+                    props.insert(number_key.into(), json!({"type": "number"}));
+                }
+                for count_key in ["mesh_columns", "mesh_rows"] {
+                    props.insert(count_key.into(), json!({"type": "integer", "minimum": 0}));
+                }
+                props.insert("corner_pins".into(), pins_schema);
+                props.insert("mesh_points".into(), mesh_schema);
+                props.insert("keyframes".into(), keyframe_schema);
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "radio_hub" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
