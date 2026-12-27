@@ -3035,6 +3035,12 @@ pub struct Link {
     loss_reports: u64,
     loss_repairs: u64,
     acknowledgements: u64,
+    telemetry_sent_base: u64,
+    telemetry_retrans_base: u64,
+    telemetry_ack_base: u64,
+    rtt_ms: Option<f64>,
+    last_rtt_sample_ms: Option<f64>,
+    jitter_ms: Option<f64>,
 }
 
 impl Link {
@@ -3062,6 +3068,12 @@ impl Link {
             loss_reports: 0,
             loss_repairs: 0,
             acknowledgements: 0,
+            telemetry_sent_base: 0,
+            telemetry_retrans_base: 0,
+            telemetry_ack_base: 0,
+            rtt_ms: None,
+            last_rtt_sample_ms: None,
+            jitter_ms: None,
         })
     }
 
@@ -3104,6 +3116,54 @@ impl Link {
     /// The number of acknowledgements the link has taken in.
     pub fn acknowledgements(&self) -> u64 {
         self.acknowledgements
+    }
+
+    /// Smoothed round-trip time measured from ACK timestamps, in milliseconds.
+    pub fn rtt_ms(&self) -> Option<f64> {
+        self.rtt_ms
+    }
+
+    /// Smoothed inter-ACK RTT jitter, in milliseconds (`None` until at least two ACK RTT samples arrive).
+    pub fn jitter_ms(&self) -> Option<f64> {
+        self.jitter_ms
+    }
+
+    /// Current occupancy of the send window, in percent (`0.0..=100.0`).
+    pub fn send_buffer_percent(&self) -> f64 {
+        let cap = self.sender.capacity().max(1) as f64;
+        ((self.sender.len() as f64 / cap) * 100.0).clamp(0.0, 100.0)
+    }
+
+    /// Share of transmitted media packets that required retransmission/loss
+    /// repair, in percent (`0.0..=100.0`), or `None` until peer feedback
+    /// (acknowledgements or loss-triggered retransmissions) has been observed.
+    pub fn packet_loss_percent(&self) -> Option<f64> {
+        let sent = self
+            .sender
+            .total_sent()
+            .saturating_sub(self.telemetry_sent_base);
+        let retrans = self
+            .retransmissions
+            .saturating_sub(self.telemetry_retrans_base);
+        let acks = self
+            .acknowledgements
+            .saturating_sub(self.telemetry_ack_base);
+        let total = sent.saturating_add(retrans);
+        if total == 0 || (acks == 0 && retrans == 0) {
+            return None;
+        }
+        Some(((retrans as f64 / total as f64) * 100.0).clamp(0.0, 100.0))
+    }
+
+    /// Baseline media-phase telemetry after passphrase negotiation finishes so
+    /// key-derivation waits do not masquerade as live media RTT or packet loss.
+    pub(crate) fn reset_media_telemetry(&mut self) {
+        self.telemetry_sent_base = self.sender.total_sent();
+        self.telemetry_retrans_base = self.retransmissions;
+        self.telemetry_ack_base = self.acknowledgements;
+        self.rtt_ms = None;
+        self.last_rtt_sample_ms = None;
+        self.jitter_ms = None;
     }
 
     /// Split a message into packets and hand back the datagrams that carry
@@ -3167,6 +3227,22 @@ impl Link {
                 match control.control_type {
                     ControlType::Ack => {
                         if let Ok(info) = AckInfo::decode(&control.payload) {
+                            if let Some(sent) = self.sender.get(info.ack_sequence) {
+                                let sample_ms =
+                                    now_us.saturating_sub(sent.sent_at_us) as f64 / 1_000.0;
+                                if let Some(prev) = self.last_rtt_sample_ms {
+                                    let delta = (sample_ms - prev).abs();
+                                    self.jitter_ms = Some(match self.jitter_ms {
+                                        Some(cur) => cur + (delta - cur) / 16.0,
+                                        None => delta,
+                                    });
+                                }
+                                self.last_rtt_sample_ms = Some(sample_ms);
+                                self.rtt_ms = Some(match self.rtt_ms {
+                                    Some(prev) => 0.875 * prev + 0.125 * sample_ms,
+                                    None => sample_ms,
+                                });
+                            }
                             self.sender.acknowledge(info.ack_sequence);
                             self.acknowledgements += 1;
                         }
@@ -3389,6 +3465,7 @@ pub struct SocketLink {
     bytes_received: u64,
     discarded: u64,
     buffered_messages: VecDeque<ReassembledMessage>,
+    handshake_rtt_ms: Option<f64>,
 }
 
 impl SocketLink {
@@ -3447,6 +3524,7 @@ impl SocketLink {
             verify_proof(&payload)?;
             self.link.activate_key(key_material);
             self.drain_negotiation(timeout)?;
+            self.link.reset_media_telemetry();
             return Ok(());
         }
         let proof_deadline = Instant::now()
@@ -3460,6 +3538,7 @@ impl SocketLink {
                     verify_proof(&message.payload)?;
                     self.link.activate_key(key_material);
                     self.drain_negotiation(timeout)?;
+                    self.link.reset_media_telemetry();
                     return Ok(());
                 }
             }
@@ -3541,6 +3620,7 @@ impl SocketLink {
             bytes_received: 0,
             discarded: 0,
             buffered_messages: VecDeque::new(),
+            handshake_rtt_ms: None,
         })
     }
 
@@ -3599,6 +3679,27 @@ impl SocketLink {
     /// The number of datagrams that carried nothing this end could read.
     pub fn discarded_datagrams(&self) -> u64 {
         self.discarded
+    }
+
+    /// Snapshot live measured wire telemetry from this SRT socket link:
+    /// `(rtt_ms, jitter_ms, packet_loss_percent, send_buffer_percent)`.
+    /// Unavailable peer measurements stay `None` rather than defaulting to zero.
+    pub fn wire_telemetry(&self) -> (Option<f64>, Option<f64>, Option<f64>, f64) {
+        let rtt_ms = self
+            .link
+            .rtt_ms()
+            .or(self.handshake_rtt_ms)
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        let jitter_ms = self
+            .link
+            .jitter_ms()
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        (
+            rtt_ms,
+            jitter_ms,
+            self.link.packet_loss_percent(),
+            self.link.send_buffer_percent(),
+        )
     }
 
     /// Run the handshake over the socket until the peer is known.
@@ -3680,6 +3781,7 @@ impl SocketLink {
 
     pub fn handshake(&mut self, timeout: Duration) -> R<HandshakePeer> {
         let deadline = Instant::now() + timeout;
+        let mut last_probe_sent = Instant::now();
         let mut action = self.handshake.start(now_us());
         let mut pending = None;
         loop {
@@ -3687,6 +3789,7 @@ impl SocketLink {
                 HandshakeAction::Send(packet) => {
                     let encoded = packet.encode();
                     self.transmit(&encoded)?;
+                    last_probe_sent = Instant::now();
                     pending = Some(encoded);
                 }
                 HandshakeAction::Connected { peer, reply } => {
@@ -3709,6 +3812,7 @@ impl SocketLink {
             let mut buffer = [0u8; 65_536];
             match self.socket.recv_from(&mut buffer) {
                 Ok((read, from)) => {
+                    let probe_rtt_ms = last_probe_sent.elapsed().as_secs_f64() * 1_000.0;
                     self.datagrams_received += 1;
                     self.bytes_received += read as u64;
                     if self.peer.is_some_and(|peer| peer != from) {
@@ -3720,6 +3824,7 @@ impl SocketLink {
                     }
                     match Packet::decode(&buffer[..read]) {
                         Ok(Packet::Control(control)) => {
+                            self.handshake_rtt_ms = Some(probe_rtt_ms);
                             action = self.handshake.on_packet(&control, now_us());
                         }
                         Ok(Packet::Data(_)) => {
@@ -3736,6 +3841,7 @@ impl SocketLink {
                     if matches!(action, HandshakeAction::Wait) {
                         if let Some(bytes) = &pending {
                             self.transmit(&bytes.clone())?;
+                            last_probe_sent = Instant::now();
                         }
                     }
                 }
