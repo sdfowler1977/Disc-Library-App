@@ -3131,6 +3131,28 @@ pub fn write_with_tags(
     write_with_audio(path, clip, bitrate_kbps, tags, None)
 }
 
+// The muxer preserves declaration order. Choose the main decoded soundtrack
+// here, keeping the sample source paired with the exact label it belongs to.
+// Application stems have no language and stay in their declared order.
+fn order_soundtracks(tracks: &mut [&Soundtrack], languages: &[[u8; 3]]) {
+    if tracks.len() < 2 || tracks.iter().all(|s| s.language.eq_ignore_ascii_case(b"und")) {
+        return;
+    }
+    let commentary = |s: &Soundtrack| {
+        s.name.split(|c: char| !c.is_alphanumeric())
+            .any(|word| word.eq_ignore_ascii_case("commentary"))
+    };
+    tracks.sort_by_cached_key(|s| {
+        let rank = languages.iter().position(|code| code.eq_ignore_ascii_case(&s.language))
+            .unwrap_or(languages.len());
+        (rank, commentary(s))
+    });
+    // A commentary-only preferred language must not displace a main mix.
+    if let Some(main) = tracks.iter().position(|s| !commentary(s)) {
+        tracks[..=main].rotate_right(1);
+    }
+}
+
 pub(crate) fn write_with_audio(
     path: &Path, clip: &Clip, bitrate_kbps: u32, tags: &MediaTags,
     compressed: Option<&[CompressedAudioTrack]>,
@@ -3180,7 +3202,8 @@ pub(crate) fn write_with_audio(
     {
         return Err("Video output must be MP4".into());
     }
-    for sound in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
+    let mut decoded: Vec<_> = if compressed.is_some() { Vec::new() } else { clip.audio.iter().collect() };
+    for sound in &decoded {
         if !matches!(sound.channels, 1 | 2 | 6)
             || sound.sample_rate == 0
             || sound.samples.len() % sound.channels != 0
@@ -3225,7 +3248,16 @@ pub(crate) fn write_with_audio(
     writer.set_picture_rate(clip.fps.0, clip.fps.1)?;
     writer.set_video_config(encoder.avcc_record());
     let mut audio_encoders = Vec::new();
-    for track in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
+    if decoded.len() > 1 {
+        let preferred: Vec<[u8; 3]> = crate::playback::preferred_languages().iter()
+            .filter_map(|code| {
+                let short: [u8; 2] = code.as_bytes().try_into().ok()?;
+                let language = crate::playback::iso639_2(u64::from(u16::from_be_bytes(short)));
+                language.as_bytes().try_into().ok().filter(|c| c != b"und")
+            }).collect();
+        order_soundtracks(&mut decoded, &preferred);
+    }
+    for track in decoded {
         let rate = if matches!(
             track.sample_rate,
             32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
@@ -3242,7 +3274,7 @@ pub(crate) fn write_with_audio(
             enc.channels,
             enc.audio_specific_config(),
         ));
-        audio_encoders.push((index, enc));
+        audio_encoders.push((index, enc, track));
     }
     if let Some(tracks) = compressed {
         if let Some(first) = tracks.first() {
@@ -3260,7 +3292,7 @@ pub(crate) fn write_with_audio(
         let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts, index == 0);
         writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
     }
-    for ((track, enc), sound) in audio_encoders.iter().zip(&clip.audio) {
+    for (track, enc, sound) in &audio_encoders {
         let mut pcm: Vec<i16> = sound
             .samples
             .iter()
@@ -3973,6 +4005,27 @@ mod tests {
         std::fs::write(&path, [0, 0, 1, 0xb3, 0x20, 0x18, 0x13, 0, 0, 1, 0xb8]).unwrap();
         assert!(!looks_like_hevc_annexb(&path).unwrap());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn decoded_track_preference_keeps_main_sound_and_stem_identity() {
+        let track = |language, name: &str, sample| {
+            let mut s = Soundtrack::new(48_000, 2, vec![sample; 2]);
+            s.language = language;
+            s.name = name.into();
+            s
+        };
+        let first = track(*b"eng", "Commentary", 0.1);
+        let second = track(*b"fra", "Main", 0.2);
+        let third = track(*b"spa", "Spanish", 0.3);
+        let mut sounds = [&first, &second, &third];
+        order_soundtracks(&mut sounds, &[*b"eng", *b"spa"]);
+        assert_eq!(sounds.map(|s| s.samples[0]), [0.3, 0.1, 0.2]);
+        let room = track(*b"und", "Commentary", 0.4);
+        let game = track(*b"und", "Game", 0.5);
+        let mut stems = [&room, &game];
+        order_soundtracks(&mut stems, &[*b"eng"]);
+        assert_eq!(stems.map(|s| s.samples[0]), [0.4, 0.5]);
     }
 
     #[test]

@@ -425,11 +425,19 @@ fn rgba_to_rgb(rgba: &[u8]) -> Vec<u8> {
 fn ppm_result(output: &Path, w: u32, h: u32) -> Value {
     json!({"output":output,"width":w,"height":h,"format":"ppm","frames":1})
 }
-/// The keying control set one request carries, checked against its ranges.
-fn key_settings(x: &Value) -> R<crate::chroma_key::Settings> {
-    let settings = crate::chroma_key::Settings::from_json(x)?;
+/// The keying control set one request carries, checked against its ranges and
+/// reserving any key-colour list through `policy` before allocating.
+fn key_settings(
+    x: &Value,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<(
+    crate::chroma_key::Settings,
+    Option<crate::memory_budget::DispatchLease>,
+)> {
+    let (settings, lease) =
+        crate::chroma_key::Settings::from_json_with_policy_leased(x, policy)?;
     settings.validate()?;
-    Ok(settings)
+    Ok((settings, lease))
 }
 /// Refuses parent-directory traversal and any existing regular file, directory
 /// or symlink at the destination, so a keyed picture never lands on top of
@@ -808,9 +816,10 @@ fn is_still_source(path: &Path) -> bool {
 }
 
 fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
-    let settings = key_settings(x)?;
-    refuse_key_destination(output)?;
     let policy = crate::memory_budget::shared_system_policy();
+    let bitrate_kbps = crate::chroma_key::parse_bitrate_kbps(x)?;
+    let (settings, key_list_lease) = key_settings(x, &policy)?;
+    refuse_key_destination(output)?;
     let out_ext = output
         .extension()
         .and_then(|e| e.to_str())
@@ -1023,11 +1032,13 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
         });
     }
 
+    drop(settings);
+    drop(key_list_lease);
+
     let audio_preserved = compressed_audio
         .as_ref()
         .is_some_and(|tracks| !tracks.is_empty())
         || !rgba_clip.audio.is_empty();
-    let bitrate_kbps = integer(x, "bitrate_kbps", 8000)?;
     let (codec, alpha) = match container {
         "mov" => {
             crate::footage::write_rgba_mov_with_audio(
@@ -1098,6 +1109,7 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
         "codec": codec,
         "alpha": alpha,
         "audio_preserved": audio_preserved,
+        "bitrate_kbps": bitrate_kbps,
     });
     if let Some(report) = &key_report {
         result["key"] = report.to_json();

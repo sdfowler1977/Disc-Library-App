@@ -24,6 +24,11 @@ pub const SPILL_MODES: [&str; 4] = ["none", "auto", "green", "blue"];
 /// Every matte preview name the operation surface accepts.
 pub const MATTE_PREVIEWS: [&str; 2] = ["keyed", "matte"];
 
+/// Default video output bitrate in kilobits per second when a request omits
+/// `bitrate_kbps`. Callers may configure any positive bitrate at runtime via
+/// CLI, RPC/MCP, saved settings, or the native Operations panel.
+pub const DEFAULT_BITRATE_KBPS: u32 = 8000;
+
 /// The worker bound derived from a resource policy when the caller asks for
 /// parallel keying:
 /// - Standard: half of the host's measured logical CPU cores (at least 2 when
@@ -77,7 +82,7 @@ pub fn effective_workers(
 /// Every field one request may carry, the two paths the picture operation
 /// reads and writes among them. The request surface is closed: a field
 /// outside this set is refused before the engine reads anything.
-pub const REQUEST_FIELDS: [&str; 20] = [
+pub const REQUEST_FIELDS: [&str; 21] = [
     "source",
     "output",
     "enabled",
@@ -98,7 +103,27 @@ pub const REQUEST_FIELDS: [&str; 20] = [
     "spill_mode",
     "preview",
     "workers",
+    "bitrate_kbps",
 ];
+
+/// Read the optional video output bitrate in kilobits per second from a
+/// request, defaulting to [`DEFAULT_BITRATE_KBPS`] (8,000 kbps) when omitted.
+/// Any explicit value must be a positive whole number; no artificial upper
+/// cap is imposed.
+pub fn parse_bitrate_kbps(request: &Value) -> R<u32> {
+    match request.get("bitrate_kbps") {
+        None => Ok(DEFAULT_BITRATE_KBPS),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                format!(
+                    "bitrate_kbps carries {value}, which must be a positive whole number"
+                )
+            }),
+    }
+}
 
 /// Refuse a request that carries a field the engine does not read.
 pub fn validate_request_object(fields: &serde_json::Map<String, Value>) -> R<()> {
@@ -125,6 +150,7 @@ pub fn validate_defaults(input: &Value) -> R<()> {
         }
     }
     validate_request_object(fields)?;
+    let _ = parse_bitrate_kbps(input)?;
     if let Some(value) = fields.get("key_color") {
         let text = value.as_str().ok_or("The key colour must be text")?;
         let _ = KeyColor::parse(text)?;
@@ -394,13 +420,35 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Read the whole control set from one operation request. A field the
-    /// request omits keeps the product default for it.
+    /// Read the whole control set from one operation request under the active
+    /// process memory policy, reserving any key-colour list allocation before
+    /// allocating. A field the request omits keeps the product default for it.
     pub fn from_json(request: &Value) -> R<Self> {
+        let policy = crate::memory_budget::shared_system_policy();
+        Self::from_json_with_policy(request, &policy)
+    }
+
+    /// Read the whole control set from one operation request under an explicit
+    /// memory `policy`, reserving the key-colour list before allocating.
+    pub fn from_json_with_policy(
+        request: &Value,
+        policy: &crate::memory_budget::BudgetPolicy,
+    ) -> R<Self> {
+        Self::from_json_with_policy_leased(request, policy).map(|(settings, _)| settings)
+    }
+
+    /// Read the whole control set from one operation request under `policy` and
+    /// return the active memory reservation lease for any allocated key-colour
+    /// list so callers can keep it accounted while `Settings` remains resident.
+    pub fn from_json_with_policy_leased(
+        request: &Value,
+        policy: &crate::memory_budget::BudgetPolicy,
+    ) -> R<(Self, Option<crate::memory_budget::DispatchLease>)> {
         if !request.is_object() {
             return Err("The chroma key request must be a JSON object".into());
         }
         let mut settings = Settings::default();
+        let mut key_list_lease: Option<crate::memory_budget::DispatchLease> = None;
         if let Some(value) = request.get("enabled") {
             settings.enabled = value
                 .as_bool()
@@ -414,17 +462,39 @@ impl Settings {
         }
         if let Some(value) = request.get("key_color").filter(|v| !v.is_null()) {
             let text = value.as_str().ok_or("The key colour must be text")?;
-            settings.keys = vec![KeyColor::parse(text)?];
+            let parsed = KeyColor::parse(text)?;
+            if settings.keys.len() == 1 {
+                settings.keys[0] = parsed;
+            } else {
+                settings.keys = vec![parsed];
+            }
         }
         if let Some(value) = request.get("key_colors").filter(|v| !v.is_null()) {
             let list = value.as_array().ok_or("The key colours must be a list")?;
-            let mut keys = Vec::with_capacity(list.len());
-            for entry in list {
-                let text = entry.as_str().ok_or("A key colour must be text")?;
-                keys.push(KeyColor::parse(text)?);
-            }
-            if !keys.is_empty() {
+            if !list.is_empty() {
+                let key_bytes = u64::try_from(
+                    list.len()
+                        .checked_mul(std::mem::size_of::<KeyColor>())
+                        .ok_or("The key colour list byte size overflows")?,
+                )
+                .map_err(|_| "The key colour list byte size overflows".to_owned())?;
+                let lease = crate::memory_budget::reserve_dispatch(policy, key_bytes, None)
+                    .map_err(|err| {
+                        format!(
+                            "Chroma key key-colour list ({} entries, {key_bytes} bytes) requires {key_bytes} bytes under the {} memory policy: {err}",
+                            list.len(),
+                            policy.mode.label()
+                        )
+                    })?;
+                let mut keys = Vec::new();
+                keys.try_reserve_exact(list.len())
+                    .map_err(|e| format!("Chroma key could not allocate key-colour list: {e}"))?;
+                for entry in list {
+                    let text = entry.as_str().ok_or("A key colour must be text")?;
+                    keys.push(KeyColor::parse(text)?);
+                }
                 settings.keys = keys;
+                key_list_lease = Some(lease);
             }
         }
         settings.similarity = share(request, "similarity", settings.similarity)?;
@@ -479,7 +549,7 @@ impl Settings {
             .map_err(|_| "The worker count is too large".to_owned())?;
         }
         settings.validate()?;
-        Ok(settings)
+        Ok((settings, key_list_lease))
     }
 
     /// The same controls as the object the operation surface writes back.
@@ -575,12 +645,59 @@ pub struct KeyReport {
     pub workers: usize,
     /// How long the run took.
     pub elapsed_ms: u128,
+    /// Error recorded when a nonfallible helper (`key`, `key_bytes`, or
+    /// `key_samples`) failed before completing; `None` for every ordinary
+    /// measurement.
+    pub error: Option<String>,
 }
 
 impl KeyReport {
+    /// Construct a failure report carrying the scoped error so nonfallible
+    /// helpers never masquerade as an ordinary zeroed measurement.
+    fn failed(pixels: usize, settings: &Settings, error: String) -> Self {
+        Self {
+            pixels,
+            keyed: 0,
+            kept: 0,
+            partial: 0,
+            spill_corrected: 0,
+            matte_mean: 0.0,
+            matte_minimum: 0.0,
+            matte_maximum: 0.0,
+            key: settings.keys.first().copied().unwrap_or(KeyColor {
+                r: 0,
+                g: 0,
+                b: 0,
+            }),
+            space: settings.space,
+            preview: settings.preview,
+            workers: 0,
+            elapsed_ms: 0,
+            error: Some(error),
+        }
+    }
+
+    /// Whether this report came from a completed run rather than a failure.
+    pub fn is_ok(&self) -> bool {
+        self.error.is_none()
+    }
+
+    /// Error message if the run failed, or `None` for an ordinary measurement.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Convert this report into a `Result`, yielding `Err` when the run failed.
+    pub fn into_result(self) -> R<Self> {
+        match self.error {
+            Some(err) => Err(err),
+            None => Ok(self),
+        }
+    }
+
     /// The measurement as the object the operation surface writes back.
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut object = json!({
             "pixels": self.pixels,
             "keyed": self.keyed,
             "kept": self.kept,
@@ -594,7 +711,11 @@ impl KeyReport {
             "preview": self.preview.key(),
             "workers": self.workers,
             "elapsed_ms": self.elapsed_ms,
-        })
+        });
+        if let Some(err) = &self.error {
+            object["error"] = json!(err);
+        }
+        object
     }
 }
 
@@ -617,6 +738,9 @@ pub fn merge_reports(into: &mut KeyReport, other: &KeyReport) {
     into.matte_minimum = into.matte_minimum.min(other.matte_minimum);
     into.matte_maximum = into.matte_maximum.max(other.matte_maximum);
     into.elapsed_ms += other.elapsed_ms;
+    if into.error.is_none() && other.error.is_some() {
+        into.error = other.error.clone();
+    }
 }
 
 /// One pixel as the engine works it. Every channel is a share of full scale
@@ -2268,15 +2392,23 @@ fn key_plane(
         preview: settings.preview,
         workers: 0,
         elapsed_ms: 0,
+        error: None,
     };
-    if count == 0 || width == 0 || height == 0 || width.checked_mul(height) != Some(count) {
+    if count == 0 || width == 0 || height == 0 {
         report.elapsed_ms = started.elapsed().as_millis();
         return Ok(report);
+    }
+    if width.checked_mul(height) != Some(count) {
+        return Err(format!(
+            "Chroma key pixel buffer length {count} does not match {}x{}",
+            width, height
+        ));
     }
     if !settings.enabled || settings.keys.is_empty() {
         report.elapsed_ms = started.elapsed().as_millis();
         return Ok(report);
     }
+    settings.validate()?;
 
     let bands = effective_workers(height, settings.workers, policy);
     report.workers = bands;
@@ -2350,6 +2482,17 @@ pub fn try_key_with_policy(
     settings: &Settings,
     policy: &crate::memory_budget::BudgetPolicy,
 ) -> R<KeyReport> {
+    let expected = width
+        .checked_mul(height)
+        .ok_or("Chroma key picture dimensions overflow pixel count")?;
+    if pixels.len() != expected {
+        return Err(format!(
+            "Chroma key pixel buffer length {} does not match {}x{} ({expected} pixels)",
+            pixels.len(),
+            width,
+            height
+        ));
+    }
     key_plane(PlaneMut::Pixels(pixels), width, height, settings, policy)
 }
 
@@ -2365,27 +2508,14 @@ pub fn try_key(
 }
 
 /// Key one picture. `pixels` is edited in place and the measurement of the
-/// run is returned.
+/// run is returned. If keying fails (for example on a buffer-dimension
+/// mismatch, invalid settings, or memory-ceiling refusal), the returned
+/// [`KeyReport`] records the error in [`KeyReport::error`] (`!report.is_ok()`)
+/// so callers can distinguish failure from an ordinary measurement; prefer
+/// [`try_key`] for `Result`-based error handling.
 pub fn key(pixels: &mut [Pixel], width: usize, height: usize, settings: &Settings) -> KeyReport {
-    try_key(pixels, width, height, settings).unwrap_or_else(|_| KeyReport {
-        pixels: pixels.len(),
-        keyed: 0,
-        kept: 0,
-        partial: 0,
-        spill_corrected: 0,
-        matte_mean: 0.0,
-        matte_minimum: 0.0,
-        matte_maximum: 0.0,
-        key: settings.keys.first().copied().unwrap_or(KeyColor {
-            r: 0,
-            g: 0,
-            b: 0,
-        }),
-        space: settings.space,
-        preview: settings.preview,
-        workers: 0,
-        elapsed_ms: 0,
-    })
+    try_key(pixels, width, height, settings)
+        .unwrap_or_else(|err| KeyReport::failed(pixels.len(), settings, err))
 }
 
 /// Key one picture held as eight bit bytes, `width` by `height`, in the
@@ -2433,7 +2563,9 @@ pub fn try_key_bytes(
 }
 
 /// Key one picture held as eight bit bytes, `width` by `height`, in the
-/// channel order the caller names.
+/// channel order the caller names. On failure, [`KeyReport::error`] is
+/// populated (`!report.is_ok()`) rather than returning an ordinary zeroed
+/// measurement; prefer [`try_key_bytes`] for `Result`-based error handling.
 pub fn key_bytes(
     pixels: &mut [u8],
     width: usize,
@@ -2441,25 +2573,8 @@ pub fn key_bytes(
     bgra: bool,
     settings: &Settings,
 ) -> KeyReport {
-    try_key_bytes(pixels, width, height, bgra, settings).unwrap_or_else(|_| KeyReport {
-        pixels: width.saturating_mul(height),
-        keyed: 0,
-        kept: 0,
-        partial: 0,
-        spill_corrected: 0,
-        matte_mean: 0.0,
-        matte_minimum: 0.0,
-        matte_maximum: 0.0,
-        key: settings.keys.first().copied().unwrap_or(KeyColor {
-            r: 0,
-            g: 0,
-            b: 0,
-        }),
-        space: settings.space,
-        preview: settings.preview,
-        workers: 0,
-        elapsed_ms: 0,
-    })
+    try_key_bytes(pixels, width, height, bgra, settings)
+        .unwrap_or_else(|err| KeyReport::failed(width.saturating_mul(height), settings, err))
 }
 
 /// Key one picture held as sixteen bit samples, streaming directly over the
@@ -2497,32 +2612,17 @@ pub fn try_key_samples(
 }
 
 /// Key one picture held as sixteen bit samples, as the offline filter chain
-/// carries it.
+/// carries it. On failure, [`KeyReport::error`] is populated
+/// (`!report.is_ok()`) rather than returning an ordinary zeroed measurement;
+/// prefer [`try_key_samples`] for `Result`-based error handling.
 pub fn key_samples(
     samples: &mut [crate::video_filters::Sample16],
     width: usize,
     height: usize,
     settings: &Settings,
 ) -> KeyReport {
-    try_key_samples(samples, width, height, settings).unwrap_or_else(|_| KeyReport {
-        pixels: width.saturating_mul(height),
-        keyed: 0,
-        kept: 0,
-        partial: 0,
-        spill_corrected: 0,
-        matte_mean: 0.0,
-        matte_minimum: 0.0,
-        matte_maximum: 0.0,
-        key: settings.keys.first().copied().unwrap_or(KeyColor {
-            r: 0,
-            g: 0,
-            b: 0,
-        }),
-        space: settings.space,
-        preview: settings.preview,
-        workers: 0,
-        elapsed_ms: 0,
-    })
+    try_key_samples(samples, width, height, settings)
+        .unwrap_or_else(|err| KeyReport::failed(width.saturating_mul(height), settings, err))
 }
 
 fn share(request: &Value, name: &str, default: f32) -> R<f32> {
@@ -3166,5 +3266,148 @@ mod tests {
         )
         .expect("YOLO must remain uncapped");
         assert_eq!(yolo_report.pixels, width * height);
+    }
+
+    #[test]
+    fn bitrate_kbps_defaults_to_8000_accepts_positive_values_and_refuses_invalid() {
+        assert_eq!(parse_bitrate_kbps(&json!({})).unwrap(), DEFAULT_BITRATE_KBPS);
+        assert_eq!(DEFAULT_BITRATE_KBPS, 8000);
+        for valid in [1u32, 250, 2500, 8000, 250_000] {
+            assert_eq!(
+                parse_bitrate_kbps(&json!({"bitrate_kbps": valid})).unwrap(),
+                valid
+            );
+            assert!(validate_defaults(&json!({"bitrate_kbps": valid})).is_ok());
+        }
+        let mut req = serde_json::Map::new();
+        req.insert("bitrate_kbps".into(), json!(2500));
+        assert!(validate_request_object(&req).is_ok());
+
+        for bad in [
+            json!(0),
+            json!(-100),
+            json!("2500"),
+            json!(2500.5),
+            json!(null),
+            json!(true),
+            json!(u64::from(u32::MAX) + 1),
+        ] {
+            let err = parse_bitrate_kbps(&json!({"bitrate_kbps": bad}))
+                .expect_err(&format!("invalid bitrate_kbps {bad} must be refused"));
+            assert!(err.contains("bitrate_kbps"), "{err}");
+            assert!(validate_defaults(&json!({"bitrate_kbps": bad})).is_err());
+        }
+    }
+
+    #[test]
+    fn key_color_list_allocation_honors_memory_policy_and_keeps_yolo_uncapped() {
+        let _guard = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::memory_budget::{BudgetPolicy, Ceiling, MemoryCapacity, ResourceMode};
+
+        // 2,048 key colours require 6,144 bytes (exceeding a 1 KiB ceiling).
+        let colours: Vec<Value> = (0..2048u32)
+            .map(|i| json!(format!("#{:02x}{:02x}{:02x}", (i & 0xff) as u8, ((i >> 4) & 0xff) as u8, 0x00)))
+            .collect();
+        let req = json!({"key_colors": colours});
+
+        let cap = MemoryCapacity::new(64 << 20, 64 << 20, 0, 0, false);
+        let too_small_std = BudgetPolicy::with_ceiling(
+            ResourceMode::Standard,
+            cap,
+            0,
+            Ceiling::Bytes(1024),
+        );
+        let too_small_perf = BudgetPolicy::with_ceiling(
+            ResourceMode::Performance,
+            cap,
+            0,
+            Ceiling::Bytes(1024),
+        );
+        let generous_std = BudgetPolicy::new(ResourceMode::Standard, cap);
+        let yolo_same_ceiling = BudgetPolicy::with_ceiling(
+            ResourceMode::Yolo,
+            cap,
+            0,
+            Ceiling::Bytes(1024),
+        );
+
+        let err_std = Settings::from_json_with_policy(&req, &too_small_std)
+            .expect_err("Standard 1 KiB ceiling must refuse 6,144-byte key_colors list");
+        assert!(
+            err_std.contains("Standard") && err_std.contains("ceiling"),
+            "unexpected Standard error: {err_std}"
+        );
+
+        let err_perf = Settings::from_json_with_policy(&req, &too_small_perf)
+            .expect_err("Performance 1 KiB ceiling must refuse 6,144-byte key_colors list");
+        assert!(
+            err_perf.contains("Performance") && err_perf.contains("ceiling"),
+            "unexpected Performance error: {err_perf}"
+        );
+
+        let ok_std = Settings::from_json_with_policy(&req, &generous_std)
+            .expect("generous Standard policy must allow 2,048 key colours");
+        assert_eq!(ok_std.keys.len(), 2048);
+
+        let ok_yolo = Settings::from_json_with_policy(&req, &yolo_same_ceiling)
+            .expect("YOLO must lift ceiling for 2,048 key colours");
+        assert_eq!(ok_yolo.keys.len(), 2048);
+    }
+
+    #[test]
+    fn nonfallible_helpers_distinguish_failures_from_ordinary_zeroed_measurements() {
+        // 1. Ordinary zeroed measurement (disabled engine) reports ok with no error.
+        let disabled = Settings {
+            enabled: false,
+            ..Settings::default()
+        };
+        let mut ok_px = vec![pixel(0, 255, 0)];
+        let disabled_report = key(&mut ok_px, 1, 1, &disabled);
+        assert!(disabled_report.is_ok());
+        assert!(disabled_report.error().is_none());
+        assert!(disabled_report.to_json().get("error").is_none());
+        assert!(disabled_report.into_result().is_ok());
+
+        // 2. Nonfallible `key` on mismatched buffer length reports an error rather
+        //    than masquerading as an ordinary zeroed measurement.
+        let mut bad_px = vec![pixel(0, 255, 0); 2];
+        let failed_px = key(&mut bad_px, 2, 2, &Settings::default());
+        assert!(!failed_px.is_ok());
+        assert!(failed_px.error().is_some_and(|e| e.contains("length")));
+        assert!(failed_px.to_json()["error"].is_string());
+        assert!(failed_px.into_result().is_err());
+        assert!(try_key(&mut bad_px, 2, 2, &Settings::default()).is_err());
+
+        // 3. Nonfallible `key_bytes` on mismatched byte length reports an error.
+        let mut bad_bytes = vec![0u8, 255, 0, 255];
+        let failed_bytes = key_bytes(&mut bad_bytes, 2, 2, false, &Settings::default());
+        assert!(!failed_bytes.is_ok());
+        assert!(failed_bytes.error().is_some_and(|e| e.contains("length")));
+        assert!(failed_bytes.into_result().is_err());
+        assert!(try_key_bytes(&mut bad_bytes, 2, 2, false, &Settings::default()).is_err());
+
+        // 4. Nonfallible `key_samples` on mismatched sample length reports an error.
+        let mut bad_samples = vec![crate::video_filters::Sample16 {
+            r: 0,
+            g: 65535,
+            b: 0,
+            a: 65535,
+        }];
+        let failed_samples = key_samples(&mut bad_samples, 2, 2, &Settings::default());
+        assert!(!failed_samples.is_ok());
+        assert!(failed_samples.error().is_some_and(|e| e.contains("length")));
+        assert!(failed_samples.into_result().is_err());
+        assert!(try_key_samples(&mut bad_samples, 2, 2, &Settings::default()).is_err());
+
+        // 5. Invalid numeric settings also report error instead of silent zero report.
+        let bad_settings = Settings {
+            similarity: 1.5,
+            ..Settings::default()
+        };
+        let mut valid_px = vec![pixel(0, 255, 0)];
+        let failed_settings = key(&mut valid_px, 1, 1, &bad_settings);
+        assert!(!failed_settings.is_ok());
+        assert!(failed_settings.error().is_some_and(|e| e.contains("similarity")));
+        assert!(try_key(&mut valid_px, 1, 1, &bad_settings).is_err());
     }
 }

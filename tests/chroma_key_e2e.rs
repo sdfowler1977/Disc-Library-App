@@ -2324,3 +2324,562 @@ fn chroma_key_honors_standard_performance_memory_policy_and_keeps_yolo_uncapped(
     assert_eq!(video_json["alpha"], json!(true));
     assert!(yolo_mov.exists());
 }
+
+/// Build a real multi-frame textured H.264 Baseline MP4 clip with I_PCM
+/// macroblocks carrying a pure-green backdrop on the left and high-detail
+/// moving subject texture on the right, so H.264 rate control measurably
+/// responds to `bitrate_kbps`.
+fn build_textured_encoded_clip(width: usize, height: usize, frame_count: usize) -> Vec<u8> {
+    assert_eq!(width % 16, 0);
+    assert_eq!(height % 16, 0);
+    assert!(frame_count > 0);
+    let mb_w = (width / 16) as u32;
+    let mb_h = (height / 16) as u32;
+
+    let mut sps = BitOut::new();
+    sps.write_bits(66, 8);
+    sps.write_bits(0xC0, 8);
+    sps.write_bits(31, 8);
+    sps.write_ue(0);
+    sps.write_ue(0);
+    sps.write_ue(0);
+    sps.write_ue(0);
+    sps.write_ue(1);
+    sps.write_bit(false);
+    sps.write_ue(mb_w - 1);
+    sps.write_ue(mb_h - 1);
+    sps.write_bit(true);
+    sps.write_bit(false);
+    sps.write_bit(false);
+    sps.write_bit(false);
+    let sps = sps.into_nal(0x67);
+
+    let mut pps = BitOut::new();
+    pps.write_ue(0);
+    pps.write_ue(0);
+    pps.write_bit(false);
+    pps.write_bit(false);
+    pps.write_ue(0);
+    pps.write_ue(0);
+    pps.write_ue(0);
+    pps.write_bit(false);
+    pps.write_bits(0, 2);
+    pps.write_se(0);
+    pps.write_se(0);
+    pps.write_se(0);
+    pps.write_bit(false);
+    pps.write_bit(false);
+    pps.write_bit(false);
+    let pps = pps.into_nal(0x68);
+
+    let (green_y, green_cb, green_cr) = planes_of(KEY);
+    let mut samples: Vec<Vec<u8>> = Vec::with_capacity(frame_count);
+    for frame in 0..frame_count {
+        let mut idr = BitOut::new();
+        idr.write_ue(0);
+        idr.write_ue(7);
+        idr.write_ue(0);
+        idr.write_bits(0, 4);
+        idr.write_ue(frame as u32);
+        idr.write_bits(0, 4);
+        idr.write_bit(false);
+        idr.write_bit(false);
+        idr.write_se(0);
+        for mb_y in 0..mb_h {
+            for mb_x in 0..mb_w {
+                idr.write_ue(25);
+                idr.align_zero();
+                if mb_x == 0 {
+                    idr.write_raw_bytes(&[green_y; 256]);
+                    idr.write_raw_bytes(&[green_cb; 64]);
+                    idr.write_raw_bytes(&[green_cr; 64]);
+                } else {
+                    let mut y_plane = [0u8; 256];
+                    let mut cb_plane = [0u8; 64];
+                    let mut cr_plane = [0u8; 64];
+                    for py in 0..16usize {
+                        for px in 0..16usize {
+                            let gx = mb_x as usize * 16 + px;
+                            let gy = mb_y as usize * 16 + py;
+                            let pat = ((gx + gy + frame * 3) & 3) as u8;
+                            let yv = match pat {
+                                0 => 225u8.saturating_sub(((gx * 7 + frame * 13) % 70) as u8),
+                                1 => 60u8.saturating_add(((gy * 11 + frame * 17) % 80) as u8),
+                                2 => 185u8.saturating_sub(((gx * 5 + gy * 3 + frame * 9) % 60) as u8),
+                                _ => 95u8.saturating_add(((gx * 3 + gy * 13 + frame * 7) % 90) as u8),
+                            };
+                            y_plane[py * 16 + px] = yv;
+                        }
+                    }
+                    for cy in 0..8usize {
+                        for cx in 0..8usize {
+                            let idx = cy * 8 + cx;
+                            cb_plane[idx] = 110u8.saturating_add(((cx * 9 + cy * 7 + frame * 11) % 70) as u8);
+                            cr_plane[idx] = 135u8.saturating_add(((cx * 13 + cy * 5 + frame * 15) % 85) as u8);
+                        }
+                    }
+                    idr.write_raw_bytes(&y_plane);
+                    idr.write_raw_bytes(&cb_plane);
+                    idr.write_raw_bytes(&cr_plane);
+                }
+            }
+        }
+        let nal = idr.into_nal(0x65);
+        let mut sample = Vec::with_capacity(4 + nal.len());
+        sample.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+        sample.extend_from_slice(&nal);
+        samples.push(sample);
+    }
+
+    let mut avcc = Vec::new();
+    avcc.extend_from_slice(&[1, sps[1], sps[2], sps[3], 0xFF, 0xE1]);
+    avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&sps);
+    avcc.push(1);
+    avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    avcc.extend_from_slice(&pps);
+
+    fn mp4_box(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(body);
+        out
+    }
+
+    let count = samples.len() as u32;
+    let duration = 40u32;
+    let total_duration = duration * count;
+    let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isom");
+    let mdat_offset = (ftyp.len() + 8) as u32;
+    let mut mdat_body = Vec::new();
+    for s in &samples {
+        mdat_body.extend_from_slice(s);
+    }
+    let mdat = mp4_box(b"mdat", &mdat_body);
+
+    let mut mvhd = vec![0u8; 100];
+    mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mvhd[16..20].copy_from_slice(&total_duration.to_be_bytes());
+    mvhd[20..24].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[24..26].copy_from_slice(&0x0100u16.to_be_bytes());
+    mvhd[36..40].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[52..56].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd[68..72].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    mvhd[96..100].copy_from_slice(&2u32.to_be_bytes());
+
+    let mut tkhd = vec![0u8; 84];
+    tkhd[3] = 3;
+    tkhd[12..16].copy_from_slice(&1u32.to_be_bytes());
+    tkhd[20..24].copy_from_slice(&total_duration.to_be_bytes());
+    tkhd[40..44].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd[56..60].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    tkhd[72..76].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+    tkhd[76..80].copy_from_slice(&((width as u32) << 16).to_be_bytes());
+    tkhd[80..84].copy_from_slice(&((height as u32) << 16).to_be_bytes());
+
+    let mut mdhd = vec![0u8; 24];
+    mdhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+    mdhd[16..20].copy_from_slice(&total_duration.to_be_bytes());
+    let mut hdlr = vec![0u8; 25];
+    hdlr[8..12].copy_from_slice(b"vide");
+
+    let mut avc1 = vec![0u8; 78];
+    avc1[6..8].copy_from_slice(&1u16.to_be_bytes());
+    avc1[24..26].copy_from_slice(&(width as u16).to_be_bytes());
+    avc1[26..28].copy_from_slice(&(height as u16).to_be_bytes());
+    avc1[28..32].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+    avc1[32..36].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+    avc1[40..42].copy_from_slice(&1u16.to_be_bytes());
+    avc1[74..76].copy_from_slice(&24u16.to_be_bytes());
+    avc1[76..78].copy_from_slice(&0xFFFFu16.to_be_bytes());
+    avc1.extend(mp4_box(b"avcC", &avcc));
+
+    let mut stsd = vec![0u8; 8];
+    stsd[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsd.extend(mp4_box(b"avc1", &avc1));
+
+    let mut stts = vec![0u8; 16];
+    stts[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stts[8..12].copy_from_slice(&count.to_be_bytes());
+    stts[12..16].copy_from_slice(&duration.to_be_bytes());
+
+    let mut stsc = vec![0u8; 20];
+    stsc[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsc[8..12].copy_from_slice(&1u32.to_be_bytes());
+    stsc[12..16].copy_from_slice(&count.to_be_bytes());
+    stsc[16..20].copy_from_slice(&1u32.to_be_bytes());
+
+    let mut stsz = vec![0u8; 12 + samples.len() * 4];
+    stsz[8..12].copy_from_slice(&count.to_be_bytes());
+    for (i, s) in samples.iter().enumerate() {
+        stsz[12 + i * 4..16 + i * 4].copy_from_slice(&(s.len() as u32).to_be_bytes());
+    }
+
+    let mut stco = vec![0u8; 12];
+    stco[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stco[8..12].copy_from_slice(&mdat_offset.to_be_bytes());
+
+    let mut stss = vec![0u8; 8 + samples.len() * 4];
+    stss[4..8].copy_from_slice(&count.to_be_bytes());
+    for i in 0..samples.len() {
+        stss[8 + i * 4..12 + i * 4].copy_from_slice(&((i + 1) as u32).to_be_bytes());
+    }
+
+    let mut stbl = Vec::new();
+    stbl.extend(mp4_box(b"stsd", &stsd));
+    stbl.extend(mp4_box(b"stts", &stts));
+    stbl.extend(mp4_box(b"stsc", &stsc));
+    stbl.extend(mp4_box(b"stsz", &stsz));
+    stbl.extend(mp4_box(b"stco", &stco));
+    stbl.extend(mp4_box(b"stss", &stss));
+
+    let mut minf = Vec::new();
+    minf.extend(mp4_box(b"vmhd", &[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]));
+    minf.extend(mp4_box(b"stbl", &stbl));
+
+    let mut mdia = Vec::new();
+    mdia.extend(mp4_box(b"mdhd", &mdhd));
+    mdia.extend(mp4_box(b"hdlr", &hdlr));
+    mdia.extend(mp4_box(b"minf", &minf));
+
+    let mut trak = Vec::new();
+    trak.extend(mp4_box(b"tkhd", &tkhd));
+    trak.extend(mp4_box(b"mdia", &mdia));
+
+    let mut moov = Vec::new();
+    moov.extend(mp4_box(b"mvhd", &mvhd));
+    moov.extend(mp4_box(b"trak", &trak));
+
+    let mut out = Vec::with_capacity(ftyp.len() + mdat.len() + moov.len() + 8);
+    out.extend(ftyp);
+    out.extend(mdat);
+    out.extend(mp4_box(b"moov", &moov));
+    out
+}
+
+/// Output `bitrate_kbps` is runtime-configurable across CLI, MCP/RPC, saved
+/// settings, and the Operations widget declaration, keeps 8,000 kbps only as a
+/// default, and actually governs the real encoded video output.
+#[test]
+fn chroma_key_bitrate_kbps_is_configurable_across_surfaces_and_governs_real_video() {
+    use sha2::{Digest, Sha256};
+
+    // 1. Native Operations widget declares `bitrate_kbps:uint` on `chroma_key`
+    //    and carries a valid canonical `content_digest`.
+    let ops_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("design/widgets/widget.disc-library.operations.dzv3");
+    let mut ops_doc: Value = serde_json::from_str(&fs::read_to_string(&ops_path).unwrap()).unwrap();
+    let fields: Vec<String> = ops_doc["controls"]["chroma_key"]["fields"]
+        .as_array()
+        .expect("chroma_key fields")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        fields.iter().any(|f| f == "bitrate_kbps:uint"),
+        "operations.dzv3 chroma_key must declare bitrate_kbps:uint"
+    );
+    let declared = ops_doc["content_digest"]
+        .as_str()
+        .expect("content_digest")
+        .to_owned();
+    ops_doc.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&ops_doc).unwrap();
+    let computed = format!(
+        "sha256:{}",
+        Sha256::digest(canonical.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    assert_eq!(declared, computed, "operations.dzv3 content_digest mismatch");
+
+    let home = ScratchDir::new("bitrate-kbps-e2e");
+    let xdg = home.join("xdg");
+    fs::create_dir_all(&xdg).unwrap();
+    let source = home.join("textured_clip.mp4");
+    fs::write(&source, build_textured_encoded_clip(64, 64, 12)).unwrap();
+
+    let video_sample_bytes = |mp4_path: &Path| -> u64 {
+        let tracks = disc_library::media_pipeline::mp4::read_tracks(mp4_path).unwrap();
+        let vtrack = tracks.iter().find(|t| t.is_video()).expect("video track");
+        assert_eq!(vtrack.sizes.len(), 12, "all 12 frames must be present");
+        vtrack.sizes.iter().map(|&n| u64::from(n)).sum()
+    };
+
+    // 2. Default (omitted bitrate_kbps) uses 8,000 kbps.
+    let default_mp4 = home.join("default.mp4");
+    let default_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": default_mp4,
+            "key_color": "#00ff00",
+        }),
+    );
+    assert_eq!(default_res["bitrate_kbps"], json!(8000));
+    assert_eq!(default_res["frames"], json!(12));
+
+    // 3. Explicit CLI bitrate_kbps=2500 (exact failing request from audit) succeeds
+    //    across MP4, MOV, and MKV.
+    let cli_2500_mp4 = home.join("cli_2500.mp4");
+    let cli_2500_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": cli_2500_mp4,
+            "key_color": "#00ff00",
+            "bitrate_kbps": 2500,
+        }),
+    );
+    assert_eq!(cli_2500_res["bitrate_kbps"], json!(2500));
+    assert!(cli_2500_mp4.exists());
+
+    let cli_2500_mov = home.join("cli_2500.mov");
+    let mov_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": cli_2500_mov,
+            "key_color": "#00ff00",
+            "bitrate_kbps": 2500,
+        }),
+    );
+    assert_eq!(mov_res["bitrate_kbps"], json!(2500));
+    assert_eq!(mov_res["alpha"], json!(true));
+    assert!(cli_2500_mov.exists());
+
+    let cli_2500_mkv = home.join("cli_2500.mkv");
+    let mkv_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": cli_2500_mkv,
+            "key_color": "#00ff00",
+            "bitrate_kbps": 2500,
+        }),
+    );
+    assert_eq!(mkv_res["bitrate_kbps"], json!(2500));
+    assert_eq!(mkv_res["alpha"], json!(true));
+    assert!(cli_2500_mkv.exists());
+
+    // 4. Low (150 kbps) vs high (12,000 kbps) real H.264 MP4 outputs measurably
+    //    differ in actual encoded video bitstream size.
+    let low_mp4 = home.join("low_150.mp4");
+    let low_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": low_mp4,
+            "key_color": "#00ff00",
+            "bitrate_kbps": 150,
+        }),
+    );
+    assert_eq!(low_res["bitrate_kbps"], json!(150));
+
+    let high_mp4 = home.join("high_12000.mp4");
+    let high_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": high_mp4,
+            "key_color": "#00ff00",
+            "bitrate_kbps": 12000,
+        }),
+    );
+    assert_eq!(high_res["bitrate_kbps"], json!(12000));
+
+    let low_bytes = video_sample_bytes(&low_mp4);
+    let high_bytes = video_sample_bytes(&high_mp4);
+    assert!(
+        low_bytes < high_bytes,
+        "150 kbps encoded H.264 payload ({low_bytes} B) must be strictly smaller than 12000 kbps ({high_bytes} B)"
+    );
+
+    // 5. Invalid bitrates are refused cleanly with zero output written.
+    for bad in [json!(0), json!(-10), json!("fast")] {
+        let bad_out = home.join("bad_bitrate.mp4");
+        let err = cli_err(
+            &home,
+            &json!({
+                "source": source,
+                "output": bad_out,
+                "key_color": "#00ff00",
+                "bitrate_kbps": bad,
+            }),
+        );
+        assert!(err.contains("bitrate_kbps"), "expected bitrate_kbps error, got: {err}");
+        assert!(!bad_out.exists());
+    }
+
+    // 6. Saved settings default applies when omitted and can be overridden.
+    let set_ok = bin_cmd(&home)
+        .env("XDG_DATA_HOME", &xdg)
+        .args(["--settings-set", r##"chroma_key={"bitrate_kbps":2500}"##])
+        .output()
+        .expect("set chroma_key bitrate default");
+    assert!(
+        set_ok.status.success(),
+        "saving chroma_key bitrate_kbps default must succeed: {}",
+        String::from_utf8_lossy(&set_ok.stderr)
+    );
+    let inherited_mp4 = home.join("inherited_2500.mp4");
+    let inherited_res = cli_ok(
+        &home,
+        &json!({
+            "source": source,
+            "output": inherited_mp4,
+            "key_color": "#00ff00",
+        }),
+    );
+    assert_eq!(inherited_res["bitrate_kbps"], json!(2500));
+
+    // 7. MCP schema advertises bitrate_kbps with no artificial maximum, and
+    //    MCP RPC executes valid bitrates while isolating invalid ones.
+    let harness = ServeHarness::start(&home);
+    let list_reply = harness.raw_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 99,
+        "method": "tools/list",
+        "params": {},
+    }));
+    let ck_tool = list_reply["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|t| t["name"] == "chroma_key")
+        .expect("chroma_key MCP tool");
+    let br_schema = &ck_tool["inputSchema"]["properties"]["bitrate_kbps"];
+    assert_eq!(br_schema["type"], json!("integer"));
+    assert_eq!(br_schema["minimum"], json!(1));
+    assert!(
+        br_schema.get("maximum").is_none(),
+        "bitrate_kbps MCP schema must not impose an artificial upper cap"
+    );
+
+    let rpc_bad = home.join("rpc_bad_bitrate.mp4");
+    let rpc_err = harness.call_err(json!({
+        "source": source,
+        "output": rpc_bad,
+        "key_color": "#00ff00",
+        "bitrate_kbps": 0,
+    }));
+    assert!(rpc_err.contains("bitrate_kbps"), "got: {rpc_err}");
+    assert!(!rpc_bad.exists());
+
+    let rpc_out = home.join("rpc_1800.mp4");
+    let rpc_res = harness.call_ok(json!({
+        "source": source,
+        "output": rpc_out,
+        "key_color": "#00ff00",
+        "bitrate_kbps": 1800,
+    }));
+    assert_eq!(rpc_res["bitrate_kbps"], json!(1800));
+    assert!(rpc_out.exists());
+}
+
+/// Oversized `key_colors` list allocation is reserved against the active memory
+/// policy before allocating, refuses under a tight Standard ceiling without
+/// writing output or breaking RPC, and succeeds uncapped under `--yolo`.
+#[test]
+fn chroma_key_key_color_list_honors_standard_ceiling_and_yolo_uncapped() {
+    let home = ScratchDir::new("key-colors-ceiling");
+    let xdg = home.join("xdg");
+    fs::create_dir_all(&xdg).unwrap();
+
+    let source = home.join("still.ppm");
+    write_ppm(&source, &[KEY, [200, 160, 140]]);
+
+    // Persist a 4 KiB Standard ceiling.
+    let cfg = bin_cmd(&home)
+        .env("XDG_DATA_HOME", &xdg)
+        .args([
+            "--memory-budget",
+            r#"{"action":"configure","mode":"standard","ceiling_bytes":4096}"#,
+        ])
+        .output()
+        .expect("configure 4 KiB ceiling");
+    assert!(
+        cfg.status.success(),
+        "memory-budget configure failed: {}",
+        String::from_utf8_lossy(&cfg.stderr)
+    );
+
+    // 2,048 key colours = 6,144 bytes > 4 KiB ceiling.
+    let mut colours = vec![json!("#00ff00")];
+    for i in 1..2048u32 {
+        colours.push(json!(format!(
+            "#{:02x}{:02x}{:02x}",
+            (i & 0xff) as u8,
+            ((i >> 4) & 0xff) as u8,
+            ((i >> 8) & 0xff) as u8
+        )));
+    }
+
+    // 1. Standard CLI refuses oversized key_colors list before writing output.
+    let refused_ppm = home.join("refused_keys.ppm");
+    let std_req = json!({
+        "source": source,
+        "output": refused_ppm,
+        "key_colors": colours,
+    });
+    let std_out = bin_cmd(&home)
+        .env("XDG_DATA_HOME", &xdg)
+        .args(["--chroma-key", &std_req.to_string()])
+        .output()
+        .expect("run Standard key_colors refusal");
+    assert!(
+        !std_out.status.success(),
+        "Standard 4 KiB ceiling must refuse 2,048-entry key_colors list"
+    );
+    let std_err = String::from_utf8_lossy(&std_out.stderr);
+    assert!(
+        std_err.contains("Standard") && std_err.contains("ceiling"),
+        "expected Standard ceiling refusal, got: {std_err}"
+    );
+    assert!(!refused_ppm.exists());
+
+    // 2. MCP RPC refuses locally while keeping subsequent small calls working.
+    let harness = ServeHarness::start(&home);
+    let rpc_refused = home.join("rpc_refused_keys.ppm");
+    let rpc_err = harness.call_err(json!({
+        "source": source,
+        "output": rpc_refused,
+        "key_colors": colours,
+    }));
+    assert!(rpc_err.contains("ceiling"), "got: {rpc_err}");
+    assert!(!rpc_refused.exists());
+
+    let small_out = home.join("rpc_small_ok.ppm");
+    let small_res = harness.call_ok(json!({
+        "source": source,
+        "output": small_out,
+        "key_color": "#00ff00",
+    }));
+    assert_eq!(small_res["key"]["keyed"], json!(1));
+    drop(harness);
+
+    // 3. YOLO lifts the configured 4 KiB ceiling and succeeds uncapped.
+    let yolo_ppm = home.join("yolo_keys_ok.ppm");
+    let yolo_req = json!({
+        "source": source,
+        "output": yolo_ppm,
+        "key_colors": colours,
+    });
+    let yolo_out = bin_cmd(&home)
+        .env("XDG_DATA_HOME", &xdg)
+        .args(["--yolo", "--chroma-key", &yolo_req.to_string()])
+        .output()
+        .expect("run YOLO key_colors");
+    assert!(
+        yolo_out.status.success(),
+        "YOLO must succeed uncapped on 2,048-entry key_colors list: {}",
+        String::from_utf8_lossy(&yolo_out.stderr)
+    );
+    let yolo_json: Value = serde_json::from_slice(&yolo_out.stdout).unwrap();
+    assert_eq!(yolo_json["key"]["keyed"], json!(1));
+    assert_eq!(yolo_json["key"]["kept"], json!(1));
+    assert!(yolo_ppm.exists());
+}
