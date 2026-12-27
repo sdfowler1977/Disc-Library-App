@@ -233,6 +233,54 @@ pub fn unpack_b64a(
         .map_err(|e| e.to_string())
 }
 
+/// The four-character code of a codec name, when it names one.
+fn codec_fourcc(codec: &str) -> Option<[u8; 4]> {
+    let bytes = codec.as_bytes();
+    if bytes.len() != 4 {
+        return None;
+    }
+    Some([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// Decode a ProRes frame into a 16-bit `Picture`. A profile that carries an
+/// alpha plane keeps it; a profile without one stays opaque.
+fn decode_prores_rgba16(
+    data: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<disc_library::time_remap::Picture, String> {
+    let decoded = disc_library::mezzanine_codecs::decode_prores_frame_within_budget(
+        data,
+        data.len(),
+    )?;
+    if decoded.width as usize != width || decoded.height as usize != height {
+        return Err(format!(
+            "ProRes frame is {}x{} but the track is {width}x{height}",
+            decoded.width, decoded.height
+        ));
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("ProRes frame size overflow")?;
+    if decoded.rgba16.len() < pixels.saturating_mul(4) {
+        return Err("Truncated ProRes frame".into());
+    }
+    let mut rgb = Vec::with_capacity(pixels);
+    let mut alpha = Vec::with_capacity(pixels);
+    for index in 0..pixels {
+        let base = index * 4;
+        rgb.push(disc_library::time_remap::Colour::new(
+            decoded.rgba16[base],
+            decoded.rgba16[base + 1],
+            decoded.rgba16[base + 2],
+        ));
+        alpha.push(decoded.rgba16[base + 3]);
+    }
+    let plane = if decoded.has_alpha { Some(alpha) } else { None };
+    disc_library::time_remap::Picture::with_alpha(width as u32, height as u32, rgb, plane)
+        .map_err(|e| e.to_string())
+}
+
 /// FourCC tag for an uncompressed 16-bit planar YCbCr mezzanine track.
 pub fn yuv16_fourcc(chroma: disc_library::time_remap::ChromaSubsampling) -> [u8; 4] {
     match chroma {
@@ -1371,7 +1419,17 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
         .ok_or("Time remap requires video")?;
     if !matches!(
         video.codec.as_str(),
-        "avc1" | "avc3" | "hvc1" | "hev1" | "v210" | "b64a" | "P016" | "Y216" | "Y416"
+        "avc1"
+            | "avc3"
+            | "hvc1"
+            | "hev1"
+            | "v210"
+            | "b64a"
+            | "ap4h"
+            | "ap4x"
+            | "P016"
+            | "Y216"
+            | "Y416"
     ) {
         return Err(format!("Video codec {} is not decodable", video.codec));
     }
@@ -1404,6 +1462,22 @@ fn probe_mp4_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
             16u8,
             disc_library::time_remap::ChromaSubsampling::Yuv444,
             true,
+            fallback_color,
+            false,
+        )
+    } else if let Some(profile) = codec_fourcc(&video.codec)
+        .and_then(|code| disc_library::mezzanine_codecs::ProResProfile::from_fourcc(&code))
+    {
+        // ProRes 4444 carries a 16-bit alpha plane beside its 4:4:4 colour; a
+        // ProRes 422 profile has neither. The frames decode to 16-bit RGB.
+        (
+            profile.bit_depth(),
+            if profile.is_444() {
+                disc_library::time_remap::ChromaSubsampling::Yuv444
+            } else {
+                disc_library::time_remap::ChromaSubsampling::Yuv422
+            },
+            profile.is_444(),
             fallback_color,
             false,
         )
@@ -1958,6 +2032,17 @@ impl PrecisionVideoReader {
                     let sample = mp4::read_sample(file, video, dec_idx)?;
                     return Ok(PrecisionFrame::Rgb16(unpack_b64a(&sample, w, h)?));
                 }
+                if codec_fourcc(&video.codec)
+                    .and_then(|code| {
+                        disc_library::mezzanine_codecs::ProResProfile::from_fourcc(&code)
+                    })
+                    .is_some()
+                {
+                    let sample = mp4::read_sample(file, video, dec_idx)?;
+                    return Ok(PrecisionFrame::Rgb16(decode_prores_rgba16(
+                        &sample, w, h,
+                    )?));
+                }
                 if matches!(video.codec.as_str(), "hvc1" | "hev1") {
                     let sample = mp4::read_sample(file, video, dec_idx)?;
                     if let Ok((dw, dh, mut pics)) =
@@ -2090,6 +2175,10 @@ impl PrecisionVideoReader {
                             }
                             _ => Err("Unsupported Matroska uncompressed FourCC".into()),
                         }
+                    }
+                    "V_QUICKTIME" => {
+                        let raw = read_raw(file, off, len)?;
+                        Ok(PrecisionFrame::Rgb16(decode_prores_rgba16(&raw, w, h)?))
                     }
                     "V_MPEGH/ISO/HEVC" => {
                         let gop_start = (0..=dec_idx)
