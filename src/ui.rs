@@ -282,7 +282,7 @@ impl App {
         let product_mode = if crate::overrides::capture_mode_is_advanced(&cfg.extra) {
             crate::capture_studio_widgets::ProductMode::Professional
         } else {
-            crate::capture_studio_widgets::ProductMode::Basic
+            crate::capture_studio_widgets::ProductMode::Standard
         };
         capture_studio.set_mode(product_mode);
         stream_deck.set_mode(product_mode);
@@ -317,8 +317,8 @@ impl App {
             None
         };
         let tray_mode = match product_mode {
-            crate::capture_studio_widgets::ProductMode::Basic => {
-                crate::replay_buffer::CaptureMode::Basic
+            crate::capture_studio_widgets::ProductMode::Standard => {
+                crate::replay_buffer::CaptureMode::Standard
             }
             crate::capture_studio_widgets::ProductMode::Professional => {
                 crate::replay_buffer::CaptureMode::Professional
@@ -828,7 +828,7 @@ impl App {
 
     fn sync_tray_replay_settings(&mut self) {
         let mode = match self.studio_settings.mode() {
-            crate::settings_registry::Mode::Basic => crate::replay_buffer::CaptureMode::Basic,
+            crate::settings_registry::Mode::Standard => crate::replay_buffer::CaptureMode::Standard,
             crate::settings_registry::Mode::Professional => {
                 crate::replay_buffer::CaptureMode::Professional
             }
@@ -2411,8 +2411,8 @@ impl App {
                 c.txt(mode_x - 56, 16, 52, &badge_txt, 11, true, SOFT);
             }
             c.seg_track(mode_x, 9, mode_w, 30);
-            let basic_w = (mode_w * 43) / 100;
-            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:basic", "Basic Mode", !professional, true);
+            let basic_w = (mode_w * 45) / 100;
+            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:standard", "Standard Mode", !professional, true);
             self.seg_btn(
                 c,
                 mode_x + basic_w,
@@ -2489,7 +2489,7 @@ impl App {
                 self.tab_btn(c, 488, 6, 86, 42, "operations_page", "Operations", self.page == Page::Operations, false);
             }
 
-            // Right-aligned integrated mode switcher ("Basic Mode" | "Professional Mode") + utility strip.
+            // Right-aligned integrated mode switcher ("Standard Mode" | "Professional Mode") + utility strip.
             let util_x = w - 286;
             let mode_w = 256;
             let mode_x = util_x - mode_w - 10;
@@ -2512,8 +2512,8 @@ impl App {
                 c.txt(mode_x - 56, 16, 52, &badge_txt, 11, true, SOFT);
             }
             c.seg_track(mode_x, 9, mode_w, 30);
-            let basic_w = 112;
-            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:basic", "Basic Mode", !professional, true);
+            let basic_w = 116;
+            self.seg_btn(c, mode_x, 9, basic_w, 30, "capmode:standard", "Standard Mode", !professional, true);
             self.seg_btn(
                 c,
                 mode_x + basic_w,
@@ -2931,7 +2931,7 @@ impl App {
         c.fill_rect(0, h - 28, w, 1, LINE);
         c.dot(18, h - 14, 4, if changes > 0 { AMBER } else if recording_or_streaming { RED } else { CYAN });
         c.txt(32, h - 22, (w - 392).max(160), &self.status, 12, false, SOFT);
-        let mode_tag = if professional { "Professional Mode" } else { "Basic Mode" };
+        let mode_tag = if professional { "Professional Mode" } else { "Standard Mode" };
         let container_tag = self
             .studio_settings
             .get_text("output.container")
@@ -3825,7 +3825,7 @@ mod ui_tests {
         a.draw(&mut c);
         let keys: Vec<String> = a.hits.iter().map(|h| h.action.clone()).collect();
         // The mode switch is present in both modes.
-        assert!(keys.iter().any(|k| k == "capmode:basic"));
+        assert!(keys.iter().any(|k| k == "capmode:standard"));
         assert!(keys.iter().any(|k| k == "capmode:professional"));
         // Shared controls: automation, AI assistance and the upscaling pipeline.
         for k in [
@@ -3883,7 +3883,7 @@ mod ui_tests {
             "tune1",
             "tune2",
             "tune3",
-            "capmode:basic",
+            "capmode:standard",
         ] {
             assert!(
                 keys.iter().any(|x| x == k),
@@ -3919,10 +3919,14 @@ mod ui_tests {
         }
         a.input("My capture");
         assert_eq!(a.cap_title, "My capture");
-        // Back to Basic: the mode text and the studio fields stay independent.
-        a.action("capmode:basic").unwrap();
-        assert_eq!(a.edit.extra.capture_mode, "basic");
+        // Back to Standard: the mode text and the studio fields stay independent.
+        a.action("capmode:standard").unwrap();
+        assert_eq!(a.edit.extra.capture_mode, "standard");
         assert_eq!(a.edit.extra.capture_scene, "Main scene");
+        // Legacy capmode:basic action alias still switches cleanly to Standard Mode.
+        a.action("capmode:professional").unwrap();
+        a.action("capmode:basic").unwrap();
+        assert_eq!(a.edit.extra.capture_mode, "standard");
     }
 
     #[test]
@@ -4039,7 +4043,7 @@ mod ui_tests {
         app.action("pad_mode").unwrap();
         assert_eq!(
             app.stream_deck.mode(),
-            crate::capture_studio_widgets::ProductMode::Basic
+            crate::capture_studio_widgets::ProductMode::Standard
         );
         app.action("pad_mode").unwrap();
         assert_eq!(
@@ -4549,8 +4553,8 @@ mod ui_tests {
         let basic_hit = app
             .hits
             .iter()
-            .find(|h| h.action == "capmode:basic")
-            .expect("header missing capmode:basic");
+            .find(|h| h.action == "capmode:standard")
+            .expect("header missing capmode:standard");
         let pro_hit = app
             .hits
             .iter()
@@ -4854,11 +4858,11 @@ mod ui_tests {
             }
         };
 
-        a.action("capmode:basic").unwrap();
+        a.action("capmode:standard").unwrap();
         a.cap_display_page = 0;
         for page in 0..3 {
             a.draw(&mut c);
-            assert_no_hitbox_overlap(&a.hits, &format!("capmode:basic page {page}"));
+            assert_no_hitbox_overlap(&a.hits, &format!("capmode:standard page {page}"));
             let keys: Vec<&str> = a.hits.iter().map(|h| h.action.as_str()).collect();
             if page == 0 {
                 for required in [
@@ -4881,7 +4885,7 @@ mod ui_tests {
                     "cap_crop_apply",
                     "cap_region_clear",
                 ] {
-                    assert!(keys.contains(&required), "capmode:basic missing {required}");
+                    assert!(keys.contains(&required), "capmode:standard missing {required}");
                 }
                 assert!(
                     !keys.contains(&"cap_mon:5"),
@@ -4894,7 +4898,7 @@ mod ui_tests {
         a.action("capmode:professional").unwrap();
         a.draw(&mut c);
         assert_clean_hit_geometry(&a, 1200, 750, "capmode:professional");
-        a.action("capmode:basic").unwrap();
+        a.action("capmode:standard").unwrap();
         a.cap_display_page = 0;
         a.draw(&mut c);
 
@@ -5139,7 +5143,7 @@ mod ui_tests {
         a.cap_region_text = "24,32,320,240".into();
         a.apply().unwrap();
         a.action("capmode:professional").unwrap();
-        a.action("capmode:basic").unwrap();
+        a.action("capmode:standard").unwrap();
         let after_apply = crate::capture_select::load_capture_settings(
             &crate::capture_select::load_registry().unwrap(),
         )

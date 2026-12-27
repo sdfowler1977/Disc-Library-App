@@ -2575,7 +2575,7 @@ mod tests {
         assert_eq!(binding.state(), ReplayClipState::Empty);
         assert_eq!(binding.retention_window_ms(), replay_buffer::DEFAULT_RETENTION_MS);
         assert_eq!(binding.memory_budget_bytes(), replay_buffer::DEFAULT_BUDGET_BYTES);
-        assert_eq!(binding.config().mode(), replay_buffer::CaptureMode::Basic);
+        assert_eq!(binding.config().mode(), replay_buffer::CaptureMode::Standard);
         assert!(binding.receipt().is_none());
     }
 
@@ -2665,7 +2665,7 @@ mod tests {
     #[test]
     fn a_window_starting_mid_group_extends_back_to_its_key_frame() {
         let mut binding = ReplayClipBinding::with_config(
-            replay_buffer::ReplayConfig::new(replay_buffer::CaptureMode::Basic, 1_000, 1 << 20)
+            replay_buffer::ReplayConfig::new(replay_buffer::CaptureMode::Standard, 1_000, 1 << 20)
                 .unwrap(),
         );
         binding
@@ -2691,7 +2691,7 @@ mod tests {
     #[test]
     fn the_window_trims_what_is_older_than_it() {
         let mut binding = ReplayClipBinding::with_config(
-            replay_buffer::ReplayConfig::new(replay_buffer::CaptureMode::Basic, 1_000, 1 << 20)
+            replay_buffer::ReplayConfig::new(replay_buffer::CaptureMode::Standard, 1_000, 1 << 20)
                 .unwrap(),
         );
         binding
@@ -2715,7 +2715,7 @@ mod tests {
     #[test]
     fn a_difference_without_its_key_frame_is_dropped() {
         let mut binding = ReplayClipBinding::with_config(
-            replay_buffer::ReplayConfig::new(replay_buffer::CaptureMode::Basic, 1_000, 1 << 20)
+            replay_buffer::ReplayConfig::new(replay_buffer::CaptureMode::Standard, 1_000, 1 << 20)
                 .unwrap(),
         );
         binding
@@ -2740,7 +2740,7 @@ mod tests {
         let budget = expected_items + replay_buffer::PACKET_ALLOCATION_OVERHEAD_BYTES + 50;
         let mut binding = ReplayClipBinding::with_config(
             replay_buffer::ReplayConfig::new(
-                replay_buffer::CaptureMode::Basic,
+                replay_buffer::CaptureMode::Standard,
                 60_000,
                 budget,
             )
@@ -2759,7 +2759,7 @@ mod tests {
     fn a_packet_over_the_budget_is_refused() {
         let mut binding = ReplayClipBinding::with_config(
             replay_buffer::ReplayConfig::new(
-                replay_buffer::CaptureMode::Basic,
+                replay_buffer::CaptureMode::Standard,
                 60_000,
                 100,
             )

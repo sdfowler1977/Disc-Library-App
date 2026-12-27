@@ -68,7 +68,7 @@ fn scratch_directory(label: &str) -> Scratch {
 #[test]
 fn the_whole_headless_path_runs_end_to_end() {
     let directory = scratch_directory("headless-session");
-    let mut controller = TrayReplayController::new(CaptureMode::Basic);
+    let mut controller = TrayReplayController::new(CaptureMode::Standard);
 
     // The tray shows on every platform; here it is the no-op parity.
     assert_eq!(tray_available(), cfg!(windows));
@@ -224,7 +224,7 @@ fn the_whole_headless_path_runs_end_to_end() {
 #[test]
 fn a_step_down_mid_stream_keeps_the_buffer_and_the_feed_alive() {
     let directory = scratch_directory("overload-mid-stream");
-    let mut controller = TrayReplayController::new(CaptureMode::Basic);
+    let mut controller = TrayReplayController::new(CaptureMode::Standard);
     controller.set_save_directory(directory.path().to_path_buf());
     controller.dispatch_tray_event(TrayEvent::Menu(MENU_START_STOP));
 
