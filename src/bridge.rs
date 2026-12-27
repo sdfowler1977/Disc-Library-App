@@ -7107,85 +7107,6 @@ impl App for Desktop {
                 scenes.save()?;
                 Ok(json!({ "removed": idx, "layer_count": count }))
             }
-            "radio_catalog" => {
-                let lib_root = x["library_root"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(home);
-                let action = x["action"].as_str().unwrap_or("list");
-                let mut cat = disc_library::radio_podcast::StationCatalog::load_from_library(&lib_root);
-                match action {
-                    "add" => {
-                        let url = field(x, "stream_url")?;
-                        let name = x["name"].as_str().unwrap_or(url).trim().to_owned();
-                        let genre = x["genre"].as_str().unwrap_or("Radio").trim().to_owned();
-                        let entry = disc_library::radio_podcast::StationEntry {
-                            id: format!("rpc-{}", cat.stations.len() + 1),
-                            name,
-                            stream_url: url.to_owned(),
-                            genre,
-                            country: x["country"].as_str().unwrap_or("").to_owned(),
-                            codec: x["codec"].as_str().unwrap_or("MP3").to_owned(),
-                            bitrate_kbps: x["bitrate_kbps"].as_u64().unwrap_or(128) as u32,
-                            favorite: x["favorite"].as_bool().unwrap_or(false),
-                        };
-                        cat.add_or_update(entry.clone());
-                        cat.save_to_library(&lib_root)?;
-                        Ok(json!({ "added": entry, "total": cat.stations.len() }))
-                    }
-                    "favorite" => {
-                        let target = field(x, "id")?;
-                        let fav = cat.toggle_favorite(target).ok_or("Station not found")?;
-                        cat.save_to_library(&lib_root)?;
-                        Ok(json!({ "id": target, "favorite": fav }))
-                    }
-                    "import" => {
-                        let text = field(x, "playlist")?;
-                        let genre = x["genre"].as_str().unwrap_or("Radio");
-                        let n = cat.import_playlist_text(text, genre);
-                        cat.save_to_library(&lib_root)?;
-                        Ok(json!({ "imported": n, "total": cat.stations.len() }))
-                    }
-                    _ => {
-                        let filter = disc_library::radio_podcast::StationFilter {
-                            query: x["query"].as_str().map(str::to_owned),
-                            genre: x["genre"].as_str().map(str::to_owned),
-                            country: x["country"].as_str().map(str::to_owned),
-                            min_bitrate_kbps: x["min_bitrate_kbps"].as_u64().map(|v| v as u32),
-                            favorites_only: x["favorites_only"].as_bool().unwrap_or(false),
-                        };
-                        let stations = cat.search(&filter);
-                        Ok(json!({ "count": stations.len(), "genres": cat.genres(), "stations": stations }))
-                    }
-                }
-            }
-            "radio_wishlist" => {
-                let lib_root = x["library_root"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(home);
-                let action = x["action"].as_str().unwrap_or("list");
-                let mut wl = disc_library::radio_podcast::RadioWishlist::load_from_library(&lib_root);
-                match action {
-                    "add" => {
-                        let artist = x["artist"].as_str().unwrap_or("");
-                        let title = x["title"].as_str().unwrap_or("");
-                        let genre = x["genre"].as_str().unwrap_or("");
-                        let item = wl.add(artist, title, genre);
-                        wl.save_to_library(&lib_root)?;
-                        Ok(json!({ "added": item, "total": wl.items.len() }))
-                    }
-                    "remove" => {
-                        let id = field(x, "id")?;
-                        let removed = wl.remove(id);
-                        wl.save_to_library(&lib_root)?;
-                        Ok(json!({ "removed": removed, "total": wl.items.len() }))
-                    }
-                    _ => Ok(json!({ "count": wl.items.len(), "items": wl.items })),
-                }
-            }
             "radio_schedule" => {
                 let lib_root = x["library_root"]
                     .as_str()
@@ -7214,35 +7135,6 @@ impl App for Desktop {
                         Ok(json!({ "removed": removed, "total": sched.entries.len() }))
                     }
                     _ => Ok(json!({ "count": sched.entries.len(), "entries": sched.entries })),
-                }
-            }
-            "podcast_subscriptions" => {
-                let lib_root = x["library_root"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(home);
-                let action = x["action"].as_str().unwrap_or("list");
-                let mut store =
-                    disc_library::radio_podcast::PodcastSubscriptionStore::load_from_library(&lib_root);
-                match action {
-                    "subscribe" => {
-                        let url = field(x, "feed_url")?;
-                        let sub = store.subscribe(
-                            url,
-                            x["title"].as_str(),
-                            x["max_episodes_per_sync"].as_u64().map(|v| v as usize),
-                        );
-                        store.save_to_library(&lib_root)?;
-                        Ok(json!({ "subscribed": sub, "total": store.subscriptions.len() }))
-                    }
-                    "unsubscribe" => {
-                        let url = field(x, "feed_url")?;
-                        let removed = store.unsubscribe(url);
-                        store.save_to_library(&lib_root)?;
-                        Ok(json!({ "removed": removed, "total": store.subscriptions.len() }))
-                    }
-                    _ => Ok(json!({ "count": store.subscriptions.len(), "subscriptions": store.subscriptions })),
                 }
             }
             "disc_programs"=>{

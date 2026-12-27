@@ -384,13 +384,15 @@ pub struct DecodeRequest {
 }
 
 impl DecodeRequest {
-    /// Check the request before a device is opened for it.
+    /// Check the structural invariants of the request before a device is opened.
+    ///
+    /// Dimension and surface-pool ceilings are intentionally NOT hardcoded here:
+    /// they are validated against the selected adapter's actual Direct3D 11
+    /// feature-level capabilities, hardware video decoder profile support, and
+    /// active memory budget when the session opens.
     pub fn validate(&self) -> Result<(), String> {
         if self.coded_width == 0 || self.coded_height == 0 {
             return Err("hardware decoder needs a coded picture size".into());
-        }
-        if self.coded_width > 8192 || self.coded_height > 8192 {
-            return Err("hardware decoder picture size is out of range".into());
         }
         if self.coded_width % 2 != 0 || self.coded_height % 2 != 0 {
             return Err("hardware decoder needs an even picture size".into());
@@ -419,14 +421,33 @@ impl DecodeRequest {
         if crop.width % 2 != 0 || crop.height % 2 != 0 {
             return Err("hardware decoder crop must hold whole chroma samples".into());
         }
-        if crop.left.saturating_add(crop.width) > self.coded_width
-            || crop.top.saturating_add(crop.height) > self.coded_height
-        {
+        let crop_right = crop
+            .left
+            .checked_add(crop.width)
+            .ok_or("hardware decoder crop overflows coded width")?;
+        let crop_bottom = crop
+            .top
+            .checked_add(crop.height)
+            .ok_or("hardware decoder crop overflows coded height")?;
+        if crop_right > self.coded_width || crop_bottom > self.coded_height {
             return Err("hardware decoder crop leaves the coded picture".into());
         }
-        if self.surface_count == 0 || self.surface_count > 32 {
-            return Err("hardware decoder needs between one and thirty two surfaces".into());
+        if self.surface_count == 0 {
+            return Err("hardware decoder needs at least one surface".into());
         }
+        let bpp = match self.pixel_format {
+            PixelFormat::Nv12 => 1u64,
+            PixelFormat::P010 => 2u64,
+        };
+        let total_surfaces = u64::from(self.surface_count)
+            .checked_add(1)
+            .ok_or("hardware decoder surface count overflows")?;
+        u64::from(self.coded_width)
+            .checked_mul(u64::from(self.coded_height))
+            .and_then(|pixels| pixels.checked_mul(bpp))
+            .and_then(|plane| plane.checked_mul(3))
+            .and_then(|bytes2| (bytes2 / 2).checked_mul(total_surfaces))
+            .ok_or("hardware decoder surface pool byte size overflows")?;
         Ok(())
     }
 
@@ -482,6 +503,108 @@ fn align_up_u64(value: u64, align: u64) -> u64 {
     } else {
         value.saturating_add(align - rem)
     }
+}
+
+/// Documented Direct3D 11 `Texture2D` resource limits `(max_dimension, max_array_size)`
+/// for `feature_level` per Microsoft's Direct3D 11 Resource Limits specification:
+///
+/// - Feature Level 11_0 (`0xb000`) and higher: 16,384 x 16,384, up to 2,048 array slices
+/// - Feature Level 10_0 / 10_1 (`0xa000`..`0xafff`): 8,192 x 8,192, up to 512 array slices
+/// - Feature Level 9_3 (`0x9300`..`0x9fff`): 4,096 x 4,096, 1 array slice
+/// - Feature Level 9_1 / 9_2 (`0x9100`..`0x92ff`): 2,048 x 2,048, 1 array slice
+/// - Unknown / unavailable (`0`): `(0, 0)`
+pub fn d3d11_texture2d_limits(feature_level: u32) -> (u32, u32) {
+    if feature_level >= 0xb000 {
+        (16_384, 2_048)
+    } else if feature_level >= 0xa000 {
+        (8_192, 512)
+    } else if feature_level >= 0x9300 {
+        (4_096, 1)
+    } else if feature_level > 0 {
+        (2_048, 1)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Compute surface dimensions padded in 16-pixel increments to accommodate a
+/// known compressed bitstream size (`min_bitstream_bytes`) on drivers whose
+/// per-frame D3D11VA bitstream buffer scales with `SampleWidth * SampleHeight * 3 / 2`.
+///
+/// Bounded by the selected adapter's actual `max_texture_dimension` rather than
+/// any fixed software cap.
+pub fn compute_bitstream_padded_dimensions(
+    coded_width: u32,
+    coded_height: u32,
+    min_bitstream_bytes: usize,
+    max_texture_dimension: u32,
+) -> (u32, u32) {
+    let mut base_width = coded_width;
+    let mut base_height = coded_height;
+    if min_bitstream_bytes == 0 || max_texture_dimension == 0 {
+        return (base_width, base_height);
+    }
+    let max_dim = u64::from(max_texture_dimension);
+    let target_bytes = min_bitstream_bytes as u64;
+    let nominal_bs = u64::from(base_width)
+        .saturating_mul(u64::from(base_height))
+        .saturating_mul(3)
+        / 2;
+    if nominal_bs < target_bytes {
+        let row_denom = (u64::from(base_width).saturating_mul(3)).max(1);
+        let needed_h = target_bytes
+            .saturating_mul(2)
+            .saturating_add(row_denom - 1)
+            / row_denom;
+        let aligned_h = align_up_u64(needed_h, 16);
+        if aligned_h <= max_dim {
+            base_height = base_height.max(aligned_h as u32);
+        } else {
+            let max_dim_3 = max_dim.saturating_mul(3).max(1);
+            let scale_w = align_up_u64(
+                target_bytes
+                    .saturating_mul(2)
+                    .saturating_add(max_dim_3 - 1)
+                    / max_dim_3,
+                16,
+            )
+            .min(max_dim);
+            base_width = base_width.max(scale_w as u32);
+            base_height = max_texture_dimension;
+        }
+    }
+    (base_width, base_height)
+}
+
+/// Validate a decoder surface-pool allocation against the selected adapter's
+/// feature-level `Texture2D` capabilities and active memory budget (`max_pool_bytes`).
+pub fn validate_adapter_surface_allocation(
+    coded_width: u32,
+    coded_height: u32,
+    surface_count: u32,
+    feature_level: u32,
+    aligned_pool_bytes: u64,
+    max_pool_bytes: Option<u64>,
+) -> Result<(), String> {
+    let (max_dim, max_array) = d3d11_texture2d_limits(feature_level);
+    if max_dim > 0 && (coded_width > max_dim || coded_height > max_dim) {
+        return Err(format!(
+            "hardware decoder picture size {coded_width}x{coded_height} exceeds selected adapter maximum texture dimension {max_dim} (feature level 0x{feature_level:04x})"
+        ));
+    }
+    if max_array > 0 && surface_count > max_array {
+        return Err(format!(
+            "hardware decoder surface pool of {surface_count} surfaces exceeds selected adapter maximum texture array size {max_array} (feature level 0x{feature_level:04x})"
+        ));
+    }
+    if let Some(limit) = max_pool_bytes {
+        if aligned_pool_bytes > limit {
+            return Err(format!(
+                "hardware video decoder surface pool ({coded_width}x{coded_height} x {surface_count} surfaces, {aligned_pool_bytes} aligned bytes) exceeds adapter memory budget ({limit} bytes)"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Live operating-system video-memory budget and process residency reported by
@@ -611,6 +734,10 @@ pub struct Capabilities {
     pub adapter_luid: String,
     /// The graphics feature level of that adapter.
     pub feature_level: u32,
+    /// Maximum Texture2D width/height supported by this adapter's feature level.
+    pub max_texture_dimension: u32,
+    /// Maximum Texture2D array slices supported by this adapter's feature level.
+    pub max_texture_array_size: u32,
     /// Dedicated video memory reported by the adapter descriptor in bytes.
     pub dedicated_video_memory: u64,
     /// Shared system memory reported by the adapter descriptor in bytes.
@@ -714,9 +841,27 @@ impl Decoder {
         adapter_luid: Option<&str>,
         min_bitstream_bytes: usize,
     ) -> Result<Self, String> {
+        Self::open_on_adapter_with_options(request, adapter_luid, min_bitstream_bytes, None)
+    }
+
+    /// Open a decoder on `adapter_luid`, validating requested and
+    /// driver-adjusted surface dimensions and render-target buffer counts
+    /// against the selected adapter's actual capabilities and optional active
+    /// memory budget (`max_pool_bytes`; `None` when uncapped, e.g. YOLO mode).
+    pub fn open_on_adapter_with_options(
+        request: &DecodeRequest,
+        adapter_luid: Option<&str>,
+        min_bitstream_bytes: usize,
+        max_pool_bytes: Option<u64>,
+    ) -> Result<Self, String> {
         request.validate()?;
-        platform::Session::open_with_min_bitstream(request, adapter_luid, min_bitstream_bytes)
-            .map(|inner| Decoder { inner })
+        platform::Session::open_with_options(
+            request,
+            adapter_luid,
+            min_bitstream_bytes,
+            max_pool_bytes,
+        )
+        .map(|inner| Decoder { inner })
     }
 
     /// Decode one access unit into the planar form the product uses.
@@ -1731,12 +1876,22 @@ mod platform {
     }
 
     impl Session {
-        pub fn open_with_min_bitstream(
+        pub fn open_with_options(
             request: &DecodeRequest,
             adapter_luid: Option<&str>,
             min_bitstream_bytes: usize,
+            max_pool_bytes: Option<u64>,
         ) -> Result<Session, String> {
             let device = Device::open(adapter_luid)?;
+            let (max_dim, _max_array) = d3d11_texture2d_limits(device.feature_level);
+            validate_adapter_surface_allocation(
+                request.coded_width,
+                request.coded_height,
+                request.surface_count,
+                device.feature_level,
+                request.aligned_surface_pool_bytes(None),
+                max_pool_bytes,
+            )?;
             let pre_open_usage_bytes = device.query_video_memory().current_usage_bytes;
             let video_device = query(&device.device, &IID_ID3D11_VIDEO_DEVICE)?;
             let video_context = query(&device.context, &IID_ID3D11_VIDEO_CONTEXT)?;
@@ -1773,52 +1928,31 @@ mod platform {
             // directly to `SampleWidth * SampleHeight * 3 / 2`. When a caller
             // already knows a compressed frame exceeds that nominal size (for
             // example, lossless PCM or high-bitrate 10-bit intra frames), pad
-            // the allocated surface height in 16-pixel increments so the driver
-            // allocates enough bitstream buffer room while preserving the exact
-            // coded and crop rectangles.
-            let mut base_width = request.coded_width;
-            let mut base_height = request.coded_height;
-            if min_bitstream_bytes > 0 {
-                let target_bytes = min_bitstream_bytes as u64;
-                let nominal_bs = u64::from(base_width)
-                    .saturating_mul(u64::from(base_height))
-                    .saturating_mul(3)
-                    / 2;
-                if nominal_bs < target_bytes {
-                    let row_denom = (u64::from(base_width).saturating_mul(3)).max(1);
-                    let needed_h = target_bytes
-                        .saturating_mul(2)
-                        .saturating_add(row_denom - 1)
-                        / row_denom;
-                    let aligned_h = align_up_u64(needed_h, 16);
-                    if aligned_h <= 8192 {
-                        base_height = base_height.max(aligned_h as u32);
-                    } else {
-                        let scale_w = align_up_u64(
-                            target_bytes
-                                .saturating_mul(2)
-                                .saturating_add(8192 * 3 - 1)
-                                / (8192 * 3),
-                            16,
-                        )
-                        .min(8192);
-                        base_width = base_width.max(scale_w as u32);
-                        base_height = 8192;
-                    }
-                }
-            }
+            // the allocated surface dimensions in 16-pixel increments up to the
+            // selected adapter's actual Texture2D dimension limit while
+            // preserving the exact coded and crop rectangles.
+            let (base_width, base_height) = compute_bitstream_padded_dimensions(
+                request.coded_width,
+                request.coded_height,
+                min_bitstream_bytes,
+                max_dim,
+            );
 
             // Some hardware video engines enforce minimum coded dimensions
             // (for example, 96- or 128-pixel minimum height/width on mobile/SoC
             // decoders) and reject smaller `DecoderDesc` extents with
-            // `E_INVALIDARG`. Try the requested dimensions first, then step up
-            // to standard hardware minimum extents while keeping `request.crop`
-            // intact for planar readback.
+            // `E_INVALIDARG`. Try the requested/padded dimensions first, then
+            // step up to standard hardware minimum extents while keeping
+            // `request.crop` intact for planar readback. If bitstream-padded
+            // dimensions exceed the codec engine's own limit, also try the
+            // exact requested dimensions so the driver decides directly.
+            let clamp_dim = |d: u32| if max_dim > 0 { d.min(max_dim) } else { d };
             let candidate_dims = [
                 (base_width, base_height),
-                (base_width.max(128), base_height.max(96)),
-                (base_width.max(128), base_height.max(128)),
-                (base_width.max(256), base_height.max(256)),
+                (clamp_dim(base_width.max(128)), clamp_dim(base_height.max(96))),
+                (clamp_dim(base_width.max(128)), clamp_dim(base_height.max(128))),
+                (clamp_dim(base_width.max(256)), clamp_dim(base_height.max(256))),
+                (request.coded_width, request.coded_height),
             ];
 
             let mut opened_decoder: Option<(Object, DecoderConfig, u32, u32)> = None;
@@ -1872,15 +2006,23 @@ mod platform {
                 });
             };
             let min_buffers = u32::from(config.min_render_target_buffers);
-            if min_buffers > 32 {
-                return Err(format!(
-                    "the adapter requires {min_buffers} decoder surfaces, exceeding the 32 surface limit"
-                ));
-            }
             let mut effective_request = *request;
             if effective_request.surface_count < min_buffers {
                 effective_request.surface_count = min_buffers;
             }
+            let allocated_request = DecodeRequest {
+                coded_width: surface_width,
+                coded_height: surface_height,
+                ..effective_request
+            };
+            validate_adapter_surface_allocation(
+                surface_width,
+                surface_height,
+                effective_request.surface_count,
+                device.feature_level,
+                allocated_request.aligned_surface_pool_bytes(None),
+                max_pool_bytes,
+            )?;
 
             let staging = create_texture(
                 &device.device,
@@ -2372,6 +2514,8 @@ mod platform {
                     adapter: String::new(),
                     adapter_luid: String::new(),
                     feature_level: 0,
+                    max_texture_dimension: 0,
+                    max_texture_array_size: 0,
                     dedicated_video_memory: 0,
                     shared_system_memory: 0,
                     unified_memory: false,
@@ -2380,6 +2524,8 @@ mod platform {
                 }
             }
         };
+        let (max_texture_dimension, max_texture_array_size) =
+            d3d11_texture2d_limits(device.feature_level);
         let video_device = match query(&device.device, &IID_ID3D11_VIDEO_DEVICE) {
             Ok(video_device) => video_device,
             Err(reason) => {
@@ -2389,6 +2535,8 @@ mod platform {
                     adapter: device.adapter,
                     adapter_luid: device.adapter_luid,
                     feature_level: device.feature_level,
+                    max_texture_dimension,
+                    max_texture_array_size,
                     dedicated_video_memory: device.dedicated_video_memory,
                     shared_system_memory: device.shared_system_memory,
                     unified_memory: device.unified_memory,
@@ -2453,6 +2601,8 @@ mod platform {
             adapter: device.adapter,
             adapter_luid: device.adapter_luid,
             feature_level: device.feature_level,
+            max_texture_dimension,
+            max_texture_array_size,
             dedicated_video_memory: device.dedicated_video_memory,
             shared_system_memory: device.shared_system_memory,
             unified_memory: device.unified_memory,
@@ -2473,10 +2623,11 @@ mod platform {
     }
 
     impl Session {
-        pub fn open_with_min_bitstream(
+        pub fn open_with_options(
             request: &DecodeRequest,
             _adapter_luid: Option<&str>,
             _min_bitstream_bytes: usize,
+            _max_pool_bytes: Option<u64>,
         ) -> Result<Session, String> {
             Err(format!(
                 "hardware video decoding for {} is not available on {}",
@@ -2569,6 +2720,8 @@ mod platform {
             adapter: String::new(),
             adapter_luid: String::new(),
             feature_level: 0,
+            max_texture_dimension: 0,
+            max_texture_array_size: 0,
             dedicated_video_memory: 0,
             shared_system_memory: 0,
             unified_memory: false,
@@ -2712,11 +2865,89 @@ mod tests {
         };
         assert!(no_surface.validate().is_err());
 
-        let too_many_surfaces = DecodeRequest {
+        // Above-8192 resolutions and above-32 surface counts are valid
+        // structural requests and must be decided by the selected adapter's
+        // actual capabilities and memory budget rather than fixed caps.
+        let high_res = DecodeRequest {
+            coded_width: 12_288,
+            coded_height: 6_912,
+            crop: crop(12_288, 6_912),
+            surface_count: 48,
+            ..good
+        };
+        assert!(high_res.validate().is_ok());
+
+        let sixteen_k = DecodeRequest {
+            coded_width: 16_384,
+            coded_height: 8_640,
+            crop: crop(16_384, 8_640),
             surface_count: 64,
             ..good
         };
-        assert!(too_many_surfaces.validate().is_err());
+        assert!(sixteen_k.validate().is_ok());
+    }
+
+    #[test]
+    fn adapter_feature_level_limits_and_bitstream_padding_follow_d3d11_spec() {
+        assert_eq!(d3d11_texture2d_limits(0xb100), (16_384, 2_048));
+        assert_eq!(d3d11_texture2d_limits(0xb000), (16_384, 2_048));
+        assert_eq!(d3d11_texture2d_limits(0xa100), (8_192, 512));
+        assert_eq!(d3d11_texture2d_limits(0xa000), (8_192, 512));
+        assert_eq!(d3d11_texture2d_limits(0x9300), (4_096, 1));
+        assert_eq!(d3d11_texture2d_limits(0x9100), (2_048, 1));
+        assert_eq!(d3d11_texture2d_limits(0), (0, 0));
+
+        // On FL 11 (max_dim = 16,384), a 30 MB bitstream request on a 1920x1088
+        // stream pads height above 8192 without hitting a fixed 8192 clamp.
+        let (pw_fl11, ph_fl11) = compute_bitstream_padded_dimensions(1920, 1088, 30_000_000, 16_384);
+        assert_eq!(pw_fl11, 1920);
+        assert!(ph_fl11 > 8192 && ph_fl11 <= 16_384 && ph_fl11 % 16 == 0);
+        assert!(u64::from(pw_fl11) * u64::from(ph_fl11) * 3 / 2 >= 30_000_000);
+
+        // On FL 10 (max_dim = 8,192), the same request respects the adapter's
+        // actual 8192 Texture2D dimension ceiling and scales width accordingly.
+        let (pw_fl10, ph_fl10) = compute_bitstream_padded_dimensions(1920, 1088, 30_000_000, 8_192);
+        assert_eq!(ph_fl10, 8_192);
+        assert!(pw_fl10 > 1920 && pw_fl10 <= 8_192 && pw_fl10 % 16 == 0);
+        assert!(u64::from(pw_fl10) * u64::from(ph_fl10) * 3 / 2 >= 30_000_000);
+
+        // Adapter-capability & budget validation.
+        let req_12k = DecodeRequest {
+            codec: VideoCodec::Hevc,
+            bit_depth: BitDepth::Ten,
+            pixel_format: PixelFormat::P010,
+            coded_width: 12_288,
+            coded_height: 6_912,
+            crop: crop(12_288, 6_912),
+            surface_count: 48,
+        };
+        let aligned = req_12k.aligned_surface_pool_bytes(None);
+        // Accepted on FL 11 when within budget or uncapped (YOLO).
+        assert!(validate_adapter_surface_allocation(12_288, 6_912, 48, 0xb100, aligned, None).is_ok());
+        assert!(
+            validate_adapter_surface_allocation(12_288, 6_912, 48, 0xb100, aligned, Some(aligned))
+                .is_ok()
+        );
+        // Rejected when over active memory budget.
+        let budget_err = validate_adapter_surface_allocation(
+            12_288,
+            6_912,
+            48,
+            0xb100,
+            aligned,
+            Some(aligned - 1),
+        )
+        .unwrap_err();
+        assert!(budget_err.contains("memory budget"), "got: {budget_err}");
+        // Rejected on FL 10 because 12,288 exceeds FL 10's 8,192 Texture2D limit.
+        let fl10_err =
+            validate_adapter_surface_allocation(12_288, 6_912, 48, 0xa000, aligned, None)
+                .unwrap_err();
+        assert!(fl10_err.contains("8192"), "got: {fl10_err}");
+        // Rejected on FL 11 only above FL 11's actual 2,048 texture-array slice limit.
+        let array_err =
+            validate_adapter_surface_allocation(1920, 1088, 2_049, 0xb100, 1024, None).unwrap_err();
+        assert!(array_err.contains("2048"), "got: {array_err}");
     }
 
     #[test]
@@ -2935,6 +3166,9 @@ mod tests {
                 assert!(!caps.adapter.is_empty());
                 assert_ne!(caps.adapter, "graphics video device");
                 assert!(!caps.adapter_luid.is_empty());
+                let (exp_dim, exp_array) = d3d11_texture2d_limits(caps.feature_level);
+                assert_eq!(caps.max_texture_dimension, exp_dim);
+                assert_eq!(caps.max_texture_array_size, exp_array);
                 assert!(
                     caps.video_memory.live_os_budget && caps.video_memory.os_budget_bytes > 0,
                     "expected live OS video-memory budget from QueryVideoMemoryInfo, got {:?}",
@@ -3014,5 +3248,104 @@ mod tests {
         assert!(aligned_est >= nominal);
         assert!(aligned_wide >= aligned_est);
         assert_eq!(aligned_est % (64 * 1024), 0);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn live_adapter_opens_above_32_surfaces_and_enforces_adapter_capabilities_and_budget() {
+        let caps = probe();
+        if !caps.available {
+            return;
+        }
+        assert!(caps.max_texture_dimension >= 8192);
+        assert!(caps.max_texture_array_size >= 512);
+
+        // 1. Opening with 40 surfaces (> old fixed 32-surface software limit)
+        // must succeed on the live hardware adapter when within budget.
+        let req_40 = DecodeRequest {
+            codec: VideoCodec::H264,
+            bit_depth: BitDepth::Eight,
+            pixel_format: PixelFormat::Nv12,
+            coded_width: 320,
+            coded_height: 240,
+            crop: crop(320, 240),
+            surface_count: 40,
+        };
+        let dec_40 = Decoder::open_on_adapter_with_options(
+            &req_40,
+            Some(&caps.adapter_luid),
+            0,
+            None,
+        )
+        .expect("live D3D11VA adapter must accept 40 surfaces without a 32-surface cap");
+        assert!(dec_40.surface_count() >= 40);
+        drop(dec_40);
+
+        // 2. Active memory budget ceiling must cleanly refuse the same 40-surface
+        // pool before CreateTexture2D when the pool exceeds the budget.
+        let budget_err = Decoder::open_on_adapter_with_options(
+            &req_40,
+            Some(&caps.adapter_luid),
+            0,
+            Some(1024),
+        )
+        .err()
+        .expect("tight adapter memory budget must refuse 40-surface pool");
+        assert!(
+            budget_err.contains("memory budget"),
+            "unexpected budget error: {budget_err}"
+        );
+
+        // 3. Dimensions above 8192 (up to the adapter's feature-level limit) must
+        // pass pre-device validation and be decided by the actual D3D11 driver,
+        // never rejected by an artificial 8192 software cap.
+        if caps.max_texture_dimension > 8192 {
+            let above_8k = DecodeRequest {
+                codec: VideoCodec::Hevc,
+                bit_depth: BitDepth::Eight,
+                pixel_format: PixelFormat::Nv12,
+                coded_width: 9600,
+                coded_height: 5400,
+                crop: crop(9600, 5400),
+                surface_count: 4,
+            };
+            assert!(above_8k.validate().is_ok());
+            match Decoder::open_on_adapter_with_options(
+                &above_8k,
+                Some(&caps.adapter_luid),
+                0,
+                None,
+            ) {
+                Ok(dec) => assert_eq!(dec.request().coded_width, 9600),
+                Err(err) => {
+                    assert!(
+                        !err.contains("picture size is out of range"),
+                        "must be decided by driver, not fixed 8192 check: {err}"
+                    );
+                }
+            }
+        }
+
+        // 4. Exceeding the adapter's actual feature-level maximum texture
+        // dimension must report the adapter's feature-level limit.
+        let beyond_adapter = DecodeRequest {
+            coded_width: caps.max_texture_dimension + 16,
+            coded_height: 256,
+            crop: crop(caps.max_texture_dimension + 16, 256),
+            surface_count: 4,
+            ..req_40
+        };
+        let fl_err = Decoder::open_on_adapter_with_options(
+            &beyond_adapter,
+            Some(&caps.adapter_luid),
+            0,
+            None,
+        )
+        .err()
+        .expect("dimensions exceeding adapter feature-level max must be refused");
+        assert!(
+            fl_err.contains(&caps.max_texture_dimension.to_string()),
+            "expected adapter max_texture_dimension in error, got: {fl_err}"
+        );
     }
 }

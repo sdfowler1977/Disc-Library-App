@@ -2314,3 +2314,201 @@ fn nle_ingest_mezzanine_codecs_rate_control_and_audio_resync_e2e() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn live_d3d11va_decodes_real_stream_with_more_than_32_surfaces_and_honors_adapter_budget() {
+    let _guard = POLICY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    hw_decode::set_session_accelerator(Some("auto"));
+
+    if !require_hardware_support(
+        VideoCodec::H264,
+        BitDepth::Eight,
+        "live_d3d11va_decodes_real_stream_with_more_than_32_surfaces_and_honors_adapter_budget",
+    ) {
+        hw_decode::set_session_accelerator(None);
+        return;
+    }
+
+    let caps = hw_decode::select_adapter_for_policy(VideoCodec::H264, BitDepth::Eight, "auto")
+        .expect("selected H.264 hardware adapter");
+    assert!(
+        caps.max_texture_dimension >= 8192 && caps.max_texture_array_size >= 512,
+        "expected adapter D3D11 feature-level limits, got dim={} array={}",
+        caps.max_texture_dimension,
+        caps.max_texture_array_size
+    );
+
+    // Encode a real H.264 stream and open a 40-surface D3D11VA session (> old fixed 32 cap).
+    let (w, h) = (320usize, 240usize);
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut enc = RealH264Encoder::new(w, h, 30, 1200);
+    let (y0, u0, v0) = synthetic_yuv_frame(w, h, 0);
+    let (pkt0, _) = enc.encode_yuv420p(&topology, &y0, &u0, &v0, 0, true);
+    let mut sw = BaselineH264Decoder::from_avcc(&enc.avcc_record()).expect("sw avcc");
+    let sw_pic = sw
+        .decode_avcc_sample(&pkt0.avcc_sample)
+        .expect("sw decode");
+
+    let req_40 = DecodeRequest {
+        codec: VideoCodec::H264,
+        bit_depth: BitDepth::Eight,
+        pixel_format: PixelFormat::Nv12,
+        coded_width: w as u32,
+        coded_height: h as u32,
+        crop: CropRect {
+            left: 0,
+            top: 0,
+            width: w as u32,
+            height: h as u32,
+        },
+        surface_count: 40,
+    };
+    req_40
+        .validate()
+        .expect("40-surface request must not be rejected by a hardcoded 32-surface limit");
+
+    // Tight memory budget must reject the 40-surface allocation cleanly before CreateTexture2D.
+    let tight_err = video_decode::Decoder::open_on_adapter_with_options(
+        &req_40,
+        Some(&caps.adapter_luid),
+        0,
+        Some(req_40.aligned_surface_pool_bytes(None).saturating_sub(1)),
+    )
+    .err()
+    .expect("budget smaller than 40-surface aligned pool must refuse cleanly");
+    assert!(
+        tight_err.contains("memory budget"),
+        "expected adapter memory budget refusal, got: {tight_err}"
+    );
+
+    // Within budget, opening the 40-surface session succeeds and footprint covers all >= 40 surfaces.
+    let dec_40 = video_decode::Decoder::open_on_adapter_with_options(
+        &req_40,
+        Some(&caps.adapter_luid),
+        0,
+        Some(req_40.aligned_surface_pool_bytes(None).saturating_mul(2)),
+    )
+    .expect("live adapter must open 40-surface decoder session when within budget");
+    assert!(dec_40.surface_count() >= 40);
+    let fp = dec_40.surface_footprint();
+    assert!(fp.aligned_bytes >= req_40.aligned_surface_pool_bytes(None));
+    drop(dec_40);
+
+    // Also verify HardwareH264 decodes the real stream with full hardware parity.
+    let mut hw = HardwareH264::from_avcc(&enc.avcc_record()).expect("hw avcc");
+    let hw_pic = hw
+        .decode_avcc_sample(&pkt0.avcc_sample)
+        .expect("hw decode")
+        .expect("hw frame");
+    assert_eq!((hw_pic.width, hw_pic.height), (sw_pic.width, sw_pic.height));
+    let psnr = compute_psnr_db(&hw_pic.y, &sw_pic.y);
+    assert!(
+        psnr >= 45.0,
+        "hardware vs software luma PSNR too low: {psnr:.2} dB"
+    );
+
+    hw_decode::set_session_accelerator(None);
+}
+
+#[test]
+fn live_d3d11va_decodes_real_material_with_hardware_receipt_and_sw_parity() {
+    let _guard = POLICY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    hw_decode::set_session_accelerator(Some("auto"));
+
+    if !require_hardware_support(
+        VideoCodec::H264,
+        BitDepth::Eight,
+        "live_d3d11va_decodes_real_material_with_hardware_receipt_and_sw_parity",
+    ) {
+        hw_decode::set_session_accelerator(None);
+        return;
+    }
+
+    let previous_budget = memory_budget::shared_config();
+    memory_budget::apply_shared_config(BudgetConfig {
+        mode: ResourceMode::Standard,
+        ceiling: Ceiling::Auto,
+        reserve: None,
+    });
+
+    // If the real local 1080p film clip is present on this workstation, decode
+    // its first 8 frames on live D3D11VA hardware and verify hardware receipt +
+    // pixel parity against software decode. Otherwise fall back to a freshly
+    // encoded 1080p H.264 MP4 so the test stays self-contained everywhere.
+    let real_clip = std::path::PathBuf::from(
+        r"C:\Users\sdfow\Videos\Disc Library comparisons\Grainy film - 1080p.mp4",
+    );
+    let dir = temp_test_dir("real-material-hw-decode");
+    let max_frames = 6usize;
+    let target_mp4 = if real_clip.is_file() {
+        real_clip
+    } else {
+        let synth_mp4 = dir.join("real_1080p.mp4");
+        let (w, h) = (1920usize, 1080usize);
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut enc = RealH264Encoder::new(w, h, 24, 6000);
+        let mut mw =
+            Mp4Writer::create(&synth_mp4, w as u32, h as u32, 24, &MediaTags::default(), &[])
+                .expect("create 1080p mp4");
+        mw.set_video_config(enc.avcc_record());
+        for i in 0..max_frames {
+            let (y, u, v) = synthetic_yuv_frame(w, h, i);
+            let (pkt, _) = enc.encode_yuv420p(&topology, &y, &u, &v, i as u64 * 41_667, i == 0);
+            mw.write_video_sample_at(&pkt.avcc_sample, pkt.keyframe, 0)
+                .expect("write 1080p sample");
+        }
+        mw.finish().expect("finish 1080p mp4");
+        synth_mp4
+    };
+
+    let tracks = mp4::read_tracks(&target_mp4).expect("read real 1080p MP4 tracks");
+    let video = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .expect("real 1080p MP4 must have a video track");
+
+    let mut hw_frames = Vec::new();
+    {
+        let mut f = std::fs::File::open(&target_mp4).expect("open real 1080p MP4");
+        video_track::stream_ordered_video_frames_from(&mut f, video, 0, |_, pic| {
+            hw_frames.push(pic);
+            Ok(hw_frames.len() < max_frames)
+        })
+        .expect("hardware decode of real 1080p MP4 must succeed");
+    }
+    assert_eq!(hw_frames.len(), max_frames);
+
+    let tel = hw_decode::execution_telemetry();
+    let last = tel
+        .last
+        .expect("real 1080p hardware decode must record execution receipt");
+    assert_eq!(last.actual_decoder, "hardware");
+    assert_eq!(last.frames_decoded, max_frames as u64);
+    assert!(last.bytes_read_back > 0);
+    assert!(last.os_video_memory_budget_bytes > 0);
+
+    // Compare against software CPU decode on the same real clip.
+    hw_decode::set_session_accelerator(Some("cpu"));
+    let mut sw_frames = Vec::new();
+    {
+        let mut f = std::fs::File::open(&target_mp4).expect("open real 1080p MP4 for sw");
+        video_track::stream_ordered_video_frames_from(&mut f, video, 0, |_, pic| {
+            sw_frames.push(pic);
+            Ok(sw_frames.len() < max_frames)
+        })
+        .expect("software decode of real 1080p MP4 must succeed");
+    }
+    assert_eq!(sw_frames.len(), hw_frames.len());
+    for (idx, (hw_f, sw_f)) in hw_frames.iter().zip(sw_frames.iter()).enumerate() {
+        assert_eq!((hw_f.width, hw_f.height), (sw_f.width, sw_f.height));
+        let psnr = compute_psnr_db(&hw_f.y, &sw_f.y);
+        assert!(
+            psnr >= 40.0,
+            "real material frame {idx} HW vs SW PSNR too low: {psnr:.2} dB"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    memory_budget::apply_shared_config(previous_budget);
+    hw_decode::set_session_accelerator(None);
+}

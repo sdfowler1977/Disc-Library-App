@@ -454,6 +454,7 @@ pub(crate) struct BudgetReservation {
     pub(crate) module_name: String,
     pub(crate) host_frame_bytes: u64,
     pub(crate) surface_pool_bytes: u64,
+    pub(crate) max_pool_bytes: Option<u64>,
     pub(crate) adapter_luid: Option<String>,
     pub(crate) usable_budget_bytes: u64,
     pub(crate) unified_memory: bool,
@@ -531,7 +532,7 @@ pub(crate) fn reserve_surface_budget(
     // Enforce live OS video-memory budget headroom in Standard and Performance
     // modes (Microsoft QueryVideoMemoryInfo contract); YOLO lifts software caps.
     let active_policy = memory_budget::shared_policy();
-    if !active_policy.mode.is_yolo() && live_mem.live_os_budget && usable_budget > 0 {
+    let os_limit_opt = if !active_policy.mode.is_yolo() && live_mem.live_os_budget && usable_budget > 0 {
         let os_limit = live_os_budget_headroom(
             active_policy.mode,
             usable_budget,
@@ -549,19 +550,40 @@ pub(crate) fn reserve_surface_budget(
                 "hardware video decoder surface pool ({pool_bytes} aligned bytes) exceeds {mode} live OS video-memory budget headroom ({os_limit} bytes remaining under {ceiling} byte ceiling of {usable_budget} byte OS budget, {current_usage} bytes currently resident)"
             ));
         }
-    }
+        Some(os_limit)
+    } else {
+        None
+    };
 
     let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
     let module_name = format!("hw_video_decode:{}:{seq}", request.codec.label());
     match memory_budget::load_shared(&module_name, host_frame_bytes, pool_bytes) {
-        Ok(_) => Ok(BudgetReservation {
-            module_name,
-            host_frame_bytes,
-            surface_pool_bytes: pool_bytes,
-            adapter_luid: luid.map(str::to_owned),
-            usable_budget_bytes: usable_budget,
-            unified_memory: caps.unified_memory,
-        }),
+        Ok(_) => {
+            let max_pool_bytes = if active_policy.mode.is_yolo() {
+                None
+            } else {
+                let ledger_ceiling = if caps.unified_memory {
+                    active_policy
+                        .system_ceiling()
+                        .saturating_sub(host_frame_bytes)
+                } else {
+                    active_policy.accelerator_ceiling()
+                };
+                Some(match os_limit_opt {
+                    Some(os_limit) => os_limit.min(ledger_ceiling),
+                    None => ledger_ceiling,
+                })
+            };
+            Ok(BudgetReservation {
+                module_name,
+                host_frame_bytes,
+                surface_pool_bytes: pool_bytes,
+                max_pool_bytes,
+                adapter_luid: luid.map(str::to_owned),
+                usable_budget_bytes: usable_budget,
+                unified_memory: caps.unified_memory,
+            })
+        }
         Err(failure) => {
             let mode = active_policy.mode.label();
             let requested = failure
@@ -1034,9 +1056,11 @@ impl HardwareH264 {
             return Err(dec_plan.reason);
         }
 
-        // Allocate enough surfaces for up to 16 active references plus current
-        // picture and one safety slot (`clamp(1, 16) + 2 = up to 18`).
-        let needed_surfaces = (sps.max_num_ref_frames.clamp(1, 16) as u32 + 2).min(32);
+        // Allocate enough surfaces for active DPB references plus current
+        // picture and one safety slot (`clamp(1, 16) + 2 = up to 18`). The
+        // driver may raise the pool further via `MinRenderTargetBuffers`,
+        // bounded by the adapter's capabilities and active memory budget.
+        let needed_surfaces = sps.max_num_ref_frames.clamp(1, 16) as u32 + 2;
         let coded_width = (sps.mb_w * 16) as u32;
         let coded_height = (sps.frame_mb_h * 16) as u32;
         let crop = video_decode::CropRect {
@@ -1084,10 +1108,11 @@ impl HardwareH264 {
             .then_some(selected_caps.adapter_luid.as_str());
         let mut reservation = reserve_surface_budget(&request, &selected_caps)?;
 
-        let decoder = video_decode::Decoder::open_on_adapter_with_min_bitstream(
+        let decoder = video_decode::Decoder::open_on_adapter_with_options(
             &request,
             target_luid,
             min_bitstream_bytes,
+            reservation.max_pool_bytes,
         )?;
         let actual_surfaces = decoder.surface_count();
         let footprint = decoder.surface_footprint();
@@ -1135,15 +1160,18 @@ impl HardwareH264 {
         Ok(Slice { sh, sps, pps })
     }
 
-    /// Select a surface index in `0..self.surfaces` that is not currently held
-    /// by any active reference picture in `active_dpb`.
+    /// Select a surface index addressable by DXVA `Index7Bits` (`0..127`)
+    /// within the allocated pool that is not currently held by any active
+    /// reference picture in `active_dpb`.
     fn next_surface(&self, active_dpb: &[Reference]) -> Result<u8, String> {
-        if self.surfaces == 0 {
+        // DXVA_PicEntry_H264::Index7Bits uses 0..=126; 0x7F (127) marks invalid.
+        let addressable = self.surfaces.min(127);
+        if addressable == 0 {
             return Err("the hardware decoder has no allocated surfaces".into());
         }
-        let start = self.next_surface_hint % self.surfaces;
-        for offset in 0..self.surfaces {
-            let candidate = ((start + offset) % self.surfaces) as u8;
+        let start = self.next_surface_hint % addressable;
+        for offset in 0..addressable {
+            let candidate = ((start + offset) % addressable) as u8;
             if !active_dpb.iter().any(|pic| pic.surface == candidate) {
                 return Ok(candidate);
             }
@@ -1981,6 +2009,7 @@ mod tests {
             module_name: module_name.clone(),
             host_frame_bytes: 0,
             surface_pool_bytes: 100,
+            max_pool_bytes: Some(500),
             adapter_luid: None,
             usable_budget_bytes: 1000,
             unified_memory: false,

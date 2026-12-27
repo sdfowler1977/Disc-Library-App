@@ -453,8 +453,7 @@ impl HardwareHevc {
             return Err(dec_plan.reason);
         }
 
-        let needed_surfaces =
-            (u32::from(sps.sps_max_dec_pic_buffering_minus1).clamp(1, 15) + 3).min(32);
+        let needed_surfaces = u32::from(sps.sps_max_dec_pic_buffering_minus1).clamp(1, 15) + 3;
         let coded_width = sps.width as u32;
         let coded_height = sps.height as u32;
         let crop = CropRect {
@@ -502,10 +501,11 @@ impl HardwareHevc {
             .then_some(selected_caps.adapter_luid.as_str());
         let mut reservation = reserve_surface_budget(&request, &selected_caps)?;
 
-        let decoder = video_decode::Decoder::open_on_adapter_with_min_bitstream(
+        let decoder = video_decode::Decoder::open_on_adapter_with_options(
             &request,
             target_luid,
             min_bitstream_bytes,
+            reservation.max_pool_bytes,
         )?;
         let actual_surfaces = decoder.surface_count();
         let footprint = decoder.surface_footprint();
@@ -525,12 +525,14 @@ impl HardwareHevc {
     }
 
     fn next_surface(&self, active_dpb: &[HevcReference]) -> Result<u8, String> {
-        if self.surfaces == 0 {
+        // DXVA_PicEntry_HEVC::Index7Bits uses 0..=126; 0x7F (127) marks invalid.
+        let addressable = self.surfaces.min(127);
+        if addressable == 0 {
             return Err("the HEVC hardware decoder has no allocated surfaces".into());
         }
-        let start = self.next_surface_hint % self.surfaces;
-        for offset in 0..self.surfaces {
-            let candidate = ((start + offset) % self.surfaces) as u8;
+        let start = self.next_surface_hint % addressable;
+        for offset in 0..addressable {
+            let candidate = ((start + offset) % addressable) as u8;
             if !active_dpb.iter().any(|pic| pic.surface == candidate) {
                 return Ok(candidate);
             }

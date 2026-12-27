@@ -1901,10 +1901,11 @@ impl HardwareAv1 {
             .then_some(selected_caps.adapter_luid.as_str());
         let mut reservation = reserve_surface_budget(&request, &selected_caps)?;
 
-        let decoder = video_decode::Decoder::open_on_adapter_with_min_bitstream(
+        let decoder = video_decode::Decoder::open_on_adapter_with_options(
             &request,
             target_luid,
             min_bitstream_bytes,
+            reservation.max_pool_bytes,
         )?;
         let actual_surfaces = decoder.surface_count();
         let footprint = decoder.surface_footprint();
@@ -1924,12 +1925,14 @@ impl HardwareAv1 {
     }
 
     fn next_surface(&self) -> Result<u8, String> {
-        if self.surfaces == 0 {
+        // DXVA_PicParams_AV1::CurrPicTextureIndex uses 0..=254; 0xFF marks invalid.
+        let addressable = self.surfaces.min(255);
+        if addressable == 0 {
             return Err("the AV1 hardware decoder has no allocated surfaces".into());
         }
-        let start = self.next_surface_hint % self.surfaces;
-        for offset in 0..self.surfaces {
-            let candidate = ((start + offset) % self.surfaces) as u8;
+        let start = self.next_surface_hint % addressable;
+        for offset in 0..addressable {
+            let candidate = ((start + offset) % addressable) as u8;
             let in_use = self
                 .refs
                 .iter()

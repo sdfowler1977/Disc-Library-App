@@ -578,7 +578,7 @@ fn parse_sps_with_max_depth(rbsp: &[u8], max_bit_depth: u8) -> R<HevcSps> {
     }
     let width = r.ue()? as usize;
     let height = r.ue()? as usize;
-    if width == 0 || height == 0 || width > 8192 || height > 4320 {
+    if width == 0 || height == 0 || width.checked_mul(height).is_none() {
         return Err(format!(
             "HEVC SPS dimensions {width}x{height} out of bounds"
         ));
