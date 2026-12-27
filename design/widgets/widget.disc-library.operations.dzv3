@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:1f496328d0f42877932925b862c23bc53afa00866d6dbf3a8790ba90661397b7",
+  "content_digest": "sha256:9bb751ff847d5f78a5a642a552e252cbe6ad059e1747ba1fccae15867aae21a0",
   "controls": {
     "web_page": {"label":"Web page source","actions":["status","inspect","render"],"fields":["url:text","width:uint","height:uint","fps:uint","css:text","refresh_ms:uint","transparent:bool","refreshes:uint","output:path"]},
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
@@ -126,6 +126,11 @@
       "label": "WHEP studio viewer",
       "actions": ["start", "stop", "status", "sessions", "connect", "disconnect"],
       "fields": ["name:text", "url:text", "http_port:uint", "bind:text", "token:secret", "yolo:bool"]
+    },
+    "color_scopes": {
+      "label": "Colour grading",
+      "actions": ["measure", "grade", "export_lut"],
+      "fields": ["source:path", "output:path", "report:path", "lut:path", "scopes:choice:all|parade|waveform|vectorscope|histogram", "alpha:choice:preserve|black", "output_depth:choice:8|16", "vectorscope_cells:uint", "histogram_bins:uint", "lut_edge:uint", "lut_intensity:float", "workers:uint", "frame:uint", "timestamp_ms:uint", "timestamp_seconds:float", "shadow_red:float", "shadow_green:float", "shadow_blue:float", "midtone_red:float", "midtone_green:float", "midtone_blue:float", "highlight_red:float", "highlight_green:float", "highlight_blue:float", "pivot:float", "curve_points:list:channel.text|position.float|value.float", "keys:list:hue_low.float|hue_high.float|hue_softness.float|saturation_low.float|saturation_high.float|saturation_softness.float|luminance_low.float|luminance_high.float|luminance_softness.float|hue_turn.float|saturation.float|luminance.float"]
     },
     "radio_hub": {
       "label": "Internet radio",
