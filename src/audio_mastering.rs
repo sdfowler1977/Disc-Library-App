@@ -232,6 +232,8 @@ impl ChannelLayout {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Soundtrack {
     pub sample_rate: u32,
+    /// Significant bits of integer PCM at decode, retained through retiming.
+    pub source_pcm_bits: Option<u16>,
     pub channels: usize,
     pub samples: Vec<f32>,
     pub language: [u8; 3],
@@ -242,6 +244,7 @@ impl Soundtrack {
     pub fn new(sample_rate: u32, channels: usize, samples: Vec<f32>) -> Self {
         Self {
             sample_rate: sample_rate.max(1),
+            source_pcm_bits: None,
             channels: channels.max(1),
             samples,
             language: *b"und",

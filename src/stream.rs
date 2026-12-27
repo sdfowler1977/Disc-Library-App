@@ -123,6 +123,9 @@ impl LiveLink {
     pub fn peer_is_idle(&self) -> bool {
         self.socket.peer_is_idle()
     }
+    pub fn wire_telemetry(&self) -> (Option<f64>, Option<f64>, Option<f64>, f64) {
+        self.socket.wire_telemetry()
+    }
 }
 
 fn field<'a>(x: &'a Value, name: &str) -> Result<&'a str, String> {
@@ -294,7 +297,7 @@ fn receive(
                         let wait = linger
                             .saturating_duration_since(Instant::now())
                             .min(Duration::from_millis(20));
-                        for followup in link.receive(wait)? {
+                        for followup in link.receive_after_file_ack(wait)? {
                             let payload = followup.payload;
                             if payload.len() == 9 && payload[1..] == sequence.to_be_bytes() {
                                 if payload[0] == b'F' {

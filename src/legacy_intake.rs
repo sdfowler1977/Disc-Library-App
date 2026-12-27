@@ -36,43 +36,167 @@ use std::{
 
 type R<T> = Result<T, String>;
 
+/// Process-wide live intake memory reservation counter shared across all
+/// concurrent legacy intake jobs (probes, demuxes, remuxes, transcodes, and
+/// budgeted file buffers).
+struct SharedIntakeMemory {
+    resident_bytes: u64,
+}
+
+fn shared_intake_memory() -> &'static std::sync::Mutex<SharedIntakeMemory> {
+    static MEMORY: std::sync::OnceLock<std::sync::Mutex<SharedIntakeMemory>> =
+        std::sync::OnceLock::new();
+    MEMORY.get_or_init(|| std::sync::Mutex::new(SharedIntakeMemory { resident_bytes: 0 }))
+}
+
+#[cfg(test)]
+fn shared_intake_resident_bytes() -> u64 {
+    shared_intake_memory()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .resident_bytes
+}
+
+fn active_intake_ceiling() -> (Option<u64>, &'static str) {
+    let policy = crate::memory_budget::shared_system_policy();
+    let ceiling = if policy.bounded() {
+        let limit = policy.system_ceiling();
+        if limit > 0 && limit != crate::memory_budget::UNBOUNDED_CEILING {
+            Some(limit)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    (ceiling, policy.mode.label())
+}
+
+fn reserve_shared_intake_bytes(
+    bytes: u64,
+    ceiling: Option<u64>,
+    mode_label: &'static str,
+    context: &str,
+) -> R<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let mut shared = shared_intake_memory()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let next_intake = shared
+        .resident_bytes
+        .checked_add(bytes)
+        .ok_or_else(|| format!("{context} memory reservation overflow"))?;
+    if let Some(limit) = ceiling {
+        let ledger_resident = crate::memory_budget::shared_ledger()
+            .lock()
+            .map(|l| l.resident_system())
+            .unwrap_or(0);
+        let aggregate = next_intake.saturating_add(ledger_resident);
+        if aggregate > limit {
+            return Err(format!(
+                "{context} requires {aggregate} resident bytes (adding {bytes} bytes), exceeding the {mode_label} resource mode ceiling of {limit} bytes"
+            ));
+        }
+    }
+    shared.resident_bytes = next_intake;
+    Ok(())
+}
+
+fn release_shared_intake_bytes(bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let mut shared = shared_intake_memory()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    shared.resident_bytes = shared.resident_bytes.saturating_sub(bytes);
+}
+
+/// RAII lease for a process-wide intake memory reservation.
+struct IntakeReservation {
+    bytes: u64,
+}
+
+impl IntakeReservation {
+    fn acquire_active(bytes: u64, context: &str) -> R<Self> {
+        let (ceiling, mode_label) = active_intake_ceiling();
+        reserve_shared_intake_bytes(bytes, ceiling, mode_label, context)?;
+        Ok(Self { bytes })
+    }
+}
+
+impl Drop for IntakeReservation {
+    fn drop(&mut self) {
+        release_shared_intake_bytes(self.bytes);
+    }
+}
+
+/// In-memory byte buffer paired with its live process-wide intake memory
+/// reservation. The reservation stays held for the exact lifetime of the
+/// buffer and is automatically released when dropped.
+struct BudgetedBytes {
+    bytes: Vec<u8>,
+    _reservation: IntakeReservation,
+}
+
+impl std::ops::Deref for BudgetedBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl AsRef<[u8]> for BudgetedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 /// Aggregate in-process working-set tracker tied to the active R16 memory policy
 /// (`Standard`, `Performance`, or unbounded `YOLO`).
 ///
-/// Tracks live resident bytes and peak bytes across probes, demux tables,
-/// packet scratch buffers, streaming cluster buffers, and transcode frame
-/// buffers so aggregate memory cannot silently exceed the active mode's ceiling.
+/// Shares live resident byte accounting across all concurrent intake jobs in
+/// the process and automatically releases any remaining reservation on drop.
+/// YOLO mode remains completely uncapped.
 struct IntakeBudgetTracker {
     ceiling: Option<u64>,
     mode_label: &'static str,
     resident_bytes: u64,
     peak_bytes: u64,
+    shared: bool,
 }
 
 impl IntakeBudgetTracker {
     fn from_active_policy() -> Self {
-        let policy = crate::memory_budget::shared_system_policy();
-        let ceiling = if policy.bounded() {
-            let limit = policy.system_ceiling();
-            if limit > 0 && limit != crate::memory_budget::UNBOUNDED_CEILING {
-                Some(limit)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let (ceiling, mode_label) = active_intake_ceiling();
         Self {
             ceiling,
-            mode_label: policy.mode.label(),
+            mode_label,
             resident_bytes: 0,
             peak_bytes: 0,
+            shared: true,
+        }
+    }
+
+    #[cfg(test)]
+    fn isolated_for_test(ceiling: Option<u64>, mode_label: &'static str) -> Self {
+        Self {
+            ceiling,
+            mode_label,
+            resident_bytes: 0,
+            peak_bytes: 0,
+            shared: false,
         }
     }
 
     fn reserve(&mut self, bytes: u64, context: &str) -> R<()> {
         let next = self.resident_bytes.saturating_add(bytes);
-        if let Some(limit) = self.ceiling {
+        if self.shared {
+            reserve_shared_intake_bytes(bytes, self.ceiling, self.mode_label, context)?;
+        } else if let Some(limit) = self.ceiling {
             if next > limit {
                 return Err(format!(
                     "{context} requires {next} resident bytes (adding {bytes} bytes), exceeding the {} resource mode ceiling of {limit} bytes",
@@ -88,7 +212,11 @@ impl IntakeBudgetTracker {
     }
 
     fn release(&mut self, bytes: u64) {
-        self.resident_bytes = self.resident_bytes.saturating_sub(bytes);
+        let released = bytes.min(self.resident_bytes);
+        self.resident_bytes -= released;
+        if self.shared {
+            release_shared_intake_bytes(released);
+        }
     }
 
     fn alloc_zeroed(&mut self, len: usize, context: &str) -> R<Vec<u8>> {
@@ -104,6 +232,15 @@ impl IntakeBudgetTracker {
 
     fn peak_bytes(&self) -> u64 {
         self.peak_bytes
+    }
+}
+
+impl Drop for IntakeBudgetTracker {
+    fn drop(&mut self) {
+        if self.shared && self.resident_bytes > 0 {
+            release_shared_intake_bytes(self.resident_bytes);
+            self.resident_bytes = 0;
+        }
     }
 }
 
@@ -161,14 +298,14 @@ impl Drop for ExclusiveOutputFile {
 }
 
 /// Read an entire file into memory only after reserving `multiplier * len`
-/// against the active R16 aggregate memory budget.
-fn read_file_budgeted(path: &Path, multiplier: u64, context: &str) -> R<Vec<u8>> {
+/// against the process-wide R16 aggregate intake memory budget, retaining the
+/// reservation for the exact lifetime of the returned [`BudgetedBytes`].
+fn read_file_budgeted(path: &Path, multiplier: u64, context: &str) -> R<BudgetedBytes> {
     let len = metadata(path)
         .map_err(|e| format!("Cannot read the file: {e}"))?
         .len();
-    let mut budget = IntakeBudgetTracker::from_active_policy();
     let needed = len.saturating_mul(multiplier.max(1));
-    budget.reserve(needed, context)?;
+    let reservation = IntakeReservation::acquire_active(needed, context)?;
     let bytes_len = usize::try_from(len)
         .map_err(|_| format!("{context} is too large ({len} bytes) for this machine"))?;
     let mut buf = Vec::new();
@@ -177,7 +314,10 @@ fn read_file_budgeted(path: &Path, multiplier: u64, context: &str) -> R<Vec<u8>>
     let mut file = File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
     file.read_to_end(&mut buf)
         .map_err(|e| format!("Cannot read the file: {e}"))?;
-    Ok(buf)
+    Ok(BudgetedBytes {
+        bytes: buf,
+        _reservation: reservation,
+    })
 }
 
 /// The size of one DIF block of a tape stream.
@@ -5006,7 +5146,9 @@ impl PacketReader {
                         return Err(e.to_string());
                     }
                 };
-                match crate::media_pipeline::transport::demux(&bytes) {
+                let demux_res = crate::media_pipeline::transport::demux(&bytes);
+                drop(bytes);
+                match demux_res {
                     Ok(tracks) => {
                         let track_bytes: u64 =
                             tracks.iter().map(|t| t.bytes.len() as u64).sum();
@@ -5245,6 +5387,7 @@ fn demux_operation(
     let mut audio_files: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
     let mut extracted_video = 0usize;
     let mut extracted_audio = 0usize;
+    let video_codec = survey.video.as_ref().map(|v| v.codec).unwrap_or(LegacyCodec::Unknown);
     for packet in &located.packets {
         let offset = packet.offset;
         if packet.size == 0 {
@@ -5268,8 +5411,32 @@ fn demux_operation(
                 name
             }
         };
+        let sanitized = match packet.kind {
+            PacketKind::Video => {
+                if located.family == LegacyFamily::Flv
+                    && data.len() > 5
+                    && matches!(data[0] & 0x0F, 7 | 12)
+                    && data[1] == 1
+                {
+                    match sanitize_video_packet(video_codec, &data[5..]) {
+                        std::borrow::Cow::Borrowed(_) => std::borrow::Cow::Borrowed(data.as_slice()),
+                        std::borrow::Cow::Owned(clean_body) => {
+                            let mut combined = Vec::with_capacity(5 + clean_body.len());
+                            combined.extend_from_slice(&data[..5]);
+                            combined.extend_from_slice(&clean_body);
+                            std::borrow::Cow::Owned(combined)
+                        }
+                    }
+                } else {
+                    sanitize_video_packet(video_codec, &data)
+                }
+            }
+            PacketKind::Audio => std::borrow::Cow::Borrowed(data.as_slice()),
+        };
+        let written_len = sanitized.len() as u64;
         let destination = output_dir.join(&name);
-        let write_result = crate::tape_media::write_bytes_exclusive(&destination, &data);
+        let write_result = crate::tape_media::write_bytes_exclusive(&destination, &sanitized);
+        drop(sanitized);
         drop(data);
         budget.release(data_len);
         write_result?;
@@ -5279,7 +5446,7 @@ fn demux_operation(
             "track": packet.track,
             "frame": packet.frame,
             "offset": offset,
-            "size": data_len,
+            "size": written_len,
             "keyframe": packet.keyframe,
             "timestamp_ms": packet.timestamp_ms,
             "pts_ticks": packet.pts_ticks,
@@ -5957,18 +6124,14 @@ fn mkv_audio_codec_checked(codec: LegacyCodec, webm: bool) -> R<&'static [u8]> {
     }
 }
 
-/// Strip JPEG `COM` (`0xFF 0xFE`) comment segments and any `APP1..APP15`
-/// segments carrying third-party encoder strings (such as `Lavc...`) from an
-/// MJPEG frame without altering quantization/Huffman tables or image scan data.
+/// Strip all non-playback metadata from a JPEG/MJPEG frame — including `COM`
+/// (`0xFF 0xFE`), `APP1` (EXIF/GPS/XMP), `APP2..APP13` (ICC/MPF/C2PA/IPTC/vendor),
+/// `APP15`, non-playback `APP0` extensions/thumbnails, non-Adobe `APP14`, and
+/// any trailing metadata after `EOI` — while preserving quantization/Huffman
+/// tables, playback JFIF/AVI1/Adobe color-transform headers, interlaced second
+/// fields, and entropy-coded image scan data.
 fn strip_mjpeg_metadata(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
-        return std::borrow::Cow::Borrowed(data);
-    }
-    let has_com = data.windows(2).any(|w| w == [0xFF, 0xFE]);
-    let has_forbidden = crate::media_pipeline::metadata::FORBIDDEN_STRINGS
-        .iter()
-        .any(|needle| data.windows(needle.len()).any(|w| w == *needle));
-    if !has_com && !has_forbidden {
         return std::borrow::Cow::Borrowed(data);
     }
     let mut out = Vec::with_capacity(data.len());
@@ -5988,7 +6151,29 @@ fn strip_mjpeg_metadata(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
         }
         let marker = data[pos];
         pos += 1;
-        if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+        if marker == 0xD9 {
+            out.push(0xFF);
+            out.push(0xD9);
+            // Interlaced MJPEG frames can concatenate a second JPEG field
+            // after optional 0x00/0xFF padding; keep it and strip its metadata
+            // too, but drop any non-JPEG trailing metadata after EOI.
+            let mut look = pos;
+            while look < data.len() && data[look] == 0x00 {
+                look += 1;
+            }
+            let ff_start = look;
+            while look < data.len() && data[look] == 0xFF {
+                look += 1;
+            }
+            if look > ff_start && look < data.len() && data[look] == 0xD8 {
+                out.push(0xFF);
+                out.push(0xD8);
+                pos = look + 1;
+                continue;
+            }
+            break;
+        }
+        if marker == 0xD8 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
             out.push(0xFF);
             out.push(marker);
             continue;
@@ -6007,12 +6192,50 @@ fn strip_mjpeg_metadata(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             break;
         }
         let seg_body = &data[pos + 2..pos + seg_len];
-        let drop_segment = marker == 0xFE
-            || ((0xE1..=0xEF).contains(&marker)
-                && crate::media_pipeline::metadata::FORBIDDEN_STRINGS
+        if marker == 0xFE {
+            // Strip all JPEG COM comment segments.
+            pos += seg_len;
+            continue;
+        }
+        if marker == 0xE0 {
+            // Keep only minimal playback JFIF header (with thumbnail stripped)
+            // or clean AVI1 interlaced field-polarity header.
+            if seg_body.starts_with(b"JFIF\0") && seg_body.len() >= 14 {
+                let mut jfif = [0u8; 14];
+                jfif.copy_from_slice(&seg_body[..14]);
+                jfif[12] = 0;
+                jfif[13] = 0;
+                out.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
+                out.extend_from_slice(&jfif);
+            } else if seg_body.starts_with(b"AVI1") && seg_body.len() >= 8 {
+                let keep = &seg_body[..seg_body.len().min(14)];
+                let has_forbidden = crate::media_pipeline::metadata::FORBIDDEN_STRINGS
                     .iter()
-                    .any(|needle| seg_body.windows(needle.len()).any(|w| w == *needle)));
-        if drop_segment {
+                    .any(|needle| keep.windows(needle.len()).any(|w| w == *needle));
+                if !has_forbidden {
+                    out.push(0xFF);
+                    out.push(0xE0);
+                    out.extend_from_slice(&((keep.len() + 2) as u16).to_be_bytes());
+                    out.extend_from_slice(keep);
+                }
+            }
+            pos += seg_len;
+            continue;
+        }
+        if marker == 0xEE {
+            // Keep only the standard 12-byte Adobe color transform marker
+            // needed for RGB/YCCK/YCbCr JPEG decoding.
+            if seg_body.len() == 12 && &seg_body[..5] == b"Adobe" {
+                out.push(0xFF);
+                out.push(0xEE);
+                out.extend_from_slice(&data[pos..pos + seg_len]);
+            }
+            pos += seg_len;
+            continue;
+        }
+        if (0xE1..=0xEF).contains(&marker) {
+            // Strip APP1 (EXIF, GPS, XMP), APP2 (ICC/MPF/FPXR), APP3..APP10,
+            // APP11 (C2PA/JUMBF), APP12, APP13 (IPTC/Photoshop), APP15.
             pos += seg_len;
             continue;
         }
@@ -6045,7 +6268,369 @@ fn strip_mjpeg_metadata(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
             out.extend_from_slice(&data[scan_start..pos]);
         }
     }
-    std::borrow::Cow::Owned(out)
+    if out.as_slice() == data {
+        std::borrow::Cow::Borrowed(data)
+    } else {
+        std::borrow::Cow::Owned(out)
+    }
+}
+
+fn rbsp_from_ebsp(ebsp: &[u8]) -> Vec<u8> {
+    let mut rbsp = Vec::with_capacity(ebsp.len());
+    let mut zeros = 0usize;
+    for &b in ebsp {
+        if zeros >= 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        rbsp.push(b);
+        if b == 0x00 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    rbsp
+}
+
+fn ebsp_from_rbsp(rbsp: &[u8]) -> Vec<u8> {
+    let mut ebsp = Vec::with_capacity(rbsp.len() + 4);
+    let mut zeros = 0usize;
+    for &b in rbsp {
+        if zeros >= 2 && b <= 0x03 {
+            ebsp.push(0x03);
+            zeros = 0;
+        }
+        ebsp.push(b);
+        if b == 0x00 {
+            zeros += 1;
+        } else {
+            zeros = 0;
+        }
+    }
+    ebsp
+}
+
+fn is_non_playback_sei_payload(payload_type: u32, payload: &[u8]) -> bool {
+    // SEI payload type 5 = user_data_unregistered (encoder strings, UUIDs, GPS/EXIF).
+    if payload_type == 5 {
+        return true;
+    }
+    if crate::media_pipeline::metadata::FORBIDDEN_STRINGS
+        .iter()
+        .any(|needle| payload.windows(needle.len()).any(|w| w == *needle))
+    {
+        return true;
+    }
+    payload.windows(5).any(|w| w == b"Exif\0")
+        || payload.windows(11).any(|w| w == b"GPSLatitude")
+        || payload.windows(12).any(|w| w == b"GPSLongitude")
+}
+
+/// Filter non-playback SEI messages out of a single H.264/HEVC SEI NAL unit.
+/// Returns `None` if the entire SEI NAL should be dropped, `Some(None)` if
+/// unchanged, or `Some(Some(new_nal))` if rebuilt without stripped messages.
+fn filter_sei_nal(nal: &[u8], hdr_len: usize) -> Option<Option<Vec<u8>>> {
+    if nal.len() <= hdr_len {
+        return Some(None);
+    }
+    let rbsp = rbsp_from_ebsp(&nal[hdr_len..]);
+    let mut pos = 0usize;
+    let mut kept_rbsp = Vec::new();
+    let mut dropped_any = false;
+    let mut kept_any = false;
+    while pos < rbsp.len() {
+        // RBSP trailing stop bit (0x80 followed only by zero bytes).
+        if rbsp[pos] == 0x80 && rbsp[pos + 1..].iter().all(|&b| b == 0) {
+            break;
+        }
+        let msg_start = pos;
+        let mut payload_type = 0u32;
+        while pos < rbsp.len() && rbsp[pos] == 0xFF {
+            payload_type = payload_type.saturating_add(255);
+            pos += 1;
+        }
+        if pos >= rbsp.len() {
+            return Some(None);
+        }
+        payload_type = payload_type.saturating_add(u32::from(rbsp[pos]));
+        pos += 1;
+
+        let mut payload_size = 0usize;
+        while pos < rbsp.len() && rbsp[pos] == 0xFF {
+            payload_size = payload_size.saturating_add(255);
+            pos += 1;
+        }
+        if pos >= rbsp.len() {
+            return Some(None);
+        }
+        payload_size = payload_size.saturating_add(usize::from(rbsp[pos]));
+        pos += 1;
+        if pos.saturating_add(payload_size) > rbsp.len() {
+            return Some(None);
+        }
+        let payload = &rbsp[pos..pos + payload_size];
+        pos += payload_size;
+        if is_non_playback_sei_payload(payload_type, payload) {
+            dropped_any = true;
+        } else {
+            kept_any = true;
+            kept_rbsp.extend_from_slice(&rbsp[msg_start..pos]);
+        }
+    }
+    if !dropped_any {
+        return Some(None);
+    }
+    if !kept_any {
+        return None;
+    }
+    kept_rbsp.push(0x80);
+    let mut rebuilt = Vec::with_capacity(hdr_len + kept_rbsp.len() + 4);
+    rebuilt.extend_from_slice(&nal[..hdr_len]);
+    rebuilt.extend_from_slice(&ebsp_from_rbsp(&kept_rbsp));
+    Some(Some(rebuilt))
+}
+
+fn is_valid_length_prefixed_nal_stream(data: &[u8]) -> bool {
+    if data.len() < 5 {
+        return false;
+    }
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    while pos + 4 <= data.len() {
+        let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        pos += 4;
+        if len == 0 || pos.saturating_add(len) > data.len() {
+            return false;
+        }
+        pos += len;
+        count += 1;
+    }
+    count > 0 && pos == data.len()
+}
+
+fn strip_nal_non_playback_sei(data: &[u8], hevc: bool) -> std::borrow::Cow<'_, [u8]> {
+    let hdr_len = if hevc { 2 } else { 1 };
+    let is_sei = |nal: &[u8]| -> bool {
+        if nal.len() <= hdr_len {
+            return false;
+        }
+        if hevc {
+            let nt = (nal[0] >> 1) & 0x3F;
+            nt == 39 || nt == 40
+        } else {
+            (nal[0] & 0x1F) == 6
+        }
+    };
+
+    if is_valid_length_prefixed_nal_stream(data) {
+        let mut pos = 0usize;
+        let mut has_sei = false;
+        while pos + 4 <= data.len() {
+            let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+            let nal = &data[pos + 4..pos + 4 + len];
+            if is_sei(nal) {
+                has_sei = true;
+                break;
+            }
+            pos += 4 + len;
+        }
+        if !has_sei {
+            return std::borrow::Cow::Borrowed(data);
+        }
+        let mut out = Vec::with_capacity(data.len());
+        let mut changed = false;
+        let mut pos = 0usize;
+        while pos + 4 <= data.len() {
+            let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+            let nal = &data[pos + 4..pos + 4 + len];
+            pos += 4 + len;
+            if is_sei(nal) {
+                match filter_sei_nal(nal, hdr_len) {
+                    None => {
+                        changed = true;
+                    }
+                    Some(None) => {
+                        out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                        out.extend_from_slice(nal);
+                    }
+                    Some(Some(rebuilt)) => {
+                        changed = true;
+                        out.extend_from_slice(&(rebuilt.len() as u32).to_be_bytes());
+                        out.extend_from_slice(&rebuilt);
+                    }
+                }
+            } else {
+                out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+                out.extend_from_slice(nal);
+            }
+        }
+        return if changed {
+            std::borrow::Cow::Owned(out)
+        } else {
+            std::borrow::Cow::Borrowed(data)
+        };
+    }
+
+    if data.starts_with(&[0x00, 0x00, 0x01]) || data.starts_with(&[0x00, 0x00, 0x00, 0x01]) {
+        let nals = find_annexb_nals(data);
+        if !nals.iter().any(|&(_, hdr, end)| is_sei(&data[hdr..end])) {
+            return std::borrow::Cow::Borrowed(data);
+        }
+        let mut out = Vec::with_capacity(data.len());
+        let mut changed = false;
+        for &(sc, hdr, end) in &nals {
+            let nal = &data[hdr..end];
+            if is_sei(nal) {
+                match filter_sei_nal(nal, hdr_len) {
+                    None => {
+                        changed = true;
+                    }
+                    Some(None) => {
+                        out.extend_from_slice(&data[sc..end]);
+                    }
+                    Some(Some(rebuilt)) => {
+                        changed = true;
+                        out.extend_from_slice(&data[sc..hdr]);
+                        out.extend_from_slice(&rebuilt);
+                    }
+                }
+            } else {
+                out.extend_from_slice(&data[sc..end]);
+            }
+        }
+        return if changed {
+            std::borrow::Cow::Owned(out)
+        } else {
+            std::borrow::Cow::Borrowed(data)
+        };
+    }
+
+    std::borrow::Cow::Borrowed(data)
+}
+
+/// Strip non-caption MPEG-1/2 `user_data` (`0x00 0x00 0x01 0xB2`) payloads
+/// (such as encoder version strings, GPS, or EXIF) while preserving closed
+/// captions (`GA94`, `DTG1`, `CC`, `[0x03, 0x81]`) and all picture/slice data.
+fn strip_mpeg2_non_playback_user_data(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !data.windows(4).any(|w| w == [0x00, 0x00, 0x01, 0xB2]) {
+        return std::borrow::Cow::Borrowed(data);
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut pos = 0usize;
+    let mut changed = false;
+    while pos < data.len() {
+        if pos + 4 <= data.len()
+            && data[pos] == 0x00
+            && data[pos + 1] == 0x00
+            && data[pos + 2] == 0x01
+            && data[pos + 3] == 0xB2
+        {
+            let body_start = pos + 4;
+            let mut next = body_start;
+            while next + 3 <= data.len() {
+                if data[next] == 0x00 && data[next + 1] == 0x00 && data[next + 2] == 0x01 {
+                    break;
+                }
+                next += 1;
+            }
+            if next + 3 > data.len() {
+                next = data.len();
+            }
+            let body = &data[body_start..next];
+            let keep_caption = body.starts_with(b"GA94")
+                || body.starts_with(b"DTG1")
+                || body.starts_with(b"CC")
+                || body.starts_with(&[0x03, 0x81]);
+            if keep_caption {
+                out.extend_from_slice(&data[pos..next]);
+            } else {
+                changed = true;
+            }
+            pos = next;
+        } else {
+            out.push(data[pos]);
+            pos += 1;
+        }
+    }
+    if changed {
+        std::borrow::Cow::Owned(out)
+    } else {
+        std::borrow::Cow::Borrowed(data)
+    }
+}
+
+/// Strip non-playback metadata from a Vorbis `CodecPrivate` Xiph-laced header
+/// by replacing the Vorbis comment packet with an empty vendor + zero-tag packet.
+fn strip_vorbis_codec_private_comments(private: &[u8]) -> Vec<u8> {
+    if private.len() < 4 || private[0] != 2 {
+        return private.to_vec();
+    }
+    let mut pos = 1usize;
+    let mut lengths = [0usize; 2];
+    for slot in &mut lengths {
+        let mut len = 0usize;
+        while pos < private.len() {
+            let b = private[pos];
+            pos += 1;
+            len += usize::from(b);
+            if b < 255 {
+                break;
+            }
+        }
+        *slot = len;
+    }
+    let p0_end = pos.saturating_add(lengths[0]);
+    let p1_end = p0_end.saturating_add(lengths[1]);
+    if p1_end > private.len() {
+        return private.to_vec();
+    }
+    let pkt0 = &private[pos..p0_end];
+    let pkt1 = &private[p0_end..p1_end];
+    let pkt2 = &private[p1_end..];
+    if !pkt1.starts_with(b"\x03vorbis") {
+        return private.to_vec();
+    }
+    let clean_comment: [u8; 16] = [
+        0x03, b'v', b'o', b'r', b'b', b'i', b's', 0, 0, 0, 0, 0, 0, 0, 0, 0x01,
+    ];
+    let mut out = Vec::with_capacity(1 + 4 + pkt0.len() + clean_comment.len() + pkt2.len());
+    out.push(2);
+    for mut len in [pkt0.len(), clean_comment.len()] {
+        while len >= 255 {
+            out.push(255);
+            len -= 255;
+        }
+        out.push(len as u8);
+    }
+    out.extend_from_slice(pkt0);
+    out.extend_from_slice(&clean_comment);
+    out.extend_from_slice(pkt2);
+    out
+}
+
+/// Strip non-playback metadata (EXIF, GPS, XMP, JPEG COM/APP segments, H.264/HEVC
+/// unregistered SEI, non-caption MPEG-1/2 user_data) from a video packet while
+/// preserving all playable picture data.
+fn sanitize_video_packet(codec: LegacyCodec, data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    match codec {
+        LegacyCodec::Mjpeg => strip_mjpeg_metadata(data),
+        LegacyCodec::H264 => strip_nal_non_playback_sei(data, false),
+        LegacyCodec::Hevc => strip_nal_non_playback_sei(data, true),
+        LegacyCodec::Mpeg1 | LegacyCodec::Mpeg2 => strip_mpeg2_non_playback_user_data(data),
+        _ => std::borrow::Cow::Borrowed(data),
+    }
+}
+
+fn codec_needs_packet_sanitization(codec: LegacyCodec) -> bool {
+    matches!(
+        codec,
+        LegacyCodec::Mjpeg
+            | LegacyCodec::H264
+            | LegacyCodec::Hevc
+            | LegacyCodec::Mpeg1
+            | LegacyCodec::Mpeg2
+    )
 }
 
 /// Build a conforming 40-byte little-endian Windows `BITMAPINFOHEADER` for
@@ -6122,9 +6707,9 @@ fn build_streaming_plan(
         std::collections::BTreeMap::new();
     let mut audio_first_headers: std::collections::BTreeMap<u32, Vec<u8>> =
         std::collections::BTreeMap::new();
-    let mut mkv_mjpeg_lengths: std::collections::BTreeMap<u64, u64> =
+    let mut mkv_sanitized_video_lengths: std::collections::BTreeMap<u64, u64> =
         std::collections::BTreeMap::new();
-    let mut ts_h264_avcc_lengths: std::collections::BTreeMap<usize, u64> =
+    let mut ts_sanitized_video_lengths: std::collections::BTreeMap<usize, u64> =
         std::collections::BTreeMap::new();
 
     // Extract existing ISO-BMFF avcC / AudioSpecificConfig when source is MP4/MOV,
@@ -6161,7 +6746,12 @@ fn build_streaming_plan(
                     }
                 } else if tr.track_type == 2 {
                     if !tr.codec_private.is_empty() {
-                        audio_configs.insert(aidx, tr.codec_private.clone());
+                        let priv_cfg = if tr.codec_id == "A_VORBIS" {
+                            strip_vorbis_codec_private_comments(&tr.codec_private)
+                        } else {
+                            tr.codec_private.clone()
+                        };
+                        audio_configs.insert(aidx, priv_cfg);
                     }
                     if tr.codec_id == "A_AC3" {
                         ac3_tracks.push((aidx, tr.track_number));
@@ -6169,13 +6759,13 @@ fn build_streaming_plan(
                     aidx += 1;
                 }
             }
-            if video_survey.codec == LegacyCodec::Mjpeg {
+            if codec_needs_packet_sanitization(video_survey.codec) {
                 if let Some(vt_num) = video_track_num {
                     for (blk_idx, blk) in mkv.blocks.iter().enumerate() {
                         if blk.track_number == vt_num && !blk.data.is_empty() {
-                            mkv_mjpeg_lengths.insert(
+                            mkv_sanitized_video_lengths.insert(
                                 blk_idx as u64,
-                                strip_mjpeg_metadata(&blk.data).len() as u64,
+                                sanitize_video_packet(video_survey.codec, &blk.data).len() as u64,
                             );
                         }
                     }
@@ -6190,7 +6780,7 @@ fn build_streaming_plan(
             budget.release(retained);
         }
     } else if matches!(located.family, LegacyFamily::TransportStream | LegacyFamily::M2ts)
-        && (video_survey.codec == LegacyCodec::H264
+        && (codec_needs_packet_sanitization(video_survey.codec)
             || survey.audio.iter().any(|a| a.codec == LegacyCodec::Ac3))
     {
         if let Ok(bytes) = read_file_budgeted(path, 2, "Transport stream header probe") {
@@ -6209,17 +6799,35 @@ fn build_streaming_plan(
                                     let start = pkt.offset as usize;
                                     let end = start.saturating_add(pkt.size as usize);
                                     if let Some(slice) = tr.bytes.get(start..end) {
-                                        ts_h264_avcc_lengths.insert(
+                                        let avcc = annexb_to_avcc_sample(slice);
+                                        let clean = sanitize_video_packet(LegacyCodec::H264, &avcc);
+                                        ts_sanitized_video_lengths.insert(
                                             pkt_idx,
-                                            annexb_to_avcc_sample(slice).len() as u64,
+                                            clean.len() as u64,
                                         );
                                     }
                                 }
                             }
                         }
+                        crate::media_pipeline::transport::Codec::Video
+                        | crate::media_pipeline::transport::Codec::Hevc => {
+                            if codec_needs_packet_sanitization(video_survey.codec) {
+                                for (pkt_idx, pkt) in located.packets.iter().enumerate() {
+                                    if pkt.kind == PacketKind::Video && pkt.size > 0 {
+                                        let start = pkt.offset as usize;
+                                        let end = start.saturating_add(pkt.size as usize);
+                                        if let Some(slice) = tr.bytes.get(start..end) {
+                                            let clean = sanitize_video_packet(video_survey.codec, slice);
+                                            ts_sanitized_video_lengths.insert(
+                                                pkt_idx,
+                                                clean.len() as u64,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         crate::media_pipeline::transport::Codec::Pgs
-                        | crate::media_pipeline::transport::Codec::Video
-                        | crate::media_pipeline::transport::Codec::Hevc
                         | crate::media_pipeline::transport::Codec::Vc1 => {}
                         crate::media_pipeline::transport::Codec::Ac3 => {
                             let split = crate::media_pipeline::ac3::split_syncframes(&tr.bytes);
@@ -6242,7 +6850,7 @@ fn build_streaming_plan(
     } else {
         None
     };
-    let mut mjpeg_file = if video_survey.codec == LegacyCodec::Mjpeg
+    let mut video_sanitize_file = if codec_needs_packet_sanitization(video_survey.codec)
         && !matches!(
             located.family,
             LegacyFamily::ProgramStream
@@ -6312,28 +6920,32 @@ fn build_streaming_plan(
                         payload_len = packet.size.saturating_sub(1);
                     }
                 }
-                if let Some(&avcc_len) = ts_h264_avcc_lengths.get(&pkt_idx) {
-                    payload_len = avcc_len;
+                if let Some(&sanitized_len) = ts_sanitized_video_lengths.get(&pkt_idx) {
+                    payload_len = sanitized_len;
                 }
                 if payload_len == 0 {
                     continue;
                 }
-                if video_survey.codec == LegacyCodec::Mjpeg {
-                    if let Some(&clean_len) = mkv_mjpeg_lengths.get(&packet.offset) {
+                if codec_needs_packet_sanitization(video_survey.codec) {
+                    if let Some(&clean_len) = mkv_sanitized_video_lengths.get(&packet.offset) {
                         payload_len = clean_len;
-                    } else if let Some(ref mut mf) = mjpeg_file {
+                    } else if let Some(ref mut vf) = video_sanitize_file {
                         let raw_len = payload_len;
                         let mut frame_buf =
-                            budget.alloc_zeroed(raw_len as usize, "MJPEG COM metadata length probe")?;
-                        mf.seek(SeekFrom::Start(packet.offset + strip_prefix as u64))
-                            .map_err(|e| format!("Cannot seek MJPEG frame: {e}"))?;
-                        let got = read_partial(mf, &mut frame_buf)?;
+                            budget.alloc_zeroed(raw_len as usize, "Video metadata strip length probe")?;
+                        vf.seek(SeekFrom::Start(packet.offset + strip_prefix as u64))
+                            .map_err(|e| format!("Cannot seek video frame: {e}"))?;
+                        let got = read_partial(vf, &mut frame_buf)?;
                         frame_buf.truncate(got);
-                        let clean_len = strip_mjpeg_metadata(&frame_buf).len() as u64;
+                        let clean_len =
+                            sanitize_video_packet(video_survey.codec, &frame_buf).len() as u64;
                         drop(frame_buf);
                         budget.release(raw_len);
                         payload_len = clean_len;
                     }
+                }
+                if payload_len == 0 {
+                    continue;
                 }
                 let payload_u32 = u32::try_from(payload_len)
                     .map_err(|_| "Video packet exceeds 4 GiB ISO sample limit")?;
@@ -9126,11 +9738,7 @@ fn stream_write_iso_bmff(
             match pkt.kind {
                 PacketKind::Video => {
                     if let Some(vp) = video {
-                        let out_bytes = if vp.codec == LegacyCodec::Mjpeg {
-                            strip_mjpeg_metadata(&raw)
-                        } else {
-                            std::borrow::Cow::Borrowed(raw.as_slice())
-                        };
+                        let out_bytes = sanitize_video_packet(vp.codec, &raw);
                         writer
                             .write_all(&out_bytes)
                             .map_err(|e| format!("write video packet: {e}"))?;
@@ -9446,12 +10054,13 @@ fn stream_write_iso_bmff(
             let raw_slice = raw
                 .get(s.strip_prefix..)
                 .ok_or("Video packet truncated while streaming")?;
-            let clean = if vp.codec == LegacyCodec::Mjpeg {
-                strip_mjpeg_metadata(raw_slice)
-            } else if vp.codec == LegacyCodec::H264
+            let clean = if vp.codec == LegacyCodec::H264
                 && matches!(located.family, LegacyFamily::TransportStream | LegacyFamily::M2ts)
             {
-                std::borrow::Cow::Owned(annexb_to_avcc_sample(raw_slice))
+                let avcc = annexb_to_avcc_sample(raw_slice);
+                std::borrow::Cow::Owned(sanitize_video_packet(LegacyCodec::H264, &avcc).into_owned())
+            } else if codec_needs_packet_sanitization(vp.codec) {
+                sanitize_video_packet(vp.codec, raw_slice)
             } else {
                 let end = s.strip_prefix + s.payload_len as usize;
                 let slice = raw
@@ -9935,11 +10544,7 @@ fn stream_write_matroska(
                             + (f64::from(vp.default_delta) * 1000.0
                                 / f64::from(vp.timescale.max(1)));
                         max_duration_ms = max_duration_ms.max(end_ms);
-                        let clean = if vp.codec == LegacyCodec::Mjpeg {
-                            strip_mjpeg_metadata(&raw)
-                        } else {
-                            std::borrow::Cow::Borrowed(raw.as_slice())
-                        };
+                        let clean = sanitize_video_packet(vp.codec, &raw);
                         let r = push_block(
                             &mut writer,
                             &mut cluster_buf,
@@ -10054,26 +10659,22 @@ fn stream_write_matroska(
             let pkt = &located.packets[s.packet_index];
             let raw = reader.read(pkt, pkt.offset, budget)?;
             let raw_len = raw.len() as u64;
-            let is_mjpeg_video = video
+            let video_codec_for_track = video
                 .zip(video_track_number)
-                .is_some_and(|(vp, vt)| vt == tnum && vp.codec == LegacyCodec::Mjpeg);
-            let is_ts_h264_video = video
-                .zip(video_track_number)
-                .is_some_and(|(vp, vt)| {
-                    vt == tnum
-                        && vp.codec == LegacyCodec::H264
-                        && matches!(located.family, LegacyFamily::TransportStream | LegacyFamily::M2ts)
-                });
-            let clean = if is_mjpeg_video {
+                .and_then(|(vp, vt)| (vt == tnum).then_some(vp.codec));
+            let is_ts_h264_video = video_codec_for_track == Some(LegacyCodec::H264)
+                && matches!(located.family, LegacyFamily::TransportStream | LegacyFamily::M2ts);
+            let clean = if is_ts_h264_video {
                 let raw_slice = raw
                     .get(s.strip_prefix..)
                     .ok_or("Packet truncated while streaming Matroska")?;
-                strip_mjpeg_metadata(raw_slice)
-            } else if is_ts_h264_video {
+                let avcc = annexb_to_avcc_sample(raw_slice);
+                std::borrow::Cow::Owned(sanitize_video_packet(LegacyCodec::H264, &avcc).into_owned())
+            } else if let Some(vc) = video_codec_for_track.filter(|&c| codec_needs_packet_sanitization(c)) {
                 let raw_slice = raw
                     .get(s.strip_prefix..)
                     .ok_or("Packet truncated while streaming Matroska")?;
-                std::borrow::Cow::Owned(annexb_to_avcc_sample(raw_slice))
+                sanitize_video_packet(vc, raw_slice)
             } else {
                 let slice = raw
                     .get(s.strip_prefix..s.strip_prefix + s.payload_len as usize)
@@ -12772,12 +13373,7 @@ mod tests {
         };
         // 1. 900-second gap (> 600 s old clamp) at 25 fps must preserve full timeline.
         let long_gap = vec![mk(0), mk(900_000), mk(900_040)];
-        let mut yolo = IntakeBudgetTracker {
-            ceiling: None,
-            mode_label: "YOLO",
-            resident_bytes: 0,
-            peak_bytes: 0,
-        };
+        let mut yolo = IntakeBudgetTracker::isolated_for_test(None, "YOLO");
         let gap_plan =
             build_cfr_conform_plan_budgeted(&long_gap, (25, 1), (25, 1), true, true, &mut yolo)
                 .expect("900 s gap CFR plan");
@@ -12792,12 +13388,8 @@ mod tests {
 
         // 2. 25-hour timeline at 60 fps = 5,400,001 frames (> 5,000,000 old cap).
         let ultra_long = vec![mk(0), mk(90_000_000)];
-        let mut tight_standard = IntakeBudgetTracker {
-            ceiling: Some(1_048_576),
-            mode_label: "Standard",
-            resident_bytes: 0,
-            peak_bytes: 0,
-        };
+        let mut tight_standard =
+            IntakeBudgetTracker::isolated_for_test(Some(1_048_576), "Standard");
         let refused = build_cfr_conform_plan_budgeted(
             &ultra_long,
             (60, 1),
@@ -12810,12 +13402,7 @@ mod tests {
             refused.is_err(),
             "tight Standard ceiling must refuse truthfully rather than silently truncating"
         );
-        let mut yolo_uncapped = IntakeBudgetTracker {
-            ceiling: None,
-            mode_label: "YOLO",
-            resident_bytes: 0,
-            peak_bytes: 0,
-        };
+        let mut yolo_uncapped = IntakeBudgetTracker::isolated_for_test(None, "YOLO");
         let yolo_plan = build_cfr_conform_plan_budgeted(
             &ultra_long,
             (60, 1),
@@ -12891,12 +13478,7 @@ mod tests {
 
         // Header-only scan counts all 5,000 entries without allocating scan.index,
         // even under a 4 KiB budget ceiling.
-        let mut tiny_budget = IntakeBudgetTracker {
-            ceiling: Some(4_096),
-            mode_label: "Standard",
-            resident_bytes: 0,
-            peak_bytes: 0,
-        };
+        let mut tiny_budget = IntakeBudgetTracker::isolated_for_test(Some(4_096), "Standard");
         let hdr_scan = scan_avi_inner(&path, false, &mut tiny_budget).expect("O(1) AVI header scan");
         assert_eq!(hdr_scan.index_entries, u64::from(frame_count));
         assert!(hdr_scan.index.is_empty());
@@ -12906,12 +13488,7 @@ mod tests {
         assert!(refused.is_err());
 
         // Full index load under YOLO loads every single entry.
-        let mut yolo = IntakeBudgetTracker {
-            ceiling: None,
-            mode_label: "YOLO",
-            resident_bytes: 0,
-            peak_bytes: 0,
-        };
+        let mut yolo = IntakeBudgetTracker::isolated_for_test(None, "YOLO");
         let full_scan = scan_avi_inner(&path, true, &mut yolo).expect("YOLO AVI index scan");
         assert_eq!(full_scan.index.len(), frame_count as usize);
 
@@ -13172,6 +13749,448 @@ mod tests {
                 }
             });
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Construct a valid 8x8 baseline DCT JPEG carrying real binary EXIF GPS
+    /// tags (IFD0 + GPS IFD with GPSLatitude/GPSLongitude), XMP GPS, C2PA APP11,
+    /// IPTC APP13, JPEG COM ("Lavc60.31.102"), JFIF thumbnail bytes, and a
+    /// trailing GPS trailer after EOI.
+    fn build_gps_tagged_playable_jpeg() -> (Vec<u8>, Vec<u8>) {
+        // Playable 8x8 baseline JPEG core (DQT + SOF0 + DHT DC/AC + SOS + scan + EOI).
+        let mut core_segments = Vec::new();
+        // DQT table 0 (64 entries of 16)
+        core_segments.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+        core_segments.extend_from_slice(&[16u8; 64]);
+        // SOF0: 8-bit, 8x8, 1 component (Y), 1x1 sampling, qtable 0
+        core_segments.extend_from_slice(&[
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+        ]);
+        // DHT DC table 0: 1-bit code 0 -> category 0 (DC diff = 0)
+        core_segments.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        // DHT AC table 0: 1-bit code 0 -> 0x00 (EOB)
+        core_segments.extend_from_slice(&[
+            0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ]);
+        // SOS + valid 1-block Huffman scan payload (DC=0, AC=EOB, pad=1s -> 0x3F) + EOI
+        core_segments.extend_from_slice(&[
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x3F, 0xFF, 0xD9,
+        ]);
+
+        // Build real little-endian TIFF EXIF APP1 payload with IFD0 + GPS IFD (tag 0x8825).
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II"); // little-endian
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset = 8
+        // IFD0: 2 entries (Make + GPSInfoIFDPointer) -> 2 + 2*12 + 4 = 30 bytes (end at 38)
+        let gps_ifd_off = 38u32;
+        let strings_off = gps_ifd_off + 2 + 5 * 12 + 4; // 104
+        let make_str = b"CameraMaker\0";
+        let make_off = strings_off;
+        let lat_off = make_off + make_str.len() as u32; // 3 rationals = 24 bytes
+        let lon_off = lat_off + 24; // 3 rationals = 24 bytes
+        let note_str = b"GPSLatitude=37.775;GPSLongitude=-122.419\0";
+        let note_off = lon_off + 24;
+
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        // IFD0 entry 0: Make (0x010F), ASCII (2)
+        tiff.extend_from_slice(&0x010Fu16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&(make_str.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&make_off.to_le_bytes());
+        // IFD0 entry 1: GPSInfoIFDPointer (0x8825), LONG (4)
+        tiff.extend_from_slice(&0x8825u16.to_le_bytes());
+        tiff.extend_from_slice(&4u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&gps_ifd_off.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+
+        // GPS IFD at offset 38: 5 entries
+        assert_eq!(tiff.len() as u32, gps_ifd_off);
+        tiff.extend_from_slice(&5u16.to_le_bytes());
+        // 0x0001 GPSLatitudeRef = "N\0"
+        tiff.extend_from_slice(&0x0001u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&2u32.to_le_bytes());
+        tiff.extend_from_slice(b"N\0\0\0");
+        // 0x0002 GPSLatitude = 37/1, 46/1, 30/1
+        tiff.extend_from_slice(&0x0002u16.to_le_bytes());
+        tiff.extend_from_slice(&5u16.to_le_bytes());
+        tiff.extend_from_slice(&3u32.to_le_bytes());
+        tiff.extend_from_slice(&lat_off.to_le_bytes());
+        // 0x0003 GPSLongitudeRef = "W\0"
+        tiff.extend_from_slice(&0x0003u16.to_le_bytes());
+        tiff.extend_from_slice(&2u16.to_le_bytes());
+        tiff.extend_from_slice(&2u32.to_le_bytes());
+        tiff.extend_from_slice(b"W\0\0\0");
+        // 0x0004 GPSLongitude = 122/1, 25/1, 10/1
+        tiff.extend_from_slice(&0x0004u16.to_le_bytes());
+        tiff.extend_from_slice(&5u16.to_le_bytes());
+        tiff.extend_from_slice(&3u32.to_le_bytes());
+        tiff.extend_from_slice(&lon_off.to_le_bytes());
+        // 0x001B GPSProcessingMethod (ASCII/UNDEFINED)
+        tiff.extend_from_slice(&0x001Bu16.to_le_bytes());
+        tiff.extend_from_slice(&7u16.to_le_bytes());
+        tiff.extend_from_slice(&(note_str.len() as u32).to_le_bytes());
+        tiff.extend_from_slice(&note_off.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+
+        assert_eq!(tiff.len() as u32, make_off);
+        tiff.extend_from_slice(make_str);
+        assert_eq!(tiff.len() as u32, lat_off);
+        for (n, d) in [(37u32, 1u32), (46, 1), (30, 1)] {
+            tiff.extend_from_slice(&n.to_le_bytes());
+            tiff.extend_from_slice(&d.to_le_bytes());
+        }
+        assert_eq!(tiff.len() as u32, lon_off);
+        for (n, d) in [(122u32, 1u32), (25, 1), (10, 1)] {
+            tiff.extend_from_slice(&n.to_le_bytes());
+            tiff.extend_from_slice(&d.to_le_bytes());
+        }
+        assert_eq!(tiff.len() as u32, note_off);
+        tiff.extend_from_slice(note_str);
+
+        let mut exif_body = b"Exif\0\0".to_vec();
+        exif_body.extend_from_slice(&tiff);
+
+        let xmp_body = b"http://ns.adobe.com/xap/1.0/\0<x:xmpmeta><exif:GPSLatitude>37,46.5N</exif:GPSLatitude><exif:GPSLongitude>122,25.17W</exif:GPSLongitude></x:xmpmeta>";
+        let c2pa_body = b"jumb\0\0c2pa.manifest.secret";
+        let iptc_body = b"Photoshop 3.0\08BIM\x04\x04author-secret";
+        let com_body = b"Lavc60.31.102\0";
+
+        let mut dirty = vec![0xFF, 0xD8];
+        // APP0 JFIF with a 1x1 embedded RGB thumbnail (3 trailing bytes)
+        dirty.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x13]);
+        dirty.extend_from_slice(b"JFIF\0\x01\x01\x00\x00\x01\x00\x01\x01\x01\xAA\xBB\xCC");
+        // APP1 EXIF with GPS
+        dirty.extend_from_slice(&[0xFF, 0xE1]);
+        dirty.extend_from_slice(&((exif_body.len() + 2) as u16).to_be_bytes());
+        dirty.extend_from_slice(&exif_body);
+        // APP1 XMP with GPS
+        dirty.extend_from_slice(&[0xFF, 0xE1]);
+        dirty.extend_from_slice(&((xmp_body.len() + 2) as u16).to_be_bytes());
+        dirty.extend_from_slice(xmp_body);
+        // APP11 C2PA
+        dirty.extend_from_slice(&[0xFF, 0xEB]);
+        dirty.extend_from_slice(&((c2pa_body.len() + 2) as u16).to_be_bytes());
+        dirty.extend_from_slice(c2pa_body);
+        // APP13 IPTC
+        dirty.extend_from_slice(&[0xFF, 0xED]);
+        dirty.extend_from_slice(&((iptc_body.len() + 2) as u16).to_be_bytes());
+        dirty.extend_from_slice(iptc_body);
+        // COM comment
+        dirty.extend_from_slice(&[0xFF, 0xFE]);
+        dirty.extend_from_slice(&((com_body.len() + 2) as u16).to_be_bytes());
+        dirty.extend_from_slice(com_body);
+        // Playable image segments + scan + EOI
+        dirty.extend_from_slice(&core_segments);
+        // Trailing non-JPEG GPS trailer after EOI
+        dirty.extend_from_slice(b"TRAILING_GPSLatitude=37.775");
+
+        let mut expected_clean = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        expected_clean.extend_from_slice(b"JFIF\0\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+        expected_clean.extend_from_slice(&core_segments);
+        (dirty, expected_clean)
+    }
+
+    #[test]
+    fn strip_mjpeg_and_codec_metadata_removes_exif_gps_and_preserves_playable_image_across_all_paths() {
+        let dir = scratch("mjpeg-gps-strip");
+        let (dirty_jpeg, expected_clean_jpeg) = build_gps_tagged_playable_jpeg();
+
+        // Direct unit assertion on strip_mjpeg_metadata.
+        let cleaned = strip_mjpeg_metadata(&dirty_jpeg);
+        assert_eq!(
+            cleaned.as_ref(),
+            expected_clean_jpeg.as_slice(),
+            "strip_mjpeg_metadata must strip EXIF/GPS/XMP/C2PA/IPTC/COM/thumbnail/trailer while preserving exact playable image bytes"
+        );
+
+        // Build a real MJPEG AVI with two GPS-tagged frames.
+        let mut avih = vec![0u8; 56];
+        avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+        avih[16..20].copy_from_slice(&2u32.to_le_bytes());
+        avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+        avih[32..36].copy_from_slice(&8u32.to_le_bytes());
+        avih[36..40].copy_from_slice(&8u32.to_le_bytes());
+        let mut strh = vec![0u8; 56];
+        strh[0..4].copy_from_slice(b"vids");
+        strh[4..8].copy_from_slice(b"MJPG");
+        strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+        strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+        strh[32..36].copy_from_slice(&2u32.to_le_bytes());
+        let mut strf = vec![0u8; 40];
+        strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+        strf[4..8].copy_from_slice(&8i32.to_le_bytes());
+        strf[8..12].copy_from_slice(&8i32.to_le_bytes());
+        strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+        strf[14..16].copy_from_slice(&24u16.to_le_bytes());
+        strf[16..20].copy_from_slice(b"MJPG");
+        let mut strl = Vec::new();
+        strl.extend_from_slice(&riff_chunk(b"strh", &strh));
+        strl.extend_from_slice(&riff_chunk(b"strf", &strf));
+        let mut hdrl = Vec::new();
+        hdrl.extend_from_slice(&riff_chunk(b"avih", &avih));
+        hdrl.extend_from_slice(&riff_list(b"strl", &strl));
+        let mut movi = Vec::new();
+        let mut idx1 = Vec::new();
+        let mut off = 4u32;
+        for _ in 0..2 {
+            let chunk = riff_chunk(b"00dc", &dirty_jpeg);
+            idx1.extend_from_slice(b"00dc");
+            idx1.extend_from_slice(&0x10u32.to_le_bytes());
+            idx1.extend_from_slice(&off.to_le_bytes());
+            idx1.extend_from_slice(&(dirty_jpeg.len() as u32).to_le_bytes());
+            movi.extend_from_slice(&chunk);
+            off += chunk.len() as u32;
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&riff_list(b"hdrl", &hdrl));
+        body.extend_from_slice(&riff_list(b"movi", &movi));
+        body.extend_from_slice(&riff_chunk(b"idx1", &idx1));
+        let mut avi = b"RIFF".to_vec();
+        avi.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        avi.extend_from_slice(b"AVI ");
+        avi.extend_from_slice(&body);
+        let avi_path = put(&dir, "gps_mjpeg.avi", &avi);
+
+        let forbidden_needles: &[&[u8]] = &[
+            b"Exif\0",
+            b"GPSLatitude",
+            b"GPSLongitude",
+            b"CameraMaker",
+            b"xmpmeta",
+            b"c2pa",
+            b"Photoshop",
+            b"Lavc",
+            b"TRAILING_",
+        ];
+
+        // 1. Remux & Convert to MKV, MP4, MOV, and Hybrid MP4.
+        for (action, ext) in [
+            ("remux", "mkv"),
+            ("remux", "mp4"),
+            ("remux", "mov"),
+            ("convert", "mkv"),
+            ("convert", "mp4"),
+            ("convert", "mov"),
+        ] {
+            let out = dir.join(format!("{action}_{ext}.{ext}"));
+            let res = operation(&json!({
+                "action": action,
+                "source": avi_path.display().to_string(),
+                "output": out.display().to_string(),
+            }))
+            .unwrap_or_else(|e| panic!("{action} MJPEG -> {ext} failed: {e}"));
+            assert_eq!(res["video_packets"], 2);
+            let bytes = std::fs::read(&out).expect("read output");
+            crate::media_pipeline::metadata::verify_clean_metadata(&bytes)
+                .unwrap_or_else(|e| panic!("{action} -> {ext} metadata check failed: {e}"));
+            for needle in forbidden_needles {
+                assert!(
+                    !bytes.windows(needle.len()).any(|w| w == *needle),
+                    "{action} -> {ext} retained forbidden payload {:?}",
+                    String::from_utf8_lossy(needle)
+                );
+            }
+            if ext == "mkv" {
+                let parsed = crate::media_pipeline::mkv::read_mkv_media(&out).expect("parse MKV");
+                assert_eq!(parsed.blocks.len(), 2);
+                for blk in &parsed.blocks {
+                    assert_eq!(blk.data, expected_clean_jpeg);
+                }
+            } else {
+                let tracks = crate::media_pipeline::mp4::read_tracks(&out).expect("parse ISO");
+                let vt = tracks.iter().find(|t| t.is_video()).expect("video track");
+                assert_eq!(vt.sizes.len(), 2);
+                for (&so, &sz) in vt.offsets.iter().zip(vt.sizes.iter()) {
+                    let sample = &bytes[so as usize..(so as usize + sz as usize)];
+                    assert_eq!(sample, expected_clean_jpeg.as_slice());
+                }
+            }
+        }
+
+        // 2. Demux output path also strips EXIF/GPS/COM and preserves exact playable JPEG.
+        let demux_dir = dir.join("demux_out");
+        let demux_res = operation(&json!({
+            "action": "demux",
+            "source": avi_path.display().to_string(),
+            "output_dir": demux_dir.display().to_string(),
+        }))
+        .expect("demux GPS MJPEG AVI");
+        assert_eq!(demux_res["video_packets"], 2);
+        for idx in 0..2 {
+            let pkt = std::fs::read(demux_dir.join(format!("video_{idx:06}.bin")))
+                .expect("read demuxed video packet");
+            assert_eq!(pkt, expected_clean_jpeg);
+        }
+
+        // 3. H.264 SEI user_data_unregistered (type 5 with GPS/x264) & MPEG-2 user_data (0xB2)
+        //    are stripped while preserving playback NALs / captions.
+        let mut sei_nal = vec![0x06u8, 0x05, 24]; // NAL type 6 (SEI), type 5, len 24
+        sei_nal.extend_from_slice(b"1234567890123456x264GPS!");
+        sei_nal.push(0x80);
+        let idr_nal = vec![0x65u8, 0x88, 0x84, 0x21];
+        let mut avcc_sample = Vec::new();
+        avcc_sample.extend_from_slice(&(sei_nal.len() as u32).to_be_bytes());
+        avcc_sample.extend_from_slice(&sei_nal);
+        avcc_sample.extend_from_slice(&(idr_nal.len() as u32).to_be_bytes());
+        avcc_sample.extend_from_slice(&idr_nal);
+        let clean_h264 = sanitize_video_packet(LegacyCodec::H264, &avcc_sample);
+        assert!(!clean_h264.windows(4).any(|w| w == b"x264"));
+        assert!(!clean_h264.windows(3).any(|w| w == b"GPS"));
+        let mut expected_h264 = Vec::new();
+        expected_h264.extend_from_slice(&(idr_nal.len() as u32).to_be_bytes());
+        expected_h264.extend_from_slice(&idr_nal);
+        assert_eq!(clean_h264.as_ref(), expected_h264.as_slice());
+
+        let mut mpeg2_pkt = vec![0x00, 0x00, 0x01, 0xB3, 0x10, 0x20];
+        mpeg2_pkt.extend_from_slice(&[0x00, 0x00, 0x01, 0xB2]);
+        mpeg2_pkt.extend_from_slice(b"Lavc60.31 GPSLatitude=37.7");
+        mpeg2_pkt.extend_from_slice(&[0x00, 0x00, 0x01, 0xB2]);
+        mpeg2_pkt.extend_from_slice(b"GA94\x03\xC1"); // closed captions kept
+        mpeg2_pkt.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0xAA, 0xBB]);
+        let clean_m2 = sanitize_video_packet(LegacyCodec::Mpeg2, &mpeg2_pkt);
+        assert!(!clean_m2.windows(4).any(|w| w == b"Lavc"));
+        assert!(!clean_m2.windows(11).any(|w| w == b"GPSLatitude"));
+        assert!(clean_m2.windows(4).any(|w| w == b"GA94"));
+        assert!(clean_m2.windows(6).any(|w| w == [0x00, 0x00, 0x01, 0x00, 0xAA, 0xBB]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_intake_jobs_share_memory_reservations_for_buffer_lifetime_and_keep_yolo_uncapped() {
+        struct PolicyRestore(crate::memory_budget::BudgetConfig);
+        impl Drop for PolicyRestore {
+            fn drop(&mut self) {
+                crate::memory_budget::set_shared_config(self.0);
+            }
+        }
+        let _lock = crate::overrides::test_env_lock();
+        let _restore = PolicyRestore(crate::memory_budget::shared_config());
+
+        let dir = scratch("shared-mem-budget");
+        // Real MPEG-2 elementary stream fixtures (8 MiB each) so a 12 MiB
+        // Standard headroom ceiling cleanly fits one job plus any tiny
+        // concurrent unit tests while guaranteeing two concurrent 8 MiB jobs
+        // (16 MiB) exceed the shared ceiling.
+        const FILE_BYTES: usize = 8 * 1024 * 1024;
+        const HEADROOM_BYTES: u64 = 12 * 1024 * 1024;
+        let mut mpeg_a = vec![
+            0x00, 0x00, 0x01, 0xB3, 0x2D, 0x02, 0x40, 0x23, 0xFF, 0xFF, 0xE0, 0x20,
+            0x00, 0x00, 0x01, 0xB5, 0x14, 0x8A, 0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x0F, 0xFF, 0xF8,
+        ];
+        mpeg_a.resize(FILE_BYTES, 0x55);
+        let mut mpeg_b = mpeg_a.clone();
+        mpeg_b[FILE_BYTES - 1] = 0x77;
+        let path_a = put(&dir, "stream_a.m2v", &mpeg_a);
+        let path_b = put(&dir, "stream_b.m2v", &mpeg_b);
+
+        let ledger_base = crate::memory_budget::shared_ledger()
+            .lock()
+            .map(|l| l.resident_system())
+            .unwrap_or(0);
+        let baseline_resident = shared_intake_resident_bytes();
+        let ceiling_bytes = ledger_base
+            .saturating_add(baseline_resident)
+            .saturating_add(HEADROOM_BYTES);
+        crate::memory_budget::set_shared_config(crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Standard,
+            ceiling: crate::memory_budget::Ceiling::Bytes(ceiling_bytes),
+            reserve: None,
+        });
+
+        // 1. Buffer lifetime retention: read_file_budgeted retains its process-wide
+        //    reservation while the returned BudgetedBytes is alive.
+        let buf_a = read_file_budgeted(&path_a, 1, "concurrent intake job A")
+            .expect("first 8 MiB buffer fits under 12 MiB headroom ceiling");
+        assert_eq!(buf_a.len(), FILE_BYTES);
+        let held_resident = shared_intake_resident_bytes();
+        assert!(
+            held_resident >= FILE_BYTES as u64,
+            "reservation must remain held while BudgetedBytes is alive (got {held_resident})"
+        );
+
+        // 2. A concurrent thread running read_file_budgeted, probe(), or
+        //    IntakeBudgetTracker on real material sees the live reservation and
+        //    is refused cleanly under Standard.
+        let path_b_clone = path_b.clone();
+        let (read_err, probe_err, tracker_err) = std::thread::scope(|scope| {
+            let h1 = scope.spawn(|| {
+                let r_read = read_file_budgeted(&path_b_clone, 1, "concurrent intake job B");
+                let r_probe = probe(&path_b_clone);
+                let mut tracker = IntakeBudgetTracker::from_active_policy();
+                let r_track = tracker.reserve(FILE_BYTES as u64, "concurrent tracker B");
+                (r_read.err(), r_probe.err(), r_track.err())
+            });
+            h1.join().expect("concurrent worker joins")
+        });
+        assert!(
+            read_err
+                .as_deref()
+                .is_some_and(|e| e.contains("exceeding the Standard resource mode ceiling")),
+            "concurrent read_file_budgeted must be refused under shared ceiling, got: {read_err:?}"
+        );
+        assert!(
+            probe_err
+                .as_deref()
+                .is_some_and(|e| e.contains("exceeding the Standard resource mode ceiling")),
+            "concurrent probe() must share the process-wide ceiling, got: {probe_err:?}"
+        );
+        assert!(
+            tracker_err
+                .as_deref()
+                .is_some_and(|e| e.contains("exceeding the Standard resource mode ceiling")),
+            "concurrent IntakeBudgetTracker must share the process-wide ceiling, got: {tracker_err:?}"
+        );
+
+        // 3. Dropping buf_a releases the reservation immediately, allowing job B to succeed.
+        drop(buf_a);
+        let after_drop = shared_intake_resident_bytes();
+        assert!(
+            after_drop <= held_resident.saturating_sub(FILE_BYTES as u64) + 2 * 1024 * 1024,
+            "dropping BudgetedBytes must release its 8 MiB shared reservation (before={held_resident}, after={after_drop})"
+        );
+        let buf_b = read_file_budgeted(&path_b, 1, "job B after A dropped")
+            .expect("second 8 MiB buffer succeeds after first buffer drops");
+        assert_eq!(buf_b.len(), FILE_BYTES);
+        drop(buf_b);
+
+        // 4. YOLO mode lifts the software ceiling so both concurrent buffers and
+        //    concurrent probes succeed simultaneously without budget refusal, and
+        //    still release cleanly on drop.
+        crate::memory_budget::set_shared_config(crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Yolo,
+            ceiling: crate::memory_budget::Ceiling::Bytes(ceiling_bytes),
+            reserve: None,
+        });
+        let yolo_a = read_file_budgeted(&path_a, 1, "YOLO job A")
+            .expect("YOLO job A succeeds");
+        let path_b_yolo = path_b.clone();
+        std::thread::scope(|scope| {
+            let h = scope.spawn(|| {
+                let yolo_b = read_file_budgeted(&path_b_yolo, 1, "YOLO job B")
+                    .expect("YOLO job B succeeds concurrently above Standard ceiling");
+                assert_eq!(yolo_b.len(), FILE_BYTES);
+                let survey = probe(&path_b_yolo).expect("YOLO probe succeeds concurrently");
+                assert_eq!(survey.family, LegacyFamily::Mpeg2Elementary);
+            });
+            h.join().expect("YOLO thread joins");
+        });
+        let yolo_held = shared_intake_resident_bytes();
+        assert!(yolo_held >= FILE_BYTES as u64);
+        drop(yolo_a);
+        assert!(
+            shared_intake_resident_bytes() < yolo_held,
+            "YOLO reservations must still release cleanly on drop"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

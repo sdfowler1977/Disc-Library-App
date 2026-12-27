@@ -5070,3 +5070,181 @@ fn parallel_batch_intake_honors_workers_cli_settings_rpc_and_uncapped_yolo() {
         }
     });
 }
+
+#[test]
+fn mjpeg_exif_gps_stripped_across_remux_convert_and_demux_e2e() {
+    use disc_library::media_pipeline::metadata::verify_clean_metadata;
+    use disc_library::media_pipeline::mkv;
+    use disc_library::media_pipeline::mp4::read_tracks;
+
+    let scratch = Scratch::new("mjpeg-exif-gps-e2e");
+    let data = scratch.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    seed_settings(&data);
+
+    // Valid playable 8x8 baseline DCT JPEG core.
+    let mut core_jpeg = Vec::new();
+    core_jpeg.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+    core_jpeg.extend_from_slice(&[16u8; 64]);
+    core_jpeg.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+    ]);
+    core_jpeg.extend_from_slice(&[
+        0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    core_jpeg.extend_from_slice(&[
+        0xFF, 0xC4, 0x00, 0x14, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    core_jpeg.extend_from_slice(&[
+        0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, 0x3F, 0xFF, 0xD9,
+    ]);
+
+    // Real APP1 EXIF segment carrying TIFF GPS IFD + GPSLatitude/GPSLongitude,
+    // plus APP1 XMP GPS and COM comment.
+    let mut exif_payload = b"Exif\0\0II\x2A\x00\x08\x00\x00\x00".to_vec();
+    exif_payload.extend_from_slice(
+        b"\x01\x00\x25\x88\x04\x00\x01\x00\x00\x00\x1A\x00\x00\x00\x00\x00\x00\x00",
+    );
+    exif_payload.extend_from_slice(b"GPSLatitude=37.7749;GPSLongitude=-122.4194\0");
+    let xmp_payload =
+        b"http://ns.adobe.com/xap/1.0/\0<exif:GPSLatitude>37,46.5N</exif:GPSLatitude><exif:GPSLongitude>122,25.17W</exif:GPSLongitude>";
+
+    let mut dirty_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    dirty_jpeg.extend_from_slice(b"JFIF\0\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+    dirty_jpeg.extend_from_slice(&[0xFF, 0xE1]);
+    dirty_jpeg.extend_from_slice(&((exif_payload.len() + 2) as u16).to_be_bytes());
+    dirty_jpeg.extend_from_slice(&exif_payload);
+    dirty_jpeg.extend_from_slice(&[0xFF, 0xE1]);
+    dirty_jpeg.extend_from_slice(&((xmp_payload.len() + 2) as u16).to_be_bytes());
+    dirty_jpeg.extend_from_slice(xmp_payload);
+    dirty_jpeg.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x10]);
+    dirty_jpeg.extend_from_slice(b"Lavc60.31.102\0");
+    dirty_jpeg.extend_from_slice(&core_jpeg);
+
+    let mut expected_clean = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    expected_clean.extend_from_slice(b"JFIF\0\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+    expected_clean.extend_from_slice(&core_jpeg);
+
+    let mut avih = vec![0u8; 56];
+    avih[0..4].copy_from_slice(&40_000u32.to_le_bytes());
+    avih[16..20].copy_from_slice(&2u32.to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&8u32.to_le_bytes());
+    avih[36..40].copy_from_slice(&8u32.to_le_bytes());
+    let mut strh = vec![0u8; 56];
+    strh[0..4].copy_from_slice(b"vids");
+    strh[4..8].copy_from_slice(b"MJPG");
+    strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+    strh[32..36].copy_from_slice(&2u32.to_le_bytes());
+    let mut strf = vec![0u8; 40];
+    strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    strf[4..8].copy_from_slice(&8i32.to_le_bytes());
+    strf[8..12].copy_from_slice(&8i32.to_le_bytes());
+    strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+    strf[14..16].copy_from_slice(&24u16.to_le_bytes());
+    strf[16..20].copy_from_slice(b"MJPG");
+    let mut strl_body = Vec::new();
+    strl_body.extend_from_slice(&riff_chunk(b"strh", &strh));
+    strl_body.extend_from_slice(&riff_chunk(b"strf", &strf));
+    let mut hdrl_body = Vec::new();
+    hdrl_body.extend_from_slice(&riff_chunk(b"avih", &avih));
+    hdrl_body.extend_from_slice(&riff_list(b"strl", &strl_body));
+    let mut movi_body = Vec::new();
+    let mut idx1_body = Vec::new();
+    for _ in 0..2 {
+        let rel_off = (movi_body.len() + 4) as u32;
+        movi_body.extend_from_slice(&riff_chunk(b"00dc", &dirty_jpeg));
+        idx1_body.extend_from_slice(&riff_index_entry(
+            b"00dc",
+            true,
+            rel_off,
+            dirty_jpeg.len() as u32,
+        ));
+    }
+    let mut avi_body = Vec::new();
+    avi_body.extend_from_slice(b"AVI ");
+    avi_body.extend_from_slice(&riff_list(b"hdrl", &hdrl_body));
+    avi_body.extend_from_slice(&riff_list(b"movi", &movi_body));
+    avi_body.extend_from_slice(&riff_chunk(b"idx1", &idx1_body));
+    let mut avi = Vec::new();
+    avi.extend_from_slice(b"RIFF");
+    avi.extend_from_slice(&(avi_body.len() as u32).to_le_bytes());
+    avi.extend_from_slice(&avi_body);
+
+    let avi_path = scratch.path().join("gps_tagged_mjpeg.avi");
+    fs::write(&avi_path, &avi).unwrap();
+    assert!(avi.windows(11).any(|w| w == b"GPSLatitude"));
+    assert!(avi.windows(12).any(|w| w == b"GPSLongitude"));
+
+    for (action, ext) in [
+        ("remux", "mkv"),
+        ("remux", "mp4"),
+        ("remux", "mov"),
+        ("convert", "mkv"),
+        ("convert", "mp4"),
+        ("convert", "mov"),
+    ] {
+        let out = scratch.path().join(format!("{action}_gps_clean.{ext}"));
+        let res = intake_cli(
+            &data,
+            json!({
+                "action": action,
+                "source": avi_path.display().to_string(),
+                "output": out.display().to_string(),
+            }),
+        );
+        assert_eq!(res["video_packets"], json!(2));
+        let bytes = fs::read(&out).unwrap();
+        verify_clean_metadata(&bytes)
+            .unwrap_or_else(|e| panic!("{action} MJPEG -> {ext} leaked forbidden metadata: {e}"));
+        for needle in [
+            &b"Exif\0"[..],
+            &b"GPSLatitude"[..],
+            &b"GPSLongitude"[..],
+            &b"xap/1.0"[..],
+            &[0xFF, 0xE1][..],
+            &[0xFF, 0xFE][..],
+        ] {
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle),
+                "{action} MJPEG -> {ext} retained non-playback payload {needle:?}"
+            );
+        }
+        if ext == "mkv" {
+            let parsed = mkv::read_mkv_media(&out).expect("parse cleaned MKV");
+            assert_eq!(parsed.blocks.len(), 2);
+            for blk in &parsed.blocks {
+                assert_eq!(blk.data, expected_clean);
+            }
+        } else {
+            let tracks = read_tracks(&out).expect("parse cleaned ISO");
+            let vt = tracks.iter().find(|t| t.is_video()).expect("video track");
+            assert_eq!(vt.sizes.len(), 2);
+            for (&off, &sz) in vt.offsets.iter().zip(vt.sizes.iter()) {
+                assert_eq!(
+                    &bytes[off as usize..(off as usize + sz as usize)],
+                    expected_clean.as_slice()
+                );
+            }
+        }
+    }
+
+    // Demux path via CLI also strips EXIF/GPS while preserving exact playable frames.
+    let demux_dir = scratch.path().join("demux_gps_clean");
+    let demux_res = intake_cli(
+        &data,
+        json!({
+            "action": "demux",
+            "source": avi_path.display().to_string(),
+            "output_dir": demux_dir.display().to_string(),
+        }),
+    );
+    assert_eq!(demux_res["video_packets"], json!(2));
+    for idx in 0..2 {
+        let pkt = fs::read(demux_dir.join(format!("video_{idx:06}.bin"))).unwrap();
+        assert_eq!(pkt, expected_clean);
+    }
+}

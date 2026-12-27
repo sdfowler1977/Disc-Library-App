@@ -13,7 +13,7 @@ use crate::vhs_calibration;
 use crate::vhs_restore::{self, HeadSwitch, Report};
 
 /// Which of the four tape works the page carries.
-#[derive(PartialEq, Clone, Copy, Default)]
+#[derive(PartialEq, Clone, Copy, Default, Debug)]
 enum RestoreMode {
     /// The legacy intake survey of a tape or legacy disc media file.
     #[default]
@@ -1320,6 +1320,23 @@ impl App {
             },
             if active { 2 } else { 0 },
         );
+        if active {
+            self.record_text_caret(
+                c,
+                x,
+                y + 18,
+                w,
+                30,
+                x + 4,
+                y + 18,
+                (w - 8).max(20),
+                30,
+                &value,
+                13,
+                true,
+                true,
+            );
+        }
     }
 
     /// One row of choice buttons: the label above, the values below.

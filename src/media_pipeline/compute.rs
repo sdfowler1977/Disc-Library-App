@@ -27,19 +27,25 @@ thread_local! {
     static NESTED_JOB: Cell<bool> = Cell::new(false);
 }
 
-/// Marks the current thread as inside a pool job for the guard's lifetime.
-struct NestedJobGuard;
+/// Marks the current thread as inside a pool job for the guard's lifetime,
+/// restoring the prior flag on drop so nested entries never clear an outer
+/// guard early.
+struct NestedJobGuard(bool);
 
 impl NestedJobGuard {
     fn enter() -> Self {
-        NESTED_JOB.with(|nested| nested.set(true));
-        Self
+        let prev = NESTED_JOB.with(|nested| {
+            let was = nested.get();
+            nested.set(true);
+            was
+        });
+        Self(prev)
     }
 }
 
 impl Drop for NestedJobGuard {
     fn drop(&mut self) {
-        NESTED_JOB.with(|nested| nested.set(false));
+        NESTED_JOB.with(|nested| nested.set(self.0));
     }
 }
 
@@ -215,6 +221,9 @@ struct JobCtx {
     /// Captures the first task panic payload so workers unwind cleanly without
     /// leaving `remaining > 0` and deadlocking `wait_done()`.
     panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+    /// Number of distinct OS threads (caller + pool workers) that executed at
+    /// least one task in this dispatch.
+    participated: AtomicUsize,
 }
 
 struct BudgetState {
@@ -431,7 +440,7 @@ impl ThreadPool {
         tasks: usize,
         active_workers: usize,
         f: F,
-    ) -> Option<Box<dyn std::any::Any + Send>> {
+    ) -> (Option<Box<dyn std::any::Any + Send>>, usize) {
         let active_workers = active_workers.clamp(1, self.workers + 1);
         let static_dispatch = tasks <= active_workers;
         let ctx = JobCtx {
@@ -443,6 +452,7 @@ impl ThreadPool {
             active_workers,
             static_dispatch,
             panic: Mutex::new(None),
+            participated: AtomicUsize::new(0),
         };
         self.ctx
             .store((&ctx as *const JobCtx) as usize, Ordering::Release);
@@ -458,12 +468,18 @@ impl ThreadPool {
             let _nested = NestedJobGuard::enter();
             let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if static_dispatch {
+                    ctx.participated.fetch_add(1, Ordering::Relaxed);
                     f(0);
                 } else {
+                    let mut ran_any = false;
                     loop {
                         let index = ctx.next.fetch_add(1, Ordering::Relaxed);
                         if index >= tasks {
                             break;
+                        }
+                        if !ran_any {
+                            ran_any = true;
+                            ctx.participated.fetch_add(1, Ordering::Relaxed);
                         }
                         f(index);
                     }
@@ -475,40 +491,55 @@ impl ThreadPool {
         }
         self.wait_done();
         let panic_payload = ctx.panic.lock().unwrap_or_else(|e| e.into_inner()).take();
-        panic_payload
+        let participated = ctx.participated.load(Ordering::Acquire).max(1);
+        (panic_payload, participated)
     }
 
     fn run<F: Fn(usize) + Sync>(&self, tasks: usize, f: F) {
+        let _ = self.run_measured(tasks, f);
+    }
+
+    fn run_measured<F: Fn(usize) + Sync>(&self, tasks: usize, f: F) -> usize {
         if tasks == 0 {
-            return;
+            return 0;
         }
-        if self.workers == 0 || tasks == 1 || NESTED_JOB.with(|nested| nested.get()) {
+        if NESTED_JOB.with(|nested| nested.get()) {
             for index in 0..tasks {
                 f(index);
             }
-            return;
+            return 1;
+        }
+        if self.workers == 0 || tasks == 1 {
+            let _budget_guard = compute_budget().acquire_bounded(1);
+            let _nested = NestedJobGuard::enter();
+            for index in 0..tasks {
+                f(index);
+            }
+            return 1;
         }
         let desired = tasks.min(self.workers + 1);
         let budget_guard = compute_budget().acquire_bounded(desired);
         let active_workers = budget_guard.slots();
-        let panic_payload = if active_workers <= 1 {
+        let (panic_payload, participated) = if active_workers <= 1 {
             let _nested = NestedJobGuard::enter();
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 for index in 0..tasks {
                     f(index);
                 }
             }))
-            .err()
+            .err();
+            (payload, 1)
         } else {
             let submit = self.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let payload = self.run_locked(tasks, active_workers, f);
+            let outcome = self.run_locked(tasks, active_workers, f);
             drop(submit);
-            payload
+            outcome
         };
         drop(budget_guard);
         if let Some(payload) = panic_payload {
             std::panic::resume_unwind(payload);
         }
+        participated
     }
 
     /// Submit a job to the shared pool only if it is immediately available,
@@ -524,7 +555,7 @@ impl ThreadPool {
             Err(TryLockError::Poisoned(err)) => err.into_inner(),
             Err(TryLockError::WouldBlock) => return false,
         };
-        let panic_payload = self.run_locked(tasks, active_workers, |idx| f(idx));
+        let (panic_payload, _) = self.run_locked(tasks, active_workers, |idx| f(idx));
         drop(submit);
         if let Some(payload) = panic_payload {
             std::panic::resume_unwind(payload);
@@ -573,13 +604,19 @@ fn worker_loop(pool: Arc<ThreadPool>, worker_id: usize) {
             if worker_id < ctx.active_workers {
                 if ctx.static_dispatch {
                     if worker_id < ctx.tasks {
+                        ctx.participated.fetch_add(1, Ordering::Relaxed);
                         (ctx.f)(worker_id);
                     }
                 } else {
+                    let mut ran_any = false;
                     loop {
                         let index = ctx.next.fetch_add(1, Ordering::Relaxed);
                         if index >= ctx.tasks {
                             break;
+                        }
+                        if !ran_any {
+                            ran_any = true;
+                            ctx.participated.fetch_add(1, Ordering::Relaxed);
                         }
                         (ctx.f)(index);
                     }
@@ -600,10 +637,15 @@ fn pool() -> &'static ThreadPool {
             .unwrap_or(1)
             .max(1);
         // The calling thread joins every job and the pipeline keeps one
-        // producer thread decoding the next picture, so one worker slot per
-        // core would oversubscribe the machine and a preempted worker would
-        // stall the barrier for a full scheduler quantum.
-        ThreadPool::new(cores.saturating_sub(2))
+        // producer thread decoding the next picture, so on 3+ core hosts we
+        // reserve one slot to avoid barrier stalls while guaranteeing at least
+        // 2 participating threads on every multicore host (R4).
+        let background_workers = match cores {
+            0 | 1 => 0,
+            2 => 1,
+            n => n - 2,
+        };
+        ThreadPool::new(background_workers)
     })
 }
 
@@ -623,9 +665,32 @@ impl<T> SyncPtr<T> {
     }
 }
 
+/// Maximum number of threads that will participate in a `parallel_for`
+/// dispatch from the current thread (1 when nested or single-core).
+pub fn active_pool_threads(tasks: usize) -> usize {
+    if tasks == 0 {
+        return 0;
+    }
+    if tasks == 1 || NESTED_JOB.with(|nested| nested.get()) {
+        return 1;
+    }
+    let p = pool();
+    if p.workers == 0 {
+        1
+    } else {
+        tasks.min(p.workers + 1)
+    }
+}
+
 /// Run `tasks` independent indexed jobs across the worker pool.
 pub fn parallel_for<F: Fn(usize) + Sync>(tasks: usize, f: F) {
     pool().run(tasks, f);
+}
+
+/// Run `tasks` independent indexed jobs across the worker pool and return the
+/// measured number of distinct OS threads that executed at least one task.
+pub fn parallel_for_measured<F: Fn(usize) + Sync>(tasks: usize, f: F) -> usize {
+    pool().run_measured(tasks, f)
 }
 
 /// Bounded multicore parallel map preserving deterministic output order.
@@ -642,8 +707,18 @@ where
 {
     let start = Instant::now();
     let workers = topology.active_workers(items.len());
-    let results = if workers <= 1 || items.len() <= 1 {
-        items.iter().map(&f).collect()
+    let (results, actual_threads) = if items.is_empty() {
+        (Vec::new(), 0)
+    } else if workers <= 1 || items.len() <= 1 {
+        let _budget_guard = if !NESTED_JOB.with(|nested| nested.get())
+            && topology.memory.policy != MemoryPolicy::Yolo
+        {
+            Some(compute_budget().acquire_bounded(1))
+        } else {
+            None
+        };
+        let _nested = NestedJobGuard::enter();
+        (items.iter().map(&f).collect(), 1)
     } else {
         struct ResultCell<T>(UnsafeCell<Vec<T>>);
         unsafe impl<T> Sync for ResultCell<T> {}
@@ -660,7 +735,7 @@ where
         }
         let cells: Vec<ResultCell<R>> = (0..workers).map(|_| ResultCell::new()).collect();
         let chunk_size = items.len().div_ceil(workers);
-        parallel_for(workers, |worker| {
+        let used = parallel_for_measured(workers, |worker| {
             let offset = worker * chunk_size;
             let values = if offset < items.len() {
                 let end = (offset + chunk_size).min(items.len());
@@ -676,13 +751,17 @@ where
         for cell in cells {
             out.extend(cell.take());
         }
-        out
+        (out, used)
     };
     let receipt = ExecReceipt {
         operation: operation.to_string(),
         device_id: "cpu:0".to_string(),
-        engine: "cpu-multicore".to_string(),
-        threads: workers,
+        engine: if actual_threads > 1 {
+            "cpu-multicore".to_string()
+        } else {
+            "cpu-single".to_string()
+        },
+        threads: actual_threads.max(1),
         bytes_processed: (std::mem::size_of_val(items)) as u64,
         host_device_transfers: 0,
         fallback_used: !topology.accelerators_enabled,
@@ -736,16 +815,17 @@ where
     let target_workers = if nested {
         1
     } else {
-        topology.resolve_workers(requested_workers, items.len())
+        topology.resolve_workers(requested_workers, items.len()).max(1)
     };
-    let (results, actual_workers) = if target_workers <= 1 || items.len() <= 1 {
+    let (results, actual_workers) = if nested {
         (items.iter().map(&f).collect(), 1)
     } else {
-        // Coordinate default Standard/Performance batches across the process
-        // via the shared compute budget so concurrent batches and shared-pool
-        // stages never oversubscribe the host CPU cores. Explicit user worker
-        // overrides preserve their requested concurrency while accounting for
-        // their active workers; YOLO mode remains completely uncapped.
+        // Coordinate all non-YOLO batches (including single-worker and
+        // single-item batches) across the process via the shared compute
+        // budget so concurrent batches and shared-pool stages never
+        // oversubscribe the host CPU cores. Explicit user worker overrides
+        // preserve their requested concurrency while accounting for their
+        // active workers; YOLO mode remains completely uncapped.
         let (_budget_guard, active_workers) = match (topology.memory.policy, requested_workers) {
             (MemoryPolicy::Yolo, _) => (None, target_workers),
             (_, 0) => {
@@ -759,7 +839,7 @@ where
             }
         };
 
-        if active_workers <= 1 {
+        if active_workers <= 1 || items.len() <= 1 {
             let _nested = NestedJobGuard::enter();
             (items.iter().map(&f).collect(), 1)
         } else {
@@ -1344,5 +1424,295 @@ mod tests {
         assert_eq!(yolo_receipt.threads, yolo_workers);
         let expected_yolo: Vec<usize> = yolo_items.iter().map(|&i| i + 100).collect();
         assert_eq!(yolo_out, expected_yolo);
+    }
+
+    #[test]
+    fn non_yolo_single_worker_batches_coordinate_without_deadlock_while_preserving_overrides_and_yolo() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Barrier;
+
+        let host_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
+        let perf_topo = ComputeTopology {
+            cpu_cores: host_cores,
+            default_workers: host_cores,
+            memory: MemoryBudget::compute(32 << 30, false, MemoryPolicy::Performance),
+            accelerators_enabled: true,
+        };
+        let std_topo = ComputeTopology {
+            cpu_cores: host_cores,
+            default_workers: host_cores,
+            memory: MemoryBudget::compute(32 << 30, false, MemoryPolicy::Standard),
+            accelerators_enabled: true,
+        };
+        let yolo_topo = ComputeTopology {
+            cpu_cores: host_cores,
+            default_workers: host_cores,
+            memory: MemoryBudget::compute(32 << 30, false, MemoryPolicy::Yolo),
+            accelerators_enabled: true,
+        };
+
+        // 1. Concurrent non-YOLO single-item default batches (target_workers == 1)
+        //    running alongside a full-core Performance batch must participate in
+        //    the shared CPU budget and never oversubscribe host_cores.
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak_in_flight = Arc::new(AtomicUsize::new(0));
+        let full_items: Vec<usize> = (0..(host_cores * 2).max(4)).collect();
+        let single_batches = host_cores.saturating_add(4);
+        let ready = Arc::new(Barrier::new(1 + single_batches));
+
+        std::thread::scope(|scope| {
+            let f_full = Arc::clone(&in_flight);
+            let p_full = Arc::clone(&peak_in_flight);
+            let r_full = Arc::clone(&ready);
+            let full_notified = Arc::new(AtomicBool::new(false));
+            let topo_full = perf_topo.clone();
+            let items_full = full_items.clone();
+            let t_full = scope.spawn(move || {
+                let (out, receipt) = parallel_map_scheduled(
+                    &topo_full,
+                    "full_core_peer",
+                    0,
+                    &items_full,
+                    |&item| {
+                        let active = f_full.fetch_add(1, Ordering::SeqCst) + 1;
+                        p_full.fetch_max(active, Ordering::SeqCst);
+                        if !full_notified.swap(true, Ordering::SeqCst) {
+                            r_full.wait();
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(12));
+                        f_full.fetch_sub(1, Ordering::SeqCst);
+                        item * 2
+                    },
+                );
+                assert!(receipt.threads >= 1 && receipt.threads <= host_cores);
+                assert_eq!(out, items_full.iter().map(|&i| i * 2).collect::<Vec<_>>());
+            });
+
+            let mut single_handles = Vec::with_capacity(single_batches);
+            for idx in 0..single_batches {
+                let f_s = Arc::clone(&in_flight);
+                let p_s = Arc::clone(&peak_in_flight);
+                let r_s = Arc::clone(&ready);
+                let topo_s = if idx % 2 == 0 {
+                    std_topo.clone()
+                } else {
+                    perf_topo.clone()
+                };
+                single_handles.push(scope.spawn(move || {
+                    r_s.wait();
+                    let single = [idx];
+                    let (out, receipt) = parallel_map_scheduled(
+                        &topo_s,
+                        "single_item_coordinated",
+                        0,
+                        &single,
+                        |&v| {
+                            let active = f_s.fetch_add(1, Ordering::SeqCst) + 1;
+                            p_s.fetch_max(active, Ordering::SeqCst);
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            f_s.fetch_sub(1, Ordering::SeqCst);
+                            v + 7
+                        },
+                    );
+                    assert_eq!(receipt.threads, 1);
+                    assert_eq!(out, vec![idx + 7]);
+                }));
+            }
+
+            t_full.join().expect("full-core peer completes");
+            for handle in single_handles {
+                handle.join().expect("single-item batch completes");
+            }
+        });
+
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+        let peak = peak_in_flight.load(Ordering::SeqCst);
+        assert!(
+            peak <= host_cores,
+            "non-YOLO single-worker batches oversubscribed host_cores: peak={peak}, host_cores={host_cores}"
+        );
+
+        // 2. Nested parallel_map_scheduled and parallel_for inside a single-worker
+        //    coordinated batch (both default single-item and explicit workers=1)
+        //    must run inline without deadlocking.
+        let (nested_single, nested_single_receipt) = parallel_map_scheduled(
+            &std_topo,
+            "outer_single_item",
+            0,
+            &[10usize],
+            |&v| {
+                let (inner, inner_r) = parallel_map_scheduled(
+                    &perf_topo,
+                    "inner_from_single",
+                    0,
+                    &[v, v + 1, v + 2],
+                    |&x| x * 3,
+                );
+                assert_eq!(inner_r.threads, 1);
+                let sum = AtomicUsize::new(0);
+                parallel_for(inner.len(), |i| {
+                    sum.fetch_add(inner[i], Ordering::Relaxed);
+                });
+                sum.load(Ordering::Relaxed)
+            },
+        );
+        assert_eq!(nested_single_receipt.threads, 1);
+        assert_eq!(nested_single, vec![30 + 33 + 36]);
+
+        let (nested_explicit, nested_explicit_receipt) = parallel_map_scheduled(
+            &std_topo,
+            "outer_explicit_one",
+            1,
+            &[1usize, 2, 3],
+            |&v| {
+                let (inner, inner_r) = parallel_map_scheduled(
+                    &std_topo,
+                    "inner_single_from_explicit",
+                    0,
+                    &[v],
+                    |&x| x * 10,
+                );
+                assert_eq!(inner_r.threads, 1);
+                inner[0]
+            },
+        );
+        assert_eq!(nested_explicit_receipt.threads, 1);
+        assert_eq!(nested_explicit, vec![10, 20, 30]);
+
+        // 3. Panic inside a coordinated single-worker batch releases its budget
+        //    slot cleanly so subsequent full-core batches do not deadlock.
+        let caught = std::panic::catch_unwind(|| {
+            let _ = parallel_map_scheduled(&std_topo, "panic_single", 0, &[42usize], |_| {
+                panic!("simulated single-worker panic");
+            });
+        });
+        assert!(caught.is_err());
+        let (post_panic, post_receipt) =
+            parallel_map_scheduled(&perf_topo, "post_single_panic", 0, &full_items, |&v| v + 1);
+        assert!(post_receipt.threads >= 1 && post_receipt.threads <= host_cores);
+        assert_eq!(
+            post_panic,
+            full_items.iter().map(|&v| v + 1).collect::<Vec<_>>()
+        );
+
+        // 4. Explicit user-selected workers=1 runs without blocking while
+        //    accounting for its worker so a concurrent default Performance
+        //    batch does not oversubscribe host_cores.
+        let ov_in_flight = Arc::new(AtomicUsize::new(0));
+        let ov_peak = Arc::new(AtomicUsize::new(0));
+        let ov_ready = Arc::new(Barrier::new(2));
+        std::thread::scope(|scope| {
+            let f1 = Arc::clone(&ov_in_flight);
+            let p1 = Arc::clone(&ov_peak);
+            let r1 = Arc::clone(&ov_ready);
+            let topo_ov = std_topo.clone();
+            let t_explicit = scope.spawn(move || {
+                let first = AtomicBool::new(false);
+                let (out, receipt) = parallel_map_scheduled(
+                    &topo_ov,
+                    "explicit_one_override",
+                    1,
+                    &[0usize, 1, 2],
+                    |&v| {
+                        let active = f1.fetch_add(1, Ordering::SeqCst) + 1;
+                        p1.fetch_max(active, Ordering::SeqCst);
+                        if !first.swap(true, Ordering::SeqCst) {
+                            r1.wait();
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(12));
+                        f1.fetch_sub(1, Ordering::SeqCst);
+                        v + 100
+                    },
+                );
+                assert_eq!(receipt.threads, 1);
+                assert_eq!(out, vec![100, 101, 102]);
+            });
+
+            let f2 = Arc::clone(&ov_in_flight);
+            let p2 = Arc::clone(&ov_peak);
+            let r2 = Arc::clone(&ov_ready);
+            let topo_def = perf_topo.clone();
+            let items_def = full_items.clone();
+            let t_default = scope.spawn(move || {
+                r2.wait();
+                let (out, _receipt) = parallel_map_scheduled(
+                    &topo_def,
+                    "default_perf_with_explicit_one",
+                    0,
+                    &items_def,
+                    |&v| {
+                        let active = f2.fetch_add(1, Ordering::SeqCst) + 1;
+                        p2.fetch_max(active, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                        f2.fetch_sub(1, Ordering::SeqCst);
+                        v + 200
+                    },
+                );
+                assert_eq!(out, items_def.iter().map(|&v| v + 200).collect::<Vec<_>>());
+            });
+
+            t_explicit.join().expect("explicit workers=1 completes");
+            t_default.join().expect("default peer completes");
+        });
+        assert_eq!(ov_in_flight.load(Ordering::SeqCst), 0);
+        let peak_ov = ov_peak.load(Ordering::SeqCst);
+        assert!(
+            peak_ov <= host_cores,
+            "default batch oversubscribed on top of explicit workers=1: peak={peak_ov}, host_cores={host_cores}"
+        );
+
+        // 5. Uncapped YOLO single-item batch bypasses the non-YOLO coordinator:
+        //    it runs concurrently and releases the barrier held by a full-core
+        //    Performance batch without deadlocking.
+        let yolo_sync = Arc::new(Barrier::new(2));
+        let full_started = Arc::new(Barrier::new(2));
+        std::thread::scope(|scope| {
+            let sync1 = Arc::clone(&yolo_sync);
+            let started1 = Arc::clone(&full_started);
+            let topo_perf = perf_topo.clone();
+            let items_perf: Vec<usize> = (0..host_cores.max(2)).collect();
+            let first = Arc::new(AtomicBool::new(false));
+            let t_perf = scope.spawn(move || {
+                let (out, _receipt) = parallel_map_scheduled(
+                    &topo_perf,
+                    "full_core_holding_budget",
+                    0,
+                    &items_perf,
+                    |&v| {
+                        if !first.swap(true, Ordering::SeqCst) {
+                            started1.wait();
+                            sync1.wait();
+                        }
+                        v + 1
+                    },
+                );
+                assert_eq!(out, items_perf.iter().map(|&v| v + 1).collect::<Vec<_>>());
+            });
+
+            let sync2 = Arc::clone(&yolo_sync);
+            let started2 = Arc::clone(&full_started);
+            let topo_y = yolo_topo.clone();
+            let t_yolo = scope.spawn(move || {
+                started2.wait();
+                let (out, receipt) = parallel_map_scheduled(
+                    &topo_y,
+                    "uncapped_yolo_single_item",
+                    0,
+                    &[99usize],
+                    |&v| {
+                        sync2.wait();
+                        v * 2
+                    },
+                );
+                assert_eq!(receipt.threads, 1);
+                assert_eq!(out, vec![198]);
+            });
+
+            t_perf.join().expect("full-core perf batch completes");
+            t_yolo.join().expect("YOLO single-item batch bypasses coordinator");
+        });
     }
 }
