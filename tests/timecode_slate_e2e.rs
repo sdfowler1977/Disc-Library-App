@@ -1433,6 +1433,186 @@ fn ten_bit_hevc_mp4_burn_preserves_exact_ten_bit_precision_in_mov() {
     );
 }
 
+#[test]
+fn real_90khz_2997_mp4_with_aac_audio_preserves_drop_frame_sync_and_clock_override() {
+    use disc_library::media_pipeline::{
+        aac::AacEncoder,
+        compute::ComputeTopology,
+        h264::{H264EncoderConfig, RateControlMode, RealH264Encoder},
+        mp4::{self, AudioTrackSpec, Mp4Writer},
+        types::{MediaTags, MemoryPolicy},
+    };
+
+    let dir = scratch("timecode-slate-90khz-audio");
+    let src_mp4 = dir.join("ntsc_90khz_audio.mp4");
+    let w = 160u32;
+    let h = 96u32;
+    let total_video_frames = 6u64;
+
+    // Build a real 90kHz-timescale 29.97fps (90000/3003) H.264 + AAC-LC MP4
+    // using the product's own encoders.
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut cfg = H264EncoderConfig::new(w as usize, h as usize, 30, 1200);
+    cfg.rate_control = RateControlMode::Crf { crf: 18 };
+    cfg.full_range = false;
+    let mut h264_enc = RealH264Encoder::with_config(cfg);
+    let aac_enc = AacEncoder::new(48_000, 2, 128);
+
+    let mut writer = Mp4Writer::create(&src_mp4, w, h, 30, &MediaTags::default(), &[]).unwrap();
+    // 90000/3003 is mathematically identical to 30000/1001 (NTSC 29.97 drop-frame).
+    writer.set_picture_rate(90_000, 3_003).unwrap();
+    writer.set_video_config(h264_enc.avcc_record());
+    let a_idx = writer.add_audio(AudioTrackSpec::aac(
+        "Main",
+        *b"eng",
+        48_000,
+        2,
+        aac_enc.audio_specific_config(),
+    ));
+
+    let y = vec![64u8; (w * h) as usize];
+    let u = vec![128u8; ((w * h) / 4) as usize];
+    let v = vec![128u8; ((w * h) / 4) as usize];
+    for i in 0..total_video_frames {
+        let pts_us = i * 33_367;
+        let (sample, _) = h264_enc.encode_yuv420p(&topology, &y, &u, &v, pts_us, i == 0);
+        writer.write_video_sample(&sample.avcc_sample, sample.keyframe).unwrap();
+    }
+
+    // Generate ~200ms of real 440 Hz stereo PCM and encode as AAC-LC samples.
+    let mut pcm = Vec::with_capacity(9600 * 2);
+    for n in 0..9600usize {
+        let s = ((n as f64 * 440.0 * std::f64::consts::TAU / 48_000.0).sin() * 12_000.0) as i16;
+        pcm.push(s);
+        pcm.push(s);
+    }
+    let aac_frames = aac_enc.encode_pcm(&pcm, 0);
+    assert!(!aac_frames.is_empty(), "AAC encoder must produce real packets");
+    for frame in &aac_frames {
+        writer.write_audio_sample_with_duration(a_idx, &frame.data, 1024).unwrap();
+    }
+    writer.finish().unwrap();
+
+    // 1. Burn crossing the 00:00:59;29 -> 00:01:00;02 drop-frame boundary with 2 slate frames.
+    let burned_df = dir.join("burned_df_audio.mp4");
+    let report_json = dir.join("burned_df_report.json");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": burned_df.to_string_lossy(),
+            "report": report_json.to_string_lossy(),
+            "drop_frame": true,
+            "start_frame": 1798,
+            "slate_frames": 2,
+            "slate_title": "NTSC AUDIO",
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(receipt["frame_rate"], "30000/1001");
+    assert_eq!(receipt["drop_frame"], true);
+    assert_eq!(receipt["first_timecode"], "00:00:59;28");
+    // 8 frames starting at 1798: 1798 (59;28), 1799 (59;29), 1800 (01:00;02), ..., 1805 (01:00;07).
+    assert_eq!(receipt["last_timecode"], "00:01:00;07");
+    assert_eq!(receipt["audio_tracks"], 1);
+    assert!(report_json.is_file(), "JSON report must be written");
+    let report_val: Value = serde_json::from_str(&fs::read_to_string(&report_json).unwrap()).unwrap();
+    assert_eq!(report_val["last_timecode"], "00:01:00;07");
+
+    // Verify published MP4 carries intact AAC samples delayed by the 2-frame slate (~66ms).
+    let out_tracks = mp4::read_tracks(&burned_df).unwrap();
+    let out_video = out_tracks.iter().find(|t| t.is_video()).unwrap();
+    let out_audio = out_tracks.iter().find(|t| t.is_audio()).unwrap();
+    assert_eq!(out_video.sizes.len() as u64, total_video_frames + 2);
+    assert_eq!(out_audio.codec, "mp4a");
+    assert_eq!(out_audio.sizes.len(), aac_frames.len());
+    assert!(
+        out_audio.start_delay_ms >= 60 && out_audio.start_delay_ms <= 75,
+        "2-frame NTSC slate must delay audio by ~66ms, got {}ms",
+        out_audio.start_delay_ms
+    );
+
+    // 2. Overriding the SMPTE clock rate (frame_rate_source=false, 24/1) must
+    // count timecode at 24fps while keeping container playback rate at 30000/1001
+    // so the audio track stays synchronized.
+    let burned_override = dir.join("burned_clock_override.mp4");
+    let override_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": burned_override.to_string_lossy(),
+            "frame_rate_source": false,
+            "frame_rate_num": 24,
+            "frame_rate_den": 1,
+            "start_frame": 22,
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(override_receipt["frame_rate"], "24/1");
+    assert_eq!(override_receipt["first_timecode"], "00:00:00:22");
+    assert_eq!(override_receipt["last_timecode"], "00:00:01:03");
+    let override_tracks = mp4::read_tracks(&burned_override).unwrap();
+    let ov_video = override_tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!((ov_video.timescale, ov_video.sample_delta), (30_000, 1_001));
+}
+
+#[test]
+fn dotted_settings_and_saved_defaults_refuse_malformed_and_redirect_values() {
+    let dir = scratch("timecode-slate-dotted-validation");
+
+    // Malformed dotted settings must be refused at --settings-set time.
+    for bad in [
+        "timecode_slate.timecode_colour=not_hex",
+        "timecode_slate.guide_colour=#12345",
+        "timecode_slate.start_timecode=99:99:99:99",
+        "timecode_slate.timecode_height_pct=150.0",
+        "timecode_slate.action_safe_width_pct=120.0",
+    ] {
+        let out = process(dir.path()).args(["--settings-set", bad]).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "malformed dotted setting {bad} must be refused: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // Saved defaults must refuse request-only path/action fields.
+    for bad_json in [
+        r#"timecode_slate={"output":"/tmp/redirect.ppm"}"#,
+        r#"timecode_slate={"source":"/tmp/in.ppm"}"#,
+        r#"timecode_slate={"report":"/tmp/r.json"}"#,
+        r#"timecode_slate={"action":"burn"}"#,
+    ] {
+        let out = process(dir.path()).args(["--settings-set", bad_json]).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "request-only saved default {bad_json} must be refused"
+        );
+    }
+
+    // Valid high worker count is not blocked by an artificial cap.
+    let out_ppm = dir.join("uncapped_workers.ppm");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "slate",
+            "burn_in": true,
+            "output": out_ppm.to_string_lossy(),
+            "width": 160,
+            "height": 90,
+            "workers": 2048,
+        }),
+    );
+    assert!(out_ppm.is_file());
+    assert!(receipt["workers"].as_u64().unwrap() >= 1);
+}
+
 struct Serve {
     child: Child,
     port: u16,

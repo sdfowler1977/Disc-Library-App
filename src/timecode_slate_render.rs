@@ -663,22 +663,34 @@ pub fn draw_safe_area(
             let centre_x = area.left + area.width as i64 / 2;
             let centre_y = area.top + area.height as i64 / 2;
             let arm = (area.width.min(area.height) / 12).max(t);
+            let h_top = centre_y - t as i64 / 2;
+            let v_left = centre_x - t as i64 / 2;
+            let v_top = centre_y - arm as i64 / 2;
+            let v_bottom = v_top + arm as i64;
+            let h_bottom = h_top + t as i64;
+            // Draw the horizontal bar, then upper and lower vertical stems so
+            // the intersection never double-blends when coverage < 1.0.
             picture.rectangle(
                 centre_x - arm as i64 / 2,
-                centre_y - t as i64 / 2,
+                h_top,
                 arm,
                 t,
                 colour,
                 coverage,
             );
-            picture.rectangle(
-                centre_x - t as i64 / 2,
-                centre_y - arm as i64 / 2,
-                t,
-                arm,
-                colour,
-                coverage,
-            );
+            if h_top > v_top {
+                picture.rectangle(v_left, v_top, t, (h_top - v_top) as u32, colour, coverage);
+            }
+            if v_bottom > h_bottom {
+                picture.rectangle(
+                    v_left,
+                    h_bottom,
+                    t,
+                    (v_bottom - h_bottom) as u32,
+                    colour,
+                    coverage,
+                );
+            }
         }
     }
 }
@@ -987,5 +999,25 @@ mod tests {
         assert_eq!(area.top, 108);
         assert_eq!(area.width, 1728);
         assert_eq!(area.height, 864);
+    }
+
+    #[test]
+    fn semi_transparent_crosshair_does_not_double_blend_center_intersection() {
+        let mut picture = Picture::try_new(120, 120, 16, false).unwrap();
+        let area = SafeArea {
+            left: 10,
+            top: 10,
+            width: 100,
+            height: 100,
+        };
+        draw_safe_area(&mut picture, &area, GuideStyle::Crosshair, 2, green(), 0.5);
+        // Center intersection (60, 60) must have the exact same single-blend green
+        // channel as a non-overlapping horizontal arm pixel (57, 60) and vertical arm pixel (60, 57).
+        let center = pixel_at(&picture, 60, 60);
+        let horiz = pixel_at(&picture, 57, 60);
+        let vert = pixel_at(&picture, 60, 57);
+        assert_eq!(center, horiz, "crosshair center must not double-blend vs horizontal bar");
+        assert_eq!(center, vert, "crosshair center must not double-blend vs vertical stem");
+        assert!(center[1] > 30_000 && center[1] < 35_000, "expected ~50% blend, got {center:?}");
     }
 }

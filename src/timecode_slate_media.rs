@@ -73,7 +73,8 @@ pub fn source_frame_rate(path: &Path) -> R<FrameRate> {
     track_frame_rate(video)
 }
 
-/// The rate a video track runs at, taken from the clock of the track.
+/// The rate a video track runs at, taken from the clock of the track and
+/// reduced to lowest terms (e.g. `90000/3003` -> `30000/1001`, `1000/40` -> `25/1`).
 fn track_frame_rate(video: &Mp4Track) -> R<FrameRate> {
     let timescale = video.timescale.max(1);
     let delta = video
@@ -85,7 +86,7 @@ fn track_frame_rate(video: &Mp4Track) -> R<FrameRate> {
     if delta == 0 {
         return Err("The video track of the source has no frame length".into());
     }
-    FrameRate::new(timescale, delta)
+    Ok(FrameRate::new(timescale, delta)?.reduced())
 }
 
 /// Reads a still picture into a full 16-bit `Picture` without narrowing its
@@ -364,7 +365,12 @@ impl Drop for StagedFile {
 /// length of the slate, so the sound and the picture stay together. High-bit-
 /// depth sources preserve their precision end to end via 16-bit QuickTime PNG
 /// output in `.mov`, and finished exports are verified and published atomically.
-pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<BurnOutcome> {
+pub fn burn_video(
+    settings: &Settings,
+    source: &Path,
+    source_rate: &FrameRate,
+    rate: &FrameRate,
+) -> R<BurnOutcome> {
     let container = match extension(&settings.output).as_deref() {
         Some("mp4") => "mp4",
         Some("mov") => "mov",
@@ -447,21 +453,30 @@ pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<Bur
     // Validate audio tracks up front without decoding whole audio streams into RAM.
     let audio_tracks: Vec<&Mp4Track> = tracks.iter().filter(|track| track.is_audio()).collect();
     for track in &audio_tracks {
-        if track.codec != "mp4a" {
-            return Err(format!(
-                "The source sound is coded as {:?}, which the burn-in cannot carry; it carries AAC sound",
-                track.codec
-            ));
-        }
-        if track.aac_config().is_empty() {
-            return Err("The source AAC sound track is missing its AudioSpecificConfig".into());
+        match track.codec.as_str() {
+            "mp4a" => {
+                if track.aac_config().is_empty() {
+                    return Err(
+                        "The source AAC sound track is missing its AudioSpecificConfig".into(),
+                    );
+                }
+            }
+            "ac-3" => {}
+            "alac" => {
+                if track.alac_cookie.is_empty() {
+                    return Err("The source ALAC sound track is missing its magic cookie".into());
+                }
+            }
+            other => {
+                return Err(format!(
+                    "The source sound is coded as {other:?}, which the burn-in cannot carry; it carries AAC, AC-3 and ALAC sound"
+                ));
+            }
         }
     }
 
     let mut topology = media_pipeline::active_topology(false);
-    if settings.workers > 0 {
-        topology.default_workers = settings.workers;
-    }
+    topology.default_workers = settings.effective_workers();
 
     // Reserve bounded per-frame decode/encode working set (independent of total
     // frame count). In YOLO mode software caps are lifted while fallible
@@ -476,10 +491,22 @@ pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<Bur
         .ok_or("Video working-set byte count overflows")?;
     let _working_lease = reserve_memory(working_bytes, settings.yolo)?;
 
+    let initial_vui = match &decoder {
+        Source::Avc(avc) => (
+            avc.vui_primaries().map(u16::from),
+            avc.vui_transfer().map(u16::from),
+            avc.vui_matrix_coefficients().map(u16::from),
+            avc.vui_full_range(),
+        ),
+        _ => (None, None, None, None),
+    };
     let (base_primaries, base_transfer, base_matrix, base_full_range) =
-        resolve_colour(width, height, (None, None, None, None), video.color_description);
+        resolve_colour(width, height, initial_vui, video.color_description);
 
-    let rounded = rate.nominal();
+    // Keep container playback rate pinned to `source_rate` so audio tracks stay
+    // synchronized even when the caller overrides the SMPTE timecode clock rate.
+    let container_rate = source_rate;
+    let rounded = container_rate.nominal();
     let (staged, file) = mp4::open_unique_scratch_file(&settings.output, container)?;
     let guard = StagedFile(staged.clone());
     let mut writer = Mp4Writer::create_with_file(
@@ -491,7 +518,7 @@ pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<Bur
         &MediaTags::default(),
         &[],
     )?;
-    writer.set_picture_rate(rate.numerator, rate.denominator)?;
+    writer.set_picture_rate(container_rate.numerator, container_rate.denominator)?;
 
     let (mut encoder, expected_fourcc, codec_name) = if high_depth {
         writer.set_brand(Mp4Brand::QuickTime);
@@ -513,6 +540,7 @@ pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<Bur
         config.color_primaries = base_primaries.and_then(|v| u8::try_from(v).ok());
         config.transfer_characteristics = base_transfer.and_then(|v| u8::try_from(v).ok());
         config.matrix_coefficients = u8::try_from(base_matrix).ok();
+        config.full_range = base_full_range;
         let enc = RealH264Encoder::with_config(config);
         writer.set_video_config(enc.avcc_record());
         writer.set_color_info(
@@ -525,7 +553,7 @@ pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<Bur
     };
 
     // Declare every passthrough audio track before writing the first video sample.
-    let slate_ms = slate_milliseconds(settings, rate);
+    let slate_ms = slate_milliseconds(settings, container_rate);
     let mut out_audio_indices = Vec::new();
     for track in &audio_tracks {
         let name = if track.name.is_empty() {
@@ -533,22 +561,47 @@ pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<Bur
         } else {
             track.name.as_str()
         };
-        let asc = if track.audio_specific_config != [0, 0] {
-            track.audio_specific_config
-        } else {
-            let raw = track.aac_config();
-            if raw.len() < 2 {
-                return Err("The source AAC sound track has a truncated AudioSpecificConfig".into());
+        let spec = match track.codec.as_str() {
+            "mp4a" => {
+                let asc = if track.audio_specific_config != [0, 0] {
+                    track.audio_specific_config
+                } else {
+                    let raw = track.aac_config();
+                    if raw.len() < 2 {
+                        return Err(
+                            "The source AAC sound track has a truncated AudioSpecificConfig".into(),
+                        );
+                    }
+                    [raw[0], raw[1]]
+                };
+                AudioTrackSpec::aac(
+                    name,
+                    track.language,
+                    track.sample_rate.max(1),
+                    track.channels.max(1),
+                    asc,
+                )
             }
-            [raw[0], raw[1]]
+            "ac-3" => AudioTrackSpec::ac3(
+                name,
+                track.language,
+                track.sample_rate.max(1),
+                track.channels.max(1),
+            ),
+            "alac" => AudioTrackSpec::alac(
+                name,
+                track.language,
+                track.sample_rate.max(1),
+                track.channels.max(1),
+                track.alac_cookie.clone(),
+            ),
+            other => {
+                return Err(format!(
+                    "The source sound is coded as {other:?}, which the burn-in cannot carry"
+                ))
+            }
         };
-        let index = writer.add_audio(AudioTrackSpec::aac(
-            name,
-            track.language,
-            track.sample_rate.max(1),
-            track.channels.max(1),
-            asc,
-        ));
+        let index = writer.add_audio(spec);
         writer.set_audio_lead_ms(index, track.start_delay_ms.saturating_add(slate_ms));
         if track.media_start > 0 {
             writer.set_audio_media_start(index, track.media_start)?;
@@ -585,7 +638,7 @@ pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<Bur
                 base_full_range,
                 settings.yolo,
                 &mut durations,
-                rate,
+                container_rate,
                 written,
                 true,
             )?;
@@ -731,6 +784,7 @@ pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<Bur
                     transfer,
                     matrix,
                     full_range,
+                    topology.default_workers,
                     settings.yolo,
                 )?
             }
@@ -753,24 +807,31 @@ pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<Bur
             }
         };
 
+        if picture.width != width || picture.height != height {
+            return Err(format!(
+                "Decoded source frame {} has dimensions {}x{}, which differs from track geometry {}x{}",
+                display_index, picture.width, picture.height, width, height
+            ));
+        }
+
         let reading = super::timecode_at(
             first_frame + u64::from(settings.slate_frames) + display_index as u64,
             rate,
             settings.drop_frame,
         );
         super::apply_overlays(&mut picture, settings, &reading, rate);
-        let frame_matrix = picture.matrix.unwrap_or(base_matrix);
-        let frame_full = picture.full_range.unwrap_or(base_full_range);
+        // Encode AVC output frames using the output stream's declared matrix
+        // and range so coded YUV levels always match the H.264 VUI and colr box.
         write_video_frame(
             &mut writer,
             &mut encoder,
             &topology,
             &picture,
-            frame_matrix,
-            frame_full,
+            base_matrix,
+            base_full_range,
             settings.yolo,
             &mut durations,
-            rate,
+            container_rate,
             written,
             display_index == 0,
         )?;
@@ -779,14 +840,21 @@ pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<Bur
 
     writer.set_video_durations(&durations)?;
 
-    // Stream compressed AAC packets directly from source into output one sample
-    // at a time (O(1) memory, zero generational re-encode loss).
+    // Stream compressed audio packets directly from source into output one
+    // sample at a time (O(1) memory, zero generational re-encode loss).
     let mut audio_buf = Vec::new();
     for (track, &out_index) in audio_tracks.iter().zip(&out_audio_indices) {
-        let fallback_dur = track.sample_delta.max(1024);
+        let default_spf = match track.codec.as_str() {
+            "ac-3" => 1536,
+            "alac" => 4096,
+            _ => 1024,
+        };
+        let fallback_dur = track.sample_delta.max(default_spf);
         for sample_idx in 0..track.sizes.len() {
             mp4::read_sample_into(&mut input, track, sample_idx, &mut audio_buf)?;
-            mp4::clean_aac_sample(&mut audio_buf)?;
+            if track.codec == "mp4a" {
+                mp4::clean_aac_sample(&mut audio_buf)?;
+            }
             let duration = track
                 .sample_durations
                 .get(sample_idx)
@@ -799,7 +867,7 @@ pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<Bur
 
     writer.finish()?;
 
-    // Verify the finalized container before publishing.
+    // Verify the finalized container (video and audio tracks) before publishing.
     let out_tracks = mp4::read_tracks(&staged)?;
     let out_video = out_tracks
         .iter()
@@ -819,6 +887,28 @@ pub fn burn_video(settings: &Settings, source: &Path, rate: &FrameRate) -> R<Bur
             out_video.sizes.len(),
             written
         ));
+    }
+    let out_audio: Vec<&Mp4Track> = out_tracks.iter().filter(|t| t.is_audio()).collect();
+    if out_audio.len() != audio_tracks.len() {
+        return Err(format!(
+            "Finalized export audio track count mismatch (got {}, expected {})",
+            out_audio.len(),
+            audio_tracks.len()
+        ));
+    }
+    for (idx, (src_a, dst_a)) in audio_tracks.iter().zip(&out_audio).enumerate() {
+        if dst_a.codec != src_a.codec
+            || dst_a.sizes.len() != src_a.sizes.len()
+            || dst_a.sizes.contains(&0)
+        {
+            return Err(format!(
+                "Finalized export audio track {} failed integrity verification (codec={}, {} of {} samples)",
+                idx,
+                dst_a.codec,
+                dst_a.sizes.len(),
+                src_a.sizes.len()
+            ));
+        }
     }
 
     // Publish atomically without overwriting, then confirm the output file exists.
@@ -894,7 +984,8 @@ fn yuv420_to_picture<T: Copy + Into<u16>>(
 }
 
 /// Converts 10-bit 4:2:2 YUV (ProRes) directly into a 16-bit `Picture` without
-/// narrowing to 8-bit or subsampling vertically.
+/// narrowing to 8-bit or subsampling vertically, striped deterministically
+/// across CPU workers.
 #[allow(clippy::too_many_arguments)]
 fn yuv422_10_to_picture(
     y: &[u16],
@@ -907,6 +998,7 @@ fn yuv422_10_to_picture(
     transfer: Option<u16>,
     matrix: u16,
     full_range: bool,
+    workers: usize,
     yolo: bool,
 ) -> R<Picture> {
     let pixels = width
@@ -933,22 +1025,40 @@ fn yuv422_10_to_picture(
     let w = u32::try_from(width).map_err(|_| "ProRes width exceeds 32 bits")?;
     let h = u32::try_from(height).map_err(|_| "ProRes height exceeds 32 bits")?;
     let mut picture = Picture::try_new(w, h, output_depth, yolo)?;
-    let encode = |v: f64| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
-    for row in 0..height {
-        for col in 0..width {
-            let yi = row * width + col;
-            let ci = row * chroma_w + (col / 2);
-            let yn = (f64::from(y[yi]) - y_min) / y_span;
-            let u = (f64::from(cb[ci]) - c_mid) / c_span;
-            let v = (f64::from(cr[ci]) - c_mid) / c_span;
-            let r = yn + 2.0 * (1.0 - kr) * v;
-            let b = yn + 2.0 * (1.0 - kb) * u;
-            let g = yn - 2.0 * kb * (1.0 - kb) / kg * u - 2.0 * kr * (1.0 - kr) / kg * v;
-            let off = yi * 3;
-            picture.rgb[off] = encode(r);
-            picture.rgb[off + 1] = encode(g);
-            picture.rgb[off + 2] = encode(b);
+    let convert_rows = |start_row: usize, rgb_band: &mut [u16]| {
+        let encode = |v: f64| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        let row_stride = width * 3;
+        for (local_row, dst_row) in rgb_band.chunks_exact_mut(row_stride).enumerate() {
+            let row = start_row + local_row;
+            let y_row = &y[row * width..(row + 1) * width];
+            let cb_row = &cb[row * chroma_w..(row + 1) * chroma_w];
+            let cr_row = &cr[row * chroma_w..(row + 1) * chroma_w];
+            for col in 0..width {
+                let ci = col / 2;
+                let yn = (f64::from(y_row[col]) - y_min) / y_span;
+                let u = (f64::from(cb_row[ci]) - c_mid) / c_span;
+                let v = (f64::from(cr_row[ci]) - c_mid) / c_span;
+                let r = yn + 2.0 * (1.0 - kr) * v;
+                let b = yn + 2.0 * (1.0 - kb) * u;
+                let g = yn - 2.0 * kb * (1.0 - kb) / kg * u - 2.0 * kr * (1.0 - kr) / kg * v;
+                let off = col * 3;
+                dst_row[off] = encode(r);
+                dst_row[off + 1] = encode(g);
+                dst_row[off + 2] = encode(b);
+            }
         }
+    };
+
+    let threads = workers.max(1).min(height.max(1));
+    if height >= 32 && threads > 1 {
+        let rows = height.div_ceil(threads).max(8);
+        std::thread::scope(|scope| {
+            for (i, rgb_band) in picture.rgb.chunks_mut(rows * width * 3).enumerate() {
+                scope.spawn(move || convert_rows(i * rows, rgb_band));
+            }
+        });
+    } else {
+        convert_rows(0, &mut picture.rgb);
     }
     picture.primaries = primaries;
     picture.transfer = transfer;
@@ -1049,10 +1159,10 @@ fn rgb16_to_yuv420p_8bit(
 
 /// The length of the slate in milliseconds.
 fn slate_milliseconds(settings: &Settings, rate: &FrameRate) -> u64 {
-    let frames = u64::from(settings.slate_frames);
-    let numerator = u64::from(rate.numerator);
-    let denominator = u64::from(rate.denominator);
-    frames * denominator * 1000 / numerator.max(1)
+    let frames = u128::from(settings.slate_frames);
+    let numerator = u128::from(rate.numerator).max(1);
+    let denominator = u128::from(rate.denominator);
+    ((frames * denominator * 1000) / numerator).min(u128::from(u64::MAX)) as u64
 }
 
 /// Encodes one picture and writes it into the export.
@@ -1080,9 +1190,10 @@ fn write_video_frame(
                 full_range,
                 topology.default_workers,
             )?;
-            let numerator = u64::from(rate.numerator.max(1));
-            let denominator = u64::from(rate.denominator.max(1));
-            let pts_us = index * 1_000_000 * denominator / numerator;
+            let numerator = u128::from(rate.numerator.max(1));
+            let denominator = u128::from(rate.denominator.max(1));
+            let pts_us = ((u128::from(index) * 1_000_000 * denominator) / numerator)
+                .min(u128::from(u64::MAX)) as u64;
             let (sample, _) = enc.encode_yuv420p(topology, &y, &u, &v, pts_us, keyframe);
             writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
         }

@@ -25,9 +25,6 @@ pub type R<T> = Result<T, String>;
 /// The actions the operation runs.
 pub const ACTIONS: &[&str] = &["burn", "slate", "guides"];
 
-/// The most workers a job may ask for outside the uncapped mode.
-pub const MAX_WORKERS: usize = 1024;
-
 /// The positions the timecode may be drawn at.
 pub use disc_library::settings_registry::TIMECODE_SLATE_POSITIONS as POSITIONS;
 
@@ -112,6 +109,9 @@ const GUIDE_FIELDS: &[&str] = &[
     "yolo",
 ];
 
+/// Fields that belong to an individual job and are never persisted as saved defaults.
+const REQUEST_ONLY_DEFAULT_FIELDS: &[&str] = &["action", "source", "output", "report"];
+
 /// The fields a request may carry for the named action.
 pub fn allowed_fields_for_action(action: &str) -> R<Vec<&'static str>> {
     let mut fields = match action {
@@ -157,13 +157,27 @@ impl FrameRate {
         if denominator == 0 {
             return Err("A frame rate needs a denominator above zero".into());
         }
-        if numerator > 1_000_000 || denominator > 1_000_000 {
-            return Err("A frame rate above a million is refused".into());
-        }
         Ok(FrameRate {
             numerator,
             denominator,
         })
+    }
+
+    /// Reduces the fraction to lowest terms (for example `90000/3003` -> `30000/1001`,
+    /// `1000/40` -> `25/1`).
+    pub fn reduced(&self) -> FrameRate {
+        let mut a = self.numerator;
+        let mut b = self.denominator;
+        while b != 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+        let g = a.max(1);
+        FrameRate {
+            numerator: self.numerator / g,
+            denominator: self.denominator / g,
+        }
     }
 
     /// The whole number of frames the clock counts in a second.
@@ -173,17 +187,24 @@ impl FrameRate {
     pub fn nominal(&self) -> u32 {
         let nominal = ((self.numerator as f64) / (self.denominator as f64))
             .round()
-            .max(1.0) as u32;
-        nominal.clamp(1, 1_000_000)
+            .max(1.0);
+        if nominal >= f64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            (nominal as u32).max(1)
+        }
     }
 
     /// Whether this rate counts by the drop-frame rule.
     ///
     /// Only the two rates that are a little short of a whole number of frames
-    /// a second drop their frame numbers.
+    /// a second (30000/1001 and 60000/1001, including unreduced equivalents
+    /// such as 90000/3003 or 60000/2002) drop their frame numbers.
     pub fn is_drop_frame(&self) -> bool {
-        (self.numerator == 30000 && self.denominator == 1001)
-            || (self.numerator == 60000 && self.denominator == 1001)
+        let num = u64::from(self.numerator);
+        let den = u64::from(self.denominator);
+        num.checked_mul(1001) == den.checked_mul(30_000)
+            || num.checked_mul(1001) == den.checked_mul(60_000)
     }
 
     /// The frames a second this rate really runs at.
@@ -514,10 +535,25 @@ impl Settings {
         let source = path_of(input, "source")?;
         let output = required_write_path(input, "output")?;
         let report = write_path_of(input, "report")?;
-        let rate = FrameRate::new(
-            int_of(input, "frame_rate_num")?.unwrap_or(25) as u32,
-            int_of(input, "frame_rate_den")?.unwrap_or(1) as u32,
-        )?;
+        let frame_rate_num = match int_of(input, "frame_rate_num")? {
+            Some(v) => u32::try_from(v).map_err(|_| {
+                format!(
+                    "The frame rate numerator of {v} is outside the range 1 to {}",
+                    u32::MAX
+                )
+            })?,
+            None => 25,
+        };
+        let frame_rate_den = match int_of(input, "frame_rate_den")? {
+            Some(v) => u32::try_from(v).map_err(|_| {
+                format!(
+                    "The frame rate denominator of {v} is outside the range 1 to {}",
+                    u32::MAX
+                )
+            })?,
+            None => 1,
+        };
+        let rate = FrameRate::new(frame_rate_num, frame_rate_den)?;
         let (start_timecode, start_timecode_uses_semicolon) =
             match text_of(input, "start_timecode")? {
                 Some(text) if text.trim().is_empty() => (None, false),
@@ -544,18 +580,55 @@ impl Settings {
                 .unwrap_or("black"),
         )?;
         let output_depth = output_depth_of(input)?;
+        let width = match int_of(input, "width")? {
+            Some(v) => u32::try_from(v).map_err(|_| {
+                format!(
+                    "The width of {v} is outside the valid range 16 to {}",
+                    u32::MAX
+                )
+            })?,
+            None => 1920,
+        };
+        let height = match int_of(input, "height")? {
+            Some(v) => u32::try_from(v).map_err(|_| {
+                format!(
+                    "The height of {v} is outside the valid range 16 to {}",
+                    u32::MAX
+                )
+            })?,
+            None => 1080,
+        };
+        let slate_frames = match int_of(input, "slate_frames")? {
+            Some(v) => u32::try_from(v).map_err(|_| {
+                format!(
+                    "The slate frame count of {v} is outside the valid range 0 to {}",
+                    u32::MAX
+                )
+            })?,
+            None => 0,
+        };
+        let start_frame = match int_of(input, "start_frame")? {
+            Some(v) => u64::try_from(v)
+                .map_err(|_| format!("The start frame of {v} is negative"))?,
+            None => 0,
+        };
+        let workers = match int_of(input, "workers")? {
+            Some(v) => usize::try_from(v)
+                .map_err(|_| format!("The worker count of {v} is negative"))?,
+            None => 0,
+        };
         Ok(Settings {
             source,
             output,
             report,
             burn_in: bool_of(input, "burn_in")?.unwrap_or(false),
-            width: int_of(input, "width")?.unwrap_or(1920) as u32,
-            height: int_of(input, "height")?.unwrap_or(1080) as u32,
+            width,
+            height,
             output_depth,
             rate,
             follow_source_rate: bool_of(input, "frame_rate_source")?.unwrap_or(true),
             drop_frame: bool_of(input, "drop_frame")?.unwrap_or(false),
-            start_frame: int_of(input, "start_frame")?.unwrap_or(0) as u64,
+            start_frame,
             start_timecode,
             start_timecode_uses_semicolon,
             timecode_position: text_of(input, "timecode_position")?
@@ -568,7 +641,7 @@ impl Settings {
                     .as_deref()
                     .unwrap_or("#FFFFFF"),
             )?,
-            slate_frames: int_of(input, "slate_frames")?.unwrap_or(0) as u32,
+            slate_frames,
             slate: render::SlateCard {
                 title: text_of(input, "slate_title")?.unwrap_or_default(),
                 subtitle: text_of(input, "slate_subtitle")?.unwrap_or_default(),
@@ -593,9 +666,24 @@ impl Settings {
                     .as_deref()
                     .unwrap_or("#00FF00"),
             )?,
-            workers: int_of(input, "workers")?.unwrap_or(0) as usize,
+            workers,
             yolo: bool_of(input, "yolo")?.unwrap_or(false),
         })
+    }
+
+    /// Resolves the effective worker count: multicore host CPU baseline by
+    /// default (`workers == 0`), bounded against oversubscription outside YOLO
+    /// mode, and uncapped when YOLO mode is active.
+    pub fn effective_workers(&self) -> usize {
+        let host = crate::memory_budget::host_cpu_cores().max(1);
+        let uncapped = self.yolo || crate::memory_budget::shared_config().mode.is_yolo();
+        if self.workers == 0 {
+            host
+        } else if uncapped {
+            self.workers
+        } else {
+            self.workers.min(host)
+        }
     }
 
     /// The clock the job counts by.
@@ -698,29 +786,35 @@ pub fn validate_request(input: &Value) -> R<String> {
 ///
 /// The gate that turns the burn-in on belongs to each job, so a saved
 /// default may not carry it: a default that turned the burn-in on for every
-/// job would make the feature on by default.
+/// job would make the feature on by default. Request-specific paths and
+/// actions (`action`, `source`, `output`, `report`) are likewise refused so
+/// persisted settings can never redirect a job to another file.
 pub fn validate_defaults(input: &Value) -> R<()> {
     let map = match input.as_object() {
         Some(map) => map,
         None => return Err("The saved defaults must be an object".into()),
     };
-    refuse_unknown_keys(
-        map,
-        &allowed_fields_for_action("burn")?,
-        "The saved defaults",
-        "the operation",
-    )?;
     if map.contains_key("burn_in") {
         return Err("The burn-in is asked for by each job and not by a saved default. Remove \"burn_in\" from the saved defaults of the operation.".into());
     }
+    for field in REQUEST_ONLY_DEFAULT_FIELDS {
+        if map.contains_key(*field) {
+            return Err(format!(
+                "Provide {field} with the operation, not as a saved default"
+            ));
+        }
+    }
+    let allowed: Vec<&'static str> = allowed_fields_for_action("burn")?
+        .into_iter()
+        .filter(|field| *field != "burn_in" && !REQUEST_ONLY_DEFAULT_FIELDS.contains(field))
+        .collect();
+    refuse_unknown_keys(map, &allowed, "The saved defaults", "the operation")?;
     validate_values(input)?;
     Ok(())
 }
 
 /// Checks the values a request carries, field by field.
 fn validate_values(input: &Value) -> R<()> {
-    let request_yolo = bool_of(input, "yolo")?.unwrap_or(false)
-        || crate::memory_budget::shared_config().mode.is_yolo();
     if let Some(position) = text_of(input, "timecode_position")? {
         if !POSITIONS.contains(&position.as_str()) {
             return Err(format!(
@@ -773,23 +867,20 @@ fn validate_values(input: &Value) -> R<()> {
         if value < 0 {
             return Err(format!("The worker count of {value} is negative"));
         }
-        if value as usize > MAX_WORKERS && !request_yolo {
-            return Err(format!(
-                "workers carries {value}, which exceeds the maximum of {MAX_WORKERS} workers"
-            ));
-        }
     }
     if let Some(value) = int_of(input, "frame_rate_num")? {
-        if !(1..=1_000_000).contains(&value) {
+        if value < 1 || value > i64::from(u32::MAX) {
             return Err(format!(
-                "The frame rate numerator of {value} is outside the range 1 to 1000000"
+                "The frame rate numerator of {value} is outside the range 1 to {}",
+                u32::MAX
             ));
         }
     }
     if let Some(value) = int_of(input, "frame_rate_den")? {
-        if !(1..=1_000_000).contains(&value) {
+        if value < 1 || value > i64::from(u32::MAX) {
             return Err(format!(
-                "The frame rate denominator of {value} is outside the range 1 to 1000000"
+                "The frame rate denominator of {value} is outside the range 1 to {}",
+                u32::MAX
             ));
         }
     }
@@ -1287,12 +1378,12 @@ fn burn(settings: &Settings) -> R<Value> {
             "timecode": reading.format_for(&rate, settings.drop_frame),
             "timecode_position": settings.timecode_position,
             "safe_areas": settings.safe_areas,
-            "workers": settings.workers,
+            "workers": settings.effective_workers(),
         }));
     }
     let source_rate = media::source_frame_rate(source)?;
     let rate = settings.clock(Some(source_rate));
-    let outcome = media::burn_video(settings, source, &rate)?;
+    let outcome = media::burn_video(settings, source, &source_rate, &rate)?;
     Ok(json!({
         "action": "burn",
         "source": source.to_string_lossy(),
@@ -1312,7 +1403,7 @@ fn burn(settings: &Settings) -> R<Value> {
         "audio_tracks": outcome.audio_tracks,
         "timecode_position": settings.timecode_position,
         "safe_areas": settings.safe_areas,
-        "workers": settings.workers,
+        "workers": settings.effective_workers(),
     }))
 }
 
@@ -1339,7 +1430,7 @@ fn slate(settings: &Settings) -> R<Value> {
         "timecode": reading.format_for(&rate, settings.drop_frame),
         "timecode_position": settings.timecode_position,
         "safe_areas": settings.safe_areas,
-        "workers": settings.workers,
+        "workers": settings.effective_workers(),
     }))
 }
 
@@ -1486,5 +1577,46 @@ mod tests {
         });
         let error = validate_request(&request).unwrap_err();
         assert!(error.contains("slate_frames"), "{error}");
+    }
+
+    #[test]
+    fn unreduced_drop_frame_and_high_timescale_rates_are_supported() {
+        let rate90k = FrameRate::new(90_000, 3_003).unwrap();
+        assert!(rate90k.is_drop_frame(), "90000/3003 must recognize 29.97 drop-frame");
+        assert_eq!(rate90k.reduced(), FrameRate::new(30_000, 1_001).unwrap());
+        assert_eq!(timecode_at(1800, &rate90k, true).format_for(&rate90k, true), "00:01:00;02");
+
+        let rate60_unreduced = FrameRate::new(120_000, 2_002).unwrap();
+        assert!(rate60_unreduced.is_drop_frame(), "120000/2002 must recognize 59.94 drop-frame");
+        assert_eq!(rate60_unreduced.reduced(), FrameRate::new(60_000, 1_001).unwrap());
+
+        // High timescale above 1,000,000 must not hit an artificial ceiling.
+        let rate10m = FrameRate::new(10_000_000, 400_000).unwrap();
+        assert_eq!(rate10m.reduced(), FrameRate::new(25, 1).unwrap());
+    }
+
+    #[test]
+    fn saved_defaults_refuse_burn_in_and_request_only_paths() {
+        for forbidden in ["burn_in", "action", "source", "output", "report"] {
+            let mut obj = Map::new();
+            if forbidden == "burn_in" {
+                obj.insert(forbidden.into(), json!(true));
+            } else {
+                obj.insert(forbidden.into(), json!("/tmp/x.ppm"));
+            }
+            let err = validate_defaults(&Value::Object(obj)).unwrap_err();
+            assert!(
+                err.contains(forbidden),
+                "saved defaults must refuse {forbidden}: {err}"
+            );
+        }
+        // Valid overlay defaults pass, including large uncapped worker counts.
+        assert!(validate_defaults(&json!({
+            "timecode_position": "top_right",
+            "workers": 2048,
+            "frame_rate_num": 10_000_000,
+            "frame_rate_den": 400_000
+        }))
+        .is_ok());
     }
 }

@@ -5099,7 +5099,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             ValueType::Int,
             Unit::FramesPerSecond,
             SettingValue::Int(25),
-            Rule::Positive,
+            Rule::PositiveU32,
         ),
         (
             "timecode_slate.frame_rate_den",
@@ -5107,7 +5107,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             ValueType::Int,
             Unit::FramesPerSecond,
             SettingValue::Int(1),
-            Rule::Positive,
+            Rule::PositiveU32,
         ),
         (
             "timecode_slate.frame_rate_source",
