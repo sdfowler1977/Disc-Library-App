@@ -581,6 +581,7 @@ fn read_mp4_items(tags: &mut TrackTags, ilst: &[u8]) {
         if matches!(
             &fourcc,
             b"\xa9nam" | b"\xa9ART" | b"aART" | b"\xa9alb" | b"\xa9day" | b"\xa9gen" | b"\xa9cmt"
+                | b"\xa9lyr"
         ) {
             if ver_flags != 1 {
                 continue;
@@ -596,8 +597,22 @@ fn read_mp4_items(tags: &mut TrackTags, ilst: &[u8]) {
                 x if x == b"\xa9alb" => tags.album = Some(text),
                 x if x == b"\xa9day" => tags.year = super::tags::extract_year(&text),
                 x if x == b"\xa9gen" => tags.genre = Some(text),
+                x if x == b"\xa9lyr" => tags.lyrics = Some(text),
                 _ => tags.comment = Some(text),
             }
+        } else if fourcc == *b"covr" {
+            if payload.is_empty() || tags.cover.is_some() {
+                continue;
+            }
+            let mime = if ver_flags == 14 {
+                "image/png"
+            } else {
+                "image/jpeg"
+            };
+            tags.cover = Some(super::tags::CoverImage {
+                mime: mime.to_owned(),
+                data: payload.to_vec(),
+            });
         } else if fourcc == *b"trkn" || fourcc == *b"disk" {
             if payload.len() < 4 {
                 continue;
@@ -771,6 +786,22 @@ fn ilst_number(fourcc: &[u8; 4], number: u16, total: u16) -> Vec<u8> {
     box_wrap(fourcc, &full_box(b"data", 0, 0, &data_body))
 }
 
+/// One picture item: the cover art a player shows beside the track.
+///
+/// The data box names the kind of the picture in its flags, so a player
+/// knows whether the bytes are a JPEG or a PNG.
+fn ilst_picture(fourcc: &[u8; 4], mime: &str, picture: &[u8]) -> Vec<u8> {
+    let mut data_body = Vec::with_capacity(4 + picture.len());
+    data_body.extend_from_slice(&0u32.to_be_bytes());
+    data_body.extend_from_slice(picture);
+    let flags = if mime.eq_ignore_ascii_case("image/png") {
+        14
+    } else {
+        13
+    };
+    box_wrap(fourcc, &full_box(b"data", 0, flags, &data_body))
+}
+
 /// The playback tags as the MP4 item list, or `None` when no tag is set.
 fn build_udta(tags: &TrackTags) -> Option<Vec<u8>> {
     if tags.is_empty() {
@@ -797,6 +828,12 @@ fn build_udta(tags: &TrackTags) -> Option<Vec<u8>> {
     }
     push_text(&mut items, b"\xa9gen", tags.genre.as_deref());
     push_text(&mut items, b"\xa9cmt", tags.comment.as_deref());
+    push_text(&mut items, b"\xa9lyr", tags.lyrics.as_deref());
+    if let Some(cover) = &tags.cover {
+        if !cover.data.is_empty() {
+            items.push(ilst_picture(b"covr", &cover.mime, &cover.data));
+        }
+    }
     if items.is_empty() {
         return None;
     }
@@ -965,6 +1002,8 @@ fn is_managed_ilst_atom(fourcc: &[u8; 4]) -> bool {
             | b"\xa9day"
             | b"\xa9gen"
             | b"\xa9cmt"
+            | b"\xa9lyr"
+            | b"covr"
     )
 }
 
@@ -991,6 +1030,12 @@ fn build_managed_ilst_items(tags: &TrackTags) -> Vec<Vec<u8>> {
     }
     push_text(&mut items, b"\xa9gen", tags.genre.as_deref());
     push_text(&mut items, b"\xa9cmt", tags.comment.as_deref());
+    push_text(&mut items, b"\xa9lyr", tags.lyrics.as_deref());
+    if let Some(cover) = &tags.cover {
+        if !cover.data.is_empty() {
+            items.push(ilst_picture(b"covr", &cover.mime, &cover.data));
+        }
+    }
     items
 }
 
