@@ -1588,9 +1588,9 @@ fn format_bmp_sequence_lines(response: &OperationValue) -> Vec<String> {
             push_wrapped(
                 &mut lines,
                 format!(
-                    "Names {prefix}{:0width$}.bmp  ·  first number {}  ·  {digits} digits",
+                    "Names {prefix}{:01$}.bmp  ·  first number {}  ·  {digits} digits",
                     response["start_number"].as_u64().unwrap_or(0),
-                    width = digits as usize
+                    digits as usize
                 ),
             );
         }
