@@ -2530,23 +2530,85 @@ fn canonical_source_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn normalized_source_key(path: &Path) -> String {
-    let canon = canonical_source_path(path).to_string_lossy().into_owned();
+/// Windows-compatible Unicode case-folded key matching NTFS `$UpCase` /
+/// `CompareStringOrdinal(..., TRUE)` semantics across all Unicode scripts
+/// (Latin accented characters, Cyrillic, Greek, etc., not only ASCII).
+fn windows_case_fold_key(s: &str) -> String {
+    s.chars().flat_map(char::to_uppercase).collect()
+}
+
+/// Return `true` when `a` and `b` collide under Windows Unicode
+/// case-insensitive filename rules (checking both full Unicode uppercase
+/// and lowercase folding so pairs like `Café`/`CAFÉ`, `Übung`/`übung`,
+/// `Москва`/`москва`, `Κόσμος`/`κόσμος`, and `Straße`/`STRASSE` are
+/// always detected as colliding).
+fn windows_case_eq(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if windows_case_fold_key(a) == windows_case_fold_key(b) {
+        return true;
+    }
+    let a_lo: String = a.chars().flat_map(char::to_lowercase).collect();
+    let b_lo: String = b.chars().flat_map(char::to_lowercase).collect();
+    a_lo == b_lo
+}
+
+fn normalize_resolved_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().into_owned();
     #[cfg(windows)]
     {
-        canon
-            .trim_start_matches(r"\\?\")
-            .replace('/', "\\")
-            .to_lowercase()
+        windows_case_fold_key(&raw.trim_start_matches(r"\\?\").replace('/', "\\"))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        canon
+        windows_case_fold_key(&raw)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        raw
     }
 }
 
+fn normalized_source_key(path: &Path) -> String {
+    normalize_resolved_path_key(&canonical_source_path(path))
+}
+
+/// Return `true` when `a` and `b` refer to the same file on disk, accounting
+/// for exact path equality, relative paths (`./`, `../`), symbolic links (on
+/// the file itself or any parent directory), hard links, and platform case
+/// folding rules.
+fn paths_refer_to_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if disc_os_ffi::optical_burn::same_file_identity(a, b) {
+        return true;
+    }
+    let resolve = |p: &Path| -> Option<PathBuf> {
+        if let Ok(canon) = fs::canonicalize(p) {
+            return Some(canon);
+        }
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir().ok()?.join(p)
+        };
+        let name = abs.file_name()?.to_os_string();
+        let parent = abs.parent()?;
+        let canon_parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+        Some(canon_parent.join(name))
+    };
+    if let (Some(ra), Some(rb)) = (resolve(a), resolve(b)) {
+        if normalize_resolved_path_key(&ra) == normalize_resolved_path_key(&rb) {
+            return true;
+        }
+    }
+    false
+}
+
 fn same_source_path(a: &Path, b: &Path) -> bool {
-    normalized_source_key(a) == normalized_source_key(b)
+    paths_refer_to_same_file(a, b) || normalized_source_key(a) == normalized_source_key(b)
 }
 
 /// Convert a full human-readable label into a collision-free single filesystem
@@ -2580,27 +2642,25 @@ fn safe_path_component(name: &str, reserve_suffix_bytes: usize) -> String {
     }
 }
 
-fn label_collides(a: &str, b: &str) -> bool {
+fn label_collides_for_case_mode(a: &str, b: &str, case_insensitive: bool) -> bool {
     let a_key = safe_path_component(a, 5);
     let b_key = safe_path_component(b, 5);
-    #[cfg(windows)]
-    {
-        a.eq_ignore_ascii_case(b) || a_key.eq_ignore_ascii_case(&b_key)
-    }
-    #[cfg(not(windows))]
-    {
+    if case_insensitive {
+        windows_case_eq(a, b) || windows_case_eq(&a_key, &b_key)
+    } else {
         a == b || a_key == b_key
     }
 }
 
-fn disambiguate_against_owners(
+fn disambiguate_against_owners_with_case_mode(
     base_label: &str,
     source_path: &Path,
     owners: &BTreeMap<String, PathBuf>,
+    case_insensitive: bool,
 ) -> String {
     let conflict = |candidate: &str| -> bool {
         owners.iter().any(|(existing_label, existing_src)| {
-            label_collides(existing_label, candidate)
+            label_collides_for_case_mode(existing_label, candidate, case_insensitive)
                 && !same_source_path(existing_src, source_path)
         })
     };
@@ -2625,6 +2685,19 @@ fn disambiguate_against_owners(
         }
     }
     candidate16
+}
+
+fn disambiguate_against_owners(
+    base_label: &str,
+    source_path: &Path,
+    owners: &BTreeMap<String, PathBuf>,
+) -> String {
+    disambiguate_against_owners_with_case_mode(
+        base_label,
+        source_path,
+        owners,
+        cfg!(any(windows, target_os = "macos")),
+    )
 }
 
 fn collect_store_source_owners() -> BTreeMap<String, PathBuf> {
@@ -4048,8 +4121,78 @@ fn verify_output_artifact(
     })
 }
 
-fn sample_rgb_luma_bilinear(
-    rgb: &[u8],
+const QUALITY_SAMPLE_FRAMES: usize = 6;
+const QUALITY_AUDIO_SAMPLES: usize = 48_000;
+
+/// Compact single-plane luma frame normalized to `[0.0, 255.0]` for bounded
+/// sampled PSNR/MAE comparison without retaining full decoded videos.
+#[derive(Clone, Debug)]
+struct SampledLumaFrame {
+    width: usize,
+    height: usize,
+    luma: Vec<f32>,
+}
+
+/// Telemetry proving bounded frame residency during video quality sampling.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct VideoQualitySampleStats {
+    source_streaming: bool,
+    output_streaming: bool,
+    source_total_frames: usize,
+    output_total_frames: usize,
+    source_frames_decoded: usize,
+    output_frames_decoded: usize,
+    max_retained_frames: usize,
+}
+
+fn luma_from_precision_frame(frame: &crate::footage::PrecisionFrame) -> SampledLumaFrame {
+    match frame {
+        crate::footage::PrecisionFrame::Yuv(yuv) => {
+            let w = yuv.width() as usize;
+            let h = yuv.height() as usize;
+            let max_val = ((1u32 << yuv.bit_depth().clamp(8, 16)) - 1) as f32;
+            let scale = 255.0 / max_val.max(1.0);
+            let luma = yuv.y().iter().map(|&v| f32::from(v) * scale).collect();
+            SampledLumaFrame {
+                width: w,
+                height: h,
+                luma,
+            }
+        }
+        crate::footage::PrecisionFrame::Rgb16(pic) => {
+            let w = pic.width() as usize;
+            let h = pic.height() as usize;
+            let luma = pic
+                .pixels()
+                .iter()
+                .map(|c| {
+                    (0.299 * f32::from(c.r) + 0.587 * f32::from(c.g) + 0.114 * f32::from(c.b))
+                        / 257.0
+                })
+                .collect();
+            SampledLumaFrame {
+                width: w,
+                height: h,
+                luma,
+            }
+        }
+    }
+}
+
+fn luma_from_rgb24(rgb: &[u8], width: usize, height: usize) -> SampledLumaFrame {
+    let mut luma = Vec::with_capacity(width.saturating_mul(height));
+    for px in rgb.chunks_exact(3) {
+        luma.push(0.299 * f32::from(px[0]) + 0.587 * f32::from(px[1]) + 0.114 * f32::from(px[2]));
+    }
+    SampledLumaFrame {
+        width,
+        height,
+        luma,
+    }
+}
+
+fn sample_luma_bilinear(
+    luma: &[f32],
     sw: usize,
     sh: usize,
     x: usize,
@@ -4057,6 +4200,9 @@ fn sample_rgb_luma_bilinear(
     dw: usize,
     dh: usize,
 ) -> f64 {
+    if sw == 0 || sh == 0 || luma.is_empty() {
+        return 0.0;
+    }
     let sx = if dw <= 1 || sw <= 1 {
         0.0
     } else {
@@ -4073,18 +4219,521 @@ fn sample_rgb_luma_bilinear(
     let y1 = (y0 + 1).min(sh - 1);
     let fx = sx - x0 as f64;
     let fy = sy - y0 as f64;
-    let luma = |px: usize, py: usize| -> f64 {
-        let off = (py * sw + px) * 3;
-        if off + 2 >= rgb.len() {
-            return 0.0;
-        }
-        0.299 * f64::from(rgb[off])
-            + 0.587 * f64::from(rgb[off + 1])
-            + 0.114 * f64::from(rgb[off + 2])
+    let at = |px: usize, py: usize| -> f64 {
+        luma.get(py * sw + px).copied().map(f64::from).unwrap_or(0.0)
     };
-    let top = luma(x0, y0) * (1.0 - fx) + luma(x1, y0) * fx;
-    let bot = luma(x0, y1) * (1.0 - fx) + luma(x1, y1) * fx;
+    let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
+    let bot = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
     top * (1.0 - fy) + bot * fy
+}
+
+fn sample_frame_indices(total_frames: usize, max_samples: usize) -> Vec<usize> {
+    if total_frames == 0 || max_samples == 0 {
+        return Vec::new();
+    }
+    let count = total_frames.min(max_samples);
+    let mut out = Vec::with_capacity(count);
+    for k in 0..count {
+        let idx = if count <= 1 {
+            0
+        } else {
+            k * (total_frames - 1) / (count - 1)
+        };
+        out.push(idx);
+    }
+    out
+}
+
+fn map_frame_index(out_idx: usize, out_total: usize, src_total: usize) -> usize {
+    if out_total <= 1 || src_total <= 1 {
+        0
+    } else {
+        (out_idx * (src_total - 1)) / (out_total - 1)
+    }
+}
+
+fn accumulate_luma_frame_error(
+    s_frame: &SampledLumaFrame,
+    o_frame: &SampledLumaFrame,
+    mse_sum: &mut f64,
+    mae_sum: &mut f64,
+    pixel_count: &mut usize,
+) {
+    if s_frame.width == 0 || s_frame.height == 0 || o_frame.width == 0 || o_frame.height == 0 {
+        return;
+    }
+    let step_x = (o_frame.width / 64).max(1);
+    let step_y = (o_frame.height / 64).max(1);
+    for y in (0..o_frame.height).step_by(step_y) {
+        for x in (0..o_frame.width).step_by(step_x) {
+            let off = y * o_frame.width + x;
+            let Some(&o_val) = o_frame.luma.get(off) else {
+                continue;
+            };
+            let o_y = f64::from(o_val);
+            let s_y = sample_luma_bilinear(
+                &s_frame.luma,
+                s_frame.width,
+                s_frame.height,
+                x,
+                y,
+                o_frame.width,
+                o_frame.height,
+            );
+            let diff = (s_y - o_y).abs();
+            *mse_sum += diff * diff;
+            *mae_sum += diff;
+            *pixel_count += 1;
+        }
+    }
+}
+
+/// Count MPEG-2 picture start codes (`0x00 0x00 0x01 0x00`) by streaming
+/// bounded chunks with zero pixel decoding.
+fn count_mpeg2_pictures_streaming(path: &Path, is_program_stream: bool) -> R<usize> {
+    let mut tail = [0u8; 3];
+    let mut tail_len = 0usize;
+    let mut count = 0usize;
+    let mut scan_chunk = |chunk: &[u8]| {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut win = Vec::with_capacity(tail_len + chunk.len());
+        win.extend_from_slice(&tail[..tail_len]);
+        win.extend_from_slice(chunk);
+        let mut i = 0usize;
+        while i + 4 <= win.len() {
+            if win[i] == 0x00 && win[i + 1] == 0x00 && win[i + 2] == 0x01 && win[i + 3] == 0x00 {
+                count += 1;
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+        tail_len = win.len().min(3);
+        tail[..tail_len].copy_from_slice(&win[win.len() - tail_len..]);
+    };
+    if is_program_stream {
+        let mut demux = crate::media_pipeline::ps::PsDemuxer::open(path)?;
+        while let Some(chunk) = demux.next_chunk()? {
+            if chunk.kind == crate::media_pipeline::ps::EsKind::Video {
+                scan_chunk(&chunk.data);
+            }
+        }
+    } else {
+        let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            scan_chunk(&buf[..n]);
+        }
+    }
+    Ok(count)
+}
+
+/// Stream an MPEG-2 elementary stream or program stream in bounded chunks,
+/// decoding pictures on the fly and retaining ONLY the luma planes for
+/// `target_indices` (dropping every non-sampled frame immediately).
+fn sample_mpeg2_luma_streaming(
+    path: &Path,
+    is_program_stream: bool,
+    target_indices: &[usize],
+) -> R<(BTreeMap<usize, SampledLumaFrame>, usize)> {
+    let wanted: BTreeSet<usize> = target_indices.iter().copied().collect();
+    let Some(&max_target) = wanted.iter().next_back() else {
+        return Ok((BTreeMap::new(), 0));
+    };
+    let mut decoder = crate::media_pipeline::mpeg2::Mpeg2Reader::new();
+    let mut collected: BTreeMap<usize, SampledLumaFrame> = BTreeMap::new();
+    let mut frame_idx = 0usize;
+    let mut done = false;
+
+    let mut drain_decoder = |dec: &mut crate::media_pipeline::mpeg2::Mpeg2Reader| -> R<bool> {
+        loop {
+            let pictures = dec.next_pictures()?;
+            if pictures.is_empty() {
+                break;
+            }
+            for pic in pictures {
+                if wanted.contains(&frame_idx) {
+                    let luma = pic.y.into_iter().map(f32::from).collect();
+                    collected.insert(
+                        frame_idx,
+                        SampledLumaFrame {
+                            width: pic.width,
+                            height: pic.height,
+                            luma,
+                        },
+                    );
+                }
+                frame_idx += 1;
+                if frame_idx > max_target {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    };
+
+    if is_program_stream {
+        let mut demux = crate::media_pipeline::ps::PsDemuxer::open(path)?;
+        while !done {
+            let Some(chunk) = demux.next_chunk()? else {
+                break;
+            };
+            if chunk.kind == crate::media_pipeline::ps::EsKind::Video {
+                decoder.push(&chunk.data);
+                done = drain_decoder(&mut decoder)?;
+            }
+        }
+    } else {
+        let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut buf = [0u8; 64 * 1024];
+        while !done {
+            let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            decoder.push(&buf[..n]);
+            done = drain_decoder(&mut decoder)?;
+        }
+    }
+    if !done {
+        decoder.finish();
+        let _ = drain_decoder(&mut decoder)?;
+    }
+    Ok((collected, frame_idx))
+}
+
+/// Open `PrecisionVideoReader` only when the container supports true indexed
+/// streaming (MP4, MOV, MKV, AVI) so no full-video decode occurs on open.
+fn open_streaming_video_reader(path: &Path) -> Option<crate::footage::PrecisionVideoReader> {
+    let header = crate::footage::probe_precision_header(path).ok()?;
+    if !header.supports_streaming || header.frame_count == 0 || header.width == 0 || header.height == 0 {
+        return None;
+    }
+    let reader = crate::footage::PrecisionVideoReader::open(path, 2).ok()?;
+    reader.is_streaming().then_some(reader)
+}
+
+/// Extract at most `QUALITY_AUDIO_SAMPLES` mono samples from one audio file and
+/// immediately drop the decoded clip so source and output audio clips are never
+/// retained in memory simultaneously.
+fn read_bounded_mono_audio(path: &Path, max_samples: usize) -> Option<Vec<f32>> {
+    let clip = crate::footage::read(path).ok()?;
+    let audio = clip.audio.first()?;
+    let ch = audio.channels.max(1);
+    let frame_count = (audio.samples.len() / ch).min(max_samples);
+    if frame_count == 0 {
+        return None;
+    }
+    let mut mono = Vec::with_capacity(frame_count);
+    if ch > 1 {
+        for frame in audio.samples.chunks_exact(ch).take(frame_count) {
+            mono.push(frame.iter().copied().sum::<f32>() / ch as f32);
+        }
+    } else {
+        mono.extend_from_slice(&audio.samples[..frame_count]);
+    }
+    Some(mono)
+}
+
+fn finalize_video_quality(
+    mse_sum: f64,
+    mae_sum: f64,
+    pixel_count: usize,
+    frames_compared: usize,
+    verified: &VerifiedArtifact,
+) -> QualityMeasurement {
+    if pixel_count == 0 || frames_compared == 0 {
+        return QualityMeasurement {
+            measured: false,
+            method: "video_decode_unavailable",
+            reason: Some("video decoding unavailable for fidelity comparison"),
+            psnr_db: None,
+            luma_mae: None,
+            audio_snr_db: None,
+            frames_compared: 0,
+            samples_compared: 0,
+            quality_delta: None,
+        };
+    }
+    let mse = mse_sum / pixel_count as f64;
+    let mae = mae_sum / pixel_count as f64;
+    let psnr_db = if mse <= 1e-9 {
+        99.0
+    } else {
+        (10.0 * (255.0 * 255.0 / mse).log10()).clamp(0.0, 99.0)
+    };
+    let mut delta = ((psnr_db - 28.0) / 14.0).clamp(-1.0, 2.0);
+    if verified.max_av_drift_ms.is_some_and(|d| d.abs() > 80) {
+        delta -= 0.25;
+    }
+    QualityMeasurement {
+        measured: true,
+        method: "decoded_luma_psnr",
+        reason: None,
+        psnr_db: Some((psnr_db * 100.0).round() / 100.0),
+        luma_mae: Some((mae * 100.0).round() / 100.0),
+        audio_snr_db: None,
+        frames_compared,
+        samples_compared: 0,
+        quality_delta: Some((delta * 1000.0).round() / 1000.0),
+    }
+}
+
+/// Sample and compare at most `QUALITY_SAMPLE_FRAMES` luma frames between
+/// `source` and `output` without retaining both full decoded videos in memory.
+fn measure_video_quality_with_stats(
+    source: &Path,
+    output: &Path,
+    verified: &VerifiedArtifact,
+) -> (QualityMeasurement, VideoQualitySampleStats) {
+    let mut stats = VideoQualitySampleStats::default();
+    let mut mse_sum = 0.0f64;
+    let mut mae_sum = 0.0f64;
+    let mut pixel_count = 0usize;
+    let mut compared = 0usize;
+
+    // 1. Streaming indexed output reader (covers 100% of Autopilot MP4/MOV/MKV outputs).
+    if let Some(mut out_reader) = open_streaming_video_reader(output) {
+        stats.output_streaming = true;
+        let out_total = out_reader.header().frame_count;
+        stats.output_total_frames = out_total;
+        let out_indices = sample_frame_indices(out_total, QUALITY_SAMPLE_FRAMES);
+
+        // 1a. Both source and output support indexed streaming (MP4/MOV/MKV/AVI -> MP4/MOV/MKV):
+        //     decode and compare strictly ONE frame pair at a time.
+        if let Some(mut src_reader) = open_streaming_video_reader(source) {
+            stats.source_streaming = true;
+            let src_total = src_reader.header().frame_count;
+            stats.source_total_frames = src_total;
+            for o_idx in out_indices {
+                let s_idx = map_frame_index(o_idx, out_total, src_total);
+                let Ok(s_pf) = src_reader.load_frame(s_idx) else {
+                    continue;
+                };
+                let s_luma = luma_from_precision_frame(&s_pf);
+                drop(s_pf);
+                src_reader.clear_cache();
+
+                let Ok(o_pf) = out_reader.load_frame(o_idx) else {
+                    continue;
+                };
+                let o_luma = luma_from_precision_frame(&o_pf);
+                drop(o_pf);
+                out_reader.clear_cache();
+
+                stats.max_retained_frames = stats.max_retained_frames.max(2);
+                accumulate_luma_frame_error(
+                    &s_luma,
+                    &o_luma,
+                    &mut mse_sum,
+                    &mut mae_sum,
+                    &mut pixel_count,
+                );
+                compared += 1;
+            }
+            stats.source_frames_decoded = src_reader.frames_decoded();
+            stats.output_frames_decoded = out_reader.frames_decoded();
+            return (
+                finalize_video_quality(mse_sum, mae_sum, pixel_count, compared, verified),
+                stats,
+            );
+        }
+
+        // 1b. Streaming MPEG-2 elementary stream or program stream source -> streaming output:
+        //     stream source chunks and retain ONLY the <= 6 sampled luma frames.
+        if let Ok(kind) = crate::media_pipeline::source::detect(source) {
+            if matches!(
+                kind,
+                crate::media_pipeline::source::SourceKind::Mpeg2Elementary
+                    | crate::media_pipeline::source::SourceKind::ProgramStream
+            ) {
+                let is_ps = matches!(kind, crate::media_pipeline::source::SourceKind::ProgramStream);
+                if let Ok(src_total) = count_mpeg2_pictures_streaming(source, is_ps) {
+                    if src_total > 0 {
+                        stats.source_streaming = true;
+                        stats.source_total_frames = src_total;
+                        let pairs: Vec<(usize, usize)> = out_indices
+                            .iter()
+                            .map(|&o_idx| (o_idx, map_frame_index(o_idx, out_total, src_total)))
+                            .collect();
+                        let src_targets: Vec<usize> = pairs.iter().map(|&(_, s)| s).collect();
+                        if let Ok((src_samples, src_decoded)) =
+                            sample_mpeg2_luma_streaming(source, is_ps, &src_targets)
+                        {
+                            stats.source_frames_decoded = src_decoded;
+                            let retained_src = src_samples.len();
+                            for (o_idx, s_idx) in pairs {
+                                let Some(s_luma) = src_samples.get(&s_idx) else {
+                                    continue;
+                                };
+                                let Ok(o_pf) = out_reader.load_frame(o_idx) else {
+                                    continue;
+                                };
+                                let o_luma = luma_from_precision_frame(&o_pf);
+                                drop(o_pf);
+                                out_reader.clear_cache();
+
+                                stats.max_retained_frames =
+                                    stats.max_retained_frames.max(retained_src + 1);
+                                accumulate_luma_frame_error(
+                                    s_luma,
+                                    &o_luma,
+                                    &mut mse_sum,
+                                    &mut mae_sum,
+                                    &mut pixel_count,
+                                );
+                                compared += 1;
+                            }
+                            stats.output_frames_decoded = out_reader.frames_decoded();
+                            return (
+                                finalize_video_quality(
+                                    mse_sum,
+                                    mae_sum,
+                                    pixel_count,
+                                    compared,
+                                    verified,
+                                ),
+                                stats,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1c. Legacy non-streaming source -> streaming output: extract only the
+        //     <= 6 sampled luma frames from source and drop the full source clip
+        //     before streaming output frames one at a time.
+        if let Ok(src_clip) = crate::footage::read_picture_only(source) {
+            if !src_clip.frames.is_empty() && src_clip.width > 0 && src_clip.height > 0 {
+                let src_total = src_clip.frames.len();
+                stats.source_total_frames = src_total;
+                stats.source_frames_decoded = src_total;
+                let pairs: Vec<(usize, usize)> = out_indices
+                    .iter()
+                    .map(|&o_idx| (o_idx, map_frame_index(o_idx, out_total, src_total)))
+                    .collect();
+                let mut src_samples: BTreeMap<usize, SampledLumaFrame> = BTreeMap::new();
+                for &(_, s_idx) in &pairs {
+                    src_samples.entry(s_idx).or_insert_with(|| {
+                        luma_from_rgb24(&src_clip.frames[s_idx], src_clip.width, src_clip.height)
+                    });
+                }
+                drop(src_clip);
+                let retained_src = src_samples.len();
+                for (o_idx, s_idx) in pairs {
+                    let Some(s_luma) = src_samples.get(&s_idx) else {
+                        continue;
+                    };
+                    let Ok(o_pf) = out_reader.load_frame(o_idx) else {
+                        continue;
+                    };
+                    let o_luma = luma_from_precision_frame(&o_pf);
+                    drop(o_pf);
+                    out_reader.clear_cache();
+
+                    stats.max_retained_frames = stats.max_retained_frames.max(retained_src + 1);
+                    accumulate_luma_frame_error(
+                        s_luma,
+                        &o_luma,
+                        &mut mse_sum,
+                        &mut mae_sum,
+                        &mut pixel_count,
+                    );
+                    compared += 1;
+                }
+                stats.output_frames_decoded = out_reader.frames_decoded();
+                return (
+                    finalize_video_quality(mse_sum, mae_sum, pixel_count, compared, verified),
+                    stats,
+                );
+            }
+        }
+    }
+
+    // 2. Fallback when output itself is a non-streaming legacy format: sample
+    //    output first and drop its full clip before reading source so both full
+    //    videos are never retained simultaneously.
+    let sampled_output: Option<(usize, Vec<(usize, SampledLumaFrame)>)> =
+        crate::footage::read_picture_only(output).ok().and_then(|out_clip| {
+            if out_clip.frames.is_empty() || out_clip.width == 0 || out_clip.height == 0 {
+                return None;
+            }
+            let out_total = out_clip.frames.len();
+            stats.output_total_frames = out_total;
+            stats.output_frames_decoded = out_total;
+            let indices = sample_frame_indices(out_total, QUALITY_SAMPLE_FRAMES);
+            let samples = indices
+                .into_iter()
+                .map(|o_idx| {
+                    (
+                        o_idx,
+                        luma_from_rgb24(&out_clip.frames[o_idx], out_clip.width, out_clip.height),
+                    )
+                })
+                .collect();
+            Some((out_total, samples))
+        });
+
+    if let Some((out_total, out_samples)) = sampled_output {
+        if let Some(mut src_reader) = open_streaming_video_reader(source) {
+            stats.source_streaming = true;
+            let src_total = src_reader.header().frame_count;
+            stats.source_total_frames = src_total;
+            for (o_idx, o_luma) in &out_samples {
+                let s_idx = map_frame_index(*o_idx, out_total, src_total);
+                let Ok(s_pf) = src_reader.load_frame(s_idx) else {
+                    continue;
+                };
+                let s_luma = luma_from_precision_frame(&s_pf);
+                drop(s_pf);
+                src_reader.clear_cache();
+
+                stats.max_retained_frames = stats.max_retained_frames.max(out_samples.len() + 1);
+                accumulate_luma_frame_error(
+                    &s_luma,
+                    o_luma,
+                    &mut mse_sum,
+                    &mut mae_sum,
+                    &mut pixel_count,
+                );
+                compared += 1;
+            }
+            stats.source_frames_decoded = src_reader.frames_decoded();
+        } else if let Ok(src_clip) = crate::footage::read_picture_only(source) {
+            if !src_clip.frames.is_empty() && src_clip.width > 0 && src_clip.height > 0 {
+                let src_total = src_clip.frames.len();
+                stats.source_total_frames = src_total;
+                stats.source_frames_decoded = src_total;
+                for (o_idx, o_luma) in &out_samples {
+                    let s_idx = map_frame_index(*o_idx, out_total, src_total);
+                    let s_luma =
+                        luma_from_rgb24(&src_clip.frames[s_idx], src_clip.width, src_clip.height);
+                    stats.max_retained_frames =
+                        stats.max_retained_frames.max(out_samples.len() + 1);
+                    accumulate_luma_frame_error(
+                        &s_luma,
+                        o_luma,
+                        &mut mse_sum,
+                        &mut mae_sum,
+                        &mut pixel_count,
+                    );
+                    compared += 1;
+                }
+            }
+        }
+    }
+
+    (
+        finalize_video_quality(mse_sum, mae_sum, pixel_count, compared, verified),
+        stats,
+    )
 }
 
 /// Measure real post-encode visual (PSNR/MAE) or audio (SNR) fidelity from the
@@ -4096,30 +4745,11 @@ fn measure_artifact_quality(
     verified: &VerifiedArtifact,
 ) -> QualityMeasurement {
     if plan.output_format.is_audio_only() {
-        if let (Ok(src_clip), Ok(out_clip)) = (
-            crate::footage::read(source),
-            crate::footage::read(output),
-        ) {
-            if let (Some(src_a), Some(out_a)) = (src_clip.audio.first(), out_clip.audio.first()) {
-                let src_mono: Vec<f32> = if src_a.channels > 1 {
-                    src_a
-                        .samples
-                        .chunks_exact(src_a.channels)
-                        .map(|f| f.iter().copied().sum::<f32>() / src_a.channels as f32)
-                        .collect()
-                } else {
-                    src_a.samples.clone()
-                };
-                let out_mono: Vec<f32> = if out_a.channels > 1 {
-                    out_a
-                        .samples
-                        .chunks_exact(out_a.channels)
-                        .map(|f| f.iter().copied().sum::<f32>() / out_a.channels as f32)
-                        .collect()
-                } else {
-                    out_a.samples.clone()
-                };
-                let n = src_mono.len().min(out_mono.len()).min(48_000);
+        // Read bounded mono windows sequentially so source and output audio
+        // streams are never retained in full simultaneously.
+        if let Some(src_mono) = read_bounded_mono_audio(source, QUALITY_AUDIO_SAMPLES) {
+            if let Some(out_mono) = read_bounded_mono_audio(output, QUALITY_AUDIO_SAMPLES) {
+                let n = src_mono.len().min(out_mono.len());
                 if n > 0 {
                     let mut sig_energy = 0.0f64;
                     let mut err_energy = 0.0f64;
@@ -4163,103 +4793,9 @@ fn measure_artifact_quality(
         };
     }
 
-    // Video artifact quality measurement: decode sampled frames and compute real
-    // luma PSNR and MAE whenever both source and output frames are decodable.
-    if let (Ok(src_clip), Ok(out_clip)) = (
-        crate::footage::read(source),
-        crate::footage::read(output),
-    ) {
-        if !src_clip.frames.is_empty()
-            && !out_clip.frames.is_empty()
-            && src_clip.width > 0
-            && src_clip.height > 0
-            && out_clip.width > 0
-            && out_clip.height > 0
-        {
-            let sample_count = out_clip.frames.len().min(6);
-            let mut mse_sum = 0.0f64;
-            let mut mae_sum = 0.0f64;
-            let mut pixel_count = 0usize;
-            for k in 0..sample_count {
-                let o_idx = if sample_count <= 1 {
-                    0
-                } else {
-                    k * (out_clip.frames.len() - 1) / (sample_count - 1)
-                };
-                let s_idx = if out_clip.frames.len() <= 1 || src_clip.frames.len() <= 1 {
-                    0
-                } else {
-                    (o_idx * (src_clip.frames.len() - 1)) / (out_clip.frames.len() - 1)
-                };
-                let s_frame = &src_clip.frames[s_idx];
-                let o_frame = &out_clip.frames[o_idx];
-                let step_x = (out_clip.width / 64).max(1);
-                let step_y = (out_clip.height / 64).max(1);
-                for y in (0..out_clip.height).step_by(step_y) {
-                    for x in (0..out_clip.width).step_by(step_x) {
-                        let off = (y * out_clip.width + x) * 3;
-                        if off + 2 >= o_frame.len() {
-                            continue;
-                        }
-                        let o_y = 0.299 * f64::from(o_frame[off])
-                            + 0.587 * f64::from(o_frame[off + 1])
-                            + 0.114 * f64::from(o_frame[off + 2]);
-                        let s_y = sample_rgb_luma_bilinear(
-                            s_frame,
-                            src_clip.width,
-                            src_clip.height,
-                            x,
-                            y,
-                            out_clip.width,
-                            out_clip.height,
-                        );
-                        let diff = (s_y - o_y).abs();
-                        mse_sum += diff * diff;
-                        mae_sum += diff;
-                        pixel_count += 1;
-                    }
-                }
-            }
-            if pixel_count > 0 {
-                let mse = mse_sum / pixel_count as f64;
-                let mae = mae_sum / pixel_count as f64;
-                let psnr_db = if mse <= 1e-9 {
-                    99.0
-                } else {
-                    (10.0 * (255.0 * 255.0 / mse).log10()).clamp(0.0, 99.0)
-                };
-                let mut delta = ((psnr_db - 28.0) / 14.0).clamp(-1.0, 2.0);
-                if verified.max_av_drift_ms.is_some_and(|d| d.abs() > 80) {
-                    delta -= 0.25;
-                }
-                return QualityMeasurement {
-                    measured: true,
-                    method: "decoded_luma_psnr",
-                    reason: None,
-                    psnr_db: Some((psnr_db * 100.0).round() / 100.0),
-                    luma_mae: Some((mae * 100.0).round() / 100.0),
-                    audio_snr_db: None,
-                    frames_compared: sample_count,
-                    samples_compared: 0,
-                    quality_delta: Some((delta * 1000.0).round() / 1000.0),
-                };
-            }
-        }
-    }
-
-    // Pixel decoding unavailable: report unmeasured quality truthfully rather
-    // than fabricating a proxy quality delta.
-    QualityMeasurement {
-        measured: false,
-        method: "video_decode_unavailable",
-        reason: Some("video decoding unavailable for fidelity comparison"),
-        psnr_db: None,
-        luma_mae: None,
-        audio_snr_db: None,
-        frames_compared: 0,
-        samples_compared: 0,
-        quality_delta: None,
-    }
+    // Video artifact quality measurement: stream/sample at most 6 luma frames
+    // without decoding or retaining both entire videos in memory.
+    measure_video_quality_with_stats(source, output, verified).0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4382,12 +4918,17 @@ fn run_execution_pipeline(
     audio_sync_reference: Option<&Path>,
     compute: &ComputeAssessment,
 ) -> R<(Value, QualityMeasurement)> {
+    if let Some(out) = explicit_output {
+        if paths_refer_to_same_file(source, out) {
+            return Err("Output path must not overwrite the source file".into());
+        }
+    }
     fs::create_dir_all(destination)
         .map_err(|e| format!("Cannot create destination folder {}: {e}", destination.display()))?;
     let output_path = explicit_output
         .map(PathBuf::from)
         .unwrap_or_else(|| destination.join(plan.output_filename()));
-    if output_path == source {
+    if paths_refer_to_same_file(source, &output_path) {
         return Err("Output path must not overwrite the source file".into());
     }
 
@@ -5975,5 +6516,257 @@ mod tests {
             "unmeasured audio must not write fabricated measurements into RecipeHistory"
         );
         assert_eq!(load_history().inspect().record_count, 0);
+    }
+
+    #[test]
+    fn sampled_video_quality_streams_multi_frame_videos_without_retaining_full_videos() {
+        let dir = scratch("sampled-video-quality");
+        // 1. Create a real 24-frame MPEG-2 elementary stream, then transcode to
+        //    two real 24-frame all-intra H.264 MP4s (matching content vs darker content).
+        let m2v_path = dir.join("source_24f.m2v");
+        let m2v_bytes = crate::media_pipeline::mpeg2::generate_mpeg2_clip(
+            &crate::media_pipeline::mpeg2::Mpeg2ClipSpec {
+                width: 64,
+                height: 32,
+                aspect: crate::media_pipeline::mpeg2::VideoAspect::Ratio4x3,
+                frame_count: 24,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 140,
+            },
+        );
+        fs::write(&m2v_path, m2v_bytes).unwrap();
+
+        let src_mp4 = dir.join("source_24f.mp4");
+        let mut req_src = file_convert::ConvertRequest::new(m2v_path.clone(), src_mp4.clone());
+        req_src.height = 0;
+        req_src.export.video_codec = Some("h264_intra".to_owned());
+        req_src.export.hardware_encoder = Some(false);
+        req_src.export.keyframe_interval = Some(1);
+        file_convert::convert_file_with_receipt(&req_src, |_| Ok(())).unwrap();
+
+        let out_mp4 = dir.join("output_24f.mp4");
+        let mut req_out = file_convert::ConvertRequest::new(src_mp4.clone(), out_mp4.clone());
+        req_out.height = 0;
+        req_out.export.video_codec = Some("h264_intra".to_owned());
+        req_out.export.hardware_encoder = Some(false);
+        req_out.export.keyframe_interval = Some(1);
+        file_convert::convert_file_with_receipt(&req_out, |_| Ok(())).unwrap();
+
+        let verified = VerifiedArtifact {
+            bytes: fs::metadata(&out_mp4).unwrap().len(),
+            sha256: "0".repeat(64),
+            container: "iso-base-media".to_owned(),
+            video_width: Some(64),
+            video_height: Some(32),
+            video_codec: Some("avc1".to_owned()),
+            video_frames: Some(24),
+            video_keyframes: Some(24),
+            all_intra_verified: Some(true),
+            measured_video_bitrate_kbps: Some(500),
+            measured_fps: Some(25.0),
+            constant_frame_rate_verified: Some(true),
+            audio_codec: None,
+            audio_sample_rate: None,
+            audio_channels: None,
+            max_av_drift_ms: None,
+        };
+
+        // 2. MP4 -> MP4: both sides stream on demand and retain at most 2 frames
+        //    (1 source + 1 output) while decoding only the 6 sampled IDR frames.
+        let (q_mp4, s_mp4) = measure_video_quality_with_stats(&src_mp4, &out_mp4, &verified);
+        assert!(q_mp4.measured, "MP4 quality must be measured: {q_mp4:?}");
+        assert_eq!(q_mp4.method, "decoded_luma_psnr");
+        assert_eq!(q_mp4.frames_compared, QUALITY_SAMPLE_FRAMES);
+        let psnr_match = q_mp4.psnr_db.expect("PSNR must be present");
+        assert!(psnr_match > 20.0, "matching re-encode PSNR too low: {psnr_match}");
+        assert!(s_mp4.source_streaming && s_mp4.output_streaming, "{s_mp4:?}");
+        assert_eq!(s_mp4.source_total_frames, 24);
+        assert_eq!(s_mp4.output_total_frames, 24);
+        assert!(
+            s_mp4.max_retained_frames <= 2,
+            "streaming MP4 comparison must never retain full videos: {s_mp4:?}"
+        );
+        assert!(
+            s_mp4.source_frames_decoded <= QUALITY_SAMPLE_FRAMES
+                && s_mp4.output_frames_decoded <= QUALITY_SAMPLE_FRAMES,
+            "all-intra MP4 sampling must decode only sampled frames, not all 24: {s_mp4:?}"
+        );
+
+        // 3. MPEG-2 .m2v -> MP4: streams source chunks keeping only <= 6 luma
+        //    samples plus 1 output frame at a time (never retains all 24+24 frames).
+        let (q_m2v, s_m2v) = measure_video_quality_with_stats(&m2v_path, &src_mp4, &verified);
+        assert!(q_m2v.measured, "MPEG-2 quality must be measured: {q_m2v:?}");
+        assert_eq!(q_m2v.frames_compared, QUALITY_SAMPLE_FRAMES);
+        assert!(q_m2v.psnr_db.unwrap() > 15.0);
+        assert!(s_m2v.source_streaming && s_m2v.output_streaming, "{s_m2v:?}");
+        assert_eq!(s_m2v.source_total_frames, 24);
+        assert_eq!(s_m2v.output_total_frames, 24);
+        assert!(
+            s_m2v.max_retained_frames <= QUALITY_SAMPLE_FRAMES + 1,
+            "MPEG-2 streaming sampling retained too many frames: {s_m2v:?}"
+        );
+
+        // 4. Visually different output produces genuinely lower PSNR (proves real pixels).
+        let dark_m2v = dir.join("dark_24f.m2v");
+        let dark_bytes = crate::media_pipeline::mpeg2::generate_mpeg2_clip(
+            &crate::media_pipeline::mpeg2::Mpeg2ClipSpec {
+                width: 64,
+                height: 32,
+                aspect: crate::media_pipeline::mpeg2::VideoAspect::Ratio4x3,
+                frame_count: 24,
+                telecined: false,
+                letterboxed: false,
+                luma_level: 32,
+            },
+        );
+        fs::write(&dark_m2v, dark_bytes).unwrap();
+        let dark_mp4 = dir.join("dark_24f.mp4");
+        let mut req_dark = file_convert::ConvertRequest::new(dark_m2v, dark_mp4.clone());
+        req_dark.height = 0;
+        req_dark.export.video_codec = Some("h264_intra".to_owned());
+        req_dark.export.hardware_encoder = Some(false);
+        req_dark.export.keyframe_interval = Some(1);
+        file_convert::convert_file_with_receipt(&req_dark, |_| Ok(())).unwrap();
+
+        let (q_dark, _) = measure_video_quality_with_stats(&src_mp4, &dark_mp4, &verified);
+        assert!(q_dark.measured);
+        assert!(
+            q_dark.psnr_db.unwrap() + 5.0 < psnr_match,
+            "expected mismatched luma PSNR ({:?}) << matching PSNR ({psnr_match})",
+            q_dark.psnr_db
+        );
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn output_path_aliases_refuse_to_overwrite_source_for_relative_symlink_and_hardlink() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("autopilot-alias-overwrite");
+        let sub = data.path.join("media");
+        fs::create_dir_all(&sub).unwrap();
+        let source = sub.join("Master Clip.wav");
+        write_test_wav(&source, 48_000, 12_000);
+        let (orig_len, orig_sha) = sha256_file(&source).unwrap();
+
+        // 1. Relative dot-dot alias pointing to the exact same file.
+        let dotdot_alias = sub.join("..").join("media").join("Master Clip.wav");
+        assert!(paths_refer_to_same_file(&source, &dotdot_alias));
+        let err = operation(&json!({
+            "action": "execute",
+            "source": source.display().to_string(),
+            "output": dotdot_alias.display().to_string(),
+            "peer_access": false,
+        }))
+        .unwrap_err();
+        assert!(err.contains("overwrite the source"), "{err}");
+
+        // 2. Hard link alias to the same underlying inode / file index.
+        let hard_alias = data.path.join("Hard Alias.wav");
+        fs::hard_link(&source, &hard_alias).unwrap();
+        assert!(paths_refer_to_same_file(&source, &hard_alias));
+        let err = operation(&json!({
+            "action": "execute",
+            "source": source.display().to_string(),
+            "output": hard_alias.display().to_string(),
+            "peer_access": false,
+        }))
+        .unwrap_err();
+        assert!(err.contains("overwrite the source"), "{err}");
+
+        // 3. File symlink and directory symlink aliases.
+        let sym_alias = data.path.join("Sym Alias.wav");
+        let dir_link = data.path.join("media-link");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&source, &sym_alias).unwrap();
+            std::os::unix::fs::symlink(&sub, &dir_link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::os::windows::fs::symlink_file(&source, &sym_alias);
+            let _ = std::os::windows::fs::symlink_dir(&sub, &dir_link);
+        }
+        if fs::symlink_metadata(&sym_alias).is_ok() {
+            assert!(paths_refer_to_same_file(&source, &sym_alias));
+            let err = operation(&json!({
+                "action": "execute",
+                "source": source.display().to_string(),
+                "output": sym_alias.display().to_string(),
+                "peer_access": false,
+            }))
+            .unwrap_err();
+            assert!(err.contains("overwrite the source"), "{err}");
+        }
+        if fs::symlink_metadata(&dir_link).is_ok() {
+            let via_dir_link = dir_link.join("Master Clip.wav");
+            assert!(paths_refer_to_same_file(&source, &via_dir_link));
+            let err = operation(&json!({
+                "action": "execute",
+                "source": source.display().to_string(),
+                "output": via_dir_link.display().to_string(),
+                "peer_access": false,
+            }))
+            .unwrap_err();
+            assert!(err.contains("overwrite the source"), "{err}");
+        }
+
+        // Source bytes must be completely intact after all refused alias attempts.
+        let (after_len, after_sha) = sha256_file(&source).unwrap();
+        assert_eq!((after_len, after_sha), (orig_len, orig_sha));
+    }
+
+    #[test]
+    fn windows_case_collision_checks_catch_non_ascii_unicode_labels() {
+        // Non-ASCII Unicode case collisions that `eq_ignore_ascii_case` misses.
+        for (a, b) in [
+            ("Café", "CAFÉ"),
+            ("Übung", "übung"),
+            ("Москва", "москва"),
+            ("Κόσμος", "κόσμος"),
+            ("Straße", "STRASSE"),
+            ("Ärger Öl", "ÄRGER ÖL"),
+        ] {
+            assert!(windows_case_eq(a, b), "expected Windows Unicode collision for {a:?} vs {b:?}");
+            assert!(
+                label_collides_for_case_mode(a, b, true),
+                "expected case-insensitive label collision for {a:?} vs {b:?}"
+            );
+        }
+        assert!(!label_collides_for_case_mode("Café", "Cafe", true));
+        assert!(!label_collides_for_case_mode("Café", "Coffee", true));
+
+        // Disambiguation on real distinct files with non-ASCII case-only label differences.
+        let dir = scratch("win-unicode-collision");
+        let dir_a = dir.join("reel_a");
+        let dir_b = dir.join("reel_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let file_a = dir_a.join("Café.wav");
+        let file_b = dir_b.join("CAFÉ.wav");
+        write_test_wav(&file_a, 48_000, 4_800);
+        write_test_wav(&file_b, 48_000, 4_800);
+
+        let mut owners = BTreeMap::new();
+        owners.insert("Café".to_owned(), file_a.clone());
+
+        // Same file re-checked retains its label without spurious suffix.
+        assert_eq!(
+            disambiguate_against_owners_with_case_mode("Café", &file_a, &owners, true),
+            "Café"
+        );
+        // Distinct file whose label differs only by non-ASCII case gets a unique suffix.
+        let unique_b = disambiguate_against_owners_with_case_mode("CAFÉ", &file_b, &owners, true);
+        assert_ne!(unique_b, "CAFÉ");
+        assert!(
+            unique_b.starts_with("CAFÉ ["),
+            "expected unique suffix for colliding Unicode label, got {unique_b:?}"
+        );
+        assert!(
+            !label_collides_for_case_mode("Café", &unique_b, true),
+            "disambiguated label {unique_b:?} must not collide with 'Café' on Windows"
+        );
+        fs::remove_dir_all(&dir).ok();
     }
 }

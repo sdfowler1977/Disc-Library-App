@@ -21,6 +21,31 @@ use std::time::{Duration, Instant};
 
 pub use crate::x11_wire::{H, P};
 
+extern "C" {
+    fn dlopen(n: *const c_char, f: i32) -> P;
+    fn dlsym(h: P, n: *const u8) -> P;
+}
+
+/// Dynamically open a shared OS runtime library (used by `wayland_client`).
+///
+/// # Safety
+/// Caller must pass a valid shared library name and only invoke resolved symbols
+/// with matching C ABI signatures.
+pub(crate) unsafe fn library(s: &str) -> P {
+    let name = make_cstring(s);
+    // SAFETY: `name` is a valid NUL-terminated C string; RTLD_NOW (2) is a valid flag.
+    unsafe { dlopen(name.as_ptr(), 2) }
+}
+
+/// Resolve a NUL-terminated symbol name from a library handle opened via [`library`].
+///
+/// # Safety
+/// `h` must be a valid handle returned by [`library`] and `n` must be a valid NUL-terminated symbol name.
+pub(crate) unsafe fn symbol(h: P, n: *const u8) -> P {
+    // SAFETY: `h` was returned by `dlopen` and `n` is NUL-terminated.
+    unsafe { dlsym(h, n) }
+}
+
 #[derive(Default)]
 pub struct Rect {
     pub r: i32,

@@ -9,9 +9,12 @@
 
 use serde_json::{json, Value};
 use std::fs;
-#[cfg(target_os = "linux")]
-use std::io::{BufRead, BufReader};
-
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+#[cfg(unix)]
+use std::os::unix::fs::symlink as file_link;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_file as file_link;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(target_os = "linux")]
@@ -1173,31 +1176,43 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     let link_path = data.join("link.bmp");
     let link_target = data.join("link-target.bmp");
     fs::write(&link_target, b"the bytes that must survive").expect("the target writes");
-    let request = |path: &Path, overwrite: bool| json!({
-        "action": "render_frame", "projector": "projector-0",
-        "source_path": source.to_string_lossy(), "output": path.to_string_lossy(), "overwrite": overwrite, "badge": ""
-    });
+    let link_request = |output: &Path, overwrite: bool| {
+        json!({
+            "action": "render_frame",
+            "projector": "projector-0",
+            "source_path": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+            "overwrite": overwrite,
+            "badge": ""
+        })
+    };
     match file_symlink(&link_target, &link_path) {
         Ok(()) => {
             let dangling = data.join("dangling.bmp");
-            file_symlink(&data.join("nowhere.bmp"), &dangling).expect("the dangling link creates");
-            for path in [&link_path, &dangling] {
-                let refusal = run_cli_failure(&data, "--output-projector", request(path, true));
-                assert!(refusal.contains("link"), "the refusal does not name the link: {refusal}");
-                assert!(fs::symlink_metadata(path).unwrap().file_type().is_symlink());
+            file_symlink(&data.join("nowhere.bmp"), &dangling).expect("the link creates");
+            for output in [&link_path, &dangling] {
+                let refusal = run_cli_failure(
+                    &data, "--output-projector", link_request(output, true),
+                );
+                assert!(refusal.contains("symbolic link"), "{refusal}");
+                assert!(fs::symlink_metadata(output).unwrap().file_type().is_symlink());
             }
+            assert!(!data.join("nowhere.bmp").exists());
         }
-        // Without the create-symbolic-link privilege, exercise replacement
-        // of a real second directory entry on the same filesystem.
+        // ERROR_PRIVILEGE_NOT_HELD. A Windows account without symlink
+        // privileges can still verify that replacing a hard link atomically
+        // leaves the other name's bytes intact.
         #[cfg(windows)]
-        Err(e) if e.raw_os_error() == Some(1314) || e.kind() == std::io::ErrorKind::PermissionDenied => {
+        Err(error) if error.raw_os_error() == Some(1314) || error.kind() == std::io::ErrorKind::PermissionDenied => {
             fs::hard_link(&link_target, &link_path).expect("the hard link creates");
-            let refusal = run_cli_failure(&data, "--output-projector", request(&link_path, false));
+            let refusal = run_cli_failure(
+                &data, "--output-projector", link_request(&link_path, false),
+            );
             assert!(refusal.contains("already exists"), "{refusal}");
-            run_cli(&data, "--output-projector", request(&link_path, true));
+            run_cli(&data, "--output-projector", link_request(&link_path, true));
             assert_eq!(fs::read(&link_path).unwrap(), written);
         }
-        Err(e) => panic!("cannot create the test link: {e}"),
+        Err(error) => panic!("cannot create the test link: {error}"),
     }
     assert_eq!(
         fs::read(&link_target).expect("the target reads"),

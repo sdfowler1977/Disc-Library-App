@@ -1350,6 +1350,9 @@ fn operations_dzv3_restored_with_all_master_and_branch_operations() {
     for expected in [
         "autopilot",
         "radio_podcast",
+        "broadcast_capture",
+        "stream_health",
+        "time_remap",
         "color_scopes",
         "photo_slideshow",
         "dvd_remote",
@@ -1361,4 +1364,145 @@ fn operations_dzv3_restored_with_all_master_and_branch_operations() {
             "operations.dzv3 missing expected control {expected}"
         );
     }
+}
+
+#[test]
+fn output_path_aliases_cannot_overwrite_source_through_shipped_cli() {
+    let scratch = Scratch::new("alias-overwrite-e2e");
+    let media_dir = scratch.path("reel");
+    fs::create_dir_all(&media_dir).unwrap();
+    let wav = media_dir.join("Original Take.wav");
+
+    // Write a real 48 kHz stereo PCM WAV source.
+    let sample_rate = 48_000u32;
+    let samples = 12_000usize;
+    let data_bytes = (samples * 4) as u32;
+    let mut raw = Vec::with_capacity(44 + data_bytes as usize);
+    raw.extend_from_slice(b"RIFF");
+    raw.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    raw.extend_from_slice(b"WAVEfmt ");
+    raw.extend_from_slice(&16u32.to_le_bytes());
+    raw.extend_from_slice(&1u16.to_le_bytes());
+    raw.extend_from_slice(&2u16.to_le_bytes());
+    raw.extend_from_slice(&sample_rate.to_le_bytes());
+    raw.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+    raw.extend_from_slice(&4u16.to_le_bytes());
+    raw.extend_from_slice(&16u16.to_le_bytes());
+    raw.extend_from_slice(b"data");
+    raw.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..samples {
+        let s = (((i as f32 / sample_rate as f32) * 523.25 * std::f32::consts::TAU).sin()
+            * 11_000.0) as i16;
+        raw.extend_from_slice(&s.to_le_bytes());
+        raw.extend_from_slice(&s.to_le_bytes());
+    }
+    fs::write(&wav, &raw).unwrap();
+    let expected_sha = hex(&Sha256::digest(&raw));
+
+    // 1. Relative path alias (with current_dir = scratch root).
+    let rel_alias = PathBuf::from("reel").join("Original Take.wav");
+    let dotdot_alias = media_dir.join("..").join("reel").join("Original Take.wav");
+    // 2. Hard link alias.
+    let hard_alias = scratch.path("Hard Take.wav");
+    fs::hard_link(&wav, &hard_alias).unwrap();
+
+    let mut aliases = vec![rel_alias, dotdot_alias, hard_alias];
+
+    // 3. File symlink and directory symlink aliases.
+    let sym_alias = scratch.path("Sym Take.wav");
+    let dir_link = scratch.path("reel-symlink");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&wav, &sym_alias).unwrap();
+        std::os::unix::fs::symlink(&media_dir, &dir_link).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::os::windows::fs::symlink_file(&wav, &sym_alias);
+        let _ = std::os::windows::fs::symlink_dir(&media_dir, &dir_link);
+    }
+    if fs::symlink_metadata(&sym_alias).is_ok() {
+        aliases.push(sym_alias);
+    }
+    if fs::symlink_metadata(&dir_link).is_ok() {
+        aliases.push(dir_link.join("Original Take.wav"));
+    }
+
+    for alias in aliases {
+        let req = json!({
+            "action": "execute",
+            "source": wav,
+            "output": alias,
+            "peer_access": false
+        })
+        .to_string();
+        let refusal = scratch.refused(&["--autopilot", &req]);
+        assert!(
+            refusal.contains("overwrite the source"),
+            "expected overwrite refusal for alias {}, got: {refusal}",
+            alias.display()
+        );
+    }
+
+    // Confirm source bytes remain 100% identical after every refused attempt.
+    let after = fs::read(&wav).unwrap();
+    assert_eq!(hex(&Sha256::digest(&after)), expected_sha);
+}
+
+#[test]
+fn multi_frame_video_execute_measures_sampled_quality_end_to_end() {
+    let scratch = Scratch::new("multi-frame-sampled-quality-e2e");
+    let m2v = scratch.path("Long Reel.m2v");
+    let bytes = generate_mpeg2_clip(&Mpeg2ClipSpec {
+        width: 64,
+        height: 32,
+        aspect: VideoAspect::Ratio4x3,
+        frame_count: 18,
+        telecined: false,
+        letterboxed: false,
+        luma_level: 130,
+    });
+    fs::write(&m2v, bytes).unwrap();
+
+    // First pass: 18-frame MPEG-2 -> 18-frame all-intra MP4.
+    let stage1_out = scratch.path("stage1.mp4");
+    let stage1 = scratch.autopilot(json!({
+        "action": "execute",
+        "source": m2v,
+        "output": stage1_out,
+        "target": "keep",
+        "video_codec": "h264_intra",
+        "encoder": "software",
+        "peer_access": false
+    }));
+    assert_eq!(stage1["execution"]["verified"], true);
+    assert_eq!(stage1["quality_measured"], true);
+    assert_eq!(stage1["execution"]["quality_metrics"]["frames_compared"], 6);
+    assert!(
+        stage1["execution"]["quality_metrics"]["psnr_db"]
+            .as_f64()
+            .unwrap()
+            > 15.0
+    );
+
+    // Second pass: 18-frame MP4 -> 18-frame MP4 (both sides indexed streaming).
+    let stage2_out = scratch.path("stage2.mp4");
+    let stage2 = scratch.autopilot(json!({
+        "action": "execute",
+        "source": stage1_out,
+        "output": stage2_out,
+        "target": "keep",
+        "video_codec": "h264_intra",
+        "encoder": "software",
+        "peer_access": false
+    }));
+    assert_eq!(stage2["execution"]["verified"], true);
+    assert_eq!(stage2["quality_measured"], true);
+    assert_eq!(stage2["execution"]["quality_metrics"]["frames_compared"], 6);
+    assert!(
+        stage2["execution"]["quality_metrics"]["psnr_db"]
+            .as_f64()
+            .unwrap()
+            > 20.0
+    );
 }
