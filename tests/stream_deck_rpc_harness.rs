@@ -460,7 +460,7 @@ fn stream_deck_rpc_harness() {
     assert_eq!(status["audio_tracks"].as_array().expect("the mixer").len(), 8);
     assert_eq!(
         status["audio_tracks"][0],
-        json!({"track":1,"muted":false,"solo":false,"gain_db":0.0,"level":0.0,"peak":0.0})
+        json!({"track":1,"label":"Program Mix","muted":false,"solo":false,"gain_db":0.0,"level":0.0,"peak":0.0})
     );
     assert_eq!(status["encoder"], json!({"codec":"h264","preference":"auto"}));
     assert_eq!(status["replay"]["retention_ms"], json!(30000));
