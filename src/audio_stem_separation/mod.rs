@@ -257,6 +257,32 @@ fn builtin_defaults() -> Value {
     })
 }
 
+/// Check a whole request JSON value for schema and action validity, used to
+/// attach specific rejection reasons when a contract check fails.
+pub fn validate_request_value(input: &Value) -> R<()> {
+    let request: StemRequest = serde_json::from_value(input.clone())
+        .map_err(|e| format!("audio_stem_separation: {e}"))?;
+    match request
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("status")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "analyze" | "analyse" | "separate" | "stems" | "voice_isolate" | "isolate" | "voice"
+        | "status" => {}
+        other => {
+            return Err(format!(
+                "audio_stem_separation: unknown action {other:?}; use analyze, separate, voice_isolate or status"
+            ));
+        }
+    }
+    requested_stems(&request)?;
+    validate_request(&request, 0)
+}
+
 /// Check a map of saved defaults against the operation's own bounds.
 pub fn validate_defaults(saved: &Map<String, Value>) -> R<()> {
     let mut map = builtin_defaults();

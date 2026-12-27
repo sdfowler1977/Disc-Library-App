@@ -567,7 +567,7 @@ fn analyze_reports_measurements_cues_and_defaults() {
 
     // The action-then-body spelling and the analyse alias reach the same
     // measurement with an explicit worker count.
-    let body = format!(r#"{{"input":"{input}","workers":2}}"#);
+    let body = json!({"input": input.clone(), "workers": 2}).to_string();
     let aliased = cli_ok(root, &["--audio-stem-separation", "analyse", &body]);
     assert_eq!(aliased["action"], json!("analyze"));
     assert_eq!(aliased["frames"], json!(FRAMES));
@@ -1045,39 +1045,60 @@ fn path_safety_refuses_traversal_symlinks_and_clobbers() {
     // A symlink destination is refused rather than written through.
     let symlink_dir = root.join("symlinked");
     fs::create_dir_all(&symlink_dir).expect("the symlink folder is created");
-    std::os::unix::fs::symlink(mix.display().to_string(), symlink_dir.join("mix - vocals.wav"))
-        .expect("the symlink is created");
-    let refused = stem_call_fails(
-        root,
-        &json!({
-            "action": "separate",
-            "input": input.clone(),
-            "output_dir": symlink_dir.display().to_string(),
-        }),
-    );
-    assert!(
-        refused.contains("refusing to write through the symlink"),
-        "{refused}"
-    );
-    // The symlink still points at the source: nothing was written through it.
-    assert!(std::fs::symlink_metadata(symlink_dir.join("mix - vocals.wav"))
-        .unwrap()
-        .file_type()
-        .is_symlink());
+    #[cfg(unix)]
+    let file_link_ok = std::os::unix::fs::symlink(
+        mix.display().to_string(),
+        symlink_dir.join("mix - vocals.wav"),
+    )
+    .is_ok();
+    #[cfg(windows)]
+    let file_link_ok = std::os::windows::fs::symlink_file(
+        mix.display().to_string(),
+        symlink_dir.join("mix - vocals.wav"),
+    )
+    .is_ok();
+    if file_link_ok {
+        let refused = stem_call_fails(
+            root,
+            &json!({
+                "action": "separate",
+                "input": input.clone(),
+                "output_dir": symlink_dir.display().to_string(),
+            }),
+        );
+        assert!(
+            refused.contains("refusing to write through the symlink"),
+            "{refused}"
+        );
+        // The symlink still points at the source: nothing was written through it.
+        assert!(std::fs::symlink_metadata(symlink_dir.join("mix - vocals.wav"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
 
     // A symlinked output directory is refused, and so is a file used as one.
     let dir_link = root.join("dir-link");
-    std::os::unix::fs::symlink(symlink_dir.display().to_string(), &dir_link)
-        .expect("the directory symlink is created");
-    let refused = stem_call_fails(
-        root,
-        &json!({
-            "action": "separate",
-            "input": input.clone(),
-            "output_dir": dir_link.display().to_string(),
-        }),
-    );
-    assert!(refused.contains("refusing to write into the symlink"), "{refused}");
+    #[cfg(unix)]
+    let dir_link_ok =
+        std::os::unix::fs::symlink(symlink_dir.display().to_string(), &dir_link).is_ok();
+    #[cfg(windows)]
+    let dir_link_ok =
+        std::os::windows::fs::symlink_dir(symlink_dir.display().to_string(), &dir_link).is_ok();
+    if dir_link_ok {
+        let refused = stem_call_fails(
+            root,
+            &json!({
+                "action": "separate",
+                "input": input.clone(),
+                "output_dir": dir_link.display().to_string(),
+            }),
+        );
+        assert!(
+            refused.contains("refusing to write into the symlink"),
+            "{refused}"
+        );
+    }
     let file_as_dir = root.join("not-a-dir");
     fs::write(&file_as_dir, b"placeholder").expect("the placeholder file is written");
     let refused = stem_call_fails(
@@ -1345,7 +1366,7 @@ fn served_mcp_closed_schema_and_both_call_forms() {
     // The envelope forms: the request as JSON text or as a nested object.
     let envelope_text = server.call(
         "audio_stem_separation",
-        json!({"input": format!(r#"{{"action":"analyze","input":"{input}"}}"#)}),
+        json!({"input": json!({"action": "analyze", "input": input.clone()}).to_string()}),
     );
     assert_eq!(envelope_text["isError"], json!(false), "{envelope_text}");
     assert_eq!(
