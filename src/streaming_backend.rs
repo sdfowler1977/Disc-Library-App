@@ -45,7 +45,6 @@ use crate::media_pipeline::aac::{AacEncoder, AacPcmStream};
 use crate::media_pipeline::compute::ComputeTopology;
 use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
 use crate::media_pipeline::scale::{rescale_yuv420p, Resampler};
-use crate::media_pipeline::types::MemoryPolicy;
 use crate::replay_buffer::ReplayBuffer;
 use crate::screen_capture::config::EncoderPreference;
 use crate::screen_capture::frame::Frame as StudioBgraFrame;
@@ -59,16 +58,11 @@ use crate::screen_capture::studio::stream::{
 };
 use crate::screen_capture::studio::whip::{WhipEncoderFeedback, WhipStreamSink};
 
-const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(15);
 
-// ---------------------------------------------------------------------------
-// Persistent process-wide virtual camera sink (shared with capture recorder)
-// ---------------------------------------------------------------------------
-
-#[path = "virtual_camera.rs"]
-mod virtual_camera;
-pub(crate) use virtual_camera::publish_live_recorder_vcam_frame;
-use virtual_camera::{live_vcam_slot, LiveVcamState};
+mod camera;
+use camera::{live_vcam_slot, LiveVcamState};
+pub(crate) use camera::publish_live_recorder_vcam_frame;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -732,8 +726,7 @@ impl SendLiveEncoder {
                             crate::media_pipeline::h264::RateControlMode::Cbr
                         )
                     {
-                        sw.encode_yuv420p_checked(topo, y, u, v, pts_us, force_key)
-                            .unwrap_or_else(|_| sw.encode_yuv420p(topo, y, u, v, pts_us, force_key))
+                        sw.encode_yuv420p_checked(topo, y, u, v, pts_us, force_key)?
                     } else {
                         sw.encode_yuv420p(topo, y, u, v, pts_us, force_key)
                     };
@@ -889,12 +882,7 @@ fn accelerators_enabled_by_policy() -> bool {
             }
         }
     }
-    if crate::queue::home().join("settings").is_file()
-        && crate::queue::Config::load()
-            .device
-            .trim()
-            .eq_ignore_ascii_case("cpu")
-    {
+    if crate::queue_device::saved_device_is_cpu(&crate::queue::home()) {
         return false;
     }
     true
@@ -1686,12 +1674,7 @@ fn generate_structured_i420_frame(sequence: u64, width: u32, height: u32) -> Fra
 }
 
 fn active_compute_topology() -> ComputeTopology {
-    let policy = match crate::memory_budget::shared_config().mode {
-        disc_library::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
-        disc_library::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
-        disc_library::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
-    };
-    ComputeTopology::discover(policy, accelerators_enabled_by_policy())
+    crate::media_pipeline::active_topology(accelerators_enabled_by_policy())
 }
 
 fn rescale_i420_bytes(

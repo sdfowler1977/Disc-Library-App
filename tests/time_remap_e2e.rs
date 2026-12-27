@@ -150,6 +150,54 @@ fn mkv_source(work: &Work) -> PathBuf {
     path
 }
 
+/// The six pictures span exactly fifteen 30000/1001 frames and 24,024
+/// samples at 48 kHz. Luma advances by 1000 codes per 1001/60000 second.
+fn variable_movie(work: &Work, pcm: &[i32]) -> PathBuf {
+    use disc_library::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
+    use media_pipeline::mp4::{AudioTrackSpec, Mp4Brand, Mp4Writer};
+
+    let path = work.file("variable.mov");
+    let mut writer = Mp4Writer::create(&path, 32, 16, 12, &MediaTags::default(), &[]).unwrap();
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_picture_rate(60_000, 1001).unwrap();
+    writer.set_video_codec(*b"Y416", [0; 4], Vec::new());
+    let audio = (!pcm.is_empty())
+        .then(|| writer.add_audio(AudioTrackSpec::pcm("Sound", *b"eng", 48_000, 2, 24)));
+    for level in [10_001, 13_001, 17_001, 23_001, 30_001, 38_001] {
+        let frame = YuvPicture::new(
+            32,
+            16,
+            16,
+            ChromaSubsampling::Yuv444,
+            ColorMetadata::bt709(),
+            vec![level; 32 * 16],
+            vec![24_001; 32 * 16],
+            vec![40_003; 32 * 16],
+            None,
+        )
+        .unwrap();
+        let (_, packed) = footage::pack_yuv16(&frame).unwrap();
+        writer.write_video_sample(&packed, true).unwrap();
+    }
+    writer
+        .set_video_durations(&[3003, 4004, 6006, 7007, 8008, 2002])
+        .unwrap();
+    if let Some(track) = audio {
+        assert_eq!(pcm.len(), 24_024 * 2);
+        for samples in pcm.chunks(1024 * 2) {
+            let mut bytes = Vec::with_capacity(samples.len() * 3);
+            for sample in samples {
+                bytes.extend_from_slice(&sample.to_be_bytes()[1..]);
+            }
+            writer
+                .write_audio_sample_with_duration(track, &bytes, (samples.len() / 2) as u32)
+                .unwrap();
+        }
+    }
+    writer.finish().unwrap();
+    path
+}
+
 /// A real MPEG-2 elementary stream, not an MP4 and not a wrapper at all.
 fn m2v_source(work: &Work) -> PathBuf {
     let path = work.file("source.m2v");
@@ -496,6 +544,7 @@ fn assert_receipt_shape(receipt: &Value) {
     assert_eq!(
         exec_keys,
         [
+            "timing",
             "device_id",
             "device_name",
             "engine",
@@ -1355,6 +1404,10 @@ fn strict_validation_refuses_before_writing_any_file() {
     case(json!({"ramp_shape": "zigzag"}), "Unknown ramp_shape");
     case(json!({"bit_depth": 9}), "Invalid bit_depth");
     case(json!({"chroma": "411"}), "Unknown chroma");
+    case(
+        json!({"cfr": false, "target_fps": "30000/1001"}),
+        "target_fps",
+    );
     case(json!({"qp": 99}), "Invalid qp");
     case(json!({"crf": 60.0}), "Invalid crf");
     case(json!({"passes": 3}), "Invalid passes");
@@ -1458,7 +1511,7 @@ fn strict_validation_refuses_before_writing_any_file() {
         malformed.contains("Expected a JSON object"),
         "{malformed} (refusal #{refused})"
     );
-    assert_eq!(refused, 47, "every refusal case ran");
+    assert_eq!(refused, 48, "every refusal case ran");
     let duplicate = work.cli_fail("time_remap", r#"{"speed":1,"speed":2}"#);
     assert!(
         duplicate.to_lowercase().contains("duplicate"),
@@ -1861,6 +1914,207 @@ fn rate_control_modes_vbr_1pass_2pass_cbr_cqp_crf_lossless_and_cfr_fps() {
     );
     let dec_ntsc = footage::read(&ntsc).unwrap();
     assert_eq!(dec_ntsc.fps, (24_000, 1001));
+}
+
+#[test]
+fn variable_movie_preserves_intervals_and_samples_rational_cfr_by_presentation_time() {
+    let work = Work::new("variable-timing");
+    let source = variable_movie(&work, &[]);
+    // Round each absolute boundary, including the last end. The last picture
+    // lasts a quarter as long as its predecessor.
+    let starts = [
+        0,
+        50_050_000,
+        116_783_333,
+        216_883_333,
+        333_666_667,
+        467_133_333,
+        500_500_000,
+    ];
+    let header = footage::probe_precision_header(&source).unwrap();
+    assert_eq!(header.presentation_ns().unwrap(), starts);
+
+    let avi = work.file("intervals.avi");
+    let error = work.cli_fail(
+        "time_remap",
+        &json!({"source": source, "output": avi, "speed": 1.0, "cfr": false}).to_string(),
+    );
+    assert!(error.contains("variable frame"), "{error}");
+    assert!(!avi.exists());
+
+    let variable = work.file("intervals.mkv");
+    let receipt = work.cli(
+        "time_remap",
+        json!({"source": source, "output": variable, "speed": 1.0,
+               "interpolation": "blend", "cfr": false}),
+    );
+    assert_eq!(receipt["video_frames"], 6);
+    let index = legacy_footage::probe_matroska_precision_index(&variable).unwrap();
+    assert_eq!(index.video_presentation_ns, starts);
+    let timing = &receipt["execution"]["timing"];
+    assert_eq!(timing["mode"], "preserve");
+    assert_eq!(timing["source_presentation_times"], true);
+    assert_eq!(timing["duration_ns"], starts[6]);
+
+    let reverse = work.file("reverse.mkv");
+    work.cli(
+        "time_remap",
+        json!({"source": source, "output": reverse, "speed": 1.0,
+               "direction": "reverse", "interpolation": "blend", "cfr": false}),
+    );
+    let index = legacy_footage::probe_matroska_precision_index(&reverse).unwrap();
+    let reversed: Vec<_> = starts.iter().rev().map(|&ns| 500_500_000 - ns).collect();
+    assert_eq!(index.video_presentation_ns, reversed);
+
+    let constant = work.file("rational.mkv");
+    let receipt = work.cli(
+        "time_remap",
+        json!({"source": source, "output": constant, "speed": 1.0,
+               "interpolation": "blend", "cfr": true, "target_fps": "30000/1001"}),
+    );
+    assert_eq!(receipt["video_frames"], 15);
+    let index = legacy_footage::probe_matroska_precision_index(&constant).unwrap();
+    let clock: Vec<_> = (0..=15u64)
+        .map(|i| (i * 1001 * 1_000_000_000 + 15_000) / 30_000)
+        .collect();
+    assert_eq!(index.video_presentation_ns, clock);
+    let timing = &receipt["execution"]["timing"];
+    assert_eq!(timing["mode"], "constant");
+    assert_eq!(timing["nominal_fps_num"], 30_000);
+    assert_eq!(timing["nominal_fps_den"], 1001);
+    assert_eq!(timing["duration_ns"], clock[15]);
+
+    let levels = [10_001u16, 13_001, 17_001, 23_001, 30_001, 38_001];
+    for (path, expected) in [
+        (variable, levels.to_vec()),
+        (reverse, levels.into_iter().rev().collect()),
+        (constant, (0..15).map(|i| 10_001 + i * 2000).collect()),
+    ] {
+        let clip = footage::read_precision(&path).unwrap();
+        assert_eq!(clip.frames.len(), expected.len());
+        for (i, (picture, level)) in clip.frames.iter().zip(expected).enumerate() {
+            let footage::PrecisionFrame::Yuv(frame) = picture else {
+                panic!("expected YUV")
+            };
+            assert_eq!(frame.bit_depth(), 16);
+            assert!(
+                frame.y().iter().all(|&v| v == level),
+                "{path:?} frame {i} expected {level}, got {}",
+                frame.y()[0]
+            );
+            assert_eq!(frame.cb(), &[24_001; 32 * 16]);
+            assert_eq!(frame.cr(), &[40_003; 32 * 16]);
+        }
+    }
+}
+
+#[test]
+fn concurrent_remaps_publish_one_complete_movie_without_replacing_the_winner() {
+    let work = Work::new("publication");
+    let source = variable_movie(&work, &[]);
+    let directory = work.file("destination");
+    fs::create_dir(&directory).unwrap();
+    let output = directory.join("movie.mov");
+    let start = std::sync::Barrier::new(2);
+    let render = |direction: &str| {
+        let request = json!({
+            "source": source, "output": output, "speed": 1.0, "direction": direction,
+            "cfr": false, "interpolation": "blend", "accelerator": "cpu"
+        })
+        .to_string();
+        start.wait();
+        work.run(&["--time-remap", &request])
+    };
+    let (forward, reverse) = std::thread::scope(|scope| {
+        let reverse = scope.spawn(|| render("reverse"));
+        (render("forward"), reverse.join().unwrap())
+    });
+    assert_ne!(
+        forward.status.success(),
+        reverse.status.success(),
+        "expected one publisher, got forward {forward:?} and reverse {reverse:?}"
+    );
+    let mut expected = footage::read_precision(&source).unwrap().frames;
+    let (winner, loser) = if forward.status.success() {
+        (forward, reverse)
+    } else {
+        expected.reverse();
+        (reverse, forward)
+    };
+    let refusal = String::from_utf8_lossy(&loser.stderr).to_ascii_lowercase();
+    assert!(
+        [
+            "new path",
+            "exists",
+            "overwrite",
+            "os error 17)",
+            "os error 80)",
+            "os error 183)"
+        ]
+        .iter()
+        .any(|reason| refusal.contains(reason)),
+        "expected an output collision, got {refusal}"
+    );
+    let receipt: Value = serde_json::from_slice(&winner.stdout).unwrap();
+    assert_eq!(receipt["output"], json!(output));
+    assert_eq!(
+        receipt["execution"]["bytes_written"],
+        fs::metadata(&output).unwrap().len()
+    );
+    let actual = footage::read_precision(&output).unwrap().frames;
+    assert_eq!(actual.len(), expected.len());
+    for (i, (left, right)) in actual.iter().zip(&expected).enumerate() {
+        let (footage::PrecisionFrame::Yuv(left), footage::PrecisionFrame::Yuv(right)) =
+            (left, right)
+        else {
+            panic!("expected YUV")
+        };
+        assert_eq!(
+            left, right,
+            "published picture {i} differs from the winning edit"
+        );
+    }
+    let files: Vec<_> = fs::read_dir(directory)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files, [output], "publication left temporary files");
+}
+
+#[test]
+fn pcm_precision_and_signed_codes_survive_movie_and_matroska_remapping() {
+    let work = Work::new("pcm-precision");
+    let mut codes: Vec<i32> = (0..24_024)
+        .flat_map(|i| [i * 257 + 1, -(i * 271 + 1)])
+        .collect();
+    codes[2..4].copy_from_slice(&[8_388_607, -8_388_608]);
+    let source = variable_movie(&work, &codes);
+    let source_clock = footage::probe_precision_header(&source).unwrap();
+    let matroska = work.file("sound.mkv");
+    let movie = work.file("sound.mov");
+    // Leave both audio codec and sample depth unset on each leg. The
+    // Matroska reader must recover the precision for the return trip.
+    for (input, output) in [(&source, &matroska), (&matroska, &movie)] {
+        let receipt = work.cli(
+            "time_remap",
+            json!({"source": input, "output": output, "speed": 1.0, "cfr": false,
+                   "audio_mode": "resample", "interpolation": "blend"}),
+        );
+        assert_eq!(receipt["audio_frames"], 24_024);
+        assert_eq!(receipt["execution"]["precision"]["audio_codec"], "pcm");
+        assert_eq!(receipt["execution"]["precision"]["audio_bit_depth"], 24);
+        let header = footage::probe_precision_header(output).unwrap();
+        assert_eq!(header.presentation_ns(), source_clock.presentation_ns());
+        let clip = footage::read_precision(output).unwrap();
+        assert_eq!(clip.audio.len(), 1);
+        let track = &clip.audio[0];
+        assert_eq!((track.sample_rate, track.channels), (48_000, 2));
+        assert_eq!(track.source_pcm_bits, Some(24));
+        assert_eq!(track.samples.len(), codes.len());
+        for (i, (&sample, &code)) in track.samples.iter().zip(&codes).enumerate() {
+            assert_eq!(sample * 8_388_608.0, code as f32, "{output:?} sample {i}");
+        }
+    }
 }
 
 #[test]
@@ -2271,6 +2525,9 @@ fn ac3_real_pcm_encoding_roundtrips_tone_in_mp4_mkv_and_ts() {
             "output": out_51,
             "speed": 1.0,
             "video_codec": "h264",
+            "bit_depth": 8,
+            "chroma": "420",
+            "preserve_alpha": false,
             "audio_codec": "ac3",
             "audio_bitrate_kbps": 448,
             "interpolation": "blend"
@@ -2333,6 +2590,103 @@ fn h264_lossless_mode_roundtrips_yuv420p_with_zero_pixel_error() {
         assert_eq!(p_out.y, p_src.y, "H.264 lossless Y plane differed on frame {i}");
         assert_eq!(p_out.u, p_src.u, "H.264 lossless U plane differed on frame {i}");
         assert_eq!(p_out.v, p_src.v, "H.264 lossless V plane differed on frame {i}");
+    }
+}
+
+#[test]
+fn reordered_matroska_avc_remaps_the_decoded_pictures_in_display_order() {
+    use media_pipeline::h264::{BaselineH264Decoder, H264EncoderConfig, RealH264Encoder};
+    use media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
+
+    let work = Work::new("picture-order");
+    let source = work.file("reordered.mkv");
+    let topology = media_pipeline::active_topology(false);
+    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig {
+        b_frames: 1,
+        ..H264EncoderConfig::new(64, 48, 25, 4000)
+    });
+    let track = MkvTrackSpec {
+        track_number: 1,
+        codec_id: "V_MPEG4/ISO/AVC".into(),
+        codec_private: encoder.avcc_record(),
+        language: *b"und",
+        name: "Picture".into(),
+        default_track: true,
+        kind: MkvTrackKind::Video {
+            width: 64,
+            height: 48,
+            default_duration_ns: 40_000_000,
+            colour: Default::default(),
+            bits_per_channel: 8,
+        },
+    };
+    let mut decoder = BaselineH264Decoder::from_avcc(&track.codec_private).unwrap();
+    let mut writer = MkvWriter::create(&source, "", &[track]).unwrap();
+    let mut coded = Vec::new();
+    for i in 0..7u8 {
+        coded.extend(encoder.encode_picture(
+            &topology,
+            &[40 + i * 25; 64 * 48],
+            &[90 + i * 6; 32 * 24],
+            &[160 - i * 5; 32 * 24],
+            u64::from(i) * 40_000,
+            i == 0,
+        ));
+    }
+    coded.extend(encoder.flush_pictures(&topology));
+    let mut reference = Vec::new();
+    let mut b_pictures = 0;
+    for (frame, _) in coded {
+        if frame.composition_offset_frames < 0 {
+            // The first slice starts at macroblock zero and carries B slice
+            // type 1 or 6 (unsigned Exp-Golomb), with no reference priority.
+            assert_eq!(frame.avcc_sample[4], 1);
+            let prefix = frame.avcc_sample[5];
+            assert!(prefix & 0xf0 == 0xa0 || prefix & 0xfc == 0x9c);
+            b_pictures += 1;
+        }
+        writer
+            .write_block(1, frame.pts_us / 1000, frame.keyframe, &frame.avcc_sample)
+            .unwrap();
+        // Establish the reference before opening the container. Decode in
+        // coded order, then associate each reconstruction with its own PTS.
+        let picture = decoder.decode_avcc_sample(&frame.avcc_sample).unwrap();
+        reference.push((frame.pts_us, (picture.y, picture.u, picture.v)));
+    }
+    writer.finish(Some(280)).unwrap();
+    assert_eq!(b_pictures, 3);
+    reference.sort_by_key(|(pts, _)| *pts);
+    assert!(reference.windows(2).all(|pair| pair[0].1 != pair[1].1));
+    let index = legacy_footage::probe_matroska_precision_index(&source).unwrap();
+    assert_eq!(index.video_display_to_decode, [0, 2, 1, 4, 3, 6, 5]);
+    let starts: Vec<_> = (0..=7u64).map(|i| i * 40_000_000).collect();
+    assert_eq!(index.video_presentation_ns, starts);
+
+    // Seek across anchor pictures with fewer cache entries than the GOP.
+    let mut reader = footage::PrecisionVideoReader::open(&source, 2).unwrap();
+    for i in [6, 1, 2, 5, 4, 0, 3] {
+        let footage::PrecisionFrame::Yuv(frame) = reader.load_frame(i).unwrap() else {
+            panic!("expected YUV")
+        };
+        assert_eq!(frame.to_yuv420p8(), reference[i].1, "seek to picture {i}");
+    }
+
+    let output = work.file("display.mp4");
+    let receipt = work.cli(
+        "time_remap",
+        json!({"source": source, "output": output, "speed": 1.0,
+               "video_codec": "h264", "rate_control": "lossless", "interpolation": "blend"}),
+    );
+    assert_eq!(receipt["video_frames"], 7);
+    let header = footage::probe_precision_header(&output).unwrap();
+    assert_eq!(header.presentation_ns().unwrap(), starts);
+    let result = footage::read_precision(&output).unwrap();
+    assert_eq!(result.frames.len(), reference.len());
+    for (frame, (pts, expected)) in result.frames.iter().zip(reference) {
+        let footage::PrecisionFrame::Yuv(yuv) = frame else {
+            panic!("expected YUV")
+        };
+        assert_eq!(yuv.to_yuv420p8(), expected, "picture at {pts} µs");
     }
 }
 
@@ -2475,6 +2829,45 @@ fn precision_yuv16_and_strict_precision_refusals() {
         assert!(err.contains(expect), "{name} error was {err:?} (expected {expect:?})");
         assert!(!out.exists(), "refused call {name} must not create output file");
     }
+
+    // Opting into one reduction must never implicitly opt into the other.
+    for (codec, extension, depth, chroma) in [
+        ("h264", "mp4", 8, "420"),
+        ("vp8", "webm", 8, "420"),
+        ("v210", "mov", 10, "422"),
+    ] {
+        for (field, value, missing) in [
+            ("bit_depth", json!(depth), "chroma"),
+            ("chroma", json!(chroma), "bit_depth"),
+        ] {
+            let out = work.file(&format!("implicit-{codec}-{missing}.{extension}"));
+            let mut request = json!({
+                "source": src_y416, "output": out, "speed": 1.0, "video_codec": codec
+            });
+            request[field] = value;
+            let err = work.cli_fail("time_remap", &request.to_string());
+            assert!(
+                err.contains(missing),
+                "expected {missing} guidance for {codec}, got {err}"
+            );
+            assert!(
+                !out.exists(),
+                "implicit {missing} reduction published {out:?}"
+            );
+        }
+    }
+    let explicit = work.file("reduced.mp4");
+    work.cli(
+        "time_remap",
+        json!({"source": src_y416, "output": explicit, "speed": 1.0,
+               "video_codec": "h264", "bit_depth": 8, "chroma": "420"}),
+    );
+    let clip = footage::read_precision(&explicit).unwrap();
+    assert_eq!(
+        (clip.bit_depth, clip.chroma),
+        (8, ChromaSubsampling::Yuv420)
+    );
+    assert_eq!(clip.frames.len(), 4);
 }
 
 #[test]
@@ -2933,7 +3326,7 @@ fn r16_predecode_memory_budget_streaming_and_r20_execution_receipt() {
             }),
         );
         assert_receipt_shape(&r_stream);
-        assert_eq!(r_stream["video_frames"], 48);
+        assert_eq!(r_stream["video_frames"], 48, "{tag} identity frame count");
         assert_eq!(r_stream["audio_tracks"], 2);
         assert_eq!(r_stream["execution"]["memory_policy"], "standard");
         assert_eq!(r_stream["execution"]["memory_ceiling_bytes"], 1_200_000);

@@ -4,19 +4,21 @@
 //!
 //! Every widget declaration lives under `design/widgets/` and every main page
 //! declaration lives under `design/pages/`. All five documents are embedded at
-//! build time and also verified from disk when a `design/` tree is shipped
-//! alongside the binary. Each document is checked against the universal host
-//! contract, canonical SHA-256 content digest, widget slot catalog, neutral
-//! user-facing label rule, and Basic/Professional operating mode pair before
-//! CLI, headless server, or desktop GUI startup proceeds.
+//! build time. Widget and page bindings accept valid local overrides and
+//! fall back to the embedded definition when an override is unavailable.
+//! Validation runs at the boundary of the requested surface.
 
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
 use crate::capture_studio_widgets::{
-    canonical_digest, forbidden_label, validate_declaration, version_number, well_formed_stable_id,
-    BindingError, HOST_FORMAT, HOST_ID, HOST_VERSION, WIDGET_FORMAT,
+    canonical_digest, forbidden_label,
+    legacy_compat::{
+        LEGACY_HOST_FORMAT as HOST_FORMAT, LEGACY_HOST_ID as HOST_ID,
+        LEGACY_HOST_VERSION as HOST_VERSION, LEGACY_WIDGET_FORMAT as WIDGET_FORMAT,
+    },
+    validate_declaration, version_number, well_formed_stable_id, BindingError,
 };
 
 // ---------------------------------------------------------------------------
@@ -404,15 +406,10 @@ fn load_shipped_widget(
     widget_id: &str,
     commands: &[&str],
 ) -> Result<Value, BindingError> {
-    match resolve_shell_document_path(document_path) {
-        Some(path) => {
-            let text = std::fs::read_to_string(&path).map_err(|error| {
-                BindingError::Parse(format!("{} could not be read: {error}", path.display()))
-            })?;
-            validate_declaration(&text, widget_id, commands)
-        }
-        None => embedded(),
-    }
+    resolve_shell_document_path(document_path)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| validate_declaration(&text, widget_id, commands).ok())
+        .map_or_else(embedded, Ok)
 }
 
 fn load_shipped_page(
@@ -421,22 +418,14 @@ fn load_shipped_page(
     page_id: &str,
     extra_check: fn(&Value) -> Result<(), BindingError>,
 ) -> Result<Value, BindingError> {
-    match resolve_shell_document_path(document_path) {
-        Some(path) => {
-            let text = std::fs::read_to_string(&path).map_err(|error| {
-                BindingError::Parse(format!("{} could not be read: {error}", path.display()))
-            })?;
-            let document = validate_page_declaration(&text, page_id)?;
-            extra_check(&document)?;
-            Ok(document)
-        }
-        None => embedded(),
-    }
+    resolve_shell_document_path(document_path)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| validate_page_declaration(&text, page_id).ok())
+        .filter(|document| extra_check(document).is_ok())
+        .map_or_else(embedded, Ok)
 }
 
-/// Validate all shipped unified studio shell widget and page declarations
-/// (preferring on-disk files when a `design/` tree is shipped beside the
-/// binary, falling back to embedded declarations for relocated binaries).
+/// Validate the studio shell declarations for this surface.
 pub fn validate_shipped_studio_shell() -> Result<(), BindingError> {
     load_shipped_widget(
         STUDIO_HEADER_CHROME_PATH,

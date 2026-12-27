@@ -1,14 +1,18 @@
-//! HEVC parameter parsing and a bounded PCM picture decoder.
+//! HEVC parameter parsing, Main/Main 10 decoder, and a bounded PCM compatibility decoder.
 //!
-//! This subset decodes layer-zero IDR pictures with one intra slice whose
+//! The compatibility subset decodes layer-zero IDR pictures with one intra slice whose
 //! whole picture is coded as an integer grid of 8 by 8, 8-bit 4:2:0 PCM
 //! coding units. It reads the samples from the coded picture. Cropped
 //! pictures, other coding-unit sizes, multiple slices, and non-PCM picture
 //! syntax are rejected instead of being approximated.
 
+#[path = "hevc/dec.rs"]
 pub mod dec;
+#[path = "hevc/dsp.rs"]
 mod dsp;
+#[path = "hevc/syntax.rs"]
 mod syntax;
+#[path = "hevc/tables.rs"]
 mod tables;
 
 use crate::hevc_av1::{
@@ -23,6 +27,30 @@ use tables::{
 };
 
 type R<T> = Result<T, String>;
+
+#[derive(Clone)]
+pub(crate) struct SignalPicture {
+    pub width: usize,
+    pub height: usize,
+    pub y: Vec<u16>,
+    pub u: Vec<u16>,
+    pub v: Vec<u16>,
+    pub depth: u8,
+    #[allow(dead_code)]
+    pub color: (Option<u16>, Option<u16>, Option<u16>, Option<bool>),
+}
+
+fn legacy_pcm_sequence(seq: &Sequence) -> bool {
+    seq.pcm_enabled
+        && seq.pcm_bit_depth_luma == 8
+        && seq.pcm_bit_depth_chroma == 8
+        && seq.min_cb_log2 == 3
+        && seq.max_cb_log2 == 3
+        && seq.min_pcm_log2 == 3
+        && seq.max_pcm_log2 == 3
+        && seq.pcm_loop_filter_disabled
+        && !seq.sao_enabled
+}
 
 const PCM_FLAG_INIT_VALUE: u8 = 0;
 
@@ -350,7 +378,9 @@ fn skip_short_term_sets(bits: &mut BitReader<'_>, count: usize) -> R<()> {
         } else {
             let negative = bits.ue()? as usize;
             let positive = bits.ue()? as usize;
-            let total = negative.checked_add(positive).ok_or("HEVC reference count overflow")?;
+            let total = negative
+                .checked_add(positive)
+                .ok_or("HEVC reference count overflow")?;
             if total > 64 {
                 return Err("HEVC reference set exceeds 64 entries".into());
             }
@@ -394,8 +424,10 @@ fn parse_sequence(nal: &[u8]) -> R<Sequence> {
     if bits.ue()? != 0 || bits.ue()? != 0 {
         return Err("HEVC PCM decoding supports 8-bit luma and chroma only".into());
     }
-    let log2_max_pic_order_cnt_lsb = bits.ue()?.checked_add(4)
-        .ok_or("HEVC picture-order field width overflow")? as usize;
+    let log2_max_pic_order_cnt_lsb =
+        bits.ue()?
+            .checked_add(4)
+            .ok_or("HEVC picture-order field width overflow")? as usize;
     if log2_max_pic_order_cnt_lsb > 32 {
         return Err("HEVC picture-order field exceeds 32 bits".into());
     }
@@ -419,17 +451,25 @@ fn parse_sequence(nal: &[u8]) -> R<Sequence> {
     bits.bit()?;
     let sao_enabled = bits.bit()?;
     let pcm_enabled = bits.bit()?;
-    let (pcm_bit_depth_luma, pcm_bit_depth_chroma, min_pcm_log2, max_pcm_log2, pcm_loop_filter_disabled) =
-        if pcm_enabled {
-            let luma = (bits.bits(4)? + 1) as u8;
-            let chroma = (bits.bits(4)? + 1) as u8;
-            let min = log2_size(bits.ue()?, "HEVC minimum PCM block size")?;
-            let max = min.checked_add(u8::try_from(bits.ue()?).map_err(|_| "HEVC PCM block difference is too large")?)
-                .ok_or("HEVC PCM block size overflow")?;
-            (luma, chroma, min, max, bits.bit()?)
-        } else {
-            (0, 0, 0, 0, false)
-        };
+    let (
+        pcm_bit_depth_luma,
+        pcm_bit_depth_chroma,
+        min_pcm_log2,
+        max_pcm_log2,
+        pcm_loop_filter_disabled,
+    ) = if pcm_enabled {
+        let luma = (bits.bits(4)? + 1) as u8;
+        let chroma = (bits.bits(4)? + 1) as u8;
+        let min = log2_size(bits.ue()?, "HEVC minimum PCM block size")?;
+        let max = min
+            .checked_add(
+                u8::try_from(bits.ue()?).map_err(|_| "HEVC PCM block difference is too large")?,
+            )
+            .ok_or("HEVC PCM block size overflow")?;
+        (luma, chroma, min, max, bits.bit()?)
+    } else {
+        (0, 0, 0, 0, false)
+    };
     let short_term_count = bits.ue()? as usize;
     skip_short_term_sets(&mut bits, short_term_count)?;
     if bits.bit()? {
@@ -1220,8 +1260,114 @@ impl HevcCabacEncoder {
         }
     }
 
+    // pcm_flag is a terminate bin. Its flush is followed by zero alignment
+    // and raw samples, then a fresh arithmetic engine for the next CTU.
+    fn encode_pcm_flush(&mut self) {
+        self.range -= 2;
+        self.low += u32::from(self.range);
+        self.range = 2;
+        self.renorm();
+        self.put_bit(((self.low >> 9) & 1) as u8);
+        self.write_raw_bit(((self.low >> 8) & 1) as u8);
+        // Emit the ninth arithmetic bit before pcm_alignment_zero_bit.
+        self.write_raw_bit(((self.low >> 7) & 1) as u8);
+        while self.cur_bits != 0 {
+            self.write_raw_bit(0);
+        }
+    }
+
     fn finish_bytes(self) -> Vec<u8> {
         self.out
+    }
+}
+
+/// A minimum-size intra CU must signal its partition before either payload.
+struct IntraPartition<'a>(&'a mut HevcCabacEncoder);
+
+impl<'a> IntraPartition<'a> {
+    fn full_block(coder: &'a mut HevcCabacEncoder) -> Self {
+        coder.encode_bin(ctx::PART_MODE, 1);
+        Self(coder)
+    }
+
+    fn pcm(self) {
+        self.0.encode_pcm_flush();
+    }
+
+    fn transformed(self) -> &'a mut HevcCabacEncoder {
+        self.0
+    }
+}
+
+/// Syntax shared by the lossless writer and reader. The SPS fixes the CTU and
+/// PCM block to the same size; the PPS does not signal transquant bypass.
+struct PrecisionPcmSyntax {
+    ctu_size: usize,
+    bit_depth: usize,
+}
+
+impl PrecisionPcmSyntax {
+    fn from_sequence(sequence: &PrecisionSequence, picture: &Picture) -> R<Self> {
+        if !sequence.pcm_enabled || sequence.min_cb_log2 != 4
+            || sequence.max_cb_log2 != 4 || sequence.min_pcm_log2 != 4
+            || sequence.max_pcm_log2 != 4 || picture.transquant_bypass
+            || sequence.pcm_bit_depth_luma != sequence.bit_depth
+            || sequence.pcm_bit_depth_chroma != sequence.bit_depth
+        {
+            return Err("HEVC PCM requires matching 16x16 SPS blocks and PPS syntax".into());
+        }
+        Ok(Self { ctu_size: 16, bit_depth: usize::from(sequence.bit_depth) })
+    }
+
+    fn write_ctu(&self, part_context: &mut HevcCabacState, first: bool) -> Vec<u8> {
+        debug_assert_eq!(self.ctu_size, 16);
+        debug_assert!(matches!(self.bit_depth, 8 | 10 | 12));
+        let mut cabac = HevcCabacEncoder::new(26);
+        cabac.ctxs[ctx::PART_MODE] = *part_context;
+        if !first { cabac.encode_terminate(0); } // preceding CTU is not the last
+        IntraPartition::full_block(&mut cabac).pcm();
+        *part_context = cabac.ctxs[ctx::PART_MODE];
+        cabac.finish_bytes()
+    }
+
+    fn read_ctu(&self, bits: &mut BitReader<'_>, part_context: &mut HevcCabacState, first: bool) -> R<()> {
+        debug_assert_eq!(self.ctu_size, 16);
+        debug_assert!(matches!(self.bit_depth, 8 | 10 | 12));
+        let mut range = 510u32;
+        let mut offset = bits.bits(9)?;
+        if !first {
+            range -= 2;
+            if offset >= range { return Err("HEVC PCM slice ended before its next CTU".into()); }
+            while range < 256 {
+                range <<= 1;
+                offset = (offset << 1) | u32::from(bits.bit()?);
+            }
+        }
+        let q = ((range >> 6) & 3) as usize;
+        let lps = u32::from(RANGE_TAB_LPS[usize::from(part_context.state)][q]);
+        range -= lps;
+        let bin = if offset >= range {
+            offset -= range;
+            range = lps;
+            let bin = 1 - part_context.mps;
+            if part_context.state == 0 { part_context.mps ^= 1; }
+            part_context.state = TRANS_IDX_LPS[usize::from(part_context.state)];
+            bin
+        } else {
+            part_context.state = TRANS_IDX_MPS[usize::from(part_context.state)];
+            part_context.mps
+        };
+        if bin != 1 { return Err("HEVC PCM CTU must signal PART_2Nx2N".into()); }
+        while range < 256 {
+            range <<= 1;
+            offset = (offset << 1) | u32::from(bits.bit()?);
+        }
+        range -= 2;
+        if offset < range { return Err("HEVC PCM CTU pcm_flag is zero".into()); }
+        while bits.position % 8 != 0 {
+            if bits.bit()? { return Err("HEVC PCM alignment padding is not zero".into()); }
+        }
+        Ok(())
     }
 }
 
@@ -2541,13 +2687,17 @@ impl HevcPrecisionIntraEncoder {
         let total_ctus = ctu_cols * ctu_rows;
         let bd = usize::from(self.bit_depth);
         let max_val = (1u64 << bd) - 1;
+        let syntax = PrecisionPcmSyntax::from_sequence(
+            &parse_precision_sequence(&self.sps)?, &parse_picture(&self.pps)?,
+        )?;
+        let mut part_context = HevcCabacState::from_init(CABAC_INIT_VALUES[0][ctx::PART_MODE], 26);
 
         for idx in 0..total_ctus {
             let cy = idx / ctu_cols;
             let cx = idx % ctu_cols;
-            let prefix = if idx == 0 { [0xFE, 0x80] } else { [0xFD, 0x80] };
+            let prefix = syntax.write_ctu(&mut part_context, idx == 0);
+            b.bit_pos += prefix.len() * 8;
             b.bytes.extend_from_slice(&prefix);
-            b.bit_pos += 16;
             for dy in 0..16 {
                 let py = (cy * 16 + dy).min(self.display_h - 1);
                 for dx in 0..16 {
@@ -2571,8 +2721,11 @@ impl HevcPrecisionIntraEncoder {
             }
             debug_assert!(b.bit_pos % 8 == 0);
         }
-        b.bytes.extend_from_slice(&[0xFE, 0x80]);
-        b.bit_pos += 16;
+        let mut end = HevcCabacEncoder::new(26);
+        end.encode_terminate(1); // end_of_slice_segment_flag
+        let end = end.finish_bytes();
+        b.bit_pos += end.len() * 8;
+        b.bytes.extend_from_slice(&end);
         Ok(Self::wrap_nal(19, &b.bytes))
     }
 
@@ -2667,7 +2820,7 @@ impl HevcPrecisionIntraEncoder {
             let y0 = cy * 16;
 
             // 1. part_mode = Part2Nx2N (16x16 single PU)
-            cabac.encode_bin(ctx::PART_MODE, 1);
+            let mut cabac = IntraPartition::full_block(&mut cabac).transformed();
 
             // 2. Choose best luma intra mode from {Planar(0), DC(1), Horizontal(10), Vertical(26)}
             let avail_luma = |px: i32, py: i32| -> bool {
@@ -3345,18 +3498,12 @@ fn decode_precision_pcm_idr(
     let ctu_rows = coded_h / ctu_size;
 
     if ctu_size == 16 {
-        // 16x16 PCM CTU encoding uses ITU-T H.265 EncodeTerminate(1) (`[0xFE, 0x80]`
-        // for CTU 0, `[0xFD, 0x80]` for CTU 1..N-1, `[0xFE, 0x80]` end-of-slice).
+        let syntax = PrecisionPcmSyntax::from_sequence(sequence, picture)?;
+        let mut part_context = HevcCabacState::from_init(CABAC_INIT_VALUES[0][ctx::PART_MODE], 26);
         for idx in 0..(ctu_cols * ctu_rows) {
             let cy = idx / ctu_cols;
             let cx = idx % ctu_cols;
-            let marker = bits.bits(16)? as u16;
-            let expected = if idx == 0 { 0xFE80 } else { 0xFD80 };
-            if marker != expected {
-                return Err(format!(
-                    "HEVC 16x16 PCM CTU marker mismatch (expected 0x{expected:04X}, got 0x{marker:04X})"
-                ));
-            }
+            syntax.read_ctu(&mut bits, &mut part_context, idx == 0)?;
             for dy in 0..16 {
                 for dx in 0..16 {
                     y_coded[(cy * 16 + dy) * coded_w + cx * 16 + dx] = bits.bits(bd)? as u16;
@@ -3820,7 +3967,7 @@ pub fn decode_hvcc_precision(
 ///
 /// The returned picture bytes are packed RGB24 in display order. Supports
 /// legacy 8x8 PCM IDR, precision 16x16 PCM IDR (8/10/12-bit, 4:2:0/4:2:2/4:4:4),
-/// and full HEVC Main Profile 8-bit 4:2:0 streams.
+/// and HEVC Main/Main 10 4:2:0 streams.
 pub fn decode_hvcc_samples(
     configuration: &[u8],
     samples: &[Vec<u8>],
@@ -3857,17 +4004,7 @@ pub fn decode_hvcc_samples(
             .find(|nal| {
                 parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
             })
-            .is_some_and(|sps| {
-                parse_sequence(sps).is_ok_and(|seq| {
-                    seq.pcm_enabled
-                        && !seq.conformance_window
-                        && !seq.sao_enabled
-                        && seq.min_cb_log2 == 3
-                        && seq.max_cb_log2 == 3
-                        && seq.min_pcm_log2 == 3
-                        && seq.max_pcm_log2 == 3
-                })
-            });
+            .is_some_and(|sps| parse_sequence(sps).is_ok_and(|seq| legacy_pcm_sequence(&seq)));
         if sps_is_legacy_pcm {
             return decode_nals(&parameter_sets, &access_units);
         }
@@ -3896,7 +4033,13 @@ pub fn decode_hvcc_samples(
     let (width, height, yuv_frames) = decode_hvcc_samples_yuv420p(configuration, samples)?;
     let mut rgb_frames = Vec::with_capacity(yuv_frames.len());
     for frame in &yuv_frames {
-        rgb_frames.push(yuv420p_to_rgb24(&frame.y, &frame.u, &frame.v, frame.width, frame.height)?);
+        rgb_frames.push(yuv420p_to_rgb24(
+            &frame.y,
+            &frame.u,
+            &frame.v,
+            frame.width,
+            frame.height,
+        )?);
     }
     Ok((width, height, rgb_frames))
 }
@@ -3929,17 +4072,7 @@ fn decode_annexb_stream(data: &[u8]) -> R<(usize, usize, Option<(u32, u32)>, Vec
         .find(|nal| {
             parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
         })
-        .is_some_and(|sps| {
-            parse_sequence(sps).is_ok_and(|seq| {
-                seq.pcm_enabled
-                    && !seq.conformance_window
-                    && !seq.sao_enabled
-                    && seq.min_cb_log2 == 3
-                    && seq.max_cb_log2 == 3
-                    && seq.min_pcm_log2 == 3
-                    && seq.max_pcm_log2 == 3
-            })
-        });
+        .is_some_and(|sps| parse_sequence(sps).is_ok_and(|seq| legacy_pcm_sequence(&seq)));
 
     if sps_is_legacy_pcm {
         let mut access_units = Vec::new();
@@ -3954,7 +4087,9 @@ fn decode_annexb_stream(data: &[u8]) -> R<(usize, usize, Option<(u32, u32)>, Vec
             .find(|nal| {
                 parse_nal_header(nal).is_ok_and(|header| header.unit_type == SEQUENCE_PARAMETER_SET)
             })
-            .ok_or_else(|| "HEVC elementary stream carries no sequence parameter set".to_string())?;
+            .ok_or_else(|| {
+                "HEVC elementary stream carries no sequence parameter set".to_string()
+            })?;
         let frame_rate = parse_sequence(sps)?.frame_rate;
         let (width, height, pictures) = decode_nals(&parameter_sets, &access_units)?;
         return Ok((width, height, frame_rate, pictures));
@@ -3963,7 +4098,13 @@ fn decode_annexb_stream(data: &[u8]) -> R<(usize, usize, Option<(u32, u32)>, Vec
     let (width, height, frame_rate, yuv_frames) = dec::decode_annexb_yuv420p(data)?;
     let mut rgb_frames = Vec::with_capacity(yuv_frames.len());
     for frame in &yuv_frames {
-        rgb_frames.push(yuv420p_to_rgb24(&frame.y, &frame.u, &frame.v, frame.width, frame.height)?);
+        rgb_frames.push(yuv420p_to_rgb24(
+            &frame.y,
+            &frame.u,
+            &frame.v,
+            frame.width,
+            frame.height,
+        )?);
     }
     Ok((width, height, frame_rate, rgb_frames))
 }
@@ -4376,6 +4517,49 @@ mod tests {
             decode_annexb_timed(&elementary).expect("VUI-timed picture");
         assert_eq!((width, height, fps_num, fps_den), (16, 16, 30000, 1001));
         assert_eq!(pictures.len(), 1);
+    }
+
+    #[test]
+    fn pcm_cabac_part_mode_precedes_pcm_flag_and_restarts_each_ctu() {
+        let syntax = PrecisionPcmSyntax { ctu_size: 16, bit_depth: 10 };
+        let mut encoder_context = HevcCabacState::from_init(CABAC_INIT_VALUES[0][ctx::PART_MODE], 26);
+        let mut decoder_context = encoder_context;
+        let mut stream = Vec::new();
+        for idx in 0..4 {
+            stream.extend_from_slice(&syntax.write_ctu(&mut encoder_context, idx == 0));
+            stream.extend_from_slice(&[0x55; 16]); // representative PCM payload
+        }
+        // QP 26, init 184 gives MPS 1, range 510-240-2, then 508-227-2.
+        assert_eq!(&stream[..2], &[0x86, 0x00]);
+        assert_eq!(&stream[18..20], &[0x8b, 0x80]);
+        let mut bits = BitReader::new(&stream);
+        for idx in 0..4 {
+            syntax.read_ctu(&mut bits, &mut decoder_context, idx == 0).expect("CABAC PCM CTU");
+            for _ in 0..16 { assert_eq!(bits.bits(8).unwrap(), 0x55); }
+        }
+        assert_eq!(bits.position, stream.len() * 8);
+        assert_eq!(encoder_context.state, decoder_context.state);
+        assert_eq!(encoder_context.mps, decoder_context.mps);
+    }
+
+    #[test]
+    fn pcm_cabac_rejects_a_missing_part_mode() {
+        let syntax = PrecisionPcmSyntax { ctu_size: 16, bit_depth: 8 };
+        let mut context = HevcCabacState::from_init(CABAC_INIT_VALUES[0][ctx::PART_MODE], 26);
+        let mut bad = HevcCabacEncoder::new(26);
+        bad.encode_bin(ctx::PART_MODE, 0);
+        bad.encode_pcm_flush();
+        assert!(syntax.read_ctu(&mut BitReader::new(&bad.finish_bytes()), &mut context, true).is_err());
+    }
+
+    #[test]
+    fn pcm_cabac_rejects_nonzero_alignment() {
+        let syntax = PrecisionPcmSyntax { ctu_size: 16, bit_depth: 8 };
+        let mut context = HevcCabacState::from_init(CABAC_INIT_VALUES[0][ctx::PART_MODE], 26);
+        let mut bytes = syntax.write_ctu(&mut context, true);
+        *bytes.last_mut().unwrap() |= 1;
+        let mut decoder_context = HevcCabacState::from_init(CABAC_INIT_VALUES[0][ctx::PART_MODE], 26);
+        assert!(syntax.read_ctu(&mut BitReader::new(&bytes), &mut decoder_context, true).is_err());
     }
 
     #[test]

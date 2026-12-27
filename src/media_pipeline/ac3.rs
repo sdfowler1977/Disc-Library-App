@@ -9,6 +9,36 @@ pub enum Ac3Role {
     Commentary,
 }
 
+/// The order of interleaved PCM channels. `Wave` follows the standard WAV
+/// speaker-mask order; `Ac3` follows the AC-3 full-bandwidth bitstream order
+/// with LFE last. Stereo and mono have the same order in both layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelLayout {
+    Wave,
+    Ac3,
+}
+
+/// Interleaved PCM and its speaker order, supplied to the AC-3 encoder.
+pub struct AudioBuffer<'a> {
+    pub samples: &'a [f32],
+    pub channels: usize,
+    pub layout: ChannelLayout,
+}
+
+// Destination AC-3 channel -> source WAV channel. AC-3 acmod selects 3/0,
+// 2/2, 3/2 and 3/2+LFE for 3 through 6 channels respectively.
+fn wave_to_ac3_indices(channels: usize) -> Option<&'static [usize]> {
+    match channels {
+        1 => Some(&[0]),
+        2 => Some(&[0, 1]),
+        3 => Some(&[0, 2, 1]),                 // L, C, R
+        4 => Some(&[0, 1, 2, 3]),              // L, R, Ls, Rs
+        5 => Some(&[0, 2, 1, 3, 4]),           // L, C, R, Ls, Rs
+        6 => Some(&[0, 2, 1, 4, 5, 3]),        // L, C, R, Ls, Rs, LFE
+        _ => None,
+    }
+}
+
 pub const FRAME_BYTES: usize = 768;
 const CHBWCOD: u32 = 22;
 
@@ -1435,8 +1465,28 @@ pub struct Ac3Pcm {
     pub sample_rate: u32,
     /// The number of channels.
     pub channels: usize,
+    /// The planes are ordered as AC-3 bitstream channels.
+    pub layout: ChannelLayout,
     /// Planes in AC-3 bitstream order (L, C, R, Ls, Rs, LFE for 3/2 + LFE).
     pub planes: Vec<Vec<i16>>,
+}
+
+impl Ac3Pcm {
+    /// Reorder decoded planes into standard WAV speaker-mask order.
+    pub fn into_wave(mut self) -> Self {
+        if self.layout == ChannelLayout::Ac3 {
+            if let Some(order) = wave_to_ac3_indices(self.channels) {
+                let ac3_planes = self.planes;
+                let mut wave_planes = vec![Vec::new(); self.channels];
+                for (plane, &wave_index) in ac3_planes.into_iter().zip(order) {
+                    wave_planes[wave_index] = plane;
+                }
+                self.planes = wave_planes;
+                self.layout = ChannelLayout::Wave;
+            }
+        }
+        self
+    }
 }
 
 /// Decodes an AC-3 elementary stream into sound.
@@ -1494,6 +1544,7 @@ pub fn decode_pcm_with(stream: &[u8], law: f64) -> Result<Ac3Pcm, String> {
     Ok(Ac3Pcm {
         sample_rate,
         channels: planes.len(),
+        layout: ChannelLayout::Ac3,
         planes,
     })
 }
@@ -2316,13 +2367,36 @@ impl Ac3StreamEncoder {
         Ok(frame)
     }
 
-    /// Push interleaved `f32` PCM samples (at `self.sample_rate()` and
-    /// `self.channels()`) and return any completed 1536-sample AC-3 syncframes.
-    pub fn push_f32(&mut self, samples: &[f32]) -> Result<Vec<(Vec<u8>, u32)>, String> {
-        if samples.is_empty() {
-            return Ok(Vec::new());
+    /// Push explicitly labeled interleaved PCM at this encoder's rate.
+    /// WAV speaker order is permuted once into AC-3 bitstream order.
+    pub fn push_audio(&mut self, audio: AudioBuffer<'_>) -> Result<Vec<(Vec<u8>, u32)>, String> {
+        if audio.channels != self.channels {
+            return Err(format!("AC-3 expected {} channels, got {}", self.channels, audio.channels));
         }
-        self.pending.extend_from_slice(samples);
+        if audio.samples.len() % self.channels != 0 {
+            return Err("AC-3 input ends in a partial interleaved sample".into());
+        }
+        let order = wave_to_ac3_indices(self.channels)
+            .ok_or_else(|| format!("AC-3 unsupported channel count {}", self.channels))?;
+        if audio.layout == ChannelLayout::Wave && order.iter().enumerate().any(|(i, &src)| i != src) {
+            for frame in audio.samples.chunks_exact(self.channels) {
+                for &src in order {
+                    self.pending.push(frame[src]);
+                }
+            }
+        } else {
+            self.pending.extend_from_slice(audio.samples);
+        }
+        self.drain_complete_frames()
+    }
+
+    /// Push standard WAV-order interleaved PCM. Use `push_audio` for PCM
+    /// already in AC-3 bitstream order.
+    pub fn push_f32(&mut self, samples: &[f32]) -> Result<Vec<(Vec<u8>, u32)>, String> {
+        self.push_audio(AudioBuffer { samples, channels: self.channels, layout: ChannelLayout::Wave })
+    }
+
+    fn drain_complete_frames(&mut self) -> Result<Vec<(Vec<u8>, u32)>, String> {
         let chunk_samples = 1536 * self.channels;
         let mut out = Vec::new();
         while self.pending.len() >= chunk_samples {
@@ -2389,6 +2463,57 @@ pub fn encode_pcm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn speaker_tones_follow_wave_and_labeled_ac3_layouts() {
+        let rate = 48_000u32;
+        let frames = 9_600usize;
+        for channels in [3usize, 4, 5, 6] {
+            let frequencies: Vec<f64> = (0..channels).map(|ch| 180.0 + 120.0 * ch as f64).collect();
+            let wave: Vec<f32> = (0..frames)
+                .flat_map(|i| frequencies.iter().map(move |&hz| {
+                    (0.3 * (std::f64::consts::TAU * hz * i as f64 / rate as f64).sin()) as f32
+                }))
+                .collect();
+            let order = wave_to_ac3_indices(channels).unwrap();
+            let ac3_ordered: Vec<f32> = wave.chunks_exact(channels)
+                .flat_map(|frame| order.iter().map(|&src| frame[src]))
+                .collect();
+            let mut wave_encoder = Ac3StreamEncoder::new(rate, channels, 0).unwrap();
+            let mut ac3_encoder = Ac3StreamEncoder::new(rate, channels, 0).unwrap();
+            let mut wave_bytes = Vec::new();
+            let mut ac3_bytes = Vec::new();
+            for (bytes, _) in wave_encoder.push_audio(AudioBuffer {
+                samples: &wave, channels, layout: ChannelLayout::Wave,
+            }).unwrap().into_iter().chain(wave_encoder.flush().unwrap()) {
+                wave_bytes.extend(bytes);
+            }
+            for (bytes, _) in ac3_encoder.push_audio(AudioBuffer {
+                samples: &ac3_ordered, channels, layout: ChannelLayout::Ac3,
+            }).unwrap().into_iter().chain(ac3_encoder.flush().unwrap()) {
+                ac3_bytes.extend(bytes);
+            }
+            assert_eq!(wave_bytes, ac3_bytes, "layout conversion should preserve the speaker signals");
+            assert_eq!(validate_stream(&wave_bytes).unwrap().crc_errors, 0);
+            let decoded = decode_pcm(&wave_bytes).unwrap().into_wave();
+            assert_eq!(decoded.layout, ChannelLayout::Wave);
+            for (speaker, plane) in decoded.planes.iter().enumerate() {
+                let energy = |hz: f64| {
+                    let (re, im) = plane[3072..7872].iter().enumerate().fold((0.0, 0.0), |(re, im), (i, &sample)| {
+                        let angle = std::f64::consts::TAU * hz * i as f64 / rate as f64;
+                        (re + f64::from(sample) * angle.cos(), im + f64::from(sample) * angle.sin())
+                    });
+                    re * re + im * im
+                };
+                let own = energy(frequencies[speaker]);
+                let other = frequencies.iter().enumerate()
+                    .filter(|(index, _)| *index != speaker)
+                    .map(|(_, &hz)| energy(hz))
+                    .fold(0.0_f64, f64::max);
+                assert!(own > other * 8.0, "{channels}ch speaker {speaker} was swapped: own={own}, other={other}");
+            }
+        }
+    }
 
     #[test]
     fn encode_pcm_roundtrips_mono_stereo_and_51_with_valid_crcs() {

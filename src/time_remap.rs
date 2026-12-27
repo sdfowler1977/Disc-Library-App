@@ -3378,6 +3378,29 @@ fn choose_fft_frame(src_len: usize, out_len: usize) -> usize {
     size
 }
 
+/// A spectral window and its output advance share the same size constraints.
+/// Short input and output are zero-padded to the minimum transform length.
+struct WindowPlan {
+    length: usize,
+    synthesis_hop: usize,
+}
+
+impl WindowPlan {
+    fn for_segment(src_len: usize, out_len: usize, slowest: f64) -> Self {
+        let length = choose_fft_frame(src_len, out_len);
+        let base_hop = length / 4;
+        let desired = if slowest < 1.0 {
+            (base_hop as f64 * slowest.max(1e-6)).floor() as usize
+        } else {
+            base_hop
+        };
+        Self {
+            length,
+            synthesis_hop: desired.max(1).min(base_hop),
+        }
+    }
+}
+
 fn resample_segment(
     seg_src: &[f64],
     seg_out_len: usize,
@@ -3411,27 +3434,26 @@ fn synthesize_phase_profile(
     if seg_out_len == 0 {
         return Vec::new();
     }
-    if seg_src.len() < 16 || seg_out_len < 16 {
-        return resample_segment(seg_src, seg_out_len, profile);
+    if seg_src.is_empty() {
+        return vec![0.0; seg_out_len];
+    }
+    if let [sample] = seg_src {
+        return vec![*sample; seg_out_len];
     }
     let mean = profile.mean();
     if matches!(profile, SpeedProfile::Constant(speed) if (speed - 1.0).abs() < 1e-9)
         && seg_out_len == seg_src.len()
+        && seg_src.len() >= 16
     {
         return seg_src.to_vec();
     }
 
-    let length = choose_fft_frame(seg_src.len(), seg_out_len);
-    let slowest = profile.slowest().max(1e-6);
+    let plan = WindowPlan::for_segment(seg_src.len(), seg_out_len, profile.slowest());
+    let length = plan.length;
     // For fast-forward (duration ratio < 1.0), shrink the synthesis hop so the
     // analysis advance stays <= length / 4 and instantaneous-frequency phase
     // differences stay strictly inside (-pi, pi).
-    let base_hop = length / 4;
-    let synthesis_hop = if slowest < 1.0 {
-        ((base_hop as f64 * slowest).floor() as usize).clamp(8, base_hop)
-    } else {
-        base_hop.max(4)
-    };
+    let synthesis_hop = plan.synthesis_hop;
     let half = length / 2;
     let window = hann(length);
     let mut output = vec![0.0f64; seg_out_len];
@@ -3596,6 +3618,58 @@ fn synthesize_wsola_profile(
     synthesize_stretch(seg_src, &plan)
 }
 
+/// The phase renderer keeps the special timeline cases explicit. Short play
+/// uses the same padded spectral path as a full window.
+enum PhaseSegment<'a> {
+    Empty,
+    Frozen,
+    Short(&'a [f64], Direction, SpeedProfile),
+    Forward(&'a [f64], SpeedProfile),
+    Reverse(&'a [f64], SpeedProfile),
+}
+
+impl PhaseSegment<'_> {
+    fn render(self, output_len: usize) -> Vec<f64> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::Frozen => vec![0.0; output_len],
+            Self::Short(samples, direction, profile) => {
+                let mut ordered = samples.to_vec();
+                if direction == Direction::Reverse {
+                    ordered.reverse();
+                }
+                synthesize_phase_profile(&ordered, output_len, profile)
+            }
+            Self::Forward(samples, profile) => {
+                synthesize_phase_profile(samples, output_len, profile)
+            }
+            Self::Reverse(samples, profile) => {
+                let ordered: Vec<_> = samples.iter().rev().copied().collect();
+                synthesize_phase_profile(&ordered, output_len, profile)
+            }
+        }
+    }
+}
+
+impl<'a> PhaseSegment<'a> {
+    fn play(
+        samples: &'a [f64],
+        output_len: usize,
+        direction: Direction,
+        profile: SpeedProfile,
+    ) -> Self {
+        if output_len == 0 || samples.is_empty() {
+            Self::Empty
+        } else if samples.len() < 16 || output_len < 16 {
+            Self::Short(samples, direction, profile)
+        } else if direction == Direction::Reverse {
+            Self::Reverse(samples, profile)
+        } else {
+            Self::Forward(samples, profile)
+        }
+    }
+}
+
 /// Remap one mono audio channel along a complete `RampLayout` (including
 /// forward/reverse segments, linear/Bezier speed ramps, and freeze-frame
 /// holds) to an exact `output_frames` sample count.
@@ -3651,7 +3725,12 @@ pub fn stretch_audio_layout(
         match segment {
             RampSegment::Hold { .. } => {
                 // Freeze-frame hold: clean silence across the held duration.
-                out[out_start..out_end].fill(0.0);
+                if mode == AudioStretchMode::Phase {
+                    out[out_start..out_end]
+                        .copy_from_slice(&PhaseSegment::Frozen.render(seg_out_len));
+                } else {
+                    out[out_start..out_end].fill(0.0);
+                }
             }
             RampSegment::Play {
                 start,
@@ -3662,15 +3741,17 @@ pub fn stretch_audio_layout(
                 let src_lo = (start * sample_rate).floor().clamp(0.0, last) as usize;
                 let src_hi = ((end * sample_rate).ceil() as usize)
                     .clamp(src_lo + 1, input.len());
-                let mut seg_src = input[src_lo..src_hi].to_vec();
-                if direction == Direction::Reverse {
-                    seg_src.reverse();
-                }
+                let seg_src = &input[src_lo..src_hi];
                 let mut rendered = match mode {
                     AudioStretchMode::Phase => {
-                        synthesize_phase_profile(&seg_src, seg_out_len, profile)
+                        let segment = PhaseSegment::play(seg_src, seg_out_len, direction, profile);
+                        segment.render(seg_out_len)
                     }
                     AudioStretchMode::Wsola => {
+                        let mut seg_src = seg_src.to_vec();
+                        if direction == Direction::Reverse {
+                            seg_src.reverse();
+                        }
                         synthesize_wsola_profile(&seg_src, seg_out_len, profile)
                     }
                     AudioStretchMode::Resample => unreachable!(),
@@ -3698,4 +3779,104 @@ pub fn stretch_audio_layout(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod phase_profile_tests {
+    use super::*;
+
+    #[test]
+    fn window_plan_orders_hop_bounds_at_minimum_fft_size() {
+        for (source, output, speed) in [
+            (16, 16, 0.25),
+            (16, 16, 2.0),
+            (3, 5, 0.01),
+            (4096, 2048, 0.5),
+        ] {
+            let plan = WindowPlan::for_segment(source, output, speed);
+            assert!(plan.length.is_power_of_two());
+            assert!(plan.length >= 16);
+            assert!((1..=plan.length / 4).contains(&plan.synthesis_hop));
+        }
+        assert_eq!(WindowPlan::for_segment(16, 16, 0.25).synthesis_hop, 1);
+    }
+
+    #[test]
+    fn phase_profile_handles_empty_short_and_long_segments() {
+        assert!(synthesize_phase_profile(&[1.0], 0, SpeedProfile::Constant(0.5)).is_empty());
+        assert_eq!(
+            synthesize_phase_profile(&[], 7, SpeedProfile::Constant(0.5)),
+            vec![0.0; 7]
+        );
+        for (source_len, output_len, speed) in [
+            (1, 3, 0.5),
+            (7, 11, 2.0),
+            (16, 16, 0.5),
+            (16, 16, 2.0),
+            (2048, 1024, 0.5),
+        ] {
+            let source: Vec<f64> = (0..source_len)
+                .map(|i| ((i + 1) as f64 * 0.17).sin())
+                .collect();
+            let result =
+                synthesize_phase_profile(&source, output_len, SpeedProfile::Constant(speed));
+            assert_eq!(result.len(), output_len);
+            assert!(result.iter().all(|value| value.is_finite()));
+            assert!(result.iter().any(|value| value.abs() > 1e-8));
+        }
+    }
+
+    #[test]
+    fn phase_segment_distinguishes_reverse_freeze_and_short_play() {
+        let source: Vec<f64> = (0..64).map(|i| (i as f64 * 0.2).sin()).collect();
+        let profile = SpeedProfile::Constant(1.0);
+        assert!(PhaseSegment::play(&source, 0, Direction::Forward, profile)
+            .render(0)
+            .is_empty());
+        assert_eq!(PhaseSegment::Frozen.render(12), vec![0.0; 12]);
+        let reverse = PhaseSegment::play(&source, 64, Direction::Reverse, profile).render(64);
+        assert_eq!(reverse, source.iter().rev().copied().collect::<Vec<_>>());
+        let short = PhaseSegment::play(
+            &source[..8],
+            12,
+            Direction::Reverse,
+            SpeedProfile::Constant(0.5),
+        )
+        .render(12);
+        assert_eq!(short.len(), 12);
+        assert!(short.iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn phase_layout_renders_reverse_hold_and_short_forward_piece() {
+        let source: Vec<f64> = (0..32).map(|i| ((i + 1) as f64 * 0.3).sin()).collect();
+        let mut ramp = SpeedRamp::new();
+        ramp.push(RampSegment::Play {
+            start: 0.0,
+            end: 16.0,
+            direction: Direction::Reverse,
+            profile: SpeedProfile::Constant(1.0),
+        })
+        .unwrap();
+        ramp.push(RampSegment::Hold { at: 16.0, seconds: 8.0 })
+            .unwrap();
+        ramp.push(RampSegment::Play {
+            start: 16.0,
+            end: 24.0,
+            direction: Direction::Forward,
+            profile: SpeedProfile::Constant(0.5),
+        })
+        .unwrap();
+        let rendered = stretch_audio_layout(
+            &source,
+            1.0,
+            &ramp.layout(),
+            28,
+            AudioStretchMode::Phase,
+        )
+        .unwrap();
+        assert_eq!(rendered.len(), 28);
+        assert!(rendered.iter().all(|sample| sample.is_finite()));
+        assert!(rendered[16..24].iter().all(|sample| *sample == 0.0));
+    }
 }

@@ -93,6 +93,8 @@ extern "system" {
 }
 #[cfg_attr(windows, link(name = "mfreadwrite"))]
 extern "system" {
+    #[cfg(windows)]
+    fn MFCreateSourceReaderFromMediaSource(source: P, attr: P, p: *mut P) -> i32;
     fn MFCreateSourceReaderFromURL(w: *const u16, attr: P, p: *mut P) -> i32;
     fn MFCreateSinkWriterFromURL(w: *const u16, stream: P, attr: P, p: *mut P) -> i32;
 }
@@ -341,6 +343,19 @@ impl C {
         }
         id.0
     }
+    /// # Safety
+    /// The caller must hold a live IMFMediaSource on the current apartment
+    /// for this call. A successful reader retains and shuts down the source.
+    #[cfg(windows)]
+    pub(crate) unsafe fn from_device(source: P) -> R<Self> {
+        let a = C::attr()?;
+        a.u(PROCESS, 1)?;
+        Self::output(a.session()?, Interface::Reader, "Opening capture device", |out| {
+            // SAFETY: source is borrowed from the caller, a and out are live.
+            unsafe { MFCreateSourceReaderFromMediaSource(source, a.0, out) }
+        })
+    }
+
     pub fn reader(src: &Path) -> R<Self> {
         let a = C::attr()?;
         a.u(PROCESS, 1)?;
