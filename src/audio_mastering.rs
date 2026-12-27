@@ -292,7 +292,7 @@ impl Soundtrack {
 
 /// One second-order filter section held in direct form one.
 #[derive(Debug, Clone)]
-struct Section {
+pub(crate) struct Section {
     b0: f64,
     b1: f64,
     b2: f64,
@@ -305,7 +305,7 @@ struct Section {
 }
 
 impl Section {
-    fn new(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Self {
+    pub(crate) fn new(b0: f64, b1: f64, b2: f64, a1: f64, a2: f64) -> Self {
         Self {
             b0,
             b1,
@@ -319,8 +319,24 @@ impl Section {
         }
     }
 
+    /// A two-pole low-pass at the given cutoff.
+    pub(crate) fn low_pass(cutoff: f64, sample_rate: f64) -> Self {
+        let angle = TWO_PI * cutoff / sample_rate;
+        let cosine = angle.cos();
+        let alpha = angle.sin() / (2.0 * HALF_POWER);
+        let share = (1.0 - cosine) / 2.0;
+        let scale = 1.0 + alpha;
+        Self::new(
+            share / scale,
+            2.0 * share / scale,
+            share / scale,
+            -2.0 * cosine / scale,
+            (1.0 - alpha) / scale,
+        )
+    }
+
     /// A two-pole high-pass at the given cutoff.
-    fn high_pass(cutoff: f64, sample_rate: f64) -> Self {
+    pub(crate) fn high_pass(cutoff: f64, sample_rate: f64) -> Self {
         let angle = TWO_PI * cutoff / sample_rate;
         let cosine = angle.cos();
         let alpha = angle.sin() / (2.0 * HALF_POWER);
@@ -336,7 +352,7 @@ impl Section {
     }
 
     /// A section that lifts or cuts a band around the cutoff.
-    fn peaking(cutoff: f64, resonance: f64, gain: f64, sample_rate: f64) -> Self {
+    pub(crate) fn peaking(cutoff: f64, resonance: f64, gain: f64, sample_rate: f64) -> Self {
         let angle = TWO_PI * cutoff / sample_rate;
         let cosine = angle.cos();
         let alpha = angle.sin() / (2.0 * resonance);
@@ -352,7 +368,7 @@ impl Section {
     }
 
     /// A narrow cut centred on the cutoff.
-    fn notch(cutoff: f64, resonance: f64, sample_rate: f64) -> Self {
+    pub(crate) fn notch(cutoff: f64, resonance: f64, sample_rate: f64) -> Self {
         let angle = TWO_PI * cutoff / sample_rate;
         let cosine = angle.cos();
         let alpha = angle.sin() / (2.0 * resonance);
@@ -366,7 +382,7 @@ impl Section {
         )
     }
 
-    fn process(&mut self, x: f64) -> f64 {
+    pub(crate) fn process(&mut self, x: f64) -> f64 {
         let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1
             - self.a2 * self.y2;
         self.x2 = self.x1;
@@ -1379,45 +1395,72 @@ fn clean_up(track: &Soundtrack, settings: &SpeechCleanup) -> Soundtrack {
     Soundtrack::from_channels(track.sample_rate, cleaned)
 }
 
-fn clean_channel(samples: &[f32], sample_rate: u32, settings: &SpeechCleanup) -> Vec<f32> {
-    let rate = f64::from(sample_rate);
-    let mut rumble = (settings.rumble_cutoff > 0.0)
-        .then(|| Section::high_pass(settings.rumble_cutoff, rate));
-    let mut hum = None;
-    if settings.hum_frequency > 0.0 {
-        let mut sections = Vec::new();
-        for harmonic in 1..=settings.hum_harmonics.max(1) {
-            let frequency = settings.hum_frequency * harmonic as f64;
-            if frequency < rate / 2.0 {
-                sections.push(Section::notch(
-                    frequency,
-                    settings.hum_resonance.max(0.1),
-                    rate,
-                ));
+/// The tone shaping speech clean-up applies before anything else touches a
+/// soundtrack: rumble removal, the hum notches and the presence lift.
+///
+/// The chain is held apart from the rest of the clean-up so that another
+/// operation which needs the same shaping - a derivation that lifts speech
+/// into a new track, say - reuses one implementation instead of rebuilding
+/// the same sections a second time.
+pub(crate) struct SpeechFrontEnd {
+    rumble: Option<Section>,
+    hum: Vec<Section>,
+    presence: Option<Section>,
+}
+
+impl SpeechFrontEnd {
+    pub(crate) fn new(settings: &SpeechCleanup, sample_rate: u32) -> Self {
+        let rate = f64::from(sample_rate);
+        let rumble = (settings.rumble_cutoff > 0.0)
+            .then(|| Section::high_pass(settings.rumble_cutoff, rate));
+        let mut hum = Vec::new();
+        if settings.hum_frequency > 0.0 {
+            for harmonic in 1..=settings.hum_harmonics.max(1) {
+                let frequency = settings.hum_frequency * harmonic as f64;
+                if frequency < rate / 2.0 {
+                    hum.push(Section::notch(
+                        frequency,
+                        settings.hum_resonance.max(0.1),
+                        rate,
+                    ));
+                }
             }
         }
-        hum = (!sections.is_empty()).then_some(sections);
+        let presence = (settings.presence_frequency > 0.0 && settings.presence_gain != 0.0)
+            .then(|| Section::peaking(settings.presence_frequency, 1.0, settings.presence_gain, rate));
+        Self {
+            rumble,
+            hum,
+            presence,
+        }
     }
-    let mut presence = (settings.presence_frequency > 0.0 && settings.presence_gain != 0.0)
-        .then(|| Section::peaking(settings.presence_frequency, 1.0, settings.presence_gain, rate));
+
+    /// Push one sample through the shaping and get the shaped sample back.
+    pub(crate) fn process(&mut self, sample: f64) -> f64 {
+        let mut sample = sample;
+        if let Some(section) = self.rumble.as_mut() {
+            sample = section.process(sample);
+        }
+        for section in self.hum.iter_mut() {
+            sample = section.process(sample);
+        }
+        if let Some(section) = self.presence.as_mut() {
+            sample = section.process(sample);
+        }
+        sample
+    }
+}
+
+fn clean_channel(samples: &[f32], sample_rate: u32, settings: &SpeechCleanup) -> Vec<f32> {
+    let rate = f64::from(sample_rate);
+    let mut front = SpeechFrontEnd::new(settings, sample_rate);
     let mut gate = (settings.gate_threshold > 0.0).then(|| Gate::new(settings, rate));
     let mut out: Vec<f32> = samples.to_vec();
     if settings.click_threshold > 0.0 {
         de_click(&mut out, settings.click_threshold);
     }
     for value in out.iter_mut() {
-        let mut sample = f64::from(*value);
-        if let Some(section) = rumble.as_mut() {
-            sample = section.process(sample);
-        }
-        if let Some(sections) = hum.as_mut() {
-            for section in sections.iter_mut() {
-                sample = section.process(sample);
-            }
-        }
-        if let Some(section) = presence.as_mut() {
-            sample = section.process(sample);
-        }
+        let mut sample = front.process(f64::from(*value));
         if let Some(gate) = gate.as_mut() {
             sample = gate.process(sample);
         }

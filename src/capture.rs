@@ -1117,6 +1117,7 @@ pub fn start_capture_with_container(
                         disc_os_ffi::audio_linux::LinuxAudioCapture::open_device(dev, dev)
                     }
                     crate::container_recording::AudioTrackSource::MixBus(_) => None,
+                    crate::container_recording::AudioTrackSource::Derived => None,
                 })
                 .collect();
         #[cfg(not(target_os = "linux"))]

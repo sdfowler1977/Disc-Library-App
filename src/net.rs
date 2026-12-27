@@ -385,6 +385,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "speech_boost"
                 | "per_app_audio"
         ) {
             return;

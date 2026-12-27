@@ -10,6 +10,7 @@ mod guided;
 mod audio_io;
 #[allow(dead_code)]
 mod audio_mastering;
+mod speech_boost;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
 mod bridge;

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:22e4f4db0b4e3a77b9580f599cef24d9bb3cd950a0cbdea8130c8e225cbb2e91",
+  "content_digest": "sha256:03e57771eaf75902362bf3e0e40389342e27b2c203555332860f1cf9916fd155",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -610,6 +610,40 @@
         "stems_dir:path",
         "stem_format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
         "bitrate_kbps:uint"
+      ]
+    },
+    "speech_boost": {
+      "label": "Speech boost track",
+      "fields": [
+        "source:path",
+        "output:path",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "track:uint",
+        "bitrate_kbps:uint",
+        "enabled:bool",
+        "name:text",
+        "language:text",
+        "boost_db:float",
+        "band_center_hz:float",
+        "band_width_hz:float",
+        "reduction_db:float",
+        "band_low_hz:float",
+        "band_high_hz:float",
+        "gate_floor_db:float",
+        "gate_ceiling_db:float",
+        "analysis_ms:float",
+        "modulation_window_ms:float",
+        "modulation_floor:float",
+        "modulation_ceiling:float",
+        "attack_ms:float",
+        "release_ms:float",
+        "rumble_cutoff_hz:float",
+        "hum_frequency_hz:float",
+        "hum_harmonics:uint",
+        "hum_resonance:float",
+        "presence_frequency_hz:float",
+        "presence_gain_db:float",
+        "trim_db:float"
       ]
     },
     "dvd_nav": {

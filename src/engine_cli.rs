@@ -1901,6 +1901,47 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "speech_boost" => {
+            const ALLOWED: &[&str] = &[
+                "source",
+                "output",
+                "format",
+                "track",
+                "bitrate_kbps",
+                "enabled",
+                "name",
+                "language",
+                "boost_db",
+                "band_center_hz",
+                "band_width_hz",
+                "reduction_db",
+                "band_low_hz",
+                "band_high_hz",
+                "gate_floor_db",
+                "gate_ceiling_db",
+                "analysis_ms",
+                "modulation_window_ms",
+                "modulation_floor",
+                "modulation_ceiling",
+                "attack_ms",
+                "release_ms",
+                "rumble_cutoff_hz",
+                "hum_frequency_hz",
+                "hum_harmonics",
+                "hum_resonance",
+                "presence_frequency_hz",
+                "presence_gain_db",
+                "trim_db",
+            ];
+            for (key, value) in fields {
+                if key == "action" {
+                    return Err(format!("Unknown speech_boost action {value}"));
+                }
+                if !ALLOWED.contains(&key.as_str()) {
+                    return Err(format!("Unknown speech_boost field {key:?}"));
+                }
+            }
+        }
         "radio_recorder" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -5705,7 +5746,10 @@ fn operation_defaults_inner(
             ));
         }
     }
-    if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
+    if matches!(
+        name,
+        "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost"
+    ) {
         if values.is_empty() {
             return Err(format!(
                 "The {name} saved default must set at least one field"
@@ -6037,7 +6081,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             _ => Ok(()),
         },
         "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
-        "audio_loudness" | "audio_mastering" | "audio_route" =>
+        "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" =>
             crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
@@ -6160,6 +6204,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "speech_boost"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -6322,7 +6367,10 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
             }
-        } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
+        } else if matches!(
+            name,
+            "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost"
+        ) {
             validate_strict_operation_fields(name, &saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
@@ -6380,6 +6428,9 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         // loudness, peak ceiling and limiter timing; they drive loudness,
         // mastering and routing once the user has configured them.
         "audio_loudness" | "audio_mastering" | "audio_route" => Some("audio."),
+        // The extra speech-boost track carries its own band, gate and front-end
+        // settings, so its saved settings sit under the operation's own name.
+        "speech_boost" => Some("speech_boost."),
         "disc_mastering" => Some("burn."),
         _ => None,
     } {
@@ -6961,7 +7012,7 @@ pub(crate) fn run_operation(
         "per_app_audio" => per_app_audio::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
-        | "audio_route" => sound::operation(name, &x),
+        | "audio_route" | "speech_boost" => sound::operation(name, &x),
         "scene_collections" => scene_collections_operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside

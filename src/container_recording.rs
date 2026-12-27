@@ -279,6 +279,9 @@ pub enum AudioTrackSource {
     InputDevice(String),
     /// Named mixer bus or source passthrough track.
     MixBus(String),
+    /// A track derived from another track of the same recording rather than
+    /// from a capture device, so nothing opens it.
+    Derived,
 }
 
 impl Default for AudioTrackSource {
@@ -342,6 +345,9 @@ pub struct ContainerEncodeOptions {
     pub primary_audio_name: String,
     pub primary_audio_language: [u8; 3],
     pub extra_audio_tracks: Vec<ExtraAudioTrackConfig>,
+    /// The speech-boost derivation of the primary audio, carried as one more
+    /// extra track beside it. `None` records no speech-boost track.
+    pub speech_boost: Option<crate::speech_boost::SpeechBoostSettings>,
     pub chapters: Vec<MarkerSpan>,
     pub subtitles: Vec<PassthroughSubtitleConfig>,
     pub target_sample_rate_hz: Option<u32>,
@@ -407,6 +413,7 @@ impl ContainerEncodeOptions {
             primary_audio_name: "Sound".into(),
             primary_audio_language: *b"eng",
             extra_audio_tracks: Vec::new(),
+            speech_boost: None,
             chapters: Vec::new(),
             subtitles: Vec::new(),
             target_sample_rate_hz: None,
@@ -998,6 +1005,100 @@ impl ContainerEncodeOptions {
                     },
                 });
             }
+        }
+        // The extra speech-boost track is runtime-configurable, so a recording
+        // reads its band, gate and front-end from the registry exactly as an
+        // export does, and keeps the built-in default wherever the registry
+        // holds nothing.
+        let mut speech_boost = crate::speech_boost::SpeechBoostSettings::default();
+        let number = |key: &str, target: &mut f64| {
+            if let Ok(value) = reg.get_float(key) {
+                *target = value;
+            }
+        };
+        number("speech_boost.boost_db", &mut speech_boost.boost_db);
+        number(
+            "speech_boost.band_center_hz",
+            &mut speech_boost.band_center_hz,
+        );
+        number(
+            "speech_boost.band_width_hz",
+            &mut speech_boost.band_width_hz,
+        );
+        number(
+            "speech_boost.reduction_db",
+            &mut speech_boost.reduction_db,
+        );
+        number("speech_boost.band_low_hz", &mut speech_boost.band_low_hz);
+        number(
+            "speech_boost.band_high_hz",
+            &mut speech_boost.band_high_hz,
+        );
+        number(
+            "speech_boost.gate_floor_db",
+            &mut speech_boost.gate_floor_db,
+        );
+        number(
+            "speech_boost.gate_ceiling_db",
+            &mut speech_boost.gate_ceiling_db,
+        );
+        number("speech_boost.analysis_ms", &mut speech_boost.analysis_ms);
+        number(
+            "speech_boost.modulation_window_ms",
+            &mut speech_boost.modulation_window_ms,
+        );
+        number(
+            "speech_boost.modulation_floor",
+            &mut speech_boost.modulation_floor,
+        );
+        number(
+            "speech_boost.modulation_ceiling",
+            &mut speech_boost.modulation_ceiling,
+        );
+        number("speech_boost.attack_ms", &mut speech_boost.attack_ms);
+        number("speech_boost.release_ms", &mut speech_boost.release_ms);
+        number(
+            "speech_boost.rumble_cutoff_hz",
+            &mut speech_boost.rumble_cutoff_hz,
+        );
+        number(
+            "speech_boost.hum_frequency_hz",
+            &mut speech_boost.hum_frequency_hz,
+        );
+        number(
+            "speech_boost.hum_resonance",
+            &mut speech_boost.hum_resonance,
+        );
+        number(
+            "speech_boost.presence_frequency_hz",
+            &mut speech_boost.presence_frequency_hz,
+        );
+        number(
+            "speech_boost.presence_gain_db",
+            &mut speech_boost.presence_gain_db,
+        );
+        number("speech_boost.trim_db", &mut speech_boost.trim_db);
+        if let Ok(value) = reg.get_bool("speech_boost.enabled") {
+            speech_boost.enabled = value;
+        }
+        if let Ok(value) = reg.get_int("speech_boost.hum_harmonics") {
+            if let Ok(count) = usize::try_from(value) {
+                speech_boost.hum_harmonics = count;
+            }
+        }
+        if let Ok(text) = reg.get_text("speech_boost.name") {
+            if !text.trim().is_empty() {
+                speech_boost.name = text.trim().to_owned();
+            }
+        }
+        if let Ok(text) = reg.get_text("speech_boost.language") {
+            if let Ok(code) = disc_library::settings_registry::normalize_audio_language_code(&text)
+            {
+                speech_boost.language = code;
+            }
+        }
+        if crate::speech_boost::validate_structure(&speech_boost).is_ok() {
+            self.speech_boost = Some(speech_boost);
         }
         Ok(())
     }
@@ -4219,6 +4320,11 @@ pub struct ContainerMediaSink {
     video_coder: VideoCoder,
     audio_coder: Option<AudioCoder>,
     extra_audio: Vec<ExtraAudioTrackState>,
+    /// The live speech-boost derivation of the primary audio, when this
+    /// recording carries an extra speech-boost track.
+    speech_boost_stream: Option<crate::speech_boost::SpeechBoostStream>,
+    /// Which extra track carries the speech-boost derivation.
+    speech_boost_extra_index: Option<usize>,
     topology: ComputeTopology,
     backend: Option<MuxBackend>,
     frame_index: u64,
@@ -4778,9 +4884,28 @@ impl ContainerMediaSink {
             None
         };
 
-        let mut extra_audio = Vec::with_capacity(options.extra_audio_tracks.len());
+        // The speech-boost track is derived from the primary audio rather than
+        // captured, so it joins the extra tracks with the primary's own geometry
+        // and is fed from the primary's own samples.
+        let mut extra_track_configs = options.extra_audio_tracks.clone();
+        let speech_boost_extra_index = match options.speech_boost.as_ref() {
+            Some(settings) if settings.enabled => {
+                let index = extra_track_configs.len();
+                extra_track_configs.push(ExtraAudioTrackConfig {
+                    name: settings.name.clone(),
+                    language: settings.language,
+                    sample_rate: output_rate,
+                    channels: audio_channels.max(1),
+                    source: AudioTrackSource::Derived,
+                });
+                Some(index)
+            }
+            _ => None,
+        };
+
+        let mut extra_audio = Vec::with_capacity(extra_track_configs.len());
         if options.container != RecordingContainer::Flv {
-            for extra in &options.extra_audio_tracks {
+            for extra in &extra_track_configs {
                 if extra.channels == 0 || extra.sample_rate == 0 {
                     continue;
                 }
@@ -4876,6 +5001,17 @@ impl ContainerMediaSink {
             }
         }
 
+        let speech_boost_stream = match (speech_boost_extra_index, options.speech_boost.as_ref()) {
+            (Some(_), Some(settings)) if settings.enabled => Some(
+                crate::speech_boost::SpeechBoostStream::new(
+                    settings,
+                    output_rate,
+                    audio_channels.max(1),
+                ),
+            ),
+            _ => None,
+        };
+
         let backend = Self::open_backend(
             path,
             &options,
@@ -4927,6 +5063,8 @@ impl ContainerMediaSink {
             video_coder,
             audio_coder,
             extra_audio,
+            speech_boost_stream,
+            speech_boost_extra_index,
             topology,
             backend: Some(backend),
             frame_index: 0,
@@ -6081,7 +6219,16 @@ impl ContainerMediaSink {
                 .saturating_add((resampled_f32.len() / self.audio_channels) as u64);
         }
         let packets = self.encode_audio_packets(&resampled_f32, false);
-        self.write_encoded_audio_packets(packets)
+        self.write_encoded_audio_packets(packets)?;
+        // The speech-boost track is a derivation of the primary audio, so the
+        // very block just encoded for the primary is shaped for it here.
+        if let (Some(stream), Some(index)) =
+            (self.speech_boost_stream.as_mut(), self.speech_boost_extra_index)
+        {
+            let boosted = stream.process(&resampled_f32);
+            self.push_extra_audio_internal(index, &boosted, video_pts_us)?;
+        }
+        Ok(())
     }
 
     /// Encode and mux interleaved little-endian `i16` PCM audio bytes.
@@ -9867,6 +10014,63 @@ mod tests {
         let partial = inspect_or_recover_hybrid_mp4(&killed_path, false).unwrap();
         assert!(partial.fragments >= 1, "killed Hybrid MP4 must retain durable fragments");
         assert!(partial.tracks[0].samples >= 6, "killed Hybrid MP4 must retain flushed frames");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_speech_boost_recording_carries_the_derived_track_beside_the_original() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat/tmp")
+            .join(format!("disc-speech-boost-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let audio = test_tone_f32(1600, 2);
+        let record = |path: &std::path::Path, settings: crate::speech_boost::SpeechBoostSettings| {
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Matroska,
+                64,
+                48,
+                (30, 1),
+                800,
+                Some((48_000, 2)),
+            );
+            opts.speech_boost = Some(settings);
+            let mut sink = ContainerMediaSink::create(path, opts).unwrap();
+            for frame in 0..12 {
+                sink.push_bgra(&test_frame_bgra(64, 48, frame)).unwrap();
+                sink.push_audio(&audio).unwrap();
+            }
+            sink.finish().unwrap();
+            std::fs::read(path).unwrap()
+        };
+
+        let boosted = record(
+            &dir.join("boosted.mka"),
+            crate::speech_boost::SpeechBoostSettings {
+                name: "Speech Boost".to_owned(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(&boosted[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+        assert!(
+            boosted.windows(12).any(|w| w == b"Speech Boost"),
+            "the derived track is not in the recording"
+        );
+        assert!(boosted.len() > 4096, "the recording holds no signal");
+
+        let plain = record(
+            &dir.join("plain.mka"),
+            crate::speech_boost::SpeechBoostSettings {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !plain.windows(12).any(|w| w == b"Speech Boost"),
+            "a disabled derivation still wrote its track"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
