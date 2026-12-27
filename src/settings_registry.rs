@@ -915,6 +915,8 @@ pub enum Rule {
     AnyInt,
     /// A number larger than zero.
     Positive,
+    /// A finite multiplier of at least 1.0 (unbounded above).
+    AtLeastOne,
     /// A positive count that fits in an unsigned 32-bit integer.
     PositiveU32,
     /// A count of zero or more that fits in an unsigned 32-bit integer.
@@ -1005,6 +1007,15 @@ impl Rule {
                 }
                 SettingValue::Float(v) if !v.is_finite() || *v <= 0.0 => {
                     Err("the value must be a finite number larger than zero".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::AtLeastOne => match value {
+                SettingValue::Int(v) if *v < 1 => {
+                    Err("the value must be at least 1".to_owned())
+                }
+                SettingValue::Float(v) if !v.is_finite() || *v < 1.0 => {
+                    Err("the value must be a finite number of at least 1.0".to_owned())
                 }
                 _ => Ok(()),
             },
@@ -4288,7 +4299,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "watch_folder_auto_convert",
-        "Watch folders and convert finished video, audio and disc-image files to a delivery profile (status, list, scan, run, watch, cancel, retry; folders, output_dir, delivery_profile, move_originals, settle_ms, include_subfolders, workers, max_attempts, scan_depth, poll_ms)",
+        "Watch folders and convert finished video, audio and disc-image files to a delivery profile (status, list, scan, run, watch, stop, cancel, retry; folders, output_dir, delivery_profile, move_originals, settle_ms, include_subfolders, workers, max_attempts, scan_depth, poll_ms, backoff_floor_ms, backoff_ceiling_ms, backoff_growth)",
         r#"{}"#,
     ),
     (
@@ -5975,6 +5986,36 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Bool(true),
         Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "watch_folder_auto_convert.backoff_floor_ms",
+        "Retry backoff floor in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(250),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "watch_folder_auto_convert.backoff_ceiling_ms",
+        "Retry backoff ceiling in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(30_000),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "watch_folder_auto_convert.backoff_growth",
+        "Retry backoff growth multiplier (1.0 or higher)",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(2.0),
+        Rule::AtLeastOne,
         BOTH_MODES,
         1,
     ));

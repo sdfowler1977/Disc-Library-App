@@ -1093,6 +1093,7 @@ impl App {
                         );
                     }
                     crate::settings_registry::Rule::Positive
+                    | crate::settings_registry::Rule::AtLeastOne
                     | crate::settings_registry::Rule::PositiveU32
                     | crate::settings_registry::Rule::NonNegativeU32
                     | crate::settings_registry::Rule::Mpeg1Layer3Bitrate
@@ -1530,6 +1531,7 @@ impl App {
                     let step = if n.abs() >= 1000 { 1000 } else if n.abs() >= 100 { 10 } else { 1 };
                     let floor = match rule {
                         crate::settings_registry::Rule::Positive
+                        | crate::settings_registry::Rule::AtLeastOne
                         | crate::settings_registry::Rule::PositiveU32
                         | crate::settings_registry::Rule::Port => 1,
                         crate::settings_registry::Rule::AudioBitrate => 16,
@@ -1575,6 +1577,8 @@ impl App {
                 ) => {
                     let step = if setting_key == "audio_track_splitter.min_silence_seconds" {
                         if f < 2.0 { 0.1 } else { 0.5 }
+                    } else if setting_key == "watch_folder_auto_convert.backoff_growth" {
+                        0.25
                     } else {
                         match rule {
                             crate::settings_registry::Rule::Fraction => 0.05,
@@ -1597,6 +1601,8 @@ impl App {
                         next = next.clamp(0.5, 5000.0);
                     } else if rule == crate::settings_registry::Rule::LimiterLookaheadMs {
                         next = next.clamp(0.0, 250.0);
+                    } else if rule == crate::settings_registry::Rule::AtLeastOne && next < 1.0 {
+                        next = 1.0;
                     } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
                         next = 0.5;
                     }

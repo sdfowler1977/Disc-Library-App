@@ -9,12 +9,13 @@
 //! quality, so a faster mode never changes what a job delivers.
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Mutex,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -30,8 +31,8 @@ use crate::dvd_reader::{self, ExtractOptions};
 use crate::memory_budget::ResourceMode;
 use crate::unified_pipeline::{Progress, Request};
 use crate::watch_folder_convert::{
-    count_setting, now_ms, ConvertJob, ConvertKind, ConvertQueue, ConvertState, WatchScanReport,
-    WatchScanner, WatchSettings, DEFAULT_MAX_ATTEMPTS,
+    count_setting, now_ms, ConvertJob, ConvertKind, ConvertQueue, ConvertState, RetryBackoff,
+    WatchScanReport, WatchScanner, WatchSettings, DEFAULT_MAX_ATTEMPTS,
 };
 
 /// The durable checkpoint file under the data home.
@@ -53,8 +54,97 @@ fn watch_state_path(queue_path: &Path) -> PathBuf {
     queue_path.with_added_extension("watch.json")
 }
 
-fn watch_is_active(store: &QueueStore) -> bool {
-    let lock_path = store.path.with_added_extension("watch");
+/// Cross-process stop signal sidecar alongside the queue checkpoint.
+fn watch_stop_path(queue_path: &Path) -> PathBuf {
+    queue_path.with_added_extension("watch.stop")
+}
+
+fn canonical_queue_key(queue_path: &Path) -> PathBuf {
+    if let (Some(parent), Some(name)) = (queue_path.parent(), queue_path.file_name()) {
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    fs::canonicalize(queue_path).unwrap_or_else(|_| queue_path.to_path_buf())
+}
+
+fn active_watches() -> &'static Mutex<BTreeMap<PathBuf, Vec<Arc<AtomicBool>>>> {
+    static ACTIVE: OnceLock<Mutex<BTreeMap<PathBuf, Vec<Arc<AtomicBool>>>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+struct ActiveWatchGuard {
+    key: PathBuf,
+    stop: Arc<AtomicBool>,
+    stop_path: PathBuf,
+    owns_lock: bool,
+}
+
+impl Drop for ActiveWatchGuard {
+    fn drop(&mut self) {
+        let mut guard = active_watches()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entries) = guard.get_mut(&self.key) {
+            entries.retain(|flag| !Arc::ptr_eq(flag, &self.stop));
+            if entries.is_empty() {
+                guard.remove(&self.key);
+            }
+        }
+        drop(guard);
+        if self.owns_lock {
+            let _ = fs::remove_file(&self.stop_path);
+        }
+    }
+}
+
+fn register_active_watch(queue_path: &Path, owns_lock: bool) -> (ActiveWatchGuard, Arc<AtomicBool>) {
+    let key = canonical_queue_key(queue_path);
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let mut guard = active_watches()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.entry(key.clone()).or_default().push(Arc::clone(&stop));
+    }
+    (
+        ActiveWatchGuard {
+            key,
+            stop: Arc::clone(&stop),
+            stop_path: watch_stop_path(queue_path),
+            owns_lock,
+        },
+        stop,
+    )
+}
+
+fn signal_in_process_watches(queue_path: &Path) -> bool {
+    let key = canonical_queue_key(queue_path);
+    let guard = active_watches()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(entries) = guard.get(&key) else {
+        return false;
+    };
+    for flag in entries {
+        flag.store(true, Ordering::Release);
+    }
+    !entries.is_empty()
+}
+
+fn has_active_in_process_watch(queue_path: &Path) -> bool {
+    let key = canonical_queue_key(queue_path);
+    let guard = active_watches()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.get(&key).is_some_and(|entries| !entries.is_empty())
+}
+
+fn watch_is_active_path(queue_path: &Path) -> bool {
+    if has_active_in_process_watch(queue_path) {
+        return true;
+    }
+    let lock_path = queue_path.with_added_extension("watch");
     if !lock_path.exists() {
         return false;
     }
@@ -62,6 +152,10 @@ fn watch_is_active(store: &QueueStore) -> bool {
         return false;
     };
     matches!(handle.try_lock(), Err(fs::TryLockError::WouldBlock))
+}
+
+fn watch_is_active(store: &QueueStore) -> bool {
+    watch_is_active_path(&store.path)
 }
 
 fn read_watch_state(queue_path: &Path) -> Option<Value> {
@@ -253,6 +347,7 @@ const ISO_SECTOR_BYTES: u64 = 2048;
 struct QueueStore {
     path: PathBuf,
     attempts: u32,
+    backoff: RetryBackoff,
 }
 
 impl QueueStore {
@@ -284,13 +379,14 @@ impl QueueStore {
     fn transaction(&self) -> R<(fs::File, ConvertQueue)> {
         let lock = self.lock("lock")?;
         let runner = self.handle("runner")?;
-        let queue = match runner.try_lock() {
+        let mut queue = match runner.try_lock() {
             Ok(()) => ConvertQueue::open(self.path.clone(), self.attempts)?,
             Err(fs::TryLockError::WouldBlock) => {
                 ConvertQueue::load(self.path.clone(), self.attempts)?
             }
             Err(fs::TryLockError::Error(e)) => return Err(format!("check queue runner: {e}")),
         };
+        queue.set_backoff(self.backoff);
         Ok((lock, queue))
     }
 }
@@ -381,11 +477,13 @@ fn live(input: &Value) -> R<Live> {
     } else {
         poll_ms
     };
+    let backoff = settings.backoff;
     Ok(Live {
         scanner: WatchScanner::new(settings),
         queue: QueueStore {
             path: queue_path(input),
             attempts,
+            backoff,
         },
         workers: workers.clamp(1, limits.cpu_cores),
         poll_ms,
@@ -396,6 +494,12 @@ fn live(input: &Value) -> R<Live> {
 /// The operation entry: the CLI, the `--serve` RPC surface and the
 /// operations panel all arrive here.
 pub fn operation(input: &Value) -> R<Value> {
+    operation_with_stop(input, None)
+}
+
+/// Cancellable operation entry used by served MCP/RPC callers so standard
+/// cancellation notifications interrupt an in-flight watch promptly.
+pub fn operation_with_stop(input: &Value, stop: Option<&AtomicBool>) -> R<Value> {
     let action = input
         .get("action")
         .and_then(Value::as_str)
@@ -407,11 +511,12 @@ pub fn operation(input: &Value) -> R<Value> {
         "list" => list(input),
         "scan" => scan(input),
         "run" => run(input),
-        "watch" => watch(input),
+        "watch" => watch_with_options(input, false, stop, None),
+        "stop" => stop_watch(input),
         "cancel" => cancel(input),
         "retry" => retry(input),
         other => Err(format!(
-            "Unknown watch-folder auto-convert action \"{other}\"; use status, list, scan, run, watch, cancel or retry"
+            "Unknown watch-folder auto-convert action \"{other}\"; use status, list, scan, run, watch, stop, cancel or retry"
         )),
     }
 }
@@ -471,11 +576,15 @@ fn status(input: &Value) -> R<Value> {
     let live = live(input)?;
     let (_lock, guard) = live.queue.transaction()?;
     let log_path = watch_log_path(guard.path());
+    let backoff = live.scanner.settings().backoff;
     let mut response = json!({
         "queue": guard.path().display().to_string(),
         "watch_log": log_path.display().to_string(),
         "counts": guard.counts(),
         "max_attempts": guard.max_attempts(),
+        "backoff_floor_ms": backoff.floor_ms,
+        "backoff_ceiling_ms": backoff.ceiling_ms,
+        "backoff_growth": backoff.growth,
         "resource_mode": live.mode.label(),
         "workers": live.workers,
         "scan_depth": live.scanner.settings().scan_depth,
@@ -526,27 +635,83 @@ fn run(input: &Value) -> R<Value> {
     }))
 }
 
-/// Watch the folders in a loop: scan, convert, settle, repeat. With
-/// `duration_ms` the loop stops once that long has passed; without it the
-/// watch runs until interrupted.
-///
-/// Scan and job events are streamed directly to the durable JSONL event log
-/// alongside the queue checkpoint while memory stays O(1) across the entire
-/// watch lifetime.
-fn watch(input: &Value) -> R<Value> {
-    watch_with_options(input, false, None)
-}
-
 /// Indefinite CLI watch entry: streams every scan and job event as JSONL to
 /// stdout as well as to the durable event log on disk, keeping memory O(1).
 pub fn watch_cli_stream(input: &Value) -> R<Value> {
-    watch_with_options(input, true, None)
+    watch_with_options(input, true, None, None)
+}
+
+/// GUI watch entry: observes `stop` for clean cancellation and pushes live O(1)
+/// progress snapshots to `on_progress` while the watch runs.
+pub fn watch_gui_stream(
+    input: &Value,
+    stop: &AtomicBool,
+    on_progress: &mut (dyn FnMut(Value) + Send),
+) -> R<Value> {
+    watch_with_options(input, false, Some(stop), Some(on_progress))
+}
+
+/// Signal any active watch on the resolved queue (in this process or another
+/// process sharing the same queue checkpoint) to stop cleanly.
+fn stop_watch(input: &Value) -> R<Value> {
+    let qpath = queue_path(input);
+    let signalled_in_process = signal_in_process_watches(&qpath);
+    let lock_active = watch_is_active_path(&qpath);
+    let was_active = signalled_in_process || lock_active;
+    let stop_path = watch_stop_path(&qpath);
+    if was_active {
+        if let Some(parent) = stop_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&stop_path, format!("{}\n", now_ms()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while watch_is_active_path(&qpath) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+    let still_active = watch_is_active_path(&qpath);
+    if !still_active {
+        let _ = fs::remove_file(&stop_path);
+    }
+    let counts = if qpath.exists() {
+        let store = QueueStore {
+            path: qpath.clone(),
+            attempts: DEFAULT_MAX_ATTEMPTS,
+            backoff: RetryBackoff::default(),
+        };
+        let (_lock, guard) = store.transaction()?;
+        json!(guard.counts())
+    } else {
+        json!({
+            "cancelled": 0,
+            "completed": 0,
+            "failed": 0,
+            "queued": 0,
+            "running": 0,
+        })
+    };
+    let mut response = json!({
+        "action": "stop",
+        "queue": qpath.display().to_string(),
+        "watch_log": watch_log_path(&qpath).display().to_string(),
+        "was_active": was_active,
+        "stop_requested": was_active,
+        "stopped": was_active && !still_active,
+        "active": still_active,
+        "counts": counts,
+    });
+    if let Some(mut watch_state) = read_watch_state(&qpath) {
+        watch_state["active"] = json!(still_active);
+        response["watch"] = watch_state;
+    }
+    Ok(response)
 }
 
 fn watch_with_options(
     input: &Value,
     stdout_stream: bool,
-    stop: Option<&AtomicBool>,
+    external_stop: Option<&AtomicBool>,
+    on_progress: Option<&mut (dyn FnMut(Value) + Send)>,
 ) -> R<Value> {
     let live = live(input)?;
     let duration_ms = input.get("duration_ms").and_then(Value::as_u64);
@@ -555,18 +720,55 @@ fn watch_with_options(
     let poll_ms = live.poll_ms;
     let started = Instant::now();
     let event_log = WatchEventLog::open(&live.queue.path, stdout_stream)?;
-    let _watch_lock = live
+    let watch_lock = live
         .queue
         .handle("watch")
         .ok()
         .and_then(|file| file.try_lock().ok().map(|()| file));
+    let stop_path = watch_stop_path(&live.queue.path);
+    if watch_lock.is_some() {
+        let _ = fs::remove_file(&stop_path);
+    }
+    let (_active_guard, local_stop) =
+        register_active_watch(&live.queue.path, watch_lock.is_some());
+    let progress_cb = on_progress.map(Mutex::new);
+
+    let is_stopped = || -> bool {
+        external_stop.is_some_and(|flag| flag.load(Ordering::Acquire))
+            || local_stop.load(Ordering::Acquire)
+            || stop_path.exists()
+    };
+    let publish_snapshot = |mut snapshot: Value| {
+        if let Ok((_lock, guard)) = live.queue.transaction() {
+            snapshot["counts"] = json!(guard.counts());
+        }
+        let _ = write_watch_state(&live.queue.path, &snapshot);
+        if let Some(cb) = &progress_cb {
+            if let Ok(mut cb) = cb.lock() {
+                cb(snapshot);
+            }
+        }
+    };
 
     let stats = Mutex::new(WatchStats::default());
     let mut last_signature: Option<(String, Vec<(PathBuf, String)>)> = None;
     let mut last_snapshot = Instant::now();
     let mut round = 0u64;
 
+    if !is_stopped() {
+        let initial = {
+            let guard = stats
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.snapshot_json(&event_log.session_id, &event_log.path, true)
+        };
+        publish_snapshot(initial);
+    }
+
     loop {
+        if is_stopped() {
+            break;
+        }
         round += 1;
         let report = scan_into(&live)?;
         let ts = now_ms();
@@ -599,27 +801,29 @@ fn watch_with_options(
         }
 
         let round_jobs = AtomicU64::new(0);
-        drain_with(&live, &|row| {
-            round_jobs.fetch_add(1, Ordering::Relaxed);
-            let snapshot = {
-                let mut guard = stats
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.rounds = round;
-                guard.record_job(&row);
-                guard.snapshot_json(&event_log.session_id, &event_log.path, true)
-            };
-            let _ = write_watch_state(&live.queue.path, &snapshot);
-            let event = json!({
-                "event": "job",
-                "session": event_log.session_id,
-                "round": round,
-                "timestamp_ms": now_ms(),
-                "job": row,
-            });
-            event_log.emit(&event)?;
-            Ok(())
-        })?;
+        if !is_stopped() {
+            drain_with(&live, &is_stopped, &|row| {
+                round_jobs.fetch_add(1, Ordering::Relaxed);
+                let snapshot = {
+                    let mut guard = stats
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.rounds = round;
+                    guard.record_job(&row);
+                    guard.snapshot_json(&event_log.session_id, &event_log.path, true)
+                };
+                publish_snapshot(snapshot);
+                let event = json!({
+                    "event": "job",
+                    "session": event_log.session_id,
+                    "round": round,
+                    "timestamp_ms": now_ms(),
+                    "job": row,
+                });
+                event_log.emit(&event)?;
+                Ok(())
+            })?;
+        }
         let ran_jobs = round_jobs.load(Ordering::Relaxed);
 
         let snapshot_to_write = {
@@ -646,16 +850,34 @@ fn watch_with_options(
             }
         };
         if let Some(snapshot) = snapshot_to_write {
-            let _ = write_watch_state(&live.queue.path, &snapshot);
+            publish_snapshot(snapshot);
         }
 
-        if stop.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        if is_stopped()
             || duration_ms.is_some_and(|limit| started.elapsed().as_millis() as u64 >= limit)
         {
             break;
         }
-        thread::sleep(Duration::from_millis(poll_ms));
+        let mut sleep_until = Instant::now() + Duration::from_millis(poll_ms);
+        if let Some(limit) = duration_ms {
+            sleep_until = sleep_until.min(started + Duration::from_millis(limit));
+        }
+        while Instant::now() < sleep_until {
+            if is_stopped() {
+                break;
+            }
+            let remaining = sleep_until.saturating_duration_since(Instant::now());
+            thread::sleep(remaining.min(Duration::from_millis(25)));
+        }
+        if is_stopped()
+            || duration_ms.is_some_and(|limit| started.elapsed().as_millis() as u64 >= limit)
+        {
+            break;
+        }
     }
+
+    let stopped_by_signal = is_stopped();
+    let cancelled_by_external = external_stop.is_some_and(|flag| flag.load(Ordering::Acquire));
 
     let (_lock, guard) = live.queue.transaction()?;
     let counts = guard.counts();
@@ -664,14 +886,24 @@ fn watch_with_options(
     let stats = stats
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let final_snapshot = stats.snapshot_json(&event_log.session_id, &event_log.path, false);
+    let mut final_snapshot = stats.snapshot_json(&event_log.session_id, &event_log.path, false);
+    final_snapshot["counts"] = json!(counts);
     let _ = write_watch_state(&live.queue.path, &final_snapshot);
+    if let Some(cb) = &progress_cb {
+        if let Ok(mut cb) = cb.lock() {
+            cb(final_snapshot);
+        }
+    }
+    drop(_active_guard);
+    drop(watch_lock);
 
     if stream_only {
         let summary = json!({
             "event": "watch_stopped",
             "session": event_log.session_id,
             "streaming": true,
+            "stopped": true,
+            "cancelled": cancelled_by_external,
             "watch_log": event_log.path.display().to_string(),
             "rounds": stats.rounds,
             "idle_rounds": stats.idle_rounds,
@@ -688,6 +920,8 @@ fn watch_with_options(
     Ok(json!({
         "scans": scans,
         "jobs": jobs,
+        "stopped": stopped_by_signal,
+        "cancelled": cancelled_by_external,
         "rounds": stats.rounds,
         "idle_rounds": stats.idle_rounds,
         "totals": stats.totals_json(),
@@ -764,7 +998,7 @@ fn retry(input: &Value) -> R<Value> {
 /// resource mode allows. Returns one row per job handled.
 fn drain(live: &Live) -> R<Vec<Value>> {
     let results = Mutex::new(Vec::new());
-    drain_with(live, &|row| {
+    drain_with(live, &|| false, &|row| {
         let mut rows = results
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -780,15 +1014,20 @@ fn drain(live: &Live) -> R<Vec<Value>> {
 
 /// Convert every job the queue can run, streaming each finished job row to
 /// `on_job` immediately so long-running watches never buffer batches in RAM.
-fn drain_with(live: &Live, on_job: &(dyn Fn(Value) -> R<()> + Sync)) -> R<()> {
+fn drain_with(
+    live: &Live,
+    should_stop: &(dyn Fn() -> bool + Sync),
+    on_job: &(dyn Fn(Value) -> R<()> + Sync),
+) -> R<()> {
     // One pool owns dispatch for this queue. Other requests can still
     // inspect, enqueue and cancel while encoding is in progress.
     let _runner = live.queue.lock("runner")?;
     let workers = {
         let _lock = live.queue.lock("lock")?;
-        let queue = ConvertQueue::open(live.queue.path.clone(), live.queue.attempts)?;
+        let mut queue = ConvertQueue::open(live.queue.path.clone(), live.queue.attempts)?;
+        queue.set_backoff(live.queue.backoff);
         let workers = live.workers.min(queue.counts()["queued"]);
-        if workers == 0 {
+        if workers == 0 || should_stop() {
             return Ok(());
         }
         queue.checkpoint()?;
@@ -799,8 +1038,14 @@ fn drain_with(live: &Live, on_job: &(dyn Fn(Value) -> R<()> + Sync)) -> R<()> {
         for _ in 0..workers {
             handles.push(scope.spawn(|| -> R<()> {
                 loop {
+                    if should_stop() {
+                        return Ok(());
+                    }
                     let job = {
                         let (_lock, mut guard) = live.queue.transaction()?;
+                        if should_stop() {
+                            return Ok(());
+                        }
                         let Some(job) = guard.dispatch(1, now_ms()).into_iter().next() else {
                             return Ok(());
                         };
@@ -835,9 +1080,19 @@ fn drain_with(live: &Live, on_job: &(dyn Fn(Value) -> R<()> + Sync)) -> R<()> {
                                 }
                             }
                             Err(error) => {
-                                let will_retry = guard.fail(job.id, error.clone(), now_ms());
+                                let failed_at = now_ms();
+                                let will_retry = guard.fail(job.id, error.clone(), failed_at);
                                 row["state"] = json!(if will_retry { "queued" } else { "failed" });
                                 row["error"] = json!(error);
+                                if will_retry {
+                                    if let Some(updated) = guard.get(job.id) {
+                                        if let Some(retry_after) = updated.retry_after_ms {
+                                            row["retry_after_ms"] = json!(retry_after);
+                                            row["retry_delay_ms"] =
+                                                json!(retry_after.saturating_sub(failed_at));
+                                        }
+                                    }
+                                }
                             }
                         }
                         guard.checkpoint()?;
@@ -1309,7 +1564,7 @@ mod iso_staging_tests {
         });
         let stop = AtomicBool::new(false);
         let summary = thread::scope(|scope| {
-            let handle = scope.spawn(|| watch_with_options(&input, false, Some(&stop)));
+            let handle = scope.spawn(|| watch_with_options(&input, false, Some(&stop), None));
             let log_path = watch_log_path(&queue_file);
             let deadline = Instant::now() + Duration::from_secs(5);
             while !log_path.is_file() && Instant::now() < deadline {
@@ -1349,6 +1604,68 @@ mod iso_staging_tests {
         assert_eq!(lines[0]["event"], json!("scan"));
         assert_eq!(lines[0]["round"], json!(1));
         assert_eq!(lines[1]["event"], json!("watch_stopped"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn public_stop_action_interrupts_indefinite_watch_with_long_poll_interval() {
+        let dir = std::env::temp_dir().join(format!(
+            "watch-public-stop-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let inbox = dir.join("inbox");
+        let out = dir.join("out");
+        let queue_file = dir.join("watch-folder-convert-queue.json");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::create_dir_all(&out).unwrap();
+
+        let watch_input = json!({
+            "action": "watch",
+            "folders": [inbox.display().to_string()],
+            "output_dir": out.display().to_string(),
+            "delivery_profile": "archival-master",
+            "settle_ms": 0,
+            "poll_ms": 30_000,
+            "queue": queue_file.display().to_string(),
+        });
+        let stop_input = json!({
+            "action": "stop",
+            "queue": queue_file.display().to_string(),
+        });
+
+        let (stop_receipt, summary, stop_elapsed) = thread::scope(|scope| {
+            let handle = scope.spawn(|| operation(&watch_input));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while (!watch_is_active_path(&queue_file) || read_watch_state(&queue_file).is_none())
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(watch_is_active_path(&queue_file), "watch did not become active");
+            let started_stop = Instant::now();
+            let stop_receipt = operation(&stop_input).expect("public stop action");
+            let elapsed = started_stop.elapsed();
+            let summary = handle.join().unwrap().expect("watch exited cleanly");
+            (stop_receipt, summary, elapsed)
+        });
+
+        assert!(
+            stop_elapsed < Duration::from_secs(3),
+            "stop must interrupt 30s poll promptly, took {stop_elapsed:?}"
+        );
+        assert_eq!(stop_receipt["action"], json!("stop"), "{stop_receipt}");
+        assert_eq!(stop_receipt["was_active"], json!(true), "{stop_receipt}");
+        assert_eq!(stop_receipt["stopped"], json!(true), "{stop_receipt}");
+        assert_eq!(stop_receipt["active"], json!(false), "{stop_receipt}");
+        assert_eq!(summary["event"], json!("watch_stopped"), "{summary}");
+        assert_eq!(summary["stopped"], json!(true), "{summary}");
+        assert_eq!(summary["streaming"], json!(true), "{summary}");
+
+        let idle_stop = operation(&stop_input).expect("idempotent stop");
+        assert_eq!(idle_stop["was_active"], json!(false), "{idle_stop}");
+        assert_eq!(idle_stop["stopped"], json!(false), "{idle_stop}");
+        assert_eq!(idle_stop["active"], json!(false), "{idle_stop}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

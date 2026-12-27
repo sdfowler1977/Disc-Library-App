@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:dadc9704cbf1593a2d46e86ee349aaf0fbee7189f9046cd99001a3d1013cb3ce",
+  "content_digest": "sha256:a62ee7015b99e1cb7f22fbd66e2d0368c1780ba21406d852966278f90efba523",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -149,8 +149,8 @@
     },
     "watch_folder_auto_convert": {
       "label": "Watch folder convert",
-      "actions": ["status", "list", "scan", "run", "watch", "cancel", "retry"],
-      "fields": ["folders:path", "output_dir:path", "delivery_profile:choice:archival-master|home-theater-4k-hdr|living-room-1080p|portable|8k-ready", "move_originals:bool", "settle_ms:uint", "include_subfolders:bool", "workers:uint", "max_attempts:uint", "scan_depth:uint", "poll_ms:uint", "duration_ms:uint", "id:uint"]
+      "actions": ["status", "list", "scan", "run", "watch", "stop", "cancel", "retry"],
+      "fields": ["folders:path", "output_dir:path", "delivery_profile:choice:archival-master|home-theater-4k-hdr|living-room-1080p|portable|8k-ready", "move_originals:bool", "settle_ms:uint", "include_subfolders:bool", "workers:uint", "max_attempts:uint", "scan_depth:uint", "poll_ms:uint", "backoff_floor_ms:uint", "backoff_ceiling_ms:uint", "backoff_growth:float", "duration_ms:uint", "id:uint"]
     }
   }
 }

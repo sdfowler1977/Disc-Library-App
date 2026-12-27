@@ -6585,6 +6585,31 @@ impl App for Desktop {
         }
         Ok(p)
     }
+    fn dispatch_cancellable(
+        &self,
+        k: &str,
+        x: &V,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> R<V> {
+        if k == "watch_folder_auto_convert" {
+            if let Some(obj) = x.as_object() {
+                if obj.contains_key("input") && obj.len() != 1 {
+                    return Err("Use either input or direct operation arguments".into());
+                }
+            }
+            let input = match x.get("input") {
+                Some(V::String(text)) => text.clone(),
+                Some(V::Object(_)) => x["input"].to_string(),
+                Some(V::Null) | None => x.to_string(),
+                _ => return Err("Operation input must be a JSON object or JSON text".into()),
+            };
+            return crate::engine_cli::operation_cancellable(k, &input, cancel);
+        }
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        self.dispatch(k, x)
+    }
     fn dispatch(&self, k: &str, x: &V) -> R<V> {
         if k == "hotkey_macros" {
             self.studio.refresh_settings()?;

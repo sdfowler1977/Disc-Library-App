@@ -419,11 +419,15 @@ impl LiveServer {
     }
 
     fn rpc(&self, name: &str, arguments: Value) -> Value {
+        self.rpc_with_id(json!(1), name, arguments)
+    }
+
+    fn rpc_with_id(&self, id: Value, name: &str, arguments: Value) -> Value {
         let key = fs::read_to_string(self.data.join("server.key"))
             .unwrap()
             .trim()
             .to_owned();
-        let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}});
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
@@ -445,6 +449,38 @@ impl LiveServer {
         let parsed: Value = serde_json::from_slice(&response[split + 4..]).unwrap();
         assert!(parsed.get("error").is_none(), "the bridge failed: {parsed}");
         parsed["result"].clone()
+    }
+
+    fn notify(&self, method: &str, params: Value) -> u16 {
+        let key = fs::read_to_string(self.data.join("server.key"))
+            .unwrap()
+            .trim()
+            .to_owned();
+        let request = json!({"jsonrpc":"2.0","method":method,"params":params});
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{request}",
+            self.port,
+            key,
+            request.to_string().len()
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let first_line = String::from_utf8_lossy(&response)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        first_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0)
     }
 
     fn ok(&self, name: &str, arguments: Value) -> Value {
@@ -1212,7 +1248,7 @@ fn operations_widget_carries_the_watch_folder_control_digest() {
         .collect();
     assert_eq!(
         actions,
-        ["status", "list", "scan", "run", "watch", "cancel", "retry"]
+        ["status", "list", "scan", "run", "watch", "stop", "cancel", "retry"]
     );
     let fields: Vec<&str> = control["fields"]
         .as_array()
@@ -1225,7 +1261,17 @@ fn operations_widget_carries_the_watch_folder_control_digest() {
     assert!(fields.contains(&"move_originals:bool"));
     assert!(fields.contains(&"include_subfolders:bool"));
     assert!(fields.contains(&"settle_ms:uint"));
-    for key in ["workers:uint", "max_attempts:uint", "scan_depth:uint", "poll_ms:uint"] { assert!(fields.contains(&key)); }
+    for key in [
+        "workers:uint",
+        "max_attempts:uint",
+        "scan_depth:uint",
+        "poll_ms:uint",
+        "backoff_floor_ms:uint",
+        "backoff_ceiling_ms:uint",
+        "backoff_growth:float",
+    ] {
+        assert!(fields.contains(&key), "missing field {key}");
+    }
     assert!(fields.contains(&"duration_ms:uint"));
     assert!(fields.contains(&"id:uint"));
     let profile = fields
@@ -1532,4 +1578,250 @@ fn indefinite_watch_streams_events_and_persists_live_status_across_cli_and_mcp()
         "idle polling rounds bloated the persisted watch log ({} scans): {scan_events:?}",
         scan_events.len()
     );
+}
+
+/// Indefinite watches can be stopped cleanly via:
+/// 1. the public CLI `stop` action across processes (even during a long poll sleep),
+/// 2. the public MCP `stop` action while converting real media, and
+/// 3. standard MCP `notifications/cancelled` targeting the in-flight `requestId`.
+#[test]
+fn indefinite_watch_stops_cleanly_via_cli_and_mcp_stop_action_and_mcp_cancellation() {
+    let scratch = Scratch::new("stop-and-mcp-cancel");
+    let server = LiveServer::start(scratch.data_dir().to_path_buf());
+
+    // 1. CLI indefinite watch with a 30s poll interval stopped from a second CLI process.
+    let mut cli_watch_body = scratch.body();
+    cli_watch_body["poll_ms"] = json!(30_000);
+    let mut child = scratch
+        .command()
+        .args([
+            "--watch-folder-auto-convert",
+            "watch",
+            &cli_watch_body.to_string(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn CLI indefinite watch");
+    let mut reader = BufReader::new(child.stdout.take().expect("watch stdout"));
+    let mut first_line = String::new();
+    assert!(reader.read_line(&mut first_line).unwrap() > 0);
+    let first_event: Value = serde_json::from_str(first_line.trim()).unwrap();
+    assert_eq!(first_event["event"], json!("scan"), "{first_event}");
+
+    let stop_started = std::time::Instant::now();
+    let cli_stop_out = scratch
+        .command()
+        .args(["--watch-folder-auto-convert", "stop"])
+        .output()
+        .expect("run CLI stop");
+    assert!(
+        cli_stop_out.status.success(),
+        "CLI stop failed: {}",
+        String::from_utf8_lossy(&cli_stop_out.stderr)
+    );
+    assert!(
+        stop_started.elapsed() < Duration::from_secs(5),
+        "CLI stop must interrupt 30s poll promptly"
+    );
+    let cli_stop: Value = serde_json::from_slice(&cli_stop_out.stdout).unwrap();
+    assert_eq!(cli_stop["action"], json!("stop"), "{cli_stop}");
+    assert_eq!(cli_stop["was_active"], json!(true), "{cli_stop}");
+    assert_eq!(cli_stop["stopped"], json!(true), "{cli_stop}");
+    assert_eq!(cli_stop["active"], json!(false), "{cli_stop}");
+
+    let status = child.wait().expect("wait for stopped CLI watch");
+    assert!(status.success(), "stopped CLI watch should exit cleanly: {status}");
+    let mut tail = String::new();
+    reader.read_to_string(&mut tail).unwrap();
+    let stopped_summary: Value = serde_json::from_str(tail.trim()).unwrap();
+    assert_eq!(stopped_summary["event"], json!("watch_stopped"), "{stopped_summary}");
+    assert_eq!(stopped_summary["stopped"], json!(true), "{stopped_summary}");
+
+    // 2. MCP indefinite watch converts a real audio file and stops cleanly via MCP `stop` action.
+    let mut mcp_watch_req = scratch.body().as_object().unwrap().clone();
+    mcp_watch_req.insert("folders".into(), json!(scratch.inbox().display().to_string()));
+    mcp_watch_req.insert("poll_ms".into(), json!(20));
+    mcp_watch_req.insert("action".into(), json!("watch"));
+    let mcp_status_req = {
+        let mut req = mcp_watch_req.clone();
+        req.insert("action".into(), json!("status"));
+        Value::Object(req)
+    };
+
+    let (watch_res, stop_res) = std::thread::scope(|scope| {
+        let watch_handle = scope.spawn(|| {
+            server.ok(
+                "watch_folder_auto_convert",
+                Value::Object(mcp_watch_req.clone()),
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = server.ok("watch_folder_auto_convert", mcp_status_req.clone());
+            if st["watch"]["active"] == json!(true) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "MCP watch did not become active: {st}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        write_tone_wav(&scratch.inbox().join("mcp-live.wav"));
+        let job_deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let st = server.ok("watch_folder_auto_convert", mcp_status_req.clone());
+            if st["counts"]["completed"].as_u64().unwrap_or(0) >= 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < job_deadline,
+                "MCP watch did not convert dropped WAV: {st}"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let stop_res = server.ok("watch_folder_auto_convert", json!({"action": "stop"}));
+        let watch_res = watch_handle.join().unwrap();
+        (watch_res, stop_res)
+    });
+    assert_eq!(stop_res["was_active"], json!(true), "{stop_res}");
+    assert_eq!(stop_res["stopped"], json!(true), "{stop_res}");
+    assert_eq!(stop_res["active"], json!(false), "{stop_res}");
+    assert_eq!(watch_res["event"], json!("watch_stopped"), "{watch_res}");
+    assert_eq!(watch_res["stopped"], json!(true), "{watch_res}");
+    assert_eq!(watch_res["totals"]["completed"], json!(1), "{watch_res}");
+    assert_audio_delivers(&scratch.out().join("mcp-live.m4a"));
+
+    // 3. MCP indefinite watch with 30s poll interval stopped via MCP `notifications/cancelled`.
+    let mut mcp_cancel_req = mcp_watch_req.clone();
+    mcp_cancel_req.insert("poll_ms".into(), json!(30_000));
+    let cancel_result = std::thread::scope(|scope| {
+        let watch_handle = scope.spawn(|| {
+            server.rpc_with_id(
+                json!(9001),
+                "watch_folder_auto_convert",
+                Value::Object(mcp_cancel_req),
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = server.ok("watch_folder_auto_convert", mcp_status_req.clone());
+            if st["watch"]["active"] == json!(true) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "MCP cancellable watch did not become active: {st}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let cancel_started = std::time::Instant::now();
+        let code = server.notify(
+            "notifications/cancelled",
+            json!({"requestId": 9001, "reason": "stop indefinite watch"}),
+        );
+        assert_eq!(code, 202, "notifications/cancelled must return 202 Accepted");
+        let res = watch_handle.join().unwrap();
+        assert!(
+            cancel_started.elapsed() < Duration::from_secs(5),
+            "MCP cancellation must interrupt 30s poll promptly"
+        );
+        res
+    });
+    assert_ne!(cancel_result["isError"], json!(true), "{cancel_result}");
+    let structured = &cancel_result["structuredContent"];
+    assert_eq!(structured["event"], json!("watch_stopped"), "{structured}");
+    assert_eq!(structured["stopped"], json!(true), "{structured}");
+    assert_eq!(structured["cancelled"], json!(true), "{structured}");
+
+    let final_status = server.ok("watch_folder_auto_convert", mcp_status_req);
+    assert_eq!(final_status["watch"]["active"], json!(false), "{final_status}");
+}
+
+/// Retry backoff floor, ceiling, and growth preserve defaults (250 ms, 30,000 ms,
+/// x2.0) and are runtime-configurable through settings, CLI, and MCP.
+#[test]
+fn retry_backoff_is_runtime_configurable_via_settings_cli_and_mcp_preserving_defaults() {
+    let scratch = Scratch::new("retry-backoff");
+    let server = LiveServer::start(scratch.data_dir().to_path_buf());
+
+    // 1. Untouched defaults match 250 ms floor, 30,000 ms ceiling, 2.0 growth.
+    let defaults = scratch.action("status", &scratch.body());
+    assert_eq!(defaults["backoff_floor_ms"], json!(250), "{defaults}");
+    assert_eq!(defaults["backoff_ceiling_ms"], json!(30_000), "{defaults}");
+    assert_eq!(defaults["backoff_growth"], json!(2.0), "{defaults}");
+
+    // 2. Settings registry persists custom backoff floor, ceiling, and growth for CLI & MCP.
+    for pair in [
+        "watch_folder_auto_convert.backoff_floor_ms=80",
+        "watch_folder_auto_convert.backoff_ceiling_ms=120",
+        "watch_folder_auto_convert.backoff_growth=1.5",
+    ] {
+        let out = scratch
+            .command()
+            .args(["--settings-set", pair])
+            .output()
+            .expect("settings-set");
+        assert!(
+            out.status.success(),
+            "settings-set {pair} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    scratch.cli_refusal(
+        &["--settings-set", "watch_folder_auto_convert.backoff_growth=0.5"],
+        "at least 1.0",
+    );
+
+    let from_settings = scratch.action("status", &scratch.body());
+    assert_eq!(from_settings["backoff_floor_ms"], json!(80), "{from_settings}");
+    assert_eq!(from_settings["backoff_ceiling_ms"], json!(120), "{from_settings}");
+    assert_eq!(from_settings["backoff_growth"], json!(1.5), "{from_settings}");
+
+    let mut mcp_req = scratch.body().as_object().unwrap().clone();
+    mcp_req["folders"] = json!(scratch.inbox().display().to_string());
+    mcp_req.insert("action".into(), json!("status"));
+    let mcp_status = server.ok("watch_folder_auto_convert", Value::Object(mcp_req.clone()));
+    assert_eq!(mcp_status["backoff_floor_ms"], json!(80), "{mcp_status}");
+    assert_eq!(mcp_status["backoff_ceiling_ms"], json!(120), "{mcp_status}");
+    assert_eq!(mcp_status["backoff_growth"], json!(1.5), "{mcp_status}");
+
+    // 3. Invalid runtime overrides are refused on CLI and MCP.
+    let mut bad_ceiling = scratch.body();
+    bad_ceiling["backoff_floor_ms"] = json!(500);
+    bad_ceiling["backoff_ceiling_ms"] = json!(100);
+    scratch.cli_refusal(
+        &["--watch-folder-auto-convert", "status", &bad_ceiling.to_string()],
+        "backoff_ceiling_ms",
+    );
+    let mut bad_mcp = mcp_req.clone();
+    bad_mcp.insert("backoff_growth".into(), json!(0.5));
+    let refused = server.refused("watch_folder_auto_convert", Value::Object(bad_mcp));
+    assert!(refused.contains("backoff_growth"), "{refused}");
+
+    // 4. Real failed conversion honors configured short backoff (80ms floor, 120ms ceiling, x1.5)
+    // instead of the old hardcoded 250ms->500ms floor.
+    fs::write(scratch.inbox().join("corrupt.wav"), b"not a valid wav payload").unwrap();
+    let mut run_body = scratch.body();
+    run_body["max_attempts"] = json!(3);
+
+    let first = scratch.action("run", &run_body);
+    assert_eq!(first["jobs"].as_array().unwrap().len(), 1, "{first}");
+    assert_eq!(first["jobs"][0]["state"], json!("queued"), "{first}");
+    assert_eq!(first["jobs"][0]["retry_delay_ms"], json!(120), "{first}");
+
+    // Wait 160ms — shorter than the old hardcoded 500ms first-retry backoff,
+    // so attempt 2 only runs because our runtime backoff ceiling (120ms) took effect.
+    std::thread::sleep(Duration::from_millis(160));
+    let second = scratch.action("run", &run_body);
+    assert_eq!(second["jobs"].as_array().unwrap().len(), 1, "{second}");
+    assert_eq!(second["jobs"][0]["state"], json!("queued"), "{second}");
+    assert_eq!(second["jobs"][0]["retry_delay_ms"], json!(120), "{second}");
+
+    std::thread::sleep(Duration::from_millis(160));
+    let third = scratch.action("run", &run_body);
+    assert_eq!(third["jobs"].as_array().unwrap().len(), 1, "{third}");
+    assert_eq!(third["jobs"][0]["state"], json!("failed"), "{third}");
+    assert_eq!(third["counts"]["failed"], json!(1), "{third}");
 }

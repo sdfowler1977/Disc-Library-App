@@ -40,9 +40,80 @@ pub type R<T> = Result<T, String>;
 const CHECKPOINT_VERSION: u32 = 1;
 /// Default attempts a job gets before it is recorded as failed.
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
-/// Backoff floor and ceiling for a retried job, in milliseconds.
-const BACKOFF_FLOOR_MS: u64 = 250;
-const BACKOFF_CEILING_MS: u64 = 30_000;
+/// Default backoff floor, ceiling (milliseconds) and growth multiplier for a
+/// retried job. Every value is runtime-configurable through settings, CLI,
+/// RPC/MCP and the operations panel.
+pub const DEFAULT_BACKOFF_FLOOR_MS: u64 = 250;
+pub const DEFAULT_BACKOFF_CEILING_MS: u64 = 30_000;
+pub const DEFAULT_BACKOFF_GROWTH: f64 = 2.0;
+
+/// Runtime retry backoff policy for failed watch-folder conversion attempts.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RetryBackoff {
+    /// Initial retry delay floor in milliseconds (zero allows immediate retry).
+    pub floor_ms: u64,
+    /// Maximum retry delay ceiling in milliseconds.
+    pub ceiling_ms: u64,
+    /// Exponential growth multiplier per attempt (1.0 for constant backoff).
+    pub growth: f64,
+}
+
+impl Default for RetryBackoff {
+    fn default() -> Self {
+        Self {
+            floor_ms: DEFAULT_BACKOFF_FLOOR_MS,
+            ceiling_ms: DEFAULT_BACKOFF_CEILING_MS,
+            growth: DEFAULT_BACKOFF_GROWTH,
+        }
+    }
+}
+
+impl RetryBackoff {
+    /// Validate and construct a retry backoff policy.
+    pub fn new(floor_ms: u64, ceiling_ms: u64, growth: f64) -> R<Self> {
+        if !growth.is_finite() || growth < 1.0 {
+            return Err(
+                "watch_folder_auto_convert backoff_growth must be a finite number of at least 1.0"
+                    .into(),
+            );
+        }
+        if ceiling_ms < floor_ms {
+            return Err(format!(
+                "watch_folder_auto_convert backoff_ceiling_ms ({ceiling_ms}) must be at least backoff_floor_ms ({floor_ms})"
+            ));
+        }
+        Ok(Self {
+            floor_ms,
+            ceiling_ms,
+            growth,
+        })
+    }
+
+    /// Compute the retry delay in milliseconds after `attempts` failed runs.
+    ///
+    /// With the defaults (`floor_ms = 250`, `ceiling_ms = 30_000`,
+    /// `growth = 2.0`), attempt 1 waits 500 ms, attempt 2 waits 1000 ms, ...,
+    /// up to 30,000 ms.
+    pub fn delay_ms(&self, attempts: u32) -> u64 {
+        if self.floor_ms == 0 || self.ceiling_ms == 0 {
+            return 0;
+        }
+        let ceiling = self.ceiling_ms.max(self.floor_ms);
+        if self.growth <= 1.0 || attempts == 0 {
+            return self.floor_ms.min(ceiling);
+        }
+        if self.growth == 2.0 {
+            let factor = 1u64.checked_shl(attempts).unwrap_or(u64::MAX);
+            return self.floor_ms.saturating_mul(factor).min(ceiling);
+        }
+        let scaled = (self.floor_ms as f64) * self.growth.powf(f64::from(attempts));
+        if !scaled.is_finite() || scaled >= ceiling as f64 {
+            ceiling
+        } else {
+            (scaled.round() as u64).clamp(self.floor_ms, ceiling)
+        }
+    }
+}
 // ---------------------------------------------------------------------------
 // Classification
 // ---------------------------------------------------------------------------
@@ -195,6 +266,8 @@ pub struct WatchSettings {
     pub include_subfolders: bool,
     /// Maximum directory depth for loose media, or zero for the entire tree.
     pub scan_depth: u32,
+    /// Runtime retry backoff floor, ceiling and growth factor.
+    pub backoff: RetryBackoff,
 }
 
 impl WatchSettings {
@@ -256,6 +329,11 @@ impl WatchSettings {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let scan_depth = count_setting(input, "scan_depth", 0)?;
+        let backoff_floor_ms = u64_setting(input, "backoff_floor_ms", DEFAULT_BACKOFF_FLOOR_MS)?;
+        let backoff_ceiling_ms =
+            u64_setting(input, "backoff_ceiling_ms", DEFAULT_BACKOFF_CEILING_MS)?;
+        let backoff_growth = f64_setting(input, "backoff_growth", DEFAULT_BACKOFF_GROWTH)?;
+        let backoff = RetryBackoff::new(backoff_floor_ms, backoff_ceiling_ms, backoff_growth)?;
         Ok(WatchSettings {
             folders,
             output_dir,
@@ -264,6 +342,7 @@ impl WatchSettings {
             settle_ms,
             include_subfolders,
             scan_depth,
+            backoff,
         })
     }
 
@@ -280,6 +359,46 @@ pub fn count_setting(input: &Value, key: &str, default: u32) -> R<u32> {
         Some(value) => value.as_u64().and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| format!("{key} must be an unsigned 32-bit integer")),
     }
+}
+
+fn u64_setting(input: &Value, key: &str, default: u64) -> R<u64> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .ok_or_else(|| format!("watch_folder_auto_convert {key} must be a non-negative whole number")),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("watch_folder_auto_convert {key} must be a non-negative whole number")),
+        Some(_) => Err(format!(
+            "watch_folder_auto_convert {key} must be a non-negative whole number"
+        )),
+    }
+}
+
+fn f64_setting(input: &Value, key: &str, default: f64) -> R<f64> {
+    let parsed = match input.get(key) {
+        None | Some(Value::Null) => default,
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .ok_or_else(|| format!("watch_folder_auto_convert {key} must be a finite number"))?,
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| format!("watch_folder_auto_convert {key} must be a finite number"))?,
+        Some(_) => {
+            return Err(format!(
+                "watch_folder_auto_convert {key} must be a finite number"
+            ))
+        }
+    };
+    if !parsed.is_finite() {
+        return Err(format!(
+            "watch_folder_auto_convert {key} must be a finite number"
+        ));
+    }
+    Ok(parsed)
 }
 
 /// Read the `folders` field as a list of paths, accepting a JSON array or a
@@ -585,6 +704,7 @@ pub struct ConvertQueue {
     jobs: BTreeMap<u64, ConvertJob>,
     next_id: u64,
     max_attempts: u32,
+    backoff: RetryBackoff,
 }
 
 impl ConvertQueue {
@@ -612,6 +732,7 @@ impl ConvertQueue {
                 jobs: BTreeMap::new(),
                 next_id: 1,
                 max_attempts: if max_attempts == 0 { DEFAULT_MAX_ATTEMPTS } else { max_attempts },
+                backoff: RetryBackoff::default(),
             }),
             Err(err) => Err(format!("{}: {err}", path.display())),
         }
@@ -657,6 +778,7 @@ impl ConvertQueue {
             jobs,
             next_id,
             max_attempts: if max_attempts == 0 { stored_attempts.max(1) } else { max_attempts },
+            backoff: RetryBackoff::default(),
         })
     }
 
@@ -679,6 +801,16 @@ impl ConvertQueue {
     /// The attempt ceiling in force.
     pub fn max_attempts(&self) -> u32 {
         self.max_attempts
+    }
+
+    /// The retry backoff policy in force.
+    pub fn backoff(&self) -> RetryBackoff {
+        self.backoff
+    }
+
+    /// Update the runtime retry backoff policy for subsequent failures.
+    pub fn set_backoff(&mut self, backoff: RetryBackoff) {
+        self.backoff = backoff;
     }
 
     /// Write the checkpoint atomically.
@@ -842,9 +974,7 @@ impl ConvertQueue {
             job.retry_after_ms = None;
             return false;
         }
-        let backoff = BACKOFF_FLOOR_MS
-            .saturating_mul(1u64 << job.attempts.min(7))
-            .min(BACKOFF_CEILING_MS);
+        let backoff = self.backoff.delay_ms(job.attempts);
         job.state = ConvertState::Queued;
         job.retry_after_ms = Some(now.saturating_add(backoff));
         true
@@ -1333,6 +1463,7 @@ mod tests {
             settle_ms: 0,
             include_subfolders: true,
             scan_depth: 0,
+            backoff: RetryBackoff::default(),
         }
     }
 
@@ -1363,13 +1494,20 @@ mod tests {
             .filter(|job| job.kind == ConvertKind::DiscImage)
             .collect();
         assert_eq!(disc_jobs.len(), 1);
-        assert_eq!(disc_jobs[0].source, movie);
+        assert_eq!(
+            disc_jobs[0].source,
+            fs::canonicalize(&movie).unwrap_or_else(|_| movie.clone())
+        );
         let video_jobs: Vec<&ConvertJob> = queue
             .jobs()
             .filter(|job| job.kind == ConvertKind::Video)
             .collect();
         assert_eq!(video_jobs.len(), 1);
-        assert_eq!(video_jobs[0].source, watched.join("trailer.mp4"));
+        assert_eq!(
+            video_jobs[0].source,
+            fs::canonicalize(watched.join("trailer.mp4"))
+                .unwrap_or_else(|_| watched.join("trailer.mp4"))
+        );
         // The queue survives a restart through its checkpoint.
         queue.checkpoint().unwrap();
         let reopened = ConvertQueue::open(queue_path, DEFAULT_MAX_ATTEMPTS).unwrap();
@@ -1395,11 +1533,12 @@ mod tests {
         let job_id = first.enqueued[0];
         let renamed = watched.join("clip.mkv");
         fs::rename(&movie, &renamed).unwrap();
+        let renamed_canon = fs::canonicalize(&renamed).unwrap_or_else(|_| renamed.clone());
         let second = scanner.scan(&mut queue).unwrap();
-        assert_eq!(second.renamed, vec![(job_id, renamed.clone())]);
+        assert_eq!(second.renamed, vec![(job_id, renamed_canon.clone())]);
         assert!(second.enqueued.is_empty());
         let job = queue.get(job_id).unwrap();
-        assert_eq!(job.source, renamed);
+        assert_eq!(job.source, renamed_canon);
         assert_eq!(queue.jobs().count(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1419,15 +1558,18 @@ mod tests {
         let scanner = WatchScanner::new(test_settings(watched.clone(), output_dir));
         let first = scanner.scan(&mut queue).unwrap();
         assert_eq!(first.enqueued.len(), 1);
-        fs::copy(&movie, watched.join("movie-copy.mkv")).unwrap();
+        let copy = watched.join("movie-copy.mkv");
+        fs::copy(&movie, &copy).unwrap();
+        let movie_canon = fs::canonicalize(&movie).unwrap_or_else(|_| movie.clone());
+        let copy_canon = fs::canonicalize(&copy).unwrap_or_else(|_| copy.clone());
         let second = scanner.scan(&mut queue).unwrap();
         // Both the original and its copy are duplicates of the one queued
         // job; neither is queued a second time nor re-pointed away.
         assert!(second.enqueued.is_empty());
         assert!(second.renamed.is_empty());
         assert_eq!(second.duplicates.len(), 2);
-        assert!(second.duplicates.contains(&movie));
-        assert!(second.duplicates.contains(&watched.join("movie-copy.mkv")));
+        assert!(second.duplicates.contains(&movie_canon));
+        assert!(second.duplicates.contains(&copy_canon));
         assert_eq!(queue.jobs().count(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1462,7 +1604,8 @@ mod tests {
         let mut queue = ConvertQueue::open(dir.join("queue.json"), DEFAULT_MAX_ATTEMPTS).unwrap();
 
         let held = scanner.scan(&mut queue).unwrap();
-        assert_eq!(held.settling, vec![movie.clone()], "nested write must hold settle: {held:?}");
+        let movie_canon = fs::canonicalize(&movie).unwrap_or_else(|_| movie.clone());
+        assert_eq!(held.settling, vec![movie_canon], "nested write must hold settle: {held:?}");
         assert!(held.enqueued.is_empty(), "growing DVD folder must not enqueue: {held:?}");
         assert_eq!(held.finished, 0, "growing DVD folder is not finished: {held:?}");
 
@@ -1495,13 +1638,74 @@ mod tests {
         let mut queue = ConvertQueue::open(dir.join("queue.json"), DEFAULT_MAX_ATTEMPTS).unwrap();
 
         let held = scanner.scan(&mut queue).unwrap();
-        assert_eq!(held.partial, vec![movie.clone()], "nested .part must hold disc: {held:?}");
+        let movie_canon = fs::canonicalize(&movie).unwrap_or_else(|_| movie.clone());
+        assert_eq!(held.partial, vec![movie_canon], "nested .part must hold disc: {held:?}");
         assert!(held.enqueued.is_empty());
 
         fs::rename(&partial_vob, video_ts.join("VTS_01_1.VOB")).unwrap();
         let ready = scanner.scan(&mut queue).unwrap();
         assert!(ready.partial.is_empty(), "released VOB should scan clean: {ready:?}");
         assert_eq!(ready.enqueued.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_backoff_preserves_defaults_and_supports_runtime_configuration() {
+        let default = RetryBackoff::default();
+        assert_eq!(default.floor_ms, 250);
+        assert_eq!(default.ceiling_ms, 30_000);
+        assert_eq!(default.growth, 2.0);
+        assert_eq!(default.delay_ms(1), 500);
+        assert_eq!(default.delay_ms(2), 1_000);
+        assert_eq!(default.delay_ms(3), 2_000);
+        assert_eq!(default.delay_ms(6), 16_000);
+        assert_eq!(default.delay_ms(7), 30_000);
+        assert_eq!(default.delay_ms(64), 30_000);
+
+        let custom = RetryBackoff::new(100, 1_000, 1.5).unwrap();
+        assert_eq!(custom.delay_ms(1), 150);
+        assert_eq!(custom.delay_ms(2), 225);
+        assert_eq!(custom.delay_ms(3), 338);
+        assert_eq!(custom.delay_ms(10), 1_000);
+
+        let constant = RetryBackoff::new(400, 400, 1.0).unwrap();
+        assert_eq!(constant.delay_ms(1), 400);
+        assert_eq!(constant.delay_ms(5), 400);
+
+        let immediate = RetryBackoff::new(0, 0, 2.0).unwrap();
+        assert_eq!(immediate.delay_ms(1), 0);
+
+        assert!(RetryBackoff::new(500, 100, 2.0).is_err());
+        assert!(RetryBackoff::new(100, 1_000, 0.5).is_err());
+        assert!(RetryBackoff::new(100, 1_000, f64::NAN).is_err());
+        assert!(RetryBackoff::new(100, 1_000, f64::INFINITY).is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "watch_folder_convert_backoff_queue_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut queue = ConvertQueue::open(dir.join("queue.json"), 4).unwrap();
+        queue.set_backoff(RetryBackoff::new(100, 300, 1.5).unwrap());
+        let id = queue.add_job(
+            dir.join("in.wav"),
+            dir.join("out.m4a"),
+            ConvertKind::Audio,
+            "archival-master".into(),
+            "k1".into(),
+            1_000,
+        );
+        assert_eq!(queue.dispatch(1, 1_000).len(), 1);
+        assert!(queue.fail(id, "attempt 1".into(), 1_000));
+        assert_eq!(queue.get(id).unwrap().retry_after_ms, Some(1_150));
+        assert!(queue.dispatch(1, 1_149).is_empty());
+        assert_eq!(queue.dispatch(1, 1_150).len(), 1);
+        assert!(queue.fail(id, "attempt 2".into(), 1_150));
+        assert_eq!(queue.get(id).unwrap().retry_after_ms, Some(1_375));
+        assert_eq!(queue.dispatch(1, 1_375).len(), 1);
+        assert!(queue.fail(id, "attempt 3".into(), 1_375));
+        assert_eq!(queue.get(id).unwrap().retry_after_ms, Some(1_675));
         let _ = fs::remove_dir_all(&dir);
     }
 }
