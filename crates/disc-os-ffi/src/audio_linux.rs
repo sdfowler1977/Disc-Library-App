@@ -1055,6 +1055,23 @@ mod linux_impl {
             })
         }
 
+        /// A named microphone is an explicit choice. Never substitute the
+        /// default device if the requested source is absent or invalid.
+        pub fn open_named_microphone(name: &str) -> Option<Self> {
+            Self::open_named_microphone_channels(name, 2)
+        }
+
+        /// Open a named microphone / capture source requesting `1..=8` channels
+        /// without falling back to the default source.
+        pub fn open_named_microphone_channels(name: &str, requested_channels: u8) -> Option<Self> {
+            let name = name.trim();
+            if name.is_empty() || name.contains('\0') {
+                return None;
+            }
+            let order = channel_attempt_order(requested_channels);
+            Self::open_pulse("Microphone", &[Some(name)], &order)
+        }
+
         fn open_pulse(stream_label: &str, devices: &[Option<&str>], channel_order: &[u8]) -> Option<Self> {
             for &dev_opt in devices {
                 for &ch in channel_order {
