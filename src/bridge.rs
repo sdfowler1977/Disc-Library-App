@@ -7837,6 +7837,65 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         }
                     }
                 });
+            } else if name == "cd_rip" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "drives", "inspect", "cdtext", "rip"]
+                    },
+                    "source": {"type": "string", "minLength": 1},
+                    "output_dir": {"type": "string", "minLength": 1},
+                    "tracks": {
+                        "type": "array",
+                        "items": {"type": "integer", "minimum": 1, "maximum": 255}
+                    },
+                    "output_format": {
+                        "type": "string",
+                        "enum": crate::cd_rip::OUTPUT_FORMAT_CHOICES
+                    },
+                    "name_template": {"type": "string", "minLength": 1},
+                    "write_tags": {"type": "boolean"},
+                    "write_track_sheet": {"type": "boolean"},
+                    "include_pregap": {"type": "boolean"},
+                    "overwrite": {"type": "boolean"},
+                    "bitrate_kbps": {
+                        "type": "integer",
+                        "minimum": 16,
+                        "maximum": 2304
+                    },
+                    "extraction_mode": {
+                        "type": "string",
+                        "enum": crate::cd_rip::EXTRACTION_MODES
+                    },
+                    "verify_reads": {
+                        "type": "integer",
+                        "minimum": 1
+                    },
+                    "max_rereads": {
+                        "type": "integer",
+                        "minimum": 0
+                    },
+                    "jitter_correction": {"type": "boolean"},
+                    "overlap_frames": {
+                        "type": "integer",
+                        "minimum": 0
+                    },
+                    "read_offset_samples": {"type": "integer"},
+                    "abort_on_unrecoverable": {"type": "boolean"},
+                    "block_frames": {
+                        "type": "integer",
+                        "minimum": 1
+                    },
+                    "transfer_frames": {
+                        "type": "integer",
+                        "minimum": 1
+                    },
+                    "album": {"type": "string"},
+                    "artist": {"type": "string"},
+                    "genre": {"type": "string"},
+                    "year": {"type": "string"}
+                });
             } else if name == "premiere_ingest" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = crate::premiere_ingest::IngestRequest::properties();

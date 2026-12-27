@@ -2547,6 +2547,205 @@ fn format_output_projector_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str().unwrap_or("") {
+        "status" => {
+            if let Some(formats) = response["output_formats"].as_array() {
+                let summary = formats
+                    .iter()
+                    .filter_map(OperationValue::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                push_wrapped(&mut lines, format!("Output formats: {summary}"));
+            }
+            let summary = format!(
+                "{}  ·  {}  ·  {} Hz / {} ch  ·  tags {}  ·  track sheet {}  ·  {} ({}x verify, {} rereads, jitter {}, block {} / transfer {} frames)",
+                response["output_format"].as_str().unwrap_or("flac"),
+                response["name_template"].as_str().unwrap_or(""),
+                response["sample_rate"].as_u64().unwrap_or(0),
+                response["channels"].as_u64().unwrap_or(0),
+                if response["write_tags"].as_bool().unwrap_or(false) { "on" } else { "off" },
+                if response["write_track_sheet"].as_bool().unwrap_or(false) { "on" } else { "off" },
+                response["extraction_mode"].as_str().unwrap_or("secure"),
+                response["verify_reads"].as_u64().unwrap_or(2),
+                response["max_rereads"].as_u64().unwrap_or(8),
+                if response["jitter_correction"].as_bool().unwrap_or(true) { "on" } else { "off" },
+                response["block_frames"].as_u64().unwrap_or(75),
+                response["transfer_frames"].as_u64().unwrap_or(26),
+            );
+            push_wrapped(&mut lines, summary);
+            let layout = response["library_layout"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Library layout: {layout}"));
+        }
+        "drives" => {
+            let drives = response["drives"].as_array().cloned().unwrap_or_default();
+            if drives.is_empty() {
+                push_wrapped(&mut lines, "No optical drives found");
+            } else {
+                push_wrapped(&mut lines, format!("{} optical drive(s):", drives.len()));
+                for drive in &drives {
+                    push_wrapped(
+                        &mut lines,
+                        format!("  {}", drive["path"].as_str().unwrap_or("—")),
+                    );
+                }
+            }
+        }
+        "inspect" => {
+            let summary = format!(
+                "{}  ·  {}  ·  {} track(s)  ·  {}",
+                response["album"].as_str().unwrap_or("—"),
+                response["artist"].as_str().unwrap_or("—"),
+                response["tracks"].as_array().map_or(0, Vec::len),
+                format_duration_ms(response["duration_ms"].as_u64().unwrap_or(0)),
+            );
+            push_wrapped(&mut lines, summary);
+            let source = response["source"].as_str().unwrap_or("");
+            let kind = response["source_kind"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Source: {source}  ·  {kind}"));
+            let cd_text = &response["cd_text"];
+            if cd_text["present"].as_bool().unwrap_or(false) {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "CD-TEXT: {} pack(s)  ·  {}",
+                        cd_text["pack_count"].as_u64().unwrap_or(0),
+                        cd_text["convention"].as_str().unwrap_or("mmc"),
+                    ),
+                );
+            } else {
+                let reason = cd_text["reason"].as_str().unwrap_or("the disc carries none");
+                push_wrapped(&mut lines, format!("CD-TEXT: none  ·  {reason}"));
+            }
+            if let Some(tracks) = response["tracks"].as_array() {
+                for track in tracks {
+                    let number = track["number"].as_u64().unwrap_or(0);
+                    let title = track["title"].as_str().unwrap_or("");
+                    let performer = track["performer"].as_str().unwrap_or("");
+                    let start = track["start_msf"].as_str().unwrap_or("");
+                    let end = track["end_msf"].as_str().unwrap_or("");
+                    push_wrapped(
+                        &mut lines,
+                        format!("Track {number}: {title}  ·  {performer}  ·  {start}-{end}"),
+                    );
+                }
+            }
+        }
+        "cdtext" => {
+            let cd_text = &response["cd_text"];
+            if !cd_text["present"].as_bool().unwrap_or(false) {
+                let reason = cd_text["reason"].as_str().unwrap_or("the disc carries none");
+                push_wrapped(&mut lines, format!("No CD-TEXT  ·  {reason}"));
+                return lines;
+            }
+            let summary = format!(
+                "{} pack(s)  ·  {}  ·  tracks {}-{}",
+                cd_text["pack_count"].as_u64().unwrap_or(0),
+                cd_text["convention"].as_str().unwrap_or("mmc"),
+                cd_text["first_track"].as_u64().unwrap_or(0),
+                cd_text["last_track"].as_u64().unwrap_or(0),
+            );
+            push_wrapped(&mut lines, summary);
+            if let Some(packs) = cd_text["packs"].as_array() {
+                for pack in packs {
+                    let kind = pack["kind"].as_str().unwrap_or("");
+                    let track = pack["track"].as_u64().unwrap_or(0);
+                    let text = pack["text"].as_str().unwrap_or("");
+                    let valid = pack["checkword_valid"].as_bool().unwrap_or(false);
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Pack {kind}  ·  track {track}  ·  {}",
+                            if valid { text.to_owned() } else { format!("{text} (bad checkword)") }
+                        ),
+                    );
+                }
+            }
+        }
+        "rip" => {
+            let rip_status = response["status"].as_str().unwrap_or("completed");
+            let failed = response["failed"].as_u64().unwrap_or(0);
+            let summary = format!(
+                "{}  ·  {}  ·  {} ({} written, {} failed)  ·  {} as {}",
+                response["album"].as_str().unwrap_or("—"),
+                response["artist"].as_str().unwrap_or("—"),
+                rip_status,
+                response["written"].as_u64().unwrap_or(0),
+                failed,
+                format_byte_count(response["bytes"].as_u64().unwrap_or(0)),
+                response["output_format"].as_str().unwrap_or("flac"),
+            );
+            push_wrapped(&mut lines, summary);
+            push_wrapped(
+                &mut lines,
+                format!("Library folder: {}", response["output_dir"].as_str().unwrap_or("")),
+            );
+            if let Some(sec) = response.get("secure_extraction").and_then(|v| v.as_object()) {
+                let requested = sec.get("transfer_frames").and_then(OperationValue::as_u64);
+                let effective = sec
+                    .get("effective_transfer_frames")
+                    .and_then(OperationValue::as_u64);
+                if let (Some(req), Some(eff)) = (requested, effective) {
+                    if eff < req {
+                        let reductions = sec
+                            .get("constraint_reductions")
+                            .and_then(OperationValue::as_u64)
+                            .unwrap_or(0);
+                        push_wrapped(
+                            &mut lines,
+                            format!(
+                                "Drive transfer size: requested {req} frames, driver limited to {eff} frames ({reductions} adjustment(s))"
+                            ),
+                        );
+                    }
+                }
+            }
+            if let Some(tracks) = response["tracks"].as_array() {
+                for track in tracks {
+                    let number = track["number"].as_u64().unwrap_or(0);
+                    let title = track["title"].as_str().unwrap_or("");
+                    let track_status = track["status"].as_str().unwrap_or("completed");
+                    if track_status == "failed" {
+                        let reason = track["error"].as_str().unwrap_or("read failed");
+                        push_wrapped(
+                            &mut lines,
+                            format!("Track {number}: {title}  ·  FAILED: {reason}"),
+                        );
+                    } else {
+                        let output = track["output"].as_str().unwrap_or("");
+                        let secure_note = track.get("secure").and_then(|s| s.as_object()).map(|s| {
+                            let mode = s.get("mode").and_then(OperationValue::as_str).unwrap_or("secure");
+                            let verified = s.get("verified").and_then(OperationValue::as_bool).unwrap_or(false);
+                            let verification = if verified { "verified" } else { "unverified" };
+                            let rereads = s.get("rereads").and_then(OperationValue::as_u64).unwrap_or(0);
+                            let jitter = s.get("jitter_corrections").and_then(OperationValue::as_u64).unwrap_or(0);
+                            format!("  ·  {mode} ({verification}), rereads {rereads}, jitter {jitter}")
+                        }).unwrap_or_default();
+                        push_wrapped(
+                            &mut lines,
+                            format!(
+                                "Track {number}: {title}  ·  {}{secure_note}",
+                                format_byte_count(track["bytes"].as_u64().unwrap_or(0))
+                            ),
+                        );
+                        push_wrapped(&mut lines, format!("  {output}"));
+                    }
+                }
+            }
+            if let Some(sheet) = response["track_sheet"].as_str().filter(|s| !s.is_empty()) {
+                let status = response["track_sheet_status"].as_str().unwrap_or("written");
+                push_wrapped(&mut lines, format!("Track sheet ({status}): {sheet}"));
+            } else if let Some(err) = response["track_sheet_error"].as_str().filter(|s| !s.is_empty()) {
+                let status = response["track_sheet_status"].as_str().unwrap_or("failed");
+                push_wrapped(&mut lines, format!("Track sheet ({status}): {err}"));
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     match response["action"].as_str().unwrap_or("") {
@@ -5648,6 +5847,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "cd_rip" {
+            let lines = format_cd_rip_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "premiere_ingest" {
             let lines = format_premiere_ingest_lines(resp);
             if !lines.is_empty() {
@@ -5800,6 +6005,7 @@ fn operation_result_lines(
                 | "photo_slideshow"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "cd_rip"
                 | "radio_recorder"
                 | "radio_hub"
                 | "podcast_hub"
@@ -6190,6 +6396,44 @@ impl OperationPanel {
                             | "default_monitor"
                             | "default_window_width"
                             | "default_window_height"
+                    ),
+                    _ => false,
+                }
+            });
+        } else if self.kind == "cd_rip" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" | "drives" => false,
+                    "inspect" | "cdtext" => matches!(
+                        key,
+                        "source" | "album" | "artist" | "genre" | "year"
+                    ),
+                    "rip" => matches!(
+                        key,
+                        "source"
+                            | "output_dir"
+                            | "tracks"
+                            | "output_format"
+                            | "name_template"
+                            | "write_tags"
+                            | "write_track_sheet"
+                            | "include_pregap"
+                            | "overwrite"
+                            | "bitrate_kbps"
+                            | "extraction_mode"
+                            | "verify_reads"
+                            | "max_rereads"
+                            | "jitter_correction"
+                            | "overlap_frames"
+                            | "read_offset_samples"
+                            | "abort_on_unrecoverable"
+                            | "block_frames"
+                            | "transfer_frames"
+                            | "album"
+                            | "artist"
+                            | "genre"
+                            | "year"
                     ),
                     _ => false,
                 }
@@ -6647,6 +6891,7 @@ impl OperationPanel {
                 | "per_app_audio"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "cd_rip"
                 | "radio_recorder"
                 | "radio_hub"
                 | "podcast_hub"
@@ -6813,6 +7058,45 @@ impl OperationPanel {
                     "scan" => matches!(key, "root" | "directory"),
                     "save" => matches!(key, "source" | "destination" | "file_name" | "directory"),
                     "report" | "recover" | "status" => key == "directory",
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            if self.kind == "cd_rip" {
+                let keep = match self.action {
+                    "status" | "drives" => false,
+                    "inspect" | "cdtext" => matches!(
+                        key,
+                        "source" | "album" | "artist" | "genre" | "year"
+                    ),
+                    "rip" => matches!(
+                        key,
+                        "source"
+                            | "output_dir"
+                            | "tracks"
+                            | "output_format"
+                            | "name_template"
+                            | "write_tags"
+                            | "write_track_sheet"
+                            | "include_pregap"
+                            | "overwrite"
+                            | "bitrate_kbps"
+                            | "extraction_mode"
+                            | "verify_reads"
+                            | "max_rereads"
+                            | "jitter_correction"
+                            | "overlap_frames"
+                            | "read_offset_samples"
+                            | "abort_on_unrecoverable"
+                            | "block_frames"
+                            | "transfer_frames"
+                            | "album"
+                            | "artist"
+                            | "genre"
+                            | "year"
+                    ),
                     _ => false,
                 };
                 if !keep {
@@ -7064,6 +7348,24 @@ impl OperationPanel {
                     }
                     values.insert(key.clone(), OperationValue::Object(map));
                 } else { values.insert(key.clone(), OperationValue::Array(rows.clone())); }
+            }
+        }
+        if self.kind == "cd_rip" {
+            // The track list is edited as a table of rows, so the payload
+            // carries the track numbers themselves rather than the rows.
+            if let Some(OperationValue::Array(rows)) = values.remove("tracks") {
+                let mut numbers: Vec<OperationValue> = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let number = match &row {
+                        OperationValue::Object(object) => object
+                            .get("number")
+                            .cloned()
+                            .ok_or("Enter the track number")?,
+                        other => other.clone(),
+                    };
+                    numbers.push(number);
+                }
+                values.insert("tracks".into(), OperationValue::Array(numbers));
             }
         }
         if self.kind == "interchange_atoms" {
@@ -7589,6 +7891,7 @@ impl App {
                 || value == "per_app_audio"
                 || value == "output_projector"
                 || value == "audio_track_splitter"
+                || value == "cd_rip"
                 || value == "radio_recorder"
                 || value == "radio_hub"
                 || value == "podcast_hub"
@@ -7740,6 +8043,37 @@ impl App {
                     let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some();
                     let dotted_key = format!("audio_track_splitter.{key}");
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(flag) = dotted_val.as_bool() {
+                                effective = flag;
+                                configured_any = true;
+                            }
+                        }
+                    }
+                    if configured_any {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(key.into(), effective);
+                }
+            }
+            if value == "cd_rip" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [
+                    ("write_tags", true),
+                    ("write_track_sheet", true),
+                    ("include_pregap", false),
+                    ("overwrite", false),
+                    ("jitter_correction", true),
+                    ("abort_on_unrecoverable", false),
+                ] {
+                    let mut effective = configured[key].as_bool().unwrap_or(default_on);
+                    let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some();
+                    let dotted_key = format!("cd_rip.{key}");
                     if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
                         if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
                             if let Some(flag) = dotted_val.as_bool() {
