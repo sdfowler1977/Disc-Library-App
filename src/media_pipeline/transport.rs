@@ -16,11 +16,26 @@ pub enum Codec {
     MpegAudio,
     Pgs,
 }
+/// One reassembled PES payload unit inside an MPEG transport track, carrying its
+/// byte range within `Track::bytes` and any 90 kHz PTS/DTS from the PES header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PesPacket {
+    /// Starting byte offset of this PES payload inside `Track::bytes`.
+    pub offset: usize,
+    /// Payload length in bytes inside `Track::bytes`.
+    pub size: usize,
+    /// 33-bit Presentation Time Stamp in 90 kHz clock ticks, when present.
+    pub pts: Option<u64>,
+    /// 33-bit Decode Time Stamp in 90 kHz clock ticks, when present.
+    pub dts: Option<u64>,
+}
+
 pub struct Track {
     pub pid: u16,
     pub codec: Codec,
     pub language: [u8; 3],
     pub bytes: Vec<u8>,
+    pub packets: Vec<PesPacket>,
 }
 
 pub fn packet_layout(bytes: &[u8]) -> Option<(usize, usize)> {
@@ -84,16 +99,86 @@ fn table_packet(
     Ok(result)
 }
 
-fn pes_payload(bytes: &[u8]) -> Result<&[u8], String> {
+fn parse_pes_timestamp(data: &[u8], marker: u8) -> Option<u64> {
+    if data.len() < 5
+        || (data[0] >> 4) != marker
+        || (data[0] & 1) == 0
+        || (data[2] & 1) == 0
+        || (data[4] & 1) == 0
+    {
+        return None;
+    }
+    Some(
+        (u64::from((data[0] >> 1) & 0x07) << 30)
+            | (u64::from(u16::from_be_bytes([data[1], data[2]]) >> 1) << 15)
+            | u64::from(u16::from_be_bytes([data[3], data[4]]) >> 1),
+    )
+}
+
+fn pes_packet(bytes: &[u8]) -> Result<(&[u8], Option<u64>, Option<u64>), String> {
     if bytes.len() < 9 || bytes[..3] != [0, 0, 1] {
         return Err("Invalid transport PES header".into());
     }
     let length = usize::from(u16::from_be_bytes([bytes[4], bytes[5]]));
     let end = if length == 0 { bytes.len() } else { 6 + length };
-    let offset = 9 + usize::from(bytes[8]);
-    bytes
+    let header_data_len = usize::from(bytes[8]);
+    let offset = 9 + header_data_len;
+    let payload = bytes
         .get(offset..end)
-        .ok_or_else(|| "Truncated transport PES packet".into())
+        .ok_or_else(|| "Truncated transport PES packet".to_string())?;
+    let (pts, dts) = if bytes[6] & 0xC0 == 0x80 {
+        let flags = (bytes[7] >> 6) & 3;
+        match flags {
+            0 => (None, None),
+            1 => return Err("Invalid transport PES timestamp flags".into()),
+            2 => {
+                if header_data_len == 0 {
+                    (None, None)
+                } else {
+                    let p = bytes
+                        .get(9..14)
+                        .and_then(|s| parse_pes_timestamp(s, 2))
+                        .ok_or("Invalid or truncated transport PES PTS")?;
+                    (Some(p), None)
+                }
+            }
+            3 => {
+                let p = bytes
+                    .get(9..14)
+                    .and_then(|s| parse_pes_timestamp(s, 3))
+                    .ok_or("Invalid or truncated transport PES PTS")?;
+                let d = bytes
+                    .get(14..19)
+                    .and_then(|s| parse_pes_timestamp(s, 1))
+                    .ok_or("Invalid or truncated transport PES DTS")?;
+                (Some(p), Some(d))
+            }
+            _ => unreachable!(),
+        }
+    } else {
+        (None, None)
+    };
+    Ok((payload, pts, dts))
+}
+
+fn push_pes(
+    bytes_out: &mut Vec<u8>,
+    packets_out: &mut Vec<PesPacket>,
+    payload: &[u8],
+    pts: Option<u64>,
+    dts: Option<u64>,
+) {
+    if payload.is_empty() {
+        return;
+    }
+    let offset = bytes_out.len();
+    bytes_out.extend_from_slice(payload);
+    packets_out.push(PesPacket {
+        offset,
+        size: payload.len(),
+        pts,
+        dts,
+    });
 }
 
 pub fn demux(bytes: &[u8]) -> Result<Vec<Track>, String> {
@@ -119,7 +204,7 @@ fn demux_inner(bytes: &[u8], prefix_only: bool) -> Result<Vec<Track>, String> {
     let bytes = &bytes[..aligned_len];
     let mut pmt_pid = None;
     let mut tracks = BTreeMap::<u16, Track>::new();
-    let mut private_streams = BTreeMap::<u16, ([u8; 3], Vec<u8>)>::new();
+    let mut private_streams = BTreeMap::<u16, ([u8; 3], Vec<u8>, Vec<PesPacket>)>::new();
     let mut continuity = BTreeMap::<u16, u8>::new();
     let mut pending = BTreeMap::<u16, Vec<u8>>::new();
     let mut tables = BTreeMap::<u16, Vec<u8>>::new();
@@ -227,6 +312,7 @@ fn demux_inner(bytes: &[u8], prefix_only: bool) -> Result<Vec<Track>, String> {
                             codec,
                             language,
                             bytes: Vec::new(),
+                            packets: Vec::new(),
                         });
                     } else if kind == 6 {
                         // BDAV M2TS muxers place private-data audio streams
@@ -235,7 +321,7 @@ fn demux_inner(bytes: &[u8], prefix_only: bool) -> Result<Vec<Track>, String> {
                         // no audio track is silently dropped.
                         private_streams
                             .entry(stream_pid)
-                            .or_insert_with(|| (language, Vec::new()));
+                            .or_insert_with(|| (language, Vec::new(), Vec::new()));
                     }
                     pos = end;
                 }
@@ -243,17 +329,18 @@ fn demux_inner(bytes: &[u8], prefix_only: bool) -> Result<Vec<Track>, String> {
         } else if let Some(track) = tracks.get_mut(&pid) {
             if start {
                 if let Some(previous) = pending.remove(&pid) {
-                    track.bytes.extend_from_slice(pes_payload(&previous)?);
+                    let (pes, pts, dts) = pes_packet(&previous)?;
+                    push_pes(&mut track.bytes, &mut track.packets, pes, pts, dts);
                 }
                 pending.insert(pid, payload.to_vec());
             } else if let Some(current) = pending.get_mut(&pid) {
                 current.extend_from_slice(payload);
             }
-        } else if let Some((_, buf)) = private_streams.get_mut(&pid) {
+        } else if let Some((_, buf, pkts)) = private_streams.get_mut(&pid) {
             if start {
                 if let Some(previous) = pending.remove(&pid) {
-                    if let Ok(pes) = pes_payload(&previous) {
-                        buf.extend_from_slice(pes);
+                    if let Ok((pes, pts, dts)) = pes_packet(&previous) {
+                        push_pes(buf, pkts, pes, pts, dts);
                     }
                 }
                 pending.insert(pid, payload.to_vec());
@@ -265,19 +352,20 @@ fn demux_inner(bytes: &[u8], prefix_only: bool) -> Result<Vec<Track>, String> {
     for (pid, previous) in pending {
         if let Some(track) = tracks.get_mut(&pid) {
             if prefix_only {
-                if let Ok(p) = pes_payload(&previous) {
-                    track.bytes.extend_from_slice(p);
+                if let Ok((p, pts, dts)) = pes_packet(&previous) {
+                    push_pes(&mut track.bytes, &mut track.packets, p, pts, dts);
                 }
             } else {
-                track.bytes.extend_from_slice(pes_payload(&previous)?);
+                let (p, pts, dts) = pes_packet(&previous)?;
+                push_pes(&mut track.bytes, &mut track.packets, p, pts, dts);
             }
-        } else if let Some((_, buf)) = private_streams.get_mut(&pid) {
-            if let Ok(pes) = pes_payload(&previous) {
-                buf.extend_from_slice(pes);
+        } else if let Some((_, buf, pkts)) = private_streams.get_mut(&pid) {
+            if let Ok((pes, pts, dts)) = pes_packet(&previous) {
+                push_pes(buf, pkts, pes, pts, dts);
             }
         }
     }
-    for (pid, (language, bytes)) in private_streams {
+    for (pid, (language, bytes, packets)) in private_streams {
         if bytes.is_empty() || tracks.contains_key(&pid) {
             continue;
         }
@@ -302,6 +390,7 @@ fn demux_inner(bytes: &[u8], prefix_only: bool) -> Result<Vec<Track>, String> {
                     codec,
                     language,
                     bytes,
+                    packets,
                 },
             );
         }
@@ -403,5 +492,64 @@ mod tests {
         assert_eq!(packet_layout(&data), Some((188, 0)));
         data[376] = 0;
         assert_eq!(packet_layout(&data), None);
+    }
+
+    fn encode_pes_ts(ts: u64, marker: u8) -> [u8; 5] {
+        let t = ts & ((1u64 << 33) - 1);
+        [
+            (marker << 4) | (((t >> 30) as u8 & 0x07) << 1) | 1,
+            ((t >> 22) & 0xFF) as u8,
+            ((((t >> 15) & 0x7F) as u8) << 1) | 1,
+            ((t >> 7) & 0xFF) as u8,
+            (((t & 0x7F) as u8) << 1) | 1,
+        ]
+    }
+
+    #[test]
+    fn transport_demux_preserves_pes_pts_and_dts_packets() {
+        let pat = [0, 0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0];
+        let pmt = [
+            0, 2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0, 0, 0, 0,
+        ];
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&packet(0, true, 0, &pat));
+        bytes.extend_from_slice(&packet(256, true, 0, &pmt));
+
+        // Packet 0: PTS + DTS (B-frame reordered I-frame: DTS=90000, PTS=96006)
+        let mut pes0 = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0xC0, 10];
+        pes0.extend_from_slice(&encode_pes_ts(96_006, 3));
+        pes0.extend_from_slice(&encode_pes_ts(90_000, 1));
+        pes0.extend_from_slice(b"frame0");
+        bytes.extend_from_slice(&packet(257, true, 0, &pes0));
+
+        // Packet 1: PTS-only (B-frame: PTS=93003, DTS=None -> equals PTS)
+        let mut pes1 = vec![0, 0, 1, 0xe0, 0, 0, 0x80, 0x80, 5];
+        pes1.extend_from_slice(&encode_pes_ts(93_003, 2));
+        pes1.extend_from_slice(b"frame1!");
+        bytes.extend_from_slice(&packet(257, true, 1, &pes1));
+
+        let tracks = demux(&bytes).expect("demux timed transport");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].codec, Codec::H264);
+        assert_eq!(tracks[0].bytes, b"frame0frame1!");
+        assert_eq!(tracks[0].packets.len(), 2);
+        assert_eq!(
+            tracks[0].packets[0],
+            PesPacket {
+                offset: 0,
+                size: 6,
+                pts: Some(96_006),
+                dts: Some(90_000),
+            }
+        );
+        assert_eq!(
+            tracks[0].packets[1],
+            PesPacket {
+                offset: 6,
+                size: 7,
+                pts: Some(93_003),
+                dts: None,
+            }
+        );
     }
 }

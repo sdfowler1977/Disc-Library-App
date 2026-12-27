@@ -79,7 +79,10 @@ pub const TIMELINE_RIPPLE_COMMAND: &str = "ripple_delete";
 /// The command the reset action of the timeline carries.
 pub const TIMELINE_RESET_COMMAND: &str = "reset_timeline";
 
-/// The mode identifier the mode controls carry for the basic mode.
+/// The mode identifier the mode controls carry for the Standard mode.
+pub const STUDIO_MODE_STANDARD: &str = "standard";
+
+/// Legacy alias for Standard mode kept for migration compatibility.
 pub const STUDIO_MODE_BASIC: &str = "basic";
 
 /// The mode identifier the mode controls carry for the professional mode.
@@ -1309,9 +1312,9 @@ fn put(root: &mut BTreeMap<String, Json>, key: &str, value: Json) {
 /// values survive a mode switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StudioMode {
-    /// The basic mode.
-    Basic,
-    /// The professional mode.
+    /// The Standard mode (automated professional workflow).
+    Standard,
+    /// The Professional mode.
     Professional,
 }
 
@@ -1319,7 +1322,7 @@ impl StudioMode {
     /// The identifier the declaration's mode control carries for the mode.
     pub fn id(self) -> &'static str {
         match self {
-            StudioMode::Basic => STUDIO_MODE_BASIC,
+            StudioMode::Standard => STUDIO_MODE_STANDARD,
             StudioMode::Professional => STUDIO_MODE_PROFESSIONAL,
         }
     }
@@ -1328,20 +1331,21 @@ impl StudioMode {
     /// control draws.
     pub fn label(self) -> &'static str {
         match self {
-            StudioMode::Basic => "Basic Mode",
+            StudioMode::Standard => "Standard Mode",
             StudioMode::Professional => "Professional Mode",
         }
     }
 
     /// Every mode, in the order the declaration's mode control names them.
     pub fn all() -> [StudioMode; 2] {
-        [StudioMode::Basic, StudioMode::Professional]
+        [StudioMode::Standard, StudioMode::Professional]
     }
 
-    /// The mode a declared identifier names.
+    /// The mode a declared identifier names. Accepts legacy `"basic"` as
+    /// Standard mode for saved-state migration.
     pub fn from_id(id: &str) -> Option<StudioMode> {
-        match id {
-            STUDIO_MODE_BASIC => Some(StudioMode::Basic),
+        match id.trim().to_ascii_lowercase().as_str() {
+            STUDIO_MODE_STANDARD | STUDIO_MODE_BASIC => Some(StudioMode::Standard),
             STUDIO_MODE_PROFESSIONAL => Some(StudioMode::Professional),
             _ => None,
         }
@@ -1680,7 +1684,7 @@ impl StudioAudioMixer {
     /// The mixer at the values the mix starts from.
     pub fn new() -> Self {
         StudioAudioMixer {
-            mode: StudioMode::Basic,
+            mode: StudioMode::Standard,
             tracks: Vec::new(),
             monitoring: false,
             loudness_lufs: None,
@@ -1731,7 +1735,7 @@ impl StudioAudioMixer {
     ) -> Result<(), MixerError> {
         match mode {
             StudioMode::Professional => Ok(()),
-            StudioMode::Basic => Err(MixerError::RequiresProfessionalMode { control }),
+            StudioMode::Standard => Err(MixerError::RequiresProfessionalMode { control }),
         }
     }
 
@@ -2060,7 +2064,7 @@ impl TimelineScopes {
     /// The timeline at the values it starts from.
     pub fn new() -> Self {
         TimelineScopes {
-            mode: StudioMode::Basic,
+            mode: StudioMode::Standard,
             playhead_ms: 0.0,
             zoom_scale: ZOOM_DEFAULT_SCALE,
             transport: TimelineState::Empty,
@@ -2093,7 +2097,7 @@ impl TimelineScopes {
     ) -> Result<(), TimelineError> {
         match mode {
             StudioMode::Professional => Ok(()),
-            StudioMode::Basic => Err(TimelineError::RequiresProfessionalMode { control }),
+            StudioMode::Standard => Err(TimelineError::RequiresProfessionalMode { control }),
         }
     }
 
