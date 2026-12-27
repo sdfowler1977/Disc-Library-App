@@ -404,17 +404,18 @@ fn worker_loop(pool: Arc<ThreadPool>, worker_id: usize) {
     }
 }
 
-fn pool() -> &'static ThreadPool {
+fn standard_pool() -> &'static ThreadPool {
     static POOL: OnceLock<Arc<ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         let cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
             .max(1);
-        // The calling thread joins every job and the pipeline keeps one
-        // producer thread decoding the next picture, so on 3+ core hosts we
-        // reserve one slot to avoid barrier stalls while guaranteeing at least
-        // 2 participating threads on every multicore host (R4).
+        // In Standard and Performance modes, the calling thread joins every
+        // job and the pipeline keeps one producer thread decoding the next
+        // picture, so on 3+ core hosts we reserve one slot to avoid barrier
+        // stalls while guaranteeing at least 2 participating threads on every
+        // multicore host (R4).
         let background_workers = match cores {
             0 | 1 => 0,
             2 => 1,
@@ -422,6 +423,35 @@ fn pool() -> &'static ThreadPool {
         };
         ThreadPool::new(background_workers)
     })
+}
+
+fn yolo_pool() -> &'static ThreadPool {
+    static YOLO_POOL: OnceLock<Arc<ThreadPool>> = OnceLock::new();
+    YOLO_POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
+        // R16 YOLO mode lifts software thread throttling so the calling thread
+        // plus `cores - 1` background workers saturate all available CPU cores.
+        let bg_workers = cores.saturating_sub(1);
+        ThreadPool::new(bg_workers)
+    })
+}
+
+fn active_pool() -> &'static ThreadPool {
+    if disc_os_ffi::compute::is_yolo_compute_mode() {
+        yolo_pool()
+    } else {
+        standard_pool()
+    }
+}
+
+/// Total number of worker threads participating in a top-level [`parallel_for`]
+/// dispatch (the calling thread plus the background pool workers). In YOLO
+/// mode this spans all available CPU cores.
+pub fn pool_workers() -> usize {
+    active_pool().workers + 1
 }
 
 /// A raw pointer that can be shared with pool workers when each worker
@@ -449,7 +479,7 @@ pub fn active_pool_threads(tasks: usize) -> usize {
     if tasks == 1 || NESTED_JOB.with(|nested| nested.get()) {
         return 1;
     }
-    let p = pool();
+    let p = active_pool();
     if p.workers == 0 {
         1
     } else {
@@ -459,13 +489,13 @@ pub fn active_pool_threads(tasks: usize) -> usize {
 
 /// Run `tasks` independent indexed jobs across the worker pool.
 pub fn parallel_for<F: Fn(usize) + Sync>(tasks: usize, f: F) {
-    pool().run(tasks, f);
+    active_pool().run(tasks, f);
 }
 
 /// Run `tasks` independent indexed jobs across the worker pool and return the
 /// measured number of distinct OS threads that executed at least one task.
 pub fn parallel_for_measured<F: Fn(usize) + Sync>(tasks: usize, f: F) -> usize {
-    pool().run_measured(tasks, f)
+    active_pool().run_measured(tasks, f)
 }
 
 /// Bounded multicore parallel map preserving deterministic output order.
@@ -594,5 +624,49 @@ mod tests {
         });
         assert_eq!(outer.load(Ordering::Relaxed), 3);
         assert_eq!(inner.load(Ordering::Relaxed), (1 + 2) + (3 + 4) + (5 + 6));
+    }
+
+    #[test]
+    fn yolo_compute_pool_uses_all_available_cpu_cores() {
+        use disc_os_ffi::compute::{set_shared_memory_mode, shared_memory_mode, ComputeMemoryMode};
+        struct ModeRestore(ComputeMemoryMode);
+        impl Drop for ModeRestore {
+            fn drop(&mut self) {
+                set_shared_memory_mode(self.0);
+            }
+        }
+        let _restore = ModeRestore(shared_memory_mode());
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
+
+        set_shared_memory_mode(ComputeMemoryMode::Yolo);
+        assert_eq!(
+            pool_workers(),
+            cores,
+            "YOLO compute pool must expose all {cores} logical CPU cores"
+        );
+        let seen = Mutex::new(Vec::<std::thread::ThreadId>::with_capacity(cores));
+        parallel_for(cores, |_| {
+            let tid = std::thread::current().id();
+            let mut guard = seen.lock().unwrap();
+            if !guard.contains(&tid) {
+                guard.push(tid);
+            }
+        });
+        assert_eq!(
+            seen.into_inner().unwrap().len(),
+            cores,
+            "YOLO parallel_for must execute across all {cores} distinct CPU worker threads"
+        );
+
+        set_shared_memory_mode(ComputeMemoryMode::Standard);
+        let expected_standard = if cores <= 1 {
+            1
+        } else {
+            cores.saturating_sub(2).max(1) + 1
+        };
+        assert_eq!(pool_workers(), expected_standard);
     }
 }
