@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:03e57771eaf75902362bf3e0e40389342e27b2c203555332860f1cf9916fd155",
+  "content_digest": "sha256:5835ce432f62a78ee94a4e029efe30a83feb6a12a06ac04119aa60159d9978c4",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -179,6 +179,18 @@
         "accelerator:choice:auto|gpu|npu|cpu",
         "audio_sync_max_offset_ms:uint",
         "audio_resync_horizon_ms:uint"
+      ]
+    },
+    "alpha_channel_export": {
+      "label": "Alpha channel export",
+      "fields": [
+        "source:path",
+        "output:path",
+        "format:choice:prores_4444|prores_4444_xq|uncompressed_rgba",
+        "container:choice:mov|mkv",
+        "alpha:choice:keep|premultiplied|straight|discard",
+        "source_alpha:choice:auto|straight|premultiplied",
+        "background:text"
       ]
     },
     "keyframe_motion": {

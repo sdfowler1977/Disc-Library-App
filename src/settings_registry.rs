@@ -4531,6 +4531,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"speed":1}"#,
     ),
     (
+        "alpha_channel_export",
+        "Alpha channel export (source, output, format, container, alpha, source_alpha, background)",
+        "{}",
+    ),
+    (
         "keyframe_motion",
         "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
@@ -4962,6 +4967,34 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Rule::Choice(&["auto", "gpu", "npu", "cpu"]),
         BOTH_MODES, 2,
     ));
+    entries.push(descriptor(
+        "alpha_channel_export.format", "Alpha channel export format", ValueType::Text, Unit::Choice,
+        SettingValue::Text("prores_4444".into()),
+        Rule::Choice(&["prores_4444", "prores_4444_xq", "uncompressed_rgba"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.container", "Alpha channel export container", ValueType::Text, Unit::Choice,
+        SettingValue::Text("mov".into()),
+        Rule::Choice(&["mov", "mkv"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.alpha", "Exported colour against the alpha channel", ValueType::Text, Unit::Choice,
+        SettingValue::Text("keep".into()),
+        Rule::Choice(&["keep", "premultiplied", "straight", "discard"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.source_alpha", "How the source stores colour against its alpha channel", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "straight", "premultiplied"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.background", "Background colour used when the alpha channel is discarded", ValueType::Text, Unit::None,
+        SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
+    ));
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),
         ("time_remap.window_radius", "Motion window radius (automatic by default)"),
@@ -5325,6 +5358,48 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // Hardware video decoding runtime controls (Vulkan Video H.264/AV1 + startup
+    // pixel-verification window and tolerance).
+    entries.push(descriptor(
+        "hardware_decode.enabled",
+        "Enable hardware video decoding (Vulkan Video H.264/AV1)",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "hardware_decode.av1_enabled",
+        "Enable Vulkan Video AV1 hardware decoding",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "hardware_decode.av1_verify_window_frames",
+        "AV1 hardware decode verification window in frames (zero disables startup check)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(4),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "hardware_decode.av1_verify_max_plane_mae",
+        "Maximum AV1 hardware verification per-plane MAE (8-bit equivalent)",
+        ValueType::Float,
+        Unit::Level,
+        SettingValue::Float(0.25),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
     // The audio track splitter: the listening room the cut detector works
     // in, and the container, name and tag policy the split files carry.
     entries.push(descriptor(
@@ -7203,6 +7278,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "proxy_smartrender"
         || key == "time_remap"
         || key.starts_with("time_remap.")
+        || key == "alpha_channel_export"
+        || key.starts_with("alpha_channel_export.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
         || key == "preview_viewport"
@@ -7223,6 +7300,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("render.")
         || key.starts_with("daemon.")
         || key.starts_with("memory_budget.")
+        || key.starts_with("hardware_decode.")
         || key.starts_with("network_delivery.")
         || key.starts_with("output_projector.")
     {
