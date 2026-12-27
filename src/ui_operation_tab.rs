@@ -3409,7 +3409,14 @@ fn format_webp_sequence_lines(response: &OperationValue) -> Vec<String> {
         format!("{width} x {height} padded to {written_width} x {written_height}")
     };
     lines.push(format!("{picture} · {frames} pictures · {mode} WebP"));
-    lines.push(format!("Rate {fps}/{denominator} · quality {quality}"));
+    let mut details = format!("Rate {fps}/{denominator}");
+    if mode == "lossy" {
+        details.push_str(&format!(" · quality {quality}"));
+    }
+    if let Some(threads) = response["encode_threads"].as_u64() {
+        details.push_str(&format!(" · encoding threads {threads}"));
+    }
+    lines.push(details);
     let written = response["alpha_written"].as_bool().unwrap_or(false);
     let carried = response["source_has_alpha"].as_bool().unwrap_or(false);
     lines.push(if written {
@@ -19577,5 +19584,15 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the pictures must never render raw JSON: {lines:?}"
         );
+        app.action("op:choice:alpha:discard").unwrap();
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(response["alpha_written"], false);
+        let (lines, _) = operation_result_lines("webp_sequence", Some(response), "").unwrap();
+        assert!(lines.iter().any(|line| line.contains("Alpha channel discarded")));
+        let bytes = std::fs::read(output.join("frame0002.webp")).unwrap();
+        let picture = disc_library::preview_stills::decode_webp_bytes(&bytes, 0).unwrap();
+        assert!(!picture.has_alpha);
+        assert!(picture.rgba16.chunks_exact(4).all(|px| px[3] == u16::MAX));
     }
 }

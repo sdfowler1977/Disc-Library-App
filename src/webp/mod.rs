@@ -165,7 +165,8 @@ pub fn argb_pixels(rgb: &[u8], alpha: Option<&[u8]>) -> Result<Vec<u8>, String> 
     if rgb.len() != count * 3 {
         return Err("the colour buffer does not hold whole pixels".into());
     }
-    let mut out = Vec::with_capacity(count * 4);
+    let mut out = Vec::new();
+    out.try_reserve_exact(count * 4).map_err(|e| e.to_string())?;
     for index in 0..count {
         let alpha_value = match alpha {
             Some(plane) => {
@@ -190,7 +191,8 @@ pub fn argb_pixels(rgb: &[u8], alpha: Option<&[u8]>) -> Result<Vec<u8>, String> 
 /// channel of a lossless picture, so the plane travels dressed as a picture
 /// of its own.
 fn alpha_picture(alpha: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(alpha.len() * 4);
+    let mut out = Vec::new();
+    out.try_reserve_exact(alpha.len() * 4).map_err(|e| e.to_string())?;
     for &value in alpha {
         out.push(255);
         out.push(0);
@@ -200,41 +202,25 @@ fn alpha_picture(alpha: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// One chunk of the container.
-struct Chunk {
-    /// The tag the chunk carries.
-    tag: &'static str,
-    /// The bytes the chunk holds.
-    body: Vec<u8>,
-}
-
-impl Chunk {
-    /// The bytes the chunk takes in the container.
-    fn bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.body.len() + 8);
-        out.extend_from_slice(self.tag.as_bytes());
-        out.extend_from_slice(&(self.body.len() as u32).to_le_bytes());
-        out.extend_from_slice(&self.body);
-        // A chunk is padded to a whole number of bytes.
-        if self.body.len() % 2 == 1 {
+/// Write chunk headers and payloads straight into the final allocation.
+fn container(chunks: &[(&str, &[u8])]) -> Result<Vec<u8>, String> {
+    let size = chunks.iter().try_fold(4usize, |size, (_, body)| {
+        size.checked_add(8 + body.len() + (body.len() & 1))
+    }).and_then(|size| u32::try_from(size).ok()).ok_or("WebP container too large")?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(size as usize + 8).map_err(|e| e.to_string())?;
+    out.extend_from_slice(RIFF.as_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(WEBP.as_bytes());
+    for (tag, body) in chunks {
+        out.extend_from_slice(tag.as_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() % 2 == 1 {
             out.push(0);
         }
-        out
     }
-}
-
-/// The container that holds the chunks.
-fn container(chunks: &[Chunk]) -> Vec<u8> {
-    let mut body = Vec::new();
-    body.extend_from_slice(WEBP.as_bytes());
-    for chunk in chunks {
-        body.extend_from_slice(&chunk.bytes());
-    }
-    let mut out = Vec::with_capacity(body.len() + 8);
-    out.extend_from_slice(RIFF.as_bytes());
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
-    out
+    Ok(out)
 }
 
 /// Encode a picture as a lossless WebP file.
@@ -252,10 +238,7 @@ pub fn encode_lossless(
     } else {
         lossless::encode_opaque(pixels, width, height)?
     };
-    Ok(container(&[Chunk {
-        tag: VP8L,
-        body,
-    }]))
+    container(&[(VP8L, &body)])
 }
 
 /// The alpha chunk of an extended file.
@@ -282,22 +265,13 @@ pub fn encode_lossy(
     if vp8.is_empty() {
         return Err("the lossy picture carries no bytes".into());
     }
-    let mut chunks = Vec::new();
     if let Some(plane) = alpha {
-        chunks.push(Chunk {
-            tag: VP8X,
-            body: extended_header(width, height, true),
-        });
-        chunks.push(Chunk {
-            tag: ALPH,
-            body: encode_alpha_chunk(plane, width, height)?,
-        });
+        let header = extended_header(width, height, true);
+        let alpha = encode_alpha_chunk(plane, width, height)?;
+        container(&[(VP8X, &header), (ALPH, &alpha), (VP8, vp8)])
+    } else {
+        container(&[(VP8, vp8)])
     }
-    chunks.push(Chunk {
-        tag: VP8,
-        body: vp8.to_vec(),
-    });
-    Ok(container(&chunks))
 }
 
 /// The extended header that names the picture and what it carries.
@@ -356,35 +330,19 @@ mod tests {
     }
 
     #[test]
-    fn the_picture_is_written_for_the_readers_to_check() {
-        for (width, height) in [(1usize, 1usize), (2, 1), (2, 2), (3, 3), (4, 4), (8, 8), (32, 32)] {
-            let pixels = sample(width * height);
-            let file = encode_lossless(&pixels, width, height, true).expect("the picture encodes");
-            let read = disc_library::preview_stills::decode_webp_bytes(&file, 0);
-            println!(
-                "{width}x{height}: {}",
-                match &read {
-                    Ok(_) => "read back".to_string(),
-                    Err(error) => error.clone(),
-                }
-            );
-        }
-        let target = std::env::var("CARGO_TARGET_DIR").expect("the target directory is named");
+    fn varied_dimensions_round_trip_every_channel() {
         for (width, height) in [
-            (4usize, 4usize),
-            (8, 8),
-            (32, 32),
-            (32, 31),
-            (33, 32),
-            (16, 16),
-            (45, 23),
-            (16, 63),
-            (16, 64),
+            (1usize, 1usize), (2, 1), (2, 2), (3, 3), (4, 4), (8, 8), (32, 32),
+            (32, 31), (33, 32), (16, 16), (45, 23), (16, 63), (16, 64),
         ] {
             let pixels = sample(width * height);
-            let file = encode_lossless(&pixels, width, height, true).expect("the picture encodes");
-            let path = std::path::Path::new(&target).join(format!("probe-{width}x{height}.webp"));
-            std::fs::write(&path, &file).expect("the picture is written");
+            let file = encode_lossless(&pixels, width, height, true).unwrap();
+            let frame = disc_library::preview_stills::decode_webp_bytes(&file, 0).unwrap();
+            assert_eq!((frame.width as usize, frame.height as usize), (width, height));
+            for (rgba, argb) in frame.rgba16.chunks_exact(4).zip(pixels.chunks_exact(4)) {
+                let expected = [argb[1], argb[2], argb[3], argb[0]].map(|v| u16::from(v) * 257);
+                assert_eq!(rgba, expected, "{width} x {height}");
+            }
         }
     }
 

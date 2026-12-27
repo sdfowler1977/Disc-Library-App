@@ -5990,6 +5990,9 @@ fn operation_defaults_inner(
     if name == "cd_rip" {
         crate::cd_rip::validate_defaults(&values)?;
     }
+    if name == "webp_sequence" {
+        crate::webp_sequence::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
     }
@@ -6116,6 +6119,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("cd_rip.") {
         crate::cd_rip::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("webp_sequence.") {
+        crate::webp_sequence::validate_defaults(&json!({(field): value.to_json()}))?;
     }
     if let Some(field) = key.strip_prefix("premiere_ingest.") {
         crate::premiere_ingest::validate_default_field(field, value.to_json())?;

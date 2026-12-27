@@ -16,6 +16,14 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "webp_sequence" => {
+            props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
+            props["quality"] = json!({"type":"integer","minimum":0,"maximum":100});
+            for key in ["frame_start", "frame_count", "start_number", "digits"] {
+                let min = u32::from(matches!(key, "start_number" | "digits"));
+                props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
+            }
+        }
         "vhs_restore" => {
             props["field_order"]["enum"] = json!([
                 "auto",

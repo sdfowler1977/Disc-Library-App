@@ -18,6 +18,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
+use disc_library::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
 use disc_library::media_pipeline::types::MediaTags;
 use disc_library::preview_stills::decode_webp_bytes;
 use disc_library::time_remap::{Colour, Picture};
@@ -106,8 +107,15 @@ fn fixture_pictures() -> Vec<Picture> {
 /// The uncompressed format keeps every sample exactly, so a test that
 /// measures the written picture measures the export and nothing else.
 fn write_uncompressed_rgba(path: &Path, pictures: &[Picture]) {
-    let mut writer = Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[])
-        .expect("the uncompressed writer starts");
+    let mut writer = Mp4Writer::create(
+        path,
+        pictures[0].width(),
+        pictures[0].height(),
+        FPS,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("the uncompressed writer starts");
     writer.set_brand(Mp4Brand::QuickTime);
     writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
     for picture in pictures {
@@ -167,7 +175,9 @@ fn combined(output: &Output) -> String {
 }
 
 fn cli_ok(data: &Path, args: &[&str]) -> Value {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         output.status.success(),
         "the command {args:?} succeeds: {}",
@@ -179,7 +189,9 @@ fn cli_ok(data: &Path, args: &[&str]) -> Value {
 }
 
 fn cli_fails(data: &Path, args: &[&str]) -> String {
-    let output = command(data, args).output().expect("the product binary runs");
+    let output = command(data, args)
+        .output()
+        .expect("the product binary runs");
     assert!(
         !output.status.success(),
         "the command {args:?} must fail: {}",
@@ -250,8 +262,14 @@ fn the_command_line_writes_a_lossless_webp_sequence() {
     for (frame, name) in names.iter().enumerate() {
         let picture = read_webp(&output.join(name));
         assert_eq!(picture.width, WIDTH, "the picture {name} keeps its width");
-        assert_eq!(picture.height, HEIGHT, "the picture {name} keeps its height");
-        assert!(picture.has_alpha, "the picture {name} carries its alpha plane");
+        assert_eq!(
+            picture.height, HEIGHT,
+            "the picture {name} keeps its height"
+        );
+        assert!(
+            picture.has_alpha,
+            "the picture {name} carries its alpha plane"
+        );
         for pixel in 0..(WIDTH as usize * HEIGHT as usize) {
             let x = (pixel % WIDTH as usize) as u32;
             let expected_alpha = fixture_alpha(frame, x);
@@ -278,6 +296,225 @@ fn the_command_line_writes_a_lossless_webp_sequence() {
             );
         }
     }
+}
+
+#[test]
+fn lossless_discard_is_opaque_in_the_payload_and_the_report() {
+    let scratch = Scratch::new("opaque");
+    let source = scratch.path().join("source.mov");
+    let output = scratch.path().join("opaque");
+    let data = scratch.data();
+    write_uncompressed_rgba(&source, &fixture_pictures());
+    cli_ok(&data, &["--settings-set", "webp_sequence.alpha=discard"]);
+    let answer = export(
+        &data,
+        json!({
+            "source":source, "output":output, "frame_start":1, "frame_count":1
+        }),
+    );
+    assert_eq!(answer["source_has_alpha"], true);
+    assert_eq!(answer["alpha_written"], false);
+    let path = output.join("frame0001.webp");
+    let mut file = fs::read(&path).unwrap();
+    assert_eq!(&file[12..16], b"VP8L");
+    assert_eq!(file[24] & 0x10, 0, "VP8L alpha flag");
+    assert!(!read_webp(&path).has_alpha);
+    // Force the decoder to expose the actual samples even if the encoder
+    // only changed the hint and left transparent pixels in the stream.
+    file[24] |= 0x10;
+    let decoded = decode_webp_bytes(&file, 0).unwrap();
+    for rgba in decoded.rgba16.chunks_exact(4) {
+        assert_eq!(rgba[3], u16::MAX);
+        assert_eq!(rgba[1], u16::from(eight_bit(GREEN)) * 257);
+    }
+}
+
+#[test]
+fn lossy_alpha_keeps_each_sample_across_odd_rows_and_columns() {
+    let scratch = Scratch::new("odd");
+    let source = scratch.path().join("odd.mov");
+    let output = scratch.path().join("out");
+    let (w, h) = (17, 19);
+    let pixels = vec![Colour::new(RED, GREEN, BLUE); w * h];
+    let alpha: Vec<u16> = (0..w * h).map(|i| (i % 256) as u16 * 257).collect();
+    let picture = Picture::with_alpha(w as u32, h as u32, pixels, Some(alpha.clone())).unwrap();
+    write_uncompressed_rgba(&source, &[picture]);
+    let answer = export(
+        &scratch.data(),
+        json!({
+            "source":source, "output":output, "mode":"lossy", "alpha":"keep"
+        }),
+    );
+    assert_eq!(answer["alpha_written"], true);
+    let frame = read_webp(&output.join("frame0001.webp"));
+    assert!(frame.has_alpha);
+    assert_eq!((frame.width, frame.height), (18, 20));
+    for y in 0..20 {
+        for x in 0..18 {
+            let expected = alpha[y.min(h - 1) * w + x.min(w - 1)];
+            assert_eq!(
+                frame.rgba16[4 * (y * 18 + x) + 3],
+                expected,
+                "pixel {x}, {y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn boundary_numbering_and_parallel_resampling_keep_order_and_bytes() {
+    let scratch = Scratch::new("numbers");
+    let data = scratch.data();
+    let source = scratch.path().join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+    let mut reference = Vec::new();
+    for mode in ["standard", "performance", "yolo"] {
+        let output = scratch.path().join(mode);
+        let request = json!({
+            "source":source, "output":output, "frame_rate":"48", "start_number":u32::MAX
+        });
+        let answer = cli_ok(
+            &data,
+            &[
+                "--memory-budget-mode",
+                mode,
+                "--webp-sequence",
+                &request.to_string(),
+            ],
+        );
+        assert_eq!(answer["frames"], 6);
+        assert_eq!(fs::read_dir(&output).unwrap().count(), 6);
+        let cores = std::thread::available_parallelism().unwrap().get();
+        let threads = answer["encode_threads"].as_u64().unwrap() as usize;
+        assert!(
+            (cores.min(2)..=cores.min(6)).contains(&threads),
+            "{mode}: {threads} threads"
+        );
+        if mode == "yolo" {
+            assert_eq!(threads, cores.min(6));
+        }
+        let mut total = 0;
+        for i in 0..6 {
+            let number = u64::from(u32::MAX) + i as u64;
+            let path = output.join(format!("frame{number}.webp"));
+            assert_eq!(answer["files"][i], json!(path));
+            let frame = read_webp(&path);
+            assert_eq!(frame.rgba16[3], (fixture_alpha(i / 2, 0) >> 8) * 257);
+            let bytes = fs::read(&path).unwrap();
+            total += bytes.len();
+            if mode == "standard" {
+                reference.push(bytes);
+            } else {
+                assert_eq!(bytes, reference[i]);
+            }
+        }
+        assert_eq!(answer["bytes_written"], total);
+    }
+}
+
+#[test]
+fn invalid_names_and_numeric_overflow_never_reach_the_filesystem() {
+    let scratch = Scratch::new("confined");
+    let data = scratch.data();
+    let source = scratch.path().join("source.mov");
+    let output = scratch.path().join("sequence");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+    let outside = scratch.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    for mut request in [
+        json!({"prefix":"../outside/escaped-"}),
+        json!({"prefix":r"..\outside\escaped-"}),
+        json!({"prefix":outside.join("absolute-")}),
+        json!({"prefix":"C:drive-"}),
+        json!({"prefix":"frame:stream"}),
+        json!({"digits":u32::MAX}),
+        json!({"digits":0}),
+        json!({"start_number":u64::from(u32::MAX)+1}),
+        json!({"frame_count":-1}),
+        json!({"frame_rate":"1e-40"}),
+    ] {
+        request["source"] = json!(source);
+        request["output"] = json!(output);
+        cli_fails(&data, &["--webp-sequence", &request.to_string()]);
+        assert!(!output.exists(), "{request}");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    }
+    cli_fails(
+        &data,
+        &["--settings-set", "webp_sequence.prefix=../outside/"],
+    );
+    cli_fails(
+        &data,
+        &[
+            "--settings-set",
+            r#"webp_sequence={"prefix":"../outside/"}"#,
+        ],
+    );
+    let valid = export(
+        &data,
+        json!({"source":source, "output":output, "prefix":"clip-"}),
+    );
+    assert_eq!(valid["frames"], FRAMES);
+}
+
+#[test]
+fn replacing_an_existing_file_does_not_follow_a_link() {
+    let scratch = Scratch::new("links");
+    let source = scratch.path().join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+    let output = scratch.path().join("out");
+    fs::create_dir(&output).unwrap();
+    let sibling = scratch.path().join("unrelated.webp");
+    fs::write(&sibling, b"unrelated").unwrap();
+    let destination = output.join("frame0001.webp");
+    fs::hard_link(&sibling, &destination).unwrap();
+    export(
+        &scratch.data(),
+        json!({"source":source, "output":output, "frame_count":1}),
+    );
+    assert_eq!(fs::read(sibling).unwrap(), b"unrelated");
+    assert_eq!(read_webp(&destination).width, WIDTH);
+}
+
+#[test]
+fn memory_admission_precedes_output_and_yolo_lifts_the_ceiling() {
+    let scratch = Scratch::new("budget");
+    let data = scratch.data();
+    let source = scratch.path().join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+    let output = scratch.path().join("sequence");
+    cli_ok(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=1048576"],
+    );
+    let huge = json!({"source":source, "output":output, "frame_rate":u32::MAX.to_string()});
+    let err = cli_fails(&data, &["--webp-sequence", &huge.to_string()]);
+    assert!(err.contains("file list") && err.contains("budget"), "{err}");
+    assert!(!output.exists());
+
+    let legacy = scratch.path().join("legacy.m2v");
+    fs::write(
+        &legacy,
+        generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 160,
+            height: 112,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 12,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 96,
+        }),
+    )
+    .unwrap();
+    let request = json!({"source":legacy, "output":output, "frame_count":2}).to_string();
+    let err = cli_fails(&data, &["--webp-sequence", &request]);
+    assert!(err.contains("source") && err.contains("budget"), "{err}");
+    assert!(!output.exists());
+    let answer = cli_ok(&data, &["--yolo", "--webp-sequence", &request]);
+    assert_eq!(answer["frames"], 2);
+    assert_eq!(answer["source_has_alpha"], false);
+    assert_eq!(answer["alpha_written"], false);
+    assert!(!read_webp(&output.join("frame0002.webp")).has_alpha);
 }
 
 #[test]
@@ -331,7 +568,10 @@ fn the_lossy_encoding_writes_the_named_range_and_numbering() {
     let picture = read_webp(&output.join("plate007.webp"));
     assert_eq!(picture.width, WIDTH);
     assert_eq!(picture.height, HEIGHT);
-    assert!(!picture.has_alpha, "the lossy picture drops the alpha plane");
+    assert!(
+        !picture.has_alpha,
+        "the lossy picture drops the alpha plane"
+    );
     for pixel in 0..(WIDTH as usize * HEIGHT as usize) {
         let expected = eight_bit(RED) as i32;
         let actual = picture.rgb[pixel * 3] as i32;
@@ -390,8 +630,16 @@ fn a_saved_setting_names_the_encoding() {
             "output": output.to_string_lossy(),
         }),
     );
-    assert_eq!(result["mode"], json!("lossy"), "the saved setting names the encoding");
-    assert_eq!(result["alpha"], json!("keep"), "the saved alpha choice is the default");
+    assert_eq!(
+        result["mode"],
+        json!("lossy"),
+        "the saved setting names the encoding"
+    );
+    assert_eq!(
+        result["alpha"],
+        json!("keep"),
+        "the saved alpha choice is the default"
+    );
 }
 
 #[test]
@@ -419,10 +667,7 @@ fn a_bad_request_is_refused_without_writing_a_file() {
         error.contains("not_a_mode"),
         "the refusal names the bad mode: {error}"
     );
-    assert!(
-        !output.exists(),
-        "the refused export wrote no file"
-    );
+    assert!(!output.exists(), "the refused export wrote no file");
 }
 
 #[test]
@@ -466,7 +711,8 @@ fn free_port() -> u16 {
 
 /// The settings file the served product reads; line index 9 opens the door.
 fn seed_settings(data: &Path) {
-    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    let settings =
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
 }
 
@@ -488,7 +734,9 @@ impl Server {
         let mut stdout =
             BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
-        stdout.read_line(&mut line).expect("the address line arrives");
+        stdout
+            .read_line(&mut line)
+            .expect("the address line arrives");
         let address = line.trim().to_string();
         if !address.starts_with("http://127.0.0.1:") {
             let mut err = String::new();
@@ -508,7 +756,8 @@ impl Server {
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server is reachable");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
             .expect("the read timeout is set");
@@ -518,8 +767,12 @@ impl Server {
             self.key,
             payload.len()
         );
-        stream.write_all(head.as_bytes()).expect("the request head is sent");
-        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        stream
+            .write_all(head.as_bytes())
+            .expect("the request head is sent");
+        stream
+            .write_all(payload.as_bytes())
+            .expect("the request body is sent");
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).expect("the response arrives");
         let split = raw
@@ -536,8 +789,12 @@ impl Server {
         let value = if body.is_empty() {
             Value::Null
         } else {
-            serde_json::from_slice(body)
-                .unwrap_or_else(|e| panic!("the response parses: {e}: {}", String::from_utf8_lossy(body)))
+            serde_json::from_slice(body).unwrap_or_else(|e| {
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
+            })
         };
         (status, value)
     }
@@ -561,7 +818,10 @@ impl Server {
     }
 
     fn call(&self, name: &str, arguments: Value) -> Value {
-        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+        self.rpc(
+            "tools/call",
+            json!({ "name": name, "arguments": arguments }),
+        )
     }
 }
 
@@ -606,15 +866,27 @@ fn the_served_surface_writes_the_sequence() {
         "start_number",
         "digits",
     ] {
-        assert!(properties.get(field).is_some(), "the {field} field is published");
+        assert!(
+            properties.get(field).is_some(),
+            "the {field} field is published"
+        );
     }
-    assert_eq!(
-        properties["mode"]["enum"],
-        json!(["lossless", "lossy"])
+    assert_eq!(properties["mode"]["enum"], json!(["lossless", "lossy"]));
+    assert_eq!(properties["alpha"]["enum"], json!(["keep", "discard"]));
+    assert_eq!(properties["start_number"]["maximum"], u32::MAX);
+    assert_eq!(properties["digits"]["minimum"], 1);
+    let failure = server.call(
+        "webp_sequence",
+        json!({
+            "source":source, "output":output, "prefix":"../escaped-"
+        }),
     );
+    assert_eq!(failure["isError"], true, "{failure}");
+    assert!(!output.exists());
+    assert!(!root.join("escaped-0001.webp").exists());
     assert_eq!(
-        properties["alpha"]["enum"],
-        json!(["keep", "discard"])
+        server.tools_list()["tools"].as_array().unwrap().len(),
+        tools["tools"].as_array().unwrap().len()
     );
 
     let answer = server.call(
@@ -628,6 +900,7 @@ fn the_served_surface_writes_the_sequence() {
             "digits": 2,
         }),
     );
+    assert_eq!(answer["isError"], false, "{answer}");
     let text = answer["content"]
         .as_array()
         .expect("the answer carries content")
@@ -643,12 +916,24 @@ fn the_served_surface_writes_the_sequence() {
     // The pictures are on the disk, named the way the caller asked for.
     let mut names = fs::read_dir(&output)
         .expect("the output folder is there")
-        .map(|entry| entry.expect("an entry").file_name().to_string_lossy().to_string())
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .to_string()
+        })
         .collect::<Vec<String>>();
     names.sort();
-    assert_eq!(names, vec!["served01.webp", "served02.webp", "served03.webp"]);
+    assert_eq!(
+        names,
+        vec!["served01.webp", "served02.webp", "served03.webp"]
+    );
     let picture = read_webp(&output.join("served01.webp"));
     assert_eq!(picture.width, WIDTH);
     assert_eq!(picture.height, HEIGHT);
-    assert!(picture.has_alpha, "the served picture carries its alpha plane");
+    assert!(
+        picture.has_alpha,
+        "the served picture carries its alpha plane"
+    );
 }

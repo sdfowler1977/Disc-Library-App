@@ -33,12 +33,10 @@ const CACHE_MULTIPLIER: u32 = 0x1e35_a7bd;
 const MIN_COPY: usize = 4;
 /// The longest copy one length code carries.
 const MAX_COPY: usize = 4096;
-/// How far back a copy may reach.
-const WINDOW: usize = 1 << 14;
+/// Forty distance symbols represent 20 bits including 120 plane codes.
+const WINDOW: usize = (1 << 20) - 120;
 /// The number of slots the match table keeps.
 const MATCH_SLOTS: usize = 1 << 16;
-/// How many candidates one position compares against.
-const MAX_CANDIDATES: usize = 24;
 
 /// The bitstream header the lossless format opens every picture with.
 const SIGNATURE: u32 = 0x2f;
@@ -349,7 +347,7 @@ fn write_prefix_code(writer: &mut BitWriter, code: &PrefixCode) {
     let mut written = 4usize;
     for (position, &symbol) in CODE_LENGTH_ORDER.iter().enumerate() {
         if lengths[symbol] > 0 {
-            written = position + 1;
+            written = written.max(position + 1);
         }
     }
     writer.write_bits(0, 1);
@@ -379,7 +377,17 @@ enum Step {
     /// A colour-cache hit carrying the same packed pixel.
     Cached(u32),
     /// A copy of `length` pixels from `distance` back.
-    Copy { length: u16, distance: u16 },
+    Copy { length: u16, distance: u32 },
+}
+
+/// Upper bound for match planning, coding and container assembly. A literal
+/// consumes up to four 15-bit codes. Include a second stream for growth or
+/// RIFF assembly and scratch for the prefix trees and match buckets.
+pub(crate) fn working_bytes(pixels: u128) -> u128 {
+    let tables = MATCH_SLOTS * std::mem::size_of::<i32>()
+        + (4 * LITERAL_CODES + LENGTH_CODES + DISTANCE_CODES + (1 << 11)) * 128;
+    let per_pixel = 4 + std::mem::size_of::<Step>() + std::mem::size_of::<i32>() + 2 * 8;
+    tables as u128 + pixels * per_pixel as u128
 }
 
 /// The packed pixel at one position.
@@ -396,16 +404,13 @@ fn cache_slot(pixel: u32, bits: u32) -> usize {
     (pixel.wrapping_mul(CACHE_MULTIPLIER) >> (32 - bits)) as usize
 }
 
-/// The hash of the four bytes that open a position.
+/// Hash the entire shortest copy, so common first pixels with different
+/// neighbours don't all compete for the same match chain.
 fn match_hash(pixels: &[u8], index: usize) -> usize {
-    let offset = index * 4;
-    let word = u32::from_le_bytes([
-        pixels[offset],
-        pixels[offset + 1],
-        pixels[offset + 2],
-        pixels[offset + 3],
-    ]);
-    let mixed = word.wrapping_mul(CACHE_MULTIPLIER);
+    let mut mixed = 0u32;
+    for i in index..index + MIN_COPY {
+        mixed = mixed.rotate_left(7) ^ pixel_at(pixels, i).wrapping_mul(CACHE_MULTIPLIER);
+    }
     (mixed ^ (mixed >> 15)) as usize & (MATCH_SLOTS - 1)
 }
 
@@ -429,16 +434,19 @@ fn copy_length(pixels: &[u8], count: usize, index: usize, distance: usize) -> us
 }
 
 /// The steps that code the picture.
-fn plan(pixels: &[u8], count: usize, cache_bits: u32) -> Vec<Step> {
-    let mut steps: Vec<Step> = Vec::with_capacity(count);
+fn plan(pixels: &[u8], count: usize, cache_bits: u32) -> Result<Vec<Step>, String> {
+    let mut steps = Vec::new();
+    steps.try_reserve_exact(count).map_err(|e| e.to_string())?;
     let mut cache = vec![0u32; 1usize << cache_bits];
     let mut heads = vec![-1i32; MATCH_SLOTS];
-    let mut chains = vec![-1i32; count];
+    let mut chains = Vec::new();
+    chains.try_reserve_exact(count).map_err(|e| e.to_string())?;
+    chains.resize(count, -1i32);
     let mut inserted = 0usize;
     let mut index = 0usize;
     while index < count {
         while inserted < index {
-            if inserted + 4 <= count {
+            if inserted + MIN_COPY <= count {
                 let hash = match_hash(pixels, inserted);
                 chains[inserted] = heads[hash];
                 heads[hash] = inserted as i32;
@@ -458,20 +466,12 @@ fn plan(pixels: &[u8], count: usize, cache_bits: u32) -> Vec<Step> {
 
         let mut best_length = 0usize;
         let mut best_distance = 0usize;
-        if index + 4 <= count {
+        if index + MIN_COPY <= count {
             let hash = match_hash(pixels, index);
             let mut candidate = heads[hash];
-            let mut tries = MAX_CANDIDATES;
-            while candidate >= 0 && tries > 0 {
+            while candidate >= 0 {
                 let position = candidate as usize;
                 let distance = index - position;
-                // A copy reaches backwards only, and no further than the
-                // window the format allows.
-                if distance == 0 {
-                    candidate = chains[position];
-                    tries -= 1;
-                    continue;
-                }
                 if distance > WINDOW {
                     break;
                 }
@@ -479,16 +479,18 @@ fn plan(pixels: &[u8], count: usize, cache_bits: u32) -> Vec<Step> {
                 if length > best_length {
                     best_length = length;
                     best_distance = distance;
+                    if length == (count - index).min(MAX_COPY) {
+                        break;
+                    }
                 }
                 candidate = chains[position];
-                tries -= 1;
             }
         }
 
         if best_length >= MIN_COPY {
             steps.push(Step::Copy {
                 length: best_length as u16,
-                distance: best_distance as u16,
+                distance: best_distance as u32,
             });
             // The copied pixels travel through the colour cache as well.
             if cache_bits > 0 {
@@ -509,7 +511,7 @@ fn plan(pixels: &[u8], count: usize, cache_bits: u32) -> Vec<Step> {
         }
         index += 1;
     }
-    steps
+    Ok(steps)
 }
 
 /// The length prefix code and its extra bits that carry a copy length.
@@ -617,7 +619,7 @@ pub fn encode_stream(pixels: &[u8], width: usize, height: usize) -> Result<Vec<u
         return Err("the pixel buffer does not match the picture size".into());
     }
     let cache_bits = cache_bits_for(count);
-    let steps = plan(pixels, count, cache_bits);
+    let steps = plan(pixels, count, cache_bits)?;
 
     let green_size = LITERAL_CODES
         + LENGTH_CODES
@@ -649,7 +651,7 @@ pub fn encode_stream(pixels: &[u8], width: usize, height: usize) -> Result<Vec<u
     // The copy distances are counted once the picture width is known.
     for step in &steps {
         if let Step::Copy { distance: reach, .. } = *step {
-            let (_, symbol, _, _) = distance_plane(usize::from(reach), width);
+            let (_, symbol, _, _) = distance_plane(reach as usize, width);
             distance[usize::from(symbol)] += 1;
         }
     }
@@ -702,7 +704,7 @@ pub fn encode_stream(pixels: &[u8], width: usize, height: usize) -> Result<Vec<u
                     writer.write_bits(extra, extra_bits);
                 }
                 let (_, distance_symbol, distance_extra, distance_bits) =
-                    distance_plane(usize::from(reach), width);
+                    distance_plane(reach as usize, width);
                 distance_code.write_symbol(&mut writer, usize::from(distance_symbol));
                 if distance_bits > 0 {
                     writer.write_bits(distance_extra, distance_bits);
@@ -786,7 +788,7 @@ mod tests {
         assert_eq!(width as usize + 1, 4, "the width travels in fourteen bits");
         let height = (u32::from_le_bytes([bytes[2], bytes[3], bytes[4], 0]) >> 6) & 0x3fff;
         assert_eq!(height as usize + 1, 4, "the height travels in fourteen bits");
-        assert_eq!(bytes[4] & 0x80, 0, "an opaque picture names no alpha");
+        assert_eq!(bytes[4] & 0x10, 0, "an opaque picture names no alpha");
     }
 
     #[test]
@@ -795,7 +797,7 @@ mod tests {
         for _ in 0..8 {
             pixels.extend_from_slice(&[10, 20, 30, 255]);
         }
-        let steps = plan(&pixels, 8, 0);
+        let steps = plan(&pixels, 8, 0).unwrap();
         assert!(
             steps
                 .iter()
@@ -807,7 +809,7 @@ mod tests {
     #[test]
     fn a_copy_never_reaches_the_position_it_starts_at() {
         let pixels = sample(64);
-        let steps = plan(&pixels, 64, 0);
+        let steps = plan(&pixels, 64, 0).unwrap();
         for step in &steps {
             if let Step::Copy { distance, .. } = *step {
                 assert!(distance > 0, "a copy reaches backwards");
@@ -820,6 +822,22 @@ mod tests {
         // One row up and one column left is the fourth plane code.
         let (plane, _, _, _) = distance_plane(9, 10);
         assert_eq!(plane, 4, "the plane code names the offset");
+    }
+
+    #[test]
+    fn copies_reach_beyond_a_sixteen_bit_distance() {
+        let distance = 70_000usize;
+        let mut pixels = Vec::new();
+        for i in 0..distance {
+            pixels.extend_from_slice(&(i as u32).to_be_bytes());
+        }
+        pixels.extend_from_within(..64);
+        let steps = plan(&pixels, distance + 16, 0).unwrap();
+        assert!(matches!(steps.last(), Some(Step::Copy { length: 16, distance: 70_000 })));
+        let (plane, symbol, extra, bits) = distance_plane(WINDOW, 32);
+        assert_eq!(plane, 1 << 20);
+        assert_eq!(symbol, 39);
+        assert_eq!(extra, (1 << bits) - 1);
     }
 
     #[test]

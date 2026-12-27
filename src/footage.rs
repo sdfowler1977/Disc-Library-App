@@ -1972,6 +1972,12 @@ impl PrecisionVideoReader {
                 self.header.frame_count
             ));
         }
+        // A loaded clip already owns every decoded frame. Inserting a
+        // second copy into the streaming cache wastes memory and distorts
+        // cache_resident_bytes().
+        if let PrecisionReaderBackend::Loaded { frames, .. } = &self.backend {
+            return Ok(frames[display_index].clone());
+        }
         if let Some(cached) = self.cache.get(&display_index) {
             return Ok(cached.clone());
         }

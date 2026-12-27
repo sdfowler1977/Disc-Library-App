@@ -9,13 +9,19 @@
 //! The WebP files are written by the product's own encoders in
 //! [`crate::webp`]; no third-party encoder takes part in it.
 
-use crate::footage::{PrecisionFrame, PrecisionVideoReader};
+use crate::footage::{
+    probe_precision_header, PrecisionFrame, PrecisionHeader, PrecisionVideoReader,
+};
 use crate::media_pipeline::color::rgb24_to_yuv420p;
+use crate::media_pipeline::compute;
 use crate::media_pipeline::vp8::Vp8Encoder;
+use crate::memory_budget::{reserve_host_chunk, reserve_host_memory, HostMemoryLease};
 use crate::time_remap::Picture;
 use crate::webp;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::borrow::Cow;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 /// The name of the operation.
 pub const OPERATION_NAME: &str = "webp_sequence";
@@ -29,9 +35,6 @@ pub const ALPHA_MODES: &[&str] = &["keep", "discard"];
 /// The quality a lossy export starts from.
 const DEFAULT_QUALITY: u8 = 80;
 
-/// The pictures the exporter reads at a time.
-const READ_CACHE_FRAMES: usize = 4;
-
 /// The number of digits a written file name carries when the caller names
 /// none.
 const DEFAULT_DIGITS: u32 = 4;
@@ -41,9 +44,6 @@ const DEFAULT_START_NUMBER: u32 = 1;
 
 /// The prefix a written file name carries when the caller names none.
 const DEFAULT_PREFIX: &str = "frame";
-
-/// The bytes of working memory one picture of the export holds.
-const ENCODE_BYTES_PER_PIXEL: u64 = 8;
 
 /// How the pictures are encoded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,12 +124,42 @@ pub fn parse_frame_rate(text: &str) -> Option<(u32, u32)> {
         }
         return Some((whole, 1));
     }
-    let decimal: f64 = text.parse().ok()?;
-    if !decimal.is_finite() || decimal <= 0.0 {
+    // Keep decimal digits exact. Float-to-integer casts silently saturated
+    // large rates and rounded small positive rates to zero.
+    let text = text.strip_prefix('+').unwrap_or(text);
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (text, 0),
+    };
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let fraction = fraction.trim_end_matches('0');
+    let mut numerator = 0u64;
+    for digit in whole.bytes().chain(fraction.bytes()) {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        numerator = numerator
+            .checked_mul(10)?
+            .checked_add(u64::from(digit - b'0'))?;
+    }
+    if numerator == 0 {
         return None;
     }
-    // A decimal rate is held as a thousandth so that no rate is lost.
-    Some((((decimal * 1000.0).round()) as u32, 1000))
+    let power = i32::try_from(fraction.len()).ok()?.checked_sub(exponent)?;
+    let mut denominator = 1u64;
+    if power < 0 {
+        numerator = numerator.checked_mul(10u64.checked_pow(power.unsigned_abs())?)?;
+    } else {
+        denominator = 10u64.checked_pow(power as u32)?;
+    }
+    while numerator > u32::MAX as u64 || denominator > u32::MAX as u64 {
+        let factor = [2, 5]
+            .into_iter()
+            .find(|f| numerator % f == 0 && denominator % f == 0)?;
+        numerator /= factor;
+        denominator /= factor;
+    }
+    Some((numerator as u32, denominator as u32))
 }
 
 /// Everything the exporter needs to run.
@@ -180,7 +210,7 @@ impl Default for ExportOptions {
 }
 
 /// What the exporter did.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ExportReport {
     /// The folder the sequence was written into.
     pub output: PathBuf,
@@ -210,6 +240,10 @@ pub struct ExportReport {
     pub fps: (u32, u32),
     /// The number of bytes written.
     pub bytes_written: u64,
+    /// Peak number of threads actually observed by the shared pool.
+    pub encode_threads: usize,
+    // Keep the file list admitted through construction of the JSON response.
+    _files_lease: HostMemoryLease,
 }
 
 impl ExportReport {
@@ -217,7 +251,7 @@ impl ExportReport {
     pub fn to_json(&self) -> Value {
         json!({
             "output": self.output.to_string_lossy(),
-            "files": self.files.iter().map(|file| file.to_string_lossy()).collect::<Vec<_>>(),
+            "files": self.files,
             "mode": self.mode.label(),
             "quality": self.quality,
             "alpha": self.alpha.label(),
@@ -231,69 +265,49 @@ impl ExportReport {
             "fps": self.fps.0,
             "fps_denominator": self.fps.1,
             "bytes_written": self.bytes_written,
+            "encode_threads": self.encode_threads,
         })
     }
 }
 
-/// The picture a decoded frame carries, as 16-bit colour with any alpha.
-fn frame_to_picture(frame: &PrecisionFrame) -> Picture {
+/// Borrow RGB frames directly. Planar input needs one colour conversion.
+fn frame_to_picture(frame: &PrecisionFrame) -> Cow<'_, Picture> {
     match frame {
-        PrecisionFrame::Rgb16(picture) => picture.clone(),
-        PrecisionFrame::Yuv(picture) => picture.to_picture16(),
+        PrecisionFrame::Rgb16(picture) => Cow::Borrowed(picture),
+        PrecisionFrame::Yuv(picture) => Cow::Owned(picture.to_picture16()),
     }
 }
 
-/// The alpha plane of a picture as eight bit samples.
-fn alpha_plane(picture: &Picture) -> Option<Vec<u8>> {
-    picture
-        .alpha()
-        .map(|plane| plane.iter().map(|&sample| (sample >> 8) as u8).collect())
-}
-
-/// A picture padded to an even width and height.
-///
-/// The lossy picture is carried on a 4:2:0 grid, which needs a whole number
-/// of chroma samples in each direction, so the last column and the last row
-/// are repeated when the source carries an odd size.
-fn pad_to_even(picture: &Picture) -> Result<(Picture, usize, usize), String> {
+/// The lossy 4:2:0 grid repeats the last row/column, including its alpha.
+/// Read both channels from the original plane, never from a partially padded row.
+fn pad_to_even(picture: &Picture) -> Result<Cow<'_, Picture>, String> {
     let width = picture.width() as usize;
     let height = picture.height() as usize;
-    let even_width = width + width % 2;
-    let even_height = height + height % 2;
+    let even_width = width.next_multiple_of(2);
+    let even_height = height.next_multiple_of(2);
     if even_width == width && even_height == height {
-        return Ok((picture.clone(), width, height));
+        return Ok(Cow::Borrowed(picture));
     }
-    let alpha = picture.alpha();
-    let mut pixels = Vec::with_capacity(even_width * even_height);
-    let mut plane = alpha.map(|plane| plane.to_vec()).unwrap_or_default();
+    let mut pixels = Vec::new();
+    let mut plane = picture.alpha().map(|_| Vec::new());
+    let size = even_width * even_height;
+    pixels.try_reserve_exact(size).map_err(|e| e.to_string())?;
+    if let Some(alpha) = &mut plane {
+        alpha.try_reserve_exact(size).map_err(|e| e.to_string())?;
+    }
     for row in 0..even_height {
-        let source_row = row.min(height - 1);
+        let start = row.min(height - 1) * width;
         for column in 0..even_width {
-            let source_column = column.min(width - 1);
-            let index = source_row * width + source_column;
+            let index = start + column.min(width - 1);
             pixels.push(picture.pixels()[index]);
-        }
-    }
-    if alpha.is_some() {
-        plane.resize(even_width * even_height, u16::MAX);
-        for row in 0..even_height {
-            let source_row = row.min(height - 1);
-            for column in 0..even_width {
-                let source_column = column.min(width - 1);
-                let index = source_row * width + source_column;
-                let target = row * even_width + column;
-                plane[target] = plane[index];
+            if let (Some(dst), Some(src)) = (&mut plane, picture.alpha()) {
+                dst.push(src[index]);
             }
         }
     }
-    let padded = Picture::with_alpha(
-        even_width as u32,
-        even_height as u32,
-        pixels,
-        if alpha.is_some() { Some(plane) } else { None },
-    )
-    .map_err(|e| format!("{OPERATION_NAME}: cannot pad the picture: {e}"))?;
-    Ok((padded, even_width, even_height))
+    Picture::with_alpha(even_width as u32, even_height as u32, pixels, plane)
+        .map(Cow::Owned)
+        .map_err(|e| format!("{OPERATION_NAME}: cannot pad the picture: {e}"))
 }
 
 /// The quality of a lossy export as the quantiser the encoder works with.
@@ -302,10 +316,54 @@ fn quality_to_qp(quality: u8) -> u8 {
     (((100 - quality) as u32 * 51 + 50) / 100) as u8
 }
 
-/// The name of one written file.
-fn file_name(options: &ExportOptions, number: u32) -> String {
-    let digits = options.digits.max(1) as usize;
-    format!("{}{:0width$}.webp", options.prefix, number, width = digits)
+/// A prefix is part of a single filename even when the request originated
+/// on a different platform. Do not allow drive/stream syntax or separators.
+fn validate_name(prefix: &str, digits: u32, last: u64) -> Result<(), String> {
+    if prefix
+        .chars()
+        .any(|c| c.is_control() || r#"\/:*?"<>|"#.contains(c))
+    {
+        return Err(format!(
+            "{OPERATION_NAME}: prefix must be filename text without a path"
+        ));
+    }
+    let width = digits.max(last.ilog10() + 1);
+    // Check the component limit before formatting any caller-supplied width.
+    #[cfg(windows)]
+    let units = prefix.encode_utf16().count();
+    #[cfg(not(windows))]
+    let units = prefix.len();
+    if digits == 0 || units as u64 + u64::from(width) + ".webp".len() as u64 > 255 {
+        return Err(format!(
+            "{OPERATION_NAME}: prefix and digits must fit a filename (1 or more digits)"
+        ));
+    }
+    Ok(())
+}
+
+fn file_name(options: &ExportOptions, number: u64) -> String {
+    format!(
+        "{}{:0width$}.webp",
+        options.prefix,
+        number,
+        width = options.digits as usize
+    )
+}
+
+/// Replace the directory entry only after the complete file has been written.
+/// Opening the destination directly could truncate a hard link or follow a
+/// pre-existing symlink outside the requested directory.
+fn publish(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let nonce = getrandom::u64().map_err(|e| std::io::Error::other(e.to_string()))?;
+    let staging = path.with_file_name(format!(".webp-{nonce:016x}.tmp"));
+    let mut file = std::fs::File::create_new(&staging)?;
+    let result = file.write_all(bytes);
+    drop(file);
+    let result = result.and_then(|()| std::fs::rename(&staging, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(staging);
+    }
+    result
 }
 
 /// The greatest common divisor of two whole numbers.
@@ -329,95 +387,254 @@ fn reduce_rate(rate: (u32, u32)) -> (u32, u32) {
     (rate.0 / divisor, rate.1 / divisor)
 }
 
-/// The pictures of the source that are written, and where each one comes
-/// from.
-///
-/// A sequence that runs at another rate than its source holds fewer or more
-/// pictures than the source does, and every picture is taken from the source
-/// picture that carries the same moment.
-fn sampled_frames(count: usize, source: (u32, u32), output: (u32, u32)) -> Vec<usize> {
-    if source == output || source.0 == 0 || source.1 == 0 || output.0 == 0 || output.1 == 0 {
-        return (0..count).collect();
-    }
-    let source_ticks = u64::from(source.0) * u64::from(output.1);
-    let output_ticks = u64::from(output.0) * u64::from(source.1);
-    let written = (count as u64 * output_ticks).div_ceil(source_ticks);
-    let mut frames = Vec::with_capacity(written as usize);
-    for step in 0..written {
-        let numerator = step * source_ticks;
-        // A sequence that runs slower than its source takes the picture that
-        // lies nearest the moment it carries; a sequence that runs faster
-        // holds each picture of its source until the next one takes its
-        // place.
-        let moment = if output_ticks >= source_ticks {
-            numerator / output_ticks
-        } else {
-            (numerator + output_ticks / 2) / output_ticks
-        };
-        frames.push((moment as usize).min(count - 1));
-    }
-    frames
+/// Constant-space sampling. The products of two rational rates and a
+/// source index can need all 128 bits even for representable sequences.
+#[derive(Debug)]
+struct Samples {
+    len: usize,
+    count: usize,
+    source_ticks: u128,
+    output_ticks: u128,
 }
 
-/// The picture written for one frame.
-fn encode_picture(picture: &Picture, options: &ExportOptions) -> Result<Vec<u8>, String> {
-    match options.mode {
+fn sampled_frames(count: usize, source: (u32, u32), output: (u32, u32)) -> Result<Samples, String> {
+    let source_ticks = u128::from(source.0) * u128::from(output.1);
+    let output_ticks = u128::from(output.0) * u128::from(source.1);
+    if count == 0 || source_ticks == 0 || output_ticks == 0 {
+        return Err(format!(
+            "{OPERATION_NAME}: needs pictures and positive frame rates"
+        ));
+    }
+    let written = (count as u128 * output_ticks).div_ceil(source_ticks);
+    let len = usize::try_from(written).map_err(|_| "WebP sequence length overflow")?;
+    Ok(Samples {
+        len,
+        count,
+        source_ticks,
+        output_ticks,
+    })
+}
+
+impl Samples {
+    fn offset(&self, step: usize) -> usize {
+        let numerator = step as u128 * self.source_ticks;
+        // Nearest picture when downsampling, hold the current picture when upsampling.
+        let rounding = if self.output_ticks < self.source_ticks {
+            self.output_ticks / 2
+        } else {
+            0
+        };
+        (((numerator + rounding) / self.output_ticks) as usize).min(self.count - 1)
+    }
+}
+
+struct Encoded {
+    bytes: Vec<u8>,
+    alpha_written: bool,
+}
+
+fn encode_picture(picture: &Picture, options: &ExportOptions) -> Result<Encoded, String> {
+    let picture = match options.mode {
+        EncodeMode::Lossless => Cow::Borrowed(picture),
+        EncodeMode::Lossy => pad_to_even(picture)?,
+    };
+    let width = picture.width() as usize;
+    let height = picture.height() as usize;
+    let rgb = picture.to_rgb24();
+    let alpha = match options.alpha {
+        AlphaChoice::Discard => None,
+        AlphaChoice::Keep => picture.alpha().map(|plane| {
+            plane
+                .iter()
+                .map(|&sample| (sample >> 8) as u8)
+                .collect::<Vec<_>>()
+        }),
+    };
+    let bytes = match options.mode {
         EncodeMode::Lossless => {
-            let rgb = picture.to_rgb24();
-            let alpha = alpha_plane(picture);
-            let pixels = webp::argb_pixels(&rgb, alpha.as_deref())
-                .map_err(|e| format!("{OPERATION_NAME}: cannot lay out the picture: {e}"))?;
-            webp::encode_lossless(
-                &pixels,
-                picture.width() as usize,
-                picture.height() as usize,
-                picture.has_alpha(),
-            )
-            .map_err(|e| format!("{OPERATION_NAME}: cannot encode the picture: {e}"))
+            let pixels = webp::argb_pixels(&rgb, alpha.as_deref())?;
+            webp::encode_lossless(&pixels, width, height, alpha.is_some())
         }
         EncodeMode::Lossy => {
-            let (padded, width, height) = pad_to_even(picture)?;
-            let rgb = padded.to_rgb24();
-            let (y, u, v) = rgb24_to_yuv420p(&rgb, width, height)
-                .map_err(|e| format!("{OPERATION_NAME}: cannot lay out the colour of the picture: {e}"))?;
+            let (y, u, v) = rgb24_to_yuv420p(&rgb, width, height)?;
             let mut encoder = Vp8Encoder::new(width, height, quality_to_qp(options.quality), 0);
-            let frame = encoder.encode_keyframe(&y, &u, &v);
-            let alpha = match options.alpha {
-                AlphaChoice::Keep => alpha_plane(&padded),
-                AlphaChoice::Discard => None,
-            };
+            let frame = encoder.encode_keyframe_checked(&y, &u, &v)?;
             webp::encode_lossy(&frame, alpha.as_deref(), width, height)
-                .map_err(|e| format!("{OPERATION_NAME}: cannot encode the picture: {e}"))
         }
+    }
+    .map_err(|e| format!("{OPERATION_NAME}: cannot encode the picture: {e}"))?;
+    Ok(Encoded {
+        bytes,
+        alpha_written: alpha.is_some(),
+    })
+}
+
+fn bytes(value: u128) -> Result<u64, String> {
+    u64::try_from(value).map_err(|_| format!("{OPERATION_NAME}: working size overflow"))
+}
+
+fn dimensions(header: &PrecisionHeader, mode: EncodeMode) -> Result<(usize, usize), String> {
+    let (w, h) = (header.width, header.height);
+    // VP8 stores the dimensions directly, VP8L stores dimension minus one.
+    let limit = match mode {
+        EncodeMode::Lossless => 1 << 14,
+        EncodeMode::Lossy => (1 << 14) - 2,
+    };
+    if w == 0 || h == 0 || w > limit || h > limit {
+        return Err(format!(
+            "{OPERATION_NAME}: {w} x {h} exceeds the WebP picture dimensions"
+        ));
+    }
+    Ok(match mode {
+        EncodeMode::Lossless => (w, h),
+        EncodeMode::Lossy => (w.next_multiple_of(2), h.next_multiple_of(2)),
+    })
+}
+
+/// The clip reader retains packet indexes and may decode a whole legacy
+/// clip before returning. Its fallback holds packed RGB and precision frames
+/// together during conversion, plus the source bytes and decoded audio.
+fn reader_peak(header: &PrecisionHeader, source_len: u64) -> Result<u64, String> {
+    let pixels = header.width as u128 * header.height as u128;
+    let count = header.frame_count as u128;
+    let frame = pixels * 8 + std::mem::size_of::<PrecisionFrame>() as u128;
+    let decoder = 4 * frame; // packet, reconstruction, reference and return buffers
+    if header.supports_streaming {
+        // Timing vectors, sample sizes/offsets, display/decode permutations,
+        // sort scratch, and the reader's minimum two cached frames.
+        bytes(decoder + count * 160 + 2 * frame)
+    } else {
+        let audio = u128::from(header.estimated_audio_bytes);
+        bytes(decoder + u128::from(source_len) + 2 * audio + count * (frame + pixels * 3 + 24))
     }
 }
 
-/// Read the source, encode the pictures and write the sequence.
-pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
-    let mut reader = PrecisionVideoReader::open(&options.source, READ_CACHE_FRAMES)
-        .map_err(|e| format!("{OPERATION_NAME}: cannot read the source: {e}"))?;
-    let header = reader.header().clone();
-    if header.frame_count == 0 {
-        return Err(format!("{OPERATION_NAME}: needs at least one picture in the source"));
-    }
-    if header.width == 0 || header.height == 0 {
-        return Err(format!("{OPERATION_NAME}: needs a source with a picture size"));
-    }
+/// Each slot owns a returned frame, colour conversion, optional padding,
+/// RGB/alpha planes and a completed file. The reader may also hold a cache
+/// entry and a pending inter-frame decode per slot. Include the lossless
+/// match table, chains, tokens, prefix trees and worst-case bit writer,
+/// or the macroblock-aligned source/reconstruction and VP8 partitions.
+fn slot_bytes(width: usize, height: usize, mode: EncodeMode) -> Result<u64, String> {
+    let pixels = width as u128 * height as u128;
+    let frames = (8 + 8 + 8 + 8 + 4) * pixels;
+    let lossless = webp::lossless::working_bytes(pixels);
+    let coding = match mode {
+        EncodeMode::Lossless => lossless,
+        EncodeMode::Lossy => {
+            let coded = width.next_multiple_of(16) as u128 * height.next_multiple_of(16) as u128;
+            // VP8 and the lossless ALPH encoder share a slot.
+            24 * coded + lossless + 8 * pixels
+        }
+    };
+    bytes(frames + coding)
+}
+
+fn selection(
+    options: &ExportOptions,
+    header: &PrecisionHeader,
+) -> Result<(Samples, (u32, u32)), String> {
     let first = options.frame_start as usize;
     if first >= header.frame_count {
         return Err(format!(
-            "{OPERATION_NAME}: the first picture {} lies past the end of the source, which holds {} pictures",
-            first, header.frame_count
+            "{OPERATION_NAME}: the first picture {first} lies past the end of the source, which holds {} pictures",
+            header.frame_count
         ));
     }
-    let count = if options.frame_count == 0 {
-        header.frame_count - first
-    } else {
-        (options.frame_count as usize).min(header.frame_count - first)
+    let remaining = header.frame_count - first;
+    let count = match options.frame_count {
+        0 => remaining,
+        n => remaining.min(n as usize),
     };
     let fps = reduce_rate(options.frame_rate.unwrap_or(header.fps));
-    let frames = sampled_frames(count, header.fps, fps);
+    let samples = sampled_frames(count, header.fps, fps)?;
+    Ok((samples, fps))
+}
 
+fn reserve_files(options: &ExportOptions, len: usize) -> Result<HostMemoryLease, String> {
+    let last = u64::from(options.start_number)
+        .checked_add(len as u64 - 1)
+        .ok_or("WebP file number overflow")?;
+    validate_name(&options.prefix, options.digits, last)?;
+    // Path storage and its JSON string can coexist while constructing the report.
+    let path = options.output.as_os_str().len() + 1 + file_name(options, last).len();
+    let entry = std::mem::size_of::<PathBuf>() + std::mem::size_of::<Value>() + 3 * path;
+    let total = bytes(entry as u128 * len as u128)?;
+    reserve_host_memory(total, 0).map_err(|e| format!("{OPERATION_NAME}: file list: {e}"))
+}
+
+/// Decode in presentation order. Only a budgeted batch of frames and
+/// compressed results is live at once. The pool returns results in input
+/// order, so failures, publication and numbering are deterministic.
+pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
+    validate_options(options)?;
+    let probe = probe_precision_header(&options.source)
+        .map_err(|e| format!("{OPERATION_NAME}: cannot probe the source: {e}"))?;
+    let (written_width, written_height) = dimensions(&probe, options.mode)?;
+    let source_len = std::fs::metadata(&options.source)
+        .map_err(|e| e.to_string())?
+        .len();
+    let mut reader_lease = reserve_host_memory(reader_peak(&probe, source_len)?, 0)
+        .map_err(|e| format!("{OPERATION_NAME}: source: {e}"))?;
+
+    // A legacy probe estimates duration. Use the admitted reader's actual
+    // frame count for that case, including for range and output numbering.
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
+    let mut loaded = None;
+    if !probe.supports_streaming {
+        let reader = PrecisionVideoReader::open(
+            &options.source,
+            topology.resolve_workers(0, probe.frame_count),
+        )
+        .map_err(|e| format!("{OPERATION_NAME}: cannot read the source: {e}"))?;
+        let header = reader.header();
+        let resident = bytes(
+            u128::from(reader.cache_resident_bytes())
+                + u128::from(header.estimated_audio_bytes)
+                + header.frame_count as u128 * std::mem::size_of::<PrecisionFrame>() as u128,
+        )?;
+        if resident > reader_lease.bytes() {
+            reader_lease.expand(resident - reader_lease.bytes(), 0)?;
+        } else {
+            reader_lease.shrink(resident);
+        }
+        loaded = Some(reader);
+    }
+    let header = loaded.as_ref().map_or(&probe, PrecisionVideoReader::header);
+    let (samples, fps) = selection(options, header)?;
+    let files_lease = reserve_files(options, samples.len)?;
+    let slot = slot_bytes(written_width, written_height, options.mode)?;
+    let desired = topology
+        .resolve_workers(0, samples.len)
+        .min(compute::active_pool_threads(samples.len));
+    let preferred = bytes(u128::from(slot) * desired as u128)?;
+    let (_batch_lease, granted) = reserve_host_chunk(preferred, slot, slot, 0)
+        .map_err(|e| format!("{OPERATION_NAME}: encoding: {e}"))?;
+    let workers = (granted / slot) as usize;
+    let mut reader = match loaded {
+        Some(reader) => reader,
+        None => PrecisionVideoReader::open(&options.source, workers)
+            .map_err(|e| format!("{OPERATION_NAME}: cannot read the source: {e}"))?,
+    };
+    let header = reader.header();
+    if (header.width, header.height, header.supports_streaming)
+        != (probe.width, probe.height, probe.supports_streaming)
+        || (probe.supports_streaming
+            && (header.frame_count, header.fps) != (probe.frame_count, probe.fps))
+    {
+        return Err(format!(
+            "{OPERATION_NAME}: source changed during preparation"
+        ));
+    }
+    let (width, height, source_has_alpha) = (header.width, header.height, header.has_alpha);
+    drop(probe);
+    let mut files = Vec::new();
+    files
+        .try_reserve_exact(samples.len)
+        .map_err(|e| format!("{OPERATION_NAME}: file list: {e}"))?;
+    let mut batch = Vec::new();
+    batch
+        .try_reserve_exact(workers)
+        .map_err(|e| format!("{OPERATION_NAME}: picture batch: {e}"))?;
     std::fs::create_dir_all(&options.output).map_err(|e| {
         format!(
             "{OPERATION_NAME}: cannot open the output folder {}: {e}",
@@ -425,150 +642,158 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
         )
     })?;
 
-    let pixels = header.width as u64 * header.height as u64;
-    let _lease = crate::memory_budget::reserve_host_memory(pixels * ENCODE_BYTES_PER_PIXEL, 0)
-        .map_err(|e| format!("{OPERATION_NAME}: {e}"))?;
-
-    let mut files = Vec::with_capacity(frames.len());
     let mut bytes_written = 0u64;
-    let mut written_width = 0usize;
-    let mut written_height = 0usize;
     let mut alpha_written = false;
-    let mut number = options.start_number;
-
-    for offset in &frames {
-        let frame = reader.load_frame(first + offset)
-            .map_err(|e| format!("{OPERATION_NAME}: cannot read the picture: {e}"))?;
-        let picture = frame_to_picture(&frame);
-        if picture.has_alpha() {
-            alpha_written = options.alpha == AlphaChoice::Keep;
+    let mut encode_threads = 0;
+    while files.len() < samples.len {
+        let start = files.len();
+        let batch_len = workers.min(samples.len - start);
+        batch.clear();
+        for step in start..start + batch_len {
+            let index = options.frame_start as usize + samples.offset(step);
+            batch.push(
+                reader
+                    .load_frame(index)
+                    .map_err(|e| format!("{OPERATION_NAME}: cannot read picture {index}: {e}"))?,
+            );
         }
-        let encoded = encode_picture(&picture, options)?;
-        let path = options.output.join(file_name(options, number));
-        std::fs::write(&path, &encoded)
-            .map_err(|e| format!("{OPERATION_NAME}: cannot write {}: {e}", path.display()))?;
-        bytes_written += encoded.len() as u64;
-        written_width = match options.mode {
-            EncodeMode::Lossless => picture.width() as usize,
-            EncodeMode::Lossy => picture.width() as usize + picture.width() as usize % 2,
-        };
-        written_height = match options.mode {
-            EncodeMode::Lossless => picture.height() as usize,
-            EncodeMode::Lossy => picture.height() as usize + picture.height() as usize % 2,
-        };
-        files.push(path);
-        number = number.saturating_add(1);
+        let (encoded, receipt) =
+            compute::parallel_map(&topology, OPERATION_NAME, &batch, |frame| {
+                let picture = frame_to_picture(frame);
+                if (picture.width() as usize, picture.height() as usize) != (width, height) {
+                    return Err(format!(
+                        "{OPERATION_NAME}: picture size changed during export"
+                    ));
+                }
+                encode_picture(&picture, options)
+            });
+        encode_threads = encode_threads.max(receipt.threads);
+        for result in encoded {
+            let encoded = result?;
+            let number = u64::from(options.start_number) + files.len() as u64;
+            let path = options.output.join(file_name(options, number));
+            publish(&path, &encoded.bytes)
+                .map_err(|e| format!("{OPERATION_NAME}: cannot write {}: {e}", path.display()))?;
+            bytes_written = bytes_written
+                .checked_add(encoded.bytes.len() as u64)
+                .ok_or("WebP byte count overflow")?;
+            alpha_written |= encoded.alpha_written;
+            files.push(path);
+        }
     }
-
     Ok(ExportReport {
         output: options.output.clone(),
         files,
         mode: options.mode,
         quality: options.quality,
         alpha: options.alpha,
-        source_has_alpha: header.has_alpha,
+        source_has_alpha,
         alpha_written,
-        frames: frames.len(),
-        width: header.width,
-        height: header.height,
+        frames: samples.len,
+        width,
+        height,
         written_width,
         written_height,
         fps,
         bytes_written,
+        encode_threads,
+        _files_lease: files_lease,
     })
+}
+
+fn validate_options(options: &ExportOptions) -> Result<(), String> {
+    if options.start_number == 0 || options.quality > 100 {
+        return Err(format!(
+            "{OPERATION_NAME}: start_number must be positive and quality must be 0 to 100"
+        ));
+    }
+    validate_name(
+        &options.prefix,
+        options.digits,
+        u64::from(options.start_number),
+    )
+}
+
+fn settings(request: &Value) -> Result<ExportOptions, String> {
+    let text = |key: &str| -> Result<Option<&str>, String> {
+        request
+            .get(key)
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::trim)
+                    .ok_or_else(|| format!("{OPERATION_NAME}: {key} must be text"))
+            })
+            .transpose()
+    };
+    let number = |key: &str, default: u32| -> Result<u32, String> {
+        match request.get(key) {
+            None => Ok(default),
+            Some(value) => value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    format!("{OPERATION_NAME}: {key} must be an unsigned 32-bit integer")
+                }),
+        }
+    };
+    let mode = text("mode")?.unwrap_or("lossless");
+    let alpha = text("alpha")?.unwrap_or("keep");
+    let options = ExportOptions {
+        mode: parse_mode(mode).ok_or_else(|| {
+            format!(
+                "unknown {OPERATION_NAME} mode {mode}; expected one of {}",
+                MODES.join(", ")
+            )
+        })?,
+        alpha: parse_alpha_choice(alpha).ok_or_else(|| {
+            format!(
+                "unknown {OPERATION_NAME} alpha choice {alpha}; expected one of {}",
+                ALPHA_MODES.join(", ")
+            )
+        })?,
+        quality: u8::try_from(number("quality", DEFAULT_QUALITY.into())?)
+            .map_err(|_| format!("{OPERATION_NAME}: quality must be 0 to 100"))?,
+        frame_start: number("frame_start", 0)?,
+        frame_count: number("frame_count", 0)?,
+        frame_rate: text("frame_rate")?
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                parse_frame_rate(s)
+                    .ok_or_else(|| format!("{OPERATION_NAME}: invalid frame rate {s}"))
+            })
+            .transpose()?,
+        prefix: text("prefix")?
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_PREFIX)
+            .to_owned(),
+        start_number: number("start_number", DEFAULT_START_NUMBER)?,
+        digits: number("digits", DEFAULT_DIGITS)?,
+        ..ExportOptions::default()
+    };
+    validate_options(&options)?;
+    Ok(options)
+}
+
+pub(crate) fn validate_defaults(request: &Value) -> Result<(), String> {
+    settings(request).map(|_| ())
 }
 
 /// The options the operation request asks for.
 pub fn options_from_request(request: &Value) -> Result<ExportOptions, String> {
-    let source = request
-        .get("source")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| format!("{OPERATION_NAME}: needs a source picture"))?;
-    let output = request
-        .get("output")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .ok_or_else(|| format!("{OPERATION_NAME}: needs an output path"))?;
-    let mode = match request.get("mode").and_then(Value::as_str) {
-        Some(name) => parse_mode(name.trim()).ok_or_else(|| {
-            format!(
-                "unknown {OPERATION_NAME} mode {name}; expected one of {}",
-                MODES.join(", ")
-            )
-        })?,
-        None => EncodeMode::Lossless,
-    };
-    let alpha = match request.get("alpha").and_then(Value::as_str) {
-        Some(name) => parse_alpha_choice(name.trim()).ok_or_else(|| {
-            format!(
-                "unknown {OPERATION_NAME} alpha choice {name}; expected one of {}",
-                ALPHA_MODES.join(", ")
-            )
-        })?,
-        None => AlphaChoice::Keep,
-    };
-    let quality = match request.get("quality") {
-        Some(value) => {
-            let quality = value
-                .as_u64()
-                .ok_or_else(|| format!("{OPERATION_NAME}: the quality must be a whole number"))?;
-            if quality > 100 {
-                return Err(format!(
-                    "{OPERATION_NAME}: the quality must be from zero to a hundred"
-                ));
-            }
-            quality as u8
-        }
-        None => DEFAULT_QUALITY,
-    };
-    let frame_rate = match request
-        .get("frame_rate")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-    {
-        Some(text) => Some(parse_frame_rate(text).ok_or_else(|| {
-            format!("{OPERATION_NAME}: the frame rate {text} is not a rate of frames a second")
-        })?),
-        None => None,
-    };
-    Ok(ExportOptions {
-        source: PathBuf::from(source),
-        output: PathBuf::from(output),
-        prefix: request
-            .get("prefix")
+    let path = |key: &str| {
+        request
+            .get(key)
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|text| !text.is_empty())
-            .unwrap_or(DEFAULT_PREFIX)
-            .to_string(),
-        start_number: request
-            .get("start_number")
-            .and_then(Value::as_u64)
-            .map(|value| value.max(1) as u32)
-            .unwrap_or(DEFAULT_START_NUMBER),
-        digits: request
-            .get("digits")
-            .and_then(Value::as_u64)
-            .map(|value| value.max(1) as u32)
-            .unwrap_or(DEFAULT_DIGITS),
-        mode,
-        quality,
-        alpha,
-        frame_start: request
-            .get("frame_start")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .min(u64::from(u32::MAX)) as u32,
-        frame_count: request
-            .get("frame_count")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .min(u64::from(u32::MAX)) as u32,
-        frame_rate,
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("{OPERATION_NAME}: needs a {key} path"))
+    };
+    Ok(ExportOptions {
+        source: path("source")?,
+        output: path("output")?,
+        ..settings(request)?
     })
 }
 
@@ -591,6 +816,49 @@ mod tests {
         assert_eq!(parse_frame_rate("0"), None);
         assert_eq!(parse_frame_rate(""), None);
         assert_eq!(parse_frame_rate("0/1"), None);
+        assert_eq!(parse_frame_rate("0.00001"), Some((1, 100000)));
+        assert_eq!(parse_frame_rate("2.4e1"), Some((24, 1)));
+        assert_eq!(parse_frame_rate("4294967296"), None);
+        assert_eq!(parse_frame_rate("0.000"), None);
+        assert_eq!(parse_frame_rate("1e99"), None);
+    }
+
+    #[test]
+    fn large_rates_use_exact_lazy_offsets_and_reject_length_overflow() {
+        let max = u32::MAX;
+        let samples = sampled_frames(3, (1, 1), (max, 1)).unwrap();
+        assert_eq!(samples.len, max as usize * 3);
+        assert_eq!(samples.offset(samples.len - 1), 2);
+        let samples = sampled_frames(8, (max, max - 1), (max - 1, max)).unwrap();
+        assert_eq!(samples.offset(7), 7);
+        assert!(sampled_frames(2, (1, max), (max, 1)).is_err());
+        assert!(sampled_frames(1, (0, 1), (1, 1)).is_err());
+    }
+
+    #[test]
+    fn unsafe_paths_and_invalid_field_types_are_refused() {
+        for prefix in [
+            "../",
+            "dir/",
+            r"..\",
+            r"\\host\share",
+            "D:",
+            "stream:",
+            "bad\0",
+        ] {
+            assert!(validate_name(prefix, 4, 1).is_err(), "{prefix}");
+        }
+        for invalid in [
+            json!({"quality":101}),
+            json!({"mode":false}),
+            json!({"alpha":null}),
+            json!({"frame_start":4294967296u64}),
+            json!({"digits":0}),
+            json!({"start_number":0}),
+            json!({"frame_rate":23.4}),
+        ] {
+            assert!(validate_defaults(&invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]
@@ -610,15 +878,20 @@ mod tests {
         assert_eq!(quality_to_qp(80), 10);
     }
 
+    fn offsets(count: usize, fps: u32) -> Vec<usize> {
+        let samples = sampled_frames(count, (24, 1), (fps, 1)).unwrap();
+        (0..samples.len).map(|i| samples.offset(i)).collect()
+    }
+
     #[test]
     fn a_sequence_that_runs_at_the_rate_of_its_source_keeps_every_picture() {
-        assert_eq!(sampled_frames(5, (24, 1), (24, 1)), vec![0, 1, 2, 3, 4]);
+        assert_eq!(offsets(5, 24), vec![0, 1, 2, 3, 4]);
     }
 
     #[test]
     fn a_sequence_that_runs_at_another_rate_samples_the_pictures_of_that_moment() {
-        assert_eq!(sampled_frames(4, (24, 1), (12, 1)), vec![0, 2]);
-        assert_eq!(sampled_frames(4, (24, 1), (48, 1)), vec![0, 0, 1, 1, 2, 2, 3, 3]);
+        assert_eq!(offsets(4, 12), vec![0, 2]);
+        assert_eq!(offsets(4, 48), vec![0, 0, 1, 1, 2, 2, 3, 3]);
     }
 
     #[test]
