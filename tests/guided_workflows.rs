@@ -35,7 +35,7 @@ fn guided_cli_discovers_a_tape_and_keeps_quality_independent_of_resources() {
         assert_eq!(descriptor["value"], true);
         assert_eq!(
             descriptor["modes"],
-            serde_json::json!(["basic", "professional"])
+            serde_json::json!(["standard", "professional"])
         );
     }
     assert!(

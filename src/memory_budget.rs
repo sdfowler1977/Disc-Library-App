@@ -33,9 +33,32 @@
 //! Pure policy and accounting: no rendering, no unsafe.
 
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 static BUDGET_CONFIG_EPOCH: AtomicU64 = AtomicU64::new(0);
+static SHARED_RESOURCE_MODE: AtomicU8 = AtomicU8::new(0);
+
+fn encode_resource_mode(mode: ResourceMode) -> u8 {
+    match mode {
+        ResourceMode::Standard => 0,
+        ResourceMode::Performance => 1,
+        ResourceMode::Yolo => 2,
+    }
+}
+
+fn decode_resource_mode(raw: u8) -> ResourceMode {
+    match raw {
+        1 => ResourceMode::Performance,
+        2 => ResourceMode::Yolo,
+        _ => ResourceMode::Standard,
+    }
+}
+
+/// Active process-wide resource mode, read lock-free for hot compute dispatch
+/// paths such as the multicore CPU pool.
+pub fn shared_mode() -> ResourceMode {
+    decode_resource_mode(SHARED_RESOURCE_MODE.load(Ordering::Acquire))
+}
 
 /// Changes whenever the active memory configuration is replaced. Long-lived
 /// caches must reacquire admission after observing a different epoch.
@@ -624,6 +647,12 @@ pub fn shared_config() -> BudgetConfig {
 pub fn set_shared_config(config: BudgetConfig) -> BudgetConfig {
     let mut cell = shared_config_cell().lock().unwrap_or_else(|e| e.into_inner());
     let previous = std::mem::replace(&mut *cell, config);
+    SHARED_RESOURCE_MODE.store(encode_resource_mode(config.mode), Ordering::Release);
+    disc_os_ffi::compute::set_shared_memory_mode(match config.mode {
+        ResourceMode::Standard => disc_os_ffi::compute::ComputeMemoryMode::Standard,
+        ResourceMode::Performance => disc_os_ffi::compute::ComputeMemoryMode::Performance,
+        ResourceMode::Yolo => disc_os_ffi::compute::ComputeMemoryMode::Yolo,
+    });
     if previous != config {
         let epoch = BUDGET_CONFIG_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
         drop(cell);
@@ -1447,11 +1476,278 @@ impl DispatchLease {
     }
 }
 
+impl DispatchLease {
+    /// Atomically increase this lease's host-memory reservation against the
+    /// shared ledger using the same ceiling and availability checks as
+    /// [`reserve_dispatch`].
+    pub fn reserve_more_host(
+        &mut self,
+        policy: &BudgetPolicy,
+        added_bytes: u64,
+    ) -> Result<(), String> {
+        if added_bytes == 0 {
+            return Ok(());
+        }
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        let live = shared_config().to_policy(policy.capacity);
+        ledger.reserve_host_delta(self.id, policy, &live, added_bytes)
+    }
+
+    /// Release `released_bytes` from this lease's active host-memory
+    /// reservation without dropping the lease.
+    pub fn release_host(&mut self, released_bytes: u64) {
+        if released_bytes == 0 {
+            return;
+        }
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        ledger.release_host_delta(self.id, released_bytes);
+    }
+}
+
 impl Drop for DispatchLease {
     fn drop(&mut self) {
         let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
         ledger.dispatches.retain(|entry| entry.id != self.id);
     }
+}
+
+/// Total host bytes currently reserved across all active leases in the shared
+/// ledger.
+pub fn shared_dispatch_host_bytes() -> u64 {
+    shared_ledger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .dispatch_host_bytes()
+}
+
+/// RAII reservation of host system memory against the process-wide shared R16
+/// memory ledger. Dropping the lease immediately releases its reserved bytes.
+#[derive(Debug)]
+pub struct HostMemoryLease {
+    id: u64,
+    bytes: u64,
+}
+
+impl HostMemoryLease {
+    /// An empty zero-byte reservation that occupies no ledger entry.
+    pub fn empty() -> Self {
+        Self { id: 0, bytes: 0 }
+    }
+
+    /// Number of host bytes currently held by this reservation.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Reduce this live reservation to `new_bytes` (or release it completely
+    /// when `new_bytes == 0`), immediately returning headroom to concurrent
+    /// operations.
+    pub fn shrink(&mut self, new_bytes: u64) {
+        if self.id == 0 || new_bytes >= self.bytes {
+            return;
+        }
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        if new_bytes == 0 {
+            ledger.dispatches.retain(|entry| entry.id != self.id);
+            self.id = 0;
+            self.bytes = 0;
+        } else if let Some(entry) = ledger.dispatches.iter_mut().find(|e| e.id == self.id) {
+            entry.host = new_bytes;
+            self.bytes = new_bytes;
+        }
+    }
+
+    /// Atomically grow this live reservation by `additional_bytes` after
+    /// verifying that `additional_bytes + unreserved_resident` fits within
+    /// the remaining R16 headroom (lifted in YOLO mode).
+    pub fn expand(&mut self, additional_bytes: u64, unreserved_resident: u64) -> Result<(), String> {
+        if additional_bytes == 0 {
+            return Ok(());
+        }
+        let needed = additional_bytes
+            .checked_add(unreserved_resident)
+            .ok_or("Picture size overflow")?;
+        let next_total = self
+            .bytes
+            .checked_add(additional_bytes)
+            .ok_or("Picture size overflow")?;
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        let headroom = ledger.headroom_system();
+        if !ledger.policy.mode.is_yolo() && needed > headroom {
+            return Err(format!(
+                "Preview needs {needed} bytes, exceeding the available memory budget ({headroom} bytes in {} mode)",
+                ledger.policy.mode.label()
+            ));
+        }
+        if self.id == 0 {
+            ledger
+                .dispatches
+                .try_reserve(1)
+                .map_err(|_| "dispatch reservation storage unavailable")?;
+            ledger.next_dispatch = ledger
+                .next_dispatch
+                .checked_add(1)
+                .ok_or("dispatch identifier overflow")?;
+            let id = ledger.next_dispatch;
+            ledger.dispatches.push(DispatchReservation {
+                id,
+                host: next_total,
+                local: None,
+            });
+            self.id = id;
+            self.bytes = next_total;
+        } else if let Some(entry) = ledger.dispatches.iter_mut().find(|e| e.id == self.id) {
+            entry.host = next_total;
+            self.bytes = next_total;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for HostMemoryLease {
+    fn drop(&mut self) {
+        if self.id != 0 {
+            let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+            ledger.dispatches.retain(|entry| entry.id != self.id);
+        }
+    }
+}
+
+/// Atomically check the active R16 host memory headroom (accounting for all
+/// resident modules and every concurrent live reservation) and reserve `bytes`
+/// for the lifetime of the returned [`HostMemoryLease`].
+///
+/// `unreserved_resident` accounts for any additional caller-held bytes not
+/// already backed by a live lease. In YOLO mode software ceiling refusals are
+/// lifted while the reservation is still recorded truthfully in the ledger.
+pub fn reserve_host_memory(
+    bytes: u64,
+    unreserved_resident: u64,
+) -> Result<HostMemoryLease, String> {
+    let needed = bytes
+        .checked_add(unreserved_resident)
+        .ok_or("Picture size overflow")?;
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    let headroom = ledger.headroom_system();
+    if !ledger.policy.mode.is_yolo() && needed > headroom {
+        return Err(format!(
+            "Preview needs {needed} bytes, exceeding the available memory budget ({headroom} bytes in {} mode)",
+            ledger.policy.mode.label()
+        ));
+    }
+    if bytes == 0 {
+        return Ok(HostMemoryLease::empty());
+    }
+    ledger
+        .dispatches
+        .try_reserve(1)
+        .map_err(|_| "dispatch reservation storage unavailable")?;
+    ledger.next_dispatch = ledger
+        .next_dispatch
+        .checked_add(1)
+        .ok_or("dispatch identifier overflow")?;
+    let id = ledger.next_dispatch;
+    ledger.dispatches.push(DispatchReservation {
+        id,
+        host: bytes,
+        local: None,
+    });
+    Ok(HostMemoryLease { id, bytes })
+}
+
+/// Atomically size and reserve a streaming chunk buffer under the shared R16
+/// ledger lock so concurrent operations cannot race on remaining headroom.
+///
+/// Returns `(lease, granted_bytes)` where `granted_bytes` is a multiple of
+/// `align_bytes` and at least `min_bytes`. In YOLO mode software ceiling caps
+/// are lifted and `preferred_bytes` is granted directly.
+pub fn reserve_host_chunk(
+    preferred_bytes: u64,
+    min_bytes: u64,
+    align_bytes: u64,
+    unreserved_resident: u64,
+) -> Result<(HostMemoryLease, u64), String> {
+    let align = align_bytes.max(1);
+    if preferred_bytes < min_bytes {
+        return Err(format!(
+            "Requested decode chunk size ({preferred_bytes} bytes) is smaller than the minimum {min_bytes} bytes"
+        ));
+    }
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    let granted = if ledger.policy.mode.is_yolo() {
+        let aligned = (preferred_bytes / align).saturating_mul(align);
+        aligned.max(min_bytes)
+    } else {
+        let headroom = ledger.headroom_system();
+        let min_needed = unreserved_resident
+            .checked_add(min_bytes)
+            .ok_or("Picture size overflow")?;
+        if min_needed > headroom {
+            return Err(format!(
+                "Preview needs {min_needed} bytes, exceeding the available memory budget ({headroom} bytes in {} mode)",
+                ledger.policy.mode.label()
+            ));
+        }
+        let rem = headroom - unreserved_resident;
+        let capped = preferred_bytes.min(rem);
+        let aligned = (capped / align).saturating_mul(align);
+        if aligned < min_bytes {
+            return Err(format!(
+                "Preview needs {min_needed} bytes, exceeding the available memory budget ({headroom} bytes in {} mode)",
+                ledger.policy.mode.label()
+            ));
+        }
+        aligned
+    };
+    if granted == 0 {
+        return Ok((HostMemoryLease::empty(), 0));
+    }
+    ledger
+        .dispatches
+        .try_reserve(1)
+        .map_err(|_| "dispatch reservation storage unavailable")?;
+    ledger.next_dispatch = ledger
+        .next_dispatch
+        .checked_add(1)
+        .ok_or("dispatch identifier overflow")?;
+    let id = ledger.next_dispatch;
+    ledger.dispatches.push(DispatchReservation {
+        id,
+        host: granted,
+        local: None,
+    });
+    Ok((HostMemoryLease { id, bytes: granted }, granted))
+}
+
+/// Record an already-allocated host buffer (such as an infallible clone) in
+/// the shared ledger so concurrent headroom checks see it until it drops.
+pub fn record_host_memory(bytes: u64) -> HostMemoryLease {
+    if bytes == 0 {
+        return HostMemoryLease::empty();
+    }
+    let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    if ledger.dispatches.try_reserve(1).is_err() {
+        return HostMemoryLease::empty();
+    }
+    let Some(id) = ledger.next_dispatch.checked_add(1) else {
+        return HostMemoryLease::empty();
+    };
+    ledger.next_dispatch = id;
+    ledger.dispatches.push(DispatchReservation {
+        id,
+        host: bytes,
+        local: None,
+    });
+    HostMemoryLease { id, bytes }
+}
+
+/// Total host bytes currently held by live dispatch and preview reservations.
+pub fn shared_reserved_host_bytes() -> u64 {
+    let ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+    ledger
+        .dispatches
+        .iter()
+        .fold(0u64, |sum, entry| sum.saturating_add(entry.host))
 }
 
 /// Reserve a complete operation against resident modules and other running
@@ -1481,13 +1777,12 @@ impl ResidencyLedger {
         self.reserve_with_limits(policy, &self.policy.clone(), host_bytes, local)
     }
 
-    fn reserve_with_limits(
-        &mut self,
+    fn check_host_reservation(
+        &self,
         policy: &BudgetPolicy,
         live: &BudgetPolicy,
-        host_bytes: u64,
-        local: Option<(&str, u64, u64)>,
-    ) -> Result<u64, String> {
+        added_bytes: u64,
+    ) -> Result<(), String> {
         let resident_host = self
             .resident_system()
             .checked_add(if self.policy.capacity.unified {
@@ -1500,7 +1795,7 @@ impl ResidencyLedger {
             .dispatches
             .iter()
             .try_fold(resident_host, |sum, r| sum.checked_add(r.host))
-            .and_then(|n| n.checked_add(host_bytes))
+            .and_then(|n| n.checked_add(added_bytes))
             .ok_or("host memory accounting overflow")?;
         let host_limit = policy.system_ceiling().min(live.system_ceiling());
         if host_used > host_limit {
@@ -1511,11 +1806,55 @@ impl ResidencyLedger {
         // Resident modules are already reflected in the OS availability
         // reading. Concurrent reservations may still be waiting to allocate.
         let outstanding = host_used - resident_host;
-        if host_bytes != 0 && policy.capacity.system_available != 0
+        if added_bytes != 0
+            && policy.capacity.system_available != 0
             && outstanding > policy.capacity.system_available
         {
             return Err("host allocation exceeds currently available memory".into());
         }
+        Ok(())
+    }
+
+    fn reserve_host_delta(
+        &mut self,
+        id: u64,
+        policy: &BudgetPolicy,
+        live: &BudgetPolicy,
+        added_bytes: u64,
+    ) -> Result<(), String> {
+        if added_bytes == 0 {
+            return Ok(());
+        }
+        self.check_host_reservation(policy, live, added_bytes)?;
+        let entry = self
+            .dispatches
+            .iter_mut()
+            .find(|entry| entry.id == id)
+            .ok_or("dispatch reservation is no longer active")?;
+        entry.host = entry
+            .host
+            .checked_add(added_bytes)
+            .ok_or("host memory accounting overflow")?;
+        Ok(())
+    }
+
+    fn release_host_delta(&mut self, id: u64, released_bytes: u64) {
+        if released_bytes == 0 {
+            return;
+        }
+        if let Some(entry) = self.dispatches.iter_mut().find(|entry| entry.id == id) {
+            entry.host = entry.host.saturating_sub(released_bytes);
+        }
+    }
+
+    fn reserve_with_limits(
+        &mut self,
+        policy: &BudgetPolicy,
+        live: &BudgetPolicy,
+        host_bytes: u64,
+        local: Option<(&str, u64, u64)>,
+    ) -> Result<u64, String> {
+        self.check_host_reservation(policy, live, host_bytes)?;
         if let Some((id, bytes, total)) = local {
             if id.is_empty() || total == 0 {
                 return Err("local heap identity or capacity unmeasured".into());
@@ -1786,13 +2125,17 @@ impl ResidencyLedger {
             .saturating_add(self.resident_accelerator())
     }
 
+    /// Total host bytes currently reserved by active operation leases.
+    pub fn dispatch_host_bytes(&self) -> u64 {
+        self.dispatches
+            .iter()
+            .fold(0u64, |sum, entry| sum.saturating_add(entry.host))
+    }
+
     /// System headroom under the ceiling. On a coherent pool this describes
     /// the one pool.
     pub fn headroom_system(&self) -> u64 {
-        let dispatch_host = self
-            .dispatches
-            .iter()
-            .fold(0u64, |sum, entry| sum.saturating_add(entry.host));
+        let dispatch_host = self.dispatch_host_bytes();
         if self.policy.capacity.unified {
             self.policy
                 .combined_ceiling()
@@ -2856,5 +3199,42 @@ mod tests {
         assert_eq!(back.ceiling_accelerator, 4 * GIB);
         assert_eq!(back.evicted, vec!["decode-huge".to_owned(), "upscale-huge".to_owned()]);
         assert_eq!(ledger.resident_total(), 0);
+    }
+
+    #[test]
+    fn ledger_host_delta_reservations_enforce_ceilings_atomically() {
+        let cap = MemoryCapacity::new(2000, 1500, 0, 0, false);
+        let policy = BudgetPolicy::with_ceiling(
+            ResourceMode::Standard,
+            cap,
+            0,
+            Ceiling::Bytes(1000),
+        );
+        let mut ledger = ResidencyLedger::new(policy);
+        let id = ledger.reserve_dispatch(&policy, 600, None).unwrap();
+        assert_eq!(ledger.dispatch_host_bytes(), 600);
+        assert_eq!(ledger.headroom_system(), 400);
+
+        // Growing past the 1000-byte ceiling fails without mutating the lease.
+        let err = ledger
+            .reserve_host_delta(id, &policy, &policy, 401)
+            .unwrap_err();
+        assert!(err.contains("host memory ceiling exceeded"), "{err}");
+        assert_eq!(ledger.dispatch_host_bytes(), 600);
+
+        // Exact fit succeeds, and concurrent reserve_dispatch sees the grown total.
+        ledger
+            .reserve_host_delta(id, &policy, &policy, 400)
+            .unwrap();
+        assert_eq!(ledger.dispatch_host_bytes(), 1000);
+        assert_eq!(ledger.headroom_system(), 0);
+        assert!(ledger.reserve_dispatch(&policy, 1, None).is_err());
+
+        // Partial release restores headroom immediately.
+        ledger.release_host_delta(id, 300);
+        assert_eq!(ledger.dispatch_host_bytes(), 700);
+        assert_eq!(ledger.headroom_system(), 300);
+        ledger.reserve_dispatch(&policy, 300, None).unwrap();
+        assert_eq!(ledger.dispatch_host_bytes(), 1000);
     }
 }

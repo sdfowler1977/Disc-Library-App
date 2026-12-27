@@ -84,8 +84,8 @@ const KEYFRAME: G = g(0xc16eb52b73a1476f8d62839d6a020652);
 const RC_MODES: G = g(0x705177d845cb11e0ac7db91ce0d72085);
 const RC_VARIABLE: u32 = 0x01;
 const RC_CONSTANT: u32 = 0x02;
-// H.264 High profile (profile_idc 100): the profile an editor takes without
-// a transcode, so a capture records into a Premiere-safe stream.
+// H.264 High profile (profile_idc 100): the baseline profile an NLE edits without
+// a transcode, so a capture records into an ingest-ready stream.
 const H264_PROFILE_HIGH: u32 = 100;
 
 // DXGI / D3D11 / WASAPI / WinRT GUIDs
@@ -121,8 +121,6 @@ const ERROR_ACCESS_DENIED: u32 = 5;
 const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
 const E_POINTER: i32 = 0x8000_4003u32 as i32;
 const E_FAIL: i32 = 0x8000_4005u32 as i32;
-const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
-const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
 const AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK: u32 = 1;
 const PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE: u32 = 0;
 const PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE: u32 = 1;
@@ -139,6 +137,8 @@ const IID_ICLOSABLE: G = g(0x30d5a8297fa4402683bbd75bae4ea99e);
 
 pub(crate) const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
 pub(crate) const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
+const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
+const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
 const DXGI_ERROR_WAIT_TIMEOUT: i32 = 0x887A_0027u32 as i32;
 const DXGI_ERROR_ACCESS_LOST: i32 = 0x887A_0026u32 as i32;
 const DXGI_ERROR_NOT_FOUND: i32 = 0x887A_0002u32 as i32;
@@ -490,14 +490,10 @@ struct SizeI32 {
     height: i32,
 }
 
-use crate::win_kernel::CloseHandle;
-
 #[link(name = "kernel32")]
 extern "system" {
     fn QueryPerformanceFrequency(freq: *mut i64) -> i32;
     fn QueryPerformanceCounter(count: *mut i64) -> i32;
-    fn LoadLibraryW(lp_lib_file_name: *const u16) -> P;
-    fn GetProcAddress(h_module: P, lp_proc_name: *const u8) -> P;
     fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> P;
     fn QueryFullProcessImageNameW(
         h_process: P,
@@ -507,7 +503,10 @@ extern "system" {
     ) -> i32;
     fn GetExitCodeProcess(h_process: P, lp_exit_code: *mut u32) -> i32;
     fn GetLastError() -> u32;
+    fn LoadLibraryExW(name: *const u16, file: P, flags: u32) -> P;
+    fn GetProcAddress(module: P, name: *const u8) -> P;
 }
+use crate::win_kernel::CloseHandle;
 #[link(name = "user32")]
 extern "system" {
     fn GetSystemMetrics(i: i32) -> i32;
@@ -516,6 +515,7 @@ extern "system" {
     fn GetWindowRect(w: H, r: *mut Rect) -> i32;
     fn IsWindowVisible(w: H) -> i32;
     fn GetWindowTextW(w: H, buf: *mut u16, max: i32) -> i32;
+    fn GetWindowThreadProcessId(w: H, pid: *mut u32) -> u32;
     fn EnumWindows(cb: unsafe extern "system" fn(H, isize) -> i32, lparam: isize) -> i32;
     fn PrintWindow(w: H, dc: H, flags: u32) -> i32;
 }
@@ -1609,7 +1609,7 @@ fn load_activate_audio_interface_async() -> R<ActivateAudioInterfaceAsyncFn> {
     FN.get_or_init(|| {
         let dll: Vec<u16> = "mmdevapi.dll\0".encode_utf16().collect();
         // SAFETY: dll is a NUL-terminated UTF-16 system DLL name retained for process lifetime.
-        let module = unsafe { LoadLibraryW(dll.as_ptr()) };
+        let module = unsafe { LoadLibraryExW(dll.as_ptr(), nil(), 0x800) };
         if module.is_null() {
             return Err("cannot load mmdevapi.dll for Windows per-process audio loopback".into());
         }
@@ -1909,95 +1909,7 @@ impl WasapiLoopback {
         requested_channels: u16,
         requested_sample_rate: u32,
     ) -> R<Self> {
-        if process_id == 0 {
-            return Err("Windows per-process audio loopback requires a non-zero process id".into());
-        }
-        if !windows_process_is_running(process_id) {
-            return Err(format!(
-                "Windows application audio process {process_id} is not running"
-            ));
-        }
-        ensure_com_initialized();
-        let activate_async = load_activate_audio_interface_async()?;
-
-        let mut params = AudioClientActivationParams {
-            activation_type: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-            process_loopback_params: AudioClientProcessLoopbackParams {
-                target_process_id: process_id,
-                process_loopback_mode: if include_tree {
-                    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
-                } else {
-                    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
-                },
-            },
-        };
-        let mut prop = PropVariantBlob {
-            vt: VT_BLOB,
-            reserved: [0; 3],
-            cb_size: std::mem::size_of::<AudioClientActivationParams>() as u32,
-            p_blob_data: (&mut params as *mut AudioClientActivationParams).cast::<u8>(),
-        };
-
-        let state = Arc::new((
-            std::sync::Mutex::new(None::<(i32, SendCom)>),
-            std::sync::Condvar::new(),
-        ));
-        let handler_raw = Box::into_raw(Box::new(ProcessLoopbackHandler {
-            vtbl: &COMPLETION_HANDLER_VTBL,
-            refs: std::sync::atomic::AtomicU32::new(1),
-            state: state.clone(),
-        })) as P;
-        let _handler_guard = Com(handler_raw);
-
-        let virtual_path: Vec<u16> = VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let mut async_op = Com::default();
-        // SAFETY: all pointers remain valid through ActivateAudioInterfaceAsync;
-        // handler_raw carries an active COM reference and implements IAgileObject.
-        let hr = unsafe {
-            activate_async(
-                virtual_path.as_ptr(),
-                &IID_IAUDIO_CLIENT,
-                &mut prop,
-                handler_raw,
-                &mut async_op.0,
-            )
-        };
-        if hr < 0 {
-            return Err(format!(
-                "ActivateAudioInterfaceAsync(process {process_id}) failed: 0x{:08x}",
-                hr as u32
-            ));
-        }
-
-        let (lock, cvar) = &*state;
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while guard.is_none() {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(format!(
-                    "ActivateAudioInterfaceAsync(process {process_id}) timed out waiting for WASAPI"
-                ));
-            }
-            let (g, _) = cvar
-                .wait_timeout(guard, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
-            guard = g;
-        }
-        let (activate_hr, mut send_client) = guard.take().unwrap();
-        drop(guard);
-        drop(async_op);
-
-        if activate_hr < 0 || send_client.0.is_null() {
-            return Err(format!(
-                "WASAPI process loopback activation for PID {process_id} failed: 0x{:08x}",
-                activate_hr as u32
-            ));
-        }
-        let client = Com(std::mem::replace(&mut send_client.0, nil()));
+        let client = activate_process_loopback(process_id, include_tree)?;
 
         // Process-loopback IAudioClient does not implement GetMixFormat (E_NOTIMPL);
         // initialize with the requested multichannel/rate layout (when specified),
@@ -3068,6 +2980,284 @@ impl Drop for WasapiMicCapture {
     }
 }
 
+/// Visible desktop application candidate for per-application WASAPI Process Loopback capture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioProcessInfo {
+    pub pid: u32,
+    pub title: String,
+    pub hwnd: H,
+}
+
+/// Enumerate visible desktop windows with their owning Win32 process IDs
+/// (deduplicated by PID) for per-application audio capture selection.
+pub fn enumerate_audio_processes() -> Vec<AudioProcessInfo> {
+    unsafe extern "system" fn cb(w: H, p: isize) -> i32 {
+        if IsWindowVisible(w) == 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(w, buf.as_mut_ptr(), 256);
+        if n <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&buf[..n as usize]).trim().to_owned();
+        if title.is_empty() {
+            return 1;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(w, &mut pid);
+        if pid == 0 {
+            return 1;
+        }
+        let out = &mut *(p as *mut Vec<AudioProcessInfo>);
+        if !out.iter().any(|existing| existing.pid == pid) {
+            out.push(AudioProcessInfo { pid, title, hwnd: w });
+        }
+        1
+    }
+    let mut out: Vec<AudioProcessInfo> = Vec::new();
+    // SAFETY: `cb` is a valid EnumWindows callback and `&mut out` lives across the call.
+    unsafe {
+        EnumWindows(cb, &mut out as *mut _ as isize);
+    }
+    out
+}
+
+/// Resolve the Win32 process ID owning a window handle (`HWND`).
+pub fn window_process_id(hwnd: H) -> Option<u32> {
+    if hwnd <= 0 {
+        return None;
+    }
+    let mut pid = 0u32;
+    // SAFETY: `GetWindowThreadProcessId` validates `hwnd` and writes `pid` safely.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    (pid > 0).then_some(pid)
+}
+
+fn activate_process_loopback(process_id: u32, include_tree: bool) -> R<Com> {
+    if process_id == 0 {
+        return Err("Windows per-process audio loopback requires a non-zero process id".into());
+    }
+    if !windows_process_is_running(process_id) {
+        return Err(format!(
+            "Windows application audio process {process_id} is not running"
+        ));
+    }
+    ensure_com_initialized();
+    let activate_async = load_activate_audio_interface_async()?;
+
+    let mut params = AudioClientActivationParams {
+        activation_type: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+        process_loopback_params: AudioClientProcessLoopbackParams {
+            target_process_id: process_id,
+            process_loopback_mode: if include_tree {
+                PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+            } else {
+                PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+            },
+        },
+    };
+    let mut prop = PropVariantBlob {
+        vt: VT_BLOB,
+        reserved: [0; 3],
+        cb_size: std::mem::size_of::<AudioClientActivationParams>() as u32,
+        p_blob_data: (&mut params as *mut AudioClientActivationParams).cast::<u8>(),
+    };
+
+    let state = Arc::new((
+        std::sync::Mutex::new(None::<(i32, SendCom)>),
+        std::sync::Condvar::new(),
+    ));
+    let handler_raw = Box::into_raw(Box::new(ProcessLoopbackHandler {
+        vtbl: &COMPLETION_HANDLER_VTBL,
+        refs: std::sync::atomic::AtomicU32::new(1),
+        state: state.clone(),
+    })) as P;
+    let _handler_guard = Com(handler_raw);
+
+    let virtual_path: Vec<u16> = VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut async_op = Com::default();
+    // SAFETY: all pointers remain valid through ActivateAudioInterfaceAsync;
+    // handler_raw carries an active COM reference and implements IAgileObject.
+    let hr = unsafe {
+        activate_async(
+            virtual_path.as_ptr(),
+            &IID_IAUDIO_CLIENT,
+            &mut prop,
+            handler_raw,
+            &mut async_op.0,
+        )
+    };
+    if hr < 0 {
+        return Err(format!(
+            "ActivateAudioInterfaceAsync(process {process_id}) failed: 0x{:08x}",
+            hr as u32
+        ));
+    }
+
+    let (lock, cvar) = &*state;
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while guard.is_none() {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "ActivateAudioInterfaceAsync(process {process_id}) timed out waiting for WASAPI"
+            ));
+        }
+        let (g, _) = cvar
+            .wait_timeout(guard, deadline - now)
+            .unwrap_or_else(|e| e.into_inner());
+        guard = g;
+    }
+    let (activate_hr, mut send_client) = guard.take().unwrap();
+    drop(guard);
+    drop(async_op);
+
+    if activate_hr < 0 || send_client.0.is_null() {
+        return Err(format!(
+            "WASAPI process loopback activation for PID {process_id} failed: 0x{:08x}",
+            activate_hr as u32
+        ));
+    }
+    Ok(Com(std::mem::replace(&mut send_client.0, nil())))
+}
+
+/// Native Windows 10/11 WASAPI Process Loopback capture isolating audio from a
+/// single target application PID (or excluding it), delivering 48 kHz stereo PCM16.
+pub struct WasapiProcessLoopback {
+    client: Com,
+    capture: Com,
+    target_pid: u32,
+    include_tree: bool,
+}
+
+impl WasapiProcessLoopback {
+    /// Open a WASAPI Process Loopback stream targeting `pid`.
+    /// When `include_tree` is `true`, captures only `pid` and its child processes
+    /// (`PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`); when `false`, captures
+    /// all system audio EXCEPT `pid` and its child processes.
+    pub fn open_for_pid(pid: u32, include_tree: bool) -> R<Self> {
+        let client = activate_process_loopback(pid, include_tree)?;
+        let wf = WaveFormatEx {
+            format_tag: 1, // WAVE_FORMAT_PCM
+            channels: 2,
+            samples_per_sec: 48_000,
+            avg_bytes_per_sec: 48_000 * 4,
+            block_align: 4,
+            bits_per_sample: 16,
+            cb_size: 0,
+        };
+        let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        let init_hr = vcall!(
+            client,
+            3,
+            u32 => AUDCLNT_SHAREMODE_SHARED,
+            u32 => flags,
+            i64 => 10_000_000,
+            i64 => 0,
+            P => &wf as *const WaveFormatEx as P,
+            P => nil()
+        );
+        if init_hr < 0 {
+            return Err(format!(
+                "WASAPI process loopback Initialize failed (HRESULT {init_hr:#010x})"
+            ));
+        }
+        let mut capture = Com::default();
+        let cap_hr = vcall!(
+            client,
+            14,
+            *const G => &IID_IAUDIO_CAPTURE_CLIENT,
+            *mut P => &mut capture.0
+        );
+        if cap_hr < 0 || capture.0.is_null() {
+            return Err(format!(
+                "WASAPI process loopback GetService(IAudioCaptureClient) failed (HRESULT {cap_hr:#010x})"
+            ));
+        }
+        let start_hr = vcall!(client, 10);
+        if start_hr < 0 {
+            return Err(format!(
+                "WASAPI process loopback Start failed (HRESULT {start_hr:#010x})"
+            ));
+        }
+        Ok(Self {
+            client,
+            capture,
+            target_pid: pid,
+            include_tree,
+        })
+    }
+
+    /// Open a WASAPI Process Loopback stream targeting the process owning `hwnd`.
+    pub fn open_for_hwnd(hwnd: H, include_tree: bool) -> R<Self> {
+        let pid = window_process_id(hwnd)
+            .ok_or("Target capture window has no resolvable process ID for audio isolation")?;
+        Self::open_for_pid(pid, include_tree)
+    }
+
+    pub fn target_pid(&self) -> u32 {
+        self.target_pid
+    }
+
+    pub fn include_tree(&self) -> bool {
+        self.include_tree
+    }
+
+    /// Drain available 48 kHz stereo 16-bit PCM bytes isolated to the target application.
+    pub fn read_stereo_48k_pcm(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut pkt_len = 0u32;
+            if vcall!(self.capture, 5, *mut u32 => &mut pkt_len) < 0 || pkt_len == 0 {
+                break;
+            }
+            let mut data_ptr: P = nil();
+            let mut num_frames = 0u32;
+            let mut flags = 0u32;
+            let mut dev_pos = 0u64;
+            let mut qpc_pos = 0u64;
+            let hr = vcall!(
+                self.capture,
+                3,
+                *mut P => &mut data_ptr,
+                *mut u32 => &mut num_frames,
+                *mut u32 => &mut flags,
+                *mut u64 => &mut dev_pos,
+                *mut u64 => &mut qpc_pos
+            );
+            if hr < 0 {
+                break;
+            }
+            let byte_len = num_frames as usize * 4;
+            let silent = (flags & 2) != 0 || data_ptr.is_null();
+            if silent {
+                out.resize(out.len() + byte_len, 0u8);
+            } else {
+                // SAFETY: `data_ptr` holds `num_frames` stereo 16-bit PCM frames for this packet.
+                let slice = unsafe { std::slice::from_raw_parts(data_ptr as *const u8, byte_len) };
+                out.extend_from_slice(slice);
+            }
+            let _ = vcall!(self.capture, 4, u32 => num_frames);
+        }
+        out
+    }
+}
+
+impl Drop for WasapiProcessLoopback {
+    fn drop(&mut self) {
+        let _ = vcall!(self.client, 11);
+    }
+}
+
 fn set_u32(t: &Com, k: G, v: u32) -> R<()> {
     ck(vcall!(t, 21, *const G => &k, u32 => v), "MF SetUINT32")
 }
@@ -3321,8 +3511,8 @@ impl Mp4SinkWriter {
             EncodeRateControl::ConstantBitrate => RC_CONSTANT,
             EncodeRateControl::VariableBitrate
             | EncodeRateControl::VariableBitrate2Pass
-            | EncodeRateControl::ConstantRateFactor
             | EncodeRateControl::ConstantQuantizer
+            | EncodeRateControl::ConstantRateFactor
             | EncodeRateControl::Lossless => RC_VARIABLE,
         };
         set_u32(&v_out, RC_MODES, modes)?;
