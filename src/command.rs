@@ -118,7 +118,23 @@ pub fn cli(a: &[String]) -> R<String> {
         let watch_start = name == "render_queue"
             && serde_json::from_str::<serde_json::Value>(&input)
                 .is_ok_and(|value| value["action"] == "watch_start");
-        let result = crate::engine_cli::operation(name, &input)?;
+        let run = || crate::engine_cli::operation(name, &input);
+        // The GNU startup thread on x86 Windows uses extended x87 precision.
+        // Run loudness analysis with the same binary64 math environment as
+        // the server and parallel track workers, including single-track files.
+        let result = if cfg!(all(windows, target_env = "gnu", any(target_arch = "x86", target_arch = "x86_64")))
+            && name == "audio_loudness"
+        {
+            std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, run)
+                    .map_err(|e| format!("Start loudness worker: {e}"))?
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })?
+        } else {
+            run()?
+        };
         if watch_start {
             println!("{result}");
             std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
@@ -695,6 +711,10 @@ pub fn cli(a: &[String]) -> R<String> {
      Ok(text)
  }
  "--hevc-av1-inspect"=>crate::engine_cli::hevc_av1_inspect(&a[2..]),
+ "--radio-capture"=>crate::stream_ingest::cli_radio_capture(&a),
+ "--radio-catalog"=>crate::stream_ingest::cli_radio_catalog(&a),
+ "--radio-wishlist"=>crate::stream_ingest::cli_radio_wishlist(&a),
+ "--podcast"=>crate::stream_ingest::cli_podcast(&a),
  "--audio-master-check"=>crate::engine_cli::audio_master_check(&a[2..]),
  "--batch-queue-status"=>crate::engine_cli::batch_queue_status(&a[2..]),
  "--scene-qc-summary"=>crate::engine_cli::scene_qc_summary(&a[2..]),
