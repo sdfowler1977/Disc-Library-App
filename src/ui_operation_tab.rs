@@ -5610,6 +5610,7 @@ impl OperationPanel {
                 | "audiobook_hub"
                 | "recording_pause"
                 | "color_scopes"
+                | "spherical_video"
                 | "captions"
                 | "streaming_outputs"
                 | "stream_health"
@@ -6441,6 +6442,8 @@ impl App {
                 "inspect"
             } else if value == "color_scopes" {
                 "measure"
+            } else if value == "spherical_video" {
+                "preview"
             } else if value == "captions" {
                 "report"
             } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections" {

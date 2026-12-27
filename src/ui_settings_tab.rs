@@ -1160,6 +1160,7 @@ impl App {
                     | crate::settings_registry::Rule::Mpeg1Layer3Bitrate
                     | crate::settings_registry::Rule::NonNegative
                     | crate::settings_registry::Rule::AnyInt
+                    | crate::settings_registry::Rule::AnyFloat
                     | crate::settings_registry::Rule::PictureSize
                     | crate::settings_registry::Rule::PictureSizeOrKeep
                     | crate::settings_registry::Rule::Port

@@ -2903,12 +2903,13 @@ pub fn write_with_tags(
     bitrate_kbps: u32,
     tags: &MediaTags,
 ) -> Result<(), String> {
-    write_with_audio(path, clip, bitrate_kbps, tags, None)
+    write_with_audio(path, clip, bitrate_kbps, tags, None, None)
 }
 
 pub(crate) fn write_with_audio(
     path: &Path, clip: &Clip, bitrate_kbps: u32, tags: &MediaTags,
     compressed: Option<&[CompressedAudioTrack]>,
+    xmp: Option<&[u8]>,
 ) -> Result<(), String> {
     if path.exists() {
         return Err("The output already exists".into());
@@ -2974,6 +2975,11 @@ pub(crate) fn write_with_audio(
         Mp4Writer::create(path, clip.width as u32, clip.height as u32, fps, tags, &[])?;
     writer.set_picture_rate(clip.fps.0, clip.fps.1)?;
     writer.set_video_config(encoder.avcc_record());
+    if let Some(xmp) = xmp {
+        if !xmp.is_empty() {
+            writer.set_xmp(xmp.to_vec());
+        }
+    }
     let mut audio_encoders = Vec::new();
     for track in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
         let rate = if matches!(

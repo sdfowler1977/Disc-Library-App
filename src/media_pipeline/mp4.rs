@@ -243,6 +243,9 @@ pub struct Mp4Writer {
     chapters: Vec<MarkerSpan>,
     quicktime_brand: bool,
     exclusive: bool,
+    /// The XMP document appended after the last sample payload, described by
+    /// an item location in the movie header.
+    xmp: Vec<u8>,
 }
 
 impl Mp4Writer {
@@ -373,7 +376,14 @@ impl Mp4Writer {
             chapters: chapters.to_vec(),
             quicktime_brand,
             exclusive,
+            xmp: Vec::new(),
         })
+    }
+
+    /// Supply the XMP document stored as one metadata item at the end of the
+    /// media payload. The writer describes its location in the movie header.
+    pub fn set_xmp(&mut self, xmp: Vec<u8>) {
+        self.xmp = xmp;
     }
 
     /// Supply the `avcC` decoder configuration record for the H.264 track.
@@ -739,6 +749,10 @@ impl Mp4Writer {
             sub_rel.push(cursor);
             cursor += state.len_rel;
         }
+        // The XMP document, when there is one, is the last thing in the media
+        // payload, after every sample of every track.
+        let xmp_rel = cursor;
+        cursor += self.xmp.len() as u64;
         let payload_len = cursor;
 
         let large_mdat = payload_len + 16 > u64::from(u32::MAX);
@@ -747,11 +761,19 @@ impl Mp4Writer {
 
         let zero_audio = vec![0u64; self.audio.len()];
         let zero_subs = vec![0u64; self.subtitles.len()];
-        let moov_pass1 = self.build_moov(&order, &zero_audio, &zero_subs, 0, use_co64);
+        let moov_pass1 = self.build_moov(&order, &zero_audio, &zero_subs, 0, use_co64, 0);
         let mdat_data_start = ftyp.len() as u64 + moov_pass1.len() as u64 + mdat_header_len;
         let audio_abs: Vec<u64> = audio_rel.iter().map(|r| mdat_data_start + r).collect();
         let sub_abs: Vec<u64> = sub_rel.iter().map(|r| mdat_data_start + r).collect();
-        let moov = self.build_moov(&order, &audio_abs, &sub_abs, mdat_data_start, use_co64);
+        let xmp_abs = mdat_data_start + xmp_rel;
+        let moov = self.build_moov(
+            &order,
+            &audio_abs,
+            &sub_abs,
+            mdat_data_start,
+            use_co64,
+            xmp_abs,
+        );
         if moov.len() != moov_pass1.len() {
             return Err("The movie header changed size between passes".into());
         }
@@ -821,6 +843,10 @@ impl Mp4Writer {
         for scratch in &self.subtitle_scratch {
             copy(scratch, &mut out)?;
         }
+        if !self.xmp.is_empty() {
+            out.write_all(&self.xmp)
+                .map_err(|e| format!("Cannot write the XMP metadata: {e}"))?;
+        }
         out.flush()
             .map_err(|e| format!("Cannot flush the output file: {e}"))?;
         drop(out);
@@ -876,6 +902,7 @@ impl Mp4Writer {
         subtitle_offsets: &[u64],
         video_offset: u64,
         use_co64: bool,
+        xmp_offset: u64,
     ) -> Vec<u8> {
         let has_video = !self.video.sizes.is_empty() || (self.width > 0 && self.height > 0);
         let movie_dur_ms = if has_video {
@@ -938,7 +965,7 @@ impl Mp4Writer {
             ));
             sub_track_id += 1;
         }
-        if let Some(udta) = self.build_udta() {
+        if let Some(udta) = self.build_udta(xmp_offset) {
             moov_body.extend_from_slice(&udta);
         }
         box_wrap(b"moov", &moov_body)
@@ -1463,13 +1490,14 @@ impl Mp4Writer {
         box_wrap(b"trak", &trak_body)
     }
 
-    /// Build the user data box: chapters first, then the playback-only tags.
-    fn build_udta(&self) -> Option<Vec<u8>> {
+    /// Build the user data box: chapters first, then the playback-only tags
+    /// and the XMP metadata item.
+    fn build_udta(&self, xmp_offset: u64) -> Option<Vec<u8>> {
         let mut children: Vec<Vec<u8>> = Vec::new();
         if let Some(chpl) = self.build_chapters() {
             children.push(chpl);
         }
-        if let Some(ilst) = self.build_item_list() {
+        if let Some(ilst) = self.build_item_list(xmp_offset) {
             children.push(ilst);
         }
         if children.is_empty() {
@@ -1507,8 +1535,9 @@ impl Mp4Writer {
         Some(full_box(b"chpl", 1, 0, &body))
     }
 
-    /// The item list, holding only the tags a player shows.
-    fn build_item_list(&self) -> Option<Vec<u8>> {
+    /// The item list, holding only the tags a player shows, plus the XMP
+    /// metadata item when one was supplied.
+    fn build_item_list(&self, xmp_offset: u64) -> Option<Vec<u8>> {
         let mut items: Vec<Vec<u8>> = Vec::new();
         let title = super::metadata::sanitize_text(&self.tags.title);
         if !title.is_empty() {
@@ -1526,14 +1555,10 @@ impl Mp4Writer {
                 items.push(ilst_text(b"\xa9gen", &genre));
             }
         }
-        if items.is_empty() {
+        let has_xmp = !self.xmp.is_empty();
+        if items.is_empty() && !has_xmp {
             return None;
         }
-        let mut ilst_body = Vec::new();
-        for item in items {
-            ilst_body.extend_from_slice(&item);
-        }
-        let ilst = box_wrap(b"ilst", &ilst_body);
 
         let mut hdlr_body = Vec::with_capacity(24);
         hdlr_body.extend_from_slice(&0u32.to_be_bytes());
@@ -1544,8 +1569,53 @@ impl Mp4Writer {
 
         let mut meta_body = Vec::new();
         meta_body.extend_from_slice(&hdlr);
-        meta_body.extend_from_slice(&ilst);
+        if !items.is_empty() {
+            let mut ilst_body = Vec::new();
+            for item in items {
+                ilst_body.extend_from_slice(&item);
+            }
+            let ilst = box_wrap(b"ilst", &ilst_body);
+            meta_body.extend_from_slice(&ilst);
+        }
+        if has_xmp {
+            meta_body.extend_from_slice(&self.build_xmp_item(xmp_offset));
+        }
         Some(full_box(b"meta", 0, 0, &meta_body))
+    }
+
+    /// The description of the XMP item: one item entry, and its location as
+    /// one extent at the absolute offset given. The offset is held in 64 bits
+    /// so the item can sit past the 4 GiB boundary of a large media payload.
+    fn build_xmp_item(&self, xmp_offset: u64) -> Vec<u8> {
+        let mut infe_body = Vec::new();
+        infe_body.extend_from_slice(&1u16.to_be_bytes());
+        infe_body.extend_from_slice(&0u16.to_be_bytes());
+        infe_body.extend_from_slice(b"mime");
+        infe_body.push(0);
+        let infe = full_box(b"infe", 2, 0, &infe_body);
+
+        let mut iinf_body = Vec::new();
+        iinf_body.extend_from_slice(&1u16.to_be_bytes());
+        iinf_body.extend_from_slice(&infe);
+        let iinf = full_box(b"iinf", 0, 0, &iinf_body);
+
+        let mut iloc_body = Vec::new();
+        // The reserved nibble, then 8-bit offsets and 4-bit lengths.
+        iloc_body.push(0x08);
+        // The 4-bit length size, then the high bits of the item count.
+        iloc_body.push(0x40);
+        // One item.
+        iloc_body.push(0x01);
+        iloc_body.extend_from_slice(&1u16.to_be_bytes());
+        iloc_body.extend_from_slice(&1u16.to_be_bytes());
+        iloc_body.extend_from_slice(&xmp_offset.to_be_bytes());
+        iloc_body.extend_from_slice(&(self.xmp.len() as u32).to_be_bytes());
+        let iloc = full_box(b"iloc", 0, 0, &iloc_body);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&iinf);
+        body.extend_from_slice(&iloc);
+        body
     }
 }
 
