@@ -1141,8 +1141,9 @@ fn agent_requests_share_defaults_and_isolate_failed_renders() {
         send("invalid", invalid),
     ] {
         assert_eq!(result["error"]["code"], -32602, "{result}");
-        assert_eq!(
-            result["error"]["message"], "Invalid speed_points",
+        let msg = result["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.starts_with("Invalid speed_points") && msg.contains("speed_points[0].speed"),
             "{result}"
         );
         assert!(!refused.exists());
@@ -4265,4 +4266,146 @@ fn audio_resync_horizon_exceeds_half_common_length_explicit_and_zero() {
         aligned_11s_mcp_frames.abs_diff(total_frames) <= sr / 20,
         "MCP saved zero horizon must recover 11 s delay (expected ~{total_frames}, got {aligned_11s_mcp_frames})"
     );
+}
+
+#[test]
+fn disk_spooled_cpu_resample_matches_in_memory_on_real_wav_material() {
+    let work = Work::new("disk-spooled-resample-wav");
+    let sr = 48_000usize;
+    let frames = 96_000usize; // 2.0 s @ 48 kHz
+
+    // Write two real RIFF/WAVE 16-bit PCM files on disk (track 0: 440+880 Hz stereo,
+    // track 1: 660+330 Hz stereo) and decode them back through the real WAV reader.
+    let wav_a = work.file("real-track-a.wav");
+    let wav_b = work.file("real-track-b.wav");
+    let samples_a: Vec<f32> = (0..frames)
+        .flat_map(|i| {
+            let t = i as f64 / sr as f64;
+            let l = ((std::f64::consts::TAU * 440.0 * t).sin() * 0.45
+                + (std::f64::consts::TAU * 880.0 * t).cos() * 0.2) as f32;
+            let r = ((std::f64::consts::TAU * 523.25 * t).sin() * 0.4) as f32;
+            [l, r]
+        })
+        .collect();
+    let samples_b: Vec<f32> = (0..frames)
+        .flat_map(|i| {
+            let t = i as f64 / sr as f64;
+            let l = ((std::f64::consts::TAU * 660.0 * t).sin() * 0.4
+                - (std::f64::consts::TAU * 330.0 * t).cos() * 0.2) as f32;
+            let r = ((std::f64::consts::TAU * 784.0 * t).sin() * 0.35) as f32;
+            [l, r]
+        })
+        .collect();
+    audio_mastering::write_wave(
+        &wav_a,
+        &Soundtrack::new(sr as u32, 2, samples_a),
+        audio_mastering::WaveFormat::Float32,
+    )
+    .unwrap();
+    audio_mastering::write_wave(
+        &wav_b,
+        &Soundtrack::new(sr as u32, 2, samples_b),
+        audio_mastering::WaveFormat::Float32,
+    )
+    .unwrap();
+    assert_eq!(&fs::read(&wav_a).unwrap()[..4], b"RIFF");
+    assert_eq!(&fs::read(&wav_b).unwrap()[..4], b"RIFF");
+
+    let track_a = audio_mastering::read_wave(&wav_a).unwrap();
+    let track_b = audio_mastering::read_wave(&wav_b).unwrap();
+    assert_eq!(track_a.frames(), frames);
+    assert_eq!(track_b.frames(), frames);
+
+    // Mux the real decoded WAV material with a 48-frame 24 fps clip (~1.54 MiB combined PCM).
+    let src_mp4 = work.file("wav-backed-2track.mp4");
+    let mut clip = synth_clip(64, 48, 48, (24, 1), 48_000, 2, frames, 0);
+    clip.audio = vec![track_a, track_b];
+    footage::write(&src_mp4, &clip, 600).unwrap();
+
+    // Exercise forward ramp + hold + reverse + sync offset on CPU-only Resample.
+    let segments = json!([
+        {"kind": "play", "start": 0.0, "end": 0.8, "from_speed": 0.75, "to_speed": 1.25, "direction": "forward", "shape": "linear"},
+        {"kind": "hold", "at": 0.8, "duration": 0.1},
+        {"kind": "play", "start": 0.8, "end": 1.8, "speed": 1.25, "direction": "reverse"}
+    ]);
+
+    // 1. In-memory baseline under an ample budget.
+    work.settings_json(&["--settings-set", "memory_budget.mode=standard"]);
+    work.settings_json(&["--settings-set", "memory_budget.ceiling_bytes=67108864"]);
+    let in_mem_out = work.file("in-memory-resample.mov");
+    let r_mem = work.cli(
+        "time_remap",
+        json!({
+            "source": src_mp4,
+            "output": in_mem_out,
+            "segments": segments,
+            "interpolation": "blend",
+            "audio_mode": "resample",
+            "audio_codec": "pcm",
+            "audio_bit_depth": 24,
+            "audio_sync_offset_ms": 20,
+            "accelerator": "cpu"
+        }),
+    );
+    assert_receipt_shape(&r_mem);
+    assert_eq!(r_mem["execution"]["audio_residency"], "in-memory");
+    assert_eq!(r_mem["execution"]["accelerator_requested"], "cpu");
+    assert_eq!(r_mem["execution"]["device_id"], "cpu:0");
+    assert_eq!(r_mem["execution"]["fallback_used"], false);
+
+    // 2. Disk-spooled run under a tight 1.2 MiB ceiling (< combined 2-track PCM).
+    work.settings_json(&["--settings-set", "memory_budget.ceiling_bytes=1200000"]);
+    let spooled_out = work.file("disk-spooled-resample.mov");
+    let r_spool = work.cli(
+        "time_remap",
+        json!({
+            "source": src_mp4,
+            "output": spooled_out,
+            "segments": segments,
+            "interpolation": "blend",
+            "audio_mode": "resample",
+            "audio_codec": "pcm",
+            "audio_bit_depth": 24,
+            "audio_sync_offset_ms": 20,
+            "accelerator": "cpu"
+        }),
+    );
+    assert_receipt_shape(&r_spool);
+    assert_eq!(r_spool["execution"]["memory_ceiling_bytes"], 1_200_000);
+    assert_eq!(
+        r_spool["execution"]["audio_residency"], "disk-spooled",
+        "tight ceiling must force disk-spooled AudioStretchMode::Resample: {r_spool}"
+    );
+    assert_eq!(r_spool["execution"]["accelerator_requested"], "cpu");
+    assert_eq!(r_spool["execution"]["device_id"], "cpu:0");
+    assert_eq!(r_spool["execution"]["fallback_used"], false);
+    assert!(
+        r_spool["execution"]["peak_working_set_bytes"].as_u64().unwrap() <= 1_200_000,
+        "disk-spooled peak working set exceeded ceiling: {r_spool}"
+    );
+    assert_eq!(r_spool["audio_frames"], r_mem["audio_frames"]);
+    assert_eq!(r_spool["audio_tracks"], 2);
+
+    // Both PCM outputs must decode identically sample-for-sample across both tracks.
+    let dec_mem = footage::read(&in_mem_out).unwrap();
+    let dec_spool = footage::read(&spooled_out).unwrap();
+    assert_eq!(dec_spool.audio.len(), 2);
+    assert_eq!(dec_mem.audio.len(), 2);
+    for t in 0..2 {
+        assert_eq!(
+            dec_spool.audio[t].samples.len(),
+            dec_mem.audio[t].samples.len(),
+            "track {t} sample length mismatch between disk-spooled and in-memory resample"
+        );
+        let max_diff = dec_spool.audio[t]
+            .samples
+            .iter()
+            .zip(dec_mem.audio[t].samples.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff <= 1e-6,
+            "track {t} disk-spooled PCM diverged from in-memory CPU resample (max_diff={max_diff})"
+        );
+    }
 }

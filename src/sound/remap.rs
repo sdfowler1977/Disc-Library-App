@@ -6388,4 +6388,187 @@ mod tests {
         assert_eq!(resync_max_lag_samples(18_000, 10_000, 0), 17_999);
         assert_eq!(resync_max_lag_samples(18_000, 10_000, 1_500), 3_000);
     }
+
+    fn write_real_pcm16_wav(path: &Path, sample_rate: u32, channels: u16, interleaved: &[f32]) {
+        let frames = interleaved.len() / usize::from(channels);
+        let block_align = channels * 2;
+        let data_bytes = (frames * usize::from(block_align)) as u32;
+        let riff_size = 36u32.checked_add(data_bytes).expect("wav size fits u32");
+        let mut bytes = Vec::with_capacity(44 + data_bytes as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&riff_size.to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+        bytes.extend_from_slice(&block_align.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in interleaved {
+            let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            bytes.extend_from_slice(&q.to_le_bytes());
+        }
+        std::fs::write(path, bytes).expect("write real wav");
+    }
+
+    #[test]
+    fn disk_spooled_resample_matches_in_memory_on_real_wav_material() {
+        use std::collections::hash_map::RandomState;
+        use std::hash::BuildHasher;
+
+        let sr = 48_000u32;
+        let in_frames = 18_000usize; // 0.375 s -> output spans multiple 2048-frame spool chunks
+        let nonce = RandomState::new().hash_one((std::process::id(), "disk-spooled-resample-wav"));
+        let dir = std::env::temp_dir().join(format!("disc-lib-spooled-resample-{nonce:016x}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut ramp = SpeedRamp::new();
+        ramp.push(RampSegment::Play {
+            start: 0.0,
+            end: 0.16,
+            direction: Direction::Forward,
+            profile: SpeedProfile::Ramp {
+                from: 0.75,
+                to: 1.5,
+                shape: RampShape::Linear,
+            },
+        })
+        .unwrap();
+        ramp.push(RampSegment::Hold {
+            at: 0.16,
+            seconds: 0.05,
+        })
+        .unwrap();
+        ramp.push(RampSegment::Play {
+            start: 0.16,
+            end: 0.375,
+            direction: Direction::Reverse,
+            profile: SpeedProfile::Constant(1.25),
+        })
+        .unwrap();
+        let layout = ramp.layout();
+        let max_workers = active_pool_threads(8).max(1);
+
+        for channels in [1u16, 2u16] {
+            let ch = usize::from(channels);
+            let mut raw = Vec::with_capacity(in_frames * ch);
+            for i in 0..in_frames {
+                let t = i as f64 / f64::from(sr);
+                let left = ((t * 440.0 * std::f64::consts::TAU).sin() * 0.45
+                    + (t * 880.0 * std::f64::consts::TAU).cos() * 0.2) as f32;
+                raw.push(left);
+                if channels == 2 {
+                    let right = ((t * 660.0 * std::f64::consts::TAU).sin() * 0.4
+                        - (t * 330.0 * std::f64::consts::TAU).cos() * 0.25) as f32;
+                    raw.push(right);
+                }
+            }
+            let src_wav = dir.join(format!("source-{channels}ch.wav"));
+            write_real_pcm16_wav(&src_wav, sr, channels, &raw);
+            let decoded = crate::audio_io::read_media(&src_wav).expect("decode real wav");
+            assert_eq!(decoded.audio.len(), 1);
+            let input = decoded.audio.into_iter().next().unwrap();
+            assert_eq!(input.sample_rate, sr);
+            assert_eq!(input.channels, ch);
+            assert_eq!(input.frames(), in_frames);
+
+            for offset_ms in [0i64, 25, -25] {
+                let (in_mem_base, _) = soundtrack(
+                    input.clone(),
+                    &layout,
+                    AudioStretchMode::Resample,
+                    AcceleratorChoice::Cpu,
+                )
+                .unwrap();
+                let in_mem = apply_audio_sync_shift(in_mem_base, offset_ms, None).unwrap();
+
+                let (spool, out_bytes, stats) = SpooledAudioTrack::create_streaming_resample(
+                    &input,
+                    &layout,
+                    offset_ms,
+                    max_workers,
+                )
+                .unwrap();
+                let spool_path = spool.path.clone();
+                assert!(spool_path.is_file(), "disk spool file must exist while active");
+                assert_eq!(
+                    out_bytes,
+                    (in_mem.samples.len() * size_of::<f32>()) as u64,
+                    "spooled byte count must match in-memory output"
+                );
+                if max_workers > 1 {
+                    assert!(
+                        stats.workers_used > 1,
+                        "disk-spooled CPU Resample ({channels}ch, offset {offset_ms}ms) must use multiple workers when available (got {})",
+                        stats.workers_used
+                    );
+                    assert!(
+                        stats.dispatches >= stats.workers_used,
+                        "dispatches ({}) must be >= workers_used ({})",
+                        stats.dispatches,
+                        stats.workers_used
+                    );
+                }
+
+                let store = RetimedAudioStore::DiskSpool(vec![spool]);
+                assert_eq!(store.residency_label(), "disk-spooled");
+                assert_eq!(store.resident_bytes(), 0);
+                assert_eq!(store.max_frames(), in_mem.frames());
+
+                let mut streamed = Vec::with_capacity(in_mem.samples.len());
+                store
+                    .stream_track(0, 1024, |chunk| {
+                        streamed.extend_from_slice(chunk);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(
+                    streamed, in_mem.samples,
+                    "disk-spooled Resample samples must be bit-identical to in-memory CPU Resample ({channels}ch, offset {offset_ms}ms)"
+                );
+
+                // Round-trip both outputs through real WAV serialization and verify byte equality.
+                let spooled_wav = dir.join(format!("spooled-{channels}ch-{offset_ms}.wav"));
+                let mem_wav = dir.join(format!("inmem-{channels}ch-{offset_ms}.wav"));
+                let spooled_track = Soundtrack {
+                    sample_rate: sr,
+                    channels: ch,
+                    samples: streamed,
+                    source_pcm_bits: input.source_pcm_bits,
+                    language: input.language,
+                    name: input.name.clone(),
+                };
+                crate::audio_io::write_media(
+                    &spooled_wav,
+                    &crate::audio_io::MediaProgram::audio_only(vec![spooled_track]),
+                    Some("wav"),
+                    0,
+                )
+                .unwrap();
+                crate::audio_io::write_media(
+                    &mem_wav,
+                    &crate::audio_io::MediaProgram::audio_only(vec![in_mem]),
+                    Some("wav"),
+                    0,
+                )
+                .unwrap();
+                assert_eq!(
+                    std::fs::read(&spooled_wav).unwrap(),
+                    std::fs::read(&mem_wav).unwrap(),
+                    "disk-spooled and in-memory WAV output bytes must be identical ({channels}ch, offset {offset_ms}ms)"
+                );
+
+                drop(store);
+                assert!(
+                    !spool_path.exists(),
+                    "dropping disk-spooled track must unlink temporary spool file"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1312,6 +1312,8 @@ fn validate_strict_operation_fields(
                     .to_ascii_lowercase(),
             };
             let allowed: &[&str] = match action.as_str() {
+                // The scan module reads the digest flag and the interface
+                // refresh sends it, so the engine list carries it too.
                 "scan" => &["action", "root", "directory", "digest"],
                 "report" | "recover" | "status" => &["action", "directory"],
                 "save" => &["action", "source", "destination", "file_name", "directory"],
@@ -2075,6 +2077,18 @@ fn persist_memory_budget_changes(
     Ok(())
 }
 
+fn budget_module_name<'a>(input: &'a Value, action: &str) -> R<&'a str> {
+    input
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            let label = if action == "unload" { "release" } else { action };
+            format!("The {label} names no module")
+        })
+}
+
 /// The memory budget operation: report the budget in force, configure the
 /// mode, the ceiling and the reservation, or drive the residency the running
 /// program keeps.
@@ -2148,12 +2162,7 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
             }))
         }
         "load" => {
-            let name = input
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or("The load names no module")?;
+            let name = budget_module_name(input, action)?;
             let system_bytes = match input.get("system_bytes") {
                 None | Some(Value::Null) => 0,
                 Some(value) => value
@@ -2190,12 +2199,7 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
             }
         }
         "unload" => {
-            let name = input
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or("The release names no module")?;
+            let name = budget_module_name(input, action)?;
             let released = crate::memory_budget::unload_shared(name);
             Ok(json!({
                 "name": name,
@@ -2204,12 +2208,7 @@ fn memory_budget_operation(input: &Value) -> R<Value> {
             }))
         }
         "touch" => {
-            let name = input
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .ok_or("The touch names no module")?;
+            let name = budget_module_name(input, action)?;
             let resident = crate::memory_budget::touch_shared(name);
             Ok(json!({
                 "name": name,
@@ -3799,6 +3798,62 @@ mod tests {
         result.expect_err("the command fails")
     }
 
+    /// Every field the operations widget declaration publishes is accepted by
+    /// the request table, so a GUI or MCP client can never declare a field the
+    /// engine then rejects. Declared `*_file` fields travel under their wire
+    /// name, and an operation that declares actions or roles must accept the
+    /// `action` or `role` key.
+    #[test]
+    fn the_operations_widget_declaration_and_the_request_table_agree() {
+        let document: Value = serde_json::from_str(include_str!(
+            "../design/widgets/widget.disc-library.operations.dzv3"
+        ))
+        .expect("the operations widget declaration parses");
+        let controls = document["controls"].as_object().expect("the controls object");
+        for &(operation, description, defaults) in crate::settings_registry::OPERATIONS {
+            let entry = crate::operation_contract::tool(operation, description, defaults);
+            let fields = entry["inputSchema"]["properties"].as_object().unwrap();
+            let control = controls
+                .get(operation)
+                .unwrap_or_else(|| panic!("{operation} carries a .dzv3 control"));
+            let specs = control["fields"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{operation} declares fields"));
+            assert!(!specs.is_empty(), "{operation} declares fields");
+            for spec in specs.iter().filter_map(Value::as_str) {
+                let key = spec.split(':').next().unwrap_or(spec);
+                if operation == "photo_slideshow" && key == "controls" {
+                    // This selects the panel layout. It is never sent to the movie engine.
+                    assert_eq!(spec, "controls:choice:auto|professional");
+                    assert!(!fields.contains_key(key));
+                    continue;
+                }
+                let wire = match key {
+                    "text_file" => "text",
+                    "template_file" => "template",
+                    "bindings_file" => "bindings",
+                    other => other,
+                };
+                assert!(
+                    fields.contains_key(wire),
+                    "{operation} declares {key} but the request table rejects it"
+                );
+            }
+            if control.get("actions").is_some_and(Value::is_array) {
+                assert!(
+                    fields.contains_key("action"),
+                    "{operation} declares actions but the request table has no action key"
+                );
+            }
+            if control.get("roles").is_some_and(Value::is_array) {
+                assert!(
+                    fields.contains_key("role"),
+                    "{operation} declares roles but the request table has no role key"
+                );
+            }
+        }
+    }
+
     /// The SHA-256 of bytes as lowercase hex, computed here independently of
     /// the delivery engine.
     fn sha256_hex(bytes: &[u8]) -> String {
@@ -5003,9 +5058,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     ) {
         return Err("Expected a JSON object".into());
     }
-    if name == "dvd_remote" {
-        reject_duplicate_json_keys(body)?;
-    }
+    reject_duplicate_json_keys(body)?;
     let mut values: serde_json::Map<String, Value> =
         serde_json::from_str(body).map_err(|e| e.to_string())?;
     match values.remove("action") {
@@ -5429,6 +5482,9 @@ fn operation_defaults_inner(
         crate::capture_studio_widgets::validate_persisted_document(&Value::Object(
             values.clone(),
         ))?;
+        if strict_write && values.get("commands").and_then(Value::as_array).is_some_and(|c| !c.is_empty()) {
+            return Err("Provide commands with the operation, not as a saved default".into());
+        }
     }
     if name == "drive_health" {
         validate_drive_health_input(&Value::Object(values.clone()))?;
@@ -5523,6 +5579,12 @@ fn operation_defaults_inner(
     }
     if name == "disc_mastering" {
         crate::disc_mastering::validate_disc_mastering_defaults(&values)?;
+    }
+    if !matches!(name, "restore_presets" | "scene_collections" | "disc_mastering"
+        | "audio_track_splitter" | "output_projector" | "layout_scaling" | "vhs_calibration"
+        | "vhs_restore" | "legacy_intake" | "workload_scheduler" | "accel_kernels")
+    {
+        crate::operation_contract::check(name, &Value::Object(values.clone()), true)?;
     }
     Ok(values)
 }
@@ -5692,32 +5754,67 @@ pub fn gui_disc_mastering(
     crate::disc_mastering::operation_with_progress(&x, on_progress)
 }
 
+fn request_value(name: &str, input: &str) -> R<Value> {
+    reject_duplicate_json_keys(input)?;
+    let request = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    crate::net::normalize_operation(name, &request)
+}
+
 pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
+    operation_fields(name, &request_value(name, input)?, gui)
+}
+
+/// Keep field paths and existing engine diagnostics together on every route.
+/// The rejected operation must never run to produce its refusal.
+pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> String {
+    let Some(fields) = request.as_object() else { return error };
+    let detail = match name {
+        "memory_budget" => match request["action"].as_str() {
+            Some(action @ ("load" | "touch" | "unload")) => {
+                budget_module_name(request, action).map(|_| ())
+            }
+            _ => Ok(()),
+        },
+        "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
+        "audio_loudness" | "audio_mastering" | "audio_route" =>
+            crate::sound::validate_saved_audio_operation_defaults(name, fields),
+        "restore_presets" => validate_strict_operation_fields(name, fields)
+            .and_then(|_| crate::restore_presets::validate_options(request)),
+        "captions" | "streaming_outputs" | "recording_pause" =>
+            validate_strict_operation_fields(name, fields),
+        "time_remap" => {
+            let mut normalized = fields.clone();
+            if let Some(source) = normalized.remove("source_path") {
+                if normalized.get("source").is_some_and(|other| other != &source) {
+                    Err("Conflicting source and source_path".into())
+                } else {
+                    normalized.insert("source".into(), source);
+                    crate::sound::validate_remap_options(&normalized)
+                }
+            } else {
+                crate::sound::validate_remap_options(&normalized)
+            }
+        }
+        _ => Ok(()),
+    };
+    match detail {
+        Err(reason) if reason != error => format!("{error}: {reason}"),
+        _ => error,
+    }
+}
+
+pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Value> {
     use crate::*;
     use settings_registry::{Origin, OPERATIONS};
     let settings = runtime_settings()?;
-    let built_in = OPERATIONS
-        .iter()
-        .find(|op| op.0 == name)
-        .ok_or("Unknown operation")?;
-    let object = |text: &str| {
-        serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())
-    };
-    if matches!(
-        name,
-        "audio_loudness" | "audio_mastering" | "audio_route" | "time_remap" | "dvd_remote" | "photo_slideshow"
-    ) {
-        reject_duplicate_json_keys(input)?;
-    }
-    let mut fields = object(built_in.2)?;
-    let mut explicit = object(input)?;
-    if name == "time_remap" {
-        if let Some(path) = explicit.remove("source_path") {
-            if explicit.get("source").is_some_and(|source| *source != path) {
-                return Err("Conflicting source and source_path".into());
-            }
-            explicit.insert("source".into(), path);
-        }
+    let built_in = OPERATIONS.iter().find(|op| op.0 == name).ok_or("Unknown operation")?;
+    let mut fields = serde_json::from_str::<serde_json::Map<String, Value>>(built_in.2)
+        .map_err(|e| e.to_string())?;
+    let mut explicit = request.as_object().ok_or("Expected an argument object")?.clone();
+    // Report unknown keys even when an action-specific validator would
+    // otherwise stop at a missing discriminator.
+    if matches!(name, "library_catalog" | "streaming_outputs") && !explicit.contains_key("action") {
+        crate::operation_contract::check(name, request, false)?;
     }
     if matches!(
         name,
@@ -5748,6 +5845,19 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         crate::scaling_widgets::validate_explicit_layout_request(&Value::Object(
             explicit.clone(),
         ))?;
+    }
+    crate::operation_contract::check(name, request, false)
+        .map_err(|error| operation_error(name, request, error))?;
+    if matches!(name, "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
+        | "studio_audio_mixer" | "mixer_widgets" | "audio_restoration" | "time_remap"
+        | "multicam_sync" | "scene_transitions")
+    {
+        if let Some(source) = explicit.remove("source_path") {
+            if explicit.get("source").is_some_and(|other| other != &source) {
+                return Err("Conflicting source and source_path".into());
+            }
+            explicit.insert("source".into(), source);
+        }
     }
     let color_scopes_allowed = if name == "color_scopes" {
         let action = explicit
@@ -5806,7 +5916,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "disc_mastering" | "photo_slideshow" | "time_remap") {
+    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "disc_mastering" | "photo_slideshow" | "time_remap" | "interchange_atoms") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -6101,6 +6211,28 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             fields.remove("speed_points");
         }
     }
+    if name == "interchange_atoms" {
+        if explicit.contains_key("pixel_aspect_ratio") {
+            for key in crate::net::INTERCHANGE_FLAT_PIXEL_ASPECT_FIELDS {
+                fields.remove(*key);
+            }
+        } else if crate::net::INTERCHANGE_FLAT_PIXEL_ASPECT_FIELDS
+            .iter()
+            .any(|key| explicit.contains_key(*key))
+        {
+            fields.remove("pixel_aspect_ratio");
+        }
+        if explicit.contains_key("timecode") {
+            for key in crate::net::INTERCHANGE_FLAT_TIMECODE_FIELDS {
+                fields.remove(*key);
+            }
+        } else if crate::net::INTERCHANGE_FLAT_TIMECODE_FIELDS
+            .iter()
+            .any(|key| explicit.contains_key(*key))
+        {
+            fields.remove("timecode");
+        }
+    }
     if name == "capture_studio_widgets" {
         merge_widget_state_layer(&mut fields, explicit);
     } else {
@@ -6304,7 +6436,7 @@ pub(crate) fn gui_layout_target() -> R<crate::layout_scaling::GuiLayoutTarget> {
 /// window report identical geometry, scale, and physical metrics.
 fn live_layout_context(
     request: &Value,
-    raw_input: &str,
+    raw_input: &Value,
 ) -> R<(Value, Vec<crate::scaling_widgets::LiveMonitor>)> {
     use crate::scaling_widgets::LiveMonitor;
     use crate::layout_scaling::{
@@ -6313,8 +6445,7 @@ fn live_layout_context(
     };
     use crate::settings_registry::Origin;
 
-    let explicit_map =
-        serde_json::from_str::<serde_json::Map<String, Value>>(raw_input).unwrap_or_default();
+    let explicit_map = raw_input.as_object().ok_or("Expected layout fields")?;
 
     if request.get("displays").is_some() {
         // An explicit `displays` request describes monitors, not the single
@@ -6419,9 +6550,24 @@ pub(crate) fn gui_dvd_remote_with_frame(
     Ok((report, frame))
 }
 
-fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::photo_slideshow::Progress>) -> R<Value> {
+fn execute_operation(
+    name: &str,
+    input: &str,
+    gui: bool,
+    movie: Option<&crate::photo_slideshow::Progress>,
+) -> R<Value> {
+    let request = request_value(name, input)?;
+    let x = operation_fields(name, &request, gui)?;
+    run_operation(name, x, &request, movie)
+}
+
+pub(crate) fn run_operation(
+    name: &str,
+    x: Value,
+    input: &Value,
+    movie: Option<&crate::photo_slideshow::Progress>,
+) -> R<Value> {
     use crate::*;
-    let x = operation_input(name, input, gui)?;
     sync_memory_budget_settings()?;
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
