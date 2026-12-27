@@ -298,7 +298,7 @@ pub fn measure_soundtrack(
     let weights = measurement_weights(channels)?;
     let indices: Vec<usize> = (0..channels).collect();
     let phases = interpolation_phases();
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     let (traces, _) = parallel_map(&topology, "audio-loudness-measure", &indices, |&index| {
         measure_channel(samples, channels, index, sample_rate, &phases)
     });
@@ -552,7 +552,7 @@ pub fn limit_to_ceiling(
     let guard_ceiling = ceiling * LIMITER_GUARD;
     let indices: Vec<usize> = (0..channels).collect();
     let phases = interpolation_phases();
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
 
     // Deinterleave and measure 8x oversampled peak envelopes in parallel per channel.
     let (ch_and_peaks, _) = parallel_map(
@@ -797,7 +797,7 @@ pub fn compress(
     }
 
     let indices: Vec<usize> = (0..channels).collect();
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     let (compressed, _) = parallel_map(
         &topology,
         "audio-dialogue-compress",

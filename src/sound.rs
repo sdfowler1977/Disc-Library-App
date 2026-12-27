@@ -999,6 +999,28 @@ fn live_voice_chain_operation(x: &Value) -> Result<Value, String> {
     )
 }
 
+// The encoder consumes Soundtrack's f32 PCM. Reuse the processing buffer for
+// metering those exact samples so sub-sample differences in f64 calculations
+// cannot change the report for identical PCM.
+fn loudness_output_samples(worked: &mut [f64]) -> Vec<f32> {
+    worked.iter_mut().map(|value| {
+        let sample = *value as f32;
+        *value = f64::from(sample);
+        sample
+    }).collect()
+}
+
+#[test]
+fn loudness_meter_uses_the_samples_sent_to_the_encoder() {
+    let mut work = [0.1, 0.1 + f64::EPSILON, -0.25, 0.0];
+    let pcm = loudness_output_samples(&mut work);
+    assert_eq!(pcm, [0.1_f32, 0.1_f32, -0.25, 0.0]);
+    assert_eq!(work[0], work[1]);
+    for (measured, sample) in work.into_iter().zip(pcm) {
+        assert_eq!(measured, f64::from(sample));
+    }
+}
+
 /// EBU R128 loudness measurement and normalisation across all audio tracks of
 /// one audio or media file, preserving video streams when writing a video
 /// container and ordering English first and default.
@@ -1034,7 +1056,7 @@ fn audio_loudness_operation(x: &Value) -> Result<Value, String> {
         }
     }
 
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let (results, _receipt) = parallel_map(
         &topology,
         "audio_loudness",
@@ -1088,7 +1110,7 @@ fn audio_loudness_operation(x: &Value) -> Result<Value, String> {
                     gain_db,
                 )
             };
-            let worked = if limit {
+            let mut worked = if limit {
                 let limiter = crate::planner::LimiterSettings {
                     attack_ms,
                     release_ms,
@@ -1105,6 +1127,7 @@ fn audio_loudness_operation(x: &Value) -> Result<Value, String> {
             } else {
                 worked
             };
+            let pcm = loudness_output_samples(&mut worked);
             let after =
                 crate::planner::measure_soundtrack(&worked, input.channels, input.sample_rate)
                     .map_err(|e| e.to_string())?;
@@ -1114,11 +1137,7 @@ fn audio_loudness_operation(x: &Value) -> Result<Value, String> {
                     after.true_peak
                 ));
             }
-            let mut out = Soundtrack::new(
-                input.sample_rate,
-                input.channels,
-                worked.iter().map(|&value| value as f32).collect(),
-            );
+            let mut out = Soundtrack::new(input.sample_rate, input.channels, pcm);
             out.language = input.language;
             out.name = input.name.clone();
             let lang_str = std::str::from_utf8(&out.language).unwrap_or("und");
@@ -1269,7 +1288,7 @@ fn audio_mastering_operation(x: &Value) -> Result<Value, String> {
         low_frequency: routing,
     };
 
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let (results, _receipt) = parallel_map(
         &topology,
         "audio_mastering",
@@ -1610,7 +1629,7 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
     // additional track index through the same bus configuration in parallel.
     if extra_layers > 0 {
         let layer_indices: Vec<usize> = (0..extra_layers).collect();
-        let topology = active_topology(false);
+        let topology = active_topology(crate::overrides::accelerators_enabled());
         let (layer_results, _receipt) = parallel_map(
             &topology,
             "audio_route_tracks",
