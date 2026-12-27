@@ -10,7 +10,7 @@
     },
     {
       "expected": [
-        "Choosing Basic Mode keeps the simple disc path.",
+        "Choosing Standard Mode keeps the simple disc path.",
         "Choosing Professional Mode opens the workspace.",
         "Exactly one mode stands at a time."
       ],
@@ -19,7 +19,7 @@
     },
     {
       "expected": [
-        "A saved basic value selects Basic Mode.",
+        "A saved standard or legacy basic value selects Standard Mode.",
         "A saved value written before the rename is shown as Professional Mode.",
         "The migrated choice is saved under the new value."
       ],
@@ -141,12 +141,12 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:ecdddde03eec4ad234511ecf0c3f83b5901060192da2c1845a580787a0ca0bbe",
+  "content_digest": "sha256:3b393e739e38527a7d0fa4bbb5c5911777e90fd5103df89ac9bf96c50dc76d94",
   "data_contracts": [
     "product.mode"
   ],
   "declaration_kind": "widget",
-  "description": "The selector that chooses between the two product modes. Basic Mode keeps the product to the simple disc and DVD path with hands-free automatic capture. Professional Mode opens the streaming and studio capture workspace; the disc tools are optional and tuckable; upscaling, restoration and media processing are available in both modes.",
+  "description": "The selector that chooses between the two product modes. Standard Mode keeps the product to the simple disc and DVD path with hands-free automatic capture. Professional Mode opens the streaming and studio capture workspace; the disc tools are optional and tuckable; upscaling, restoration and media processing are available in both modes.",
   "evidence_contract": {
     "closure_effect": "NONE",
     "content_bound_receipts": true,
@@ -259,7 +259,7 @@
             "children": [
               {
                 "children": [],
-                "id": "widget.disc-library.mode-selector.content.modes.basic",
+                "id": "widget.disc-library.mode-selector.content.modes.standard",
                 "layout": {
                   "container_queries": "required",
                   "minimum_height_dip": 34,
@@ -271,19 +271,19 @@
                   "translation_expansion_percent": 100
                 },
                 "properties": {
-                  "label": "Basic Mode",
-                  "mode": "basic",
-                  "off_state": "Basic Mode off",
-                  "on_state": "Basic Mode on",
+                  "label": "Standard Mode",
+                  "mode": "standard",
+                  "off_state": "Standard Mode off",
+                  "on_state": "Standard Mode on",
                   "summary": "Simple disc and DVD capture with hands-free automatic capture.",
-                  "title": "Basic Mode"
+                  "title": "Standard Mode"
                 },
                 "semantics": {
                   "chart_or_scene_alternative": "not_applicable",
                   "description": "Simple disc and DVD capture with hands-free automatic capture.",
                   "focusable": true,
                   "keyboard_operation": "complete",
-                  "name": "Basic Mode",
+                  "name": "Standard Mode",
                   "non_drag_alternative": "required",
                   "protected": false,
                   "role": "button",
@@ -350,7 +350,7 @@
               "gap_dip": 8,
               "label": "Product modes",
               "modes": [
-                "basic",
+                "standard",
                 "professional"
               ],
               "title": "Product modes",
@@ -449,7 +449,7 @@
       },
       {
         "children": [],
-        "id": "widget.disc-library.mode-selector.actions.basic",
+        "id": "widget.disc-library.mode-selector.actions.standard",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 34,
@@ -462,17 +462,17 @@
         },
         "properties": {
           "anchor": "fill",
-          "command": "capmode:basic",
+          "command": "capmode:standard",
           "icon": "controls",
-          "label": "Basic Mode",
+          "label": "Standard Mode",
           "parameters": []
         },
         "semantics": {
           "chart_or_scene_alternative": "not_applicable",
-          "description": "Choose Basic Mode and keep the simple disc path.",
+          "description": "Choose Standard Mode and keep the simple disc path.",
           "focusable": true,
           "keyboard_operation": "complete",
-          "name": "Basic Mode",
+          "name": "Standard Mode",
           "non_drag_alternative": "required",
           "protected": false,
           "role": "button",
@@ -538,7 +538,7 @@
     },
     "semantics": {
       "chart_or_scene_alternative": "not_applicable",
-      "description": "The mode selector between Basic Mode and Professional Mode.",
+      "description": "The mode selector between Standard Mode and Professional Mode.",
       "focusable": false,
       "keyboard_operation": "not_applicable",
       "name": "Operating Mode",

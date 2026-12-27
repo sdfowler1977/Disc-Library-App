@@ -175,15 +175,26 @@ pub fn cli(a: &[String]) -> R<String> {
         return Ok(result.to_string());
     }
     match arg(1)?{
+    "--scene-transition" | "--studio-transition" | "--studio-transition-frame" | "--studio-transition-override" => {
+        let method = match arg(1)? {
+            "--studio-transition-frame" => "studio_transition_frame",
+            "--studio-transition-override" => "studio_transition_override",
+            _ => "studio_transition",
+        };
+        let request = serde_json::from_str(arg(2)?).map_err(|e| format!("Transition JSON: {e}"))?;
+        crate::bridge::State::default().transition_command(method, &request).map(|v| v.to_string())
+    },
     "--studio" => {
         let method = arg(3)?;
         if !matches!(method, "studio_status" | "studio_events" | "scene_new" | "scene_switch"
+            | "studio_transition" | "studio_transition_override" | "studio_transition_frame"
             | "source_switch" | "audio_gain" | "audio_mute" | "capture_start" | "capture_stop"
             | "capture_pause" | "capture_resume"
             | "replay_save" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"
             | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan"
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
+            | "preview_viewport"
             | "vhs_calibration" | "vhs_restore" | "guided_start"
             | "legacy_intake" | "restore_presets" | "color_scopes" | "timecode_slate"
             | "streaming_outputs" | "disc_mastering" | "broadcast_capture") {
@@ -531,14 +542,14 @@ pub fn cli(a: &[String]) -> R<String> {
      let out = raw_out;
      let video = crate::screen_capture::settings::video_settings(
          &settings,
-         crate::screen_capture::engine::EngineMode::Basic,
+         crate::screen_capture::engine::EngineMode::Standard,
          0,
          0,
          disc_os_ffi::encode_settings::EncodePixelFormat::Nv12,
      );
      let audio = crate::screen_capture::settings::audio_tracks(
          &settings,
-         crate::screen_capture::engine::EngineMode::Basic,
+         crate::screen_capture::engine::EngineMode::Standard,
      );
      let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
      let handle = crate::capture::start_capture_with_container(
@@ -762,6 +773,19 @@ pub fn cli(a: &[String]) -> R<String> {
  "--bdmv-scan"=>crate::engine_cli::bdmv_scan(&a[2..]),
  _=>Err("Use --drives, --probe FILE, --scan ROOT, --import SOURCE MOVIES [source|1080|2160] [--name TITLE] [--title N] [--cpu] [--detail] [--exchange DIR], or --export FILE. DVD: --guided-dvd SOURCE MOVIES (alias --queen-dvd). Navigation: --dvd-nav ROOT, --dvd-nav --subpicture PACKET PALETTE OUTPUT, or --dvd-nav '{\"action\":\"play\",\"source\":\"ROOT\",\"output\":\"MOVIE.mp4\",\"title\":1,\"chapter\":0,\"angle\":1,\"audio\":0,\"subtitle\":0}' [chapter, angle, audio, subtitle optional]. Render output: video MP4/MKV/MOV or audio WAV/FLAC/ALAC/M4A/MP3/MP2/AAC/AC-3/AIFF/OGG/Opus. Watch: --render-queue watch_start JSON; enter stop to end the watch console. Studio: --settings-describe, --settings-get KEY, --settings-set KEY=VALUE, --playbook-list, --playbook-run NAME [--var K=V], --hotkey-profile FILE [--save OUT] [--macro-run NAME], --macro-run NAME [--hotkey-profile FILE], --organize DIR [--extensions LIST] [--catalog FILE] [--apply], --catalog-scan DIR [--extensions LIST] [--catalog FILE]. Use -- followed by the operation key with hyphens and a JSON object. Library scan: --library-scan ROOT [--guided] (alias --queen). Upscale: --upscale INPUT OUTPUT WxH OWxOH [--backend COMMAND] [--denoise|--no-denoise] [--sharpen|--no-sharpen] [--grain-mode off|remove|preserve|synthesize]. Pipeline: --pipeline SOURCE OUTPUT [PROFILE] [--soundtrack source|FILE] [--backend COMMAND] [--weights FILE] [--cpu] [--denoise] [--sharpen] [--loudness LUFS] [--standard|--performance|--yolo] [--high|--maximum]. Capture proof: --capture-e2e-proof SOURCE OUTDIR [--capture-e2e-max-frames N] [--capture-e2e-upscale HEIGHT]. Engine commands: --drive-health FILE, --verify-delivery SOURCE DESTINATION [FILE-NAME], --deliver-network SOURCE DESTINATION [FILE-NAME], --verify-network-target DIRECTORY, --memory-budget-status, --disc-fingerprint ROOT [VOLUME-LABEL], --preset-list [ID], --presets [ID [W H [TARGET]] | --auto W H [TARGET]] [--ask], --vhs-calibrate INPUT OUTPUT [options], --vhs-restore INPUT OUTPUT [options], --legacy-intake PATH [...], --hevc-av1-inspect FILE, --audio-master-check FILE, --batch-queue-status [CHECKPOINT], --scene-qc-summary SOURCE, --bdmv-scan ROOT. Content identity: --content-match SOURCE [SOURCE ...] [--library FILE] [--sound FILE]. Picture engines: --detail-reconstruct SOURCE [SOURCE ...], --grain-analyse SOURCE, --denoise-grain INPUT OUTPUT WxH off|remove|preserve|synthesize (raw RGBA), --hdr-dynamic-meta SOURCE, --hdr-gainmap SOURCE OUTPUT, --overlay-detect SOURCE, --quality-guard SOURCE DELIVERED, --recipe-history FILE | --recipe-history --warm-start SOURCE FILE. Accelerator: --accel-probe, --accel-bench INPUT --out DIR [--scale N]. Shared settings: --accelerator auto|npu|gpu|cpu|dsp, --accel-tile N, --accel-halo N, --accel-budget-ms MS, --memory-budget-mode standard|performance|yolo, --yolo. Monitor capture: --list-displays [--json] [--layout FILE], --list-windows [--json] [--layout FILE], --capture-display IDS|all|primary|window:ID [--region X,Y,W,H] [--ai-region] [--layout FILE] --out FILE, --detect-region SOURCE [--ai-region] [--layout FILE], --capture-settings, --capture-source SPEC, --capture-region X,Y,W,H, --capture-region-mode manual|ai, --capture-dpi-framing on|off. Capture runtime overrides (any command): --capture-bitrate K, --capture-fps N, --capture-rate-control cbr|vbr|cqp|lossless, --capture-codec h264|hevc|av1, --capture-keyframes N, --capture-bframes N, --capture-lookahead N, --capture-timing cfr|vfr, --capture-container hybrid_mp4|mp4|mkv|mov|ts|flv|fmp4, --capture-audio-tracks LIST, --capture-audio-hz N, --capture-audio-channels N, --capture-audio-bitrate K".into())
  }
+}
+
+/// Exercise the authoring checks without making any unrelated command,
+/// listener or window depend on copies of widget documents on disk.
+#[test]
+fn shipped_widget_declarations() {
+    crate::capture_studio_widgets::validate_shipped_declarations().unwrap();
+    crate::studio_shell::validate_shipped_studio_shell().unwrap();
+    crate::hdr_replay_widgets::validate_shipped_declarations().unwrap();
+    crate::codec_widgets::validate_shipped_codec_declarations().unwrap();
+    crate::monitor_picker::validate_shipped_declaration().unwrap();
+    crate::restore_widgets::validate_shipped_restore_declarations().unwrap();
+    crate::scaling_widgets::validate_shipped_scaling_declarations().unwrap();
 }
 
 #[cfg(test)]

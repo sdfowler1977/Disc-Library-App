@@ -2048,7 +2048,7 @@ pub(crate) fn show_pixels(w: H, buf: &[u32], cw: i32, ch: i32) {
     }
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub(crate) fn test_key(hwnd: H, wp: usize) {
     state(|s| {
         s.pending.push_back(Msg {
@@ -2060,7 +2060,7 @@ pub(crate) fn test_key(hwnd: H, wp: usize) {
     })
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub(crate) fn test_key_chord(
     hwnd: H,
     wp: usize,
@@ -2084,12 +2084,12 @@ pub(crate) fn test_key_chord(
     })
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub(crate) fn test_set_window_focused(focused: bool) {
     state(|s| s.focused = focused)
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub(crate) fn test_global_hotkey(
     hwnd: H,
     wp: usize,
