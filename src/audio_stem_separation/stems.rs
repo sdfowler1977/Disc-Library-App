@@ -141,7 +141,10 @@ pub struct Separation {
 ///
 /// `strength` of one leaves the measurement alone; larger values drive it
 /// toward the nearer end, which is what makes a soft mask behave like a hard
-/// one without ever crossing it.
+/// one without ever crossing it. Evaluated in log-odds form
+/// `1 / (1 + exp(strength * ln((1 - x) / x)))` so arbitrarily large finite
+/// `strength` smoothly approaches a hard decision boundary at `0.5` without
+/// `0 / 0` underflow.
 pub fn sharpen(value: f64, strength: f64) -> f64 {
     let x = value.clamp(0.0, 1.0);
     if x <= 0.0 {
@@ -153,9 +156,18 @@ pub fn sharpen(value: f64, strength: f64) -> f64 {
     if strength <= 0.0 {
         return x;
     }
-    let low = x.powf(strength);
-    let high = (1.0 - x).powf(strength);
-    low / (low + high)
+    if (x - 0.5).abs() == 0.0 {
+        return 0.5;
+    }
+    let logit = ((1.0 - x) / x).ln();
+    let z = strength * logit;
+    if z > 709.0 {
+        0.0
+    } else if z < -709.0 {
+        1.0
+    } else {
+        1.0 / (1.0 + z.exp())
+    }
 }
 
 /// The raised-cosine weight one frequency carries inside the voice band.
@@ -253,14 +265,10 @@ impl Separation {
 
         let mut spectra = Vec::with_capacity(channels);
         for channel in 0..channels {
-            let mut slice = Vec::with_capacity(frames_per_channel);
-            let mut cursor = channel;
-            while cursor < interleaved.len() {
-                slice.push(interleaved[cursor]);
-                cursor += channels;
-            }
-            spectra.push(Spectrogram::analyse(
-                &slice,
+            spectra.push(Spectrogram::analyse_channel(
+                interleaved,
+                channel,
+                channels,
                 &policy.plan(),
                 workers,
             ));
@@ -286,12 +294,15 @@ impl Separation {
             }
         }
 
-        let harmonic = median_harmonic(&mid, frames, bins, policy.hpss_time_width, workers);
-        let percussive = median_percussive(&mid, frames, bins, policy.hpss_freq_width, workers);
-        let flatness = local_flatness(&mid, bins, bins);
+        let harmonic_f64 = median_harmonic(&mid, frames, bins, policy.hpss_time_width, workers);
+        let percussive_f64 = median_percussive(&mid, frames, bins, policy.hpss_freq_width, workers);
+        let flatness_f64 = local_flatness(&mid, bins, bins);
+        // Release `mid` before allocating the voice and f32 evidence planes so
+        // the peak working set never holds `mid` alongside the f32 copies.
+        drop(mid);
 
         let bin_hz = sample_rate as f64 / fft_size as f64;
-        let mut voice = vec![0.0f64; frames * bins];
+        let mut voice = vec![0.0f32; frames * bins];
         for frame in 0..frames {
             for b in 0..bins {
                 let row = frame * bins + b;
@@ -300,12 +311,12 @@ impl Separation {
                     policy.voice_band_low_hz,
                     policy.voice_band_high_hz,
                 );
-                let tonality = 1.0 - flatness[row] as f64;
+                let tonality = 1.0 - flatness_f64[row];
                 let centre = if channels > 1 {
                     stereo_centre(&spectra, channels, frame, b)
                 } else {
-                    let h = harmonic[row] as f64;
-                    let p = percussive[row] as f64;
+                    let h = harmonic_f64[row];
+                    let p = percussive_f64[row];
                     sharpen(h / (h + p + MAGNITUDE_FLOOR), policy.mask_strength)
                 };
                 voice[row] = voice_evidence(
@@ -315,9 +326,18 @@ impl Separation {
                     policy.voice_center_weight,
                     policy.voice_tonality_weight,
                     policy.mask_strength,
-                );
+                ) as f32;
             }
         }
+
+        // Convert each f64 evidence plane to f32 and release the f64 source
+        // immediately so peak memory never exceeds 4 f64 planes at once.
+        let harmonic = to_f32(&harmonic_f64);
+        drop(harmonic_f64);
+        let percussive = to_f32(&percussive_f64);
+        drop(percussive_f64);
+        let flatness = to_f32(&flatness_f64);
+        drop(flatness_f64);
 
         Ok(Separation {
             policy: policy.clone(),
@@ -326,10 +346,10 @@ impl Separation {
             frames,
             bins,
             spectra,
-            harmonic: to_f32(&harmonic),
-            percussive: to_f32(&percussive),
-            voice: to_f32(&voice),
-            flatness: to_f32(&flatness),
+            harmonic,
+            percussive,
+            voice,
+            flatness,
         })
     }
 
@@ -375,40 +395,62 @@ impl Separation {
         )
     }
 
-    /// Render one stem of every channel, interleaved.
-    pub fn render(&self, stem: Stem, workers: usize) -> Vec<f32> {
-        let length = self.synthesis_length();
-        let mut channels: Vec<Vec<f64>> = Vec::with_capacity(self.channels);
-        for spectrum in &self.spectra {
-            channels.push(spectrum.resynth(
+    /// Render one stem of every channel, interleaved, trimmed to `limit_frames`
+    /// samples per channel using bounded chunked synthesis so no full-length
+    /// `f64` channel vectors are allocated.
+    pub fn render_trimmed(&self, stem: Stem, limit_frames: usize, workers: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; limit_frames.saturating_mul(self.channels)];
+        let chunk_frames = workers.max(1).saturating_mul(32);
+        for (channel_idx, spectrum) in self.spectra.iter().enumerate() {
+            spectrum.resynth_chunked(
                 |frame, bin| self.gain(stem, frame, bin),
                 workers,
-            ));
-        }
-        let mut out = Vec::with_capacity(length * self.channels);
-        for sample in 0..length {
-            for channel in &channels {
-                out.push(channel[sample] as f32);
-            }
+                chunk_frames,
+                |out_start, local| {
+                    if out_start >= limit_frames {
+                        return;
+                    }
+                    let count = local.len().min(limit_frames - out_start);
+                    for i in 0..count {
+                        out[(out_start + i) * self.channels + channel_idx] = local[i] as f32;
+                    }
+                },
+            );
         }
         out
     }
 
-    /// The measured energy of every stem, in decibels relative to full scale.
+    /// Render one stem of every channel, interleaved.
+    pub fn render(&self, stem: Stem, workers: usize) -> Vec<f32> {
+        self.render_trimmed(stem, self.synthesis_length(), workers)
+    }
+
+    /// The measured peak and RMS levels of every stem, computed directly from
+    /// bounded chunked synthesis without materialising any full-length stem
+    /// buffer in memory.
     pub fn stem_levels(&self, workers: usize) -> Vec<(Stem, f64, f64)> {
+        let total_samples = self.synthesis_length().saturating_mul(self.channels).max(1);
+        let chunk_frames = workers.max(1).saturating_mul(32);
         Stem::ALL
             .iter()
             .map(|stem| {
-                let rendered = self.render(*stem, workers);
-                let peak = rendered
-                    .iter()
-                    .fold(0.0f64, |acc, v| acc.max(f64::from(*v).abs()));
-                let rms = (rendered
-                    .iter()
-                    .map(|v| f64::from(*v) * f64::from(*v))
-                    .sum::<f64>()
-                        / (rendered.len().max(1) as f64))
-                    .sqrt();
+                let mut peak = 0.0f64;
+                let mut sum_sq = 0.0f64;
+                for spectrum in &self.spectra {
+                    spectrum.resynth_chunked(
+                        |frame, bin| self.gain(*stem, frame, bin),
+                        workers,
+                        chunk_frames,
+                        |_out_start, local| {
+                            for &v in local {
+                                let sample = f64::from(v as f32);
+                                peak = peak.max(sample.abs());
+                                sum_sq += sample * sample;
+                            }
+                        },
+                    );
+                }
+                let rms = (sum_sq / (total_samples as f64)).sqrt();
                 (*stem, peak, rms)
             })
             .collect()
@@ -502,6 +544,10 @@ fn to_f32(source: &[f64]) -> Vec<f32> {
 }
 
 /// The harmonic component: the median of every bin's own magnitude over time.
+///
+/// Processes bins in bounded frequency strips across `workers` so scratch
+/// memory stays proportional to one strip rather than duplicating the entire
+/// `(frames, bins)` plane.
 fn median_harmonic(
     magnitudes: &[f64],
     frames: usize,
@@ -511,40 +557,45 @@ fn median_harmonic(
 ) -> Vec<f64> {
     let mut out = vec![0.0f64; frames * bins];
     let workers = workers.clamp(1, bins.max(1));
-    let block = ceil_div(bins, workers).max(1);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        let mut start = 0usize;
-        while start < bins {
-            let end = (start + block).min(bins);
-            // A worker owns its columns of the result and returns them; the
-            // strided write back into the frame-major buffer happens here, so
-            // no two workers ever borrow the same entry.
-            handles.push(scope.spawn(move || {
-                let mut column = Vec::with_capacity(frames);
-                let mut block_out = Vec::with_capacity((end - start) * frames);
-                for b in start..end {
-                    column.clear();
-                    for frame in 0..frames {
-                        column.push(magnitudes[frame * bins + b]);
+    let strip_bins = workers.saturating_mul(16).min(bins).max(1);
+    let mut strip_start = 0usize;
+    while strip_start < bins {
+        let strip_end = (strip_start + strip_bins).min(bins);
+        let strip_len = strip_end - strip_start;
+        let strip_workers = workers.min(strip_len).max(1);
+        let block = ceil_div(strip_len, strip_workers).max(1);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(strip_workers);
+            let mut start = strip_start;
+            while start < strip_end {
+                let end = (start + block).min(strip_end);
+                handles.push(scope.spawn(move || {
+                    let mut column = Vec::with_capacity(frames);
+                    let mut block_out = Vec::with_capacity((end - start) * frames);
+                    for b in start..end {
+                        column.clear();
+                        for frame in 0..frames {
+                            column.push(magnitudes[frame * bins + b]);
+                        }
+                        let median = sliding_median(&column, width);
+                        block_out.extend_from_slice(&median);
                     }
-                    let median = sliding_median(&column, width);
-                    block_out.extend_from_slice(&median);
-                }
-                (start, block_out)
-            }));
-            start = end;
-        }
-        for handle in handles {
-            if let Ok((start, block_out)) = handle.join() {
-                for (offset, value) in block_out.into_iter().enumerate() {
-                    let bin = start + offset / frames;
-                    let frame = offset % frames;
-                    out[frame * bins + bin] = value;
+                    (start, block_out)
+                }));
+                start = end;
+            }
+            for handle in handles {
+                if let Ok((start, block_out)) = handle.join() {
+                    for (offset, value) in block_out.into_iter().enumerate() {
+                        let bin = start + offset / frames;
+                        let frame = offset % frames;
+                        out[frame * bins + bin] = value;
+                    }
                 }
             }
-        }
-    });
+        });
+        strip_start = strip_end;
+    }
     out
 }
 
@@ -636,24 +687,40 @@ pub fn validate_policy(
             "audio_stem_separation: hop_size must be between 1 and the fft_size of {fft_size}, got {hop_size}"
         ));
     }
-    if !kaiser_beta.is_finite() || kaiser_beta < 0.0 || kaiser_beta > 100.0 {
+    // Mathematically required: the Kaiser shape parameter beta >= 0 controls
+    // sidelobe attenuation; negative beta is undefined. No upper cap is
+    // imposed because window evaluation uses the exponentially scaled Bessel
+    // function exp(-x) * I0(x), which stays finite for all finite beta >= 0.
+    if !kaiser_beta.is_finite() || kaiser_beta < 0.0 {
         return Err(format!(
-            "audio_stem_separation: kaiser_beta must be between 0 and 100, got {kaiser_beta}"
+            "audio_stem_separation: kaiser_beta must be a finite value of at least 0, got {kaiser_beta}"
         ));
     }
-    if !mask_strength.is_finite() || mask_strength <= 0.0 || mask_strength > 1000.0 {
+    // Mathematically required: the sharpening exponent must be strictly
+    // positive and finite. No upper cap is imposed because sharpen() evaluates
+    // the mask in log-odds form and converges cleanly to a hard decision
+    // boundary for arbitrarily large finite values.
+    if !mask_strength.is_finite() || mask_strength <= 0.0 {
         return Err(format!(
-            "audio_stem_separation: mask_strength must be above zero and at most 1000, got {mask_strength}"
+            "audio_stem_separation: mask_strength must be a finite value above zero, got {mask_strength}"
         ));
     }
-    if hpss_time_width < 1 || hpss_time_width > 4095 || hpss_time_width % 2 == 0 {
+    // Mathematically required: a centred sliding median needs an odd positive
+    // count so it spans symmetric left and right half-windows around each
+    // frame. No upper cap is imposed; sliding_median clamps the active window
+    // to the signal length.
+    if hpss_time_width < 1 || hpss_time_width % 2 == 0 {
         return Err(format!(
-            "audio_stem_separation: hpss_time_width must be an odd count between 1 and 4095, got {hpss_time_width}"
+            "audio_stem_separation: hpss_time_width must be an odd positive count, got {hpss_time_width}"
         ));
     }
-    if hpss_freq_width < 1 || hpss_freq_width > 4095 || hpss_freq_width % 2 == 0 {
+    // Mathematically required: a centred sliding median needs an odd positive
+    // count so it spans symmetric low and high half-windows around each bin.
+    // No upper cap is imposed; sliding_median clamps the active window to the
+    // available bin count.
+    if hpss_freq_width < 1 || hpss_freq_width % 2 == 0 {
         return Err(format!(
-            "audio_stem_separation: hpss_freq_width must be an odd count between 1 and 4095, got {hpss_freq_width}"
+            "audio_stem_separation: hpss_freq_width must be an odd positive count, got {hpss_freq_width}"
         ));
     }
     if !voice_band_low_hz.is_finite() || voice_band_low_hz < 0.0 {
@@ -750,6 +817,17 @@ mod tests {
         assert!(sharpen(0.7, 4.0) > 0.7);
         assert_eq!(sharpen(0.0, 4.0), 0.0);
         assert_eq!(sharpen(1.0, 4.0), 1.0);
+        // Large finite strengths approach a hard boundary at 0.5 without NaN.
+        for strength in [1_000.0, 5_000.0, 1_000_000.0] {
+            let low = sharpen(0.4, strength);
+            let high = sharpen(0.6, strength);
+            assert!(low.is_finite() && (0.0..1e-100).contains(&low), "strength={strength}: {low}");
+            assert_eq!(sharpen(0.5, strength), 0.5);
+            assert!(
+                high.is_finite() && (1.0 - high).abs() < 1e-100,
+                "strength={strength}: {high}"
+            );
+        }
     }
 
     #[test]
@@ -843,11 +921,17 @@ mod tests {
     #[test]
     fn validate_policy_enforces_every_bound() {
         assert!(validate_policy(512, 128, WindowKind::Hann, 0.0, 1.0, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_ok());
+        // No artificial upper caps on kaiser_beta, mask_strength, or odd HPSS widths.
+        assert!(validate_policy(512, 128, WindowKind::Kaiser, 500.0, 5_000.0, 5_001, 5_001, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_ok());
         assert!(validate_policy(1, 1, WindowKind::Hann, 0.0, 1.0, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
         assert!(validate_policy(512, 0, WindowKind::Hann, 0.0, 1.0, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
         assert!(validate_policy(512, 513, WindowKind::Hann, 0.0, 1.0, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
+        assert!(validate_policy(512, 128, WindowKind::Kaiser, -0.1, 1.0, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
+        assert!(validate_policy(512, 128, WindowKind::Kaiser, f64::INFINITY, 1.0, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
         assert!(validate_policy(512, 128, WindowKind::Hann, 0.0, 0.0, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
+        assert!(validate_policy(512, 128, WindowKind::Hann, 0.0, f64::NAN, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
         assert!(validate_policy(512, 128, WindowKind::Hann, 0.0, 1.0, 4, 5, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
+        assert!(validate_policy(512, 128, WindowKind::Hann, 0.0, 1.0, 5, 4_096, 120.0, 6_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
         assert!(validate_policy(512, 128, WindowKind::Hann, 0.0, 1.0, 5, 5, 6_000.0, 120.0, 1.0, 1.0, 1.0, 8_000).is_err());
         assert!(validate_policy(512, 128, WindowKind::Hann, 0.0, 1.0, 5, 5, 120.0, 9_000.0, 1.0, 1.0, 1.0, 8_000).is_err());
         assert!(validate_policy(512, 128, WindowKind::Hann, 0.0, 1.0, 5, 5, 120.0, 6_000.0, 1.0, 1.0, 1.5, 8_000).is_err());

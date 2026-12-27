@@ -888,9 +888,80 @@ fn flac_stems_carry_track_tags_only_when_write_tags_is_set() {
     let scratch = Scratch::new("flac-tags");
     let root = scratch.path();
     let mix = mix_wav(root);
-    let input = mix.display().to_string();
 
-    // The default write_tags=true stamps every stem with its position.
+    // Build a real tagged FLAC input carrying TITLE, ARTIST, and COMMENT so we
+    // verify default outputs strip non-playback tags while explicit
+    // write_tags=true copies them and adds track positions.
+    let tagged_source_path = root.join("tagged_mix.flac");
+    let pcm_samples: Vec<f32> = mix_samples()
+        .into_iter()
+        .map(|s| f32::from(s) / 32_768.0)
+        .collect();
+    let mut source_track =
+        disc_library::audio_track_splitter::audio_codecs::PcmTrack::new(RATE, 2, pcm_samples);
+    source_track.bit_depth = 16;
+    let source_comments = vec![
+        ("TITLE".to_owned(), "Studio Session".to_owned()),
+        ("ARTIST".to_owned(), "Session Band".to_owned()),
+        ("COMMENT".to_owned(), "Private studio note".to_owned()),
+    ];
+    let tagged_flac_bytes =
+        disc_library::audio_track_splitter::audio_codecs::flac::encode_flac_with_comments(
+            &source_track,
+            &source_comments,
+        )
+        .expect("tagged FLAC fixture encodes");
+    fs::write(&tagged_source_path, tagged_flac_bytes).expect("tagged FLAC fixture writes");
+    let input = tagged_source_path.display().to_string();
+
+    // Default (write_tags=false) writes only metadata needed for playback: no
+    // copied comments and no generated TRACKNUMBER/TRACKTOTAL fields.
+    let default_dir = root.join("default-plain");
+    let plain = stem_call(
+        root,
+        &json!({
+            "action": "separate",
+            "input": input.clone(),
+            "output_dir": default_dir.display().to_string(),
+            "output_format": "flac",
+        }),
+    );
+    assert_eq!(plain["output_format"], json!("flac"));
+    assert_eq!(plain["stems_written"], json!(4));
+    for receipt in plain["stems"].as_array().expect("four receipts") {
+        let path = PathBuf::from(receipt["path"].as_str().expect("the receipt path"));
+        assert!(
+            path.extension().unwrap() == "flac",
+            "the stem is FLAC: {}",
+            path.display()
+        );
+        let comments = flac_comment_block(&path).unwrap_or_default();
+        assert!(
+            comments.is_empty(),
+            "default stem output must omit non-playback tags and comments: {comments:?}"
+        );
+    }
+
+    // Default voice_isolate also strips non-playback tags by default.
+    let live_default_dir = root.join("live-default-plain");
+    let live_plain = stem_call(
+        root,
+        &json!({
+            "action": "voice_isolate",
+            "input": input.clone(),
+            "output_dir": live_default_dir.display().to_string(),
+            "output_format": "flac",
+        }),
+    );
+    let live_path = PathBuf::from(live_plain["path"].as_str().expect("live receipt path"));
+    let live_comments = flac_comment_block(&live_path).unwrap_or_default();
+    assert!(
+        live_comments.is_empty(),
+        "default voice_isolate output must omit non-playback tags: {live_comments:?}"
+    );
+
+    // Opt-in write_tags=true copies parsed tags and stamps every stem with its
+    // position.
     let tagged_dir = root.join("tagged");
     let tagged = stem_call(
         root,
@@ -899,53 +970,47 @@ fn flac_stems_carry_track_tags_only_when_write_tags_is_set() {
             "input": input.clone(),
             "output_dir": tagged_dir.display().to_string(),
             "output_format": "flac",
+            "write_tags": true,
         }),
     );
     assert_eq!(tagged["output_format"], json!("flac"));
     assert_eq!(tagged["stems_written"], json!(4));
-    for (index, receipt) in tagged["stems"].as_array().expect("four receipts").iter().enumerate() {
+    for (index, receipt) in tagged["stems"]
+        .as_array()
+        .expect("four receipts")
+        .iter()
+        .enumerate()
+    {
         let path = PathBuf::from(receipt["path"].as_str().expect("the receipt path"));
-        assert!(
-            path.extension().unwrap() == "flac",
-            "the stem is FLAC: {}",
-            path.display()
-        );
-        let comments = flac_comment_block(&path).expect("write_tags stamps the stem");
+        let comments = flac_comment_block(&path).expect("write_tags=true stamps the stem");
         let expected_number = format!("TRACKNUMBER={}", index + 1);
         assert!(
-            comments.iter().any(|c| c.eq_ignore_ascii_case(&expected_number)),
+            comments
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&expected_number)),
             "stem {} carries its number: {comments:?}",
             index + 1
         );
         assert!(
-            comments.iter().any(|c| c.eq_ignore_ascii_case("TRACKTOTAL=4")),
+            comments
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("TRACKTOTAL=4")),
             "every stem carries the total: {comments:?}"
         );
-    }
-
-    // write_tags=false writes the plain encoder output with no comment block.
-    let plain_dir = root.join("plain");
-    let plain = stem_call(
-        root,
-        &json!({
-            "action": "separate",
-            "input": input.clone(),
-            "output_dir": plain_dir.display().to_string(),
-            "output_format": "flac",
-            "write_tags": false,
-        }),
-    );
-    assert_eq!(plain["stems_written"], json!(4));
-    for receipt in plain["stems"].as_array().expect("four receipts") {
-        let path = PathBuf::from(receipt["path"].as_str().expect("the receipt path"));
-        let comments = flac_comment_block(&path).unwrap_or_default();
         assert!(
             comments
                 .iter()
-                .all(|c| !c.starts_with("TRACKNUMBER") && !c.starts_with("TRACKTOTAL")),
-            "the untagged stem carries no track position: {comments:?}"
+                .any(|c| c.eq_ignore_ascii_case("TITLE=Studio Session")),
+            "opt-in write_tags copies parsed title: {comments:?}"
+        );
+        assert!(
+            comments
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("COMMENT=Private studio note")),
+            "opt-in write_tags copies parsed comment: {comments:?}"
         );
     }
+    let _ = mix;
 }
 
 #[test]
@@ -1158,7 +1223,7 @@ fn status_reports_the_operation_surface() {
     assert_eq!(settings["stem_template"], json!("{source} - {stem}"));
     assert_eq!(settings["stem_peak_normalize"], json!(false));
     assert_eq!(settings["stem_peak_target"], json!(1.0));
-    assert_eq!(settings["write_tags"], json!(true));
+    assert_eq!(settings["write_tags"], json!(false));
     assert_eq!(settings["stream_block_samples"], json!(0));
     assert_eq!(settings["workers"], json!(0));
     let policy = status["policy"].as_object().expect("the policy object");
@@ -1340,12 +1405,26 @@ fn served_mcp_closed_schema_and_both_call_forms() {
     assert_eq!(properties["residual_share"]["minimum"], json!(0.0));
     assert_eq!(properties["residual_share"]["maximum"], json!(1.0));
     assert_eq!(properties["mask_strength"]["exclusiveMinimum"], json!(0.0));
+    assert!(
+        properties["mask_strength"].get("maximum").is_none(),
+        "mask_strength must carry no artificial maximum"
+    );
     assert_eq!(properties["bitrate_kbps"]["maximum"], json!(2304));
     assert_eq!(properties["hpss_time_width"]["minimum"], json!(1));
-    assert_eq!(properties["hpss_time_width"]["maximum"], json!(4095));
+    assert!(
+        properties["hpss_time_width"].get("maximum").is_none(),
+        "hpss_time_width must carry no artificial maximum"
+    );
     assert_eq!(properties["hpss_freq_width"]["minimum"], json!(1));
-    assert_eq!(properties["hpss_freq_width"]["maximum"], json!(4095));
-    assert_eq!(properties["kaiser_beta"]["maximum"], json!(100.0));
+    assert!(
+        properties["hpss_freq_width"].get("maximum").is_none(),
+        "hpss_freq_width must carry no artificial maximum"
+    );
+    assert_eq!(properties["kaiser_beta"]["minimum"], json!(0.0));
+    assert!(
+        properties["kaiser_beta"].get("maximum").is_none(),
+        "kaiser_beta must carry no artificial maximum"
+    );
     assert_eq!(
         properties["input"]["type"],
         json!(["string", "object"]),
@@ -1478,5 +1557,201 @@ fn operations_widget_covers_the_operation_with_a_valid_digest() {
     assert_eq!(
         declared, computed,
         "operations.dzv3 content_digest must match sha256 of canonical sorted-key JSON"
+    );
+}
+
+#[test]
+fn memory_budget_enforces_true_peak_working_set_and_yolo_stays_uncapped() {
+    let scratch = Scratch::new("memory-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+    let mix = mix_wav(root);
+    let input = mix.display().to_string();
+
+    // On the 87-frame, 2049-bin stereo fixture, the true analysis peak working
+    // set exceeds 11 MiB (whereas the old broken lease asked for only 2.83 MiB).
+    // A 5 MiB ceiling must honestly refuse analyze and separate.
+    settings_set(&data, "memory_budget.mode=standard");
+    settings_set(&data, "memory_budget.ceiling_bytes=5242880");
+
+    let analyze_req = json!({"action": "analyze", "input": input.clone(), "workers": 2}).to_string();
+    let refused_analyze = cli_fails(
+        &data,
+        &[
+            "--memory-budget-mode",
+            "standard",
+            "--audio-stem-separation",
+            &analyze_req,
+        ],
+    );
+    assert!(
+        refused_analyze.contains("ceiling"),
+        "5 MiB ceiling must refuse analysis whose true working set exceeds 11 MiB: {refused_analyze}"
+    );
+
+    let separate_dir = root.join("refused-sep");
+    let separate_req = json!({
+        "action": "separate",
+        "input": input.clone(),
+        "output_dir": separate_dir.display().to_string(),
+        "workers": 2,
+    })
+    .to_string();
+    let refused_separate = cli_fails(
+        &data,
+        &[
+            "--memory-budget-mode",
+            "standard",
+            "--audio-stem-separation",
+            &separate_req,
+        ],
+    );
+    assert!(
+        refused_separate.contains("ceiling"),
+        "5 MiB ceiling must refuse separation: {refused_separate}"
+    );
+
+    // YOLO mode lifts all software caps and completes analyze, separate, and
+    // voice_isolate on the same material even with the 5 MiB ceiling saved.
+    let yolo_analyze = cli_ok(
+        &data,
+        &[
+            "--memory-budget-mode",
+            "yolo",
+            "--audio-stem-separation",
+            &analyze_req,
+        ],
+    );
+    assert_eq!(yolo_analyze["resource_budget"]["mode"], json!("yolo"));
+    assert_eq!(yolo_analyze["resource_budget"]["ceiling_bytes"], Value::Null);
+    assert_eq!(
+        yolo_analyze["resource_budget"]["software_caps_lifted"],
+        json!(true)
+    );
+    assert_eq!(yolo_analyze["frames_analysed"], json!(87));
+
+    let yolo_sep_dir = root.join("yolo-sep");
+    let yolo_sep_req = json!({
+        "action": "separate",
+        "input": input.clone(),
+        "output_dir": yolo_sep_dir.display().to_string(),
+        "workers": 2,
+    })
+    .to_string();
+    let yolo_sep = cli_ok(
+        &data,
+        &[
+            "--yolo",
+            "--audio-stem-separation",
+            &yolo_sep_req,
+        ],
+    );
+    assert_eq!(yolo_sep["stems_written"], json!(4));
+    assert_eq!(yolo_sep["resource_budget"]["mode"], json!("yolo"));
+
+    // For a container format (FLAC) decoded while raw container bytes are alive,
+    // a ceiling below raw_flac + decoded_pcm must refuse during load.
+    let flac_path = root.join("mix.flac");
+    let pcm_samples: Vec<f32> = mix_samples()
+        .into_iter()
+        .map(|s| f32::from(s) / 32_768.0)
+        .collect();
+    let mut track =
+        disc_library::audio_track_splitter::audio_codecs::PcmTrack::new(RATE, 2, pcm_samples);
+    track.bit_depth = 16;
+    let flac_bytes = disc_library::audio_track_splitter::audio_codecs::flac::encode_flac(&track)
+        .expect("FLAC encodes");
+    let raw_len = flac_bytes.len() as u64;
+    let pcm_len = (FRAMES as u64) * 2 * 4;
+    fs::write(&flac_path, flac_bytes).expect("FLAC writes");
+    // Set ceiling above raw_len alone (so a raw-only lease would pass) but
+    // strictly below raw_len + pcm_len (true peak during container decode).
+    let tight_decode_ceiling = raw_len + pcm_len / 2;
+    settings_set(
+        &data,
+        &format!("memory_budget.ceiling_bytes={tight_decode_ceiling}"),
+    );
+    let flac_req = json!({
+        "action": "analyze",
+        "input": flac_path.display().to_string(),
+        "workers": 2,
+    })
+    .to_string();
+    let refused_flac = cli_fails(
+        &data,
+        &[
+            "--memory-budget-mode",
+            "standard",
+            "--audio-stem-separation",
+            &flac_req,
+        ],
+    );
+    assert!(
+        refused_flac.contains("ceiling"),
+        "ceiling below raw FLAC ({raw_len}) + decoded PCM ({pcm_len}) must refuse load: {refused_flac}"
+    );
+}
+
+#[test]
+fn uncapped_kaiser_mask_strength_and_hpss_widths_work_end_to_end() {
+    let scratch = Scratch::new("uncapped-params");
+    let root = scratch.path();
+    let data = scratch.data();
+    let mix = mix_wav(root);
+    let input = mix.display().to_string();
+
+    // Dotted settings accept values above the removed 100 / 1000 / 4095 caps.
+    settings_set(&data, "audio_stem_separation.kaiser_beta=250.0");
+    settings_set(&data, "audio_stem_separation.mask_strength=5000.0");
+    settings_set(&data, "audio_stem_separation.hpss_time_width=5001");
+    settings_set(&data, "audio_stem_separation.hpss_freq_width=5001");
+
+    // Running separate with Kaiser beta=250 (with hop_size=256 so the narrow
+    // Kaiser mainlobe overlaps cleanly), mask_strength=5000, and 5001-wide
+    // HPSS medians on real stereo audio produces finite, valid stems that still
+    // sum back to the source.
+    let out_dir = root.join("uncapped-out");
+    let answer = stem_call(
+        &data,
+        &json!({
+            "action": "separate",
+            "input": input.clone(),
+            "output_dir": out_dir.display().to_string(),
+            "fft_size": 4096,
+            "hop_size": 256,
+            "window": "kaiser",
+            "kaiser_beta": 250.0,
+            "mask_strength": 5000.0,
+            "hpss_time_width": 5001,
+            "hpss_freq_width": 5001,
+        }),
+    );
+    assert_eq!(answer["stems_written"], json!(4));
+    assert_eq!(answer["window"], json!("kaiser"));
+    assert_eq!(answer["mask_strength"], json!(5000.0));
+    assert_eq!(answer["hpss_time_width"], json!(5001));
+    assert_eq!(answer["hpss_freq_width"], json!(5001));
+
+    let source = read_wav(&mix);
+    let mut sum = vec![0.0f64; source.samples.len()];
+    for receipt in answer["stems"].as_array().expect("four receipts") {
+        let stem = read_wav(&PathBuf::from(receipt["path"].as_str().unwrap()));
+        assert!(
+            stem.samples.iter().all(|s| s.is_finite()),
+            "every sample must stay finite with large kaiser_beta and mask_strength"
+        );
+        for (slot, value) in sum.iter_mut().zip(stem.samples.iter()) {
+            *slot += value;
+        }
+    }
+    let error = relative_rms_error(&sum, &source.samples, 8192);
+    let correlation = pearson(&sum, &source.samples, 8192);
+    assert!(
+        error < 0.002,
+        "uncapped parameters must preserve stem additivity: relative RMS {error}"
+    );
+    assert!(
+        correlation > 0.999,
+        "uncapped parameters must preserve stem additivity: r {correlation}"
     );
 }

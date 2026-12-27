@@ -6445,23 +6445,19 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     },
                     "kaiser_beta": {
                         "type": "number",
-                        "minimum": 0.0,
-                        "maximum": 100.0
+                        "minimum": 0.0
                     },
                     "mask_strength": {
                         "type": "number",
-                        "exclusiveMinimum": 0.0,
-                        "maximum": 1000.0
+                        "exclusiveMinimum": 0.0
                     },
                     "hpss_time_width": {
                         "type": "integer",
-                        "minimum": 1,
-                        "maximum": 4095
+                        "minimum": 1
                     },
                     "hpss_freq_width": {
                         "type": "integer",
-                        "minimum": 1,
-                        "maximum": 4095
+                        "minimum": 1
                     },
                     "voice_band_low_hz": {
                         "type": "number",

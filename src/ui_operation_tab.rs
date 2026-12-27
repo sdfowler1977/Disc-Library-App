@@ -7145,7 +7145,7 @@ impl App {
                 for (key, fallback) in [
                     ("output_float", false),
                     ("stem_peak_normalize", false),
-                    ("write_tags", true),
+                    ("write_tags", false),
                 ] {
                     let mut effective = configured[key].as_bool().unwrap_or(fallback);
                     let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault

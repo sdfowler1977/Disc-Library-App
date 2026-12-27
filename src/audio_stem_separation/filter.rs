@@ -95,7 +95,46 @@ impl VoiceIsolateFilter {
     /// reads on both sides of it.
     pub fn latency_samples(&self) -> usize {
         let half = self.policy.hpss_time_width / 2;
-        self.policy.fft_size + half * self.policy.hop_size
+        self.policy
+            .fft_size
+            .saturating_add(half.saturating_mul(self.policy.hop_size))
+    }
+
+    /// Estimate the peak resident bytes the live filter holds while processing
+    /// a stream of up to `total_stft_frames` STFT frames.
+    pub fn estimated_peak_bytes(
+        policy: &SeparationPolicy,
+        channels: usize,
+        total_stft_frames: usize,
+    ) -> u64 {
+        let channels = channels.max(1) as u64;
+        let fft = policy.fft_size as u64;
+        let bins = (policy.fft_size / 2 + 1) as u64;
+        let half = (policy.hpss_time_width / 2) as u64;
+        let halo = ceil_div(policy.fft_size, policy.hop_size).max(1) as u64;
+        let max_frames = (total_stft_frames.max(1)) as u64;
+        // Held spectra cover at most `keep + half + 1` frames, bounded by the
+        // actual total frames of the stream.
+        let keep = half.max(halo.saturating_sub(1));
+        let held_frames = keep.saturating_add(half).saturating_add(1).min(max_frames);
+        let span_frames = (policy.hpss_time_width as u64).min(max_frames);
+        // Each held frame stores f64 real + imaginary planes for every channel.
+        let spectra_bytes = channels
+            .saturating_mul(held_frames)
+            .saturating_mul(bins)
+            .saturating_mul(16);
+        // `emit_frame` builds `mid[span][bins]` + harmonic/percussive/flatness/gains.
+        let emit_scratch = span_frames
+            .saturating_mul(bins)
+            .saturating_mul(8)
+            .saturating_add(bins.saturating_mul(6 * 8));
+        // `carry`, `energy`, `window`, FFT buffers, and pending input block.
+        let frame_buffers = channels
+            .saturating_mul(fft.saturating_mul(2 * 8 + 4))
+            .saturating_add(fft.saturating_mul(3 * 8));
+        spectra_bytes
+            .saturating_add(emit_scratch)
+            .saturating_add(frame_buffers)
     }
 
     /// The latency in seconds at the sample rate the filter runs at.
@@ -167,7 +206,7 @@ impl VoiceIsolateFilter {
             if frame >= self.next_frame {
                 break;
             }
-            if !ended && frame + half >= self.next_frame {
+            if !ended && frame.saturating_add(half) >= self.next_frame {
                 break;
             }
             out.extend_from_slice(&self.emit_frame(frame)?);
@@ -241,7 +280,7 @@ impl VoiceIsolateFilter {
 
         let last = self.next_frame - 1;
         let first = frame.saturating_sub(half);
-        let end = (frame + half).min(last);
+        let end = frame.saturating_add(half).min(last);
         let span = end + 1 - first;
 
         // The mid magnitudes of every held frame. The transform is linear, so

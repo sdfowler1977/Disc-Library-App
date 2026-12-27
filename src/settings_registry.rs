@@ -4353,7 +4353,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "audio_stem_separation",
         "Audio stem separation and voice isolation (analyze, separate, voice_isolate, status; input, output_dir, stems, output_format, fft_size, hop_size, window, kaiser_beta, mask_strength, hpss_time_width, hpss_freq_width, voice_band_low_hz, voice_band_high_hz, voice_center_weight, voice_tonality_weight, residual_share, stem_template, write_tags, workers)",
-        r#"{"fft_size":4096,"hop_size":1024,"window":"hann","kaiser_beta":8.0,"mask_strength":1.0,"hpss_time_width":31,"hpss_freq_width":13,"voice_band_low_hz":120.0,"voice_band_high_hz":8000.0,"voice_center_weight":1.0,"voice_tonality_weight":1.0,"residual_share":1.0,"output_format":"wav","output_bit_depth":24,"output_float":false,"bitrate_kbps":0,"stem_template":"{source} - {stem}","stem_peak_normalize":false,"stem_peak_target":1.0,"write_tags":true,"stream_block_samples":0,"workers":0}"#,
+        r#"{"fft_size":4096,"hop_size":1024,"window":"hann","kaiser_beta":8.0,"mask_strength":1.0,"hpss_time_width":31,"hpss_freq_width":13,"voice_band_low_hz":120.0,"voice_band_high_hz":8000.0,"voice_center_weight":1.0,"voice_tonality_weight":1.0,"residual_share":1.0,"output_format":"wav","output_bit_depth":24,"output_float":false,"bitrate_kbps":0,"stem_template":"{source} - {stem}","stem_peak_normalize":false,"stem_peak_target":1.0,"write_tags":false,"stream_block_samples":0,"workers":0}"#,
     ),
     (
         "radio_hub",
@@ -5155,7 +5155,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "Stems carry the playback tags of their input",
         ValueType::Bool,
         Unit::None,
-        SettingValue::Bool(true),
+        SettingValue::Bool(false),
         Rule::Boolean,
         BOTH_MODES,
         1,

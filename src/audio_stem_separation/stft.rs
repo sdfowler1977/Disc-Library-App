@@ -103,7 +103,17 @@ pub fn window_samples(kind: WindowKind, kaiser_beta: f64, len: usize) -> Vec<f64
                 let t = 2.0 * (j as f64) / n - 1.0;
                 let radical = (1.0 - t * t).max(0.0).sqrt();
                 let scale = beta * radical;
-                bessel_i0(scale) / bessel_i0(beta)
+                // Evaluate I0(scale) / I0(beta) using the exponentially scaled
+                // Bessel function e^-x I0(x) so large beta never overflows f64:
+                // I0(scale) / I0(beta) = exp(scale - beta) * (e^-scale I0(scale)) / (e^-beta I0(beta)).
+                // Because scale <= beta, scale - beta <= 0 and exp(scale - beta) is in (0, 1].
+                let ratio = (scale - beta).exp()
+                    * (bessel_i0_scaled(scale) / bessel_i0_scaled(beta));
+                if ratio.is_finite() {
+                    ratio.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
             }
             WindowKind::Rectangular => 1.0,
         };
@@ -115,23 +125,48 @@ pub fn window_samples(kind: WindowKind, kaiser_beta: f64, len: usize) -> Vec<f64
     out
 }
 
-/// The zeroth-order modified Bessel function of the first kind, evaluated by
-/// its ascending series.
-fn bessel_i0(x: f64) -> f64 {
-    if x == 0.0 {
+/// Exponentially scaled zeroth-order modified Bessel function, `exp(-x) * I0(x)`,
+/// evaluated accurately for all finite `x >= 0` without overflow.
+///
+/// For `x <= 20`, the ascending power series converges quickly without
+/// overflow and is scaled by `exp(-x)`. For `x > 20`, the standard Hankel
+/// asymptotic expansion evaluates `exp(-x) * I0(x)` directly to full `f64`
+/// precision for arbitrarily large `x`.
+fn bessel_i0_scaled(x: f64) -> f64 {
+    if !(x > 0.0) {
         return 1.0;
     }
-    let half = x / 2.0;
+    if x <= 20.0 {
+        let half = x * 0.5;
+        let half_sq = half * half;
+        let mut term = 1.0;
+        let mut sum = 1.0;
+        for k in 1..128usize {
+            term *= half_sq / ((k * k) as f64);
+            sum += term;
+            if term < sum * 1e-18 {
+                break;
+            }
+        }
+        return sum * (-x).exp();
+    }
+    // Asymptotic expansion: exp(-x) * I0(x) ~ (1 / sqrt(2*pi*x)) * sum_{k>=0} ((2k-1)!!)^2 / (k! (8x)^k)
+    let inv_8x = 1.0 / (8.0 * x);
     let mut term = 1.0;
     let mut sum = 1.0;
     for k in 1..64usize {
-        term *= (half * half) / ((k * k) as f64);
+        let odd = (2 * k - 1) as f64;
+        let next = term * (odd * odd) * inv_8x / (k as f64);
+        if !next.is_finite() || next > term {
+            break;
+        }
+        term = next;
         sum += term;
-        if term < sum * 1e-18 {
+        if term < sum * 1e-17 {
             break;
         }
     }
-    sum
+    sum / (std::f64::consts::TAU * x).sqrt()
 }
 
 /// The smallest power of two at or above `value`.
@@ -345,7 +380,7 @@ pub fn sliding_median(series: &[f64], width: usize) -> Vec<f64> {
     }
     let width = (width.max(1) | 1).min(2 * n - 1);
     let half = width / 2;
-    let mut window: Vec<f64> = Vec::with_capacity(width + half + 1);
+    let mut window: Vec<f64> = Vec::with_capacity(width.min(n) + 1);
     let mut result = Vec::with_capacity(n);
     let mut inserted = 0usize;
     let mut removed = 0usize;
@@ -401,12 +436,26 @@ impl Spectrogram {
     /// return the whole signal. `workers` bounds how many frames are analysed
     /// at once; the result does not depend on it.
     pub fn analyse(samples: &[f32], plan: &StftPlan, workers: usize) -> Spectrogram {
+        Self::analyse_channel(samples, 0, 1, plan, workers)
+    }
+
+    /// Analyse one channel directly from an interleaved sample buffer without
+    /// allocating an intermediate de-interleaved copy.
+    pub fn analyse_channel(
+        interleaved: &[f32],
+        channel: usize,
+        channels: usize,
+        plan: &StftPlan,
+        workers: usize,
+    ) -> Spectrogram {
+        let channels = channels.max(1);
+        let sample_frames = interleaved.len() / channels;
         let n = plan.fft_size;
         let hop = plan.hop_size;
-        let frames = if samples.is_empty() {
+        let frames = if sample_frames == 0 {
             1
         } else {
-            ceil_div(samples.len(), hop).max(1)
+            ceil_div(sample_frames, hop).max(1)
         };
         let bins = n / 2 + 1;
         let window = window_samples(plan.window, plan.kaiser_beta, n);
@@ -438,8 +487,8 @@ impl Spectrogram {
                         let base = f * hop;
                         for j in 0..n {
                             let sample = base + j;
-                            buf_re[j] = if sample < samples.len() {
-                                window[j] * f64::from(samples[sample])
+                            buf_re[j] = if sample < sample_frames {
+                                window[j] * f64::from(interleaved[sample * channels + channel])
                             } else {
                                 0.0
                             };
@@ -482,6 +531,95 @@ impl Spectrogram {
         (self.frames.saturating_sub(1)) * self.hop_size + self.fft_size
     }
 
+    /// Re-synthesise the signal under one per-bin gain in bounded waves of
+    /// `chunk_frames` STFT frames, streaming each completed sample slice to
+    /// `sink` in ascending sample order so peak synthesis scratch stays
+    /// bounded regardless of total track duration.
+    pub fn resynth_chunked<G, F>(
+        &self,
+        gain: G,
+        workers: usize,
+        chunk_frames: usize,
+        mut sink: F,
+    ) where
+        G: Fn(usize, usize) -> f64 + Send + Sync,
+        F: FnMut(usize, &[f64]),
+    {
+        let n = self.fft_size;
+        let hop = self.hop_size;
+        let frames = self.frames;
+        let bins = self.bins;
+        let total = self.synthesis_length();
+        // A frame can reach `fft_size - hop_size` samples past its own start,
+        // so the frames before a block that still touch it are counted here.
+        let halo = ceil_div(n, hop).max(1);
+        let wave_size = chunk_frames.max(1);
+        let gain = &gain;
+
+        let mut wave_start = 0usize;
+        while wave_start < frames {
+            let wave_end = (wave_start + wave_size).min(frames);
+            let wave_frames = wave_end - wave_start;
+            let wave_workers = workers.clamp(1, wave_frames.max(1));
+            let block = ceil_div(wave_frames, wave_workers).max(1);
+
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(wave_workers);
+                let mut start = wave_start;
+                while start < wave_end {
+                    let end = (start + block).min(wave_end);
+                    let out_start = start * hop;
+                    let out_end = if end == frames { total } else { end * hop };
+                    handles.push(scope.spawn(move || {
+                        let len = out_end - out_start;
+                        let mut local = vec![0.0f64; len];
+                        let mut energy = vec![0.0f64; len];
+                        let first = start.saturating_sub(halo - 1);
+                        let mut buf_re = vec![0.0f64; n];
+                        let mut buf_im = vec![0.0f64; n];
+                        let half = n / 2;
+                        for f in first..end {
+                            let row = f * bins;
+                            for b in 0..bins {
+                                let g = gain(f, b);
+                                buf_re[b] = self.re[row + b] * g;
+                                buf_im[b] = self.im[row + b] * g;
+                            }
+                            for b in 1..=half {
+                                buf_re[n - b] = buf_re[b];
+                                buf_im[n - b] = -buf_im[b];
+                            }
+                            ifft_in_place(&mut buf_re, &mut buf_im);
+                            let base = f * hop;
+                            let lo = out_start.saturating_sub(base);
+                            if lo >= n {
+                                continue;
+                            }
+                            let hi = (out_end - base).min(n);
+                            for j in lo..hi {
+                                let index = base + j - out_start;
+                                local[index] += self.window[j] * buf_re[j];
+                                energy[index] += self.window[j] * self.window[j];
+                            }
+                        }
+                        for index in 0..len {
+                            local[index] /= energy[index].max(f64::MIN_POSITIVE);
+                        }
+                        (out_start, local)
+                    }));
+                    start = end;
+                }
+                for handle in handles {
+                    if let Ok((out_start, local)) = handle.join() {
+                        sink(out_start, &local);
+                    }
+                }
+            });
+
+            wave_start = wave_end;
+        }
+    }
+
     /// Re-synthesise the signal under one per-bin gain.
     ///
     /// `gain(frame, bin)` returns the linear gain that frame and bin carry.
@@ -493,72 +631,11 @@ impl Spectrogram {
     where
         G: Fn(usize, usize) -> f64 + Send + Sync,
     {
-        let n = self.fft_size;
-        let hop = self.hop_size;
-        let frames = self.frames;
-        let bins = self.bins;
         let total = self.synthesis_length();
-        let workers = workers.clamp(1, frames.max(1));
-        let block = ceil_div(frames, workers).max(1);
-        // A frame can reach `fft_size - hop_size` samples past its own start,
-        // so the frames before a block that still touch it are counted here.
-        let halo = ceil_div(n, hop).max(1);
-
         let mut out = vec![0.0f64; total];
-        // Every worker reads the same gain function; the reference travels with
-        // the closure instead of the function it points at.
-        let gain = &gain;
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            let mut start = 0usize;
-            while start < frames {
-                let end = (start + block).min(frames);
-                let out_start = start * hop;
-                let out_end = if end == frames { total } else { end * hop };
-                handles.push(scope.spawn(move || {
-                    let len = out_end - out_start;
-                    let mut local = vec![0.0f64; len];
-                    let mut energy = vec![0.0f64; len];
-                    let first = start.saturating_sub(halo - 1);
-                    let mut buf_re = vec![0.0f64; n];
-                    let mut buf_im = vec![0.0f64; n];
-                    let half = n / 2;
-                    for f in first..end {
-                        let row = f * bins;
-                        for b in 0..bins {
-                            let g = gain(f, b);
-                            buf_re[b] = self.re[row + b] * g;
-                            buf_im[b] = self.im[row + b] * g;
-                        }
-                        for b in 1..=half {
-                            buf_re[n - b] = buf_re[b];
-                            buf_im[n - b] = -buf_im[b];
-                        }
-                        ifft_in_place(&mut buf_re, &mut buf_im);
-                        let base = f * hop;
-                        let lo = out_start.saturating_sub(base);
-                        if lo >= n {
-                            continue;
-                        }
-                        let hi = (out_end - base).min(n);
-                        for j in lo..hi {
-                            let index = base + j - out_start;
-                            local[index] += self.window[j] * buf_re[j];
-                            energy[index] += self.window[j] * self.window[j];
-                        }
-                    }
-                    for index in 0..len {
-                        local[index] /= energy[index].max(f64::MIN_POSITIVE);
-                    }
-                    (out_start, local)
-                }));
-                start = end;
-            }
-            for handle in handles {
-                if let Ok((out_start, local)) = handle.join() {
-                    out[out_start..out_start + local.len()].copy_from_slice(&local);
-                }
-            }
+        let chunk_frames = workers.max(1).saturating_mul(32);
+        self.resynth_chunked(gain, workers, chunk_frames, |out_start, local| {
+            out[out_start..out_start + local.len()].copy_from_slice(local);
         });
         out
     }
@@ -682,6 +759,23 @@ mod tests {
             }
         }
         assert!(WindowKind::from_option("nope").is_err());
+    }
+
+    #[test]
+    fn kaiser_window_remains_finite_and_bounded_for_large_beta() {
+        for beta in [0.0, 8.0, 20.0, 100.0, 250.0, 1_000.0, 10_000.0] {
+            let window = window_samples(WindowKind::Kaiser, beta, 512);
+            assert_eq!(window.len(), 512);
+            assert!(
+                window.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0 + 1e-12),
+                "kaiser beta={beta} produced out-of-range sample"
+            );
+            assert!(
+                (window[256] - 1.0).abs() < 1e-12,
+                "kaiser beta={beta} center sample was {}",
+                window[256]
+            );
+        }
     }
 
     #[test]
