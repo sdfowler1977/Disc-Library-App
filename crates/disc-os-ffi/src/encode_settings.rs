@@ -22,8 +22,13 @@
 pub enum EncodeRateControl {
     /// The encoder holds a constant rate.
     ConstantBitrate,
-    /// The encoder may spend freely between picture groups up to the rate.
+    /// Single-pass variable bitrate up to the target/max rate.
     VariableBitrate,
+    /// Two-pass variable bitrate: Pass 1 analyzes complexity and Pass 2 allocates
+    /// bits globally against target and maximum bitrate.
+    VariableBitrate2Pass,
+    /// Psychovisual complexity-adaptive constant rate factor (distinct from fixed-QP CQP).
+    ConstantRateFactor,
     /// The encoder is given a quantizer target and spends what the picture
     /// needs.
     ConstantQuantizer,
@@ -37,6 +42,8 @@ impl EncodeRateControl {
         match self {
             Self::ConstantBitrate => "cbr",
             Self::VariableBitrate => "vbr",
+            Self::VariableBitrate2Pass => "vbr_2pass",
+            Self::ConstantRateFactor => "crf",
             Self::ConstantQuantizer => "cqp",
             Self::Lossless => "lossless",
         }
@@ -46,7 +53,9 @@ impl EncodeRateControl {
     pub const fn label(self) -> &'static str {
         match self {
             Self::ConstantBitrate => "CBR",
-            Self::VariableBitrate => "VBR",
+            Self::VariableBitrate => "VBR 1-Pass",
+            Self::VariableBitrate2Pass => "VBR 2-Pass",
+            Self::ConstantRateFactor => "CRF",
             Self::ConstantQuantizer => "CQP",
             Self::Lossless => "Lossless",
         }
@@ -56,7 +65,12 @@ impl EncodeRateControl {
     pub fn parse(v: &str) -> Option<Self> {
         match v.trim().to_ascii_lowercase().as_str() {
             "cbr" | "constant" | "constantbitrate" => Some(Self::ConstantBitrate),
-            "vbr" | "variable" | "variablebitrate" => Some(Self::VariableBitrate),
+            "vbr" | "vbr_1pass" | "vbr1pass" | "vbr-1pass" | "1pass" | "variable"
+            | "variablebitrate" => Some(Self::VariableBitrate),
+            "vbr_2pass" | "vbr2pass" | "vbr-2pass" | "2pass" | "two_pass" | "twopass" => {
+                Some(Self::VariableBitrate2Pass)
+            }
+            "crf" | "constantratefactor" => Some(Self::ConstantRateFactor),
             "cqp" | "constantquantizer" | "cq" => Some(Self::ConstantQuantizer),
             "lossless" => Some(Self::Lossless),
             _ => None,
@@ -64,9 +78,11 @@ impl EncodeRateControl {
     }
 
     /// Every mode, in the order the product offers them.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 6] = [
         Self::ConstantBitrate,
         Self::VariableBitrate,
+        Self::VariableBitrate2Pass,
+        Self::ConstantRateFactor,
         Self::ConstantQuantizer,
         Self::Lossless,
     ];
@@ -77,19 +93,33 @@ impl EncodeRateControl {
 pub enum EncodeVideoCodec {
     /// The baseline codec, the one Premiere edits without transcode.
     H264,
+    /// Edit-ready all-intra H.264 (every frame is an IDR keyframe).
+    H264Intra,
     /// The high efficiency codec.
     Hevc,
     /// The newest codec.
     Av1,
+    /// SMPTE RDD 36 422 Proxy (10-bit 4:2:2 intraframe mezzanine, `apco`).
+    ProResProxy,
+    /// SMPTE RDD 36 422 LT (10-bit 4:2:2 intraframe mezzanine, `apcs`).
+    ProResLt,
+    /// SMPTE RDD 36 422 (10-bit 4:2:2 intraframe mezzanine, `apcn`).
+    ProRes422,
+    /// SMPTE RDD 36 422 HQ (10-bit 4:2:2 intraframe mezzanine, `apch`).
+    ProRes422Hq,
 }
 
 impl EncodeVideoCodec {
     /// The four character code the platform names the codec by.
     pub const fn fourcc(self) -> u32 {
         match self {
-            Self::H264 => u32::from_le_bytes(*b"H264"),
+            Self::H264 | Self::H264Intra => u32::from_le_bytes(*b"H264"),
             Self::Hevc => u32::from_le_bytes(*b"H265"),
             Self::Av1 => u32::from_le_bytes(*b"AV01"),
+            Self::ProResProxy => u32::from_le_bytes(*b"apco"),
+            Self::ProResLt => u32::from_le_bytes(*b"apcs"),
+            Self::ProRes422 => u32::from_le_bytes(*b"apcn"),
+            Self::ProRes422Hq => u32::from_le_bytes(*b"apch"),
         }
     }
 
@@ -97,8 +127,13 @@ impl EncodeVideoCodec {
     pub const fn label(self) -> &'static str {
         match self {
             Self::H264 => "H.264",
+            Self::H264Intra => "H.264 All-Intra",
             Self::Hevc => "HEVC",
             Self::Av1 => "AV1",
+            Self::ProResProxy => "SMPTE RDD 36 422 Proxy",
+            Self::ProResLt => "SMPTE RDD 36 422 LT",
+            Self::ProRes422 => "SMPTE RDD 36 422",
+            Self::ProRes422Hq => "SMPTE RDD 36 422 HQ",
         }
     }
 
@@ -106,8 +141,13 @@ impl EncodeVideoCodec {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::H264 => "h264",
+            Self::H264Intra => "h264_intra",
             Self::Hevc => "hevc",
             Self::Av1 => "av1",
+            Self::ProResProxy => "prores_proxy",
+            Self::ProResLt => "prores_lt",
+            Self::ProRes422 => "prores_422",
+            Self::ProRes422Hq => "prores_422_hq",
         }
     }
 
@@ -115,14 +155,32 @@ impl EncodeVideoCodec {
     pub fn parse(v: &str) -> Option<Self> {
         match v.trim().to_ascii_lowercase().as_str() {
             "h264" | "h.264" | "avc" => Some(Self::H264),
+            "h264_intra" | "h264-intra" | "all_intra" | "avc_intra" | "avc-intra" => {
+                Some(Self::H264Intra)
+            }
             "hevc" | "h265" | "h.265" => Some(Self::Hevc),
             "av1" | "av01" => Some(Self::Av1),
+            "prores_proxy" | "prores-proxy" | "apco" => Some(Self::ProResProxy),
+            "prores_lt" | "prores-lt" | "apcs" => Some(Self::ProResLt),
+            "prores" | "prores_422" | "prores-422" | "prores422" | "apcn" => Some(Self::ProRes422),
+            "prores_422_hq" | "prores-422-hq" | "prores_hq" | "prores-hq" | "apch" => {
+                Some(Self::ProRes422Hq)
+            }
             _ => None,
         }
     }
 
     /// Every codec, in the order the product prefers them.
-    pub const ALL: [Self; 3] = [Self::Hevc, Self::Av1, Self::H264];
+    pub const ALL: [Self; 8] = [
+        Self::Hevc,
+        Self::Av1,
+        Self::H264,
+        Self::H264Intra,
+        Self::ProRes422Hq,
+        Self::ProRes422,
+        Self::ProResLt,
+        Self::ProResProxy,
+    ];
 }
 
 /// The picture format an encoder is fed.

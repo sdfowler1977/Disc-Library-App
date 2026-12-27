@@ -177,7 +177,13 @@ impl App {
         self.btn(c, right_btns_x + 180, bar_y + 3, 72, 24, "reset", "Reset", 0);
 
         // Live snapshots from the real Studio engine.
-        let (scenes, active_scene_idx, layers) = self.mcp.studio_scenes_snapshot();
+        let (scenes, active_scene_idx, layers) =
+            self.mcp.studio_scenes_snapshot().unwrap_or_else(|error| {
+                self.status = error;
+                self.pro_scene_frame_cache.clear();
+                self.pro_gui_transition = None;
+                Default::default()
+            });
         let (track_count, audio_tracks) = self.mcp.studio_audio_snapshot();
         self.pro_solo_tracks = self.mcp.studio_solo_tracks_snapshot().into_iter().collect();
         let (track_levels, scope_luma, scope_chroma, scope_audio, live_program_frame, _vcam_live_status) =
@@ -188,20 +194,21 @@ impl App {
         let program_scene = scenes
             .get(active_scene_idx)
             .cloned()
-            .unwrap_or_else(|| ("Main Scene".into(), 1920, 1080, 1));
+            .unwrap_or_else(|| ("Scene unavailable".into(), 1920, 1080, 0));
         let preview_scene = scenes
             .get(self.pro_preview_scene)
             .cloned()
             .unwrap_or_else(|| program_scene.clone());
 
-        let body_top = 86;
+        self.draw_automation(c, left, 85, full_w, 6);
+        let body_top = 118;
         let body_bottom = h - 32;
         let gap = 8;
 
         // ===================================================================
         // UPPER STAGE: Dual Program / Preview Canvas + Signal & Studio Inspector
         // ===================================================================
-        let stage_h = if layout == "compact" { 206 } else { 232 };
+        let stage_h = if layout == "compact" { 174 } else { 200 };
         let inspector_w = 336;
         let monitors_w = full_w - inspector_w - gap;
 
@@ -352,8 +359,8 @@ impl App {
             half,
             24,
             "capautorec",
-            if self.edit.extra.capture_auto_record { "Auto-rec: On" } else { "Auto-rec: Off" },
-            if self.edit.extra.capture_auto_record { 2 } else { 0 },
+            "Record on stream",
+            if self.studio_settings.get_bool("studio.auto_record_when_streaming").unwrap_or(false) { 2 } else { 0 },
         );
         self.btn(
             c,
@@ -557,9 +564,9 @@ impl App {
             162,
             26,
             &[
-                ("cs_codec:h264", "H.264", cs_codec == crate::dazzle_capture_studio_widgets::VideoCodec::H264),
-                ("cs_codec:hevc", "HEVC", cs_codec == crate::dazzle_capture_studio_widgets::VideoCodec::Hevc),
-                ("cs_codec:av1", "AV1", cs_codec == crate::dazzle_capture_studio_widgets::VideoCodec::Av1),
+                ("cs_codec:h264", "H.264", cs_codec == crate::capture_studio_widgets::VideoCodec::H264),
+                ("cs_codec:hevc", "HEVC", cs_codec == crate::capture_studio_widgets::VideoCodec::Hevc),
+                ("cs_codec:av1", "AV1", cs_codec == crate::capture_studio_widgets::VideoCodec::Av1),
             ],
         );
         let fps_buf = self.cs_frame_rate_buf.clone();
@@ -578,11 +585,11 @@ impl App {
             let tally = self
                 .stream_deck
                 .tally(key.index)
-                .unwrap_or(crate::dazzle_capture_studio_widgets::TallyState::Off);
+                .unwrap_or(crate::capture_studio_widgets::TallyState::Off);
             let style = match tally {
-                crate::dazzle_capture_studio_widgets::TallyState::OnAir => 4,
-                crate::dazzle_capture_studio_widgets::TallyState::Preview => 2,
-                crate::dazzle_capture_studio_widgets::TallyState::Off => 0,
+                crate::capture_studio_widgets::TallyState::OnAir => 4,
+                crate::capture_studio_widgets::TallyState::Preview => 2,
+                crate::capture_studio_widgets::TallyState::Off => 0,
             };
             self.btn(c, qx + slot as i32 * (qk_w + 6), qb + 40, qk_w, 26, &format!("pad_key:{}", key.index), &key.label, style);
         }
@@ -1136,10 +1143,10 @@ impl App {
             .unwrap_or(300);
         let avail = (y + h - 4) - body;
         let transitions = [
-            ("cs_transition:cut", "Cut", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Cut),
-            ("cs_transition:fade", "Fade", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Fade),
-            ("cs_transition:swipe", "Swipe", tr == crate::dazzle_capture_studio_widgets::SceneTransition::Swipe),
-            ("cs_transition:luma_wipe", "Luma wipe", tr == crate::dazzle_capture_studio_widgets::SceneTransition::LumaWipe),
+            ("cs_transition:cut", "Cut", tr == crate::capture_studio_widgets::SceneTransition::Cut),
+            ("cs_transition:fade", "Fade", tr == crate::capture_studio_widgets::SceneTransition::Fade),
+            ("cs_transition:swipe", "Swipe", tr == crate::capture_studio_widgets::SceneTransition::Swipe),
+            ("cs_transition:luma_wipe", "Luma wipe", tr == crate::capture_studio_widgets::SceneTransition::LumaWipe),
         ];
         let containers = [
             ("pro:container:hybrid_mp4", "Hybrid MP4", container == "hybrid_mp4"),
@@ -1166,7 +1173,9 @@ impl App {
             format!("Add Chapter Marker · {markers}")
         };
         let stream_label = if streaming { "Stop Streaming" } else { "Start Streaming" };
-        let rec_label = if recording { "Stop Recording" } else { "Start Recording" };
+        let rec_label = if self.capture.as_ref().is_some_and(|h| h.frames() == 0) {
+            "Cancel wait"
+        } else if recording { "Stop Recording" } else { "Start Recording" };
         let pause_label = if paused { "Resume" } else { "Pause" };
         let replay_label = if replay_armed { "Replay Buffer: On" } else { "Replay Buffer: Off" };
 
@@ -1612,7 +1621,10 @@ impl App {
                 Some(self.apply_studio_json_setting("studio.studio_mode", if next { "true" } else { "false" }))
             }
             "pro:transition_exec" => {
-                let (_, prev_active, _) = self.mcp.studio_scenes_snapshot();
+                let (_, prev_active, _) = match self.mcp.studio_scenes_snapshot() {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => return Some(Err(error)),
+                };
                 let target_idx = self.pro_preview_scene;
                 let target = target_idx.to_string();
                 let tr = self.capture_studio.transition().label();
@@ -1644,7 +1656,10 @@ impl App {
                 )
             }
             "pro:scene_add" => {
-                let (scenes, _, _) = self.mcp.studio_scenes_snapshot();
+                let (scenes, _, _) = match self.mcp.studio_scenes_snapshot() {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => return Some(Err(error)),
+                };
                 let name = format!("Scene_{}", scenes.len() + 1);
                 self.pro_scene_frame_cache.clear();
                 Some(self.mcp.studio_scene_new(&name, None, None).map(|_| {
@@ -1686,9 +1701,14 @@ impl App {
                 );
                 match result {
                     Ok(_) => {
-                        let _ = self.mcp.studio_reload_scenes();
+                        if let Err(error) = self.mcp.studio_reload_scenes() {
+                            return Some(Err(error));
+                        }
                         let _ = self.reload_studio_settings_from_disk();
-                        let (scenes, active_scene, _) = self.mcp.studio_scenes_snapshot();
+                        let (scenes, active_scene, _) = match self.mcp.studio_scenes_snapshot() {
+                            Ok(snapshot) => snapshot,
+                            Err(error) => return Some(Err(error)),
+                        };
                         self.pro_preview_scene = active_scene.min(scenes.len().saturating_sub(1));
                         self.pro_scene_page = 0;
                         self.pro_scene_frame_cache.clear();

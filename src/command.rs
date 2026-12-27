@@ -101,21 +101,19 @@ pub fn cli(a: &[String]) -> R<String> {
     // Development declarations and their digests are diagnostics. Ordinary
     // calls use embedded controls and validate their actual operation inputs.
     if a.get(1).is_some_and(|arg| arg == "--widget-diagnostics") {
-        crate::dazzle_capture_studio_widgets::validate_shipped_declarations()
+        crate::capture_studio_widgets::diagnose_shipped_declarations()
             .map_err(|e| format!("the shipped capture studio widget declarations drifted: {e}"))?;
-        crate::dazzle_studio_shell::validate_shipped_studio_shell()
+        disc_library::studio_shell::validate_shipped_studio_shell()
             .map_err(|e| format!("the shipped studio shell declarations drifted: {e}"))?;
-        crate::dazzle_hdr_replay_widgets::validate_shipped_declarations()
+        disc_library::hdr_replay_widgets::validate_shipped_declarations()
             .map_err(|e| format!("the shipped tone map and replay clip declarations drifted: {e}"))?;
-        crate::dazzle_codec_widgets::validate_shipped_codec_declarations()
+        crate::codec_widgets::validate_shipped_codec_declarations()
             .map_err(|e| format!("the shipped codec widget declarations drifted: {e}"))?;
-        crate::dazzle_monitor_picker::validate_shipped_declaration()
+        crate::monitor_picker::diagnose_shipped_declaration()
             .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
-        crate::dazzle_restore_widgets::validate_shipped_restore_declarations()
+        crate::restore_widgets::validate_shipped_restore_declarations()
             .map_err(|e| format!("the shipped restore declarations drifted: {e}"))?;
-        crate::dazzle_capture_studio_widgets::diagnose_shipped_declarations()
-            .map_err(|e| format!("capture studio declaration: {e}"))?;
-        crate::dazzle_scaling_widgets::validate_shipped_scaling_declarations()
+        crate::scaling_widgets::validate_shipped_scaling_declarations()
             .map_err(|e| format!("display scale declaration: {e}"))?;
         return Ok("Widget declarations verified".to_owned());
     }
@@ -139,7 +137,23 @@ pub fn cli(a: &[String]) -> R<String> {
         let watch_start = name == "render_queue"
             && serde_json::from_str::<serde_json::Value>(&input)
                 .is_ok_and(|value| value["action"] == "watch_start");
-        let result = crate::engine_cli::operation(name, &input)?;
+        let run = || crate::engine_cli::operation(name, &input);
+        // The GNU startup thread on x86 Windows uses extended x87 precision.
+        // Run loudness analysis with the same binary64 math environment as
+        // the server and parallel track workers, including single-track files.
+        let result = if cfg!(all(windows, target_env = "gnu", any(target_arch = "x86", target_arch = "x86_64")))
+            && name == "audio_loudness"
+        {
+            std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, run)
+                    .map_err(|e| format!("Start loudness worker: {e}"))?
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })?
+        } else {
+            run()?
+        };
         if watch_start {
             println!("{result}");
             std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
@@ -155,10 +169,11 @@ pub fn cli(a: &[String]) -> R<String> {
             | "capture_pause" | "capture_resume"
             | "replay_save" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"
             | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan"
-            | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav"
+            | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
-            | "vhs_calibration" | "vhs_restore"
-            | "legacy_intake" | "restore_presets" | "streaming_outputs" | "disc_mastering") {
+            | "vhs_calibration" | "vhs_restore" | "guided_start"
+            | "legacy_intake" | "restore_presets" | "color_scopes"
+            | "streaming_outputs" | "disc_mastering") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;
@@ -169,6 +184,7 @@ pub fn cli(a: &[String]) -> R<String> {
         client.call(method, arguments).map(|v|v.to_string())
     },
     "--help" | "-h" => Ok(crate::engine_cli::help()),
+    "--guided" => crate::guided::cli(&a[2..]),
     "--vsr-status" => {
         let report = disc_os_ffi::compute::probe();
         let profile = disc_os_ffi::compute::hardware_profile_from(&report);
@@ -714,6 +730,10 @@ pub fn cli(a: &[String]) -> R<String> {
      Ok(text)
  }
  "--hevc-av1-inspect"=>crate::engine_cli::hevc_av1_inspect(&a[2..]),
+ "--radio-capture"=>crate::stream_ingest::cli_radio_capture(&a),
+ "--radio-catalog"=>crate::stream_ingest::cli_radio_catalog(&a),
+ "--radio-wishlist"=>crate::stream_ingest::cli_radio_wishlist(&a),
+ "--podcast"=>crate::stream_ingest::cli_podcast(&a),
  "--audio-master-check"=>crate::engine_cli::audio_master_check(&a[2..]),
  "--batch-queue-status"=>crate::engine_cli::batch_queue_status(&a[2..]),
  "--scene-qc-summary"=>crate::engine_cli::scene_qc_summary(&a[2..]),

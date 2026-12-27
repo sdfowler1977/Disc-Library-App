@@ -38,7 +38,9 @@ fn properties(name: &str, props: &mut Value) {
                 "none", "bob", "blend", "adaptive", "field", "weave", "merge", "auto", "off"
             ]);
         }
-        "audio_track_splitter" => props["input"] = json!({"type":"string","minLength":1}),
+        "audio_track_splitter" | "audiobook_hub" => {
+            props["input"] = json!({"type":"string","minLength":1});
+        }
         "capture_studio_widgets" => capture::properties(props),
         "hotkey_macros" => shortcuts::properties(props),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
@@ -98,6 +100,18 @@ fn properties(name: &str, props: &mut Value) {
         }
         "scene_collections" => props["replacements"]["additionalProperties"] = text,
         "render_queue" => {
+            // The queue supplies the paths, action and worker count itself.
+            let mut grade = direct("color_scopes", "", "")["inputSchema"].take();
+            let allowed = crate::color_scopes::allowed_fields_for_action("grade")
+                .expect("grade is a colour scopes action");
+            grade["properties"]
+                .as_object_mut()
+                .unwrap()
+                .retain(|key, _| {
+                    allowed.contains(&key.as_str())
+                        && !matches!(key.as_str(), "action" | "source" | "output" | "workers")
+                });
+            props["color_scopes"] = grade;
             props["action"]["enum"]
                 .as_array_mut()
                 .unwrap()
@@ -157,7 +171,7 @@ fn direct(name: &str, description: &str, defaults: &str) -> Value {
 }
 
 /// The direct and wrapped alternatives are disjoint, including for a
-/// splitter path. Required media paths belong inside a wrapped object.
+/// path-valued input. Required media paths belong inside a wrapped object.
 pub(crate) fn tool(name: &str, description: &str, defaults: &str) -> Value {
     let mut entry = direct(name, description, defaults);
     let schema = &mut entry["inputSchema"];
@@ -166,7 +180,7 @@ pub(crate) fn tool(name: &str, description: &str, defaults: &str) -> Value {
         json!({"type":"string","contentMediaType":"application/json","pattern":r"^\s*\{"});
     let wrapped = json!({"required":["input"],"maxProperties":1,
         "properties":{"input":{"anyOf":[schema,encoded]}}});
-    schema["properties"]["input"] = if name == "audio_track_splitter" {
+    schema["properties"]["input"] = if matches!(name, "audio_track_splitter" | "audiobook_hub") {
         plain = json!({"properties":{"input":{"type":"string","minLength":1,"not":{"pattern":r"^\s*\{"}}}});
         json!({"type":["string","object"],"minLength":1})
     } else {
@@ -182,6 +196,12 @@ pub(crate) fn check(name: &str, request: &Value, defaults: bool) -> Result<(), S
     let schema = &mut entry["inputSchema"];
     if defaults {
         schema["required"] = json!([]);
+        if name == "dvd_remote" {
+            // Stored selections may be unset. The public jump fields are integers.
+            for key in ["title", "chapter", "angle", "audio", "subtitle"] {
+                schema["properties"][key]["type"] = json!(["integer", "null"]);
+            }
+        }
     }
     validate(schema, request, name)
 }
@@ -222,6 +242,14 @@ mod tests {
                 Value::Array((0..len).map(|_| example(&schema["items"], root)).collect())
             }
             Some("boolean") => json!(true),
+            Some("number")
+                if schema["exclusiveMinimum"].is_number()
+                    && schema["exclusiveMaximum"].is_number() =>
+            {
+                let low = schema["exclusiveMinimum"].as_f64().unwrap();
+                let high = schema["exclusiveMaximum"].as_f64().unwrap();
+                json!((low + high) / 2.0)
+            }
             Some("integer") | Some("number") => schema.get("minimum").cloned().unwrap_or(json!(1)),
             Some("string") => json!("test"),
             Some("null") => Value::Null,

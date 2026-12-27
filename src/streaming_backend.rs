@@ -30,7 +30,7 @@
 //!   GUI, plus persisted studio control state updates when invoked standalone.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use disc_library::streaming_outputs::{
@@ -45,7 +45,6 @@ use crate::media_pipeline::aac::{AacEncoder, AacPcmStream};
 use crate::media_pipeline::compute::ComputeTopology;
 use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
 use crate::media_pipeline::scale::{rescale_yuv420p, Resampler};
-use crate::media_pipeline::types::MemoryPolicy;
 use crate::replay_buffer::ReplayBuffer;
 use crate::screen_capture::config::EncoderPreference;
 use crate::screen_capture::frame::Frame as StudioBgraFrame;
@@ -57,76 +56,16 @@ use crate::screen_capture::studio::stream::{
 };
 use crate::screen_capture::studio::whip::{WhipEncoderFeedback, WhipStreamSink};
 
-const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(15);
 
-// ---------------------------------------------------------------------------
-// Persistent process-wide virtual camera sink (shared with capture recorder)
-// ---------------------------------------------------------------------------
-
-struct LiveVcamState {
-    camera: disc_library::streaming_outputs::VirtualCamera,
-    config: CameraConfig,
-    #[cfg(windows)]
-    win_vcam: Option<disc_os_ffi::vcam_win::WindowsVirtualCamera>,
-}
-
-static LIVE_VCAM_RING: OnceLock<Mutex<Option<LiveVcamState>>> = OnceLock::new();
-
-fn live_vcam_slot() -> &'static Mutex<Option<LiveVcamState>> {
-    LIVE_VCAM_RING.get_or_init(|| Mutex::new(None))
-}
+mod camera;
+pub(crate) use camera::publish_live_recorder_vcam_frame;
 
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|since| since.as_millis() as u64)
         .unwrap_or(0)
-}
-
-/// Publish a live compositor BGRA frame from `capture::studio::recorder` into
-/// the shared persistent virtual camera ring so both recorder and
-/// `streaming_outputs` share one live ring.
-pub(crate) fn publish_live_recorder_vcam_frame(
-    sequence: u64,
-    width: u32,
-    height: u32,
-    fps: u32,
-    pts_ms: u64,
-    bgra: &[u8],
-) {
-    let Ok(config) = CameraConfig::new(
-        width,
-        height,
-        fps.max(1),
-        4,
-        PixelFormat::Rgba,
-        vec![PixelFormat::Rgba, PixelFormat::Nv12, PixelFormat::I420],
-    ) else {
-        return;
-    };
-    let mut rgba = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
-        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-    }
-    let frame = Frame::new(sequence, width, height, PixelFormat::Rgba, rgba);
-    let mut guard = live_vcam_slot().lock().unwrap_or_else(|e| e.into_inner());
-    let needs_reinit = guard
-        .as_ref()
-        .is_none_or(|st| st.config.width != width || st.config.height != height);
-    if needs_reinit {
-        if let Ok(mut cam) = disc_library::streaming_outputs::VirtualCamera::new(config.clone()) {
-            let _ = cam.start();
-            *guard = Some(LiveVcamState {
-                camera: cam,
-                config,
-                #[cfg(windows)]
-                win_vcam: disc_os_ffi::vcam_win::WindowsVirtualCamera::open(width, height).ok(),
-            });
-        }
-    }
-    if let Some(st) = guard.as_mut() {
-        let _ = st.camera.publish(&frame, pts_ms);
-    }
 }
 
 /// Shared handles to the live studio audio mixer ring and replay buffer so
@@ -219,26 +158,8 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         } else {
             "test_pattern"
         };
-        let mut guard = live_vcam_slot().lock().unwrap_or_else(|e| e.into_inner());
-        let needs_reinit = guard.as_ref().is_none_or(|st| &st.config != config);
-        if needs_reinit {
-            let mut cam = disc_library::streaming_outputs::VirtualCamera::new(config.clone())?;
-            cam.start()?;
-            *guard = Some(LiveVcamState {
-                camera: cam,
-                config: config.clone(),
-                #[cfg(windows)]
-                win_vcam: disc_os_ffi::vcam_win::WindowsVirtualCamera::open(
-                    config.width,
-                    config.height,
-                )
-                .ok(),
-            });
-        }
-        let st = guard
-            .as_mut()
-            .ok_or("virtual camera ring failed to initialize")?;
-        let seq = st.camera.published_frames();
+        let seq = disc_library::streaming_outputs::live_recorder_vcam_last_receipt()
+            .map_or(0, |r| r.frames_published);
         let format = config.preferred_format;
         let bgra_bytes = match live_bgra {
             Some(frame) if frame.width == config.width && frame.height == config.height => {
@@ -274,92 +195,28 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                 i420_to_nv12(&i420, config.width, config.height)
             }
         };
-        let frame = Frame::new(seq, config.width, config.height, format, frame_pixels);
         let at_ms = now_ms();
-        let outcome = st.camera.publish(&frame, at_ms)?;
-        let frames_published = st.camera.published_frames();
-        let ring_depth = st.camera.queued_frames();
-
-        #[cfg(windows)]
-        let (sink_kind, os_device, os_sink_active, sink_status) = match st.win_vcam.as_mut() {
-            Some(wvc) => match wvc.publish_bgra(
-                config.width,
-                config.height,
-                config.fps,
-                at_ms,
-                &bgra_bytes,
-            ) {
-                Ok(()) => (
-                    "windows_virtual_camera".to_string(),
-                    Some("Windows Virtual Camera".to_string()),
-                    true,
-                    wvc.status_label(),
-                ),
-                Err(err) => (
-                    "studio_ring".to_string(),
-                    None,
-                    false,
-                    format!("Internal virtual camera ring active (Windows IPC: {err})"),
-                ),
-            },
-            None => (
-                "studio_ring".to_string(),
-                None,
-                false,
-                "Internal virtual camera ring active (Windows Virtual Camera IPC unavailable)"
-                    .to_string(),
-            ),
-        };
-
-        #[cfg(not(windows))]
-        let (sink_kind, os_device, os_sink_active, sink_status) =
-            match crate::screen_capture::studio::recorder::detect_linux_v4l2_loopback() {
-                Some(dev_path) => {
-                    match std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(&dev_path)
-                        .and_then(|mut f| std::io::Write::write_all(&mut f, &bgra_bytes))
-                    {
-                        Ok(()) => (
-                            "v4l2loopback".to_string(),
-                            Some(dev_path.display().to_string()),
-                            true,
-                            format!("Streaming to OS V4L2 loopback {}", dev_path.display()),
-                        ),
-                        Err(err) => (
-                            "studio_ring".to_string(),
-                            Some(dev_path.display().to_string()),
-                            false,
-                            format!(
-                                "Internal virtual camera ring active (OS device {} write refused: {err})",
-                                dev_path.display()
-                            ),
-                        ),
-                    }
-                }
-                None => (
-                    "studio_ring".to_string(),
-                    None,
-                    false,
-                    "Internal virtual camera ring active (no OS v4l2loopback kernel device present)"
-                        .to_string(),
-                ),
-            };
+        let receipt = disc_library::streaming_outputs::publish_live_vcam_frame_with_config(
+            config,
+            at_ms,
+            frame_pixels,
+            &bgra_bytes,
+        )?;
 
         if let Some(studio) = self.live_studio {
-            studio.record_vcam_publish(sink_status.clone());
+            studio.record_vcam_publish(receipt.sink_status.clone());
         }
 
         Ok(VcamPublishReport {
-            accepted: outcome.accepted,
-            overwrote: outcome.overwrote,
-            dropped_frames: outcome.dropped_frames,
-            frames_published,
-            ring_depth,
-            sink_kind,
-            os_device,
-            os_sink_active,
-            sink_status,
+            accepted: receipt.accepted,
+            overwrote: receipt.overwrote,
+            dropped_frames: receipt.dropped_frames,
+            frames_published: receipt.frames_published,
+            ring_depth: receipt.ring_depth,
+            sink_kind: receipt.sink_kind,
+            os_device: receipt.os_device,
+            os_sink_active: receipt.os_sink_active,
+            sink_status: receipt.sink_status,
             source: source.to_string(),
         })
     }
@@ -770,7 +627,8 @@ impl SendLiveEncoder {
         match self {
             Self::Software(sw) => {
                 let pts_us = pts_ms.saturating_mul(1_000);
-                let (compressed, _receipt) = sw.encode_yuv420p(topo, y, u, v, pts_us, force_key);
+                let (compressed, _receipt) =
+                    sw.try_encode_yuv420p(topo, y, u, v, pts_us, force_key)?;
                 let config_record = compressed.keyframe.then(|| sw.avcc_record());
                 Ok(vec![EncodedVideoFrame {
                     codec: LiveVideoCodec::H264,
@@ -906,12 +764,7 @@ fn accelerators_enabled_by_policy() -> bool {
             }
         }
     }
-    if crate::queue::home().join("settings").is_file()
-        && crate::queue::Config::load()
-            .device
-            .trim()
-            .eq_ignore_ascii_case("cpu")
-    {
+    if crate::queue_device::saved_device_is_cpu(&crate::queue::home()) {
         return false;
     }
     true
@@ -1653,12 +1506,7 @@ fn generate_structured_i420_frame(sequence: u64, width: u32, height: u32) -> Fra
 }
 
 fn active_compute_topology() -> ComputeTopology {
-    let policy = match crate::memory_budget::shared_config().mode {
-        disc_library::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
-        disc_library::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
-        disc_library::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
-    };
-    ComputeTopology::discover(policy, accelerators_enabled_by_policy())
+    crate::media_pipeline::active_topology(accelerators_enabled_by_policy())
 }
 
 fn rescale_i420_bytes(

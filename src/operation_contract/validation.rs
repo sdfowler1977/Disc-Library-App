@@ -29,6 +29,13 @@ fn check(schema: &V, value: &V, path: &str, root: &V) -> Result<(), String> {
         })
     {
         if schema["enum"].is_array() && value.is_string() {
+            match path {
+                "dvd_remote.action" => return Err(format!("Unknown dvd_remote action {value}")),
+                "dvd_remote.keymap" | "dvd_remote.window" => {
+                    return Err(format!("Unknown {field} mode {value}"));
+                }
+                _ => {}
+            }
             let shown: String = value.to_string().chars().take(80).collect();
             if matches!(path, "hw_encoder_tuning.action" | "hw_encoder_tuning.codec") {
                 return Err(format!("Unknown {field} {shown} ({path})"));

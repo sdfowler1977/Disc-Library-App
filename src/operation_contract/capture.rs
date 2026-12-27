@@ -1,7 +1,8 @@
+use crate::capture_studio_widgets::{
+    CAPTURE_STUDIO_WIDGET as STUDIO, MACRO_PAD_WIDGET, PAD_KEY_COMMANDS,
+    STREAM_DECK_PAD_WIDGET as PAD,
+};
 use serde_json::{json, Value};
-
-const STUDIO: &str = "widget.disc-library.capture-studio";
-const PAD: &str = "widget.disc-library.stream-deck-pad";
 
 fn closed(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object", "properties": properties, "required": required, "additionalProperties": false})
@@ -59,7 +60,7 @@ fn variants(widget: Option<&str>) -> Vec<Value> {
             json!({"type":"string","enum":["cut","fade","swipe","luma_wipe"]}),
         ),
     ];
-    if widget != Some(PAD) {
+    if !matches!(widget, Some(PAD | MACRO_PAD_WIDGET)) {
         for (name, parameter) in required_text {
             result.push(command(
                 widget,
@@ -99,12 +100,10 @@ fn variants(widget: Option<&str>) -> Vec<Value> {
             let name = forwarded["properties"]["command"]["const"]
                 .as_str()
                 .unwrap();
-            if name == "save_replay_clip"
-                || !crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS.contains(&name)
-            {
+            if name == "save_replay_clip" || !PAD_KEY_COMMANDS.contains(&name) {
                 continue;
             }
-            forwarded["properties"]["widget"] = json!({"const":PAD});
+            forwarded["properties"]["widget"] = json!({"const":widget});
             forwarded["required"]
                 .as_array_mut()
                 .unwrap()
@@ -211,11 +210,14 @@ pub(super) fn properties(props: &mut Value) {
     );
     let mut state_props = serde_json::Map::new();
     state_props.insert(STUDIO.into(), json!({"anyOf":[{"type":"null"},studio]}));
-    state_props.insert(PAD.into(), json!({"anyOf":[{"type":"null"},pad]}));
+    for id in [PAD, MACRO_PAD_WIDGET] {
+        state_props.insert(id.into(), json!({"anyOf":[{"type":"null"},pad]}));
+    }
     let state = closed(Value::Object(state_props), &[]);
     let mut commands = variants(None);
     commands.extend(variants(Some(STUDIO)));
     commands.extend(variants(Some(PAD)));
+    commands.extend(variants(Some(MACRO_PAD_WIDGET)));
     let object = props
         .as_object_mut()
         .expect("operation properties must be an object");
@@ -264,7 +266,7 @@ mod tests {
             .iter()
             .any(|v| v["properties"]["command"]["const"] == "assign_key"
                 && v["required"].as_array().unwrap().contains(&json!("runs"))));
-        for name in crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS {
+        for name in PAD_KEY_COMMANDS {
             assert!(
                 commands
                     .iter()

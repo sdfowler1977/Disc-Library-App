@@ -450,8 +450,15 @@ fn menu_features(all:&[serde_json::Value])->Vec<i32>{
         Some(pause)
     }
 }
-fn menu(_dir: &Path, root: &Path, _job: &Path, interactive: bool, _label: &str) -> R<serde_json::Value> {
+fn menu(_dir: &Path, root: &Path, _job: &Path, interactive: bool, label: &str) -> R<serde_json::Value> {
     let all = titles(root)?;
+    if interactive {
+        let (title, audio) = crate::dvd_remote_window::run_interactive_menu(root, label, &all)?;
+        let mut chosen = select(&all, title, audio)?;
+        prefer_english(&mut chosen);
+        chosen["manual_menu"] = json!(true);
+        return Ok(chosen);
+    }
     let features = menu_features(&all);
     let title = *features
         .first()
@@ -480,9 +487,6 @@ fn menu(_dir: &Path, root: &Path, _job: &Path, interactive: bool, _label: &str) 
         .unwrap_or(0) as i32;
     let mut chosen = select(&all, title as usize, 48512 | (stream & 7))?;
     prefer_english(&mut chosen);
-    if interactive {
-        chosen["manual_menu"] = json!(true);
-    }
     Ok(chosen)
 }
 // VLC can exit successfully at a read failure, sometimes even logging EOF.
