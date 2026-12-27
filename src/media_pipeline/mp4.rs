@@ -220,6 +220,7 @@ pub struct Mp4Writer {
     audio: Vec<AudioState>,
     subtitles: Vec<SubtitleState>,
     tags: MediaTags,
+    custom_ilst_body: Option<Vec<u8>>,
     chapters: Vec<MarkerSpan>,
     quicktime_brand: bool,
     exclusive: bool,
@@ -350,6 +351,7 @@ impl Mp4Writer {
             audio: Vec::new(),
             subtitles: Vec::new(),
             tags: tags.clone(),
+            custom_ilst_body: None,
             chapters: chapters.to_vec(),
             quicktime_brand,
             exclusive,
@@ -361,6 +363,17 @@ impl Mp4Writer {
         self.video_fourcc = *b"avc1";
         self.video_config_fourcc = *b"avcC";
         self.avcc_record = avcc_record;
+    }
+
+    /// Supply pre-encoded `ilst` item bytes (such as artist, album, lyrics,
+    /// and cover art) to be written directly inside `moov/udta/meta/ilst`
+    /// during [`Self::finish`] without a second full-file pass.
+    pub fn set_custom_ilst_body(&mut self, ilst_body: Vec<u8>) {
+        if ilst_body.is_empty() {
+            self.custom_ilst_body = None;
+        } else {
+            self.custom_ilst_body = Some(ilst_body);
+        }
     }
 
     /// Supply a custom visual sample entry fourcc (`avc1` / `hvc1`), its
@@ -1470,30 +1483,38 @@ impl Mp4Writer {
 
     /// The item list, holding only the tags a player shows.
     fn build_item_list(&self) -> Option<Vec<u8>> {
-        let mut items: Vec<Vec<u8>> = Vec::new();
-        let title = super::metadata::sanitize_text(&self.tags.title);
-        if !title.is_empty() {
-            items.push(ilst_text(b"\xa9nam", &title));
-        }
-        if let Some(show) = self.tags.show.as_deref() {
-            let show = super::metadata::sanitize_text(show);
-            if !show.is_empty() {
-                items.push(ilst_text(b"\xa9alb", &show));
+        let ilst_body = if let Some(custom) = self.custom_ilst_body.as_ref() {
+            if custom.is_empty() {
+                return None;
             }
-        }
-        if let Some(genre) = self.tags.genre.as_deref() {
-            let genre = super::metadata::sanitize_text(genre);
-            if !genre.is_empty() {
-                items.push(ilst_text(b"\xa9gen", &genre));
+            custom.clone()
+        } else {
+            let mut items: Vec<Vec<u8>> = Vec::new();
+            let title = super::metadata::sanitize_text(&self.tags.title);
+            if !title.is_empty() {
+                items.push(ilst_text(b"\xa9nam", &title));
             }
-        }
-        if items.is_empty() {
-            return None;
-        }
-        let mut ilst_body = Vec::new();
-        for item in items {
-            ilst_body.extend_from_slice(&item);
-        }
+            if let Some(show) = self.tags.show.as_deref() {
+                let show = super::metadata::sanitize_text(show);
+                if !show.is_empty() {
+                    items.push(ilst_text(b"\xa9alb", &show));
+                }
+            }
+            if let Some(genre) = self.tags.genre.as_deref() {
+                let genre = super::metadata::sanitize_text(genre);
+                if !genre.is_empty() {
+                    items.push(ilst_text(b"\xa9gen", &genre));
+                }
+            }
+            if items.is_empty() {
+                return None;
+            }
+            let mut body = Vec::new();
+            for item in items {
+                body.extend_from_slice(&item);
+            }
+            body
+        };
         let ilst = box_wrap(b"ilst", &ilst_body);
 
         let mut hdlr_body = Vec::with_capacity(24);

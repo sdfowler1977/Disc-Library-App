@@ -101,16 +101,103 @@ impl Lyrics {
     ///
     /// A clip cut out of the middle of a song starts later than the song
     /// does, so the times of its lines are moved back by the moment the
-    /// clip starts. A line that would fall before the start of the clip is
-    /// kept and given a time of zero, because the words are still sung
-    /// inside the clip.
+    /// clip starts. Earlier superseded lines are dropped; only a line that
+    /// is still active across `offset_ms` is retained at time zero.
     pub fn shifted(&self, offset_ms: i64) -> Lyrics {
-        let mut out = self.clone();
-        for line in &mut out.lines {
-            line.time_ms = (line.time_ms - offset_ms).max(0);
-        }
+        self.for_clip_with_silences(offset_ms, i64::MAX, &[])
+    }
+
+    /// The slice of this document that belongs to a clip spanning
+    /// `[start_ms, end_ms)`.
+    ///
+    /// Lines starting at or after `end_ms` belong to later clips and are
+    /// dropped. Lines starting before `start_ms` are dropped except for the
+    /// single immediately preceding non-empty line when it actually continues
+    /// across `start_ms` (not cleared by an empty timestamp, not replaced by a
+    /// line at `start_ms`, and not terminated by an intervening silence).
+    pub fn for_clip(&self, start_ms: i64, end_ms: i64) -> Lyrics {
+        self.for_clip_with_silences(start_ms, end_ms, &[])
+    }
+
+    /// The slice of this document belonging to `[start_ms, end_ms)`, using
+    /// detected `(silence_start_ms, silence_duration_ms)` runs to determine
+    /// whether a lyric before `start_ms` ended before the clip began.
+    pub fn for_clip_with_silences(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        silence_runs: &[(u64, u64)],
+    ) -> Lyrics {
+        let mut out = Lyrics {
+            lines: Vec::new(),
+            plain: Vec::new(),
+            metadata: self.metadata.clone(),
+        };
         out.metadata
-            .insert("offset".to_owned(), format!("{offset_ms}"));
+            .insert("offset".to_owned(), format!("{start_ms}"));
+        if end_ms <= start_ms {
+            return out;
+        }
+        if self.lines.is_empty() {
+            if start_ms <= 0 {
+                out.plain = self.plain.clone();
+            }
+            return out;
+        }
+
+        let mut sorted = self.lines.clone();
+        sorted.sort_by_key(|line| line.time_ms);
+
+        let has_line_at_start = sorted
+            .iter()
+            .any(|line| line.time_ms == start_ms && !line.text.trim().is_empty());
+
+        if !has_line_at_start {
+            if let Some(prev) = sorted.iter().rev().find(|line| line.time_ms < start_ms) {
+                let text_present = !prev.text.trim().is_empty();
+                let ended_by_silence = silence_runs.iter().any(|&(sil_start, sil_dur)| {
+                    if sil_dur == 0 {
+                        return false;
+                    }
+                    let s = sil_start as i64;
+                    let e = sil_start.saturating_add(sil_dur) as i64;
+                    e > prev.time_ms && s < start_ms && (s >= prev.time_ms || e >= start_ms)
+                });
+                if text_present && !ended_by_silence {
+                    out.lines.push(TimedLine {
+                        time_ms: 0,
+                        text: prev.text.clone(),
+                    });
+                }
+            }
+        }
+
+        for line in sorted {
+            if line.time_ms < start_ms || line.time_ms >= end_ms {
+                continue;
+            }
+            if line.text.trim().is_empty() {
+                if out
+                    .lines
+                    .last()
+                    .is_some_and(|last| !last.text.trim().is_empty())
+                {
+                    out.lines.push(TimedLine {
+                        time_ms: line.time_ms - start_ms,
+                        text: String::new(),
+                    });
+                }
+                continue;
+            }
+            out.lines.push(TimedLine {
+                time_ms: line.time_ms - start_ms,
+                text: line.text,
+            });
+        }
+
+        if !out.lines.iter().any(|line| !line.text.trim().is_empty()) {
+            out.lines.clear();
+        }
         out
     }
 }
@@ -347,6 +434,20 @@ fn read_embedded(path: &Path) -> R<Found> {
             crate::audio_track_splitter::mp4_audio::read_mp4_items(&mut tags, &ilst);
             tags
         }
+        crate::audio_track_splitter::stream::InputFormat::Mkv => {
+            let Ok(meta) = crate::media_pipeline::mkv::read_mkv_metadata(path) else {
+                return Ok(empty());
+            };
+            let mut tags = crate::audio_track_splitter::tags::TrackTags::default();
+            for (name, value) in &meta.tags {
+                let key = name.trim().to_ascii_uppercase();
+                if matches!(key.as_str(), "LYRICS" | "UNSYNCEDLYRICS") && !value.trim().is_empty() {
+                    tags.lyrics = Some(value.clone());
+                    break;
+                }
+            }
+            tags
+        }
         _ => crate::audio_track_splitter::tags::read_input_tags(format, &head),
     };
     let Some(text) = tags.lyrics else {
@@ -522,8 +623,61 @@ mod tests {
     fn a_line_before_the_start_of_the_clip_is_held_at_zero() {
         let lyrics = parse("[00:05.00]Early line\n");
         let shifted = lyrics.shifted(20_000);
+        assert_eq!(shifted.lines.len(), 1);
         assert_eq!(shifted.lines[0].time_ms, 0);
         assert_eq!(shifted.lines[0].text, "Early line");
+    }
+
+    #[test]
+    fn clip_slicing_keeps_only_the_clips_own_lines_and_a_continuing_line() {
+        let lyrics = parse(
+            "[00:01.00]Clip one first\n\
+             [00:03.00]Clip one second\n\
+             [00:07.00]Clip two line\n\
+             [00:12.00]Clip three line\n",
+        );
+        let silences = [(4_000u64, 1_200u64), (9_200u64, 1_200u64)];
+
+        let clip1 = lyrics.for_clip_with_silences(0, 5_200, &silences);
+        assert_eq!(clip1.lines.len(), 2);
+        assert_eq!(clip1.lines[0].time_ms, 1_000);
+        assert_eq!(clip1.lines[1].time_ms, 3_000);
+
+        let clip2 = lyrics.for_clip_with_silences(5_200, 10_400, &silences);
+        assert_eq!(clip2.lines.len(), 1);
+        assert_eq!(clip2.lines[0].time_ms, 1_800);
+        assert_eq!(clip2.lines[0].text, "Clip two line");
+
+        let clip3 = lyrics.for_clip_with_silences(10_400, 14_400, &silences);
+        assert_eq!(clip3.lines.len(), 1);
+        assert_eq!(clip3.lines[0].time_ms, 1_600);
+        assert_eq!(clip3.lines[0].text, "Clip three line");
+
+        // Without silence or a clear marker, only the single line active across
+        // the boundary continues at zero; earlier superseded lines are dropped.
+        let bridging = parse(
+            "[00:01.00]Superseded line\n\
+             [00:04.80]Continuing across start\n\
+             [00:07.00]Inside clip\n\
+             [00:12.00]After clip\n",
+        );
+        let sliced = bridging.for_clip(5_200, 10_400);
+        assert_eq!(sliced.lines.len(), 2);
+        assert_eq!(sliced.lines[0].time_ms, 0);
+        assert_eq!(sliced.lines[0].text, "Continuing across start");
+        assert_eq!(sliced.lines[1].time_ms, 1_800);
+        assert_eq!(sliced.lines[1].text, "Inside clip");
+
+        // An empty clear timestamp before clip start ends the preceding line.
+        let cleared = parse(
+            "[00:03.00]Ended line\n\
+             [00:04.50]\n\
+             [00:07.00]Inside clip\n",
+        );
+        let sliced_cleared = cleared.for_clip(5_200, 10_400);
+        assert_eq!(sliced_cleared.lines.len(), 1);
+        assert_eq!(sliced_cleared.lines[0].time_ms, 1_800);
+        assert_eq!(sliced_cleared.lines[0].text, "Inside clip");
     }
 
     #[test]

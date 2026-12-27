@@ -20,16 +20,103 @@ pub mod identify;
 pub mod lyrics;
 pub mod reencode;
 
+use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
+use crate::audio_track_splitter::stream::InputFormat;
 use crate::audio_track_splitter::tags::{CoverImage, TrackTags};
 pub type R<T> = Result<T, String>;
-use crate::media_pipeline::types::MediaTags;
+use crate::media_pipeline::types::{MediaTags, MemoryPolicy};
+use crate::memory_budget::{BudgetPolicy, ResourceMode, UNBOUNDED_CEILING};
 
 use detect::DetectSettings;
+
+/// Monotonic sequence for on-demand R16 memory-budget leases.
+static RESOURCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// RAII lease tying an active music video rip memory reservation to the
+/// process-wide R16 [`crate::memory_budget`] residency ledger.
+pub(crate) struct BudgetLease {
+    name: String,
+}
+
+impl Drop for BudgetLease {
+    fn drop(&mut self) {
+        crate::memory_budget::unload_shared(&self.name);
+    }
+}
+
+/// Reserve `bytes` against the active R16 memory budget before allocating
+/// streaming buffers. In YOLO mode software caps are lifted so no ceiling
+/// refusal occurs; in Standard and Performance modes an over-budget request
+/// returns a truthful allocation-failure recovery error.
+pub(crate) fn acquire_budget(policy: &BudgetPolicy, phase: &str, bytes: u64) -> R<BudgetLease> {
+    let seq = RESOURCE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = format!("music_video_rip.{phase}.{seq}");
+    match crate::memory_budget::load_shared(&name, bytes, 0) {
+        Ok(_) => Ok(BudgetLease { name }),
+        Err(failure) => Err(format!(
+            "music_video_rip: {phase} requires {bytes} bytes which exceeds the active {} memory budget ceiling ({} bytes; {} bytes resident); switch to Performance or YOLO mode or raise memory_budget.ceiling_bytes",
+            policy.mode.label(),
+            failure.ceiling,
+            failure.resident,
+        )),
+    }
+}
+
+/// Worker concurrency under the active R16 resource policy:
+/// - Standard: conservative `RuntimeLimits::parallel_encodes`
+/// - Performance: scales toward half of usable host cores
+/// - YOLO: uncapped — uses all available CPU cores
+pub(crate) fn worker_count(policy: &BudgetPolicy, items: usize) -> usize {
+    if items <= 1 {
+        return 1;
+    }
+    let limits = policy.runtime_limits();
+    let max_workers = match policy.mode {
+        ResourceMode::Standard => limits.parallel_encodes,
+        ResourceMode::Performance => (limits.cpu_cores / 2).max(limits.parallel_encodes),
+        ResourceMode::Yolo => limits.cpu_cores,
+    };
+    max_workers.min(items).max(1)
+}
+
+/// Resolve the active R16 [`MemoryPolicy`] for media pipeline topology.
+pub(crate) fn active_memory_policy() -> MemoryPolicy {
+    match crate::memory_budget::shared_config().mode {
+        ResourceMode::Standard => MemoryPolicy::Standard,
+        ResourceMode::Performance => MemoryPolicy::Performance,
+        ResourceMode::Yolo => MemoryPolicy::Yolo,
+    }
+}
+
+/// Recognize the container format of `path` by reading only its leading 32
+/// bytes instead of loading the entire media file into memory.
+pub(crate) fn detect_file_format(path: &Path) -> Option<InputFormat> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 32];
+    let n = file.read(&mut head).ok()?;
+    crate::audio_track_splitter::stream::detect_format(&head[..n])
+}
+
+/// Summarize the active R16 resource policy and worker concurrency for
+/// operation reports.
+pub(crate) fn resource_budget_summary(policy: &BudgetPolicy, workers: usize) -> Value {
+    let limits = policy.runtime_limits();
+    let ceiling = policy.system_ceiling();
+    json!({
+        "mode": policy.mode.key(),
+        "ceiling_bytes": if ceiling == UNBOUNDED_CEILING { Value::Null } else { json!(ceiling) },
+        "software_caps_lifted": limits.software_caps_lifted,
+        "cpu_cores": limits.cpu_cores,
+        "workers": workers,
+    })
+}
 
 /// The name this operation is known by.
 pub const OPERATION: &str = "music_video_rip";
@@ -603,7 +690,9 @@ fn status(request: &RipRequest) -> R<Value> {
 /// Find the music videos inside a recording and report them.
 fn detect_action(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
     let input = input_path(request)?;
-    let detection = detect::detect(&input, settings)?;
+    let policy = crate::memory_budget::shared_system_policy();
+    let workers = worker_count(&policy, 2);
+    let detection = detect::detect_with_policy(&input, settings, &policy)?;
     Ok(json!({
         "action": "detect",
         "input": input.display().to_string(),
@@ -614,6 +703,7 @@ fn detect_action(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
             "confidence": rejected.confidence,
             "reason": rejected.reason,
         })).collect::<Vec<_>>(),
+        "resource_budget": resource_budget_summary(&policy, workers),
     }))
 }
 
@@ -714,7 +804,8 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
     let video_bitrate = request.video_bitrate_kbps.unwrap_or(DEFAULT_VIDEO_BITRATE_KBPS);
     let audio_bitrate = request.audio_bitrate_kbps.unwrap_or(DEFAULT_AUDIO_BITRATE_KBPS);
 
-    let detection = detect::detect(&input, settings)?;
+    let policy = crate::memory_budget::shared_system_policy();
+    let detection = detect::detect_with_policy(&input, settings, &policy)?;
     let identity = identify::identify(&input, catalog.as_deref())?;
     let cover = if write_cover {
         cover_for(request, &input)?
@@ -725,78 +816,114 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
 
     let artist = identity.artist.clone().unwrap_or_default();
     let album = identity.album.clone().unwrap_or_default();
-    let mut clips = Vec::new();
+    let default_title = identity.title.clone().unwrap_or_else(|| file_stem(&input));
+
+    struct ClipPlan {
+        segment: detect::Segment,
+        target: PathBuf,
+        clip_words: lyrics::Lyrics,
+        track_tags: TrackTags,
+        media_tags: MediaTags,
+    }
+
+    // Pre-validate every output path before cutting so overwrite, symlink, or
+    // template collision failures abort cleanly without partial writes.
+    let mut seen_targets: HashSet<PathBuf> = HashSet::new();
+    let mut plans: Vec<ClipPlan> = Vec::with_capacity(detection.segments.len());
     for segment in &detection.segments {
-        let title = identity
-            .title
-            .clone()
-            .unwrap_or_else(|| file_stem(&input));
+        let title = default_title.clone();
         let name = render_name(&template, segment.index, &title, &artist, &album)?;
         let file_name = format!("{}.{}", sanitize_name(&name), container.extension());
         let target = safe_output_path(&output_dir, &file_name, overwrite)?;
-        // The words belong to the whole recording, so the times of the lines
-        // are moved back by the moment the clip starts. A cut that copies
-        // the pictures begins at the last key frame at or before the
-        // boundary, so the clip starts a little before the boundary.
-        let clip_start = if cut_mode == "reencode" || container != cut::Container::Mp4 {
-            segment.start_ms
+        if !seen_targets.insert(target.clone()) {
+            return Err(format!(
+                "music_video_rip: multiple clips map to the same output file {}; include {{index}} in name_template",
+                target.display()
+            ));
+        }
+        // Align lyrics to the clip's actual [start_ms, end_ms) window so only
+        // lines belonging to this clip (and a line genuinely continuing across
+        // its start) are kept, with times shifted by the actual clip start.
+        let (clip_start, clip_end) = if cut_mode == "reencode" {
+            (segment.start_ms, segment.end_ms)
         } else {
-            cut::clip_start_ms(&input, segment.start_ms).unwrap_or(segment.start_ms)
+            cut::clip_bounds_ms(&input, segment.start_ms, segment.end_ms)
+                .unwrap_or((segment.start_ms, segment.end_ms))
         };
-        let clip_words = words.lyrics.shifted(clip_start as i64);
-        let track_tags = if write_tags {
+        let clip_words = words.lyrics.for_clip_with_silences(
+            clip_start as i64,
+            clip_end as i64,
+            &detection.silence_runs,
+        );
+        let mut track_tags = if write_tags {
             TrackTags {
                 title: Some(title.clone()),
                 artist: non_empty(&artist),
                 album: non_empty(&album),
                 lyrics: clip_words.tag_text(),
-                cover: cover.clone(),
                 ..TrackTags::default()
             }
         } else {
             TrackTags::default()
         };
+        if write_cover {
+            track_tags.cover = cover.clone();
+        }
         let media_tags = MediaTags {
             title,
             ..MediaTags::default()
         };
+        plans.push(ClipPlan {
+            segment: segment.clone(),
+            target,
+            clip_words,
+            track_tags,
+            media_tags,
+        });
+    }
+
+    let workers = worker_count(&policy, plans.len());
+    let run_one = |plan: &ClipPlan| -> R<Value> {
         let outcome = match cut_mode {
-            "reencode" => reencode::cut_mp4_reencoded(
+            "reencode" => reencode::cut_reencoded_with_options(
                 &input,
-                &target,
-                segment.start_ms,
-                segment.end_ms,
+                &plan.target,
+                plan.segment.start_ms,
+                plan.segment.end_ms,
+                container,
                 video_bitrate,
                 audio_bitrate,
-                &media_tags,
-                &track_tags,
+                &plan.media_tags,
+                &plan.track_tags,
+                overwrite,
+                &policy,
             )?,
-            _ => cut::cut(
+            _ => cut::cut_with_options(
                 &input,
-                &target,
-                segment.start_ms,
-                segment.end_ms,
+                &plan.target,
+                plan.segment.start_ms,
+                plan.segment.end_ms,
                 container,
-                &media_tags,
-                &track_tags,
+                &plan.media_tags,
+                &plan.track_tags,
+                overwrite,
+                &policy,
             )?,
         };
         let mut sidecar = None;
-        if write_sidecar && clip_words.is_timed() {
-            // The words are written beside the clip, under the name the
-            // clip itself has.
-            let sidecar_path = target.with_extension("lrc");
-            std::fs::write(&sidecar_path, lyrics::format_lrc(&clip_words))
+        if write_sidecar && plan.clip_words.is_timed() {
+            let sidecar_path = plan.target.with_extension("lrc");
+            std::fs::write(&sidecar_path, lyrics::format_lrc(&plan.clip_words))
                 .map_err(|e| format!("Cannot write {}: {e}", sidecar_path.display()))?;
             sidecar = Some(sidecar_path.display().to_string());
         }
-        clips.push(json!({
-            "index": segment.index,
+        Ok(json!({
+            "index": plan.segment.index,
             "path": outcome.path.display().to_string(),
             "start_ms": outcome.start_ms,
             "end_ms": outcome.end_ms,
             "duration_ms": outcome.end_ms.saturating_sub(outcome.start_ms),
-            "confidence": segment.confidence,
+            "confidence": plan.segment.confidence,
             "bytes": outcome.bytes,
             "container": outcome.container.name(),
             "video_samples": outcome.video_samples,
@@ -805,13 +932,56 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
             "notes": outcome.notes,
             "lyrics": {
                 "source": words.source,
-                "found": !words.lyrics.is_empty(),
-                "timed": words.lyrics.is_timed(),
+                "found": !plan.clip_words.is_empty(),
+                "timed": plan.clip_words.is_timed(),
+                "line_count": plan.clip_words.lines.len(),
                 "sidecar": sidecar,
             },
-            "cover": cover.is_some(),
-        }));
-    }
+            "cover": outcome.cover_written,
+        }))
+    };
+
+    let clips: Vec<Value> = if workers <= 1 || plans.len() <= 1 {
+        let mut out = Vec::with_capacity(plans.len());
+        for plan in &plans {
+            out.push(run_one(plan)?);
+        }
+        out
+    } else {
+        let next = AtomicUsize::new(0);
+        let results: Vec<std::sync::Mutex<Option<R<Value>>>> = (0..plans.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let next = &next;
+                let plans = &plans;
+                let results = &results;
+                let run_one = &run_one;
+                handles.push(scope.spawn(move || loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(plan) = plans.get(idx) else {
+                        break;
+                    };
+                    let res = run_one(plan);
+                    *results[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
+                }));
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
+        });
+        let mut out = Vec::with_capacity(plans.len());
+        for slot in results {
+            let res = slot
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .ok_or("music_video_rip: clip worker failed to produce a result")?;
+            out.push(res?);
+        }
+        out
+    };
 
     Ok(json!({
         "action": "rip",
@@ -834,6 +1004,7 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
             "confidence": rejected.confidence,
             "reason": rejected.reason,
         })).collect::<Vec<_>>(),
+        "resource_budget": resource_budget_summary(&policy, workers),
     }))
 }
 
@@ -883,14 +1054,10 @@ fn catalog_dir(request: &RipRequest) -> R<Option<PathBuf>> {
 fn container_for(request: &RipRequest, input: &Path) -> R<cut::Container> {
     let name = request.container.as_deref().unwrap_or(DEFAULT_CONTAINER);
     if name == "source" {
-        let bytes = std::fs::read(input)
-            .map_err(|e| format!("Cannot read {}: {e}", input.display()))?;
-        return Ok(
-            match crate::audio_track_splitter::stream::detect_format(&bytes) {
-                Some(crate::audio_track_splitter::stream::InputFormat::Mkv) => cut::Container::Mkv,
-                _ => cut::Container::Mp4,
-            },
-        );
+        return Ok(match detect_file_format(input) {
+            Some(InputFormat::Mkv) => cut::Container::Mkv,
+            _ => cut::Container::Mp4,
+        });
     }
     cut::Container::from_name(name)
         .ok_or_else(|| format!("music_video_rip: unknown container {name:?}"))
@@ -902,10 +1069,11 @@ fn cover_for(request: &RipRequest, input: &Path) -> R<Option<CoverImage>> {
         Some(value) => PathBuf::from(value),
         None => {
             let sidecar = input.with_extension("jpg");
-            if !sidecar.is_file() {
-                return Ok(None);
+            if sidecar.is_file() {
+                sidecar
+            } else {
+                return Ok(embedded_cover(input));
             }
-            sidecar
         }
     };
     reject_parent_dir(&path)?;
@@ -924,6 +1092,41 @@ fn cover_for(request: &RipRequest, input: &Path) -> R<Option<CoverImage>> {
         mime: mime.to_owned(),
         data,
     }))
+}
+
+/// Read embedded cover art from container headers (MP4 `covr` or Matroska
+/// `Attachments`) without loading media payloads into memory.
+fn embedded_cover(input: &Path) -> Option<CoverImage> {
+    match detect_file_format(input)? {
+        InputFormat::Mp4 => {
+            let moov = crate::media_pipeline::mp4::top_level_box(input, b"moov").ok()?;
+            let udta = crate::media_pipeline::mp4::find_box(&moov, b"udta")?;
+            let meta = crate::media_pipeline::mp4::find_box(udta, b"meta")?;
+            let ilst = crate::media_pipeline::mp4::find_box(meta.get(4..)?, b"ilst")?;
+            let mut tags = TrackTags::default();
+            crate::audio_track_splitter::mp4_audio::read_mp4_items(&mut tags, ilst);
+            tags.cover.filter(|c| !c.data.is_empty())
+        }
+        InputFormat::Mkv => {
+            let meta = crate::media_pipeline::mkv::read_mkv_metadata(input).ok()?;
+            meta.attachments
+                .into_iter()
+                .find(|att| {
+                    !att.data.is_empty()
+                        && (att.mime_type.starts_with("image/")
+                            || att.file_name.to_ascii_lowercase().starts_with("cover"))
+                })
+                .map(|att| CoverImage {
+                    mime: if att.mime_type.trim().is_empty() {
+                        "image/jpeg".to_owned()
+                    } else {
+                        att.mime_type
+                    },
+                    data: att.data,
+                })
+        }
+        _ => None,
+    }
 }
 
 /// The name of a file without its directory or its suffix.

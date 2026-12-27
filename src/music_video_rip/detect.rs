@@ -20,16 +20,22 @@
 //! Every bound the measurement runs on lives in [`DetectSettings`], so the
 //! caller decides how eager the detection is and how finely it looks.
 
+use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::audio_track_splitter::audio_codecs::PcmTrack;
-use crate::content_match::{MatchSettings, Sound};
 use super::R;
+use crate::audio_track_splitter::stream::InputFormat;
+use crate::media_pipeline::aac_lc::{self, AacLcStreamDecoder};
 use crate::media_pipeline::analysis;
+use crate::media_pipeline::h264::BaselineH264Decoder;
+use crate::media_pipeline::mkv::{self, MkvDemuxTrack};
 use crate::media_pipeline::mp4::{self, Mp4Track};
+use crate::memory_budget::BudgetPolicy;
 
 /// Every bound the detection runs on.
 ///
@@ -224,6 +230,8 @@ pub struct Detection {
     pub segments: Vec<Segment>,
     /// The places the detection considered a boundary and refused.
     pub rejected: Vec<Rejected>,
+    /// Detected silence runs `(start_ms, duration_ms)` across the recording.
+    pub silence_runs: Vec<(u64, u64)>,
 }
 
 /// A place the detection saw a boundary and would not keep.
@@ -240,18 +248,47 @@ pub struct Rejected {
 
 /// Measure a recording and report the music videos inside it.
 ///
-/// The same recording measured with the same settings always measures the
-/// same way.
+/// The sound and picture tracks are streamed independently without loading
+/// the full media file or decoded PCM track into memory, accounted under the
+/// active R16 resource policy, and analyzed concurrently across cores when
+/// the policy permits. The same recording measured with the same settings
+/// always measures the same way.
 pub fn detect(path: &Path, settings: &DetectSettings) -> R<Detection> {
-    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    let sound = analyse_sound(&bytes, path, settings);
-    let pictures = analyse_pictures(path, settings)?;
+    let policy = crate::memory_budget::shared_system_policy();
+    detect_with_policy(path, settings, &policy)
+}
+
+/// Measure a recording under an explicit R16 [`BudgetPolicy`].
+pub(crate) fn detect_with_policy(
+    path: &Path,
+    settings: &DetectSettings,
+    policy: &BudgetPolicy,
+) -> R<Detection> {
+    let workers = super::worker_count(policy, 2);
+    let (sound, pictures) = if workers >= 2 {
+        std::thread::scope(|scope| {
+            let sound_handle = scope.spawn(|| analyse_sound(path, settings, policy));
+            let picture_result = analyse_pictures(path, settings, policy);
+            let sound_result = sound_handle
+                .join()
+                .unwrap_or_else(|_| Err("music_video_rip: audio analysis worker panicked".into()));
+            Ok::<_, String>((sound_result?, picture_result?))
+        })?
+    } else {
+        let sound = analyse_sound(path, settings, policy)?;
+        let pictures = analyse_pictures(path, settings, policy)?;
+        (sound, pictures)
+    };
     Ok(join(&sound, &pictures, settings))
 }
 
 // ---------------------------------------------------------------------------
-// The sound
+// The sound (streaming)
 // ---------------------------------------------------------------------------
+
+/// The number of quantized frequency bins a spectral frame is drawn from
+/// (matching `content_match::PEAK_ALPHABET`).
+const PEAK_ALPHABET: usize = 64;
 
 /// What the recording sounds like.
 #[derive(Clone, Debug, Default)]
@@ -264,162 +301,678 @@ struct SoundAnalysis {
     spectral_change: Vec<f64>,
     spectral_hop_ms: u64,
     onsets: Vec<u64>,
-    spectral_frames: Vec<Vec<u8>>,
     tempo_bpm: Option<f64>,
 }
 
-/// Read the sound of a recording.
-///
-/// The sound is read as PCM: the recording's own audio track is decoded, or
-/// the whole file is read as one block of samples when the container does
-/// not say what it holds.
-fn analyse_sound(bytes: &[u8], path: &Path, settings: &DetectSettings) -> SoundAnalysis {
-    let mut analysis = SoundAnalysis {
+/// Streaming sound analyzer that computes RMS levels, silence runs, spectral
+/// peak changes, onsets, and tempo in O(window + FFT) memory as decoded PCM
+/// chunks arrive.
+struct SoundStreamAnalyzer {
+    sample_rate: u32,
+    channels: usize,
+    total_frames: u64,
+    level_hop_ms: u64,
+    spectral_hop_ms: u64,
+    silence_db: f64,
+    spectral_change_percent: u32,
+    tempo_min_bpm: f64,
+    tempo_max_bpm: f64,
+    // RMS rolling window
+    rms_window_samples: usize,
+    rms_step_samples: usize,
+    rms_buf: Vec<f32>,
+    rms_skip: usize,
+    levels: Vec<f64>,
+    // Spectral rolling window
+    fft_size: usize,
+    fft_hop_samples: usize,
+    peak_floor_percent: u32,
+    peaks_per_frame: usize,
+    peak_tolerance: u8,
+    hann: Vec<f64>,
+    twiddles: Vec<Vec<(f64, f64)>>,
+    mono_buf: Vec<f32>,
+    mono_skip: usize,
+    prev_peaks: Option<Vec<u8>>,
+    spectral_change: Vec<f64>,
+}
+
+impl SoundStreamAnalyzer {
+    fn new(sample_rate: u32, channels: usize, settings: &DetectSettings) -> Self {
+        let rate = u64::from(sample_rate.max(1));
+        let channels = channels.max(1);
+        let level_hop_ms = settings.level_hop_ms.max(1);
+        let spectral_hop_ms = settings.frame_hop_ms.max(1);
+        let window_frames = ((settings.level_window_ms.max(1) * rate) / 1000).max(1) as usize;
+        let hop_frames = ((level_hop_ms * rate) / 1000).max(1) as usize;
+
+        let fft_size = settings.fft_size as usize;
+        let fft_enabled = fft_size >= 16 && (fft_size & (fft_size - 1)) == 0;
+        let fft_hop_samples = ((spectral_hop_ms * rate) / 1000).max(1) as usize;
+        let (hann, twiddles) = if fft_enabled {
+            let hann: Vec<f64> = (0..fft_size)
+                .map(|i| {
+                    0.5 - 0.5
+                        * (2.0 * std::f64::consts::PI * i as f64 / (fft_size - 1) as f64).cos()
+                })
+                .collect();
+            let stages = usize::BITS - fft_size.leading_zeros() - 1;
+            let twiddles: Vec<Vec<(f64, f64)>> = (1..=stages)
+                .map(|stage| {
+                    let len = 1usize << stage;
+                    let angle = -2.0 * std::f64::consts::PI / len as f64;
+                    (0..len / 2)
+                        .map(|k| ((k as f64 * angle).cos(), (k as f64 * angle).sin()))
+                        .collect()
+                })
+                .collect();
+            (hann, twiddles)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        Self {
+            sample_rate: sample_rate.max(1),
+            channels,
+            total_frames: 0,
+            level_hop_ms,
+            spectral_hop_ms,
+            silence_db: settings.silence_db,
+            spectral_change_percent: settings.spectral_change_percent,
+            tempo_min_bpm: settings.tempo_min_bpm,
+            tempo_max_bpm: settings.tempo_max_bpm,
+            rms_window_samples: window_frames * channels,
+            rms_step_samples: hop_frames * channels,
+            rms_buf: Vec::with_capacity(window_frames * channels * 2),
+            rms_skip: 0,
+            levels: Vec::new(),
+            fft_size: if fft_enabled { fft_size } else { 0 },
+            fft_hop_samples,
+            peak_floor_percent: settings.peak_floor_percent,
+            peaks_per_frame: settings.peaks_per_frame.max(1) as usize,
+            peak_tolerance: settings.peak_tolerance.min(u32::from(u8::MAX)) as u8,
+            hann,
+            twiddles,
+            mono_buf: Vec::with_capacity(fft_size.saturating_mul(2)),
+            mono_skip: 0,
+            prev_peaks: None,
+            spectral_change: Vec::new(),
+        }
+    }
+
+    /// Feed one chunk of interleaved `f32` PCM samples into the streaming
+    /// analyzers.
+    fn push_interleaved(&mut self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        let usable = (samples.len() / self.channels) * self.channels;
+        if usable == 0 {
+            return;
+        }
+        let samples = &samples[..usable];
+        self.total_frames += (usable / self.channels) as u64;
+
+        // 1. RMS rolling level windows.
+        let rms_input = if self.rms_skip > 0 {
+            if self.rms_skip >= samples.len() {
+                self.rms_skip -= samples.len();
+                &samples[0..0]
+            } else {
+                let slice = &samples[self.rms_skip..];
+                self.rms_skip = 0;
+                slice
+            }
+        } else {
+            samples
+        };
+        if !rms_input.is_empty() {
+            self.rms_buf.extend_from_slice(rms_input);
+            let mut offset = 0usize;
+            while offset + self.rms_window_samples <= self.rms_buf.len() {
+                let slice = &self.rms_buf[offset..offset + self.rms_window_samples];
+                let mut sum = 0.0f64;
+                for &sample in slice {
+                    sum += f64::from(sample) * f64::from(sample);
+                }
+                let rms = (sum / slice.len().max(1) as f64).sqrt();
+                let db = if rms > 0.0 { 20.0 * rms.log10() } else { -120.0 };
+                self.levels.push(db.max(-120.0));
+                offset += self.rms_step_samples;
+            }
+            if offset > 0 {
+                if offset >= self.rms_buf.len() {
+                    self.rms_skip = offset - self.rms_buf.len();
+                    self.rms_buf.clear();
+                } else {
+                    self.rms_buf.drain(..offset);
+                }
+            }
+        }
+
+        // 2. Spectral peak rolling FFT windows on mono downmix.
+        if self.fft_size == 0 {
+            return;
+        }
+        let frames = usable / self.channels;
+        let mono_start = if self.mono_skip > 0 {
+            if self.mono_skip >= frames {
+                self.mono_skip -= frames;
+                return;
+            }
+            let skip = self.mono_skip;
+            self.mono_skip = 0;
+            skip
+        } else {
+            0
+        };
+        if self.channels == 1 {
+            self.mono_buf.extend_from_slice(&samples[mono_start..]);
+        } else {
+            let inv = 1.0 / self.channels as f32;
+            for frame in samples[mono_start * self.channels..].chunks_exact(self.channels) {
+                let sum: f32 = frame.iter().copied().sum();
+                self.mono_buf.push(sum * inv);
+            }
+        }
+
+        let n = self.fft_size;
+        let mut offset = 0usize;
+        let mut re = vec![0.0f64; n];
+        let mut im = vec![0.0f64; n];
+        let mut mag = vec![0.0f64; n / 2 + 1];
+        while offset + n <= self.mono_buf.len() {
+            for i in 0..n {
+                re[i] = f64::from(self.mono_buf[offset + i]) * self.hann[i];
+                im[i] = 0.0;
+            }
+            fft_inplace(&mut re, &mut im, &self.twiddles);
+            for i in 0..=n / 2 {
+                mag[i] = (re[i] * re[i] + im[i] * im[i]).sqrt();
+            }
+            let current = extract_peaks(&mag, self.peak_floor_percent, self.peaks_per_frame);
+            if let Some(previous) = self.prev_peaks.as_ref() {
+                let change = peak_change_percent(previous, &current, self.peak_tolerance);
+                self.spectral_change.push(change);
+            }
+            self.prev_peaks = Some(current);
+            offset += self.fft_hop_samples;
+        }
+        if offset > 0 {
+            if offset >= self.mono_buf.len() {
+                self.mono_skip = offset - self.mono_buf.len();
+                self.mono_buf.clear();
+            } else {
+                self.mono_buf.drain(..offset);
+            }
+        }
+    }
+
+    /// Flush any remaining partial RMS windows and build the finished
+    /// [`SoundAnalysis`].
+    fn finish(mut self) -> SoundAnalysis {
+        let mut offset = 0usize;
+        while offset < self.rms_buf.len() {
+            let end = (offset + self.rms_window_samples).min(self.rms_buf.len());
+            let mut sum = 0.0f64;
+            for &sample in &self.rms_buf[offset..end] {
+                sum += f64::from(sample) * f64::from(sample);
+            }
+            let rms = (sum / (end - offset).max(1) as f64).sqrt();
+            let db = if rms > 0.0 { 20.0 * rms.log10() } else { -120.0 };
+            self.levels.push(db.max(-120.0));
+            offset += self.rms_step_samples;
+        }
+
+        let mut runs: Vec<(u64, u64)> = Vec::new();
+        let mut run_start: Option<usize> = None;
+        for (index, &level) in self.levels.iter().enumerate() {
+            if level <= self.silence_db {
+                if run_start.is_none() {
+                    run_start = Some(index);
+                }
+            } else if let Some(start) = run_start.take() {
+                let start_ms = start as u64 * self.level_hop_ms;
+                let end_ms = index as u64 * self.level_hop_ms;
+                runs.push((start_ms, end_ms.saturating_sub(start_ms)));
+            }
+        }
+        if let Some(start) = run_start {
+            let start_ms = start as u64 * self.level_hop_ms;
+            let end_ms = self.levels.len() as u64 * self.level_hop_ms;
+            runs.push((start_ms, end_ms.saturating_sub(start_ms)));
+        }
+
+        let mut onsets = Vec::new();
+        for (index, &change) in self.spectral_change.iter().enumerate() {
+            if change >= f64::from(self.spectral_change_percent) {
+                onsets.push(index as u64 * self.spectral_hop_ms);
+            }
+        }
+
+        let tempo_bpm = estimate_tempo(
+            &self.spectral_change,
+            self.spectral_hop_ms,
+            self.tempo_min_bpm,
+            self.tempo_max_bpm,
+        );
+
+        let duration_ms = self.total_frames * 1000 / u64::from(self.sample_rate.max(1));
+        SoundAnalysis {
+            available: self.total_frames > 0,
+            duration_ms,
+            levels: self.levels,
+            level_hop_ms: self.level_hop_ms,
+            silence_runs: runs,
+            spectral_change: self.spectral_change,
+            spectral_hop_ms: self.spectral_hop_ms,
+            onsets,
+            tempo_bpm,
+        }
+    }
+}
+
+fn fft_inplace(re: &mut [f64], im: &mut [f64], twiddles: &[Vec<(f64, f64)>]) {
+    let n = re.len();
+    if n < 2 {
+        return;
+    }
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    let mut stage = 0usize;
+    while len <= n {
+        let tw = &twiddles[stage];
+        let half = len / 2;
+        let mut start = 0usize;
+        while start < n {
+            for k in 0..half {
+                let (wr, wi) = tw[k];
+                let a = start + k;
+                let b = a + half;
+                let tr = re[b] * wr - im[b] * wi;
+                let ti = re[b] * wi + im[b] * wr;
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] += tr;
+                im[a] += ti;
+            }
+            start += len;
+        }
+        len <<= 1;
+        stage += 1;
+    }
+}
+
+fn extract_peaks(mag: &[f64], peak_floor_percent: u32, peaks_per_frame: usize) -> Vec<u8> {
+    let max = mag.iter().copied().fold(0.0f64, f64::max);
+    if max <= 0.0 {
+        return Vec::new();
+    }
+    let floor = max * f64::from(peak_floor_percent) / 100.0;
+    let mut peaks: Vec<(f64, usize)> = Vec::new();
+    if mag.len() >= 3 {
+        for i in 1..mag.len() - 1 {
+            if mag[i] > mag[i - 1] && mag[i] >= mag[i + 1] && mag[i] >= floor {
+                peaks.push((mag[i], i));
+            }
+        }
+    }
+    peaks.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+    peaks.truncate(peaks_per_frame);
+    let mut bins: Vec<u8> = peaks
+        .iter()
+        .map(|(_, bin)| ((*bin as u64 * PEAK_ALPHABET as u64) / mag.len() as u64) as u8)
+        .collect();
+    bins.sort_unstable();
+    bins.dedup();
+    bins
+}
+
+fn peak_change_percent(previous: &[u8], current: &[u8], tolerance: u8) -> f64 {
+    let mut matched = 0usize;
+    let mut left = previous.iter().peekable();
+    for peak in current {
+        while let Some(candidate) = left.peek() {
+            if **candidate < peak.saturating_sub(tolerance) {
+                left.next();
+            } else {
+                break;
+            }
+        }
+        if let Some(candidate) = left.peek() {
+            if (**candidate).abs_diff(*peak) <= tolerance {
+                matched += 1;
+                left.next();
+            }
+        }
+    }
+    let union = previous.len() + current.len() - matched;
+    if union == 0 {
+        0.0
+    } else {
+        (1.0 - matched as f64 / union as f64) * 100.0
+    }
+}
+
+/// Stream and analyze the sound track of a recording without loading the full
+/// media file or full decoded PCM buffer into memory.
+fn analyse_sound(
+    path: &Path,
+    settings: &DetectSettings,
+    policy: &BudgetPolicy,
+) -> R<SoundAnalysis> {
+    let empty = || SoundAnalysis {
         level_hop_ms: settings.level_hop_ms.max(1),
-        // The spectrum is measured once every `frame_hop_ms`, so the times
-        // of the changes are counted in that same span.
         spectral_hop_ms: settings.frame_hop_ms.max(1),
         ..SoundAnalysis::default()
     };
-    let Some(track) = read_sound(bytes, path) else {
-        return analysis;
+    let Some(format) = super::detect_file_format(path) else {
+        return Ok(empty());
     };
-    if track.samples.is_empty() {
-        return analysis;
+    match format {
+        InputFormat::Mp4 => analyse_sound_mp4(path, settings, policy),
+        InputFormat::Mkv => analyse_sound_mkv(path, settings, policy),
+        InputFormat::Wav => analyse_sound_wav_stream(path, settings, policy),
+        other => analyse_sound_fallback(path, other, settings, policy),
     }
-    analysis.available = true;
-    let rate = u64::from(track.sample_rate.max(1));
-    let channels = track.channels.max(1);
-    analysis.duration_ms = track.frames() as u64 * 1000 / rate;
-
-    // The window and the hop are measured in milliseconds, so they are
-    // turned into the number of frames they cover before the sound is
-    // walked. The samples of a track are interleaved, so a frame of the
-    // track is as many samples as it has channels.
-    let window_frames = ((settings.level_window_ms.max(1) as u64 * rate) / 1000).max(1) as usize;
-    let hop_frames = ((settings.level_hop_ms.max(1) as u64 * rate) / 1000).max(1) as usize;
-    let window = window_frames * channels;
-    let step = hop_frames * channels;
-    let mut levels = Vec::new();
-    let mut index = 0usize;
-    while index < track.samples.len() {
-        let end = (index + window).min(track.samples.len());
-        let mut sum = 0.0f64;
-        for sample in &track.samples[index..end] {
-            sum += f64::from(*sample) * f64::from(*sample);
-        }
-        let rms = (sum / (end - index).max(1) as f64).sqrt();
-        let db = if rms > 0.0 { 20.0 * rms.log10() } else { -120.0 };
-        levels.push(db.max(-120.0));
-        index += step;
-    }
-    analysis.levels = levels;
-
-    let mut runs: Vec<(u64, u64)> = Vec::new();
-    let mut run_start: Option<usize> = None;
-    for (index, &level) in analysis.levels.iter().enumerate() {
-        if level <= settings.silence_db {
-            if run_start.is_none() {
-                run_start = Some(index);
-            }
-        } else if let Some(start) = run_start.take() {
-            let start_ms = start as u64 * analysis.level_hop_ms;
-            let end_ms = index as u64 * analysis.level_hop_ms;
-            runs.push((start_ms, end_ms.saturating_sub(start_ms)));
-        }
-    }
-    if let Some(start) = run_start {
-        let start_ms = start as u64 * analysis.level_hop_ms;
-        let end_ms = analysis.levels.len() as u64 * analysis.level_hop_ms;
-        runs.push((start_ms, end_ms.saturating_sub(start_ms)));
-    }
-    analysis.silence_runs = runs;
-
-    // The spectrum is measured on one channel: the samples of a track are
-    // interleaved, and a spectrum taken over interleaved samples reads
-    // every pitch an octave too low.
-    let mono = if channels <= 1 {
-        track.samples.clone()
-    } else {
-        track
-            .samples
-            .chunks(channels)
-            .map(|frame| frame.iter().sum::<f32>() / channels as f32)
-            .collect()
-    };
-    let sound = Sound {
-        samples: mono,
-        sample_rate: track.sample_rate,
-    };
-    let match_settings = MatchSettings {
-        fft_size: settings.fft_size.max(16),
-        // The matcher steps its spectral frames by samples, so the span of
-        // a frame in milliseconds is turned into the samples it covers.
-        frame_hop: ((settings.frame_hop_ms.max(1) as u64 * rate) / 1000).max(1) as u32,
-        peak_floor_percent: settings.peak_floor_percent,
-        peaks_per_frame: settings.peaks_per_frame.max(1),
-        peak_tolerance: settings.peak_tolerance,
-        ..MatchSettings::default()
-    };
-    let frames = crate::content_match::spectral_peaks(&sound, &match_settings);
-    analysis.spectral_frames = frames.clone();
-    let tolerance = settings.peak_tolerance.min(u32::from(u8::MAX)) as u8;
-    let mut changes = Vec::new();
-    for index in 1..frames.len() {
-        let previous = &frames[index - 1];
-        let current = &frames[index];
-        let mut matched = 0usize;
-        let mut left = previous.iter().peekable();
-        for peak in current {
-            while let Some(candidate) = left.peek() {
-                if **candidate < peak.saturating_sub(tolerance) {
-                    left.next();
-                } else {
-                    break;
-                }
-            }
-            if let Some(candidate) = left.peek() {
-                if (**candidate).abs_diff(*peak) <= tolerance {
-                    matched += 1;
-                    left.next();
-                }
-            }
-        }
-        let union = previous.len() + current.len() - matched;
-        let change = if union == 0 {
-            0.0
-        } else {
-            1.0 - matched as f64 / union as f64
-        };
-        changes.push(change * 100.0);
-    }
-    analysis.spectral_change = changes;
-
-    let mut onsets = Vec::new();
-    for (index, &change) in analysis.spectral_change.iter().enumerate() {
-        if change >= settings.spectral_change_percent as f64 {
-            onsets.push(index as u64 * analysis.spectral_hop_ms);
-        }
-    }
-    analysis.onsets = onsets;
-
-    analysis.tempo_bpm = estimate_tempo(
-        &analysis.spectral_change,
-        analysis.spectral_hop_ms,
-        settings.tempo_min_bpm,
-        settings.tempo_max_bpm,
-    );
-    analysis
 }
 
-/// Read the sound of a recording as PCM.
-///
-/// The recording's own audio track is decoded when the container names one.
-/// A recording that carries no sound, or a sound this product cannot read,
-/// is reported as carrying none rather than as an error.
-fn read_sound(bytes: &[u8], path: &Path) -> Option<PcmTrack> {
-    let format = crate::audio_track_splitter::stream::detect_format(bytes)?;
-    crate::audio_track_splitter::stream::decode_input(format, bytes, path).ok()
+/// Stream audio from an MP4 container sample by sample.
+fn analyse_sound_mp4(
+    path: &Path,
+    settings: &DetectSettings,
+    policy: &BudgetPolicy,
+) -> R<SoundAnalysis> {
+    let empty = || SoundAnalysis {
+        level_hop_ms: settings.level_hop_ms.max(1),
+        spectral_hop_ms: settings.frame_hop_ms.max(1),
+        ..SoundAnalysis::default()
+    };
+    let Ok(tracks) = mp4::read_tracks(path) else {
+        return Ok(empty());
+    };
+    let mut audio_tracks: Vec<&Mp4Track> = tracks.iter().filter(|t| t.is_audio()).collect();
+    if audio_tracks.is_empty() {
+        return Ok(empty());
+    }
+    crate::audio_track_splitter::audio_codecs::order_english_first(
+        &mut audio_tracks,
+        |track| track.language,
+        |track| usize::from(track.channels.max(1)),
+        |track| track.name.as_str(),
+    );
+    let track = audio_tracks[0];
+    let max_sample = track.sizes.iter().copied().max().unwrap_or(0) as u64;
+    let stream_work_bytes = max_sample
+        .saturating_add(256 * 1024)
+        .saturating_add(u64::from(settings.fft_size) * 32);
+    let _lease = super::acquire_budget(policy, "detect_audio_mp4", stream_work_bytes)?;
+
+    if track.codec == "mp4a" {
+        let (rate, channels) = aac_lc::validate_aac_lc_config(&track.aac_config())
+            .unwrap_or((track.sample_rate.max(1), track.channels.max(1)));
+        let channels = usize::from(channels.max(1));
+        let Ok(mut decoder) = AacLcStreamDecoder::new(channels, rate) else {
+            return Ok(empty());
+        };
+        let mut analyzer = SoundStreamAnalyzer::new(rate, channels, settings);
+        let mut file =
+            File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+        let mut sample_buf = Vec::new();
+        let mut pcm_chunk = Vec::with_capacity(1024 * channels);
+        for index in 0..track.sizes.len() {
+            mp4::read_sample_into(&mut file, track, index, &mut sample_buf)?;
+            pcm_chunk.clear();
+            if decoder.decode_frame(&sample_buf, &mut pcm_chunk).is_ok() {
+                analyzer.push_interleaved(&pcm_chunk);
+            }
+        }
+        return Ok(analyzer.finish());
+    }
+
+    if track.codec == "alac" && !track.alac_cookie.is_empty() {
+        let channels = usize::from(track.channels.max(1));
+        let rate = track.sample_rate.max(1);
+        let mut analyzer = SoundStreamAnalyzer::new(rate, channels, settings);
+        let mut file =
+            File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+        let mut sample_buf = Vec::new();
+        let mut batch: Vec<Vec<u8>> = Vec::with_capacity(32);
+        for index in 0..track.sizes.len() {
+            mp4::read_sample_into(&mut file, track, index, &mut sample_buf)?;
+            batch.push(sample_buf.clone());
+            if batch.len() >= 32 || index + 1 == track.sizes.len() {
+                if let Ok(decoded) =
+                    crate::audio_track_splitter::audio_codecs::alac::decode_alac_packets(
+                        &track.alac_cookie,
+                        &batch,
+                    )
+                {
+                    analyzer.push_interleaved(&decoded.samples);
+                }
+                batch.clear();
+            }
+        }
+        return Ok(analyzer.finish());
+    }
+
+    // Fallback for less-common MP4 audio codecs under R16 budget accounting.
+    analyse_sound_fallback(path, InputFormat::Mp4, settings, policy)
+}
+
+/// Stream audio from a Matroska container block by block without loading the
+/// file or decoded PCM track into memory.
+fn analyse_sound_mkv(
+    path: &Path,
+    settings: &DetectSettings,
+    policy: &BudgetPolicy,
+) -> R<SoundAnalysis> {
+    let empty = || SoundAnalysis {
+        level_hop_ms: settings.level_hop_ms.max(1),
+        spectral_hop_ms: settings.frame_hop_ms.max(1),
+        ..SoundAnalysis::default()
+    };
+    let meta = mkv::read_mkv_metadata(path)?;
+    let mut audio_tracks: Vec<&MkvDemuxTrack> =
+        meta.tracks.iter().filter(|t| t.track_type == 2).collect();
+    if audio_tracks.is_empty() {
+        return Ok(empty());
+    }
+    crate::audio_track_splitter::audio_codecs::order_english_first(
+        &mut audio_tracks,
+        |track| track.language,
+        |track| usize::from(track.channels.max(1)),
+        |track| track.name.as_str(),
+    );
+    let audio = audio_tracks[0].clone();
+    let stream_work_bytes = 256 * 1024 + u64::from(settings.fft_size) * 32;
+    let _lease = super::acquire_budget(policy, "detect_audio_mkv", stream_work_bytes)?;
+
+    if audio.codec_id == "A_AAC" {
+        let (rate, channels) = if !audio.codec_private.is_empty() {
+            aac_lc::validate_aac_lc_config(&audio.codec_private)
+                .unwrap_or((audio.sample_rate.max(1), audio.channels.max(1)))
+        } else {
+            (audio.sample_rate.max(1), audio.channels.max(1))
+        };
+        let channels = usize::from(channels.max(1));
+        let Ok(mut decoder) = AacLcStreamDecoder::new(channels, rate) else {
+            return Ok(empty());
+        };
+        let mut analyzer = SoundStreamAnalyzer::new(rate, channels, settings);
+        let mut pcm_chunk = Vec::with_capacity(1024 * channels);
+        mkv::stream_mkv_blocks(path, |_meta, blk| {
+            if blk.track_number != audio.track_number {
+                return Ok(true);
+            }
+            for frame in &blk.frames {
+                pcm_chunk.clear();
+                if decoder.decode_frame(frame, &mut pcm_chunk).is_ok() {
+                    analyzer.push_interleaved(&pcm_chunk);
+                }
+            }
+            Ok(true)
+        })?;
+        return Ok(analyzer.finish());
+    }
+
+    if matches!(
+        audio.codec_id.as_str(),
+        "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE"
+    ) {
+        let rate = audio.sample_rate.max(1);
+        let channels = usize::from(audio.channels.max(1));
+        let is_float = audio.codec_id == "A_PCM/FLOAT/IEEE";
+        let big_endian = audio.codec_id == "A_PCM/INT/BIG";
+        let mut analyzer = SoundStreamAnalyzer::new(rate, channels, settings);
+        let mut pcm_chunk = Vec::new();
+        mkv::stream_mkv_blocks(path, |_meta, blk| {
+            if blk.track_number != audio.track_number {
+                return Ok(true);
+            }
+            for frame in &blk.frames {
+                pcm_chunk.clear();
+                if is_float {
+                    for raw in frame.chunks_exact(4) {
+                        pcm_chunk.push(f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]));
+                    }
+                } else {
+                    for raw in frame.chunks_exact(2) {
+                        let v = if big_endian {
+                            i16::from_be_bytes([raw[0], raw[1]])
+                        } else {
+                            i16::from_le_bytes([raw[0], raw[1]])
+                        };
+                        pcm_chunk.push(f32::from(v) / 32768.0);
+                    }
+                }
+                analyzer.push_interleaved(&pcm_chunk);
+            }
+            Ok(true)
+        })?;
+        return Ok(analyzer.finish());
+    }
+
+    analyse_sound_fallback(path, InputFormat::Mkv, settings, policy)
+}
+
+/// Stream a RIFF WAVE audio file in bounded 64 KiB chunks.
+fn analyse_sound_wav_stream(
+    path: &Path,
+    settings: &DetectSettings,
+    policy: &BudgetPolicy,
+) -> R<SoundAnalysis> {
+    let mut file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let mut hdr = [0u8; 12];
+    if file.read_exact(&mut hdr).is_err() || &hdr[0..4] != b"RIFF" || &hdr[8..12] != b"WAVE" {
+        return analyse_sound_fallback(path, InputFormat::Wav, settings, policy);
+    }
+    let mut fmt_code = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
+    let mut bits = 0u16;
+    let mut data_offset = None;
+    let mut data_len = 0u64;
+    let mut chunk_hdr = [0u8; 8];
+    while file.read_exact(&mut chunk_hdr).is_ok() {
+        let size = u32::from_le_bytes([chunk_hdr[4], chunk_hdr[5], chunk_hdr[6], chunk_hdr[7]]) as u64;
+        let pos = file.stream_position().unwrap_or(0);
+        if &chunk_hdr[0..4] == b"fmt " && size >= 16 {
+            let mut body = vec![0u8; (size as usize).min(64)];
+            if file.read_exact(&mut body).is_ok() {
+                fmt_code = u16::from_le_bytes([body[0], body[1]]);
+                channels = u16::from_le_bytes([body[2], body[3]]);
+                sample_rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                bits = u16::from_le_bytes([body[14], body[15]]);
+            }
+        } else if &chunk_hdr[0..4] == b"data" {
+            data_offset = Some(pos);
+            data_len = size;
+            break;
+        }
+        let next = pos.saturating_add(size).saturating_add(size & 1);
+        if file.seek(SeekFrom::Start(next)).is_err() {
+            break;
+        }
+    }
+    let (Some(offset), true) = (data_offset, (fmt_code == 1 && bits == 16) || (fmt_code == 3 && bits == 32)) else {
+        return analyse_sound_fallback(path, InputFormat::Wav, settings, policy);
+    };
+    if channels == 0 || sample_rate == 0 {
+        return Ok(SoundAnalysis::default());
+    }
+    let _lease = super::acquire_budget(policy, "detect_audio_wav", 128 * 1024)?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("Seek WAVE data: {e}"))?;
+    let bytes_per_sample = usize::from(bits) / 8;
+    let frame_bytes = usize::from(channels) * bytes_per_sample;
+    let buf_size = (65_536 / frame_bytes).max(1) * frame_bytes;
+    let mut raw = vec![0u8; buf_size];
+    let mut pcm = Vec::with_capacity(buf_size / bytes_per_sample);
+    let mut analyzer = SoundStreamAnalyzer::new(sample_rate, usize::from(channels), settings);
+    let mut remaining = data_len;
+    while remaining > 0 {
+        let want = (remaining as usize).min(raw.len());
+        let n = file
+            .read(&mut raw[..want])
+            .map_err(|e| format!("Read WAVE data: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        remaining = remaining.saturating_sub(n as u64);
+        let usable = (n / frame_bytes) * frame_bytes;
+        pcm.clear();
+        if fmt_code == 3 {
+            for sample in raw[..usable].chunks_exact(4) {
+                pcm.push(f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]));
+            }
+        } else {
+            for sample in raw[..usable].chunks_exact(2) {
+                pcm.push(f32::from(i16::from_le_bytes([sample[0], sample[1]])) / 32768.0);
+            }
+        }
+        analyzer.push_interleaved(&pcm);
+    }
+    Ok(analyzer.finish())
+}
+
+/// Budget-accounted fallback decoder for audio-only or uncommon codecs that do
+/// not yet expose a chunk-by-chunk decoder.
+fn analyse_sound_fallback(
+    path: &Path,
+    format: InputFormat,
+    settings: &DetectSettings,
+    policy: &BudgetPolicy,
+) -> R<SoundAnalysis> {
+    let file_len = std::fs::metadata(path)
+        .map_err(|e| format!("Cannot stat {}: {e}", path.display()))?
+        .len();
+    let _file_lease = super::acquire_budget(policy, "detect_audio_read", file_len.max(1))?;
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let Ok(track) = crate::audio_track_splitter::stream::decode_input(format, &bytes, path) else {
+        return Ok(SoundAnalysis {
+            level_hop_ms: settings.level_hop_ms.max(1),
+            spectral_hop_ms: settings.frame_hop_ms.max(1),
+            ..SoundAnalysis::default()
+        });
+    };
+    let pcm_bytes = (track.samples.len() as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
+    let _pcm_lease = super::acquire_budget(policy, "detect_audio_pcm", pcm_bytes.max(1))?;
+    let mut analyzer = SoundStreamAnalyzer::new(track.sample_rate, track.channels, settings);
+    analyzer.push_interleaved(&track.samples);
+    Ok(analyzer.finish())
 }
 
 /// The tempo of a recording, from the spacing of its changes.
@@ -492,18 +1045,41 @@ struct PictureAnalysis {
     overlay_changes: Vec<u64>,
 }
 
-/// Read the pictures of a recording.
+/// Read the pictures of a recording (MP4 or Matroska) in streaming fashion.
 ///
 /// Every picture is reduced to a grid of luma, and the grid is compared with
 /// the one before it. A big change is a shot change, a long run of still
 /// pictures is a title card, a change in the dark rows at the top or the
 /// bottom is a change of letterbox, and a change in the corners is a change
 /// of overlay.
-fn analyse_pictures(path: &Path, settings: &DetectSettings) -> R<PictureAnalysis> {
+fn analyse_pictures(
+    path: &Path,
+    settings: &DetectSettings,
+    policy: &BudgetPolicy,
+) -> R<PictureAnalysis> {
+    match super::detect_file_format(path) {
+        Some(InputFormat::Mkv) => analyse_pictures_mkv(path, settings, policy),
+        Some(InputFormat::Mp4) => analyse_pictures_mp4(path, settings, policy),
+        _ => Ok(PictureAnalysis::default()),
+    }
+}
+
+fn analyse_pictures_mp4(
+    path: &Path,
+    settings: &DetectSettings,
+    policy: &BudgetPolicy,
+) -> R<PictureAnalysis> {
     let tracks = mp4::read_tracks(path)?;
     let Some(video) = tracks.iter().find(|track| track.is_video()) else {
         return Ok(PictureAnalysis::default());
     };
+    let frame_bytes = u64::from(video.width.max(16))
+        .saturating_mul(u64::from(video.height.max(16)))
+        .saturating_mul(3)
+        / 2;
+    let work_bytes = frame_bytes.saturating_mul(4).saturating_add(128 * 1024);
+    let _lease = super::acquire_budget(policy, "detect_video_mp4", work_bytes)?;
+
     let times = display_times_ms(video);
     let mut analysis = PictureAnalysis {
         available: true,
@@ -526,6 +1102,107 @@ fn analyse_pictures(path: &Path, settings: &DetectSettings) -> R<PictureAnalysis
     analysis.letterbox_changes = measure.letterbox_changes;
     analysis.overlay_changes = measure.overlay_changes;
     Ok(analysis)
+}
+
+fn analyse_pictures_mkv(
+    path: &Path,
+    settings: &DetectSettings,
+    policy: &BudgetPolicy,
+) -> R<PictureAnalysis> {
+    let meta = mkv::read_mkv_metadata(path)?;
+    let Some(video) = meta.tracks.iter().find(|track| track.track_type == 1).cloned() else {
+        return Ok(PictureAnalysis {
+            duration_ms: meta.duration_ms,
+            ..PictureAnalysis::default()
+        });
+    };
+    if video.codec_id != "V_MPEG4/ISO/AVC" || video.codec_private.is_empty() {
+        return Ok(PictureAnalysis {
+            duration_ms: meta.duration_ms,
+            ..PictureAnalysis::default()
+        });
+    }
+    let frame_bytes = u64::from(video.width.max(16))
+        .saturating_mul(u64::from(video.height.max(16)))
+        .saturating_mul(3)
+        / 2;
+    let work_bytes = frame_bytes.saturating_mul(4).saturating_add(128 * 1024);
+    let _lease = super::acquire_budget(policy, "detect_video_mkv", work_bytes)?;
+
+    let mut avcc = video.codec_private.clone();
+    let nal_len_size = if avcc.len() >= 5 && avcc[0] == 1 {
+        let nls = usize::from((avcc[4] & 0x03) + 1);
+        avcc[4] |= 0x03;
+        nls
+    } else {
+        4
+    };
+    let mut decoder = BaselineH264Decoder::from_avcc(&avcc)
+        .map_err(|e| format!("Cannot decode Matroska H.264 header: {e}"))?;
+    let grid = settings.grid_size.max(2) as usize;
+    let mut measure = PictureMeasure::new(settings);
+    let mut max_pts_ms = meta.duration_ms;
+
+    // Small bounded reorder window restores display order for B-frames while
+    // keeping video analysis memory strictly bounded.
+    const REORDER_WINDOW: usize = 16;
+    let mut reorder: VecDeque<(u64, u64, Vec<u8>)> = VecDeque::with_capacity(REORDER_WINDOW + 1);
+    let mut seq = 0u64;
+    let default_frame_ms = if video.default_duration_ns > 0 {
+        ((video.default_duration_ns + 500_000) / 1_000_000).max(1)
+    } else {
+        40
+    };
+
+    mkv::stream_mkv_blocks(path, |_meta, blk| {
+        if blk.track_number != video.track_number {
+            return Ok(true);
+        }
+        let per_frame_ms = match blk.duration_ms {
+            Some(d) if d > 0 && !blk.frames.is_empty() => (d / blk.frames.len() as u64).max(1),
+            _ => default_frame_ms,
+        };
+        for (idx, raw) in blk.frames.iter().enumerate() {
+            let norm = mkv::normalize_video_nal_lengths(raw, nal_len_size);
+            let cleaned = crate::media_pipeline::h264::strip_non_playback_sei(&norm);
+            let frame = decoder.decode_avcc_sample(&cleaned)?;
+            let picture = analysis::gray_plane(&frame.y, frame.width, frame.height, grid, grid);
+            let pts_ms = blk.pts_ms.saturating_add(per_frame_ms * idx as u64);
+            max_pts_ms = max_pts_ms.max(pts_ms.saturating_add(per_frame_ms));
+            reorder.push_back((pts_ms, seq, picture));
+            seq += 1;
+            if reorder.len() > REORDER_WINDOW {
+                if let Some((pos, _)) = reorder
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (t, s, _))| (*t, *s))
+                {
+                    if let Some((emit_pts, _, emit_pic)) = reorder.remove(pos) {
+                        measure.push(&emit_pic, emit_pts);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    })?;
+
+    let mut tail: Vec<(u64, u64, Vec<u8>)> = reorder.into_iter().collect();
+    tail.sort_by_key(|(t, s, _)| (*t, *s));
+    for (emit_pts, _, emit_pic) in tail {
+        measure.push(&emit_pic, emit_pts);
+    }
+
+    let frame_count = measure.frames;
+    let measure = measure.finish();
+    Ok(PictureAnalysis {
+        available: frame_count > 0,
+        frame_count,
+        duration_ms: max_pts_ms,
+        shot_changes: measure.shot_changes,
+        title_cards: measure.title_cards,
+        letterbox_changes: measure.letterbox_changes,
+        overlay_changes: measure.overlay_changes,
+    })
 }
 
 /// The time each picture of a track is shown, in display order.
@@ -556,6 +1233,8 @@ struct PictureMeasure {
     previous: Option<Vec<u8>>,
     still_run: u64,
     frames: u64,
+    seen_bright: bool,
+    in_dark_fade: bool,
     title_card_frames: u64,
     title_card_extreme_percent: u32,
     black_luma: u32,
@@ -574,6 +1253,8 @@ impl PictureMeasure {
             previous: None,
             still_run: 0,
             frames: 0,
+            seen_bright: false,
+            in_dark_fade: false,
             title_card_frames: u64::from(settings.title_card_frames.max(1)),
             title_card_extreme_percent: settings.title_card_extreme_percent,
             black_luma: settings.black_luma,
@@ -590,6 +1271,23 @@ impl PictureMeasure {
     /// Take one picture into the measure.
     fn push(&mut self, picture: &[u8], pts_ms: u64) {
         self.frames += 1;
+        let mean_luma = if picture.is_empty() {
+            0u32
+        } else {
+            let sum: u64 = picture.iter().map(|&v| u64::from(v)).sum();
+            (sum / picture.len() as u64) as u32
+        };
+        if mean_luma > self.black_luma.saturating_add(self.shot_change_level) {
+            if self.in_dark_fade {
+                self.in_dark_fade = false;
+                if self.shot_changes.last().copied() != Some(pts_ms) {
+                    self.shot_changes.push(pts_ms);
+                }
+            }
+            self.seen_bright = true;
+        } else if self.seen_bright && mean_luma <= self.black_luma {
+            self.in_dark_fade = true;
+        }
         let Some(previous) = self.previous.as_ref() else {
             self.previous = Some(picture.to_vec());
             return;
@@ -605,7 +1303,9 @@ impl PictureMeasure {
             self.overlay_changes.push(pts_ms);
         }
         if difference >= self.shot_change_level {
-            self.shot_changes.push(pts_ms);
+            if self.shot_changes.last().copied() != Some(pts_ms) {
+                self.shot_changes.push(pts_ms);
+            }
             self.still_run = 0;
         } else if difference <= self.still_level {
             self.still_run += 1;
@@ -731,7 +1431,24 @@ fn join(sound: &SoundAnalysis, pictures: &PictureAnalysis, settings: &DetectSett
     };
     for (start, duration) in &sound.silence_runs {
         if *duration >= settings.min_silence_ms {
-            push(start + duration / 2, &mut candidates);
+            let sil_end = start.saturating_add(*duration);
+            let midpoint = start + duration / 2;
+            // When a picture shot change lands inside or right at the end of a
+            // silence run, anchor the boundary on the shot change so the cut
+            // starts cleanly on the new video's opening key frame rather than
+            // snapping back into the previous clip.
+            let anchored = pictures
+                .shot_changes
+                .iter()
+                .copied()
+                .filter(|&shot| {
+                    shot >= *start
+                        && shot <= sil_end.saturating_add(settings.boundary_window_ms)
+                        && shot.abs_diff(midpoint) <= settings.boundary_window_ms
+                })
+                .min_by_key(|&shot| shot.abs_diff(sil_end))
+                .unwrap_or(midpoint);
+            push(anchored, &mut candidates);
         }
     }
     for time in &pictures.shot_changes {
@@ -835,6 +1552,7 @@ fn join(sound: &SoundAnalysis, pictures: &PictureAnalysis, settings: &DetectSett
         duration_ms,
         segments: kept,
         rejected,
+        silence_runs: sound.silence_runs.clone(),
     }
 }
 
@@ -854,15 +1572,31 @@ fn audio_evidence(sound: &SoundAnalysis, time_ms: u64, settings: &DetectSettings
         tempo_bpm: sound.tempo_bpm,
         ..AudioEvidence::default()
     };
-    evidence.silence = silence_at(sound, time_ms, settings.silence_db).is_some();
-    let index = (time_ms / sound.spectral_hop_ms.max(1)) as usize;
-    if index > 0 && index <= sound.spectral_change.len() {
-        evidence.spectral_change = (sound.spectral_change[index - 1] / 100.0).clamp(0.0, 1.0);
+    evidence.silence = silence_at(sound, time_ms, settings.silence_db).is_some()
+        || sound.silence_runs.iter().any(|&(start, duration)| {
+            duration >= settings.min_silence_ms
+                && time_ms.saturating_add(settings.boundary_window_ms) >= start
+                && time_ms <= start.saturating_add(duration).saturating_add(settings.boundary_window_ms)
+        });
+    let hop = sound.spectral_hop_ms.max(1);
+    if !sound.spectral_change.is_empty() {
+        let lo = time_ms.saturating_sub(settings.boundary_window_ms) / hop;
+        let hi = time_ms.saturating_add(settings.boundary_window_ms) / hop;
+        let start_idx = (lo as usize).saturating_sub(1);
+        let end_idx = (hi as usize).min(sound.spectral_change.len().saturating_sub(1));
+        if start_idx <= end_idx {
+            let peak = sound.spectral_change[start_idx..=end_idx]
+                .iter()
+                .copied()
+                .fold(0.0f64, f64::max);
+            evidence.spectral_change = (peak / 100.0).clamp(0.0, 1.0);
+        }
     }
+    let onset_window = settings.onset_match_ms.max(hop);
     evidence.onset_aligned = sound
         .onsets
         .iter()
-        .any(|onset| onset.abs_diff(time_ms) <= settings.onset_match_ms);
+        .any(|onset| onset.abs_diff(time_ms) <= onset_window);
     evidence.repeat_match = repeat_match(sound, time_ms, settings);
     evidence
 }
@@ -1131,7 +1865,6 @@ mod tests {
             spectral_change: vec![0.0; 100],
             spectral_hop_ms: 10,
             onsets: Vec::new(),
-            spectral_frames: Vec::new(),
             tempo_bpm: None,
         };
         assert_eq!(silence_at(&sound, 600, -45.0), Some((500, 300)));
@@ -1183,7 +1916,6 @@ mod tests {
             spectral_change: Vec::new(),
             spectral_hop_ms: 10,
             onsets: Vec::new(),
-            spectral_frames: Vec::new(),
             tempo_bpm: None,
         };
         let pictures = PictureAnalysis {
@@ -1210,7 +1942,6 @@ mod tests {
             spectral_change: vec![0.0; 3_000],
             spectral_hop_ms: 10,
             onsets: Vec::new(),
-            spectral_frames: Vec::new(),
             tempo_bpm: Some(120.0),
         };
         let pictures = PictureAnalysis {

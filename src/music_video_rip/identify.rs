@@ -134,16 +134,83 @@ pub fn identify(path: &Path, catalog_dir: Option<&Path>) -> R<Identity> {
     Ok(identity)
 }
 
-/// The tags a recording carries inside itself.
+/// The tags a recording carries inside itself, read from container headers
+/// without loading full media payloads into memory.
 fn read_tags(path: &Path) -> TrackTags {
-    let Ok(bytes) = std::fs::read(path) else {
+    use crate::audio_track_splitter::stream::InputFormat;
+    use std::io::Read;
+
+    let Some(format) = super::detect_file_format(path) else {
         return TrackTags::default();
     };
-    crate::audio_track_splitter::tags::read_input_tags(
-        crate::audio_track_splitter::stream::detect_format(&bytes)
-            .unwrap_or(crate::audio_track_splitter::stream::InputFormat::Mp4),
-        &bytes,
-    )
+    match format {
+        InputFormat::Mp4 => {
+            let Ok(moov) = crate::media_pipeline::mp4::top_level_box(path, b"moov") else {
+                return TrackTags::default();
+            };
+            let Some(udta) = crate::media_pipeline::mp4::find_box(&moov, b"udta") else {
+                return TrackTags::default();
+            };
+            let Some(meta) = crate::media_pipeline::mp4::find_box(udta, b"meta") else {
+                return TrackTags::default();
+            };
+            let Some(children) = meta.get(4..) else {
+                return TrackTags::default();
+            };
+            let Some(ilst) = crate::media_pipeline::mp4::find_box(children, b"ilst") else {
+                return TrackTags::default();
+            };
+            let mut tags = TrackTags::default();
+            crate::audio_track_splitter::mp4_audio::read_mp4_items(&mut tags, ilst);
+            tags
+        }
+        InputFormat::Mkv => {
+            let Ok(meta) = crate::media_pipeline::mkv::read_mkv_metadata(path) else {
+                return TrackTags::default();
+            };
+            let mut tags = TrackTags::default();
+            for (name, value) in &meta.tags {
+                let value = value.trim();
+                if value.is_empty() {
+                    continue;
+                }
+                match name.trim().to_ascii_uppercase().as_str() {
+                    "TITLE" => tags.title = Some(value.to_owned()),
+                    "ARTIST" => tags.artist = Some(value.to_owned()),
+                    "ALBUM" => tags.album = Some(value.to_owned()),
+                    "GENRE" => tags.genre = Some(value.to_owned()),
+                    "COMMENT" => tags.comment = Some(value.to_owned()),
+                    "LYRICS" | "UNSYNCEDLYRICS" => tags.lyrics = Some(value.to_owned()),
+                    "DATE_CREATED" | "DATE" | "YEAR" => {
+                        if let Ok(year) = value.chars().take(4).collect::<String>().parse::<u16>() {
+                            tags.year = Some(year);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if tags.title.is_none() {
+                tags.title = meta.title.filter(|t| !t.trim().is_empty());
+            }
+            tags
+        }
+        other => {
+            const HEAD: usize = 1024 * 1024;
+            let Ok(mut file) = std::fs::File::open(path) else {
+                return TrackTags::default();
+            };
+            let mut head = vec![0u8; HEAD];
+            let mut filled = 0usize;
+            while filled < HEAD {
+                match file.read(&mut head[filled..]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => filled += n,
+                }
+            }
+            head.truncate(filled);
+            crate::audio_track_splitter::tags::read_input_tags(other, &head)
+        }
+    }
 }
 
 /// The name the picture track of a recording carries.
@@ -152,14 +219,29 @@ fn read_tags(path: &Path) -> TrackTags {
 /// after the song, even when the file itself does not. The name of the
 /// sound track is not the name of the video, so it is not read.
 fn stream_title(path: &Path) -> Option<String> {
-    let tracks = crate::media_pipeline::mp4::read_tracks(path).ok()?;
-    for track in tracks.iter().filter(|track| track.is_video()) {
-        let name = clean(&track.name);
-        if !name.is_empty() {
-            return Some(name);
+    use crate::audio_track_splitter::stream::InputFormat;
+    match super::detect_file_format(path) {
+        Some(InputFormat::Mkv) => {
+            let meta = crate::media_pipeline::mkv::read_mkv_metadata(path).ok()?;
+            for track in meta.tracks.iter().filter(|track| track.track_type == 1) {
+                let name = clean(&track.name);
+                if !name.is_empty() && !name.eq_ignore_ascii_case("video") {
+                    return Some(name);
+                }
+            }
+            None
+        }
+        _ => {
+            let tracks = crate::media_pipeline::mp4::read_tracks(path).ok()?;
+            for track in tracks.iter().filter(|track| track.is_video()) {
+                let name = clean(&track.name);
+                if !name.is_empty() {
+                    return Some(name);
+                }
+            }
+            None
         }
     }
-    None
 }
 
 /// The artist and the title a file name states.

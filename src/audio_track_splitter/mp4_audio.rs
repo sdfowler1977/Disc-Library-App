@@ -1043,6 +1043,17 @@ fn build_managed_ilst_items(tags: &TrackTags) -> Vec<Vec<u8>> {
     items
 }
 
+/// Build the raw `ilst` body bytes for a [`TrackTags`] record so streaming
+/// MP4 writers can embed tags and cover art directly in one pass without
+/// re-reading the finished file.
+pub fn build_ilst_body(tags: &TrackTags) -> Vec<u8> {
+    let mut body = Vec::new();
+    for item in build_managed_ilst_items(tags) {
+        body.extend_from_slice(&item);
+    }
+    body
+}
+
 /// Patch an existing `udta` body (if present) with updated `tags`, preserving
 /// non-managed `ilst` atoms (such as `covr` artwork), extra `meta` children,
 /// and non-`meta` `udta` children (such as `chpl` chapters).

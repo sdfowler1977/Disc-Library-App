@@ -261,6 +261,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "audio_track_splitter"
+                | "music_video_rip"
                 | "disc_mastering"
                 | "whep_studio"
                 | "audio_loudness"
@@ -795,13 +796,13 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
         // File operations accept either their native argument object or a
         // single wrapped input. Their engines validate the operation fields.
         if schema["additionalProperties"] == true {
-            // The audio track splitter carries its own `input` field - the
-            // audio file it reads - so the envelope rule would refuse the
-            // direct form this operation is named by. Every other operation
-            // has no `input` field of its own, so `input` there is always
-            // the envelope and must stand alone.
+            // Audio track splitter and music video rip carry their own `input`
+            // field - the media file they read - so the envelope rule would
+            // refuse the direct form those operations advertise. Every other
+            // operation has no `input` field of its own, so `input` there is
+            // always the envelope and must stand alone.
             if key == "input"
-                && k != "audio_track_splitter"
+                && !matches!(k, "audio_track_splitter" | "music_video_rip")
                 && (args.len() != 1 || !(v.is_string() || v.is_object()))
             {
                 return Err((-32602, "Use either input or direct operation arguments".into()));
@@ -812,7 +813,7 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
             k,
             "vhs_calibration" | "vhs_restore" | "legacy_intake"
         );
-        if k == "audio_track_splitter" && key == "input" {
+        if matches!(k, "audio_track_splitter" | "music_video_rip") && key == "input" {
             let is_envelope = v.is_object()
                 || v.as_str()
                     .is_some_and(|s| s.trim_start().starts_with('{'));
@@ -4245,5 +4246,131 @@ mod checks {
         assert!(state.acp_cancel_session(&sid));
         assert!(turn3.load(Relaxed));
         state.acp_finish_turn(&sid, &turn3);
+    }
+
+    #[test]
+    fn music_video_rip_mcp_accepts_flat_and_wrapped_requests() {
+        struct RipApp(PathBuf);
+        impl App for RipApp {
+            fn name(&self) -> &str {
+                "rip-test"
+            }
+            fn root(&self) -> PathBuf {
+                self.0.clone()
+            }
+            fn queue(&self) -> V {
+                json!([])
+            }
+            fn tools(&self) -> Vec<V> {
+                vec![json!({
+                    "name": "music_video_rip",
+                    "description": "Music video rip",
+                    "inputSchema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "action": {"type": "string", "enum": ["status", "detect", "rip", "identify", "lyrics"]},
+                            "input": {"type": ["string", "object"], "minLength": 1},
+                            "output_dir": {"type": "string", "minLength": 1},
+                            "container": {"type": "string", "enum": ["source", "mp4", "mkv"]},
+                            "min_clip_ms": {"type": "integer", "minimum": 0}
+                        },
+                        "required": []
+                    }
+                })]
+            }
+            fn dispatch(&self, k: &str, x: &V) -> R<V> {
+                Ok(json!({"dispatched": k, "args": x}))
+            }
+            fn output(&self, id: &str) -> R<PathBuf> {
+                input(&self.0, id)
+            }
+        }
+
+        let root = std::env::temp_dir().join(random());
+        fs::create_dir_all(&root).unwrap();
+        let app = RipApp(root.clone());
+
+        // Catalog must preserve the strict input schema (string or object).
+        let listed = catalog(&app);
+        let rip_tool = listed
+            .iter()
+            .find(|t| t["name"] == "music_video_rip")
+            .expect("music_video_rip tool listed");
+        assert_eq!(
+            rip_tool["inputSchema"]["properties"]["input"]["type"],
+            json!(["string", "object"])
+        );
+
+        // Flat direct rip request advertised by bridge.rs must be accepted.
+        let flat = command_checked(
+            &app,
+            "music_video_rip",
+            &json!({
+                "action": "rip",
+                "input": "/media/capture.mkv",
+                "output_dir": "/media/out",
+                "container": "mkv",
+                "min_clip_ms": 3000
+            }),
+        )
+        .expect("flat music_video_rip request must succeed");
+        assert_eq!(flat["dispatched"], "music_video_rip");
+        assert_eq!(flat["args"]["input"], "/media/capture.mkv");
+        assert_eq!(flat["args"]["container"], "mkv");
+
+        // Flat request with only `input` string path must also succeed.
+        let flat_only_input = command_checked(
+            &app,
+            "music_video_rip",
+            &json!({"input": "/media/capture.mp4"}),
+        )
+        .expect("flat input-only request must succeed");
+        assert_eq!(flat_only_input["args"]["input"], "/media/capture.mp4");
+
+        // Wrapped JSON object envelope must remain accepted.
+        let wrapped_obj = command_checked(
+            &app,
+            "music_video_rip",
+            &json!({"input": {"action": "status"}}),
+        )
+        .expect("wrapped object request must succeed");
+        assert_eq!(wrapped_obj["args"]["input"]["action"], "status");
+
+        // Wrapped JSON string envelope must remain accepted.
+        let wrapped_str = command_checked(
+            &app,
+            "music_video_rip",
+            &json!({"input": "{\"action\":\"status\"}"}),
+        )
+        .expect("wrapped string request must succeed");
+        assert_eq!(wrapped_str["args"]["input"], "{\"action\":\"status\"}");
+
+        // Mixing an envelope with direct fields must be rejected.
+        let mixed_obj = command_checked(
+            &app,
+            "music_video_rip",
+            &json!({"input": {"action": "status"}, "container": "mkv"}),
+        )
+        .expect_err("mixed object envelope and direct args must be rejected");
+        assert_eq!(mixed_obj.0, -32602);
+        let mixed_str = command_checked(
+            &app,
+            "music_video_rip",
+            &json!({"input": "{\"action\":\"status\"}", "container": "mkv"}),
+        )
+        .expect_err("mixed string envelope and direct args must be rejected");
+        assert_eq!(mixed_str.0, -32602);
+
+        // Unknown fields on flat request must still be rejected.
+        let bogus = command_checked(
+            &app,
+            "music_video_rip",
+            &json!({"action": "rip", "input": "/media/capture.mp4", "bogus": 1}),
+        )
+        .expect_err("unknown field must be rejected");
+        assert_eq!(bogus.0, -32602);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
