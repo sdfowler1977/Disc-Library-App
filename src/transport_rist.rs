@@ -450,6 +450,20 @@ impl RistConfig {
         }
     }
 
+    /// Configured sender retransmission history horizon in milliseconds.
+    ///
+    /// Covers at least `3 * buffer_ms`, `buffer_ms + retry_horizon_ms()`,
+    /// `effective_drain_ms()`, and a 2,000 ms floor so late NACKs within the
+    /// configured recovery buffer, ARQ retry horizon, or post-send drain window
+    /// always find retained packets.
+    pub fn recovery_horizon_ms(&self) -> u64 {
+        u64::from(self.buffer_ms)
+            .saturating_mul(3)
+            .max(u64::from(self.buffer_ms).saturating_add(self.retry_horizon_ms()))
+            .max(self.effective_drain_ms())
+            .max(2_000)
+    }
+
     /// Validate protocol conformance and configuration invariants without artificial resource caps.
     pub fn validate(&self) -> R<()> {
         if self.mtu < 16 {
@@ -540,6 +554,7 @@ impl RistConfig {
             "reassembly_timeout_ms": self.reassembly_timeout_ms,
             "drain_ms": self.drain_ms,
             "effective_drain_ms": self.effective_drain_ms(),
+            "recovery_horizon_ms": self.recovery_horizon_ms(),
             "timeout_ms": self.timeout_ms,
             "encryption": self.encryption.id(),
             "encrypted": self.encryption != RistEncryption::None,
@@ -3129,6 +3144,12 @@ struct StoredRtpPacket {
     retransmit_count: u32,
 }
 
+/// Maximum backward offset (in extended sequence steps) addressable by 16-bit RTP NACKs
+/// under `ExtendedSequence::resolve_relative(ref_ext, seq16)` (`[ref_ext - 32768 ..= ref_ext]`).
+const MAX_RTP_NACK_ADDRESSABLE_OFFSET: u32 = 32_768;
+/// Total packet slots in the 16-bit RTP NACK addressable window (`32_768 + 1`).
+const MAX_RTP_NACK_ADDRESSABLE_PACKETS: usize = (MAX_RTP_NACK_ADDRESSABLE_OFFSET as usize) + 1;
+
 /// Sender-side retransmission history supporting NACK-driven recovery.
 pub struct RetransmitBuffer {
     packets: BTreeMap<u32, StoredRtpPacket>,
@@ -3155,6 +3176,17 @@ impl RetransmitBuffer {
                 retransmit_count: 0,
             },
         );
+        // Packets strictly older than `ext_seq - 32768` cannot be addressed by 16-bit
+        // RTP NACKs under `ExtendedSequence::resolve_relative`; prune them immediately
+        // while keeping every addressable packet inside the configured recovery horizon.
+        let min_addressable = ext_seq.saturating_sub(MAX_RTP_NACK_ADDRESSABLE_OFFSET);
+        while let Some(&oldest) = self.packets.keys().next() {
+            if oldest < min_addressable {
+                self.packets.remove(&oldest);
+            } else {
+                break;
+            }
+        }
         if self.max_packets > 0 {
             while self.packets.len() > self.max_packets {
                 if let Some(&oldest) = self.packets.keys().next() {
@@ -3262,10 +3294,12 @@ impl RetransmitBuffer {
     }
 
     pub fn fill_percent(&self) -> Option<f64> {
-        if self.max_packets == 0 {
-            return None;
-        }
-        Some(((self.packets.len() as f64 / self.max_packets as f64) * 100.0).clamp(0.0, 100.0))
+        let capacity = if self.max_packets > 0 {
+            self.max_packets
+        } else {
+            MAX_RTP_NACK_ADDRESSABLE_PACKETS
+        };
+        Some(((self.packets.len() as f64 / capacity as f64) * 100.0).clamp(0.0, 100.0))
     }
 
     pub fn len(&self) -> usize {
@@ -3890,6 +3924,7 @@ pub struct RistSender {
     last_keepalive_us: Option<u64>,
     startup_keepalives_remaining: u32,
     last_peer_activity_us: Option<u64>,
+    peer_wait_started_us: Option<u64>,
     peer_connected: bool,
     peer_timed_out: bool,
     peer_disconnected: bool,
@@ -3939,7 +3974,8 @@ impl RistSender {
         let session_id = register_rist_session("send", &config, role, local, peer);
         let ssrc = random_u32()? & !1; // Even SSRC for original packets (TR-06-1)
         let origin = Instant::now();
-        let history_cap = config.reorder_window_packets.saturating_mul(2);
+        let peer_wait_started_us =
+            (config.profile == RistProfile::Main && peer.is_some()).then_some(0);
         let mut sender = Self {
             session_id,
             config,
@@ -3952,7 +3988,10 @@ impl RistSender {
             ssrc,
             ext_seq_counter: 0,
             next_msg_id: 1,
-            history: RetransmitBuffer::new(history_cap),
+            // Retain sender retransmit history across the full configured recovery horizon
+            // (time-pruned in send_rtp_payload/pump, bounded only by the 16-bit RTP NACK
+            // addressable window rather than a 2 * reorder_window_packets packet cap).
+            history: RetransmitBuffer::new(0),
             origin,
             rtp_payload_octets_sent: 0,
             last_rtp_timestamp: 0,
@@ -3960,6 +3999,7 @@ impl RistSender {
             last_keepalive_us: None,
             startup_keepalives_remaining: 0,
             last_peer_activity_us: None,
+            peer_wait_started_us,
             peer_connected: false,
             peer_timed_out: false,
             peer_disconnected: false,
@@ -3981,7 +4021,11 @@ impl RistSender {
     }
 
     fn begin_startup_keepalive_burst(&mut self) {
-        if self.config.profile != RistProfile::Main || self.peer_rtp.is_none() {
+        if self.config.profile != RistProfile::Main
+            || self.peer_rtp.is_none()
+            || self.peer_timed_out
+            || self.peer_disconnected
+        {
             return;
         }
         let burst = self.config.keepalive_startup_burst;
@@ -4057,6 +4101,10 @@ impl RistSender {
         self.history.fill_percent()
     }
 
+    pub fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
     pub fn has_peer_feedback(&self) -> bool {
         self.stats.rtcp_received > 0
     }
@@ -4107,14 +4155,7 @@ impl RistSender {
         );
         let now_us = monotonic_us(self.origin);
         self.history.insert(ext_seq, rtp.clone(), now_us);
-        // Retain at least 3x buffer_ms, the full configured retry horizon,
-        // and the configured post-send drain window (min 2s) so late NACKs always find packets.
-        let retention_ms = u64::from(self.config.buffer_ms)
-            .saturating_mul(3)
-            .max(self.config.retry_horizon_ms())
-            .max(self.config.effective_drain_ms())
-            .max(2_000);
-        let retention_us = retention_ms.saturating_mul(1_000);
+        let retention_us = self.config.recovery_horizon_ms().saturating_mul(1_000);
         self.history.prune_older_than(now_us, retention_us);
 
         let written = self.transmit_rtp(&rtp)?;
@@ -4254,31 +4295,40 @@ impl RistSender {
     }
 
     fn check_peer_idle_timeout(&mut self, now_us: u64) {
-        if self.config.peer_idle_timeout_ms == 0 {
+        if self.config.peer_idle_timeout_ms == 0 || self.peer_timed_out || self.peer_disconnected {
             return;
         }
-        let Some(last) = self.last_peer_activity_us else {
-            return;
+        let ref_us = match self.last_peer_activity_us {
+            Some(last) => last,
+            None => {
+                if self.config.profile == RistProfile::Main && self.peer_rtp.is_some() {
+                    let Some(started) = self.peer_wait_started_us else {
+                        return;
+                    };
+                    started
+                } else {
+                    return;
+                }
+            }
         };
         let timeout_us = self.config.peer_idle_timeout_ms.saturating_mul(1_000);
-        if now_us.saturating_sub(last) >= timeout_us {
+        if now_us.saturating_sub(ref_us) >= timeout_us {
             self.peer_timed_out = true;
             self.peer_connected = false;
             self.last_peer_activity_us = None;
+            self.peer_wait_started_us = None;
+            self.startup_keepalives_remaining = 0;
             self.stats.peer_timeouts = self.stats.peer_timeouts.saturating_add(1);
             if self.role == RistRole::Listener {
                 // TR-06-2 §5.6.2: drop idle client tunnel session until a peer reconnects.
                 self.peer_rtp = None;
                 self.peer_rtcp = None;
-                self.startup_keepalives_remaining = 0;
-            } else if self.config.profile == RistProfile::Main {
-                // Re-arm startup Keep-Alive burst for reconnection probing.
-                self.startup_keepalives_remaining = self.config.keepalive_startup_burst;
             }
         }
     }
 
     fn service_periodic_control(&mut self, now_us: u64) -> R<()> {
+        self.check_peer_idle_timeout(now_us);
         let has_rtcp_peer = match self.config.profile {
             RistProfile::Main => self.peer_rtp.is_some(),
             RistProfile::Simple => self.peer_rtcp.is_some(),
@@ -4314,7 +4364,11 @@ impl RistSender {
                 self.last_sr_us = Some(now_us);
             }
         }
-        if self.config.profile == RistProfile::Main && self.peer_rtp.is_some() {
+        if self.config.profile == RistProfile::Main
+            && self.peer_rtp.is_some()
+            && !self.peer_timed_out
+            && !self.peer_disconnected
+        {
             if self.startup_keepalives_remaining > 0 {
                 let burst_iv = u64::from(self.config.keepalive_startup_interval_ms) * 1_000;
                 let due = match self.last_keepalive_us {
@@ -4370,6 +4424,7 @@ impl RistSender {
                                     self.peer_rtcp = Some(from);
                                 }
                                 self.last_peer_activity_us = Some(now_us);
+                                self.peer_wait_started_us = None;
                                 self.peer_connected = true;
                                 self.peer_timed_out = false;
                                 self.peer_disconnected = false;
@@ -4396,10 +4451,11 @@ impl RistSender {
                                     self.peer_disconnected = true;
                                     self.peer_connected = false;
                                     self.last_peer_activity_us = None;
+                                    self.peer_wait_started_us = None;
+                                    self.startup_keepalives_remaining = 0;
                                     if self.role == RistRole::Listener {
                                         self.peer_rtp = None;
                                         self.peer_rtcp = None;
-                                        self.startup_keepalives_remaining = 0;
                                     }
                                 } else {
                                     let newly_connected = !self.peer_connected
@@ -4410,6 +4466,7 @@ impl RistSender {
                                         self.peer_rtcp = Some(from);
                                     }
                                     self.last_peer_activity_us = Some(now_us);
+                                    self.peer_wait_started_us = None;
                                     self.peer_connected = true;
                                     self.peer_timed_out = false;
                                     self.peer_disconnected = false;
@@ -4424,6 +4481,7 @@ impl RistSender {
                                     self.peer_rtcp = Some(from);
                                 }
                                 self.last_peer_activity_us = Some(now_us);
+                                self.peer_wait_started_us = None;
                                 self.peer_connected = true;
                                 self.peer_timed_out = false;
                                 self.peer_disconnected = false;
@@ -4437,6 +4495,7 @@ impl RistSender {
                                     self.peer_rtcp = Some(from);
                                 }
                                 self.last_peer_activity_us = Some(now_us);
+                                self.peer_wait_started_us = None;
                                 self.peer_connected = true;
                                 self.peer_timed_out = false;
                                 self.peer_disconnected = false;
@@ -4478,6 +4537,8 @@ impl RistSender {
             }
         }
         let post_us = monotonic_us(self.origin);
+        let retention_us = self.config.recovery_horizon_ms().saturating_mul(1_000);
+        self.history.prune_older_than(post_us, retention_us);
         self.check_peer_idle_timeout(post_us);
         self.service_periodic_control(post_us)?;
         self.sync_session_telemetry();
@@ -4625,6 +4686,7 @@ pub struct RistReceiver {
     last_keepalive_us: Option<u64>,
     startup_keepalives_remaining: u32,
     last_peer_activity_us: Option<u64>,
+    peer_wait_started_us: Option<u64>,
     peer_connected: bool,
     peer_timed_out: bool,
     peer_disconnected: bool,
@@ -4676,6 +4738,8 @@ impl RistReceiver {
             config.reassembly_max_bytes,
             config.reassembly_timeout_ms,
         );
+        let peer_wait_started_us =
+            (config.profile == RistProfile::Main && peer.is_some()).then_some(0);
         let mut receiver = Self {
             session_id,
             jitter: JitterBuffer::new(config.reorder_window_packets),
@@ -4694,6 +4758,7 @@ impl RistReceiver {
             last_keepalive_us: None,
             startup_keepalives_remaining: 0,
             last_peer_activity_us: None,
+            peer_wait_started_us,
             peer_connected: false,
             peer_timed_out: false,
             peer_disconnected: false,
@@ -4718,7 +4783,11 @@ impl RistReceiver {
     }
 
     fn begin_startup_keepalive_burst(&mut self) {
-        if self.config.profile != RistProfile::Main || self.peer_rtp.is_none() {
+        if self.config.profile != RistProfile::Main
+            || self.peer_rtp.is_none()
+            || self.peer_timed_out
+            || self.peer_disconnected
+        {
             return;
         }
         let burst = self.config.keepalive_startup_burst;
@@ -4920,24 +4989,33 @@ impl RistReceiver {
     }
 
     fn check_peer_idle_timeout(&mut self, now_us: u64) {
-        if self.config.peer_idle_timeout_ms == 0 {
+        if self.config.peer_idle_timeout_ms == 0 || self.peer_timed_out || self.peer_disconnected {
             return;
         }
-        let Some(last) = self.last_peer_activity_us else {
-            return;
+        let ref_us = match self.last_peer_activity_us {
+            Some(last) => last,
+            None => {
+                if self.config.profile == RistProfile::Main && self.peer_rtp.is_some() {
+                    let Some(started) = self.peer_wait_started_us else {
+                        return;
+                    };
+                    started
+                } else {
+                    return;
+                }
+            }
         };
         let timeout_us = self.config.peer_idle_timeout_ms.saturating_mul(1_000);
-        if now_us.saturating_sub(last) >= timeout_us {
+        if now_us.saturating_sub(ref_us) >= timeout_us {
             self.peer_timed_out = true;
             self.peer_connected = false;
             self.last_peer_activity_us = None;
+            self.peer_wait_started_us = None;
+            self.startup_keepalives_remaining = 0;
             self.stats.peer_timeouts = self.stats.peer_timeouts.saturating_add(1);
             if self.role == RistRole::Listener {
                 self.peer_rtp = None;
                 self.peer_rtcp = None;
-                self.startup_keepalives_remaining = 0;
-            } else if self.config.profile == RistProfile::Main {
-                self.startup_keepalives_remaining = self.config.keepalive_startup_burst;
             }
         }
     }
@@ -4972,6 +5050,7 @@ impl RistReceiver {
                                         self.peer_rtcp = Some(from);
                                     }
                                     self.last_peer_activity_us = Some(now_us);
+                                    self.peer_wait_started_us = None;
                                     self.peer_connected = true;
                                     self.peer_timed_out = false;
                                     self.peer_disconnected = false;
@@ -5002,6 +5081,7 @@ impl RistReceiver {
                                     self.peer_rtcp = Some(from);
                                 }
                                 self.last_peer_activity_us = Some(now_us);
+                                self.peer_wait_started_us = None;
                                 self.peer_connected = true;
                                 self.peer_timed_out = false;
                                 self.peer_disconnected = false;
@@ -5027,10 +5107,11 @@ impl RistReceiver {
                                     self.peer_disconnected = true;
                                     self.peer_connected = false;
                                     self.last_peer_activity_us = None;
+                                    self.peer_wait_started_us = None;
+                                    self.startup_keepalives_remaining = 0;
                                     if self.role == RistRole::Listener {
                                         self.peer_rtp = None;
                                         self.peer_rtcp = None;
-                                        self.startup_keepalives_remaining = 0;
                                     }
                                 } else {
                                     let newly_connected = !self.peer_connected
@@ -5041,6 +5122,7 @@ impl RistReceiver {
                                         self.peer_rtcp = Some(from);
                                     }
                                     self.last_peer_activity_us = Some(now_us);
+                                    self.peer_wait_started_us = None;
                                     self.peer_connected = true;
                                     self.peer_timed_out = false;
                                     self.peer_disconnected = false;
@@ -5056,6 +5138,7 @@ impl RistReceiver {
                                     self.peer_rtcp = Some(from);
                                 }
                                 self.last_peer_activity_us = Some(now_us);
+                                self.peer_wait_started_us = None;
                                 self.peer_connected = true;
                                 self.peer_timed_out = false;
                                 self.peer_disconnected = false;
@@ -5258,7 +5341,11 @@ impl RistReceiver {
         }
 
         // 3. Main Profile startup Keep-Alive burst and steady-state periodic Keep-Alive.
-        if self.config.profile == RistProfile::Main && self.peer_rtp.is_some() {
+        if self.config.profile == RistProfile::Main
+            && self.peer_rtp.is_some()
+            && !self.peer_timed_out
+            && !self.peer_disconnected
+        {
             if self.startup_keepalives_remaining > 0 {
                 let burst_iv = u64::from(self.config.keepalive_startup_interval_ms) * 1_000;
                 let due = match self.last_keepalive_us {

@@ -2305,3 +2305,411 @@ fn configurable_send_drain_and_retry_horizon_never_cut_short_over_real_udp() {
         );
     }
 }
+
+#[test]
+fn retransmit_history_retains_packets_across_configured_recovery_horizon() {
+    // 0. Verify recovery_horizon_ms() and RetransmitBuffer horizon/addressability invariants.
+    {
+        let mut cfg = RistConfig::default();
+        cfg.buffer_ms = 500;
+        cfg.nack_interval_ms = 400;
+        cfg.max_retransmits = 10; // retry_horizon = 4_000 ms; buffer + retry = 4_500 ms
+        assert_eq!(cfg.recovery_horizon_ms(), 4_500);
+
+        let mut drain_cfg = RistConfig::default();
+        drain_cfg.buffer_ms = 200;
+        drain_cfg.drain_ms = 5_200;
+        assert_eq!(drain_cfg.recovery_horizon_ms(), 5_200);
+
+        let mut buf = RetransmitBuffer::new(0);
+        let mk = |seq: u16| RtpPacket::new(RTP_PT_MPEG_TS, seq, u32::from(seq) * 90, 0x2222_0000, false, vec![0x47; 16]);
+        buf.insert(1, mk(1), 100_000);
+        buf.insert(2, mk(2), 1_000_000);
+        buf.insert(3, mk(3), 4_600_000);
+        assert!(buf.fill_percent().is_some());
+        // At now = 4_600_000 us with 4_500 ms horizon (cutoff = 100_000 us), seq 1 is at exact boundary -> retained!
+        buf.prune_older_than(4_600_000, 4_500_000);
+        assert_eq!(buf.len(), 3);
+        // 1 us later (cutoff = 100_001 us), seq 1 expires cleanly while seq 2 & 3 remain!
+        buf.prune_older_than(4_600_001, 4_500_000);
+        assert_eq!(buf.len(), 2);
+        assert!(buf.fetch_retransmit(1, 0).is_none());
+        assert!(buf.fetch_retransmit(2, 0).is_some());
+        // Inserting seq > 32_768 ahead prunes unaddressable older entries (e.g. seq 2 when latest = 32_771).
+        buf.insert(32_771, mk(32_771), 4_600_002);
+        assert_eq!(buf.len(), 2); // seq 3 (offset 32_768) + seq 32_771 remain; seq 2 (offset 32_769) pruned!
+        assert!(buf.fetch_retransmit(3, 0).is_some());
+    }
+
+    // 1. Real UDP test with small reorder_window_packets (16) and configured recovery horizon:
+    //    sending 64 packets (> 2 * 16 = 32) within a few milliseconds must NOT evict seq 1..=3
+    //    because they are still well inside the configured recovery horizon.
+    {
+        let port = reserve_even_udp_port();
+        let recv_rtp_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let recv_rtcp_addr: SocketAddr = format!("127.0.0.1:{}", port + 1).parse().unwrap();
+        let raw_rtp = UdpSocket::bind(recv_rtp_addr).unwrap();
+        let raw_rtcp = UdpSocket::bind(recv_rtcp_addr).unwrap();
+        raw_rtp.set_nonblocking(true).unwrap();
+        raw_rtcp.set_nonblocking(true).unwrap();
+
+        let mut cfg = RistConfig::default();
+        cfg.profile = RistProfile::Simple;
+        cfg.buffer_ms = 300;
+        cfg.reorder_window_packets = 16;
+        cfg.nack_interval_ms = 20;
+        cfg.max_retransmits = 10;
+
+        let mut sender = RistSender::open(
+            RistRole::Caller,
+            "127.0.0.1:0".parse().unwrap(),
+            Some(recv_rtp_addr),
+            cfg,
+        )
+        .unwrap();
+        let sender_rtcp = sender.local_rtcp_addr().unwrap();
+
+        for i in 1..=64u16 {
+            let mut ts = vec![0x47u8; 188];
+            ts[1] = (i >> 8) as u8;
+            ts[2] = (i & 0xFF) as u8;
+            sender
+                .send_rtp_payload(RTP_PT_MPEG_TS, u32::from(i) * 3_000, i == 64, &ts)
+                .unwrap();
+        }
+        // Drain original packets from raw_rtp.
+        let mut buf = [0u8; 4096];
+        let drain_end = Instant::now() + Duration::from_millis(80);
+        while Instant::now() < drain_end {
+            match raw_rtp.recv_from(&mut buf) {
+                Ok(_) => {}
+                Err(_) => thread::sleep(Duration::from_millis(2)),
+            }
+        }
+
+        // Send a real RTCP Range NACK for seq 1, 2, 3 while still inside the recovery horizon.
+        let nack_wire = encode_compound_rtcp(&[
+            RtcpPacket::ReceiverReport {
+                ssrc: 0x5544_3322,
+                reports: Vec::new(),
+            },
+            RtcpPacket::Sdes {
+                chunks: vec![(0x5544_3322, "horizon-test".to_string())],
+            },
+            RtcpPacket::NackRange {
+                ssrc: sender.ssrc(),
+                ranges: vec![RangeNackEntry {
+                    start: 1,
+                    additional: 2,
+                }],
+            },
+        ])
+        .unwrap();
+        raw_rtcp.send_to(&nack_wire, sender_rtcp).unwrap();
+
+        let mut recovered = Vec::new();
+        let wait_end = Instant::now() + Duration::from_millis(300);
+        while recovered.len() < 3 && Instant::now() < wait_end {
+            sender.pump().unwrap();
+            while let Ok((n, _)) = raw_rtp.recv_from(&mut buf) {
+                if let Ok(pkt) = RtpPacket::decode(&buf[..n]) {
+                    if pkt.is_retransmission() {
+                        recovered.push((pkt.sequence, pkt.payload[2]));
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        assert_eq!(
+            recovered,
+            vec![(1, 1), (2, 2), (3, 3)],
+            "packets within configured recovery horizon must be retransmitted even when count exceeds 2*reorder_window_packets; stats={:?}",
+            sender.stats()
+        );
+        assert_eq!(sender.stats().rtx_not_found, 0);
+    }
+
+    // 2. Real UDP burst test with default reorder_window_packets (1024): sending 2,200 RTP
+    //    packets (> old 2,048 cap) within the recovery horizon must still retain seq 1 and seq 100.
+    {
+        let port = reserve_even_udp_port();
+        let recv_rtp_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        let recv_rtcp_addr: SocketAddr = format!("127.0.0.1:{}", port + 1).parse().unwrap();
+        let raw_rtp = UdpSocket::bind(recv_rtp_addr).unwrap();
+        let raw_rtcp = UdpSocket::bind(recv_rtcp_addr).unwrap();
+        raw_rtp.set_nonblocking(true).unwrap();
+        raw_rtcp.set_nonblocking(true).unwrap();
+
+        let mut cfg = RistConfig::default();
+        cfg.profile = RistProfile::Simple;
+        cfg.buffer_ms = 500;
+        let mut sender = RistSender::open(
+            RistRole::Caller,
+            "127.0.0.1:0".parse().unwrap(),
+            Some(recv_rtp_addr),
+            cfg,
+        )
+        .unwrap();
+        let sender_rtcp = sender.local_rtcp_addr().unwrap();
+
+        let mut drain_buf = [0u8; 4096];
+        for i in 1..=2_200u16 {
+            let mut ts = vec![0x47u8; 188];
+            ts[1] = (i >> 8) as u8;
+            ts[2] = (i & 0xFF) as u8;
+            sender
+                .send_rtp_payload(RTP_PT_MPEG_TS, u32::from(i) * 900, i == 2_200, &ts)
+                .unwrap();
+            if i % 64 == 0 {
+                while raw_rtp.recv_from(&mut drain_buf).is_ok() {}
+            }
+        }
+        while raw_rtp.recv_from(&mut drain_buf).is_ok() {}
+
+        let nack_wire = encode_compound_rtcp(&[
+            RtcpPacket::ReceiverReport {
+                ssrc: 0x6655_4433,
+                reports: Vec::new(),
+            },
+            RtcpPacket::Sdes {
+                chunks: vec![(0x6655_4433, "burst-horizon-test".to_string())],
+            },
+            RtcpPacket::NackRange {
+                ssrc: sender.ssrc(),
+                ranges: vec![
+                    RangeNackEntry {
+                        start: 1,
+                        additional: 0,
+                    },
+                    RangeNackEntry {
+                        start: 100,
+                        additional: 0,
+                    },
+                ],
+            },
+        ])
+        .unwrap();
+        raw_rtcp.send_to(&nack_wire, sender_rtcp).unwrap();
+
+        let mut recovered = Vec::new();
+        let wait_end = Instant::now() + Duration::from_millis(400);
+        while recovered.len() < 2 && Instant::now() < wait_end {
+            sender.pump().unwrap();
+            while let Ok((n, _)) = raw_rtp.recv_from(&mut drain_buf) {
+                if let Ok(pkt) = RtpPacket::decode(&drain_buf[..n]) {
+                    if pkt.is_retransmission() {
+                        recovered.push(pkt.sequence);
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        assert_eq!(
+            recovered,
+            vec![1, 100],
+            "default reorder_window_packets must not truncate retransmit history inside the configured recovery horizon; stats={:?}",
+            sender.stats()
+        );
+        assert_eq!(sender.stats().rtx_not_found, 0);
+    }
+}
+
+#[test]
+fn main_profile_timeout_fires_before_first_peer_activity_and_stops_keepalives() {
+    // 1. Main Profile Caller sender with silent peer (zero peer activity ever):
+    //    timeout must fire after peer_idle_timeout_ms, and keep-alives must STOP afterwards.
+    {
+        let raw_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        raw_peer.set_nonblocking(true).unwrap();
+        let peer_addr = raw_peer.local_addr().unwrap();
+
+        let mut cfg = RistConfig::default();
+        cfg.profile = RistProfile::Main;
+        cfg.keepalive_startup_burst = 3;
+        cfg.keepalive_startup_interval_ms = 15;
+        cfg.keepalive_ms = 1_000;
+        cfg.peer_idle_timeout_ms = 140;
+        let mut peer_tunnel = GreTunnel::new(&cfg).unwrap();
+
+        let mut sender = RistSender::open(
+            RistRole::Caller,
+            "127.0.0.1:0".parse().unwrap(),
+            Some(peer_addr),
+            cfg,
+        )
+        .unwrap();
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(400) && !sender.is_peer_idle_timed_out() {
+            sender.pump().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            sender.is_peer_idle_timed_out(),
+            "Main Profile Caller sender must time out even before any first peer activity"
+        );
+        assert!(!sender.is_peer_connected());
+        assert_eq!(sender.stats().peer_timeouts, 1);
+
+        // Drain any keep-alives sent prior to timeout.
+        let mut buf = [0u8; 2048];
+        let mut pre_timeout_ka = 0usize;
+        while let Ok((n, _)) = raw_peer.recv_from(&mut buf) {
+            if matches!(peer_tunnel.unwrap(&buf[..n]), Ok(TunnelPayload::Keepalive { .. })) {
+                pre_timeout_ka += 1;
+            }
+        }
+        assert!(pre_timeout_ka >= 1, "startup keep-alives should be sent prior to timeout");
+
+        let ka_count_at_timeout = sender.stats().keepalives_sent;
+
+        // Pump past keepalive_ms (1,000 ms) after timeout: ZERO further keep-alives allowed!
+        let post_start = Instant::now();
+        let mut post_timeout_wire_ka = 0usize;
+        while post_start.elapsed() < Duration::from_millis(1_150) {
+            sender.pump().unwrap();
+            while let Ok((n, _)) = raw_peer.recv_from(&mut buf) {
+                if matches!(peer_tunnel.unwrap(&buf[..n]), Ok(TunnelPayload::Keepalive { .. })) {
+                    post_timeout_wire_ka += 1;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            sender.stats().keepalives_sent,
+            ka_count_at_timeout,
+            "Main Profile sender must stop keep-alives after timeout"
+        );
+        assert_eq!(
+            post_timeout_wire_ka, 0,
+            "zero Keep-Alive datagrams may be transmitted on the wire after timeout"
+        );
+        assert_eq!(
+            sender.stats().peer_timeouts, 1,
+            "timeout counter must not repeatedly increment while already timed out"
+        );
+    }
+
+    // 2. Main Profile Caller sender AFTER initial peer activity, when peer goes silent:
+    //    must time out and MUST NOT re-arm startup burst or send further keep-alives.
+    {
+        let mut cfg = RistConfig::default();
+        cfg.profile = RistProfile::Main;
+        cfg.keepalive_startup_burst = 3;
+        cfg.keepalive_startup_interval_ms = 15;
+        cfg.keepalive_ms = 1_000;
+        cfg.peer_idle_timeout_ms = 140;
+
+        let mut rx = RistReceiver::open(
+            RistRole::Listener,
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            cfg.clone(),
+        )
+        .unwrap();
+        let rx_addr = rx.local_addr().unwrap();
+        let mut tx = RistSender::open(
+            RistRole::Caller,
+            "127.0.0.1:0".parse().unwrap(),
+            Some(rx_addr),
+            cfg,
+        )
+        .unwrap();
+
+        for _ in 0..15 {
+            tx.pump().unwrap();
+            let _ = rx.receive_rtp(Duration::from_millis(10)).unwrap();
+            if tx.is_peer_connected() && rx.is_peer_connected() {
+                break;
+            }
+        }
+        assert!(tx.is_peer_connected(), "caller must connect via peer keep-alive");
+
+        // Silence listener completely (do not drop rx so socket stays bound, just stop pumping it).
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_millis(400) && !tx.is_peer_idle_timed_out() {
+            tx.pump().unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(tx.is_peer_idle_timed_out(), "caller must time out after peer goes silent");
+        let ka_after_timeout = tx.stats().keepalives_sent;
+
+        let post = Instant::now();
+        while post.elapsed() < Duration::from_millis(1_150) {
+            tx.pump().unwrap();
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            tx.stats().keepalives_sent,
+            ka_after_timeout,
+            "caller must NOT re-arm startup burst or send periodic keep-alives after idle timeout"
+        );
+        drop(rx);
+    }
+
+    // 3. Main Profile Caller receiver with silent peer (zero peer activity ever):
+    //    must also time out before first peer activity and stop keep-alives afterwards,
+    //    then resume cleanly if the peer later sends a valid Keep-Alive.
+    {
+        let raw_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        raw_peer.set_nonblocking(true).unwrap();
+        let peer_addr = raw_peer.local_addr().unwrap();
+
+        let mut cfg = RistConfig::default();
+        cfg.profile = RistProfile::Main;
+        cfg.keepalive_startup_burst = 3;
+        cfg.keepalive_startup_interval_ms = 15;
+        cfg.keepalive_ms = 1_000;
+        cfg.peer_idle_timeout_ms = 140;
+        let mut peer_tunnel = GreTunnel::new(&cfg).unwrap();
+
+        let mut receiver = RistReceiver::open(
+            RistRole::Caller,
+            "127.0.0.1:0".parse().unwrap(),
+            Some(peer_addr),
+            cfg,
+        )
+        .unwrap();
+        let rx_addr = receiver.local_addr().unwrap();
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(400) && !receiver.is_peer_idle_timed_out() {
+            let _ = receiver.receive_rtp(Duration::from_millis(10)).unwrap();
+        }
+        assert!(
+            receiver.is_peer_idle_timed_out(),
+            "Main Profile Caller receiver must time out before first peer activity"
+        );
+        assert_eq!(receiver.stats().peer_timeouts, 1);
+
+        let mut buf = [0u8; 2048];
+        while raw_peer.recv_from(&mut buf).is_ok() {}
+        let ka_at_timeout = receiver.stats().keepalives_sent;
+
+        let post = Instant::now();
+        let mut post_wire_ka = 0usize;
+        while post.elapsed() < Duration::from_millis(1_150) {
+            let _ = receiver.receive_rtp(Duration::from_millis(15)).unwrap();
+            while let Ok((n, _)) = raw_peer.recv_from(&mut buf) {
+                if matches!(peer_tunnel.unwrap(&buf[..n]), Ok(TunnelPayload::Keepalive { .. })) {
+                    post_wire_ka += 1;
+                }
+            }
+        }
+        assert_eq!(
+            receiver.stats().keepalives_sent,
+            ka_at_timeout,
+            "Main Profile receiver must stop keep-alives after timeout"
+        );
+        assert_eq!(post_wire_ka, 0);
+
+        // If the peer later sends a valid Keep-Alive, the receiver recovers and marks connected.
+        let ka_wire = peer_tunnel.wrap_keepalive(br#"{"routing":false}"#).unwrap();
+        raw_peer.send_to(&ka_wire, rx_addr).unwrap();
+        let _ = receiver.receive_rtp(Duration::from_millis(30)).unwrap();
+        assert!(receiver.is_peer_connected());
+        assert!(!receiver.is_peer_idle_timed_out());
+    }
+}
