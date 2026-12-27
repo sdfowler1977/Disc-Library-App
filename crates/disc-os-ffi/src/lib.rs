@@ -15,6 +15,7 @@ pub mod audio_sessions;
 #[cfg(target_os = "linux")]
 pub mod window_inventory;
 pub mod optical_burn;
+pub mod pure_tls;
 pub mod signal;
 pub mod simd_kernels;
 pub mod stop_signal;

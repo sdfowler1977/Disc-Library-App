@@ -21,11 +21,11 @@
     {
       "expected": [
         "the sync offset, the equalizer, the gate, the compressor and the limiter are set in the professional mode",
-        "the same controls are refused in the basic mode",
+        "the same controls are refused in the standard mode",
         "the values a professional control holds survive a mode switch"
       ],
       "id": "acceptance.widget.audio_mixer.dynamics_are_gated",
-      "statement": "The professional controls stay out of the basic mode."
+      "statement": "The professional controls stay out of the standard mode."
     },
     {
       "expected": [
@@ -150,7 +150,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:fce57cf5bc4a11a08f66e4a39ba207e5412192537f1f266416739979595eab15",
+  "content_digest": "sha256:10431bb090be5392ab1b119bdf6c9fc11e644a824b1e4f6bdfb7a6acf24f28a2",
   "data_contracts": [
     "mixer.track.levels",
     "mixer.track.dynamics",
@@ -286,7 +286,7 @@
               "gap_dip": 8,
               "label": "Mode",
               "modes": [
-                "basic",
+                "standard",
                 "professional"
               ],
               "title": "Mode"
