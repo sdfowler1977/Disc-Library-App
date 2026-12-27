@@ -12,6 +12,7 @@
 pub mod cfr;
 pub mod dnxhr;
 mod dnxhr_tables;
+mod legacy_source;
 pub mod mezzanine;
 mod mkv_source;
 pub mod presets;
@@ -274,15 +275,17 @@ pub fn resolve_resource_mode(requested: Option<&str>) -> R<crate::memory_budget:
 /// Compute the automatic worker count for a resource mode on a host exposing
 /// `cores` usable logical CPU cores.
 ///
-/// Standard defaults to 50% of measured usable cores (at least 1).
-/// Performance and YOLO scale to full host capacity with no artificial cap.
+/// Standard, Performance, and YOLO all default to multicore execution across
+/// the host's measured usable cores (1 on single-core hosts), with Standard's
+/// 50% resident memory ceiling enforced by the memory budget reservation
+/// rather than artificially halving CPU concurrency.
 pub fn worker_count_for_cores(
     mode: crate::memory_budget::ResourceMode,
     cores: usize,
 ) -> usize {
     let cores = cores.max(1);
     match mode {
-        crate::memory_budget::ResourceMode::Standard => (cores / 2).max(1),
+        crate::memory_budget::ResourceMode::Standard => cores,
         crate::memory_budget::ResourceMode::Performance => cores,
         crate::memory_budget::ResourceMode::Yolo => cores,
     }

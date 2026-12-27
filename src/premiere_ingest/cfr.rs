@@ -7,12 +7,12 @@
 //! rate in its header claims.
 
 use crate::media_pipeline::mp4::{read_tracks, Mp4Track, PresentationTimeline};
-use crate::media_pipeline::source::{detect, SourceKind};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use super::mkv_source::{MkvIndex};
+use super::legacy_source::{analyze_legacy, detect_ingest_kind, IngestSourceKind};
+use super::mkv_source::MkvIndex;
 use super::R;
 
 /// A frame rate as an exact fraction of frames per second.
@@ -243,15 +243,11 @@ pub fn frame_rate_catalog() -> Value {
 /// The picture times come from the container's own tables, so the answer
 /// costs no decoding.
 pub fn analyze_source(path: &Path) -> R<SourceTiming> {
-    let kind = detect(path)?;
+    let kind = detect_ingest_kind(path)?;
     match kind {
-        SourceKind::Mp4 => analyze_mp4(path, &read_tracks(path)?).map(|(timing, _)| timing),
-        SourceKind::Matroska => analyze_matroska(path),
-        other => Err(format!(
-            "premiere_ingest: {} is a {:?} source; the ingest pre-work reads QuickTime, MP4 and Matroska sources",
-            path.display(),
-            other
-        )),
+        IngestSourceKind::Mp4 => analyze_mp4(path, &read_tracks(path)?).map(|(timing, _)| timing),
+        IngestSourceKind::Matroska => analyze_matroska(path),
+        legacy => analyze_legacy(path, legacy),
     }
 }
 
@@ -366,6 +362,16 @@ pub(super) fn analyze_matroska_index(path: &Path, index: &MkvIndex) -> R<SourceT
                     .get(idx + 1)
                     .map(|next| next.pts_ns.saturating_sub(block.pts_ns))
                     .filter(|&d| d > 0)
+            })
+            .or_else(|| {
+                if idx + 1 == blocks.len() {
+                    index
+                        .duration_ns
+                        .checked_sub(block.pts_ns)
+                        .filter(|&d| d > 0)
+                } else {
+                    None
+                }
             })
             .unwrap_or(default_dur_ns);
         let rel_us = (block.pts_ns.saturating_sub(first_ns) + 500) / 1_000;

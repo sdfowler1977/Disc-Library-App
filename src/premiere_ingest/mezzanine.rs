@@ -17,12 +17,12 @@ use crate::media_pipeline::mp4::{
     open_unique_scratch_file, read_tracks, Mp4Brand, Mp4Track, Mp4Writer,
 };
 use crate::media_pipeline::prores::{ProResEncoder, ProResProfile};
-use crate::media_pipeline::source::{detect, SourceKind};
 use crate::media_pipeline::types::{MediaTags, MemoryPolicy};
 use crate::memory_budget::{BudgetPolicy, ResourceMode};
 
 use super::cfr::{self, FrameRate};
 use super::dnxhr::DnxhrEncoder;
+use super::legacy_source::{detect_ingest_kind, IngestSourceKind, LegacyIndex, LegacyVideoStream};
 use super::mkv_source::{MkvIndex, MkvVideoStream};
 use super::presets::{MezzanineCodec, RateControl};
 use super::{IngestRequest, R};
@@ -72,9 +72,9 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
     let workers = super::resolve_worker_count(mode, request.workers);
     let policy = crate::memory_budget::system_policy_for(mode);
 
-    let kind = detect(&input)?;
+    let kind = detect_ingest_kind(&input)?;
     let (timing, mut source) = match kind {
-        SourceKind::Mp4 => {
+        IngestSourceKind::Mp4 => {
             let mut tracks = read_tracks(&input)?;
             let (timing, timeline) = cfr::analyze_mp4(&input, &tracks)?;
             let index = tracks
@@ -87,18 +87,17 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
             let stream = video_stream(&input, file, video_track, timeline, None)?;
             (timing, OpenedSource::Mp4 { stream, audio_tracks: tracks })
         }
-        SourceKind::Matroska => {
+        IngestSourceKind::Matroska => {
             let index = MkvIndex::open(&input)?;
             let timing = cfr::analyze_matroska_index(&input, &index)?;
             let stream = MkvVideoStream::open(&input, &index)?;
             (timing, OpenedSource::Matroska { stream, index })
         }
-        other => {
-            return Err(format!(
-                "premiere_ingest: {} is a {:?} source; the ingest pre-work reads QuickTime, MP4 and Matroska sources",
-                input.display(),
-                other
-            ));
+        legacy => {
+            let index = LegacyIndex::open(&input, legacy)?;
+            let timing = index.timing();
+            let stream = LegacyVideoStream::open(&input, &index)?;
+            (timing, OpenedSource::Legacy { stream, index })
         }
     };
 
@@ -141,11 +140,18 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
         None
     };
     let source_size = (timing.width as usize, timing.height as usize);
-    let (batch_frames, _video_lease) =
-        negotiate_video_batch_reservation(&policy, source_size, (width as usize, height as usize), workers)?;
+    let unique_runs = plan.mapping.chunk_by(|a, b| a == b).count().max(1);
+    let effective_workers = workers.clamp(1, unique_runs);
+    let (batch_frames, _video_lease) = negotiate_video_batch_reservation(
+        &policy,
+        source_size,
+        (width as usize, height as usize),
+        effective_workers,
+    )?;
+    let active_workers = batch_frames.clamp(1, effective_workers);
     for_each_batch(&mut source, &plan, batch_frames, |frames, runs| {
         if let Some(proxy) = &mut linked {
-            proxy.write_intra(source_size, frames, runs, workers)?;
+            proxy.write_intra(source_size, frames, runs, active_workers)?;
         }
         if let Some(avc) = &mut avc {
             for (frame, &(_, count)) in frames.iter().zip(runs) {
@@ -153,7 +159,7 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
                 avc.push(&mut primary.writer, &planes, count)?;
             }
         } else {
-            primary.write_intra(source_size, frames, runs, workers)?;
+            primary.write_intra(source_size, frames, runs, active_workers)?;
         }
         Ok(())
     })?;
@@ -194,15 +200,31 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
             &mut movies,
             stem_target,
         )?,
+        OpenedSource::Legacy { stream, index } => super::stems::write_legacy_tracks_with_policy(
+            stream.into_file(),
+            &input,
+            &index,
+            &timing,
+            rate,
+            &plan,
+            &policy,
+            &mut movies,
+            stem_target,
+        )?,
     };
     let durations = vec![rate.den; plan.output_frames];
     primary.writer.set_video_durations(&durations)?;
     let proxy_report = if let Some(mut proxy) = linked {
         proxy.writer.set_video_durations(&durations)?;
         proxy.writer.finish()?;
+        let proxy_path_str = request
+            .proxy_output
+            .as_deref()
+            .ok_or_else(|| "premiere_ingest: missing proxy_output path".to_owned())?;
+        let proxy_bytes = verified_output_bytes(Path::new(proxy_path_str), "proxy output")?;
         json!({
             "action": "proxy",
-            "output": request.proxy_output,
+            "output": proxy_path_str,
             "codec": proxy.codec.key(),
             "proxy_scale": super::proxy::scale_name(proxy.divisor),
             "width": proxy.width,
@@ -210,6 +232,7 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
             "frame_rate": rate.key(),
             "output_frames": plan.output_frames,
             "duration_ms": plan.output_duration_ms,
+            "bytes": proxy_bytes,
             "sound": sound,
             "relink": { "master": output, "matches_master_timecode": true },
         })
@@ -218,9 +241,7 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
     };
     primary.writer.finish()?;
 
-    let bytes = std::fs::metadata(&output)
-        .map(|meta| meta.len())
-        .unwrap_or(0);
+    let bytes = verified_output_bytes(&output, "output")?;
     let duration_ms = plan.output_duration_ms;
     let bitrate_kbps = if duration_ms > 0 {
         (bytes * 8) / duration_ms
@@ -262,7 +283,7 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
             "This codec codes every picture on its own, so no bitrate drives it."
         },
         "resource_mode": mode.key(),
-        "workers": workers,
+        "workers": active_workers,
         "sound": sound,
         "proxy": proxy_report,
         "stems": stem_report,
@@ -270,6 +291,25 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
         "bitrate_kbps": bitrate_kbps,
         "note": plan.note,
     }))
+}
+
+/// Verify that a finished output file exists on disk and is non-empty,
+/// returning its exact byte size instead of silently reporting zero on error.
+pub fn verified_output_bytes(path: &Path, label: &str) -> R<u64> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        format!(
+            "premiere_ingest: cannot verify {label} {} after finish: {e}",
+            path.display()
+        )
+    })?;
+    let bytes = meta.len();
+    if bytes == 0 {
+        return Err(format!(
+            "premiere_ingest: {label} {} is empty after finish",
+            path.display()
+        ));
+    }
+    Ok(bytes)
 }
 
 fn distinct_paths(first: &Path, second: &Path) -> R<()> {
@@ -372,6 +412,10 @@ enum OpenedSource {
         stream: MkvVideoStream,
         index: MkvIndex,
     },
+    Legacy {
+        stream: LegacyVideoStream,
+        index: LegacyIndex,
+    },
 }
 
 impl OpenedSource {
@@ -379,6 +423,7 @@ impl OpenedSource {
         match self {
             Self::Mp4 { stream, .. } => stream.next_frame(),
             Self::Matroska { stream, .. } => stream.next_frame(),
+            Self::Legacy { stream, .. } => stream.next_frame(),
         }
     }
 }
@@ -428,8 +473,10 @@ fn for_each_batch(
     let mut next_rank = 0usize;
 
     while cursor < plan.mapping.len() {
-        let mut runs: Vec<(usize, usize)> = Vec::with_capacity(workers);
-        while cursor < plan.mapping.len() && runs.len() < workers {
+        let remaining = plan.mapping.len().saturating_sub(cursor);
+        let batch_cap = workers.clamp(1, remaining);
+        let mut runs: Vec<(usize, usize)> = Vec::with_capacity(batch_cap);
+        while cursor < plan.mapping.len() && runs.len() < batch_cap {
             let rank = plan.mapping[cursor];
             let mut count = 1usize;
             while cursor + count < plan.mapping.len() && plan.mapping[cursor + count] == rank {

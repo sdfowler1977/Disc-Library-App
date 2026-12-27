@@ -98,8 +98,7 @@ impl DnxhrProfile {
     pub fn fourcc(self) -> [u8; 4] {
         match self {
             Self::Lb => *b"AVdn",
-            Self::Hq | Self::Hqx => *b"AVdh",
-            Self::Sq => *b"AVds",
+            Self::Hq | Self::Sq | Self::Hqx => *b"AVdh",
         }
     }
 

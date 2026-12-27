@@ -42,7 +42,10 @@ impl MezzanineCodec {
     /// The catalog key of the codec.
     pub fn key(self) -> String {
         match self {
-            Self::ProRes(profile) => profile.key().to_owned(),
+            Self::ProRes(ProResProfile::Proxy) => "prores_proxy".to_owned(),
+            Self::ProRes(ProResProfile::Lt) => "prores_lt".to_owned(),
+            Self::ProRes(ProResProfile::Standard) => "prores_422".to_owned(),
+            Self::ProRes(ProResProfile::Hq) => "prores_hq".to_owned(),
             Self::Dnxhr(profile) => profile.key().to_owned(),
             Self::H264 => "h264".to_owned(),
         }

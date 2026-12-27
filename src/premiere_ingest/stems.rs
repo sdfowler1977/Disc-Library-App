@@ -20,10 +20,10 @@ use crate::media_pipeline::mp4::{
     read_sample_into, read_tracks, AudioTrackSpec, Mp4Track, Mp4Writer, PcmDepth, PcmFormat,
     PcmOrder,
 };
-use crate::media_pipeline::source::{detect, SourceKind};
 use crate::memory_budget::{BudgetPolicy, DispatchLease, ResourceMode};
 
 use super::cfr;
+use super::legacy_source::{detect_ingest_kind, IngestSourceKind, LegacyAudioStream, LegacyIndex};
 use super::mkv_source::{read_frame_into, read_frame_slice_into, IndexedMkvFrame, IndexedMkvTrack, MkvIndex};
 use super::{IngestRequest, R};
 
@@ -418,9 +418,9 @@ pub fn decode_tracks(path: &Path) -> R<Vec<DecodedTrack>> {
 /// `BudgetPolicy`, refusing cleanly if full-track materialization would exceed
 /// the policy's ceiling.
 pub fn decode_tracks_with_policy(path: &Path, policy: &BudgetPolicy) -> R<Vec<DecodedTrack>> {
-    let kind = detect(path)?;
+    let kind = detect_ingest_kind(path)?;
     match kind {
-        SourceKind::Mp4 => {
+        IngestSourceKind::Mp4 => {
             let tracks = read_tracks(path)?;
             let mut file =
                 File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
@@ -438,7 +438,7 @@ pub fn decode_tracks_with_policy(path: &Path, policy: &BudgetPolicy) -> R<Vec<De
             }
             Ok(decoded)
         }
-        SourceKind::Matroska => {
+        IngestSourceKind::Matroska => {
             let index = MkvIndex::open(path)?;
             let mut file =
                 File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
@@ -457,11 +457,24 @@ pub fn decode_tracks_with_policy(path: &Path, policy: &BudgetPolicy) -> R<Vec<De
             }
             Ok(decoded)
         }
-        other => Err(format!(
-            "premiere_ingest: {} is a {:?} source; expected QuickTime, MP4 or Matroska",
-            path.display(),
-            other
-        )),
+        legacy => {
+            let index = LegacyIndex::open(path, legacy)?;
+            let mut file =
+                File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+            let mut decoded = Vec::new();
+            let mut accumulated_bytes = 0u64;
+            for idx in 0..index.audio_track_count() {
+                let mut stream = LegacyAudioStream::open(&index, idx, path, &mut file)?;
+                let tr = collect_stream_within_budget(
+                    &mut file,
+                    &mut stream,
+                    policy,
+                    &mut accumulated_bytes,
+                )?;
+                decoded.push(tr);
+            }
+            Ok(decoded)
+        }
     }
 }
 
@@ -520,22 +533,22 @@ fn collect_stream_within_budget<S: AudioChunkStream>(
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-struct AudioTrackMeta {
-    name: String,
-    language: String,
-    codec: String,
-    depth: PcmDepth,
-    sample_rate: u32,
-    channels: usize,
-    start_delay_ticks: u64,
-    start_delay_timescale: u32,
-    media_start_ticks: u64,
-    media_timescale: u32,
-    start_delay_ms: u64,
-    max_packet_bytes: usize,
+pub(super) struct AudioTrackMeta {
+    pub name: String,
+    pub language: String,
+    pub codec: String,
+    pub depth: PcmDepth,
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub start_delay_ticks: u64,
+    pub start_delay_timescale: u32,
+    pub media_start_ticks: u64,
+    pub media_timescale: u32,
+    pub start_delay_ms: u64,
+    pub max_packet_bytes: usize,
 }
 
-trait AudioChunkStream {
+pub(super) trait AudioChunkStream {
     fn metadata(&self) -> AudioTrackMeta;
     /// Decode the next bounded chunk of interleaved `f32` samples into `out`.
     /// Returns `Ok(true)` if samples were produced, or `Ok(false)` at EOF.
@@ -1406,10 +1419,10 @@ impl AudioChunkStream for MkvAudioStream<'_> {
 
 struct TimelineAligner {
     channels: usize,
-    target_frames: usize,
-    emitted_frames: usize,
-    skip_source_frames: usize,
-    leading_silence_frames: usize,
+    target_frames: u64,
+    emitted_frames: u64,
+    skip_source_frames: u64,
+    leading_silence_frames: u64,
     block_frames: usize,
     pending: Vec<f32>,
 }
@@ -1417,14 +1430,14 @@ struct TimelineAligner {
 impl TimelineAligner {
     fn new(
         channels: usize,
-        target_frames: usize,
+        target_frames: u64,
         offset_samples: i64,
         block_frames: usize,
     ) -> Self {
         let channels = channels.max(1);
         let block_frames = block_frames.max(1);
-        let leading_silence_frames = (offset_samples.max(0) as usize).min(target_frames);
-        let skip_source_frames = (-offset_samples).max(0) as usize;
+        let leading_silence_frames = (offset_samples.max(0) as u64).min(target_frames);
+        let skip_source_frames = (-offset_samples).max(0) as u64;
         Self {
             channels,
             target_frames,
@@ -1436,10 +1449,10 @@ impl TimelineAligner {
         }
     }
 
-    fn remaining_frames(&self) -> usize {
-        let pending_frames = self.pending.len() / self.channels;
+    fn remaining_frames(&self) -> u64 {
+        let pending_frames = (self.pending.len() / self.channels) as u64;
         self.target_frames
-            .saturating_sub(self.emitted_frames + pending_frames)
+            .saturating_sub(self.emitted_frames.saturating_add(pending_frames))
     }
 
     fn emit_leading_silence(
@@ -1450,9 +1463,9 @@ impl TimelineAligner {
         self.leading_silence_frames = 0;
         let zeros = vec![0.0f32; self.block_frames * self.channels];
         while silence > 0 {
-            let take = silence.min(self.block_frames);
+            let take = silence.min(self.block_frames as u64) as usize;
             self.push_ready(&zeros[..take * self.channels], sink)?;
-            silence -= take;
+            silence -= take as u64;
         }
         Ok(())
     }
@@ -1468,15 +1481,15 @@ impl TimelineAligner {
         }
         let mut start_frame = 0usize;
         if self.skip_source_frames > 0 {
-            let drop = self.skip_source_frames.min(src_frames);
-            self.skip_source_frames -= drop;
+            let drop = self.skip_source_frames.min(src_frames as u64) as usize;
+            self.skip_source_frames -= drop as u64;
             start_frame = drop;
             src_frames -= drop;
         }
         if src_frames == 0 {
             return Ok(());
         }
-        let keep = src_frames.min(self.remaining_frames());
+        let keep = (src_frames as u64).min(self.remaining_frames()) as usize;
         let slice = &interleaved[start_frame * self.channels..(start_frame + keep) * self.channels];
         self.push_ready(slice, sink)
     }
@@ -1486,13 +1499,13 @@ impl TimelineAligner {
         if pad > 0 {
             let zeros = vec![0.0f32; self.block_frames * self.channels];
             while pad > 0 {
-                let take = pad.min(self.block_frames);
+                let take = pad.min(self.block_frames as u64) as usize;
                 self.push_ready(&zeros[..take * self.channels], sink)?;
-                pad -= take;
+                pad -= take as u64;
             }
         }
         if !self.pending.is_empty() {
-            let frames = self.pending.len() / self.channels;
+            let frames = (self.pending.len() / self.channels) as u64;
             sink(&self.pending)?;
             self.emitted_frames += frames;
             self.pending.clear();
@@ -1513,7 +1526,7 @@ impl TimelineAligner {
             slice = &slice[take..];
             if self.pending.len() == block_samples {
                 sink(&self.pending)?;
-                self.emitted_frames += self.block_frames;
+                self.emitted_frames += self.block_frames as u64;
                 self.pending.clear();
             }
         }
@@ -1521,49 +1534,148 @@ impl TimelineAligner {
     }
 }
 
-struct StreamingWavWriter {
-    path: PathBuf,
-    file: File,
+/// Maximum PCM payload bytes that fit inside a classic 32-bit RIFF WAVE
+/// container (`36 + data_bytes + pad <= u32::MAX`). Stems above this size
+/// automatically use EBU Tech 3306 RF64 (`RF64` + `ds64`).
+pub const MAX_RIFF_DATA_BYTES: u64 = u32::MAX as u64 - 37;
+
+/// Build a 24-bit uncompressed PCM WAV header, automatically promoting to
+/// EBU Tech 3306 RF64 (`RF64`/`ds64`) when the PCM payload exceeds the 32-bit
+/// RIFF limit. Returns `(header_bytes, total_file_bytes, is_rf64)`.
+pub fn build_wav_header(
+    sample_rate: u32,
     channels: usize,
-    total_bytes: u64,
-    pad: usize,
-    staging: Vec<u8>,
+    samples_per_channel: u64,
+) -> R<(Vec<u8>, u64, bool)> {
+    build_wav_header_with_riff_limit(sample_rate, channels, samples_per_channel, MAX_RIFF_DATA_BYTES)
 }
 
-impl StreamingWavWriter {
-    fn create(
-        path: PathBuf,
-        sample_rate: u32,
-        channels: usize,
-        samples_per_channel: usize,
-    ) -> R<Self> {
-        let channels = channels.max(1);
-        let bytes_per_sample = 3usize;
-        let data_bytes = samples_per_channel
-            .checked_mul(channels)
-            .and_then(|n| n.checked_mul(bytes_per_sample))
-            .filter(|&n| n <= u32::MAX as usize - 37)
-            .ok_or("premiere_ingest: stem exceeds the RIFF size limit")?;
-        let pad = data_bytes % 2;
-        let byte_rate = sample_rate.max(1) as usize * channels * bytes_per_sample;
-        let block_align = channels * bytes_per_sample;
+/// Build a 24-bit WAV header using an explicit RIFF payload threshold so large
+/// RF64 promotion can be exercised directly without writing >4 GiB in tests.
+pub fn build_wav_header_with_riff_limit(
+    sample_rate: u32,
+    channels: usize,
+    samples_per_channel: u64,
+    riff_limit: u64,
+) -> R<(Vec<u8>, u64, bool)> {
+    let channels_u16 = u16::try_from(channels.max(1))
+        .map_err(|_| "premiere_ingest: stem channel count exceeds WAV header range".to_owned())?;
+    let bytes_per_sample = 3u64;
+    let data_bytes = samples_per_channel
+        .checked_mul(u64::from(channels_u16))
+        .and_then(|n| n.checked_mul(bytes_per_sample))
+        .ok_or_else(|| "premiere_ingest: stem payload size overflows 64-bit addressing".to_owned())?;
+    let pad = data_bytes & 1;
+    let block_align = u16::try_from(u32::from(channels_u16) * 3)
+        .map_err(|_| "premiere_ingest: stem block align exceeds WAV header range".to_owned())?;
+    let sr = sample_rate.max(1);
+    let byte_rate = (u64::from(sr) * u64::from(block_align)).min(u64::from(u32::MAX)) as u32;
+    let effective_limit = riff_limit.min(MAX_RIFF_DATA_BYTES);
 
-        let mut file = File::create(&path)
-            .map_err(|e| format!("premiere_ingest: cannot write {}: {e}", path.display()))?;
-        let mut header: Vec<u8> = Vec::with_capacity(44);
+    if data_bytes <= effective_limit {
+        let riff_size = (36u64 + data_bytes + pad) as u32;
+        let total_bytes = 44u64
+            .checked_add(data_bytes)
+            .and_then(|n| n.checked_add(pad))
+            .ok_or_else(|| "premiere_ingest: stem file size overflow".to_owned())?;
+        let mut header = Vec::with_capacity(44);
         header.extend_from_slice(b"RIFF");
-        header.extend_from_slice(&((36 + data_bytes + pad) as u32).to_le_bytes());
+        header.extend_from_slice(&riff_size.to_le_bytes());
         header.extend_from_slice(b"WAVE");
         header.extend_from_slice(b"fmt ");
         header.extend_from_slice(&16u32.to_le_bytes());
         header.extend_from_slice(&1u16.to_le_bytes());
-        header.extend_from_slice(&(channels as u16).to_le_bytes());
-        header.extend_from_slice(&sample_rate.max(1).to_le_bytes());
-        header.extend_from_slice(&(byte_rate as u32).to_le_bytes());
-        header.extend_from_slice(&(block_align as u16).to_le_bytes());
+        header.extend_from_slice(&channels_u16.to_le_bytes());
+        header.extend_from_slice(&sr.to_le_bytes());
+        header.extend_from_slice(&byte_rate.to_le_bytes());
+        header.extend_from_slice(&block_align.to_le_bytes());
         header.extend_from_slice(&24u16.to_le_bytes());
         header.extend_from_slice(b"data");
         header.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+        Ok((header, total_bytes, false))
+    } else {
+        // EBU Tech 3306 RF64:
+        //   0..12:  "RF64" | 0xFFFFFFFF | "WAVE"
+        //  12..48:  "ds64" | 28 | riffSize(u64) | dataSize(u64) | sampleCount(u64) | tableLen(0u32)
+        //  48..72:  "fmt " | 16 | PCM(1) | ch | sr | byteRate | blockAlign | 24
+        //  72..80:  "data" | 0xFFFFFFFF
+        let riff_size_64 = 72u64
+            .checked_add(data_bytes)
+            .and_then(|n| n.checked_add(pad))
+            .ok_or_else(|| "premiere_ingest: RF64 RIFF size overflows 64-bit addressing".to_owned())?;
+        let total_bytes = 8u64
+            .checked_add(riff_size_64)
+            .ok_or_else(|| "premiere_ingest: RF64 file size overflows 64-bit addressing".to_owned())?;
+        let mut header = Vec::with_capacity(80);
+        header.extend_from_slice(b"RF64");
+        header.extend_from_slice(&u32::MAX.to_le_bytes());
+        header.extend_from_slice(b"WAVE");
+        header.extend_from_slice(b"ds64");
+        header.extend_from_slice(&28u32.to_le_bytes());
+        header.extend_from_slice(&riff_size_64.to_le_bytes());
+        header.extend_from_slice(&data_bytes.to_le_bytes());
+        header.extend_from_slice(&samples_per_channel.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(b"fmt ");
+        header.extend_from_slice(&16u32.to_le_bytes());
+        header.extend_from_slice(&1u16.to_le_bytes());
+        header.extend_from_slice(&channels_u16.to_le_bytes());
+        header.extend_from_slice(&sr.to_le_bytes());
+        header.extend_from_slice(&byte_rate.to_le_bytes());
+        header.extend_from_slice(&block_align.to_le_bytes());
+        header.extend_from_slice(&24u16.to_le_bytes());
+        header.extend_from_slice(b"data");
+        header.extend_from_slice(&u32::MAX.to_le_bytes());
+        Ok((header, total_bytes, true))
+    }
+}
+
+pub struct StreamingWavWriter {
+    path: PathBuf,
+    file: File,
+    channels: usize,
+    total_bytes: u64,
+    is_rf64: bool,
+    pad: u64,
+    staging: Vec<u8>,
+}
+
+impl StreamingWavWriter {
+    pub fn create(
+        path: PathBuf,
+        sample_rate: u32,
+        channels: usize,
+        samples_per_channel: u64,
+    ) -> R<Self> {
+        Self::create_with_riff_limit(
+            path,
+            sample_rate,
+            channels,
+            samples_per_channel,
+            MAX_RIFF_DATA_BYTES,
+        )
+    }
+
+    pub fn create_with_riff_limit(
+        path: PathBuf,
+        sample_rate: u32,
+        channels: usize,
+        samples_per_channel: u64,
+        riff_limit: u64,
+    ) -> R<Self> {
+        let channels = channels.max(1);
+        let bytes_per_sample = 3usize;
+        let (header, total_bytes, is_rf64) = build_wav_header_with_riff_limit(
+            sample_rate,
+            channels,
+            samples_per_channel,
+            riff_limit,
+        )?;
+        let data_bytes = samples_per_channel * channels as u64 * bytes_per_sample as u64;
+        let pad = data_bytes & 1;
+
+        let mut file = File::create(&path)
+            .map_err(|e| format!("premiere_ingest: cannot write {}: {e}", path.display()))?;
         file.write_all(&header)
             .map_err(|e| format!("premiere_ingest: cannot write {}: {e}", path.display()))?;
 
@@ -1571,13 +1683,14 @@ impl StreamingWavWriter {
             path,
             file,
             channels,
-            total_bytes: (44 + data_bytes + pad) as u64,
+            total_bytes,
+            is_rf64,
             pad,
             staging: Vec::with_capacity(bytes_per_sample * 4096),
         })
     }
 
-    fn write_interleaved(&mut self, samples: &[f32]) -> R<()> {
+    pub fn write_interleaved(&mut self, samples: &[f32]) -> R<()> {
         self.staging.clear();
         for &sample in samples {
             let value = PcmDepth::Bits24.quantize(sample);
@@ -1625,7 +1738,7 @@ impl StreamingWavWriter {
         Ok(())
     }
 
-    fn finish(mut self) -> R<(PathBuf, u64)> {
+    pub fn finish(mut self) -> R<(PathBuf, u64, bool)> {
         if self.pad != 0 {
             self.file
                 .write_all(&[0])
@@ -1634,7 +1747,17 @@ impl StreamingWavWriter {
         self.file
             .flush()
             .map_err(|e| format!("premiere_ingest: cannot write {}: {e}", self.path.display()))?;
-        Ok((self.path, self.total_bytes))
+        drop(self.file);
+        let actual_bytes = super::mezzanine::verified_output_bytes(&self.path, "stem output")?;
+        if actual_bytes != self.total_bytes {
+            return Err(format!(
+                "premiere_ingest: stem {} size mismatch after finish (expected {} bytes, wrote {} bytes)",
+                self.path.display(),
+                self.total_bytes,
+                actual_bytes
+            ));
+        }
+        Ok((self.path, actual_bytes, self.is_rf64))
     }
 }
 
@@ -1651,7 +1774,7 @@ impl StemSinks {
         track_index: usize,
         sample_rate: u32,
         channels: usize,
-        samples_per_channel: usize,
+        samples_per_channel: u64,
     ) -> R<Self> {
         let Some((directory, layout)) = stems else {
             return Ok(Self::None);
@@ -1703,7 +1826,7 @@ impl StemSinks {
         self,
         track_index: usize,
         meta: &AudioTrackMeta,
-        samples_per_channel: usize,
+        samples_per_channel: u64,
         offset_ms: i64,
         offset_samples: i64,
         written: &mut Vec<Value>,
@@ -1711,13 +1834,14 @@ impl StemSinks {
         match self {
             Self::None => Ok(()),
             Self::Track(writer) => {
-                let (path, bytes) = writer.finish()?;
+                let (path, bytes, is_rf64) = writer.finish()?;
                 written.push(json!({
                     "file": path.display().to_string(),
                     "track": track_index + 1,
                     "name": meta.name,
                     "language": meta.language,
                     "codec": meta.codec,
+                    "wav_format": if is_rf64 { "rf64" } else { "riff" },
                     "sample_rate": meta.sample_rate,
                     "channels": meta.channels,
                     "samples_per_channel": samples_per_channel,
@@ -1729,7 +1853,7 @@ impl StemSinks {
             }
             Self::Channels(writers) => {
                 for (ch, writer) in writers.into_iter().enumerate() {
-                    let (path, bytes) = writer.finish()?;
+                    let (path, bytes, is_rf64) = writer.finish()?;
                     written.push(json!({
                         "file": path.display().to_string(),
                         "track": track_index + 1,
@@ -1737,6 +1861,7 @@ impl StemSinks {
                         "name": meta.name,
                         "language": meta.language,
                         "codec": meta.codec,
+                        "wav_format": if is_rf64 { "rf64" } else { "riff" },
                         "sample_rate": meta.sample_rate,
                         "channels": 1,
                         "samples_per_channel": samples_per_channel,
@@ -1772,7 +1897,7 @@ fn stream_one_track<S: AudioChunkStream>(
     let channels = meta.channels.max(1);
     let frames = plan.output_frames as u128 * u128::from(rate.den) * u128::from(sample_rate);
     let samples_per_channel =
-        usize::try_from((frames + u128::from(rate.num / 2)) / u128::from(rate.num))
+        u64::try_from((frames + u128::from(rate.num / 2)) / u128::from(rate.num))
             .map_err(|_| "premiere_ingest: audio duration overflow")?;
     let offset_samples = exact_offset_samples(
         meta.start_delay_ticks,
@@ -1861,16 +1986,16 @@ fn stream_one_track<S: AudioChunkStream>(
     }))
 }
 
-/// Write the stems of a source file (QuickTime/MP4 or Matroska).
+/// Write the stems of a source file (QuickTime/MP4, Matroska, or legacy intake formats).
 pub fn split(request: &IngestRequest) -> R<Value> {
     let input = super::input_path(request)?;
     let layout = resolve_layout(request.stem_layout.as_deref())?.unwrap_or(StemLayout::Track);
     let mode = super::resolve_resource_mode(request.resource_mode.as_deref())?;
     let policy = crate::memory_budget::system_policy_for(mode);
     let directory = output_directory(request, &input)?;
-    let kind = detect(&input)?;
+    let kind = detect_ingest_kind(&input)?;
     match kind {
-        SourceKind::Mp4 => {
+        IngestSourceKind::Mp4 => {
             let tracks = read_tracks(&input)?;
             let (timing, _) = cfr::analyze_mp4(&input, &tracks)?;
             let rate = match request.frame_rate.as_deref() {
@@ -1893,7 +2018,7 @@ pub fn split(request: &IngestRequest) -> R<Value> {
             )?;
             Ok(stems)
         }
-        SourceKind::Matroska => {
+        IngestSourceKind::Matroska => {
             let index = MkvIndex::open(&input)?;
             let timing = cfr::analyze_matroska_index(&input, &index)?;
             let rate = match request.frame_rate.as_deref() {
@@ -1916,11 +2041,29 @@ pub fn split(request: &IngestRequest) -> R<Value> {
             )?;
             Ok(stems)
         }
-        other => Err(format!(
-            "premiere_ingest: {} is a {:?} source; expected QuickTime, MP4 or Matroska",
-            input.display(),
-            other
-        )),
+        legacy => {
+            let index = LegacyIndex::open(&input, legacy)?;
+            let timing = index.timing();
+            let rate = match request.frame_rate.as_deref() {
+                Some(raw) => cfr::resolve_rate(raw)?,
+                None => timing.nominal_rate,
+            };
+            let plan = cfr::plan_constant_rate(&timing, rate)?;
+            let file =
+                File::open(&input).map_err(|e| format!("Cannot open {}: {e}", input.display()))?;
+            let (_, stems) = write_legacy_tracks_with_policy(
+                file,
+                &input,
+                &index,
+                &timing,
+                rate,
+                &plan,
+                &policy,
+                &mut [],
+                Some((&directory, layout)),
+            )?;
+            Ok(stems)
+        }
     }
 }
 
@@ -2054,6 +2197,71 @@ pub(super) fn write_mkv_tracks_with_policy(
     for (idx, source) in audio_tracks.iter().enumerate() {
         let frames = index.track_frames(source.track_number);
         let mut stream = MkvAudioStream::open(source, frames, input)?;
+        let report = stream_one_track(
+            &mut file,
+            &mut stream,
+            idx,
+            &stem_name,
+            timing,
+            rate,
+            plan,
+            policy,
+            movies,
+            stems,
+            &mut written,
+        )?;
+        if idx == 0 {
+            sound = report;
+        }
+    }
+
+    finalize_split_report(input, timing, rate, plan, stems, sound, written)
+}
+
+/// Stream-decode and align legacy-container sound tracks one at a time under
+/// an explicit `BudgetPolicy`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_legacy_tracks_with_policy(
+    mut file: File,
+    input: &Path,
+    index: &LegacyIndex,
+    timing: &cfr::SourceTiming,
+    rate: cfr::FrameRate,
+    plan: &cfr::RatePlan,
+    policy: &BudgetPolicy,
+    movies: &mut [&mut Mp4Writer],
+    stems: Option<(&Path, StemLayout)>,
+) -> R<(Value, Value)> {
+    let track_count = index.audio_track_count();
+    if track_count == 0 {
+        if stems.is_some() && movies.is_empty() {
+            return Err(format!(
+                "premiere_ingest: {} holds no sound to cut into stems",
+                input.display()
+            ));
+        }
+        return Ok((
+            json!({"tracks": 0, "note": "The source holds no sound."}),
+            Value::Null,
+        ));
+    }
+    if let Some((directory, _)) = stems {
+        std::fs::create_dir_all(directory).map_err(|e| {
+            format!(
+                "premiere_ingest: cannot create the stem directory {}: {e}",
+                directory.display()
+            )
+        })?;
+    }
+    let stem_name = input
+        .file_stem()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "output".to_owned());
+
+    let mut written: Vec<Value> = Vec::new();
+    let mut sound = Value::Null;
+    for idx in 0..track_count {
+        let mut stream = LegacyAudioStream::open(index, idx, input, &mut file)?;
         let report = stream_one_track(
             &mut file,
             &mut stream,

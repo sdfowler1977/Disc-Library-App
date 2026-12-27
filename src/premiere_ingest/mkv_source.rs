@@ -306,6 +306,13 @@ impl MkvVideoStream {
                         .map(|next| next.0.saturating_sub(pts_ns))
                         .filter(|&d| d > 0)
                 })
+                .or_else(|| {
+                    if rank + 1 == ordered.len() {
+                        index.duration_ns.checked_sub(pts_ns).filter(|&d| d > 0)
+                    } else {
+                        None
+                    }
+                })
                 .unwrap_or(default_dur_ns);
             let pts_ms = (pts_ns.saturating_sub(first_pts) + 500_000) / 1_000_000;
             let dur_ms = ((dur_ns + 500_000) / 1_000_000).max(1);
@@ -507,7 +514,7 @@ fn build_mkv_video_decoder(
                 Some("apch" | "apcn" | "apcs" | "apco" | "ap4h" | "ap4x") => {
                     Ok((MkvVideoDecoderState::ProRes { rank_to_decode }, 4))
                 }
-                Some("AVdh" | "AVdn") => Ok((MkvVideoDecoderState::Dnxhr { rank_to_decode }, 4)),
+                Some("AVdh" | "AVdn" | "AVds") => Ok((MkvVideoDecoderState::Dnxhr { rank_to_decode }, 4)),
                 other => Err(format!(
                     "premiere_ingest: unsupported Matroska video fourcc {:?} ({}) in {}",
                     other,

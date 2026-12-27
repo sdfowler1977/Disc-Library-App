@@ -40,7 +40,12 @@ pixel per selected source picture for this cache, plus space for the outputs.
 
 MOV audio preserves 16-bit and 24-bit integer PCM precision. The muxer
 writes little-endian `sowt` or big-endian `in24` with an explicit `enda` flag.
-WAV stems use little-endian 24-bit PCM.
+WAV stems use little-endian 24-bit PCM and automatically promote to EBU Tech
+3306 RF64 (`RF64`/`ds64`) when a stem exceeds the 32-bit RIFF size limit.
+
+Inputs include QuickTime/MP4, Matroska, and in-house legacy intake containers
+(RIFF AVI, IEC 61834 DV25, H.264/AAC FLV, MPEG-2/1 Program Stream / DVD VOB &
+IFO, MPEG-TS / M2TS, bare MPEG-1/2 elementary video, and `DISCTAPE1` captures).
 
 ## MCP compatibility
 

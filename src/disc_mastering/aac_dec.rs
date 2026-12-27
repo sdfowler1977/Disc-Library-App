@@ -438,10 +438,10 @@ pub(crate) fn video_stream(
         "apch" | "apcn" | "apcs" | "apco" | "ap4h" | "ap4x" => {
             Mp4VideoDecoderState::ProRes { rank_to_decode }
         }
-        "AVdh" | "AVdn" => Mp4VideoDecoderState::Dnxhr { rank_to_decode },
+        "AVdh" | "AVdn" | "AVds" => Mp4VideoDecoderState::Dnxhr { rank_to_decode },
         other => {
             return Err(format!(
-                "Unsupported MP4 video codec {:?} in {} (expected avc1/avc3/hvc1/hev1/apch/apcn/apcs/apco/AVdh/AVdn)",
+                "Unsupported MP4 video codec {:?} in {} (expected avc1/avc3/hvc1/hev1/apch/apcn/apcs/apco/AVdh/AVdn/AVds)",
                 other,
                 path.display()
             ));

@@ -1002,6 +1002,7 @@ fn flat_mcp_ingest_and_cli_use_the_same_request() {
     }
     let mut server = Server(server);
     let key = wait_for_key(&data, &mut server.0);
+    wait_for_mcp_ready(port, &key, &mut server.0);
     let reply = call(
         port,
         &key,
@@ -1109,31 +1110,56 @@ fn wait_for_key(data: &Path, server: &mut Child) -> String {
     panic!("the server wrote no key");
 }
 
+/// Wait until the TCP listener is bound and answering authenticated MCP calls.
+fn wait_for_mcp_ready(port: u16, key: &str, server: &mut Child) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut last_err = String::new();
+    while Instant::now() < deadline {
+        if let Ok(Some(status)) = server.try_wait() {
+            panic!("the server stopped before the MCP listener became ready: {status}");
+        }
+        match try_rpc(port, key, "tools/list", json!({})) {
+            Ok(reply) if reply.pointer("/result/tools").is_some() => return,
+            Ok(reply) => last_err = format!("unexpected probe reply: {reply}"),
+            Err(err) => last_err = err,
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the MCP listener on port {port} never became ready: {last_err}");
+}
+
 /// One JSON-RPC call to the served product.
 fn call(port: u16, key: &str, tool: &str, input: Value) -> Value {
     rpc(port, key, "tools/call", json!({"name": tool, "arguments": input}))
 }
 
-fn rpc(port: u16, key: &str, method: &str, params: Value) -> Value {
+fn try_rpc(port: u16, key: &str, method: &str, params: Value) -> Result<Value, String> {
     let body = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}).to_string();
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server connects");
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .map_err(|e| format!("connect 127.0.0.1:{port}: {e}"))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(60)))
-        .expect("the read timeout sets");
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
     write!(
         stream,
         "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )
-    .expect("the request writes");
+    .map_err(|e| format!("write request: {e}"))?;
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).expect("the reply reads");
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read reply: {e}"))?;
     let text = String::from_utf8_lossy(&raw).to_string();
     let (_, payload) = text
         .split_once("\r\n\r\n")
-        .unwrap_or_else(|| panic!("the reply has a body: {text}"));
+        .ok_or_else(|| format!("the reply has no body: {text}"))?;
     serde_json::from_str(payload.trim())
-        .unwrap_or_else(|e| panic!("the reply is JSON: {e} ({payload})"))
+        .map_err(|e| format!("the reply is not JSON: {e} ({payload})"))
+}
+
+fn rpc(port: u16, key: &str, method: &str, params: Value) -> Value {
+    try_rpc(port, key, method, params).unwrap_or_else(|e| panic!("MCP RPC {method} failed: {e}"))
 }
 
 #[test]
@@ -1511,9 +1537,13 @@ fn matroska_source_works_end_to_end_across_analyze_plan_render_proxy_and_split()
     assert_eq!(analysis["variable_frame_rate"], json!(true));
     assert_eq!(analysis["audio_tracks"].as_array().map(Vec::len), Some(2));
 
-    // 2. Plan
+    // 2. Plan — preserve full 680 ms segment duration (do not lose final 40 ms).
     let plan = run(json!({"action": "plan", "input": source, "frame_rate": "24"}));
     assert_eq!(plan["output_frames"], json!(17));
+    assert_eq!(plan["output_duration_ms"], json!(709));
+    let native_plan = run(json!({"action": "plan", "input": source, "frame_rate": "25"}));
+    assert_eq!(native_plan["output_frames"], json!(17));
+    assert_eq!(native_plan["output_duration_ms"], json!(680));
 
     // 3. Render with linked proxy + stems
     let master = dir.join("mkv_master.mov");
@@ -1626,7 +1656,7 @@ fn dnxhr_and_prores_mezzanines_decode_in_production_render_and_proxy_paths() {
     assert_eq!(hqx_proxy["output_frames"], json!(17));
     assert_eq!(video_track(&from_hqx_proxy).width, (WIDTH / 2) as u32);
 
-    // Production render from ProRes 422 input to DNxHR SQ.
+    // Production render from ProRes 422 input to DNxHR SQ uses standard AVdh FourCC.
     let from_prores = dir.join("from_prores_to_dnxhr.mov");
     let prores_rt = run(json!({
         "action": "render",
@@ -1635,19 +1665,43 @@ fn dnxhr_and_prores_mezzanines_decode_in_production_render_and_proxy_paths() {
         "codec": "dnxhr_sq",
     }));
     assert_eq!(prores_rt["output_frames"], json!(17));
+    assert_eq!(prores_rt["fourcc"], json!("AVdh"));
     assert_eq!(video_track(&from_prores).codec, "AVdh");
     let decoded = decode_dnxhr_frame(&first_sample(&from_prores, &video_track(&from_prores)))
         .expect("DNxHR SQ frame from ProRes input decodes");
     assert_eq!((decoded.width, decoded.height, decoded.cid), (WIDTH, HEIGHT, 1273));
+
+    // Compatibility: legacy AVds-tagged DNxHR SQ files still decode cleanly, and
+    // prores_422_hq input alias still resolves to ProRes 422 HQ (apch / prores_hq).
+    let legacy_avds = dir.join("legacy_avds.mov");
+    let mut avds_bytes = fs::read(&from_prores).expect("read dnxhr_sq");
+    let avdh_pos = avds_bytes
+        .windows(4)
+        .position(|w| w == b"AVdh")
+        .expect("AVdh sample entry present");
+    avds_bytes[avdh_pos..avdh_pos + 4].copy_from_slice(b"AVds");
+    fs::write(&legacy_avds, &avds_bytes).expect("write legacy AVds");
+    let from_avds = dir.join("from_avds_prores_hq.mov");
+    let avds_report = run(json!({
+        "action": "render",
+        "input": legacy_avds,
+        "output": from_avds,
+        "codec": "prores_422_hq",
+    }));
+    assert_eq!(avds_report["codec"], json!("prores_hq"));
+    assert_eq!(avds_report["fourcc"], json!("apch"));
+    assert_eq!(avds_report["output_frames"], json!(17));
 }
 
 #[test]
 fn performance_mode_scales_past_eight_cores_and_workers_are_runtime_configurable() {
     use disc_library::memory_budget::ResourceMode;
 
-    // Performance scales to full host CPU capacity with no 8-worker cap.
+    // All modes default to multicore CPU execution when >1 core is available,
+    // scaling to full host capacity with no artificial half-core or 8-core cap.
     assert_eq!(premiere_ingest::worker_count_for_cores(ResourceMode::Standard, 1), 1);
-    assert_eq!(premiere_ingest::worker_count_for_cores(ResourceMode::Standard, 16), 8);
+    assert_eq!(premiere_ingest::worker_count_for_cores(ResourceMode::Standard, 2), 2);
+    assert_eq!(premiere_ingest::worker_count_for_cores(ResourceMode::Standard, 16), 16);
     assert_eq!(premiere_ingest::worker_count_for_cores(ResourceMode::Performance, 1), 1);
     assert_eq!(premiere_ingest::worker_count_for_cores(ResourceMode::Performance, 16), 16);
     assert_eq!(premiere_ingest::worker_count_for_cores(ResourceMode::Performance, 32), 32);
@@ -1682,6 +1736,7 @@ fn performance_mode_scales_past_eight_cores_and_workers_are_runtime_configurable
     build_source(&source);
     let one = dir.join("w1.mov");
     let three = dir.join("w3.mov");
+    let huge = dir.join("whuge.mov");
     let r1 = run(json!({
         "action": "render",
         "input": source,
@@ -1698,9 +1753,25 @@ fn performance_mode_scales_past_eight_cores_and_workers_are_runtime_configurable
         "resource_mode": "performance",
         "workers": 3,
     }));
+    // Huge explicit worker count must not over-allocate worker storage beyond the
+    // actual work (12 unique source frames) and must produce identical output.
+    let rhuge = run(json!({
+        "action": "render",
+        "input": source,
+        "output": huge,
+        "codec": "prores_422",
+        "resource_mode": "yolo",
+        "workers": u32::MAX,
+    }));
     assert_eq!(r1["workers"], json!(1));
     assert_eq!(r3["workers"], json!(3));
+    assert!(
+        rhuge["workers"].as_u64().unwrap_or(0) <= FRAMES as u64,
+        "workers must be bounded to actual work, got {}",
+        rhuge["workers"]
+    );
     assert_eq!(digest_of(&one), digest_of(&three));
+    assert_eq!(digest_of(&one), digest_of(&huge));
 }
 
 #[test]
@@ -1750,8 +1821,11 @@ fn sub_millisecond_edit_list_delays_preserve_exact_sample_precision() {
     .expect("writer starts");
     writer.set_brand(Mp4Brand::QuickTime);
     writer.set_video_config(encoder.avcc_record());
-    writer.set_picture_rate(24, 1).expect("picture rate");
+    // Set video delay before locking picture_rate to 24/1 so 17 * 24 % 1000 != 0
+    // and Mp4Writer emits an explicit ISO BMFF edts/elst empty edit of 17 ticks
+    // on the movie clock (mvhd timescale) rather than folding into ctts.
     writer.set_video_delay_ms(17).expect("video delay placeholder");
+    writer.set_picture_rate(24, 1).expect("picture rate");
     let audio_idx = writer.add_audio(AudioTrackSpec::pcm(
         "Impulse",
         *b"eng",
@@ -1777,17 +1851,18 @@ fn sub_millisecond_edit_list_delays_preserve_exact_sample_precision() {
     // Patch mvhd timescale from 1_000 to 48_000 so the written elst empty-edit
     // durations (17 and 35) represent exact 1/48000s ticks instead of ms.
     let mut bytes = fs::read(&source).expect("read mov");
-    let mvhd_at = bytes
+    let mvhd_type_at = bytes
         .windows(4)
         .position(|w| w == b"mvhd")
         .expect("mvhd box present");
-    // mvhd version 0: 4 (type) + 4 (ver/flags) + 4 (creation) + 4 (mod) = +16 for timescale.
-    assert_eq!(bytes[mvhd_at + 4], 0, "mvhd version 0");
+    let mvhd_box_start = mvhd_type_at - 4;
+    // mvhd version 0 from box start: 4 (size) + 4 (type) + 4 (ver/flags) + 4 (creation) + 4 (mod) = +20 for timescale.
+    assert_eq!(bytes[mvhd_box_start + 8], 0, "mvhd version 0");
     assert_eq!(
-        u32::from_be_bytes(bytes[mvhd_at + 16..mvhd_at + 20].try_into().unwrap()),
+        u32::from_be_bytes(bytes[mvhd_box_start + 20..mvhd_box_start + 24].try_into().unwrap()),
         1_000
     );
-    bytes[mvhd_at + 16..mvhd_at + 20].copy_from_slice(&48_000u32.to_be_bytes());
+    bytes[mvhd_box_start + 20..mvhd_box_start + 24].copy_from_slice(&48_000u32.to_be_bytes());
     fs::write(&source, &bytes).expect("write patched mov");
 
     let tracks = read_tracks(&source).expect("tracks parse");
@@ -2018,4 +2093,493 @@ fn ntsc_rational_frame_rates_preserve_h264_timing_bitrate_and_keyframe_cadence()
             start + 24
         );
     }
+}
+
+
+#[test]
+fn large_stems_automatically_promote_to_rf64_without_32bit_riff_refusal() {
+    use premiere_ingest::stems::{build_wav_header, StreamingWavWriter, MAX_RIFF_DATA_BYTES};
+
+    // 1. Small stems stay classic 44-byte RIFF WAVE.
+    let (riff_hdr, riff_total, is_rf64) =
+        build_wav_header(48_000, 2, 1_000).expect("classic RIFF header builds");
+    assert!(!is_rf64);
+    assert_eq!(riff_hdr.len(), 44);
+    assert_eq!(&riff_hdr[0..4], b"RIFF");
+    assert_eq!(&riff_hdr[8..12], b"WAVE");
+    assert_eq!(riff_total, 44 + 1_000 * 2 * 3);
+
+    // 2. Stems exceeding the 32-bit RIFF size limit automatically promote to
+    //    EBU Tech 3306 RF64 with exact 64-bit sizes in the ds64 chunk.
+    let large_samples: u64 = 1_500_000_000; // 9,000,000,000 bytes stereo 24-bit (> 4 GiB)
+    let expected_data: u64 = large_samples * 2 * 3;
+    assert!(expected_data > MAX_RIFF_DATA_BYTES);
+    let (rf64_hdr, rf64_total, is_rf64) =
+        build_wav_header(48_000, 2, large_samples).expect("RF64 header builds beyond 4 GiB");
+    assert!(is_rf64);
+    assert_eq!(rf64_hdr.len(), 80);
+    assert_eq!(&rf64_hdr[0..4], b"RF64");
+    assert_eq!(u32::from_le_bytes(rf64_hdr[4..8].try_into().unwrap()), u32::MAX);
+    assert_eq!(&rf64_hdr[8..12], b"WAVE");
+    assert_eq!(&rf64_hdr[12..16], b"ds64");
+    assert_eq!(u32::from_le_bytes(rf64_hdr[16..20].try_into().unwrap()), 28);
+    assert_eq!(
+        u64::from_le_bytes(rf64_hdr[20..28].try_into().unwrap()),
+        72 + expected_data
+    );
+    assert_eq!(
+        u64::from_le_bytes(rf64_hdr[28..36].try_into().unwrap()),
+        expected_data
+    );
+    assert_eq!(
+        u64::from_le_bytes(rf64_hdr[36..44].try_into().unwrap()),
+        large_samples
+    );
+    assert_eq!(u32::from_le_bytes(rf64_hdr[44..48].try_into().unwrap()), 0);
+    assert_eq!(&rf64_hdr[48..52], b"fmt ");
+    assert_eq!(u16::from_le_bytes(rf64_hdr[56..58].try_into().unwrap()), 1);
+    assert_eq!(u16::from_le_bytes(rf64_hdr[58..60].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(rf64_hdr[60..64].try_into().unwrap()), 48_000);
+    assert_eq!(u16::from_le_bytes(rf64_hdr[70..72].try_into().unwrap()), 24);
+    assert_eq!(&rf64_hdr[72..76], b"data");
+    assert_eq!(u32::from_le_bytes(rf64_hdr[76..80].try_into().unwrap()), u32::MAX);
+    assert_eq!(rf64_total, 80 + expected_data);
+
+    // 3. Write a real RF64 file using a low promotion threshold and verify the
+    //    persisted RF64 chunks and 24-bit PCM payload bytes on disk.
+    let dir = scratch("rf64");
+    let rf64_path = dir.join("large_stem.wav");
+    let samples = [0.5f32, -0.5f32, 0.25f32, -0.25f32]; // 2 stereo frames = 12 bytes
+    let mut writer = StreamingWavWriter::create_with_riff_limit(
+        rf64_path.clone(),
+        48_000,
+        2,
+        2,
+        8, // force RF64 promotion since 12 > 8
+    )
+    .expect("RF64 writer opens");
+    writer.write_interleaved(&samples).expect("RF64 samples write");
+    let (written_path, written_bytes, promoted) = writer.finish().expect("RF64 writer finishes");
+    assert!(promoted);
+    assert_eq!(written_path, rf64_path);
+    assert_eq!(written_bytes, 80 + 12);
+
+    let raw = fs::read(&rf64_path).expect("RF64 file reads");
+    assert_eq!(raw.len(), 92);
+    assert_eq!(&raw[0..4], b"RF64");
+    assert_eq!(&raw[12..16], b"ds64");
+    assert_eq!(u64::from_le_bytes(raw[28..36].try_into().unwrap()), 12);
+    assert_eq!(u64::from_le_bytes(raw[36..44].try_into().unwrap()), 2);
+    assert_eq!(&raw[72..76], b"data");
+    let expected_first = PcmDepth::Bits24.quantize(0.5).to_le_bytes();
+    assert_eq!(&raw[80..83], &expected_first[..3]);
+}
+
+#[test]
+fn post_finish_output_verification_refuses_missing_or_empty_files() {
+    use premiere_ingest::mezzanine::verified_output_bytes;
+
+    let dir = scratch("verify-output");
+    let missing = dir.join("does_not_exist.mov");
+    let err = verified_output_bytes(&missing, "output")
+        .expect_err("missing output after finish must not report bytes: 0 as success");
+    assert!(err.contains("cannot verify"), "unexpected error: {err}");
+
+    let empty = dir.join("empty.mov");
+    fs::write(&empty, b"").expect("create empty file");
+    let err = verified_output_bytes(&empty, "output")
+        .expect_err("zero-byte output after finish must be refused");
+    assert!(err.contains("empty"), "unexpected error: {err}");
+
+    let real = dir.join("real.mov");
+    fs::write(&real, b"real-media-bytes").expect("create non-empty file");
+    assert_eq!(verified_output_bytes(&real, "output").unwrap(), 16);
+}
+
+fn build_avi_i420_pcm(path: &Path, width: usize, height: usize, frame_count: usize, fps: u32) {
+    let mut movi_body = Vec::new();
+    movi_body.extend_from_slice(b"movi");
+    let ylen = width * height;
+    let clen = (width / 2) * (height / 2);
+    let mut all_pcm_bytes = Vec::new();
+    let samples_per_frame = (SAMPLE_RATE / fps) as usize;
+    for i in 0..frame_count {
+        let mut frame = Vec::with_capacity(ylen + 2 * clen);
+        for row in 0..height {
+            for col in 0..width {
+                frame.push(((i * 19 + row * 5 + col * 3) % 180 + 24) as u8);
+            }
+        }
+        frame.resize(ylen + clen, 110);
+        frame.resize(ylen + 2 * clen, 150);
+        movi_body.extend_from_slice(b"00dc");
+        movi_body.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        movi_body.extend_from_slice(&frame);
+        if frame.len() % 2 == 1 {
+            movi_body.push(0);
+        }
+
+        let mut pcm_chunk = Vec::with_capacity(samples_per_frame * 2 * 2);
+        for s in 0..samples_per_frame {
+            let t = ((i * samples_per_frame + s) as f32) / SAMPLE_RATE as f32;
+            let val = ((t * 440.0 * std::f32::consts::TAU).sin() * 16_000.0).round() as i16;
+            pcm_chunk.extend_from_slice(&val.to_le_bytes());
+            pcm_chunk.extend_from_slice(&(-val).to_le_bytes());
+        }
+        all_pcm_bytes.extend_from_slice(&pcm_chunk);
+        movi_body.extend_from_slice(b"01wb");
+        movi_body.extend_from_slice(&(pcm_chunk.len() as u32).to_le_bytes());
+        movi_body.extend_from_slice(&pcm_chunk);
+        if pcm_chunk.len() % 2 == 1 {
+            movi_body.push(0);
+        }
+    }
+
+    let mut avih = vec![0u8; 56];
+    avih[0..4].copy_from_slice(&(1_000_000u32 / fps).to_le_bytes());
+    avih[16..20].copy_from_slice(&(frame_count as u32).to_le_bytes());
+    avih[24..28].copy_from_slice(&2u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&(width as u32).to_le_bytes());
+    avih[36..40].copy_from_slice(&(height as u32).to_le_bytes());
+
+    let mut v_strh = vec![0u8; 56];
+    v_strh[0..4].copy_from_slice(b"vids");
+    v_strh[4..8].copy_from_slice(b"I420");
+    v_strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    v_strh[24..28].copy_from_slice(&fps.to_le_bytes());
+    v_strh[32..36].copy_from_slice(&(frame_count as u32).to_le_bytes());
+
+    let mut v_strf = vec![0u8; 40];
+    v_strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    v_strf[4..8].copy_from_slice(&(width as u32).to_le_bytes());
+    v_strf[8..12].copy_from_slice(&(height as u32).to_le_bytes());
+    v_strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+    v_strf[14..16].copy_from_slice(&12u16.to_le_bytes());
+    v_strf[16..20].copy_from_slice(b"I420");
+
+    let mut v_strl = Vec::new();
+    v_strl.extend_from_slice(b"strl");
+    v_strl.extend_from_slice(b"strh");
+    v_strl.extend_from_slice(&(v_strh.len() as u32).to_le_bytes());
+    v_strl.extend_from_slice(&v_strh);
+    v_strl.extend_from_slice(b"strf");
+    v_strl.extend_from_slice(&(v_strf.len() as u32).to_le_bytes());
+    v_strl.extend_from_slice(&v_strf);
+
+    let mut a_strh = vec![0u8; 56];
+    a_strh[0..4].copy_from_slice(b"auds");
+    a_strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    a_strh[24..28].copy_from_slice(&SAMPLE_RATE.to_le_bytes());
+    a_strh[32..36].copy_from_slice(&((all_pcm_bytes.len() / 4) as u32).to_le_bytes());
+
+    let mut a_strf = vec![0u8; 16];
+    a_strf[0..2].copy_from_slice(&1u16.to_le_bytes()); // PCM
+    a_strf[2..4].copy_from_slice(&2u16.to_le_bytes()); // stereo
+    a_strf[4..8].copy_from_slice(&SAMPLE_RATE.to_le_bytes());
+    a_strf[8..12].copy_from_slice(&(SAMPLE_RATE * 4).to_le_bytes());
+    a_strf[12..14].copy_from_slice(&4u16.to_le_bytes());
+    a_strf[14..16].copy_from_slice(&16u16.to_le_bytes());
+
+    let mut a_strl = Vec::new();
+    a_strl.extend_from_slice(b"strl");
+    a_strl.extend_from_slice(b"strh");
+    a_strl.extend_from_slice(&(a_strh.len() as u32).to_le_bytes());
+    a_strl.extend_from_slice(&a_strh);
+    a_strl.extend_from_slice(b"strf");
+    a_strl.extend_from_slice(&(a_strf.len() as u32).to_le_bytes());
+    a_strl.extend_from_slice(&a_strf);
+
+    let mut hdrl = Vec::new();
+    hdrl.extend_from_slice(b"hdrl");
+    hdrl.extend_from_slice(b"avih");
+    hdrl.extend_from_slice(&(avih.len() as u32).to_le_bytes());
+    hdrl.extend_from_slice(&avih);
+    hdrl.extend_from_slice(b"LIST");
+    hdrl.extend_from_slice(&(v_strl.len() as u32).to_le_bytes());
+    hdrl.extend_from_slice(&v_strl);
+    hdrl.extend_from_slice(b"LIST");
+    hdrl.extend_from_slice(&(a_strl.len() as u32).to_le_bytes());
+    hdrl.extend_from_slice(&a_strl);
+
+    let mut riff = Vec::new();
+    riff.extend_from_slice(b"RIFF");
+    riff.extend_from_slice(&0u32.to_le_bytes());
+    riff.extend_from_slice(b"AVI ");
+    riff.extend_from_slice(b"LIST");
+    riff.extend_from_slice(&(hdrl.len() as u32).to_le_bytes());
+    riff.extend_from_slice(&hdrl);
+    riff.extend_from_slice(b"LIST");
+    riff.extend_from_slice(&(movi_body.len() as u32).to_le_bytes());
+    riff.extend_from_slice(&movi_body);
+    let riff_size = (riff.len() - 8) as u32;
+    riff[4..8].copy_from_slice(&riff_size.to_le_bytes());
+    fs::write(path, &riff).expect("write AVI");
+}
+
+fn build_flv_h264_aac(path: &Path) {
+    use disc_library::media_pipeline::aac_lc::encode_aac_lc_frame;
+
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut config = H264EncoderConfig::new(WIDTH, HEIGHT, 25, 2_000);
+    config.keyframe_interval = 25;
+    let mut encoder = RealH264Encoder::with_config(config);
+
+    let mut out = Vec::new();
+    out.extend_from_slice(b"FLV");
+    out.push(1);
+    out.push(0x05); // video + audio
+    out.extend_from_slice(&9u32.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+
+    let push_tag = |out: &mut Vec<u8>, tag_type: u8, ts_ms: u32, payload: &[u8]| {
+        out.push(tag_type);
+        let sz = payload.len() as u32;
+        out.push(((sz >> 16) & 0xFF) as u8);
+        out.push(((sz >> 8) & 0xFF) as u8);
+        out.push((sz & 0xFF) as u8);
+        out.push(((ts_ms >> 16) & 0xFF) as u8);
+        out.push(((ts_ms >> 8) & 0xFF) as u8);
+        out.push((ts_ms & 0xFF) as u8);
+        out.push(((ts_ms >> 24) & 0xFF) as u8);
+        out.extend_from_slice(&[0, 0, 0]);
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&((11 + payload.len()) as u32).to_be_bytes());
+    };
+
+    // AVC sequence header (avcC)
+    let mut seq_body = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+    seq_body.extend_from_slice(&encoder.avcc_record());
+    push_tag(&mut out, 9, 0, &seq_body);
+
+    // AAC sequence header (48 kHz stereo AAC-LC = 0x11 0x90)
+    push_tag(&mut out, 8, 0, &[0xAF, 0x00, 0x11, 0x90]);
+
+    // Variable-frame-rate video tags: 6 frames at [0, 40, 80, 160, 200, 280] ms.
+    let pts_list = [0u32, 40, 80, 160, 200, 280];
+    for (idx, &ts_ms) in pts_list.iter().enumerate() {
+        let (y, u, v) = picture(idx);
+        let (coded, _) =
+            encoder.encode_yuv420p(&topology, &y, &u, &v, u64::from(ts_ms) * 1_000, idx == 0);
+        let mut body = Vec::with_capacity(5 + coded.avcc_sample.len());
+        body.push(if coded.keyframe { 0x17 } else { 0x27 });
+        body.push(0x01); // NALU
+        body.extend_from_slice(&[0, 0, 0]); // CTS = 0
+        body.extend_from_slice(&coded.avcc_sample);
+        push_tag(&mut out, 9, ts_ms, &body);
+    }
+
+    let aac_pcm: Vec<i16> = tone(SAMPLE_RATE, 320, 440.0, 0.0)
+        .into_iter()
+        .flat_map(|s| {
+            let v = (s * 24_000.0).round() as i16;
+            [v, -v]
+        })
+        .collect();
+    let mut history = vec![[0.0; 1024]; 2];
+    for (idx, chunk) in aac_pcm.chunks_exact(1024 * 2).enumerate() {
+        let au = encode_aac_lc_frame(chunk, &mut history, 2, SAMPLE_RATE, 192);
+        let mut body = Vec::with_capacity(2 + au.len());
+        body.extend_from_slice(&[0xAF, 0x01]);
+        body.extend_from_slice(&au);
+        let ts_ms = (idx as u64 * 1024 * 1_000 / u64::from(SAMPLE_RATE)) as u32;
+        push_tag(&mut out, 8, ts_ms, &body);
+    }
+
+    fs::write(path, &out).expect("write FLV");
+}
+
+fn build_mpeg_ps_vob(path: &Path) {
+    use disc_library::media_pipeline::ac3::{generate_ac3_stream, Ac3Role};
+    use disc_library::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+
+    let video_es = generate_mpeg2_clip(&Mpeg2ClipSpec {
+        width: 160,
+        height: 128,
+        aspect: VideoAspect::Ratio4x3,
+        frame_count: 6,
+        telecined: false,
+        letterboxed: false,
+        luma_level: 3,
+    });
+    let audio_ac3 = generate_ac3_stream(8, Ac3Role::Main);
+    let mut dvd_audio = vec![0x80, 0x01, 0x00, 0x01];
+    dvd_audio.extend_from_slice(&audio_ac3);
+
+    let mut ps = vec![
+        0x00, 0x00, 0x01, 0xBA, 0x44, 0x00, 0x04, 0x00, 0x04, 0x01, 0x01, 0x89, 0xC3, 0xF8,
+    ];
+    for (stream_id, payload) in [(0xE0u8, video_es.as_slice()), (0xBDu8, dvd_audio.as_slice())] {
+        for chunk in payload.chunks(32_768) {
+            ps.extend_from_slice(&[0x00, 0x00, 0x01, stream_id]);
+            ps.extend_from_slice(&((chunk.len() + 3) as u16).to_be_bytes());
+            ps.extend_from_slice(&[0x80, 0x00, 0x00]);
+            ps.extend_from_slice(chunk);
+        }
+    }
+    fs::write(path, &ps).expect("write MPEG-2 PS VOB");
+}
+
+fn build_disctape(path: &Path, width: usize, height: usize, frames: usize) {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"DISCTAPE1");
+    out.extend_from_slice(&1u32.to_le_bytes()); // version
+    out.extend_from_slice(&(width as u32).to_le_bytes());
+    out.extend_from_slice(&(height as u32).to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // progressive
+    out.extend_from_slice(&(frames as u64).to_le_bytes());
+    let sound_frames = 8_000u64;
+    out.extend_from_slice(&2u32.to_le_bytes()); // stereo
+    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    out.extend_from_slice(&sound_frames.to_le_bytes());
+    let ylen = width * height;
+    let clen = (width / 2) * (height / 2);
+    for i in 0..frames {
+        out.resize(out.len() + ylen, (40 + i * 15) as u8);
+        out.resize(out.len() + clen, 120);
+        out.resize(out.len() + clen, 140);
+    }
+    for s in 0..sound_frames as usize {
+        let t = s as f32 / SAMPLE_RATE as f32;
+        let v = (t * 440.0 * std::f32::consts::TAU).sin() * 0.4;
+        out.extend_from_slice(&v.to_le_bytes());
+        out.extend_from_slice(&(-v).to_le_bytes());
+    }
+    fs::write(path, &out).expect("write DISCTAPE1");
+}
+
+#[test]
+fn legacy_intake_formats_work_end_to_end_in_premiere_ingest() {
+    use disc_library::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+
+    let dir = scratch("legacy-intake");
+
+    // 1. RIFF AVI (I420 video + 16-bit PCM stereo audio)
+    let avi = dir.join("clip.avi");
+    build_avi_i420_pcm(&avi, WIDTH, HEIGHT, 8, 25);
+    let avi_info = run(json!({"action": "analyze", "input": avi}));
+    assert_eq!(avi_info["container"], json!("avi"));
+    assert_eq!(avi_info["frames"], json!(8));
+    assert_eq!(avi_info["audio_tracks"].as_array().map(Vec::len), Some(1));
+    let avi_out = dir.join("avi_master.mov");
+    let avi_proxy = dir.join("avi_proxy.mov");
+    let avi_render = run(json!({
+        "action": "render",
+        "input": avi,
+        "output": avi_out,
+        "proxy_output": avi_proxy,
+        "output_dir": dir.join("avi_stems"),
+        "codec": "prores_422",
+        "frame_rate": "25",
+        "proxy_scale": "half",
+    }));
+    assert_eq!(avi_render["output_frames"], json!(8));
+    assert_eq!(video_track(&avi_out).sizes.len(), 8);
+    assert_eq!(video_track(&avi_proxy).width, (WIDTH / 2) as u32);
+    assert_eq!(audio_tracks(&avi_out).len(), 1);
+    assert_eq!(avi_render["stems"]["files"].as_array().map(Vec::len), Some(1));
+
+    // 2. Flash Video FLV (VFR H.264/AVC + AAC-LC audio)
+    let flv = dir.join("clip.flv");
+    build_flv_h264_aac(&flv);
+    let flv_info = run(json!({"action": "analyze", "input": flv}));
+    assert_eq!(flv_info["container"], json!("flv"));
+    assert_eq!(flv_info["frames"], json!(6));
+    assert_eq!(flv_info["variable_frame_rate"], json!(true));
+    let flv_out = dir.join("flv_master.mov");
+    let flv_render = run(json!({
+        "action": "render",
+        "input": flv,
+        "output": flv_out,
+        "output_dir": dir.join("flv_stems"),
+        "codec": "prores_422",
+        "frame_rate": "25",
+    }));
+    assert!(flv_render["output_frames"].as_u64().unwrap_or(0) >= 6);
+    assert_eq!(audio_tracks(&flv_out).len(), 1);
+    assert_eq!(flv_render["stems"]["files"].as_array().map(Vec::len), Some(1));
+
+    // 3. MPEG-2 Program Stream / DVD VOB (MPEG-2 video + AC-3 audio)
+    let vob = dir.join("clip.vob");
+    build_mpeg_ps_vob(&vob);
+    let vob_info = run(json!({"action": "analyze", "input": vob}));
+    assert_eq!(vob_info["container"], json!("mpeg-ps"));
+    assert_eq!(vob_info["frames"], json!(6));
+    let vob_out = dir.join("vob_master.mov");
+    let vob_render = run(json!({
+        "action": "render",
+        "input": vob,
+        "output": vob_out,
+        "output_dir": dir.join("vob_stems"),
+        "codec": "prores_422",
+        "frame_rate": "30",
+    }));
+    assert!(vob_render["output_frames"].as_u64().unwrap_or(0) >= 6);
+    assert_eq!(audio_tracks(&vob_out).len(), 1);
+    assert_eq!(vob_render["stems"]["files"].as_array().map(Vec::len), Some(1));
+
+    // 4. Bare MPEG-2 Elementary Video Stream (.m2v)
+    let m2v = dir.join("clip.m2v");
+    let es = generate_mpeg2_clip(&Mpeg2ClipSpec {
+        width: 160,
+        height: 128,
+        aspect: VideoAspect::Ratio4x3,
+        frame_count: 5,
+        telecined: false,
+        letterboxed: false,
+        luma_level: 4,
+    });
+    fs::write(&m2v, &es).expect("write m2v");
+    let m2v_info = run(json!({"action": "analyze", "input": m2v}));
+    assert_eq!(m2v_info["container"], json!("mpeg2-es"));
+    assert_eq!(m2v_info["frames"], json!(5));
+    let m2v_out = dir.join("m2v_master.mov");
+    let m2v_render = run(json!({
+        "action": "render",
+        "input": m2v,
+        "output": m2v_out,
+        "codec": "dnxhr_sq",
+    }));
+    assert_eq!(m2v_render["output_frames"], json!(5));
+    assert_eq!(video_track(&m2v_out).codec, "AVdh");
+
+    // 5. Native Tape Capture (DISCTAPE1)
+    let tape = dir.join("capture.tape");
+    build_disctape(&tape, WIDTH, HEIGHT, 4);
+    let tape_info = run(json!({"action": "analyze", "input": tape}));
+    assert_eq!(tape_info["container"], json!("disctape"));
+    assert_eq!(tape_info["frames"], json!(4));
+    let tape_out = dir.join("tape_master.mov");
+    let tape_render = run(json!({
+        "action": "render",
+        "input": tape,
+        "output": tape_out,
+        "output_dir": dir.join("tape_stems"),
+        "codec": "prores_422",
+    }));
+    assert_eq!(tape_render["output_frames"], json!(4));
+    assert_eq!(audio_tracks(&tape_out).len(), 1);
+    assert_eq!(tape_render["stems"]["files"].as_array().map(Vec::len), Some(1));
+
+    // 6. Probe-only legacy format (Bink): analyze succeeds truthfully, render refuses truthfully.
+    let bik = dir.join("clip.bik");
+    let mut header = Vec::new();
+    header.extend_from_slice(b"BIKf");
+    header.extend_from_slice(&40u32.to_le_bytes());
+    header.extend_from_slice(&48u32.to_le_bytes());
+    header.extend_from_slice(&320u32.to_le_bytes());
+    header.extend_from_slice(&240u32.to_le_bytes());
+    header.extend_from_slice(&24u32.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    fs::write(&bik, &header).expect("write bik");
+    let bik_info = run(json!({"action": "analyze", "input": bik}));
+    assert_eq!(bik_info["container"], json!("bink"));
+    assert_eq!(bik_info["width"], json!(320));
+    assert_eq!(bik_info["height"], json!(240));
+    let bik_refused = premiere_ingest::operation(&json!({
+        "action": "render",
+        "input": bik,
+        "output": dir.join("bik.mov"),
+    }))
+    .expect_err("probe-only Bink refuses render truthfully");
+    assert!(bik_refused.contains("no built-in picture decoder"), "{bik_refused}");
 }
