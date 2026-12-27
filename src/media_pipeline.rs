@@ -995,7 +995,7 @@ pub struct PictureWork {
 /// on them, so a plan that cannot be carried out is refused before a film
 /// is encoded. The number of pictures that were worked on is returned.
 pub fn check_pictures(source: &Path, work: &PictureWork, frames: usize) -> R<u64> {
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut state = PictureState::new(false, None, None);
     let mut checked = 0u64;
     let wanted = frames.max(1) as u64;
@@ -1186,7 +1186,7 @@ pub(crate) fn encode_program_stream(
         Error(String),
     }
 
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut enc_cfg = H264EncoderConfig::new(
         width as usize,
         height as usize,
@@ -2471,7 +2471,7 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     let fps = frame_rate((rate_num, rate_den));
     let (scaled_width, scaled_height) = target_size(info.size, request.height)?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut enc_cfg = H264EncoderConfig::new(
         width as usize,
         height as usize,
@@ -2619,7 +2619,7 @@ fn encode_movie(
     ));
     let (scaled_width, scaled_height) = output_size(request, (video.width, video.height))?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut enc_cfg = H264EncoderConfig::new(
         width as usize,
         height as usize,
@@ -2829,7 +2829,7 @@ fn encode_matroska_from(
     };
     let (scaled_width, scaled_height) = output_size(request, (video.width.max(16), video.height.max(16)))?;
     let ((width, height), pad) = padded_size(request, (scaled_width, scaled_height));
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut enc_cfg = H264EncoderConfig::new(
         width as usize,
         height as usize,
@@ -3264,7 +3264,7 @@ pub fn preview_stream(
             return Err("The movie has no timed pictures".into());
         }
         let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
-        let topology = active_topology(false);
+        let topology = active_topology(crate::overrides::accelerators_enabled());
         analysis::stream_ordered_video_frames(&mut file, video, |index, picture| {
             let (w, h) = fit(picture.width, picture.height);
             let (y, u, v) = if (w, h) == (picture.width, picture.height) {
@@ -3284,7 +3284,7 @@ pub fn preview_stream(
     }
     let es = read_video(source)?;
     let fps = frame_rate(source::probe(source)?.fps).max(1);
-    let topology = active_topology(false);
+    let topology = active_topology(crate::overrides::accelerators_enabled());
     let mut reader = Mpeg2Reader::new();
     reader.push(&es);
     reader.finish();
@@ -3423,16 +3423,23 @@ mod active_topology_tests {
         let perf_topo = active_topology(false);
         let total = perf_topo.memory.total_system_bytes;
         assert_eq!(perf_topo.memory.policy, MemoryPolicy::Performance);
+        // The active pipeline overrides the standalone topology estimate
+        // with the shared policy's measured capacity and OS reservation.
+        let total = perf_topo.memory.total_system_bytes;
+        let reserve = crate::memory_budget::shared_policy().reserve;
         assert_eq!(
             perf_topo.memory.resident_ceiling_bytes,
             if total == 0 {
                 u64::MAX
             } else {
-                total
-                    .saturating_sub(crate::memory_budget::DEFAULT_RESERVE_BYTES)
-                    .max(total / 2)
+                total.saturating_sub(reserve).max(total / 2)
             }
         );
+
+        let mut configured = BudgetConfig::new(ResourceMode::Performance);
+        configured.ceiling = Ceiling::Bytes(512 * 1024 * 1024);
+        crate::memory_budget::apply_shared_config(configured);
+        assert_eq!(active_topology(false).memory.resident_ceiling_bytes, 512 * 1024 * 1024);
 
         crate::memory_budget::apply_shared_config(BudgetConfig {
             mode: ResourceMode::Performance,
@@ -3441,10 +3448,15 @@ mod active_topology_tests {
         });
         assert_eq!(active_topology(false).memory.resident_ceiling_bytes, 1 << 30);
 
-        crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Yolo));
-        let yolo_topo = active_topology(false);
+        configured.mode = ResourceMode::Yolo;
+        crate::memory_budget::apply_shared_config(configured);
+        let yolo_topo = active_topology(crate::overrides::accelerators_enabled());
         assert_eq!(yolo_topo.memory.policy, MemoryPolicy::Yolo);
         assert_eq!(yolo_topo.memory.resident_ceiling_bytes, u64::MAX);
+        assert!(
+            crate::overrides::accelerators_enabled(),
+            "accelerators must default to enabled under R20 unless cpu is explicitly requested"
+        );
 
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Standard));
         let restored_policy = crate::memory_budget::shared_system_policy();
@@ -3452,5 +3464,57 @@ mod active_topology_tests {
             active_topology(false).memory.resident_ceiling_bytes,
             restored_policy.system_ceiling()
         );
+    }
+
+    #[test]
+    fn preview_stream_decodes_real_av1_mp4_with_active_accelerator_topology() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = scratch_dir("av1-preview-stream", "mp4");
+        let src_mp4 = dir.join("preview_av1.mp4");
+
+        let (w, h) = (128usize, 128usize);
+        let mut enc = av1::RealAv1Encoder::new(w, h, 30, 16, 1);
+        let y0: Vec<u8> = (0..(w * h)).map(|i| (40 + (i % 160)) as u8).collect();
+        let y1: Vec<u8> = (0..(w * h)).map(|i| (64 + ((i * 3) % 140)) as u8).collect();
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+        let tu0 = enc.encode_yuv420p(&y0, &uv, &uv, true, true, 0xFF).unwrap();
+        let tu1 = enc.encode_yuv420p(&y1, &uv, &uv, false, true, 1 << 1).unwrap();
+
+        let mut writer = Mp4Writer::create(
+            &src_mp4,
+            w as u32,
+            h as u32,
+            30,
+            &MediaTags::default(),
+            &[],
+        )
+        .expect("create AV1 preview MP4");
+        writer.set_video_codec(*b"av01", *b"av1C", enc.av1c_record());
+        writer.write_video_sample(&tu0, true).unwrap();
+        writer.write_video_sample(&tu1, false).unwrap();
+        writer.finish().unwrap();
+
+        assert!(
+            crate::overrides::accelerators_enabled(),
+            "preview_stream must run with accelerators enabled by default"
+        );
+        let mut frames: Vec<(Vec<u32>, (u32, u32), i64)> = Vec::new();
+        preview_stream(&src_mp4, |rgba, dims, ms| {
+            frames.push((rgba, dims, ms));
+            true
+        })
+        .expect("preview_stream decodes AV1 MP4");
+
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].1, (w as u32, h as u32));
+        assert_eq!(frames[1].1, (w as u32, h as u32));
+        assert_eq!(frames[0].0.len(), w * h);
+        assert_eq!(frames[1].0.len(), w * h);
+        assert_eq!(frames[0].2, 0);
+        assert_eq!(frames[1].2, 33);
+        assert!(frames[0].0.iter().any(|&p| p != frames[0].0[0]));
+        assert_ne!(frames[0].0, frames[1].0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -670,6 +670,7 @@ const NEUTRAL_FORBIDDEN: &[&str] = &[
 /// checker reads, never rendered).
 const NEUTRAL_ALLOWLIST: &[&str] = &[
     "dazzle.source.v3", // internal .dzv3 schema identifier, never rendered in UI
+    "dazzle.universal-host.v1", // internal .dzv3 host contract identifier, never rendered in UI
     "host.dazzle.universal", // the universal host identifier the studio widget declarations carry, never rendered in UI
     // The studio widget module carries the product label rule's forbidden token
     // table as data, and feeds its checker a label that proves the rule finds a
@@ -700,15 +701,6 @@ const NEUTRAL_ALLOWLIST: &[&str] = &[
     // has to name them to find them; none of them is drawn.
     "RLLM",
     "Queen model",
-    // The capture widget binding names the declaration format identifiers it
-    // reads, and carries the tokens the product label rule forbids in
-    // user-facing text as the words it looks for in a declaration label. The
-    // rule has to name them to find them; none of them is drawn.
-    "dazzle.source.v3",
-    "dazzle.universal-host.v1",
-    // The studio binding's declarations are written against the universal
-    // host; the identifier is a protocol constant, never rendered in UI.
-    "host.dazzle.universal",
     // The studio binding carries the same forbidden-token table as the
     // design widget module and feeds one vendor-named title through its own
     // label rule as a checker test input. The rule has to name them to find
@@ -749,15 +741,6 @@ const NEUTRAL_ALLOWLIST: &[&str] = &[
     "upload_id? drive_id? title? feature?:n height?:n engine?:standard|adaptive|queen|realesrgan|exchange bitrate?:normal|high|maximum cleanup?:off|balanced|grain device?:cpu|cuda:0|cuda:1 hardware?:b",
     "Render a finalized upload via the paired RealESRGAN worker or local adaptive scaling. Height 1080 or 2160.",
     "Start a verified MP4 render. Width and height are even pixel counts. Choose adaptive or standard on CPU. RealESRGAN supports CPU and configured CUDA slots.",
-    // The studio widget binding names the universal host identifier its
-    // declarations carry, holds its own forbidden-label table as data that
-    // the label checker reads and never draws, and its label-rule test injects
-    // a product-named label to prove the rule finds one. The rule has to name
-    // them to find them; none of them is drawn.
-    "host.dazzle.universal",
-    "alibaba",
-    "copilot",
-    "Dazzle Studio Scenes",
 ];
 
 /// State and design file name suffixes: a literal ending in one of these is a
@@ -768,7 +751,6 @@ const NEUTRAL_FILE_SUFFIXES: &[&str] = &[".json", ".peer", ".tsv", ".txt", ".exe
 #[test]
 fn release_gate_neutral_user_facing_labels() {
     for path in product_sources() {
-        if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/scaling_widgets.rs" | "src/capture_widgets.rs") { continue; }
         // The settings, library catalog and codec widget bindings name the
         // declaration format identifiers they read, and carry the tokens the
         // label rule forbids in user-facing text as the words it looks for in
@@ -776,10 +758,20 @@ fn release_gate_neutral_user_facing_labels() {
         // rule finds a forbidden label. The rule has to name them to find
         // them; none of them is drawn. The declarations the bindings read are
         // checked against the same rule by the bindings themselves.
-        if rel(&path) == "src/catalog_widgets.rs" {
+        if matches!(
+            rel(&path).as_str(),
+            "src/design_widgets.rs"
+                | "src/scaling_widgets.rs"
+                | "src/capture_widgets.rs"
+                | "src/catalog_widgets.rs"
+                | "src/library_widgets.rs"
+                | "src/studio_widgets.rs"
+                | "src/audio_sub_widgets.rs"
+                | "src/series_widgets.rs"
+                | "src/codec_widgets.rs"
+        ) {
             continue;
         }
-        if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/scaling_widgets.rs" | "src/capture_widgets.rs" | "src/library_widgets.rs" | "src/studio_widgets.rs" | "src/audio_sub_widgets.rs" | "src/series_widgets.rs" | "src/codec_widgets.rs") { continue; }
         let scan = scan(&read(&path));
         for (line, lit) in &scan.literals {
             let low = lit.to_lowercase();
@@ -805,7 +797,7 @@ fn release_gate_neutral_user_facing_labels() {
     }
 
     // The compiled design surfaces: every design/ui.json string value and every
-    // .dzv3 surface identity is user-facing and must be neutral and versionless.
+    // page declaration surface identity is user-facing and must be neutral and versionless.
     let spec: serde_json::Value =
         serde_json::from_str(&read(&root().join("design/ui.json"))).expect("parse design/ui.json");
     let mut strings = Vec::new();
@@ -815,7 +807,7 @@ fn release_gate_neutral_user_facing_labels() {
     }
     let pages = root().join("design/pages");
     let mut dzv3: Vec<PathBuf> = Vec::new();
-    collect_rs_named(&pages, "dzv3", &mut dzv3);
+    collect_files_suffix(&pages, ".dzv3", &mut dzv3);
     dzv3.sort();
     assert!(!dzv3.is_empty(), "no .dzv3 design pages found under design/pages");
     for dz in &dzv3 {
@@ -857,15 +849,19 @@ fn json_string_values(value: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
-fn collect_rs_named(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+fn collect_files_suffix(dir: &Path, suffix: &str, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_rs_named(&path, ext, out);
-        } else if path.extension().is_some_and(|x| x == ext) {
+            collect_files_suffix(&path, suffix, out);
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(suffix))
+        {
             out.push(path);
         }
     }
@@ -891,7 +887,18 @@ const VERSION_ALLOWLIST: &[&str] = &[
 fn release_gate_no_version_number_in_ui() {
     // No product string literal displays a version number.
     for path in product_sources() {
-        if matches!(rel(&path).as_str(), "src/design_widgets.rs" | "src/scaling_widgets.rs" | "src/capture_widgets.rs" | "src/library_widgets.rs" | "src/studio_widgets.rs" | "src/audio_sub_widgets.rs" | "src/series_widgets.rs") { continue; }
+        if matches!(
+            rel(&path).as_str(),
+            "src/design_widgets.rs"
+                | "src/scaling_widgets.rs"
+                | "src/capture_widgets.rs"
+                | "src/library_widgets.rs"
+                | "src/studio_widgets.rs"
+                | "src/audio_sub_widgets.rs"
+                | "src/series_widgets.rs"
+        ) {
+            continue;
+        }
         let scan = scan(&read(&path));
         for (line, lit) in &scan.literals {
             if VERSION_ALLOWLIST.contains(&lit.as_str()) {
@@ -940,7 +947,7 @@ fn release_gate_no_version_number_in_ui() {
     }
     let pages = root().join("design/pages");
     let mut dzv3: Vec<PathBuf> = Vec::new();
-    collect_rs_named(&pages, "dzv3", &mut dzv3);
+    collect_files_suffix(&pages, ".dzv3", &mut dzv3);
     dzv3.sort();
     for dz in &dzv3 {
         for l in read(&dz).lines() {

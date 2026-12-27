@@ -345,7 +345,7 @@ fn format_studio_status_lines(response: &OperationValue) -> Vec<String> {
         .pointer("/workspace/mode")
         .or_else(|| response.pointer("/capture_settings/mode"))
         .and_then(OperationValue::as_str)
-        .unwrap_or("basic");
+        .unwrap_or("standard");
     let capture_running = response
         .pointer("/capture/running")
         .and_then(OperationValue::as_bool)
@@ -3058,13 +3058,129 @@ fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_intake_action(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("probe");
+    let family = response["family"].as_str().unwrap_or("unknown");
+    let source = response["source"]
+        .as_str()
+        .or_else(|| response["source_path"].as_str())
+        .unwrap_or("");
+    let size = response["size"].as_u64().unwrap_or(0);
+    let mut header = format!("Legacy intake: {action}  ·  {family}  ·  {size} bytes");
+    if !source.is_empty() {
+        header.push_str(&format!("  ·  {source}"));
+    }
+    push_wrapped(&mut lines, header);
+    if let Some(video) = response.get("video").filter(|v| v.is_object()) {
+        let codec = video["codec"].as_str().unwrap_or("unknown");
+        let label = video["label"].as_str().unwrap_or("");
+        let width = video["width"].as_u64().unwrap_or(0);
+        let height = video["height"].as_u64().unwrap_or(0);
+        let fps = video["fps"].as_str().unwrap_or("");
+        let mut line = format!("Video: {codec}");
+        if !label.is_empty() {
+            line.push_str(&format!(" ({label})"));
+        }
+        line.push_str(&format!("  ·  {width}x{height}"));
+        if !fps.is_empty() {
+            line.push_str(&format!("  ·  {fps} fps"));
+        }
+        if video["interlaced"].as_bool() == Some(true) {
+            line.push_str("  ·  interlaced");
+        }
+        push_wrapped(&mut lines, line);
+    }
+    if let Some(audio) = response["audio"].as_array().filter(|a| !a.is_empty()) {
+        let summary = audio
+            .iter()
+            .map(|track| {
+                let codec = track["codec"].as_str().unwrap_or("unknown");
+                let rate = track["sample_rate"].as_u64().unwrap_or(0);
+                let channels = track["channels"].as_u64().unwrap_or(0);
+                let bits = track["bits"].as_u64().unwrap_or(0);
+                format!("{codec} {rate} Hz {channels} ch {bits}-bit")
+            })
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        push_wrapped(&mut lines, format!("Audio: {summary}"));
+    }
+    if let Some(timecode) = response.get("timecode").filter(|t| t.is_object()) {
+        let h = timecode["hours"].as_u64().unwrap_or(0);
+        let m = timecode["minutes"].as_u64().unwrap_or(0);
+        let s = timecode["seconds"].as_u64().unwrap_or(0);
+        let f = timecode["frames"].as_u64().unwrap_or(0);
+        let sep = if timecode["drop_frame"].as_bool() == Some(true) {
+            ';'
+        } else {
+            ':'
+        };
+        push_wrapped(&mut lines, format!("Timecode: {h:02}:{m:02}:{s:02}{sep}{f:02}"));
+    }
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let duration = response["duration_ms"].as_u64().unwrap_or(0);
+    if frames > 0 || duration > 0 {
+        let mut line = format!("Timing: {frames} frames");
+        if duration > 0 {
+            line.push_str(&format!("  ·  {duration} ms"));
+        }
+        push_wrapped(&mut lines, line);
+    }
+    let packets = response["packets"].as_u64().unwrap_or(0);
+    let video_packets = response["video_packets"].as_u64().unwrap_or(0);
+    let audio_packets = response["audio_packets"].as_u64().unwrap_or(0);
+    if packets > 0 || video_packets > 0 || audio_packets > 0 {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Packets: {packets} total  ·  {video_packets} video  ·  {audio_packets} audio"
+            ),
+        );
+    }
+    if let Some(output) = response["output"].as_str() {
+        let container = response["container"].as_str().unwrap_or("");
+        let bytes = response["output_bytes"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Output: {container}  ·  {bytes} bytes  ·  {output}"),
+        );
+    }
+    if let Some(manifest) = response["manifest"].as_str() {
+        let extracted = response["packets"].as_u64().unwrap_or(0);
+        let audio_files = response["audio_packets"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Demux: {extracted} extracted packets  ·  {audio_files} audio files  ·  {manifest}"
+            ),
+        );
+    }
+    if let Some(tv) = response["tv_system"].as_str() {
+        push_wrapped(&mut lines, format!("TV system: {tv}"));
+    }
+    lines
+}
+
 fn format_legacy_intake_lines(response: &OperationValue) -> Vec<String> {
+    if response["action"].is_string() {
+        return format_intake_action(response);
+    }
     let mut lines = Vec::new();
     let count = response["sources"].as_u64().unwrap_or(0);
-    lines.push(format!(
+    let mut header = format!(
         "Legacy intake: {count} source{} surveyed",
         if count == 1 { "" } else { "s" }
-    ));
+    );
+    if let Some(workers) = response["workers"].as_u64() {
+        header.push_str(&format!(
+            " · {workers} worker{}",
+            if workers == 1 { "" } else { "s" }
+        ));
+        if let Some(mode) = response["resource_mode"].as_str() {
+            header.push_str(&format!(" ({mode})"));
+        }
+    }
+    lines.push(header);
     if let Some(files) = response["files"].as_array() {
         for file in files {
             let path = file["path"].as_str().unwrap_or("?");
@@ -3111,6 +3227,127 @@ fn format_legacy_intake_lines(response: &OperationValue) -> Vec<String> {
                     "Source ({family}): {vdesc} · {audio_n} audio tracks · {packets} packets{tc_suffix}"
                 ),
             );
+        }
+    }
+    lines
+}
+
+fn format_radio_podcast_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    match action {
+        "catalog_search" => {
+            let total = response["total_matches"].as_u64().unwrap_or(0);
+            let shown = response["returned"].as_u64().unwrap_or(0);
+            let catalog_total = response["catalog_count"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Station catalog: {total} match(es) ({shown} shown of {catalog_total} stations)"
+            ));
+            if let Some(arr) = response["stations"].as_array() {
+                for st in arr.iter().take(8) {
+                    let id = st["id"].as_str().unwrap_or("");
+                    let name = st["name"].as_str().unwrap_or("Station");
+                    let genre = st["genre"].as_str().unwrap_or("");
+                    let br = st["bitrate_kbps"].as_u64().unwrap_or(0);
+                    let codec = st["codec"].as_str().unwrap_or("");
+                    push_wrapped(
+                        &mut lines,
+                        format!("{name} [{id}] · {genre} · {codec} {br} kbps"),
+                    );
+                }
+            }
+        }
+        "catalog_genres" => {
+            let total = response["total_stations"].as_u64().unwrap_or(0);
+            let genres = response["genres"].as_object().map_or(0, serde_json::Map::len);
+            let countries = response["countries"].as_object().map_or(0, serde_json::Map::len);
+            lines.push(format!(
+                "Station directory: {total} stations across {genres} genres and {countries} countries"
+            ));
+        }
+        "catalog_probe" => {
+            let p = &response["probe"];
+            let station = p["station"].as_str().unwrap_or("Station");
+            let fmt = p["format"].as_str().unwrap_or("mp3");
+            let br = p["bitrate_kbps"].as_u64().unwrap_or(0);
+            let now_playing = p["current_title"].as_str().unwrap_or("(live)");
+            push_wrapped(
+                &mut lines,
+                format!("Live probe ({station}): {fmt} {br} kbps · {now_playing}"),
+            );
+        }
+        "capture_station" => {
+            let rep = &response["report"];
+            let station = rep["station"].as_str().unwrap_or("Station");
+            let tracks = rep["tracks"].as_array().map_or(0, Vec::len);
+            let bytes = rep["total_audio_bytes"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Radio capture ({station}): {tracks} track(s) · {bytes} audio bytes"
+            ));
+            if let Some(arr) = rep["tracks"].as_array() {
+                for t in arr {
+                    let artist = t["artist"].as_str().unwrap_or("");
+                    let title = t["title"].as_str().unwrap_or("Track");
+                    let path = t["path"].as_str().unwrap_or("");
+                    push_wrapped(&mut lines, format!("{artist} - {title}: {path}"));
+                }
+            }
+        }
+        "capture_parallel" => {
+            let count = response["stations_captured"].as_u64().unwrap_or(0);
+            let total = response["total_tracks"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Parallel radio capture: {count} station(s) · {total} track(s)"
+            ));
+        }
+        "podcast_probe" => {
+            let show = response["show"].as_str().unwrap_or("Podcast");
+            let count = response["episode_count"].as_u64().unwrap_or(0);
+            lines.push(format!("Podcast feed ({show}): {count} episode(s)"));
+        }
+        "podcast_download" => {
+            let show = response["show"].as_str().unwrap_or("Podcast");
+            let count = response["episodes_downloaded"].as_u64().unwrap_or(0);
+            lines.push(format!("Podcast download ({show}): {count} episode(s) saved"));
+        }
+        "scheduler_start" | "scheduler_stop" | "scheduler_status" => {
+            let sched = &response["scheduler"];
+            let running = if sched["running"].as_bool().unwrap_or(false) {
+                "active"
+            } else {
+                "stopped"
+            };
+            let poll = sched["poll_interval_ms"].as_u64().unwrap_or(1000);
+            let done = sched["unattended_runs_completed"].as_u64().unwrap_or(0);
+            let failed = sched["unattended_runs_failed"].as_u64().unwrap_or(0);
+            let due = sched["schedules_due"].as_u64().unwrap_or(0);
+            lines.push(format!(
+                "Unattended scheduler ({running}, poll {poll} ms): {done} completed · {failed} failed · {due} due"
+            ));
+        }
+        _ => {
+            let wl = response["wishlist_count"].as_u64().unwrap_or(0);
+            let sc = response["schedule_count"].as_u64().unwrap_or(0);
+            let https = if response["https_supported"].as_bool().unwrap_or(true) {
+                "HTTP+HTTPS"
+            } else {
+                "HTTP"
+            };
+            lines.push(format!(
+                "Radio & Podcast ({action}, {https}): {wl} wishlist item(s) · {sc} schedule(s)"
+            ));
+            if let Some(sched) = response.get("scheduler").filter(|v| v.is_object()) {
+                let running = if sched["running"].as_bool().unwrap_or(false) {
+                    "active"
+                } else {
+                    "stopped"
+                };
+                let poll = sched["poll_interval_ms"].as_u64().unwrap_or(1000);
+                let done = sched["unattended_runs_completed"].as_u64().unwrap_or(0);
+                lines.push(format!(
+                    "Unattended scheduler: {running} ({poll} ms) · {done} unattended run(s)"
+                ));
+            }
         }
     }
     lines
@@ -5236,6 +5473,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "radio_podcast" {
+            let lines = format_radio_podcast_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "restore_presets" {
             let lines = format_restore_presets_lines(resp);
             if !lines.is_empty() {
@@ -5352,6 +5595,7 @@ fn operation_result_lines(
                 | "vhs_calibration"
                 | "vhs_restore"
                 | "legacy_intake"
+                | "radio_podcast"
                 | "restore_presets"
                 | "color_scopes"
                 | "timecode_slate"
@@ -5622,6 +5866,18 @@ impl OperationPanel {
                     "play" => matches!(key, "source" | "output" | "title" | "chapter" | "angle" | "audio" | "subtitle"),
                     _ => matches!(key, "source" | "title" | "chapter" | "angle" | "audio" | "subtitle"),
                 }
+            });
+        } else if self.kind == "legacy_intake" {
+            fields.retain(|field| match field.split(':').next().unwrap_or("") {
+                "sources" | "workers" => matches!(self.action, "probe" | "inspect"),
+                "container" | "audio_resync_ms" => matches!(self.action, "convert" | "remux"),
+                "output" => matches!(self.action, "demux" | "convert" | "remux"),
+                "demux_extract_audio" => self.action == "demux",
+                "video_codec" | "audio_codec" | "rate_control" | "bitrate_kbps"
+                | "max_bitrate_kbps" | "vbr_passes" | "qp" | "crf" | "cfr" | "target_fps" => {
+                    self.action == "convert"
+                }
+                _ => true,
             });
         } else if self.kind == "dvd_remote" {
             fields.retain(|field| {
@@ -6083,7 +6339,8 @@ impl OperationPanel {
                 | "disc_mastering"
                 | "whep_studio"
                 | "broadcast_capture"
-        ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
+        ) || self.kind == "legacy_intake"
+            || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
             values.insert("action".into(), self.action.into());
         }
@@ -7010,6 +7267,7 @@ impl App {
                 || value == "audiobook_hub"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
+                || value == "radio_podcast"
                 || value == "stream_health"
             {
                 "status"
@@ -7021,6 +7279,8 @@ impl App {
                 "burn"
             } else if value == "captions" {
                 "report"
+            } else if value == "legacy_intake" {
+                "probe"
             } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections" {
                 "list"
             } else if value == "disc_mastering" {
@@ -7179,6 +7439,15 @@ impl App {
                         key.into(),
                         configured[key].as_bool().unwrap_or(default_on),
                     );
+                }
+            }
+            if value == "legacy_intake" {
+                self.operation.workers.clear();
+                let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
+                for key in ["preserve_timecode", "strict_header_validation", "demux_extract_audio"] {
+                    if let Some(enabled) = defaults[key].as_bool() {
+                        self.operation.bool_defaults.insert(key.into(), enabled);
+                    }
                 }
             }
             if value == "vhs_restore" {
@@ -8736,6 +9005,31 @@ impl App {
                 ("color_scopes", "grade") => "Grade",
                 ("color_scopes", "export_lut") => "Export LUT",
                 ("captions", "report") => "Report",
+                ("legacy_intake", "probe") => "Probe",
+                ("legacy_intake", "inspect") => "Inspect",
+                ("legacy_intake", "demux") => "Demux",
+                ("legacy_intake", "convert") => "Convert",
+                ("legacy_intake", "remux") => "Remux",
+                ("radio_podcast", "catalog_search") => "Search radio",
+                ("radio_podcast", "catalog_genres") => "Genres",
+                ("radio_podcast", "catalog_add") => "Add station",
+                ("radio_podcast", "catalog_remove") => "Remove stn",
+                ("radio_podcast", "catalog_import") => "Import list",
+                ("radio_podcast", "catalog_probe") => "Probe stn",
+                ("radio_podcast", "capture_station") => "Capture radio",
+                ("radio_podcast", "capture_parallel") => "Multi-station",
+                ("radio_podcast", "wishlist_add") => "Add wish",
+                ("radio_podcast", "wishlist_list") => "Wishlist",
+                ("radio_podcast", "wishlist_remove") => "Remove wish",
+                ("radio_podcast", "podcast_probe") => "Probe feed",
+                ("radio_podcast", "podcast_download") => "Download ep",
+                ("radio_podcast", "schedule_add") => "Add sched",
+                ("radio_podcast", "schedule_list") => "Schedules",
+                ("radio_podcast", "schedule_remove") => "Remove sched",
+                ("radio_podcast", "schedule_run") => "Run now",
+                ("radio_podcast", "scheduler_start") => "Start auto",
+                ("radio_podcast", "scheduler_stop") => "Stop auto",
+                ("radio_podcast", "scheduler_status") => "Auto status",
                 ("captions", "convert") => "Convert",
                 ("captions", "conform") => "Conform",
                 ("captions", "shift") => "Shift",
@@ -9599,6 +9893,7 @@ impl App {
                                     | "vhs_calibration"
                                     | "vhs_restore"
                                     | "legacy_intake"
+                                    | "radio_podcast"
                                     | "restore_presets"
                                     | "color_scopes"
                                     | "timecode_slate"
@@ -12523,7 +12818,7 @@ mod operation_tests {
 
         let replay_sample = serde_json::json!({
             "format": "mp4",
-            "mode": "Basic Mode",
+            "mode": "Standard Mode",
             "saved": "/tmp/replay-clips/very-long-replay-clip-name-for-wrapping-verification-check/clip-5s.mp4",
             "requested_duration_seconds": 5,
             "duration_ms": 4967,
@@ -12547,7 +12842,7 @@ mod operation_tests {
             &replay_sample.to_string(),
         )
         .expect("replay_save formats labeled lines");
-        assert!(rep_lines.iter().any(|l| l.contains("Replay clip: saved (MP4)") && l.contains("Basic Mode")), "{rep_lines:?}");
+        assert!(rep_lines.iter().any(|l| l.contains("Replay clip: saved (MP4)") && l.contains("Standard Mode")), "{rep_lines:?}");
         assert!(rep_lines.iter().any(|l| l.contains("requested 5 s") && l.contains("actual 4.967 s")), "{rep_lines:?}");
         assert!(rep_lines.iter().all(|l| l.chars().count() <= 108), "{rep_lines:?}");
         assert!(!rep_lines.iter().any(|l| l.trim() == "{" || l.contains("\"retention_grown\"")), "{rep_lines:?}");
@@ -12555,11 +12850,11 @@ mod operation_tests {
         let status_sample = serde_json::json!({
             "capture": {"running": false},
             "stream": {"running": false},
-            "workspace": {"mode": "basic", "container": "mp4", "nle_frame_timing": "cfr", "color_space": "rec709"},
+            "workspace": {"mode": "standard", "container": "mp4", "nle_frame_timing": "cfr", "color_space": "rec709"},
             "scene": {"name": "Main", "count": 1, "transition": "cut"},
             "encoder": {"codec": "h264", "preference": "auto"},
             "replay": {
-                "mode": "Basic Mode",
+                "mode": "Standard Mode",
                 "retention_ms": 12_000,
                 "retention_seconds": 12,
                 "budget_bytes": 8_388_608,
@@ -12575,7 +12870,7 @@ mod operation_tests {
             &status_sample.to_string(),
         )
         .expect("studio_status formats labeled lines");
-        assert!(st_lines.iter().any(|l| l.contains("Replay buffer: Basic Mode") && l.contains("12 s")), "{st_lines:?}");
+        assert!(st_lines.iter().any(|l| l.contains("Replay buffer: Standard Mode") && l.contains("12 s")), "{st_lines:?}");
         assert!(st_lines.iter().all(|l| l.chars().count() <= 108), "{st_lines:?}");
         assert!(!st_lines.iter().any(|l| l.trim() == "{" || l.contains("\"budget_bytes\"")), "{st_lines:?}");
 
@@ -14814,6 +15109,97 @@ mod operation_tests {
     }
 
     #[test]
+    fn legacy_intake_actions_use_visible_fields_and_recover_on_the_same_panel() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("intake-panel");
+        let path = data.path.join("capture.disctape");
+        let order = crate::vhs_restore::FieldOrder::TopFieldFirst;
+        let mut tape = crate::vhs_restore::Container::new(64, 64, order);
+        tape.frames.push(crate::vhs_restore::Clip::new(64, 64, order));
+        crate::vhs_restore::write_container(&path, &tape).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:legacy_intake").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(path.to_str().unwrap());
+        assert_eq!(app.operation.action, "probe");
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["family"], "disctape");
+        app.action("op:action:inspect").unwrap();
+        app.action("op:field:sources").unwrap();
+        app.input(path.to_str().unwrap());
+        app.action("op:field:workers").unwrap();
+        app.input("2");
+        let inspect_req: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(inspect_req["workers"], 2);
+        execute(&mut app, &mut canvas);
+        let batch = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(batch["sources"], 2);
+        assert_eq!(batch["workers"], crate::memory_budget::host_cpu_cores().min(2));
+        assert!(batch["resource_mode"].is_string());
+        assert!(batch["files"][0]["demux"]["packet_list"].is_array());
+        let batch_lines = format_legacy_intake_lines(batch);
+        assert!(
+            batch_lines.iter().any(|line| line.contains("worker")),
+            "batch summary should display worker count: {batch_lines:?}"
+        );
+        for action in ["demux", "convert", "remux"] {
+            app.action(&format!("op:action:{action}")).unwrap();
+            let target = data.path.join(if action == "demux" { action.to_owned() } else { format!("{action}.mkv") });
+            app.operation.output.clear();
+            app.action("op:field:output").unwrap();
+            app.input(target.to_str().unwrap());
+            if action != "demux" {
+                app.action("op:choice:container:mkv").unwrap();
+            }
+            if action == "convert" {
+                // Populate a convert-only transcode option and verify switching to remux
+                // hides and omits it so lossless stream copy never fails on stale fields.
+                app.action("op:choice:video_codec:h264").unwrap();
+            }
+            if action == "remux" {
+                // Verify large audio_resync_ms (> 600,000 ms) works end-to-end through the GUI.
+                app.action("op:field:audio_resync_ms").unwrap();
+                app.input("900000");
+            }
+            let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert!(request.get("sources").is_none());
+            assert!(
+                request.get("workers").is_none(),
+                "{action} payload must omit batch-only workers field: {request}"
+            );
+            if action == "remux" {
+                assert!(
+                    request.get("video_codec").is_none(),
+                    "remux payload must omit convert-only transcode fields: {request}"
+                );
+                assert_eq!(request["audio_resync_ms"], 900_000);
+            }
+            assert_eq!(request["action"], action);
+            execute(&mut app, &mut canvas);
+            assert!(target.exists(), "{}", app.operation.result);
+            let answer = app.operation.last_response.as_ref().unwrap();
+            assert_eq!(answer["action"], action);
+            if action == "remux" {
+                assert_eq!(answer["audio_resync_ms"], 900_000);
+            }
+            let lines = format_legacy_intake_lines(answer);
+            assert!(lines.iter().any(|s| s.contains(if action == "demux" { "Demux" } else { "Output" })));
+        }
+        if let Some(image) = std::env::var_os("DISC_INTAKE_PANEL_IMAGE") {
+            std::fs::write(image, crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
+        }
+        // Reusing the destination must fail locally and clear the last result.
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        app.action("op:action:probe").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some(), "{}", app.operation.result);
+    }
+
+    #[test]
     fn vhs_calibration_restore_intake_and_presets_format_human_readable_in_operations_tab() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("vhs-ops-panel");
@@ -15111,7 +15497,7 @@ mod operation_tests {
             ("disc_log", 70),
             ("connections", 92),
             ("destination", 96),
-            ("capmode:basic", 110),
+            ("capmode:standard", 110),
             ("capmode:professional", 140),
         ] {
             let hit = app
@@ -15128,7 +15514,7 @@ mod operation_tests {
         let mode_basic = app
             .hits
             .iter()
-            .find(|h| h.action == "capmode:basic")
+            .find(|h| h.action == "capmode:standard")
             .unwrap();
         assert!(
             mode_basic.x > 646,
