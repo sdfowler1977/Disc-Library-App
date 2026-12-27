@@ -295,6 +295,7 @@ fn pad_to_even(picture: &Picture) -> Result<(Picture, usize, usize), String> {
     .map_err(|e| format!("{OPERATION_NAME}: cannot pad the picture: {e}"))?;
     Ok((padded, even_width, even_height))
 }
+
 /// The quality of a lossy export as the quantiser the encoder works with.
 fn quality_to_qp(quality: u8) -> u8 {
     let quality = quality.min(100);
