@@ -2582,19 +2582,18 @@ mod tests {
     #[test]
     fn the_ring_retains_what_it_is_given() {
         let mut binding = ReplayClipBinding::new();
-        binding
-            .push(packet(replay_buffer::PacketKind::Config, 0, 64))
-            .unwrap();
-        binding
-            .push(packet(replay_buffer::PacketKind::KeyFrame, 0, 4096))
-            .unwrap();
-        binding
-            .push(packet(replay_buffer::PacketKind::DeltaFrame, 33, 512))
-            .unwrap();
+        let p_cfg = packet(replay_buffer::PacketKind::Config, 0, 64);
+        let p_kf = packet(replay_buffer::PacketKind::KeyFrame, 0, 4096);
+        let p_df = packet(replay_buffer::PacketKind::DeltaFrame, 33, 512);
+        let expected_resident =
+            p_cfg.resident_bytes() + p_kf.resident_bytes() + p_df.resident_bytes();
+        binding.push(p_cfg).unwrap();
+        binding.push(p_kf).unwrap();
+        binding.push(p_df).unwrap();
         assert_eq!(binding.state(), ReplayClipState::Retaining);
         let report = binding.window_report();
         assert_eq!(report.packet_count, 3);
-        assert_eq!(report.resident_bytes, 64 + 4096 + 512);
+        assert_eq!(report.resident_bytes, expected_resident);
         assert_eq!(report.headroom, report.budget_bytes - report.resident_bytes);
         assert!(report.starts_at_keyframe);
     }
@@ -2732,22 +2731,22 @@ mod tests {
 
     #[test]
     fn the_budget_reports_the_headroom_under_it() {
+        let p1 = packet(replay_buffer::PacketKind::KeyFrame, 0, 100);
+        let p2 = packet(replay_buffer::PacketKind::DeltaFrame, 33, 100);
+        let expected_resident = p1.resident_bytes() + p2.resident_bytes();
+        let budget = expected_resident + 50;
         let mut binding = ReplayClipBinding::with_config(
             replay_buffer::ReplayConfig::new(
                 replay_buffer::CaptureMode::Basic,
                 60_000,
-                250,
+                budget,
             )
             .unwrap(),
         );
-        binding
-            .push(packet(replay_buffer::PacketKind::KeyFrame, 0, 100))
-            .unwrap();
-        binding
-            .push(packet(replay_buffer::PacketKind::DeltaFrame, 33, 100))
-            .unwrap();
+        binding.push(p1).unwrap();
+        binding.push(p2).unwrap();
         let report = binding.window_report();
-        assert_eq!(report.resident_bytes, 200);
+        assert_eq!(report.resident_bytes, expected_resident);
         assert_eq!(report.headroom, 50);
         assert!(report.resident_bytes <= report.budget_bytes);
     }
@@ -2762,9 +2761,14 @@ mod tests {
             )
             .unwrap(),
         );
+        let oversized = packet(replay_buffer::PacketKind::KeyFrame, 0, 200);
+        let expected_charge = oversized.resident_bytes();
         assert_eq!(
-            binding.push(packet(replay_buffer::PacketKind::KeyFrame, 0, 200)),
-            Err(replay_buffer::ReplayError::PacketOverBudget { bytes: 200, budget: 100 })
+            binding.push(oversized),
+            Err(replay_buffer::ReplayError::PacketOverBudget {
+                bytes: expected_charge,
+                budget: 100
+            })
         );
         assert_eq!(binding.state(), ReplayClipState::Empty);
     }

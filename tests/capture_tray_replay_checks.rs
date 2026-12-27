@@ -25,7 +25,7 @@ fn packet(kind: PacketKind, pts_ms: u64, size: usize) -> ReplayPacket {
     ReplayPacket {
         kind,
         pts_ms,
-        bytes: vec![kind.code(); size],
+        bytes: vec![kind.code().unwrap(); size],
     }
 }
 

@@ -401,19 +401,51 @@ impl From<std::io::Error> for ClipError {
 // The clip file: write and read
 // ---------------------------------------------------------------------------
 
-/// Write one clip to a file. The file opens with the clip magic and then
-/// carries one record per packet: the kind code, the presentation timestamp
-/// and the byte length, each little endian, then the packet bytes.
+/// Write one clip to a file atomically via a staging sibling file. The file
+/// opens with the clip magic and then carries one record per packet: the kind
+/// code, the presentation timestamp and the byte length, each little endian,
+/// then the packet bytes.
 pub fn write_clip_file(path: &Path, clip: &FlushedClip) -> Result<(), ClipError> {
+    if path.is_dir() {
+        return Err(ClipError::Io(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            format!("clip target {} is a directory", path.display()),
+        )));
+    }
     let mut buffer: Vec<u8> = Vec::new();
     buffer.extend_from_slice(&CLIP_MAGIC);
     for packet in &clip.packets {
-        buffer.push(packet.kind.code());
+        let code = packet.kind.code().map_err(ClipError::from_replay)?;
+        buffer.push(code);
         buffer.extend_from_slice(&packet.pts_ms.to_le_bytes());
         buffer.extend_from_slice(&(packet.bytes.len() as u64).to_le_bytes());
         buffer.extend_from_slice(&packet.bytes);
     }
-    std::fs::write(path, buffer)?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "clip.dclip".to_string());
+    let staging = parent.join(format!(".{file_name}.{}.{stamp}.tmp", std::process::id()));
+    let write_res = (|| -> Result<(), std::io::Error> {
+        std::fs::write(&staging, &buffer)?;
+        if cfg!(windows) && path.exists() {
+            let _ = std::fs::remove_file(path);
+        }
+        std::fs::rename(&staging, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&staging);
+        return Err(ClipError::Io(err));
+    }
     Ok(())
 }
 
@@ -471,14 +503,10 @@ pub struct SavedClip {
 /// The adapter that drives the replay ring for the tray's saves.
 ///
 /// The adapter owns the ring and the session's track accounting. Ingest
-/// admits one packet and accounts it; a window change keeps the retained
-/// packets by draining the ring and re-filling it under the new window; a
-/// save hands the ring's keyframe-aligned clip to a clip file.
-///
-/// One documented limitation: a configuration packet that is still waiting
-/// for its key frame does not survive a window change. The ring reports the
-/// pending configuration but does not hand it over, so the encoder's next
-/// configuration packet is what the decoder gets after a change.
+/// admits one packet and accounts it; a window change reconfigures the ring
+/// in place, preserving retained packets and any waiting configuration
+/// packet; a save snapshots the ring's keyframe-aligned clip, publishes the
+/// clip file, and removes delivered packets only after publication succeeds.
 pub struct ReplaySaveAdapter {
     ring: ReplayBuffer,
     accounting: TrackAccounting,
@@ -534,24 +562,14 @@ impl ReplaySaveAdapter {
         Ok(())
     }
 
-    /// Change the retention window, keeping the retained packets. The ring
-    /// is drained and re-filled under the new window, so the newest window
-    /// of material survives; a packet that no longer fits the new window is
-    /// trimmed by the ring exactly as a live feed would trim it.
+    /// Change the retention window in place, keeping retained packets, any
+    /// waiting configuration packet, and the timeline anchor while immediately
+    /// enforcing the updated retention window and byte budget.
     pub fn set_retention(&mut self, retention_ms: u64) -> Result<(), ReplayError> {
         let mode = self.ring.config().mode();
         let budget = self.ring.config().budget_bytes();
         let config = ReplayConfig::new(mode, retention_ms, budget)?;
-        let drained = self.ring.flush_all();
-        let mut fresh = ReplayBuffer::new(config);
-        for packet in drained.packets {
-            // Every drained packet fit the previous budget, and the budget
-            // is unchanged, so the re-push cannot refuse it; a refusal
-            // here would mean the ring's own accounting moved, and the
-            // error is surfaced rather than swallowed.
-            fresh.push(packet)?;
-        }
-        self.ring = fresh;
+        self.ring.reconfigure(config);
         Ok(())
     }
 
@@ -562,20 +580,25 @@ impl ReplaySaveAdapter {
         self.ring.flush(end_ms, window_ms)
     }
 
-    /// Save the window ending at the newest timestamp seen, under the
-    /// ring's current window, and write the clip to a file.
+    /// Snapshot the window ending at the newest timestamp seen under the
+    /// ring's current window, write and publish the clip to `path`, and remove
+    /// delivered packets from the ring only after publication succeeds.
     pub fn save_to_file(&mut self, path: &Path) -> Result<SavedClip, ClipError> {
         let end_ms = self.ring.newest_pts_ms();
         let window_ms = self.ring.config().retention_ms();
         let clip = self
             .ring
-            .flush(end_ms, window_ms)
-            .map_err(ClipError::from_replay)?;
-        write_clip_file(path, &clip)?;
+            .flush_after(end_ms, window_ms, |snapshot| write_clip_file(path, snapshot))?;
         Ok(SavedClip {
             path: path.to_path_buf(),
             clip,
         })
+    }
+}
+
+impl From<ReplayError> for ClipError {
+    fn from(error: ReplayError) -> ClipError {
+        ClipError::from_replay(error)
     }
 }
 
@@ -944,22 +967,21 @@ impl TrayReplayController {
         self.save_directory.as_deref()
     }
 
-    /// Save the replay window: the ring's keyframe-aligned clip ending at
-    /// the newest timestamp seen, written to a counter-named clip file in
-    /// the save directory. Saving without a save directory fails; saving an
-    /// empty ring produces an empty clip file, and says so in the receipt.
+    /// Save the replay window: snapshot the ring's keyframe-aligned clip ending
+    /// at the newest timestamp seen, publish it to a counter-named clip file in
+    /// the save directory, and remove delivered packets only after publication
+    /// succeeds. Saving without a save directory fails without touching the
+    /// ring; saving an empty ring produces an empty clip file, and says so in
+    /// the receipt.
     pub fn save_replay(&mut self) -> Result<SavedClip, CaptureError> {
         let directory = self
             .save_directory
             .clone()
             .ok_or(CaptureError::NoSaveDirectory)?;
-        let end_ms = self.adapter.ring().newest_pts_ms();
-        let window_ms = self.adapter.ring().config().retention_ms();
-        let clip = self.adapter.save(end_ms, window_ms)?;
         let path = directory.join(format!("replay-{:06}{}", self.saved_count, CLIP_EXTENSION));
-        write_clip_file(&path, &clip)?;
+        let saved = self.adapter.save_to_file(&path)?;
         self.saved_count += 1;
-        Ok(SavedClip { path, clip })
+        Ok(saved)
     }
 
     /// The last tray save's result, when the most recent tray save
@@ -1007,7 +1029,7 @@ mod tests {
         ReplayPacket {
             kind,
             pts_ms,
-            bytes: vec![kind.code(); size],
+            bytes: vec![kind.code().unwrap(); size],
         }
     }
 
@@ -1335,7 +1357,10 @@ mod tests {
         assert_eq!(controller.tier(), EncodeTier::Reduced);
         // The ring is untouched by the controller.
         assert_eq!(controller.adapter.ring().packet_count(), before);
-        assert_eq!(controller.adapter.ring().resident_bytes(), (before as u64) * 48);
+        assert_eq!(
+            controller.adapter.ring().resident_bytes(),
+            (before as u64) * packet(PacketKind::KeyFrame, 0, 48).resident_bytes()
+        );
         // And the feed keeps running: the stream continues.
         controller
             .ingest(packet(PacketKind::KeyFrame, 900, 48))
@@ -1532,6 +1557,81 @@ mod tests {
         assert_eq!(saved.clip.packet_count, 2);
         let read_back = read_clip_file(&path).expect("the clip reads back");
         assert_eq!(read_back, saved.clip.packets);
+    }
+
+    #[test]
+    fn set_retention_preserves_pending_configuration_across_resize() {
+        let mut adapter = ReplaySaveAdapter::new(CaptureMode::Basic, 60_000, 1 << 20).unwrap();
+        adapter.ingest(packet(PacketKind::Config, 10, 24)).unwrap();
+        assert!(adapter.ring().inspect().pending_configuration);
+        let pending_bytes = adapter.ring().resident_bytes();
+        assert!(pending_bytes > 24);
+
+        // Changing retention both down and up preserves pending_config and its accounting.
+        adapter.set_retention(30_000).unwrap();
+        assert!(adapter.ring().inspect().pending_configuration);
+        assert_eq!(adapter.ring().resident_bytes(), pending_bytes);
+
+        adapter.set_retention(120_000).unwrap();
+        assert!(adapter.ring().inspect().pending_configuration);
+        assert_eq!(adapter.ring().resident_bytes(), pending_bytes);
+
+        // The next KeyFrame pairs with the preserved pending Config.
+        adapter.ingest(packet(PacketKind::KeyFrame, 20, 64)).unwrap();
+        assert!(!adapter.ring().inspect().pending_configuration);
+        let clip = adapter.save(20, 30_000).unwrap();
+        assert_eq!(clip.packet_count, 2);
+        assert_eq!(clip.packets[0].kind, PacketKind::Config);
+        assert_eq!(clip.packets[0].pts_ms, 10);
+        assert_eq!(clip.packets[1].kind, PacketKind::KeyFrame);
+    }
+
+    #[test]
+    fn failed_adapter_and_tray_saves_keep_ring_packets_for_retry() {
+        let directory = scratch_directory("failed-tray-save-retry");
+        let missing_dir = directory.path().join("nonexistent-subdir");
+
+        // Adapter save_to_file preserves packets on failure, flushes on retry.
+        let mut adapter = ReplaySaveAdapter::new(CaptureMode::Basic, 60_000, 1 << 20).unwrap();
+        adapter.ingest(packet(PacketKind::Config, 0, 16)).unwrap();
+        adapter.ingest(packet(PacketKind::KeyFrame, 0, 64)).unwrap();
+        adapter.ingest(packet(PacketKind::DeltaFrame, 33, 32)).unwrap();
+        let before = adapter.ring().inspect();
+        assert!(adapter.save_to_file(&missing_dir.join("clip.dclip")).is_err());
+        assert_eq!(adapter.ring().inspect(), before);
+        let ok_path = directory.path().join("adapter-ok.dclip");
+        let saved = adapter.save_to_file(&ok_path).expect("adapter retry succeeds");
+        assert_eq!(saved.clip.packet_count, 3);
+        assert!(adapter.ring().is_empty());
+        assert_eq!(read_clip_file(&ok_path).unwrap(), saved.clip.packets);
+
+        // TrayReplayController::save_replay and MENU_SAVE_REPLAY preserve packets
+        // and saved_count when publication fails, then succeed after recovery.
+        let mut controller = running_controller();
+        controller.set_save_directory(missing_dir);
+        controller.ingest(packet(PacketKind::Config, 0, 16)).unwrap();
+        controller.ingest(packet(PacketKind::KeyFrame, 0, 64)).unwrap();
+        controller.ingest(packet(PacketKind::Audio, 20, 48)).unwrap();
+        let tray_before = controller.status().window;
+
+        controller.dispatch_tray_event(TrayEvent::Menu(MENU_SAVE_REPLAY));
+        assert!(controller.last_error().is_some());
+        assert!(controller.last_save().is_none());
+        assert_eq!(controller.saved_count(), 0);
+        assert_eq!(controller.status().window, tray_before);
+
+        controller.set_save_directory(directory.path().to_path_buf());
+        controller.dispatch_tray_event(TrayEvent::Menu(MENU_SAVE_REPLAY));
+        assert!(controller.last_error().is_none());
+        assert_eq!(controller.saved_count(), 1);
+        let tray_saved = controller.last_save().expect("tray retry succeeded");
+        assert_eq!(tray_saved.clip.packet_count, 3);
+        assert_eq!(
+            tray_saved.path.file_name().unwrap().to_string_lossy(),
+            "replay-000000.dclip"
+        );
+        assert_eq!(read_clip_file(&tray_saved.path).unwrap(), tray_saved.clip.packets);
+        assert_eq!(controller.status().window.packet_count, 0);
     }
 
     /// A unique scratch directory inside the project work tree, under the

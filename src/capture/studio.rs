@@ -270,11 +270,12 @@ impl StudioSession {
         Ok(session)
     }
 
-    /// The production entry: load the persisted scene collection - falling
-    /// back to a fresh set when the file is missing or broken - and build the
-    /// session from the persisted settings and active `studio.json` processing.
+    /// The production entry: load the persisted scene collection - a fresh set
+    /// when the file is missing, the file's real error when it is broken - and
+    /// build the session from the persisted settings and active `studio.json`
+    /// processing.
     pub fn load(settings: &EngineSettings) -> R<Self> {
-        let scenes = SceneSet::load().unwrap_or_else(|_| SceneSet::default_set());
+        let scenes = SceneSet::load_or_default()?;
         Self::load_with_scenes(settings, scenes)
     }
 
@@ -464,6 +465,16 @@ impl StudioSession {
     /// whose source is not registered, or has no frame ready, is skipped -
     /// never fatal.
     pub fn step(&mut self, pts_ms: u64, audio: Option<&AudioChunk>) -> R<StudioStepResult> {
+        self.step_with_audio_pts(pts_ms, audio.map(|chunk| (pts_ms, chunk)))
+    }
+
+    /// Render the active scene at `pts_ms` while stamping any scheduled audio
+    /// block at its own latency-compensated `audio_pts_ms`.
+    pub fn step_with_audio_pts(
+        &mut self,
+        pts_ms: u64,
+        audio: Option<(u64, &AudioChunk)>,
+    ) -> R<StudioStepResult> {
         if self.scenes.active_scene().is_none() {
             return Err("The scene set holds no active scene".into());
         }
@@ -554,33 +565,28 @@ impl StudioSession {
             },
         };
         let mut sent = 0;
+        let mut first_err: Option<String> = None;
         for sink in self.sinks.iter_mut() {
-            sink.write_packet(&video)?;
-            sent += 1;
+            match sink.write_packet(&video) {
+                Ok(()) => sent += 1,
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
+            }
         }
         // The picture buffer goes back into the ring once the sinks have
-        // written the packet, so the next step draws on the same buffer.
+        // written the packet, even if a sink failed, so the ring never leaks
+        // buffers.
         if kind != PacketKind::Config {
             let returned = std::mem::take(&mut video.bytes);
             lease.set_bytes(canvas.width, canvas.height, canvas.pts_ms, returned)?;
         }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
 
         let mut audio_scheduled = false;
-        if let Some(chunk) = audio {
-            let mut chunk = chunk.clone();
-            if self.settings.studio.mic_effects {
-                apply_mic_effects(&mut chunk.samples, &self.mic_fx);
-            }
-            self.packetizer.next_audio(pts_ms)?;
-            let packet = Packet {
-                kind: PacketKind::Audio,
-                pts_ms,
-                bytes: audio_packet_bytes(&chunk),
-            };
-            for sink in self.sinks.iter_mut() {
-                sink.write_packet(&packet)?;
-                sent += 1;
-            }
+        if let Some((audio_pts_ms, chunk)) = audio {
+            sent += self.flush_audio(audio_pts_ms, chunk)?;
             audio_scheduled = true;
         }
         self.frames += 1;
@@ -592,12 +598,55 @@ impl StudioSession {
         })
     }
 
+    /// Schedule and emit a standalone audio block (used both during `step` and
+    /// when draining buffered lookahead DSP frames before `finish()`).
+    pub fn flush_audio(&mut self, audio_pts_ms: u64, chunk: &AudioChunk) -> R<usize> {
+        if chunk.samples.is_empty() {
+            return Ok(0);
+        }
+        let mut chunk = chunk.clone();
+        if self.settings.studio.mic_effects {
+            apply_mic_effects(&mut chunk.samples, &self.mic_fx);
+        }
+        let monotonic_pts = match self.packetizer.last_audio_pts() {
+            Some(prev) if audio_pts_ms <= prev => prev.saturating_add(1),
+            _ => audio_pts_ms,
+        };
+        self.packetizer.next_audio(monotonic_pts)?;
+        let packet = Packet {
+            kind: PacketKind::Audio,
+            pts_ms: monotonic_pts,
+            bytes: audio_packet_bytes(&chunk),
+        };
+        let mut sent = 0;
+        let mut first_err: Option<String> = None;
+        for sink in self.sinks.iter_mut() {
+            match sink.write_packet(&packet) {
+                Ok(()) => sent += 1,
+                Err(err) if first_err.is_none() => first_err = Some(err),
+                Err(_) => {}
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(sent)
+    }
+
     /// Flush and close every sink. Idempotent.
     pub fn finish(&mut self) -> R<()> {
+        let mut first_err: Option<String> = None;
         for sink in self.sinks.iter_mut() {
-            sink.finish()?;
+            if let Err(err) = sink.finish() {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 

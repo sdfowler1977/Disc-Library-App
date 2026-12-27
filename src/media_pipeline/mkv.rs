@@ -196,10 +196,9 @@ impl MkvWriter {
         let segment_data_start = segment_size_pos + 8;
 
         // 3. Info (0x1549A966) with fixed 8-byte Duration f64 placeholder
+        // Omit MuxingApp (0x4D80) and WritingApp (0x5741) to enforce zero provenance trail.
         let mut info_body = Vec::new();
         info_body.extend_from_slice(&elem_uint(0x2AD7B1, 1_000_000)); // TimestampScale = 1ms
-        info_body.extend_from_slice(&elem_str(0x4D80, "Disc Library"));
-        info_body.extend_from_slice(&elem_str(0x5741, "Disc Library Pure-Rust MKV Muxer"));
         if !title.is_empty() {
             info_body.extend_from_slice(&elem_str(0x7BA9, title));
         }

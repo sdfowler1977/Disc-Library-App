@@ -823,3 +823,163 @@ fn short_audio_under_one_aac_frame_replay_save_end_to_end() {
 
     fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn replay_buffer_error_isolates_while_recording_and_srt_stream_continue_e2e() {
+    let root = scratch_root("replay-error-isolation-e2e");
+    let mut rows = [""; 11];
+    rows[9] = "true";
+    fs::write(root.join("settings"), rows.join("\n")).unwrap();
+
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let address = UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let phrase = "replay isolation test link";
+    let mut receiver = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &root)
+        .env("DISC_LIBRARY_SRT_PASSPHRASE", phrase)
+        .args([
+            "--transport-srt",
+            "live-receive",
+            &json!({"role":"listener","bind":address.to_string(),"count":4,"timeout_ms":30000})
+                .to_string(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let receiver_stderr = drain_stderr(receiver.stderr.take());
+    wait_receiver_ready(address);
+
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env(
+                "DISC_CAPTURE_STREAM",
+                format!("srt://{address}?mode=caller"),
+            )
+            .env("DISC_LIBRARY_SRT_PASSPHRASE", phrase)
+            .env("DISC_LIBRARY_DATA", &root)
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("/mcp"), "server MCP door: {line}");
+    let key = fs::read_to_string(root.join("server.key")).unwrap();
+
+    let call = |name: &str, arguments: Value| -> Value {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}})
+        .to_string();
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        write!(
+            socket,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{}",
+            key.trim(),
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        let reply: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1)
+            .unwrap_or_else(|error| panic!("RPC response: {error}: {response}"));
+        reply["result"].clone()
+    };
+
+    // Set an intentionally tiny replay budget (16 bytes) so every encoded H.264
+    // packet is rejected by ReplayBuffer::push with PacketOverBudget.
+    let budget = call("settings_set", json!({"key":"replay.budget_bytes","value":"16"}));
+    assert_eq!(budget["isError"], false, "tiny replay budget saves: {budget}");
+    let ring = call("studio_status", json!({}))["structuredContent"]["replay"].clone();
+    assert_eq!(ring["budget_bytes"], 16, "ring honors tiny budget: {ring}");
+
+    let scene = call("scene_new", json!({"name":"Replay_isolation","width":64,"height":64}));
+    assert_eq!(scene["isError"], false, "{scene}");
+    let source = call(
+        "source_switch",
+        json!({"kind":"color","id":"color","layer":"Foreground"}),
+    );
+    assert_eq!(source["isError"], false, "{source}");
+    let started = call("capture_start", json!({"name":"replay-isolation-capture"}));
+    assert_eq!(started["isError"], false, "{started}");
+
+    // The live SRT stream must still receive real H.264 packets even though
+    // ReplaySink rejects every packet.
+    let stream = receiver.wait_with_output().unwrap();
+    let receiver_err = receiver_stderr
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    assert!(
+        stream.status.success(),
+        "SRT stream must continue despite replay errors: {}",
+        String::from_utf8_lossy(&receiver_err)
+    );
+    let streamed: Value = serde_json::from_slice(&stream.stdout).unwrap();
+    let packets = streamed["packets"].as_array().expect("streamed packets");
+    assert!(
+        packets.iter().any(|p| p["kind"] == 0),
+        "SRT stream carries H.264 Config despite replay errors: {streamed}"
+    );
+    assert!(
+        packets.iter().any(|p| p["kind"] == 1),
+        "SRT stream carries H.264 KeyFrame despite replay errors: {streamed}"
+    );
+
+    // Live status truthfully reports the isolated replay-only error while capture runs.
+    let live_replay = call("studio_status", json!({}))["structuredContent"]["replay"].clone();
+    assert!(
+        live_replay["dropped_packets"].as_u64().unwrap_or(0) > 0,
+        "live status must report dropped replay packets: {live_replay}"
+    );
+    assert!(
+        live_replay["last_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("budget")),
+        "live status must report replay budget error: {live_replay}"
+    );
+
+    // Stopping capture succeeds and produces a real recording file, with the
+    // isolated replay error surfaced in warnings.
+    let stopped = call("capture_stop", json!({}));
+    assert_eq!(
+        stopped["isError"], false,
+        "capture_stop must succeed despite replay-only errors: {stopped}"
+    );
+    let stop_content = &stopped["structuredContent"];
+    let rec_path = PathBuf::from(
+        stop_content["output"]
+            .as_str()
+            .expect("recording output path"),
+    );
+    assert!(
+        rec_path.is_file() && fs::metadata(&rec_path).unwrap().len() > 0,
+        "recording file must be written despite replay errors: {stop_content}"
+    );
+    assert!(
+        stop_content["frames"].as_u64().unwrap_or(0) > 0,
+        "recording must capture frames despite replay errors: {stop_content}"
+    );
+    let warnings = stop_content["warnings"]
+        .as_array()
+        .expect("replay error reported in warnings");
+    assert!(
+        warnings
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|w| w.contains("replay buffer dropped")),
+        "warnings must report isolated replay error: {stop_content}"
+    );
+
+    fs::remove_dir_all(&root).ok();
+}

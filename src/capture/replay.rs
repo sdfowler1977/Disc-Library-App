@@ -138,34 +138,66 @@ impl InstantClip {
 
     /// Hand the recent window over as a file of its own.
     ///
-    /// The window is cut at the newest picture the ring holds and at the key
-    /// frame that opens it, so the file starts where a player can start
-    /// decoding. A window that holds no picture writes no file, and the
-    /// receipt says so rather than claiming a clip that is not there.
+    /// The window is snapshotted at the newest picture the ring holds and at
+    /// the key frame that opens it, written to a staging file, and published
+    /// to `target` before any packets are removed from the ring. A window that
+    /// holds no picture writes no file, and a write or publication failure
+    /// leaves the ring completely intact so the save can be retried.
     pub fn save(&mut self, target: &Path, title: &str) -> R<FlushedClip> {
-        let clip = self
-            .ring
-            .flush(self.end_ms, self.window_ms)
-            .map_err(|e| e.to_string())?;
-        if clip.packets.is_empty() {
-            return Ok(clip);
-        }
-        let tags = MediaTags {
-            title: title.to_string(),
-            ..MediaTags::default()
-        };
-        let mut writer =
-            Mp4Writer::create(target, self.width, self.height, self.fps, &tags, &[])?;
-        for packet in &clip.packets {
-            match packet.kind {
-                PacketKind::Config => writer.set_video_config(packet.bytes.clone()),
-                PacketKind::KeyFrame | PacketKind::DeltaFrame => writer
-                    .write_video_sample(&packet.bytes, packet.kind == PacketKind::KeyFrame)?,
-                PacketKind::Audio | PacketKind::AudioAux(_) => {}
+        let width = self.width;
+        let height = self.height;
+        let fps = self.fps;
+        let title = title.to_string();
+        self.ring.flush_after(self.end_ms, self.window_ms, |clip| {
+            if clip.packets.is_empty() {
+                return Ok(());
             }
-        }
-        writer.finish()?;
-        Ok(clip)
+            if target.is_dir() {
+                return Err(format!(
+                    "Cannot save replay clip: target {} is a directory",
+                    target.display()
+                ));
+            }
+            let parent = match target.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let stem = target
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "clip.mp4".to_string());
+            let staging = parent.join(format!(".{stem}.{}.{stamp}.tmp", std::process::id()));
+            let tags = MediaTags {
+                title,
+                ..MediaTags::default()
+            };
+            let write_result = (|| -> R<()> {
+                let mut writer = Mp4Writer::create(&staging, width, height, fps, &tags, &[])?;
+                for packet in &clip.packets {
+                    match packet.kind {
+                        PacketKind::Config => writer.set_video_config(packet.bytes.clone()),
+                        PacketKind::KeyFrame | PacketKind::DeltaFrame => writer
+                            .write_video_sample(&packet.bytes, packet.kind == PacketKind::KeyFrame)?,
+                        PacketKind::Audio | PacketKind::AudioAux(_) => {}
+                    }
+                }
+                writer.finish()?;
+                if cfg!(windows) && target.exists() {
+                    let _ = std::fs::remove_file(target);
+                }
+                std::fs::rename(&staging, target)
+                    .map_err(|e| format!("Cannot publish replay clip to {}: {e}", target.display()))?;
+                Ok(())
+            })();
+            if write_result.is_err() {
+                let _ = std::fs::remove_file(&staging);
+            }
+            write_result
+        })
     }
 }
 
@@ -231,6 +263,40 @@ mod tests {
         assert_eq!(receipt.duration_ms, 80);
 
         let tracks = read_tracks(&target).expect("the clip is read back");
+        assert_eq!(tracks.len(), 1);
+        assert!(tracks[0].is_video());
+        assert_eq!(clip.window().packet_count, 0);
+    }
+
+    #[test]
+    fn failed_instant_clip_save_preserves_ring_packets_for_retry() {
+        let dir = scratch("failed-save-retry");
+        let mut clip = InstantClip::new(CaptureMode::Professional, 64, 64, 25, vec![0x01, 0x42, 0xFF]);
+        clip.push_picture(0, &sample(5), true).unwrap();
+        clip.push_picture(40, &sample(1), false).unwrap();
+        clip.push_picture(80, &sample(1), false).unwrap();
+        let before = clip.window();
+        assert_eq!(before.packet_count, 4);
+
+        // Saving into a missing parent directory fails without flushing the ring.
+        let missing = dir.join("does-not-exist").join("clip.mp4");
+        assert!(clip.save(&missing, "Clip").is_err());
+        assert_eq!(clip.window().packet_count, before.packet_count);
+        assert_eq!(clip.window().resident_bytes, before.resident_bytes);
+
+        // Saving onto a directory path also fails without flushing the ring.
+        assert!(clip.save(&dir, "Clip").is_err());
+        assert_eq!(clip.window().packet_count, before.packet_count);
+        assert_eq!(clip.window().resident_bytes, before.resident_bytes);
+
+        // Retrying to a valid target succeeds with every packet intact, then flushes.
+        let target = dir.join("recovered.mp4");
+        let receipt = clip.save(&target, "Clip").expect("retry save succeeds");
+        assert!(target.is_file());
+        assert_eq!(receipt.packet_count, 4);
+        assert_eq!(receipt.video_packet_count, 3);
+        assert_eq!(clip.window().packet_count, 0);
+        let tracks = read_tracks(&target).expect("recovered clip is readable");
         assert_eq!(tracks.len(), 1);
         assert!(tracks[0].is_video());
     }
