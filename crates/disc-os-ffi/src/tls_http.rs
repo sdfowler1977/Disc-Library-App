@@ -2014,7 +2014,7 @@ mod system_tls {
         use super::super::send;
         use super::*;
         use std::{
-            ffi::{c_void, CString},
+            ffi::{c_char, c_void, CString},
             fs,
             net::{TcpListener, TcpStream},
             os::unix::io::AsRawFd,
@@ -2026,9 +2026,15 @@ mod system_tls {
         #[link(name = "ssl")]
         extern "C" {
             fn TLS_server_method() -> *const c_void;
-            fn SSL_CTX_use_certificate_chain_file(context: *mut c_void, file: *const i8) -> i32;
-            fn SSL_CTX_use_PrivateKey_file(context: *mut c_void, file: *const i8, kind: i32)
-                -> i32;
+            fn SSL_CTX_use_certificate_chain_file(
+                context: *mut c_void,
+                file: *const c_char,
+            ) -> i32;
+            fn SSL_CTX_use_PrivateKey_file(
+                context: *mut c_void,
+                file: *const c_char,
+                kind: i32,
+            ) -> i32;
             fn SSL_accept(ssl: *mut c_void) -> i32;
         }
 

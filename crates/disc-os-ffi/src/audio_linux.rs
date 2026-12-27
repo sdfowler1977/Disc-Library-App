@@ -64,33 +64,47 @@ pub struct LinuxAudioAppInfo {
     pub stream_device: String,
 }
 
-/// Bounded PCM16 interleaved-stereo ring buffer shared between the Linux
+/// Bounded PCM16 interleaved ring buffer shared between the Linux
 /// audio capture worker thread and the real-time video/studio loop.
 #[derive(Debug)]
 pub struct AudioRingBuffer {
     samples: VecDeque<i16>,
     capacity: usize,
+    channels: usize,
     dropped_samples: u64,
 }
 
 impl AudioRingBuffer {
     pub fn new(capacity: usize) -> Self {
-        let cap = capacity.max(4) & !1;
+        Self::new_channels(capacity, 2)
+    }
+
+    pub fn new_channels(capacity: usize, channels: usize) -> Self {
+        let channels = channels.clamp(1, 8);
+        let cap = (capacity.max(channels * 2) / channels) * channels;
         Self {
             samples: VecDeque::with_capacity(cap),
             capacity: cap,
+            channels,
             dropped_samples: 0,
         }
     }
 
+    pub fn channels(&self) -> usize { self.channels }
+
     /// Append stereo-interleaved i16 samples, evicting the oldest stereo pairs
     /// if the ring exceeds its latency cap so live capture never builds lag.
     pub fn push_stereo(&mut self, incoming: &[i16]) {
-        let even_len = incoming.len() & !1;
-        if even_len == 0 {
+        self.push_interleaved(incoming);
+    }
+
+    pub fn push_interleaved(&mut self, incoming: &[i16]) {
+        let ch = self.channels;
+        let aligned_len = incoming.len() / ch * ch;
+        if aligned_len == 0 {
             return;
         }
-        let slice = &incoming[..even_len];
+        let slice = &incoming[..aligned_len];
         if slice.len() >= self.capacity {
             let skip = slice.len() - self.capacity;
             self.dropped_samples = self
@@ -102,7 +116,7 @@ impl AudioRingBuffer {
         }
         let overflow = (self.samples.len() + slice.len()).saturating_sub(self.capacity);
         if overflow > 0 {
-            let drop_count = (overflow + 1) & !1;
+            let drop_count = overflow.div_ceil(ch) * ch;
             let actual = drop_count.min(self.samples.len());
             self.samples.drain(..actual);
             self.dropped_samples = self.dropped_samples.saturating_add(actual as u64);
@@ -115,22 +129,22 @@ impl AudioRingBuffer {
         if incoming.is_empty() {
             return;
         }
-        let mut stereo = Vec::with_capacity(incoming.len() * 2);
+        if self.channels == 1 { self.push_interleaved(incoming); return; }
+        let mut stereo = Vec::with_capacity(incoming.len() * self.channels);
         for &s in incoming {
-            stereo.push(s);
-            stereo.push(s);
+            for _ in 0..self.channels { stereo.push(s); }
         }
-        self.push_stereo(&stereo);
+        self.push_interleaved(&stereo);
     }
 
     /// Drain all currently buffered stereo 48 kHz samples as little-endian PCM16 bytes.
     pub fn drain_le_bytes(&mut self) -> Vec<u8> {
-        let even_len = self.samples.len() & !1;
-        if even_len == 0 {
+        let aligned_len = self.samples.len() / self.channels * self.channels;
+        if aligned_len == 0 {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(even_len * 2);
-        for _ in 0..even_len {
+        let mut out = Vec::with_capacity(aligned_len * 2);
+        for _ in 0..aligned_len {
             if let Some(s) = self.samples.pop_front() {
                 out.extend_from_slice(&s.to_le_bytes());
             }
@@ -486,11 +500,31 @@ pub(crate) mod pa_proto {
         stream_label: &str,
         fragsize: u32,
     ) -> Vec<u8> {
+        build_create_record_stream_packet_channels(tag, source_name, stream_label, fragsize, 2)
+    }
+
+    pub fn build_create_record_stream_packet_channels(
+        tag: u32,
+        source_name: Option<&str>,
+        stream_label: &str,
+        fragsize: u32,
+        channels: u8,
+    ) -> Vec<u8> {
         let mut w = TagWriter::new();
         w.put_u32(PA_COMMAND_CREATE_RECORD_STREAM);
         w.put_u32(tag);
-        w.put_sample_spec(PA_SAMPLE_S16LE, 2, 48_000);
-        w.put_channel_map(&[1, 2]); // PA_CHANNEL_POSITION_FRONT_LEFT, FRONT_RIGHT
+        w.put_sample_spec(PA_SAMPLE_S16LE, channels, 48_000);
+        let positions: &[u8] = match channels {
+            1 => &[0], // mono
+            2 => &[1, 2], // front left, front right
+            3 => &[1, 2, 3],
+            4 => &[1, 2, 4, 5],
+            5 => &[1, 2, 3, 4, 5],
+            6 => &[1, 2, 3, 4, 5, 7],
+            7 => &[1, 2, 3, 4, 5, 7, 8],
+            _ => &[1, 2, 3, 4, 5, 7, 8, 9],
+        };
+        w.put_channel_map(positions);
         w.put_u32(u32::MAX); // source_index = PA_INVALID_INDEX
         w.put_string(source_name);
         w.put_u32(u32::MAX); // maxlength
@@ -508,7 +542,7 @@ pub(crate) mod pa_proto {
         w.put_bool(false); // no_inhibit_auto_suspend
         w.put_bool(false); // fail_on_suspend
         w.put_u8(0); // n_formats = 0 (protocol >= 21)
-        w.put_cvolume(&[PA_VOLUME_NORM, PA_VOLUME_NORM]); // volume (protocol >= 22)
+        w.put_cvolume(&vec![PA_VOLUME_NORM; channels as usize]); // volume (protocol >= 22)
         w.put_bool(false); // muted
         w.put_bool(false); // volume_set
         w.put_bool(false); // muted_set
@@ -701,6 +735,7 @@ mod linux_impl {
     fn connect_pulse_record_stream(
         stream_label: &str,
         device: Option<&str>,
+        channels: u8,
     ) -> Option<(UnixStream, u32)> {
         let sock_path = pulse_native_socket_path()?;
         let mut stream = UnixStream::connect(&sock_path).ok()?;
@@ -716,9 +751,10 @@ mod linux_impl {
         stream.write_all(&name_pkt).ok()?;
         pulse_wait_reply(&mut stream, 2)?;
 
-        // 20 ms fragment: 960 stereo frames * 4 bytes/frame = 3840 bytes.
-        let rec_pkt =
-            pa_proto::build_create_record_stream_packet(3, device, stream_label, 960 * 4);
+        // A 20 ms fragment contains 960 frames at 48 kHz.
+        let rec_pkt = pa_proto::build_create_record_stream_packet_channels(
+            3, device, stream_label, 960 * u32::from(channels) * 2, channels,
+        );
         stream.write_all(&rec_pkt).ok()?;
         let stream_channel = pulse_wait_reply(&mut stream, 3)??;
 
@@ -917,7 +953,7 @@ mod linux_impl {
         Some(file)
     }
 
-    /// Live non-blocking 48 kHz stereo PCM16 Linux audio capture handle
+    /// Live non-blocking 48 kHz PCM16 Linux audio capture handle
     /// (pure-Rust PipeWire/PulseAudio native socket protocol with direct kernel ALSA fallback).
     pub struct LinuxAudioCapture {
         ring: Arc<Mutex<AudioRingBuffer>>,
@@ -925,6 +961,19 @@ mod linux_impl {
         worker: Option<JoinHandle<()>>,
         backend: LinuxAudioBackend,
         device_label: String,
+        channels: u16,
+    }
+
+    fn channel_attempt_order(requested: u8) -> Vec<u8> {
+        let mut out = vec![requested.clamp(1, 8)];
+        for ch in [6, 2, 1] {
+            if ch <= requested && !out.contains(&ch) {
+                out.push(ch);
+            }
+        }
+        if !out.contains(&2) { out.push(2); }
+        if !out.contains(&1) { out.push(1); }
+        out
     }
 
     impl LinuxAudioCapture {
@@ -933,12 +982,17 @@ mod linux_impl {
         /// Tries PipeWire/PulseAudio `@DEFAULT_MONITOR@` over the native Unix
         /// socket first, then direct kernel ALSA loopback (`/dev/snd/pcmC*D*c`).
         pub fn open_loopback() -> Option<Self> {
+            Self::open_loopback_channels(2)
+        }
+
+        pub fn open_loopback_channels(requested_channels: u8) -> Option<Self> {
+            let order = channel_attempt_order(requested_channels);
             if let Some(cap) =
-                Self::open_pulse("Desktop Loopback", &[Some("@DEFAULT_MONITOR@")])
+                Self::open_pulse("Desktop Loopback", &[Some("@DEFAULT_MONITOR@")], &order)
             {
                 return Some(cap);
             }
-            Self::open_alsa(&["hw:Loopback,1,0", "plughw:Loopback,1,0"])
+            Self::open_alsa(&["hw:Loopback,1,0", "plughw:Loopback,1,0"], &order)
         }
 
         /// Open live microphone capture (Track 2) on Linux.
@@ -946,18 +1000,23 @@ mod linux_impl {
         /// Tries PipeWire/PulseAudio `@DEFAULT_SOURCE@` / default source first,
         /// then direct kernel ALSA capture nodes.
         pub fn open_microphone() -> Option<Self> {
-            if let Some(cap) = Self::open_pulse("Microphone", &[Some("@DEFAULT_SOURCE@"), None]) {
+            Self::open_microphone_channels(2)
+        }
+
+        pub fn open_microphone_channels(requested_channels: u8) -> Option<Self> {
+            let order = channel_attempt_order(requested_channels);
+            if let Some(cap) = Self::open_pulse("Microphone", &[Some("@DEFAULT_SOURCE@"), None], &order) {
                 return Some(cap);
             }
-            Self::open_alsa(&["default", "hw:0,0"])
+            Self::open_alsa(&["default", "hw:0,0"], &order)
         }
 
         /// Open a specific named PulseAudio/PipeWire capture device or ALSA node.
         pub fn open_device(label: &str, device: &str) -> Option<Self> {
-            if let Some(cap) = Self::open_pulse(label, &[Some(device)]) {
+            if let Some(cap) = Self::open_pulse(label, &[Some(device)], &[2, 1]) {
                 return Some(cap);
             }
-            Self::open_alsa(&[device])
+            Self::open_alsa(&[device], &[2, 1])
         }
 
         /// Open per-application audio capture on Linux using ONLY per-application
@@ -989,17 +1048,18 @@ mod linux_impl {
                 .iter()
                 .map(|s| Some(s.as_str()))
                 .collect();
-            Self::open_pulse(&label, &candidates).ok_or_else(|| {
+            Self::open_pulse(&label, &candidates, &[2, 1]).ok_or_else(|| {
                 format!(
                     "Per-application audio isolation unavailable for {label}: refusing to substitute desktop monitor mix"
                 )
             })
         }
 
-        fn open_pulse(stream_label: &str, devices: &[Option<&str>]) -> Option<Self> {
+        fn open_pulse(stream_label: &str, devices: &[Option<&str>], channel_order: &[u8]) -> Option<Self> {
             for &dev_opt in devices {
+                for &ch in channel_order {
                 let Some((mut stream, channel)) =
-                    connect_pulse_record_stream(stream_label, dev_opt)
+                    connect_pulse_record_stream(stream_label, dev_opt, ch)
                 else {
                     continue;
                 };
@@ -1008,19 +1068,19 @@ mod linux_impl {
                 } else {
                     LinuxAudioBackend::PulseAudio
                 };
-                let ring = Arc::new(Mutex::new(AudioRingBuffer::new(MAX_RING_SAMPLES)));
+                let ring = Arc::new(Mutex::new(AudioRingBuffer::new_channels(12_000 * usize::from(ch), usize::from(ch))));
                 let stop = Arc::new(AtomicBool::new(false));
                 let ring_c = ring.clone();
                 let stop_c = stop.clone();
                 let worker = thread::spawn(move || {
-                    let mut pcm = Vec::with_capacity(960 * 2);
+                    let mut pcm = Vec::with_capacity(960 * usize::from(ch));
                     while !stop_c.load(Ordering::Relaxed) {
                         match read_pstream_frame(&mut stream) {
                             Ok((pkt_chan, payload)) => {
                                 if pkt_chan == channel && !payload.is_empty() {
                                     decode_s16le_bytes(&payload, &mut pcm);
                                     if let Ok(mut guard) = ring_c.lock() {
-                                        guard.push_stereo(&pcm);
+                                        guard.push_interleaved(&pcm);
                                     }
                                 }
                             }
@@ -1044,12 +1104,14 @@ mod linux_impl {
                     worker: Some(worker),
                     backend,
                     device_label: dev_opt.unwrap_or("default").to_owned(),
+                    channels: u16::from(ch),
                 });
+                }
             }
             None
         }
 
-        fn open_alsa(devices: &[&str]) -> Option<Self> {
+        fn open_alsa(devices: &[&str], channel_order: &[u8]) -> Option<Self> {
             let cards = std::fs::read_to_string("/proc/asound/cards")
                 .map(|t| parse_proc_asound_card_entries(&t))
                 .unwrap_or_default();
@@ -1059,11 +1121,12 @@ mod linux_impl {
                     if !Path::new(&node).exists() {
                         continue;
                     }
-                    for channels in [2u32, 1u32] {
+                    for &ch in channel_order {
+                        let channels = u32::from(ch);
                         let Some(file) = open_alsa_kernel_device(&node, channels) else {
                             continue;
                         };
-                        let ring = Arc::new(Mutex::new(AudioRingBuffer::new(MAX_RING_SAMPLES)));
+                        let ring = Arc::new(Mutex::new(AudioRingBuffer::new_channels(12_000 * usize::from(ch), usize::from(ch))));
                         let stop = Arc::new(AtomicBool::new(false));
                         let ring_c = ring.clone();
                         let stop_c = stop.clone();
@@ -1095,11 +1158,7 @@ mod linux_impl {
                                     let sample_count =
                                         (xfer.result as usize) * (channels as usize);
                                     if let Ok(mut guard) = ring_c.lock() {
-                                        if channels == 2 {
-                                            guard.push_stereo(&buf[..sample_count]);
-                                        } else {
-                                            guard.push_mono(&buf[..sample_count]);
-                                        }
+                                        guard.push_interleaved(&buf[..sample_count]);
                                     }
                                 } else if rc < 0 {
                                     let err = std::io::Error::last_os_error()
@@ -1129,6 +1188,7 @@ mod linux_impl {
                             worker: Some(worker),
                             backend: LinuxAudioBackend::Alsa,
                             device_label: node,
+                            channels: u16::from(ch),
                         });
                     }
                 }
@@ -1146,13 +1206,32 @@ mod linux_impl {
             &self.device_label
         }
 
+        pub fn channels(&self) -> u16 {
+            self.channels
+        }
+
+        pub fn read_multichannel_48k_pcm(&self) -> (u16, Vec<u8>) {
+            let bytes = self.ring.lock().map(|mut guard| guard.drain_le_bytes()).unwrap_or_default();
+            (self.channels, bytes)
+        }
+
         /// Drain all captured 48 kHz stereo PCM16 bytes since the last call
         /// without blocking the video capture thread.
         pub fn read_stereo_48k_pcm(&self) -> Vec<u8> {
-            self.ring
+            let bytes = self.ring
                 .lock()
                 .map(|mut guard| guard.drain_le_bytes())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let ch = usize::from(self.channels.max(1));
+            if ch == 2 || bytes.is_empty() { return bytes; }
+            let mut decoded = Vec::new();
+            decode_s16le_bytes(&bytes, &mut decoded);
+            let mut out = Vec::with_capacity((decoded.len() / ch) * 4);
+            for frame in decoded.chunks_exact(ch) {
+                out.extend_from_slice(&frame[0].to_le_bytes());
+                out.extend_from_slice(&frame[1.min(ch - 1)].to_le_bytes());
+            }
+            out
         }
     }
 

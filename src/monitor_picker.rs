@@ -2860,6 +2860,10 @@ mod tests {
             .insert("title".to_owned(), Value::Text("Capture monitor picker surface".to_owned()));
         let error = validate_source(&canonical(&document)).expect_err("the digest breaks");
         assert!(matches!(error, BindingError::Digest(_)));
+        assert_eq!(read_source(&canonical(&document), false).unwrap().title, "Capture monitor picker surface");
+        document.as_object_mut().unwrap().remove("content_digest");
+        assert!(validate_source(&canonical(&document)).is_err());
+        assert_eq!(read_source(&canonical(&document), false).unwrap().id, WIDGET_ID);
     }
 
     #[test]

@@ -157,6 +157,9 @@ pub mod preview_av_codecs;
 pub mod preview_media_io;
 pub mod preview_stills;
 pub mod preview_viewport;
+pub mod bdmv_reader;
+pub mod disc_optical;
+pub mod dvd_remote;
 pub mod stream_ingest;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;

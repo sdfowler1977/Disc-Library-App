@@ -119,3 +119,12 @@ pub fn linux_eject_optical(dev: &std::path::Path, mount_root: Option<&std::path:
     }
     Err("Please eject manually".into())
 }
+
+/// Eject an optical device through the Linux kernel without an external process.
+#[cfg(target_os = "linux")]
+pub fn eject_optical_device(
+    dev: &std::path::Path,
+    mount_point: Option<&std::path::Path>,
+) -> Result<(), String> {
+    linux_eject_optical(dev, mount_point)
+}

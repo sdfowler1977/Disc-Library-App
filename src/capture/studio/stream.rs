@@ -1296,7 +1296,7 @@ impl RtmpConnection {
         let mut connect_fields: Vec<(&str, Vec<u8>)> = vec![
             ("app", amf0_string(app)),
             ("type", amf0_string("nonprivate")),
-            ("flashVer", amf0_string("FMLE/3.0 (compatible; DiscLibraryStudio)")),
+            ("flashVer", amf0_string("FMLE/3.0")),
             ("tcUrl", amf0_string(&tc_url)),
             ("fpad", amf0_bool(false)),
             ("capabilities", amf0_number(15.0)),
@@ -1342,9 +1342,7 @@ impl RtmpConnection {
     /// Announce stream geometry, frame rate, and codec metadata via AMF0
     /// `@setDataFrame` / `onMetaData` (RTMP message type `0x12`).
     pub fn send_metadata(&mut self, tracks: StreamTracks, meta: RtmpStreamMetadata) -> R<()> {
-        let mut fields: Vec<(&str, Vec<u8>)> = vec![
-            ("encoder", amf0_string("Disc Library Studio")),
-        ];
+        let mut fields: Vec<(&str, Vec<u8>)> = Vec::new();
         if tracks.video {
             fields.push(("width", amf0_number(f64::from(meta.width))));
             fields.push(("height", amf0_number(f64::from(meta.height))));
@@ -2208,6 +2206,9 @@ impl PacketSink for SrtStreamSink {
     }
 
     fn finish(&mut self) -> R<()> {
+        if let Some(ref mut link) = self.link {
+            let _ = link.drain(Duration::from_millis(500));
+        }
         Ok(())
     }
 }
