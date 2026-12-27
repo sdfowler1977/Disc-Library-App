@@ -261,6 +261,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "audio_track_splitter"
+                | "audio_stem_separation"
                 | "disc_mastering"
                 | "whep_studio"
                 | "audio_loudness"
@@ -795,13 +796,15 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
         // File operations accept either their native argument object or a
         // single wrapped input. Their engines validate the operation fields.
         if schema["additionalProperties"] == true {
-            // The audio track splitter carries its own `input` field - the
-            // audio file it reads - so the envelope rule would refuse the
-            // direct form this operation is named by. Every other operation
-            // has no `input` field of its own, so `input` there is always
-            // the envelope and must stand alone.
+            // The audio track splitter and the audio stem separation carry
+            // their own `input` field - the audio file they read - so the
+            // envelope rule would refuse the direct form these operations
+            // are named by. Every other operation has no `input` field of
+            // its own, so `input` there is always the envelope and must
+            // stand alone.
             if key == "input"
                 && k != "audio_track_splitter"
+                && k != "audio_stem_separation"
                 && (args.len() != 1 || !(v.is_string() || v.is_object()))
             {
                 return Err((-32602, "Use either input or direct operation arguments".into()));
@@ -812,7 +815,7 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
             k,
             "vhs_calibration" | "vhs_restore" | "legacy_intake"
         );
-        if k == "audio_track_splitter" && key == "input" {
+        if (k == "audio_track_splitter" || k == "audio_stem_separation") && key == "input" {
             let is_envelope = v.is_object()
                 || v.as_str()
                     .is_some_and(|s| s.trim_start().starts_with('{'));

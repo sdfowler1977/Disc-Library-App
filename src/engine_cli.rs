@@ -1372,6 +1372,75 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "audio_stem_separation" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The audio stem separation action must be text")?,
+            };
+            let analysis_fields: &[&str] = &[
+                "action",
+                "input",
+                "fft_size",
+                "hop_size",
+                "window",
+                "kaiser_beta",
+                "mask_strength",
+                "hpss_time_width",
+                "hpss_freq_width",
+                "voice_band_low_hz",
+                "voice_band_high_hz",
+                "voice_center_weight",
+                "voice_tonality_weight",
+                "residual_share",
+                "workers",
+            ];
+            let output_fields: &[&str] = &[
+                "action",
+                "input",
+                "output_dir",
+                "stems",
+                "output_format",
+                "output_bit_depth",
+                "output_float",
+                "bitrate_kbps",
+                "stem_template",
+                "stem_peak_normalize",
+                "stem_peak_target",
+                "write_tags",
+                "stream_block_samples",
+                "fft_size",
+                "hop_size",
+                "window",
+                "kaiser_beta",
+                "mask_strength",
+                "hpss_time_width",
+                "hpss_freq_width",
+                "voice_band_low_hz",
+                "voice_band_high_hz",
+                "voice_center_weight",
+                "voice_tonality_weight",
+                "residual_share",
+                "workers",
+            ];
+            let allowed: &[&str] = match action {
+                "analyze" | "analyse" => analysis_fields,
+                "separate" | "stems" | "voice_isolate" | "isolate" | "voice" => output_fields,
+                "status" => &["action"],
+                other => {
+                    return Err(format!(
+                        "Unknown audio stem separation action {other}; the operation answers \
+analyze, separate, voice_isolate and status"
+                    ))
+                }
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown audio_stem_separation field {key:?}"));
+                }
+            }
+        }
         "restore_presets" => {
             if let Some(action_value) = fields.get("action") {
                 let action = action_value
@@ -4974,6 +5043,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "memory_budget"
             | "output_projector"
             | "audio_track_splitter"
+            | "audio_stem_separation"
             | "radio_hub"
             | "podcast_hub"
             | "audiobook_hub"
@@ -5422,6 +5492,9 @@ fn operation_defaults_inner(
     if name == "audio_track_splitter" {
         crate::audio_track_splitter::validate_defaults(&values)?;
     }
+    if name == "audio_stem_separation" {
+        crate::audio_stem_separation::validate_defaults(&values)?;
+    }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
     }
@@ -5526,6 +5599,9 @@ pub(crate) fn validate_dotted_operation_setting(
 ) -> R<()> {
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("audio_stem_separation.") {
+        crate::audio_stem_separation::validate_default_field(field, value.to_json())?;
     }
     Ok(())
 }
@@ -5787,6 +5863,8 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             fields.extend(explicit.clone());
         } else if name == "scene_collections" || name == "audio_track_splitter" {
             fields.append(&mut explicit.clone());
+        } else if name == "audio_stem_separation" {
+            fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
         }
@@ -5815,6 +5893,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 | "library_catalog"
                 | "restore_presets"
                 | "audio_track_splitter"
+                | "audio_stem_separation"
         ) {
             let allowed_saved: &[&str] = match name {
                 "network_delivery" => {
@@ -5832,6 +5911,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "audio_stem_separation" => crate::audio_stem_separation::SAVED_DEFAULT_FIELDS,
                 _ => &["directory"],
             };
             for key in saved_map.keys() {
@@ -5841,6 +5921,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             }
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
+            }
+            if name == "audio_stem_separation" {
+                crate::audio_stem_separation::validate_defaults(&saved_map)?;
             }
         } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
             validate_strict_operation_fields(name, &saved_map)
@@ -5877,6 +5960,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "audio_track_splitter" => Some("audio_track_splitter."),
+        "audio_stem_separation" => Some("audio_stem_separation."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         "dvd_remote" => Some("dvd_remote."),
@@ -6403,6 +6487,10 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
         "audio_track_splitter" => {
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
+        }
+        "audio_stem_separation" => {
+            sync_memory_budget_settings()?;
+            crate::audio_stem_separation::operation(&x)
         }
         "radio_hub" => crate::media_hub::radio_operation(&x),
         "podcast_hub" => crate::media_hub::podcast_operation(&x),

@@ -6228,6 +6228,107 @@ impl Desktop {
                         }
                     }
                 });
+            } else if name == "audio_stem_separation" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": ["analyze", "separate", "voice_isolate", "status"]
+                    },
+                    "input": {"type": ["string", "object"], "minLength": 1},
+                    "output_dir": {"type": "string", "minLength": 1},
+                    "stems": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": crate::audio_stem_separation::STEM_CHOICES
+                        }
+                    },
+                    "output_format": {
+                        "type": "string",
+                        "enum": crate::audio_stem_separation::OUTPUT_FORMAT_CHOICES
+                    },
+                    "output_bit_depth": {
+                        "type": "integer",
+                        "minimum": 8,
+                        "maximum": 32
+                    },
+                    "output_float": {"type": "boolean"},
+                    "bitrate_kbps": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 2304
+                    },
+                    "fft_size": {
+                        "type": "integer",
+                        "minimum": 2
+                    },
+                    "hop_size": {
+                        "type": "integer",
+                        "minimum": 1
+                    },
+                    "window": {
+                        "type": "string",
+                        "enum": crate::audio_stem_separation::WINDOW_CHOICES
+                    },
+                    "kaiser_beta": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 100.0
+                    },
+                    "mask_strength": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "maximum": 1000.0
+                    },
+                    "hpss_time_width": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 4095
+                    },
+                    "hpss_freq_width": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 4095
+                    },
+                    "voice_band_low_hz": {
+                        "type": "number",
+                        "minimum": 0.0
+                    },
+                    "voice_band_high_hz": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0
+                    },
+                    "voice_center_weight": {
+                        "type": "number",
+                        "minimum": 0.0
+                    },
+                    "voice_tonality_weight": {
+                        "type": "number",
+                        "minimum": 0.0
+                    },
+                    "residual_share": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0
+                    },
+                    "stem_template": {"type": "string", "minLength": 1},
+                    "stem_peak_normalize": {"type": "boolean"},
+                    "stem_peak_target": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "maximum": 1.0
+                    },
+                    "write_tags": {"type": "boolean"},
+                    "stream_block_samples": {
+                        "type": "integer",
+                        "minimum": 0
+                    },
+                    "workers": {
+                        "type": "integer",
+                        "minimum": 0
+                    }
+                });
             } else if name == "captions" {
                 // The captions tool is strict on the wire: the shipped DZV3
                 // widget injects its typed field properties into this schema
@@ -6648,7 +6749,7 @@ impl App for Desktop {
             return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
         }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if k == "audio_track_splitter" {
+            if k == "audio_track_splitter" || k == "audio_stem_separation" {
                 if let Some(obj) = x.as_object() {
                     if let Some(val) = obj.get("input") {
                         let is_envelope = val.is_object()
@@ -6666,12 +6767,15 @@ impl App for Desktop {
                 }
             }
             let input = match x.get("input") {
-                // The audio track splitter's request carries its own `input`
-                // field - the audio file - so a flat call is the request
-                // itself; only JSON text nested under `input` is the
-                // envelope. Every other operation has no `input` field of
-                // its own, so a string there is always the envelope.
-                Some(V::String(text)) if k == "audio_track_splitter" => {
+                // The audio track splitter and the audio stem separation
+                // requests carry their own `input` field - the audio file -
+                // so a flat call is the request itself; only JSON text nested
+                // under `input` is the envelope. Every other operation has no
+                // `input` field of its own, so a string there is always the
+                // envelope.
+                Some(V::String(text))
+                    if k == "audio_track_splitter" || k == "audio_stem_separation" =>
+                {
                     if text.trim_start().starts_with('{') {
                         text.clone()
                     } else {

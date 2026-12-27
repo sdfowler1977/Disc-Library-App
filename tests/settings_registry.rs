@@ -1,6 +1,7 @@
 //! The mode-aware settings registry: the layers, the bounds, the proposals,
 //! the audit and the saved document.
 
+pub use disc_library::audio_stem_separation;
 pub use disc_library::audio_track_splitter;
 pub use disc_library::media_hub;
 

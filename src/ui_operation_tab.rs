@@ -2194,6 +2194,104 @@ fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_audio_stem_separation_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str().unwrap_or("") {
+        "analyze" => {
+            if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Analyzed: {input}"));
+            }
+            let summary = format!(
+                "{}  ·  {:.1}s  ·  {} Hz / {} ch",
+                response["format"].as_str().unwrap_or("audio"),
+                response["duration_seconds"].as_f64().unwrap_or(0.0),
+                response["sample_rate"].as_u64().unwrap_or(0),
+                response["channels"].as_u64().unwrap_or(0),
+            );
+            push_wrapped(&mut lines, summary);
+            if let Some(cues) = response["cues"].as_object() {
+                let summary = cues
+                    .iter()
+                    .map(|(name, cue)| {
+                        let level = cue["level"].as_f64().unwrap_or(0.0);
+                        let energy = cue["energy"].as_f64().unwrap_or(0.0);
+                        format!("{name}: {level:.3}  ·  {energy:.3}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ·  ");
+                push_wrapped(&mut lines, format!("Cues: {summary}"));
+            }
+        }
+        "separate" => {
+            if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Separated: {input}"));
+            }
+            let summary = format!(
+                "{} stem(s) written as {}",
+                response["stems_written"].as_u64().unwrap_or(0),
+                response["output_format"].as_str().unwrap_or("wav"),
+            );
+            push_wrapped(&mut lines, summary);
+            if let Some(stems) = response["stems"].as_array() {
+                for stem in stems {
+                    let name = stem["stem"].as_str().unwrap_or("");
+                    let path = stem["path"].as_str().unwrap_or("");
+                    let bytes = stem["bytes"].as_u64().unwrap_or(0);
+                    push_wrapped(&mut lines, format!("Stem {name}: {path}  ·  {bytes} bytes"));
+                }
+            }
+        }
+        "voice_isolate" => {
+            if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Voice isolated: {input}"));
+            }
+            if let Some(path) = response["path"].as_str().filter(|s| !s.is_empty()) {
+                let bytes = response["bytes"].as_u64().unwrap_or(0);
+                push_wrapped(&mut lines, format!("Voice stem: {path}  ·  {bytes} bytes"));
+            }
+        }
+        "status" => {
+            if let Some(actions) = response["actions"].as_array() {
+                let summary = actions
+                    .iter()
+                    .filter_map(OperationValue::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                push_wrapped(&mut lines, format!("Actions: {summary}"));
+            }
+            if let Some(stems) = response["stems"].as_array() {
+                let summary = stems
+                    .iter()
+                    .filter_map(OperationValue::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                push_wrapped(&mut lines, format!("Stems: {summary}"));
+            }
+            if let Some(defaults) = response["defaults"].as_object() {
+                let summary = defaults
+                    .iter()
+                    .map(|(key, value)| {
+                        let text = if let Some(text) = value.as_str() {
+                            text.to_owned()
+                        } else if let Some(flag) = value.as_bool() {
+                            flag.to_string()
+                        } else if let Some(number) = value.as_f64() {
+                            format!("{number}")
+                        } else {
+                            value.to_string()
+                        };
+                        format!("{key}: {text}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ·  ");
+                push_wrapped(&mut lines, format!("Defaults: {summary}"));
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 /// A float as a short number: two places, trailing zeros removed.
 fn short_num(value: OperationValue) -> String {
     match value.as_f64() {
@@ -4369,6 +4467,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "audio_stem_separation" {
+            let lines = format_audio_stem_separation_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "vhs_calibration" {
             let lines = format_vhs_calibration_lines(resp);
             if !lines.is_empty() {
@@ -4481,6 +4585,7 @@ fn operation_result_lines(
                 | "photo_slideshow"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "audio_stem_separation"
                 | "radio_hub"
                 | "podcast_hub"
                 | "audiobook_hub"
@@ -4833,6 +4938,85 @@ impl OperationPanel {
                     _ => false,
                 }
             });
+        } else if self.kind == "audio_stem_separation" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "analyze" => matches!(
+                        key,
+                        "input"
+                            | "workers"
+                            | "fft_size"
+                            | "hop_size"
+                            | "window"
+                            | "kaiser_beta"
+                            | "mask_strength"
+                            | "hpss_time_width"
+                            | "hpss_freq_width"
+                            | "voice_band_low_hz"
+                            | "voice_band_high_hz"
+                            | "voice_center_weight"
+                            | "voice_tonality_weight"
+                            | "residual_share"
+                    ),
+                    "separate" => matches!(
+                        key,
+                        "input"
+                            | "output_dir"
+                            | "stems"
+                            | "output_format"
+                            | "output_bit_depth"
+                            | "output_float"
+                            | "bitrate_kbps"
+                            | "stem_template"
+                            | "stem_peak_normalize"
+                            | "stem_peak_target"
+                            | "write_tags"
+                            | "stream_block_samples"
+                            | "workers"
+                            | "fft_size"
+                            | "hop_size"
+                            | "window"
+                            | "kaiser_beta"
+                            | "mask_strength"
+                            | "hpss_time_width"
+                            | "hpss_freq_width"
+                            | "voice_band_low_hz"
+                            | "voice_band_high_hz"
+                            | "voice_center_weight"
+                            | "voice_tonality_weight"
+                            | "residual_share"
+                    ),
+                    "voice_isolate" => matches!(
+                        key,
+                        "input"
+                            | "output_dir"
+                            | "output_format"
+                            | "output_bit_depth"
+                            | "output_float"
+                            | "bitrate_kbps"
+                            | "stem_template"
+                            | "stem_peak_normalize"
+                            | "stem_peak_target"
+                            | "write_tags"
+                            | "stream_block_samples"
+                            | "workers"
+                            | "fft_size"
+                            | "hop_size"
+                            | "window"
+                            | "kaiser_beta"
+                            | "mask_strength"
+                            | "hpss_time_width"
+                            | "hpss_freq_width"
+                            | "voice_band_low_hz"
+                            | "voice_band_high_hz"
+                            | "voice_center_weight"
+                            | "voice_tonality_weight"
+                            | "residual_share"
+                    ),
+                    _ => false,
+                }
+            });
         } else if self.kind == "captions" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -5071,6 +5255,7 @@ impl OperationPanel {
                 | "library_catalog"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "audio_stem_separation"
                 | "radio_hub"
                 | "podcast_hub"
                 | "audiobook_hub"
@@ -5113,6 +5298,14 @@ impl OperationPanel {
             }
             let raw = self.field(key);
             if raw.is_empty() {
+                continue;
+            }
+            if self.kind == "audio_stem_separation" && key == "stems" {
+                let stems: Vec<OperationValue> = raw
+                    .split(',')
+                    .map(|name| OperationValue::String(name.trim().to_owned()))
+                    .collect();
+                values.insert(key.to_owned(), OperationValue::Array(stems));
                 continue;
             }
             let value = match kind {
@@ -5267,6 +5460,86 @@ impl OperationPanel {
                             | "year"
                             | "genre"
                             | "comment"
+                    ),
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            if self.kind == "audio_stem_separation" {
+                let keep = match self.action {
+                    "analyze" => matches!(
+                        key,
+                        "input"
+                            | "workers"
+                            | "fft_size"
+                            | "hop_size"
+                            | "window"
+                            | "kaiser_beta"
+                            | "mask_strength"
+                            | "hpss_time_width"
+                            | "hpss_freq_width"
+                            | "voice_band_low_hz"
+                            | "voice_band_high_hz"
+                            | "voice_center_weight"
+                            | "voice_tonality_weight"
+                            | "residual_share"
+                    ),
+                    "separate" => matches!(
+                        key,
+                        "input"
+                            | "output_dir"
+                            | "stems"
+                            | "output_format"
+                            | "output_bit_depth"
+                            | "output_float"
+                            | "bitrate_kbps"
+                            | "stem_template"
+                            | "stem_peak_normalize"
+                            | "stem_peak_target"
+                            | "write_tags"
+                            | "stream_block_samples"
+                            | "workers"
+                            | "fft_size"
+                            | "hop_size"
+                            | "window"
+                            | "kaiser_beta"
+                            | "mask_strength"
+                            | "hpss_time_width"
+                            | "hpss_freq_width"
+                            | "voice_band_low_hz"
+                            | "voice_band_high_hz"
+                            | "voice_center_weight"
+                            | "voice_tonality_weight"
+                            | "residual_share"
+                    ),
+                    "voice_isolate" => matches!(
+                        key,
+                        "input"
+                            | "output_dir"
+                            | "output_format"
+                            | "output_bit_depth"
+                            | "output_float"
+                            | "bitrate_kbps"
+                            | "stem_template"
+                            | "stem_peak_normalize"
+                            | "stem_peak_target"
+                            | "write_tags"
+                            | "stream_block_samples"
+                            | "workers"
+                            | "fft_size"
+                            | "hop_size"
+                            | "window"
+                            | "kaiser_beta"
+                            | "mask_strength"
+                            | "hpss_time_width"
+                            | "hpss_freq_width"
+                            | "voice_band_low_hz"
+                            | "voice_band_high_hz"
+                            | "voice_center_weight"
+                            | "voice_tonality_weight"
+                            | "residual_share"
                     ),
                     _ => false,
                 };
@@ -5884,6 +6157,7 @@ impl App {
                 || value == "library_catalog"
                 || value == "output_projector"
                 || value == "audio_track_splitter"
+                || value == "audio_stem_separation"
                 || value == "radio_hub"
                 || value == "podcast_hub"
                 || value == "audiobook_hub"
@@ -6001,6 +6275,34 @@ impl App {
                     let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some();
                     let dotted_key = format!("audio_track_splitter.{key}");
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(flag) = dotted_val.as_bool() {
+                                effective = flag;
+                                configured_any = true;
+                            }
+                        }
+                    }
+                    if configured_any {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(key.into(), effective);
+                }
+            }
+            if value == "audio_stem_separation" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, fallback) in [
+                    ("output_float", false),
+                    ("stem_peak_normalize", false),
+                    ("write_tags", true),
+                ] {
+                    let mut effective = configured[key].as_bool().unwrap_or(fallback);
+                    let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some();
+                    let dotted_key = format!("audio_stem_separation.{key}");
                     if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
                         if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
                             if let Some(flag) = dotted_val.as_bool() {

@@ -3094,6 +3094,14 @@ impl SettingsRegistry {
                 },
             )?;
         }
+        if let Some(field) = descriptor.key.strip_prefix("audio_stem_separation.") {
+            crate::audio_stem_separation::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -3410,6 +3418,16 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("audio_stem_separation.") {
+                if let Err(reason) =
+                    crate::audio_stem_separation::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -3455,6 +3473,17 @@ impl SettingsRegistry {
                         }
                         if let Some(field) = d.key.strip_prefix("audio_track_splitter.") {
                             if let Err(reason) = crate::audio_track_splitter::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("audio_stem_separation.") {
+                            if let Err(reason) = crate::audio_stem_separation::validate_default_field(
                                 field,
                                 value.to_json(),
                             ) {
@@ -4202,6 +4231,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
     ),
     (
+        "audio_stem_separation",
+        "Audio stem separation and voice isolation (analyze, separate, voice_isolate, status; input, output_dir, stems, output_format, fft_size, hop_size, window, kaiser_beta, mask_strength, hpss_time_width, hpss_freq_width, voice_band_low_hz, voice_band_high_hz, voice_center_weight, voice_tonality_weight, residual_share, stem_template, write_tags, workers)",
+        r#"{"fft_size":4096,"hop_size":1024,"window":"hann","kaiser_beta":8.0,"mask_strength":1.0,"hpss_time_width":31,"hpss_freq_width":13,"voice_band_low_hz":120.0,"voice_band_high_hz":8000.0,"voice_center_weight":1.0,"voice_tonality_weight":1.0,"residual_share":1.0,"output_format":"wav","output_bit_depth":24,"output_float":false,"bitrate_kbps":0,"stem_template":"{source} - {stem}","stem_peak_normalize":false,"stem_peak_target":1.0,"write_tags":true,"stream_block_samples":0,"workers":0}"#,
+    ),
+    (
         "radio_hub",
         "Internet radio catalog, ICY/Shoutcast/Icecast live stream recording, automatic song splitting, ad filtering, wishlist auto-capture, parallel multi-station recording, and scheduled recordings",
         r#"{"output_format":"source","split_songs":true,"skip_ads":true}"#,
@@ -4668,6 +4702,227 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Bool(true),
         Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    // In-house audio stem separation and voice isolation defaults.
+    entries.push(descriptor(
+        "audio_stem_separation.fft_size",
+        "Separation transform size",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(4096),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.hop_size",
+        "Separation transform hop",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(1024),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.window",
+        "Separation transform window",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("hann".into()),
+        Rule::Choice(crate::audio_stem_separation::WINDOW_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.kaiser_beta",
+        "Kaiser window shape",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(8.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.mask_strength",
+        "Mask softness",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(1.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.hpss_time_width",
+        "Harmonic-percussive time median width",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(31),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.hpss_freq_width",
+        "Harmonic-percussive frequency median width",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(13),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.voice_band_low_hz",
+        "Voice band low edge",
+        ValueType::Float,
+        Unit::Hertz,
+        SettingValue::Float(120.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.voice_band_high_hz",
+        "Voice band high edge",
+        ValueType::Float,
+        Unit::Hertz,
+        SettingValue::Float(8000.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.voice_center_weight",
+        "Stereo centre weight in the voice evidence",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(1.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.voice_tonality_weight",
+        "Bin tonality weight in the voice evidence",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(1.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.residual_share",
+        "Share the noise-like remainder keeps",
+        ValueType::Float,
+        Unit::Fraction,
+        SettingValue::Float(1.0),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.output_format",
+        "Stem output container",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("wav".into()),
+        Rule::Choice(crate::audio_stem_separation::OUTPUT_FORMAT_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.output_bit_depth",
+        "Stem PCM width",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(24),
+        Rule::BoundedInt { min: 8, max: 32 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.output_float",
+        "Stems are written as float PCM",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.bitrate_kbps",
+        "Compressed stem bitrate; zero leaves the encoder's own",
+        ValueType::Int,
+        Unit::KilobitsPerSecond,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.stem_template",
+        "Stem file name template",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("{source} - {stem}".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.stem_peak_normalize",
+        "Stems are scaled to a peak level",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.stem_peak_target",
+        "Peak level a normalized stem is scaled to",
+        ValueType::Float,
+        Unit::Level,
+        SettingValue::Float(1.0),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.write_tags",
+        "Stems carry the playback tags of their input",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.stream_block_samples",
+        "Live filter block size; zero derives one from the transform",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_stem_separation.workers",
+        "Worker count a run uses; zero takes the resource mode's",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegative,
         BOTH_MODES,
         1,
     ));
