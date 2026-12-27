@@ -104,6 +104,7 @@ mod vhs_calibration;
 mod grain_dither;
 mod footage;
 mod legacy_footage;
+mod alpha_channel;
 mod captions_operation;
 mod edit;
 mod sound;
@@ -139,6 +140,10 @@ fn main() {
     overrides::apply_env_aliases();
     let mut a: Vec<_> = std::env::args().collect();
     a = match engine_cli::configure_and_strip_memory_budget_cli(&a) {
+        Ok(clean) => clean,
+        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+    };
+    a = match engine_cli::configure_and_strip_hardware_decode_cli(&a) {
         Ok(clean) => clean,
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     };
