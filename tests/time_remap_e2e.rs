@@ -4011,3 +4011,258 @@ fn fallible_allocation_and_sync_shift_budget_accounting_protect_phase_wsola_and_
         assert!(!huge_speed_out.exists());
     }
 }
+
+#[test]
+fn resample_mono_runs_multicore_and_reports_actual_workers() {
+    let work = Work::new("resample-mono-multicore");
+    let sr = 48_000usize;
+    let total_frames = sr / 2;
+    let mono_samples: Vec<f32> = (0..total_frames)
+        .map(|i| {
+            let t = i as f64 / sr as f64;
+            ((t * 440.0 * std::f64::consts::TAU).sin() * 0.35
+                + (t * 880.0 * std::f64::consts::TAU).cos() * 0.2) as f32
+        })
+        .collect();
+    let mono_src = work.file("mono-source.wav");
+    audio_mastering::write_wave(
+        &mono_src,
+        &Soundtrack::new(sr as u32, 1, mono_samples),
+        audio_mastering::WaveFormat::Float32,
+    )
+    .unwrap();
+
+    // 1. Mono AudioStretchMode::Resample parallelizes across independent output
+    //    samples and reports actual worker usage & engine truthfully.
+    let resample_out = work.file("mono-resample.wav");
+    let resample_receipt = work.cli(
+        "time_remap",
+        json!({
+            "source": mono_src,
+            "output": resample_out,
+            "audio_mode": "resample",
+            "segments": [
+                {"kind": "play", "start": 0.0, "end": 0.25, "from_speed": 0.8, "to_speed": 1.6, "shape": "linear"},
+                {"kind": "play", "start": 0.25, "end": 0.5, "speed": 1.25, "direction": "reverse"}
+            ]
+        }),
+    );
+    let resample_exec = &resample_receipt["detail"]["execution"];
+    let resample_workers = resample_exec["workers"].as_u64().unwrap();
+    let resample_sched = resample_exec["topology"]["cpu"]["scheduled_workers"]
+        .as_u64()
+        .unwrap();
+    let resample_dev = &resample_exec["executed_devices"][0];
+    let resample_dispatches = resample_dev["dispatches"].as_u64().unwrap();
+    assert_eq!(resample_workers, resample_sched);
+    assert!(resample_dispatches >= resample_workers);
+    let host_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if host_cores >= 2 {
+        assert!(
+            resample_workers >= 2,
+            "mono resample on {host_cores}-core host must parallelize across output samples (got workers={resample_workers}): {resample_exec}"
+        );
+        assert_eq!(resample_dev["engine"], "owned-multicore-cpu-dsp");
+    } else {
+        assert_eq!(resample_workers, 1);
+        assert_eq!(resample_dev["engine"], "owned-cpu-dsp");
+    }
+    let rendered_mono = audio_mastering::read_wave(&resample_out).unwrap();
+    assert_eq!(rendered_mono.channels, 1);
+    assert!(rendered_mono.frames() > sr / 4);
+    assert!(rendered_mono.samples.iter().any(|s| s.abs() > 0.05));
+
+    // 2. Mono Phase stretching only has 1 channel (single worker) and must
+    //    truthfully report 1 worker and single-core DSP engine rather than
+    //    claiming multicore execution.
+    let phase_out = work.file("mono-phase.wav");
+    let phase_receipt = work.cli(
+        "time_remap",
+        json!({
+            "source": mono_src,
+            "output": phase_out,
+            "speed": 1.25,
+            "audio_mode": "phase"
+        }),
+    );
+    let phase_exec = &phase_receipt["detail"]["execution"];
+    assert_eq!(phase_exec["workers"], 1);
+    assert_eq!(phase_exec["topology"]["cpu"]["scheduled_workers"], 1);
+    assert_eq!(phase_exec["executed_devices"][0]["dispatches"], 1);
+    assert_eq!(phase_exec["executed_devices"][0]["engine"], "owned-cpu-dsp");
+}
+
+#[test]
+fn audio_resync_horizon_exceeds_half_common_length_explicit_and_zero() {
+    let work = Work::new("resync-beyond-half");
+    let sr = 8_000usize;
+    let total_frames = 10 * sr; // 10 s common length -> old silent cap was 5.0 s (common / 2).
+
+    let make_burst = |len: usize| -> Vec<f32> {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        (0..len)
+            .map(|i| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let bits = (state >> 40) as i32 - (1 << 23);
+                let noise = f64::from(bits) / f64::from(1 << 23);
+                let env = (i as f64 / len as f64 * std::f64::consts::PI).sin();
+                (noise * env * 0.45) as f32
+            })
+            .collect()
+    };
+    let burst = make_burst(sr * 6 / 10);
+
+    // Reference: 10 s with burst at 1.0..1.6 s.
+    let mut ref_samples = vec![0.0f32; total_frames];
+    ref_samples[sr..sr + burst.len()].copy_from_slice(&burst);
+    let ref_path = work.file("ref-10s.wav");
+    audio_mastering::write_wave(
+        &ref_path,
+        &Soundtrack::new(sr as u32, 1, ref_samples),
+        audio_mastering::WaveFormat::Float32,
+    )
+    .unwrap();
+
+    // Subcase A: Equal-length 10 s target with burst at 8.0..8.6 s
+    // (lag = -7,000 ms, which is 70% of common = 10 s, strictly beyond old 5.0 s cap).
+    let mut late_samples = vec![0.0f32; total_frames];
+    late_samples[8 * sr..8 * sr + burst.len()].copy_from_slice(&burst);
+    let late_path = work.file("target-10s-late-7s.wav");
+    audio_mastering::write_wave(
+        &late_path,
+        &Soundtrack::new(sr as u32, 1, late_samples),
+        audio_mastering::WaveFormat::Float32,
+    )
+    .unwrap();
+
+    // A1: Explicit 8,000 ms horizon discovers the -7,000 ms lag (> common / 2 = 5,000 ms).
+    let aligned_explicit = work.file("aligned-explicit-8s.wav");
+    work.cli(
+        "time_remap",
+        json!({
+            "source": late_path,
+            "output": aligned_explicit,
+            "speed": 1.0,
+            "audio_mode": "resample",
+            "audio_resync": "auto",
+            "audio_resync_horizon_ms": 8000,
+            "sync_reference": ref_path
+        }),
+    );
+    let explicit_frames = audio_mastering::read_wave(&aligned_explicit).unwrap().frames();
+    assert!(
+        explicit_frames.abs_diff(3 * sr) <= sr / 20,
+        "8 s horizon must recover 7 s lag on 10 s clip (expected ~{}, got {explicit_frames})",
+        3 * sr
+    );
+
+    // A2: Zero horizon (full nonzero-overlap range) also discovers the -7,000 ms lag.
+    let aligned_zero = work.file("aligned-zero-horizon.wav");
+    work.cli(
+        "time_remap",
+        json!({
+            "source": late_path,
+            "output": aligned_zero,
+            "speed": 1.0,
+            "audio_mode": "resample",
+            "audio_resync": "auto",
+            "audio_resync_horizon_ms": 0,
+            "sync_reference": ref_path
+        }),
+    );
+    let zero_frames = audio_mastering::read_wave(&aligned_zero).unwrap().frames();
+    assert!(
+        zero_frames.abs_diff(3 * sr) <= sr / 20,
+        "zero horizon must search full overlap and recover 7 s lag (expected ~{}, got {zero_frames})",
+        3 * sr
+    );
+
+    // A3: Configured smaller horizon (4,000 ms < 7,000 ms) is honored and must NOT
+    //     search out to 7,000 ms.
+    let bounded_4s = work.file("bounded-4s-horizon.wav");
+    work.cli(
+        "time_remap",
+        json!({
+            "source": late_path,
+            "output": bounded_4s,
+            "speed": 1.0,
+            "audio_mode": "resample",
+            "audio_resync": "auto",
+            "audio_resync_horizon_ms": 4000,
+            "sync_reference": ref_path
+        }),
+    );
+    let bounded_frames = audio_mastering::read_wave(&bounded_4s).unwrap().frames();
+    assert!(
+        bounded_frames >= 6 * sr,
+        "4 s horizon must not trim a 7 s offset beyond configured horizon (got {bounded_frames} frames)"
+    );
+
+    // Subcase B: Delay the 10 s reference by +11,000 ms (21 s target, burst at 12.0 s —
+    // beyond the entire 10 s common length!). Both explicit 12,000 ms and zero horizon
+    // (including via MCP) must recover and remove the 11 s delay cleanly.
+    let delayed_11s = work.file("delayed-11s.wav");
+    work.cli(
+        "time_remap",
+        json!({
+            "source": ref_path,
+            "output": delayed_11s,
+            "speed": 1.0,
+            "audio_mode": "resample",
+            "audio_sync_offset_ms": 11000
+        }),
+    );
+    assert_eq!(
+        audio_mastering::read_wave(&delayed_11s).unwrap().frames(),
+        total_frames + 11 * sr
+    );
+
+    let aligned_11s_explicit = work.file("aligned-11s-explicit.wav");
+    work.cli(
+        "time_remap",
+        json!({
+            "source": delayed_11s,
+            "output": aligned_11s_explicit,
+            "speed": 1.0,
+            "audio_mode": "resample",
+            "audio_resync": "auto",
+            "audio_resync_horizon_ms": 12000,
+            "sync_reference": ref_path
+        }),
+    );
+    let aligned_11s_frames = audio_mastering::read_wave(&aligned_11s_explicit).unwrap().frames();
+    assert!(
+        aligned_11s_frames.abs_diff(total_frames) <= sr / 20,
+        "12 s horizon must recover 11 s delay beyond common length (expected ~{total_frames}, got {aligned_11s_frames})"
+    );
+
+    work.settings_json(&["--settings-set", "time_remap.audio_resync_horizon_ms=0"]);
+    let server = Server::start(&work);
+    let aligned_11s_mcp = work.file("aligned-11s-mcp.wav");
+    let mcp_reply = server.rpc(
+        "mcp",
+        "tools/call",
+        json!({
+            "name": "time_remap",
+            "arguments": {
+                "source": delayed_11s,
+                "output": aligned_11s_mcp,
+                "speed": 1.0,
+                "audio_mode": "resample",
+                "audio_resync": "auto",
+                "sync_reference": ref_path
+            }
+        }),
+    );
+    assert!(
+        mcp_reply["result"]["isError"] != json!(true),
+        "MCP time_remap zero-horizon resync failed: {mcp_reply}"
+    );
+    let aligned_11s_mcp_frames = audio_mastering::read_wave(&aligned_11s_mcp).unwrap().frames();
+    assert!(
+        aligned_11s_mcp_frames.abs_diff(total_frames) <= sr / 20,
+        "MCP saved zero horizon must recover 11 s delay (expected ~{total_frames}, got {aligned_11s_mcp_frames})"
+    );
+}

@@ -804,7 +804,12 @@ pub fn try_gcc_phat_lag(
 
     fft_inplace(&mut prod_re, &mut prod_im, true);
 
-    let limit = max_lag.min(fft_len / 2 - 1);
+    // Restrict the search to nonzero-overlap linear cross-correlation lags
+    // bounded by `max_lag`. Because `fft_len >= target.len() + reference.len()`,
+    // positive lags `0..=pos_limit` and negative lags `-neg_limit..=-1` map to
+    // strictly disjoint bins without circular aliasing.
+    let neg_limit = max_lag.min(target.len().saturating_sub(1));
+    let pos_limit = max_lag.min(reference.len().saturating_sub(1));
     let sample_at_lag = |lag: isize| -> f64 {
         let idx = if lag >= 0 {
             lag as usize
@@ -818,7 +823,7 @@ pub fn try_gcc_phat_lag(
     let mut best_val = f64::NEG_INFINITY;
     let mut sum_sq = 0.0f64;
     let mut count = 0usize;
-    for lag in -(limit as isize)..=(limit as isize) {
+    for lag in -(neg_limit as isize)..=(pos_limit as isize) {
         let v = sample_at_lag(lag);
         if v > best_val {
             best_val = v;
@@ -831,7 +836,7 @@ pub fn try_gcc_phat_lag(
     let confidence = best_val / rms;
 
     // 3-point parabolic sub-sample refinement around the peak.
-    let refined = if best_lag.unsigned_abs() < limit {
+    let refined = if best_lag > -(neg_limit as isize) && best_lag < (pos_limit as isize) {
         let y_l = sample_at_lag(best_lag - 1);
         let y_c = best_val;
         let y_r = sample_at_lag(best_lag + 1);
@@ -1345,6 +1350,54 @@ mod tests {
         let noise: Vec<f64> = (0..n).map(|_| next_f()).collect();
         let (_, conf_noise) = gcc_phat_lag(&base, &noise, 2_000);
         assert!(conf_noise < 5.0, "noise should not match strongly: {conf_noise}");
+    }
+
+    #[test]
+    fn gcc_phat_searches_full_nonzero_overlap_beyond_half_length() {
+        let mut state = 0x55AA_1357_2468_9BCEu64;
+        let mut next_f = || -> f64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let bits = (state >> 40) as i32 - (1 << 23);
+            f64::from(bits) / f64::from(1 << 23)
+        };
+        let burst: Vec<f64> = (0..400)
+            .map(|i| {
+                let env = (i as f64 / 400.0 * PI).sin();
+                next_f() * env
+            })
+            .collect();
+
+        // Equal-length signals (4,000 samples) with lag = -2,800 (70% of length > half).
+        let n = 4_000usize;
+        let mut reference = vec![0.0f64; n];
+        let mut target = vec![0.0f64; n];
+        reference[200..600].copy_from_slice(&burst);
+        target[3_000..3_400].copy_from_slice(&burst);
+
+        let (lag_neg, conf_neg) = try_gcc_phat_lag(&target, &reference, n - 1).unwrap();
+        assert!(conf_neg > 10.0, "expected strong confidence, got {conf_neg}");
+        assert!(
+            (lag_neg + 2_800.0).abs() < 0.5,
+            "expected -2800 samples beyond half-length, got {lag_neg}"
+        );
+
+        let (lag_pos, conf_pos) = try_gcc_phat_lag(&reference, &target, n - 1).unwrap();
+        assert!(conf_pos > 10.0, "expected strong confidence, got {conf_pos}");
+        assert!(
+            (lag_pos - 2_800.0).abs() < 0.5,
+            "expected +2800 samples beyond half-length, got {lag_pos}"
+        );
+
+        // Asymmetric lengths: target (10,000) delayed by 6,000 samples relative to reference (4,000),
+        // which exceeds reference.len() itself while still having full burst overlap.
+        let mut long_target = vec![0.0f64; 10_000];
+        long_target[6_200..6_600].copy_from_slice(&burst);
+        let (lag_asym, conf_asym) = try_gcc_phat_lag(&long_target, &reference, 9_999).unwrap();
+        assert!(conf_asym > 10.0, "expected strong confidence, got {conf_asym}");
+        assert!(
+            (lag_asym + 6_000.0).abs() < 0.5,
+            "expected -6000 samples across asymmetric lengths, got {lag_asym}"
+        );
     }
 
     #[test]

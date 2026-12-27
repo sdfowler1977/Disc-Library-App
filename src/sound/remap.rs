@@ -22,7 +22,7 @@ use crate::media_pipeline::{
     aac::{AacEncoder, AacPcmStream},
     ac3,
     audio_sync::try_gcc_phat_lag,
-    compute::{parallel_map, ComputeTopology},
+    compute::{active_pool_threads, parallel_for_measured, parallel_map, ComputeTopology, SyncPtr},
     h264::{
         estimate_yuv420p_frame_complexity, H264EncoderConfig, RateControlMode, RealH264Encoder,
     },
@@ -2332,13 +2332,15 @@ impl SpooledAudioTrack {
     }
 
     /// Stream-resample `track` along `layout` directly into a disk spool in
-    /// bounded 4096-frame (~32 KiB) chunks so full retimed output PCM is never
-    /// materialized in RAM when disk spooling is active.
+    /// bounded chunks so full retimed output PCM is never materialized in RAM
+    /// when disk spooling is active, while parallelizing independent output
+    /// samples across available CPU workers.
     fn create_streaming_resample(
         track: &Soundtrack,
         layout: &RampLayout,
         offset_ms: i64,
-    ) -> Result<(Self, u64), String> {
+        max_workers: usize,
+    ) -> Result<(Self, u64, AudioRetimeStats), String> {
         let rate = f64::from(track.sample_rate.max(1));
         let ch = track.channels.max(1);
         let in_frames = track.frames();
@@ -2366,12 +2368,26 @@ impl SpooledAudioTrack {
         } else {
             0
         };
-        let mut raw_buf = Vec::with_capacity(4096 * ch * 4);
+        let chunk_frames = 2048usize;
+        let mut samples_buf = vec![0.0f32; chunk_frames * ch];
+        let mut raw_buf = Vec::with_capacity(chunk_frames * ch * 4);
+        let mut stats = AudioRetimeStats::default();
         let mut f_idx = start_frame;
         while f_idx < out_frames {
-            let end = (f_idx + 4096).min(out_frames);
+            let end = (f_idx + chunk_frames).min(out_frames);
+            let slice_samples = (end - f_idx) * ch;
+            let chunk_stats = resample_range_parallel(
+                track,
+                layout,
+                f_idx..end,
+                &mut samples_buf[..slice_samples],
+                max_workers,
+            )?;
+            stats.merge(chunk_stats);
             raw_buf.clear();
-            resample_range(track, layout, f_idx..end, |s| raw_buf.extend_from_slice(&s.to_le_bytes()))?;
+            for &s in &samples_buf[..slice_samples] {
+                raw_buf.extend_from_slice(&s.to_le_bytes());
+            }
             writer
                 .write_all(&raw_buf)
                 .map_err(|e| format!("Cannot write resampled audio spool: {e}"))?;
@@ -2383,7 +2399,7 @@ impl SpooledAudioTrack {
             .map_err(|e| format!("Cannot flush audio spool: {e}"))?;
         let out_bytes = (written_frames * ch * size_of::<f32>()) as u64;
         spool.meta.frames = written_frames;
-        Ok((spool, out_bytes))
+        Ok((spool, out_bytes, stats))
     }
 
     fn open_chunk_reader(&self, chunk_frames: usize) -> Result<SpooledAudioReader, String> {
@@ -2539,17 +2555,31 @@ fn snap_sample(value: f64) -> f64 {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct AudioRetimeStats {
+    workers_used: usize,
+    dispatches: usize,
+}
+
+impl AudioRetimeStats {
+    fn merge(&mut self, other: Self) {
+        self.workers_used = self.workers_used.max(other.workers_used);
+        self.dispatches = self.dispatches.saturating_add(other.dispatches);
+    }
+}
+
 /// Both residency paths sample exactly the same edit. A hold plays silence,
 /// and a reversed interval starts with the sample immediately before its end.
-fn resample_range(
+fn resample_range_into(
     input: &Soundtrack,
     layout: &RampLayout,
     range: std::ops::Range<usize>,
-    mut emit: impl FnMut(f32),
+    dst: &mut [f32],
 ) -> Result<(), String> {
     let rate = f64::from(input.sample_rate);
     let last = input.frames().checked_sub(1).ok_or("Empty soundtrack")?;
     let channels = input.channels;
+    let mut out_pos = 0usize;
     for index in range {
         let moment = timeline::moment(layout, index as f64 / rate)?;
         let boundary = snap_sample(moment.source_time * rate);
@@ -2560,7 +2590,8 @@ fn resample_range(
         };
         if moment.held || position < 0.0 || position >= input.frames() as f64 {
             for _ in 0..channels {
-                emit(0.0);
+                dst[out_pos] = 0.0;
+                out_pos += 1;
             }
             continue;
         }
@@ -2570,10 +2601,69 @@ fn resample_range(
         for channel in 0..channels {
             let a = f64::from(input.samples[start * channels + channel]);
             let b = f64::from(input.samples[end * channels + channel]);
-            emit((a + (b - a) * fraction) as f32);
+            dst[out_pos] = (a + (b - a) * fraction) as f32;
+            out_pos += 1;
         }
     }
     Ok(())
+}
+
+/// Parallelize independent output frames (including mono soundtracks) across
+/// the bounded multicore CPU pool, writing directly into disjoint slices of
+/// `dst` with zero additional scratch allocation and deterministic ordering.
+fn resample_range_parallel(
+    input: &Soundtrack,
+    layout: &RampLayout,
+    range: std::ops::Range<usize>,
+    dst: &mut [f32],
+    max_workers: usize,
+) -> Result<AudioRetimeStats, String> {
+    let total_frames = range.len();
+    let channels = input.channels;
+    if total_frames == 0 {
+        return Ok(AudioRetimeStats::default());
+    }
+    if dst.len() != total_frames.saturating_mul(channels) {
+        return Err("Resample destination buffer size mismatch".into());
+    }
+    let pool_cap = active_pool_threads(max_workers.max(1));
+    let desired_workers = max_workers.min(pool_cap).min(total_frames).max(1);
+    let chunk_frames = total_frames.div_ceil(desired_workers);
+    let active_chunks = total_frames.div_ceil(chunk_frames);
+    if active_chunks <= 1 {
+        resample_range_into(input, layout, range, dst)?;
+        return Ok(AudioRetimeStats {
+            workers_used: 1,
+            dispatches: 1,
+        });
+    }
+    let dst_ptr = SyncPtr(dst.as_mut_ptr());
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let range_start = range.start;
+    let workers_used = parallel_for_measured(active_chunks, |chunk_idx| {
+        let local_start = chunk_idx * chunk_frames;
+        let local_end = (local_start + chunk_frames).min(total_frames);
+        let frame_range = (range_start + local_start)..(range_start + local_end);
+        let slice = unsafe {
+            std::slice::from_raw_parts_mut(
+                dst_ptr.offset(local_start * channels),
+                (local_end - local_start) * channels,
+            )
+        };
+        if let Err(err) = resample_range_into(input, layout, frame_range, slice) {
+            let mut slot = first_err.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(err);
+            }
+        }
+    });
+    if let Some(err) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(err);
+    }
+    Ok(AudioRetimeStats {
+        workers_used: workers_used.max(1),
+        dispatches: active_chunks,
+    })
 }
 
 fn try_alloc_zeroed<T: Copy + Default>(len: usize, label: &str) -> Result<Vec<T>, String> {
@@ -2616,7 +2706,7 @@ fn soundtrack(
     layout: &RampLayout,
     mode: AudioStretchMode,
     accelerator: AcceleratorChoice,
-) -> Result<Soundtrack, String> {
+) -> Result<(Soundtrack, AudioRetimeStats), String> {
     soundtrack_with_budget(input, layout, mode, accelerator, None)
 }
 
@@ -2626,7 +2716,7 @@ fn soundtrack_with_budget(
     mode: AudioStretchMode,
     accelerator: AcceleratorChoice,
     budget_override: Option<u64>,
-) -> Result<Soundtrack, String> {
+) -> Result<(Soundtrack, AudioRetimeStats), String> {
     let rate = f64::from(input.sample_rate);
     let out_frames = frame_count(layout, rate)?;
     if input.channels == 0 || input.frames() == 0 {
@@ -2653,7 +2743,7 @@ fn soundtrack_with_budget(
             .ok_or("Audio scratch overflow")?
     };
 
-    let topology = resolve_topology(accelerator);
+    let mut topology = resolve_topology(accelerator);
     let is_yolo = topology.memory.policy == MemoryPolicy::Yolo;
     let ceiling = u128::from(budget_override.unwrap_or(topology.memory.resident_ceiling_bytes));
     let min_bytes = in_bytes
@@ -2665,21 +2755,28 @@ fn soundtrack_with_budget(
         ));
     }
 
-    if mode == AudioStretchMode::Resample {
-        let mut interleaved = Vec::new();
-        interleaved
-            .try_reserve_exact(out_samples)
-            .map_err(|_| "Cannot allocate retimed audio samples")?;
-        resample_range(&input, layout, 0..out_frames, |s| interleaved.push(s))?;
-        input.samples = interleaved;
-        return Ok(input);
-    }
-
     let max_workers = if is_yolo {
-        disc_library::memory_budget::host_cpu_cores()
+        disc_library::memory_budget::host_cpu_cores().max(1)
     } else {
         topology.default_workers.max(1)
     };
+    if is_yolo {
+        topology.default_workers = max_workers;
+    }
+
+    if mode == AudioStretchMode::Resample {
+        let mut interleaved = try_alloc_zeroed::<f32>(out_samples, "retimed audio samples")?;
+        let stats = resample_range_parallel(
+            &input,
+            layout,
+            0..out_frames,
+            &mut interleaved,
+            max_workers,
+        )?;
+        input.samples = interleaved;
+        return Ok((input, stats));
+    }
+
     let batch_channels = if is_yolo {
         channels.min(max_workers).max(1)
     } else {
@@ -2689,11 +2786,12 @@ fn soundtrack_with_budget(
     };
 
     let mut interleaved = try_alloc_zeroed::<f32>(out_samples, "retimed audio samples")?;
+    let mut stats = AudioRetimeStats::default();
     let mut ch_start = 0usize;
     while ch_start < channels {
         let ch_end = (ch_start + batch_channels).min(channels);
         let batch_indices: Vec<usize> = (ch_start..ch_end).collect();
-        let (stretched_batch, _) =
+        let (stretched_batch, receipt) =
             parallel_map(&topology, "time_remap_audio", &batch_indices, |&ch| {
                 let mut plane = Vec::new();
                 plane
@@ -2705,6 +2803,10 @@ fn soundtrack_with_budget(
                 stretch_audio_layout(&plane, rate, layout, out_frames, mode)
                     .map_err(|e| e.to_string())
             });
+        stats.merge(AudioRetimeStats {
+            workers_used: receipt.threads.max(1),
+            dispatches: batch_indices.len(),
+        });
         for (offset, plane_res) in stretched_batch.into_iter().enumerate() {
             let ch = ch_start + offset;
             let plane = plane_res?;
@@ -2715,7 +2817,7 @@ fn soundtrack_with_budget(
         ch_start = ch_end;
     }
     input.samples = interleaved;
-    Ok(input)
+    Ok((input, stats))
 }
 
 fn downsample_mono_2khz(sound: &Soundtrack) -> Result<Vec<f64>, String> {
@@ -2752,18 +2854,18 @@ fn downsample_mono_2khz(sound: &Soundtrack) -> Result<Vec<f64>, String> {
     Ok(out)
 }
 
-fn resync_max_lag_samples(common: usize, horizon_ms: u64) -> usize {
-    let half = (common / 2).max(1);
+fn resync_max_lag_samples(target_len: usize, ref_len: usize, horizon_ms: u64) -> usize {
+    let full_overlap = target_len.max(ref_len).saturating_sub(1).max(1);
     if horizon_ms == 0 {
-        return half;
+        return full_overlap;
     }
     let horizon_u128 = u128::from(horizon_ms)
         .saturating_mul(2000)
         .saturating_add(500)
         / 1000;
     usize::try_from(horizon_u128)
-        .unwrap_or(half)
-        .clamp(1, half)
+        .unwrap_or(full_overlap)
+        .clamp(1, full_overlap)
 }
 
 fn compute_resync_offset_ms_from_preview(
@@ -2786,9 +2888,12 @@ fn compute_resync_offset_ms_from_preview(
             let common = target_2k.len().min(ref_2k.len());
             if common >= 64 {
                 if let Some(limit) = budget_limit {
-                    let fft_len = common
-                        .checked_mul(2)
-                        .and_then(usize::checked_next_power_of_two)
+                    let total_len = target_2k
+                        .len()
+                        .checked_add(ref_2k.len())
+                        .ok_or("Audio resync FFT size overflow")?;
+                    let fft_len = total_len
+                        .checked_next_power_of_two()
                         .ok_or("Audio resync FFT size overflow")?
                         .max(64);
                     let fft_bytes = (fft_len as u128)
@@ -2801,9 +2906,12 @@ fn compute_resync_offset_ms_from_preview(
                         ));
                     }
                 }
-                let max_lag = resync_max_lag_samples(common, options.audio_resync_horizon_ms);
-                let (lag_samples, confidence) =
-                    try_gcc_phat_lag(&target_2k[..common], &ref_2k[..common], max_lag)?;
+                let max_lag = resync_max_lag_samples(
+                    target_2k.len(),
+                    ref_2k.len(),
+                    options.audio_resync_horizon_ms,
+                );
+                let (lag_samples, confidence) = try_gcc_phat_lag(target_2k, &ref_2k, max_lag)?;
                 if confidence > 1.5 && lag_samples.is_finite() {
                     let measured_ms = (lag_samples * 1000.0 / 2000.0).round() as i64;
                     total_ms = total_ms
@@ -2916,14 +3024,26 @@ pub(super) fn audio(x: &Value, input: Soundtrack) -> Result<Value, String> {
             ));
         }
     }
-    let single_ch_scratch = ((in_frames + out_frames) * size_of::<f64>()) as u64;
-    let mut retimed = soundtrack(input, &layout, options.audio_mode, options.accelerator)?;
+    let single_ch_scratch = if options.audio_mode == AudioStretchMode::Resample {
+        0u64
+    } else {
+        ((in_frames + out_frames) * size_of::<f64>()) as u64
+    };
+    let (mut retimed, retime_stats) =
+        soundtrack(input, &layout, options.audio_mode, options.accelerator)?;
     let offset_ms = compute_resync_offset_ms(&options, std::slice::from_ref(&retimed), budget_limit)?;
     retimed = apply_audio_sync_shift(retimed, offset_ms, budget_limit)?;
     let out_bytes = (retimed.samples.len() * size_of::<f32>()) as u64;
     let measured_peak = in_bytes
         .saturating_add(out_bytes)
         .saturating_add(single_ch_scratch);
+    let actual_workers = retime_stats.workers_used.max(1);
+    let actual_dispatches = retime_stats.dispatches.max(1);
+    let dsp_engine = if actual_workers > 1 {
+        "owned-multicore-cpu-dsp"
+    } else {
+        "owned-cpu-dsp"
+    };
     let proc_mem = disc_os_ffi::fs::process_memory_usage();
     let proc_ws = proc_mem.map(|(w, _)| w);
     let proc_peak_ws = proc_mem.map(|(_, p)| p);
@@ -2956,9 +3076,9 @@ pub(super) fn audio(x: &Value, input: Soundtrack) -> Result<Value, String> {
             "id": "cpu:0",
             "name": cpu_name,
             "backend": "cpu",
-            "engine": "owned-multicore-cpu-dsp",
+            "engine": dsp_engine,
             "unified_memory": true,
-            "dispatches": retimed.channels.max(1),
+            "dispatches": actual_dispatches,
             "bytes_computed": computed_bytes,
             "elapsed_us": elapsed_us,
             "residency_bytes": measured_peak,
@@ -2970,7 +3090,7 @@ pub(super) fn audio(x: &Value, input: Soundtrack) -> Result<Value, String> {
             "cpu": {
                 "arch": std::env::consts::ARCH,
                 "logical_cores": probe.host.logical_processors,
-                "scheduled_workers": topology.default_workers.min(retimed.channels.max(1)),
+                "scheduled_workers": actual_workers,
                 "numa_nodes": probe.host.numa_node_count,
                 "cache_domains": cache_domains_json,
                 "isa_extensions": detect_isa_extensions(),
@@ -2987,7 +3107,7 @@ pub(super) fn audio(x: &Value, input: Soundtrack) -> Result<Value, String> {
             "fabric": probe.host.fabric,
             "external_sdk_dependencies": [],
         },
-        "workers": topology.default_workers.min(retimed.channels.max(1)),
+        "workers": actual_workers,
         "simd_tier": detect_simd_tier(),
         "residency": "chunked-channel-streaming",
         "audio_residency": "in-memory",
@@ -4666,6 +4786,12 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
     } else {
         Some(topology.memory.resident_ceiling_bytes.saturating_sub(sample_table_u64))
     };
+    let audio_max_workers = if is_yolo {
+        disc_library::memory_budget::host_cpu_cores().max(1)
+    } else {
+        topology.default_workers.max(1)
+    };
+    let mut audio_retime_stats = AudioRetimeStats::default();
     let audio_store = if header.audio_tracks == 0 {
         RetimedAudioStore::Memory(Vec::new())
     } else if spool_audio_to_disk {
@@ -4706,11 +4832,13 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                     }
                 };
                 let chunk_lease = telemetry.working_set.lease(64 * 1024);
-                let (spool, out_bytes) = SpooledAudioTrack::create_streaming_resample(
+                let (spool, out_bytes, track_stats) = SpooledAudioTrack::create_streaming_resample(
                     &raw_track,
                     layout,
                     effective_sync,
+                    audio_max_workers,
                 )?;
+                audio_retime_stats.merge(track_stats);
                 drop(chunk_lease);
                 drop(raw_track);
                 drop(raw_lease);
@@ -4719,13 +4847,14 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                     .fetch_add(in_bytes.saturating_add(out_bytes), Ordering::Relaxed);
                 spooled.push(spool);
             } else {
-                let retimed = soundtrack_with_budget(
+                let (retimed, track_stats) = soundtrack_with_budget(
                     raw_track,
                     layout,
                     options.audio_mode,
                     options.accelerator,
                     track_budget_opt,
                 )?;
+                audio_retime_stats.merge(track_stats);
                 drop(raw_lease);
                 let out_bytes = (retimed.samples.len() * size_of::<f32>()) as u64;
                 let retimed_lease = telemetry.working_set.lease(out_bytes);
@@ -4775,13 +4904,14 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
                 .working_set
                 .observe_peak_with_extra(measured_decode_peak.max(in_bytes));
             let raw_lease = telemetry.working_set.lease(in_bytes);
-            let retimed = soundtrack_with_budget(
+            let (retimed, track_stats) = soundtrack_with_budget(
                 raw_track,
                 layout,
                 options.audio_mode,
                 options.accelerator,
                 rem_budget,
             )?;
+            audio_retime_stats.merge(track_stats);
             drop(raw_lease);
             let out_bytes = (retimed.samples.len() * size_of::<f32>()) as u64;
             cumulative_audio_bytes = cumulative_audio_bytes.saturating_add(out_bytes);
@@ -6074,8 +6204,16 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
         },
         {
             "stage": "audio_retime",
-            "engine": "owned-multicore-cpu-dsp",
-            "dispatches": audio_track_count,
+            "engine": if audio_retime_stats.workers_used > 1 {
+                "owned-multicore-cpu-dsp"
+            } else {
+                "owned-cpu-dsp"
+            },
+            "dispatches": if audio_track_count == 0 {
+                0
+            } else {
+                audio_retime_stats.dispatches.max(audio_track_count)
+            },
             "bytes_computed": audio_compute_bytes,
             "elapsed_us": audio_us,
         },
@@ -6161,4 +6299,93 @@ pub(super) fn execute_video(x: &Value) -> Result<Value, String> {
         "height": header.height,
         "execution": execution,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resample_parallel_matches_serial_and_uses_multiple_workers_for_mono() {
+        let sr = 48_000u32;
+        let in_frames = 12_000usize;
+        let samples: Vec<f32> = (0..in_frames)
+            .map(|i| {
+                let t = i as f64 / f64::from(sr);
+                ((t * 330.0 * std::f64::consts::TAU).sin() * 0.4
+                    + (t * 740.0 * std::f64::consts::TAU).cos() * 0.25) as f32
+            })
+            .collect();
+        let input = Soundtrack::new(sr, 1, samples);
+        let mut ramp = SpeedRamp::new();
+        ramp.push(RampSegment::Play {
+            start: 0.0,
+            end: 0.12,
+            direction: Direction::Forward,
+            profile: SpeedProfile::Ramp {
+                from: 0.75,
+                to: 1.5,
+                shape: RampShape::Linear,
+            },
+        })
+        .unwrap();
+        ramp.push(RampSegment::Hold {
+            at: 0.12,
+            seconds: 0.05,
+        })
+        .unwrap();
+        ramp.push(RampSegment::Play {
+            start: 0.12,
+            end: 0.25,
+            direction: Direction::Reverse,
+            profile: SpeedProfile::Constant(1.25),
+        })
+        .unwrap();
+        let layout = ramp.layout();
+        let out_frames = frame_count(&layout, f64::from(sr)).unwrap();
+
+        let mut serial_out = vec![0.0f32; out_frames];
+        resample_range_into(&input, &layout, 0..out_frames, &mut serial_out).unwrap();
+
+        let mut parallel_out = vec![0.0f32; out_frames];
+        let max_workers = active_pool_threads(8).max(1);
+        let par_stats = resample_range_parallel(
+            &input,
+            &layout,
+            0..out_frames,
+            &mut parallel_out,
+            max_workers,
+        )
+        .unwrap();
+        assert_eq!(parallel_out, serial_out);
+        if max_workers > 1 {
+            assert!(
+                par_stats.workers_used > 1,
+                "mono Resample must use multiple CPU workers when available (got {})",
+                par_stats.workers_used
+            );
+            assert_eq!(par_stats.dispatches, par_stats.workers_used);
+        }
+
+        let mut single_out = vec![0.0f32; out_frames];
+        let single_stats =
+            resample_range_parallel(&input, &layout, 0..out_frames, &mut single_out, 1).unwrap();
+        assert_eq!(single_out, serial_out);
+        assert_eq!(single_stats.workers_used, 1);
+        assert_eq!(single_stats.dispatches, 1);
+    }
+
+    #[test]
+    fn resync_max_lag_samples_honors_configured_horizon_and_full_overlap() {
+        // Equal-length 5 s signals at 2 kHz (10,000 samples):
+        // old code silently capped at common / 2 = 5,000 samples (2,500 ms).
+        assert_eq!(resync_max_lag_samples(10_000, 10_000, 0), 9_999);
+        assert_eq!(resync_max_lag_samples(10_000, 10_000, 4_000), 8_000);
+        assert_eq!(resync_max_lag_samples(10_000, 10_000, 6_000), 9_999);
+
+        // Asymmetric lengths (9 s target = 18,000 samples, 5 s ref = 10,000 samples):
+        assert_eq!(resync_max_lag_samples(18_000, 10_000, 7_000), 14_000);
+        assert_eq!(resync_max_lag_samples(18_000, 10_000, 0), 17_999);
+        assert_eq!(resync_max_lag_samples(18_000, 10_000, 1_500), 3_000);
+    }
 }
