@@ -460,14 +460,37 @@ fn the_device_list_names_the_input_devices_this_machine_offers() {
             ["alsa", "pipewire", "pulseaudio", "wasapi"].contains(&backend),
             "the device names a runtime backend: {device}"
         );
-        assert!(
-            device["channels"].as_u64().unwrap_or(0) >= 1,
-            "the device carries a channel count: {device}"
-        );
-        assert!(
-            device["sample_rate"].as_u64().unwrap_or(0) >= 8_000,
-            "the device carries a sample rate: {device}"
-        );
+        let min_ch = device["min_channels"].as_u64().unwrap_or(0);
+        let max_ch = device["max_channels"].as_u64().unwrap_or(0);
+        if min_ch == 0 {
+            // Undiscovered hardware bounds must stay zeroed/empty, never fabricated.
+            assert_eq!(max_ch, 0, "undiscovered max_channels must be 0: {device}");
+            assert_eq!(
+                device["channels"].as_u64().unwrap_or(0),
+                0,
+                "undiscovered channels must be 0: {device}"
+            );
+            assert_eq!(
+                device["sample_rate"].as_u64().unwrap_or(0),
+                0,
+                "undiscovered sample_rate must be 0: {device}"
+            );
+            assert!(
+                device["sample_formats"]
+                    .as_array()
+                    .is_some_and(|a| a.is_empty()),
+                "undiscovered sample_formats must be empty: {device}"
+            );
+        } else {
+            assert!(
+                device["channels"].as_u64().unwrap_or(0) >= 1,
+                "the device carries a channel count: {device}"
+            );
+            assert!(
+                device["sample_rate"].as_u64().unwrap_or(0) >= 8_000,
+                "the device carries a sample rate: {device}"
+            );
+        }
         assert!(
             device["is_default"].is_boolean(),
             "the device says whether it is the default: {device}"
@@ -722,7 +745,7 @@ fn malformed_requests_are_refused_before_anything_is_written() {
         ),
         (
             json!({"action": "capture", "sample_format": "bogus", "output": path}),
-            "sample format",
+            "sample_format",
         ),
         (
             json!({"action": "capture", "duration_ms": 0, "output": path}),
@@ -903,4 +926,94 @@ fn the_served_mcp_surface_runs_the_capture() {
         frames,
         "the served capture wrote the frames it reported"
     );
+}
+
+/// Capturing from the host default device (omitted or `"default"`) and from a
+/// direct ALSA hardware node (when offered) both deliver real 24-bit WAVE files.
+#[test]
+fn default_device_and_direct_alsa_capture_deliver_real_24bit_audio() {
+    let _devices = DEVICES.lock().unwrap_or_else(|error| error.into_inner());
+    let scratch = Scratch::new();
+    let devices = scratch.devices();
+    if devices.is_empty() {
+        return;
+    }
+
+    // 1. Capture via explicit `"default"` in 24-bit PCM.
+    let default_wav_path = scratch.recordings.join("default-24bit.wav");
+    let default_rep = scratch.operation(json!({
+        "action": "capture",
+        "device": "default",
+        "sample_rate": 48_000,
+        "channels": 2,
+        "sample_format": "s24le",
+        "frames": 4_800,
+        "output": default_wav_path.display().to_string(),
+    }));
+    assert_eq!(default_rep["sample_format"], json!("s24le"));
+    assert_eq!(default_rep["sample_rate"], json!(48_000));
+    assert_eq!(default_rep["channels"], json!(2));
+    assert_eq!(default_rep["frames"], json!(4_800));
+    let default_wav = parse_wav(&default_wav_path);
+    assert_eq!(default_wav.sample_rate, 48_000);
+    assert_eq!(default_wav.channels, 2);
+    assert_eq!(default_wav.bits, 24);
+    assert_eq!(default_wav.frames, 4_800);
+
+    // 2. Capture via omitted `device` (follows host default) in 24-bit PCM.
+    let omitted_wav_path = scratch.recordings.join("omitted-default-24bit.wav");
+    let omitted_rep = scratch.operation(json!({
+        "action": "capture",
+        "sample_rate": 48_000,
+        "channels": 2,
+        "sample_format": "s24le",
+        "frames": 4_800,
+        "output": omitted_wav_path.display().to_string(),
+    }));
+    assert_eq!(omitted_rep["sample_format"], json!("s24le"));
+    assert_eq!(omitted_rep["frames"], json!(4_800));
+    let omitted_wav = parse_wav(&omitted_wav_path);
+    assert_eq!(omitted_wav.bits, 24);
+    assert_eq!(omitted_wav.frames, 4_800);
+
+    // 3. Direct ALSA hardware capture in 24-bit PCM when ALSA devices are present.
+    let alsa_devices: Vec<&str> = devices
+        .iter()
+        .filter(|d| d["backend"] == json!("alsa"))
+        .filter_map(|d| d["id"].as_str())
+        .collect();
+    if !alsa_devices.is_empty() {
+        let mut alsa_succeeded = false;
+        for alsa_id in &alsa_devices {
+            let alsa_wav_path = scratch.recordings.join(format!(
+                "alsa-{}-24bit.wav",
+                alsa_id.replace([':', ','], "_")
+            ));
+            if let Ok(rep) = scratch.try_operation(json!({
+                "action": "capture",
+                "device": alsa_id,
+                "sample_rate": 48_000,
+                "channels": 2,
+                "sample_format": "s24le",
+                "frames": 4_800,
+                "output": alsa_wav_path.display().to_string(),
+            })) {
+                assert_eq!(rep["backend"], json!("alsa"));
+                assert_eq!(rep["device"], json!(alsa_id));
+                assert_eq!(rep["sample_format"], json!("s24le"));
+                assert_eq!(rep["frames"], json!(4_800));
+                let wav = parse_wav(&alsa_wav_path);
+                assert_eq!(wav.sample_rate, 48_000);
+                assert_eq!(wav.channels, 2);
+                assert_eq!(wav.bits, 24);
+                assert_eq!(wav.frames, 4_800);
+                alsa_succeeded = true;
+                break;
+            }
+        }
+        assert!(
+            alsa_succeeded,
+            "at least one enumerated ALSA capture device must deliver real 24-bit audio: {alsa_devices:?}"
+        );
+    }
 }

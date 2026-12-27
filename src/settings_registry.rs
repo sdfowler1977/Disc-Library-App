@@ -4341,6 +4341,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"speed":1}"#,
     ),
     (
+        "alpha_channel_export",
+        "Alpha channel export (source, output, format, container, alpha, source_alpha, background)",
+        "{}",
+    ),
+    (
         "keyframe_motion",
         "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
@@ -4771,6 +4776,34 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Text("auto".into()),
         Rule::Choice(&["auto", "gpu", "npu", "cpu"]),
         BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.format", "Alpha channel export format", ValueType::Text, Unit::Choice,
+        SettingValue::Text("prores_4444".into()),
+        Rule::Choice(&["prores_4444", "prores_4444_xq", "uncompressed_rgba"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.container", "Alpha channel export container", ValueType::Text, Unit::Choice,
+        SettingValue::Text("mov".into()),
+        Rule::Choice(&["mov", "mkv"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.alpha", "Exported colour against the alpha channel", ValueType::Text, Unit::Choice,
+        SettingValue::Text("keep".into()),
+        Rule::Choice(&["keep", "premultiplied", "straight", "discard"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.source_alpha", "How the source stores colour against its alpha channel", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "straight", "premultiplied"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.background", "Background colour used when the alpha channel is discarded", ValueType::Text, Unit::None,
+        SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
     ));
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),
@@ -7013,6 +7046,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "proxy_smartrender"
         || key == "time_remap"
         || key.starts_with("time_remap.")
+        || key == "alpha_channel_export"
+        || key.starts_with("alpha_channel_export.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
         || key == "preview_viewport"

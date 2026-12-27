@@ -480,6 +480,16 @@ pub fn resolve_alsa_capture_dev_nodes(
     Vec::new()
 }
 
+/// Convert a Linux ALSA kernel PCM capture device node path like
+/// `"/dev/snd/pcmC1D0c"` into its canonical ALSA device identifier `"hw:1,0"`.
+pub fn alsa_node_to_hw_name(node: &str) -> Option<String> {
+    let body = node.trim().strip_prefix("/dev/snd/pcmC")?.strip_suffix('c')?;
+    let (card_str, dev_str) = body.split_once('D')?;
+    let card = card_str.parse::<u32>().ok()?;
+    let dev = dev_str.parse::<u32>().ok()?;
+    Some(format!("hw:{card},{dev}"))
+}
+
 // ===========================================================================
 // Pure-Rust PulseAudio / PipeWire-Pulse Native Protocol Codec (Wire Framing)
 // ===========================================================================
@@ -490,15 +500,15 @@ pub(crate) mod pa_proto {
     pub const PSTREAM_HEADER_LEN: usize = 20;
     /// Control channel sentinel (`PA_INVALID_INDEX` = `0xFFFF_FFFF`).
     pub const CHANNEL_CONTROL: u32 = u32::MAX;
-    /// PulseAudio protocol commands.
+    /// PulseAudio protocol commands (`pulsecore/native-common.h`).
     pub const PA_COMMAND_ERROR: u32 = 0;
     pub const PA_COMMAND_REPLY: u32 = 2;
-    pub const PA_COMMAND_CREATE_RECORD_STREAM: u32 = 6;
-    pub const PA_COMMAND_DELETE_RECORD_STREAM: u32 = 7;
+    pub const PA_COMMAND_CREATE_RECORD_STREAM: u32 = 5;
+    pub const PA_COMMAND_DELETE_RECORD_STREAM: u32 = 6;
     pub const PA_COMMAND_AUTH: u32 = 8;
     pub const PA_COMMAND_SET_CLIENT_NAME: u32 = 9;
     pub const PA_COMMAND_GET_SERVER_INFO: u32 = 20;
-    pub const PA_COMMAND_GET_SOURCE_INFO_LIST: u32 = 23;
+    pub const PA_COMMAND_GET_SOURCE_INFO_LIST: u32 = 24;
     /// Negotiated protocol version (30 = standard desktop PulseAudio / PipeWire-Pulse,
     /// SHM bits cleared so recorded PCM arrives inline over the Unix socket).
     pub const PA_PROTOCOL_VERSION: u32 = 30;
@@ -1081,7 +1091,7 @@ pub(crate) mod pa_proto {
                         name,
                         description: desc_opt.unwrap_or_default(),
                         rate,
-                        channels: u16::from(channels.max(1)),
+                        channels: u16::from(channels),
                         sample_format: pa_to_sample_format(pa_fmt),
                         is_default,
                     });
@@ -1107,6 +1117,25 @@ pub(crate) mod pa_proto {
         let tag = r.read_u32()?;
         let first = r.read_u32();
         Some((cmd, tag, first))
+    }
+
+    /// Parse a `PA_COMMAND_CREATE_RECORD_STREAM` reply payload, returning
+    /// `(stream_channel, negotiated_sample_spec)`.
+    pub fn parse_create_record_stream_reply(
+        payload: &[u8],
+    ) -> Option<(u32, Option<(u8, u8, u32)>)> {
+        let mut r = TagReader::new(payload);
+        let cmd = r.read_u32()?;
+        let _tag = r.read_u32()?;
+        if cmd != PA_COMMAND_REPLY {
+            return None;
+        }
+        let channel = r.read_u32()?;
+        let _stream_index = r.read_u32();
+        let _maxlength = r.read_u32();
+        let _fragsize = r.read_u32();
+        let spec = r.read_sample_spec();
+        Some((channel, spec))
     }
 }
 
@@ -1332,7 +1361,7 @@ mod linux_impl {
         channels: u8,
         sample_rate: u32,
         pa_format: u8,
-    ) -> Option<(UnixStream, u32)> {
+    ) -> Option<(UnixStream, u32, u8, u8, u32)> {
         let sock_path = pulse_native_socket_path()?;
         let mut stream = UnixStream::connect(&sock_path).ok()?;
         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
@@ -1363,10 +1392,15 @@ mod linux_impl {
             pa_format,
         );
         stream.write_all(&rec_pkt).ok()?;
-        let stream_channel = pulse_wait_reply(&mut stream, 3)??;
+        let reply_payload = pulse_wait_reply_payload(&mut stream, 3)?;
+        let (stream_channel, spec) = pa_proto::parse_create_record_stream_reply(&reply_payload)?;
+        let (actual_fmt, actual_ch, actual_rate) = match spec {
+            Some((f, c, r)) if c > 0 && r > 0 => (f, c, r),
+            _ => (pa_format, ch, rate),
+        };
 
         let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
-        Some((stream, stream_channel))
+        Some((stream, stream_channel, actual_fmt, actual_ch, actual_rate))
     }
 
     // ---- Direct Linux Kernel ALSA PCM Interface (`/dev/snd/pcmC*D*c`) ----
@@ -1457,23 +1491,24 @@ mod linux_impl {
     const EINTR: i32 = 4;
     const O_NONBLOCK: i32 = 0x800;
 
-    const fn ioc(dir: usize, ty: u8, nr: u8, size: usize) -> usize {
-        (dir << 30) | (size << 16) | ((ty as usize) << 8) | (nr as usize)
+    const fn ioc(dir: usize, ty: u8, nr: u8, size: usize) -> std::ffi::c_ulong {
+        ((dir << 30) | (size << 16) | ((ty as usize) << 8) | (nr as usize)) as std::ffi::c_ulong
     }
 
-    const SNDRV_PCM_IOCTL_HW_REFINE: usize =
+    const SNDRV_PCM_IOCTL_HW_REFINE: std::ffi::c_ulong =
         ioc(3, b'A', 0x10, std::mem::size_of::<SndPcmHwParams>());
-    const SNDRV_PCM_IOCTL_HW_PARAMS: usize =
+    const SNDRV_PCM_IOCTL_HW_PARAMS: std::ffi::c_ulong =
         ioc(3, b'A', 0x11, std::mem::size_of::<SndPcmHwParams>());
-    const SNDRV_PCM_IOCTL_SW_PARAMS: usize =
+    const SNDRV_PCM_IOCTL_SW_PARAMS: std::ffi::c_ulong =
         ioc(3, b'A', 0x13, std::mem::size_of::<SndPcmSwParams>());
-    const SNDRV_PCM_IOCTL_PREPARE: usize = ioc(0, b'A', 0x40, 0);
-    const SNDRV_PCM_IOCTL_DROP: usize = ioc(0, b'A', 0x43, 0);
-    const SNDRV_PCM_IOCTL_READI_FRAMES: usize =
+    const SNDRV_PCM_IOCTL_PREPARE: std::ffi::c_ulong = ioc(0, b'A', 0x40, 0);
+    pub(crate) const SNDRV_PCM_IOCTL_START: std::ffi::c_ulong = ioc(0, b'A', 0x42, 0);
+    const SNDRV_PCM_IOCTL_DROP: std::ffi::c_ulong = ioc(0, b'A', 0x43, 0);
+    const SNDRV_PCM_IOCTL_READI_FRAMES: std::ffi::c_ulong =
         ioc(2, b'A', 0x51, std::mem::size_of::<SndXferi>());
 
     extern "C" {
-        fn ioctl(fd: i32, request: usize, ...) -> i32;
+        fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
         fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
     }
 
@@ -1684,7 +1719,18 @@ mod linux_impl {
                 let actual_ch = hw.intervals[SNDRV_PCM_HW_PARAM_CHANNELS]
                     .min
                     .clamp(1, u32::from(u16::MAX)) as u16;
-                let avail_min = (actual_rate as usize / 100).max(16);
+                let period_frames = hw.intervals[SNDRV_PCM_HW_PARAM_PERIOD_SIZE].min as usize;
+                let buffer_frames = hw.intervals[SNDRV_PCM_HW_PARAM_BUFFER_SIZE].min as usize;
+                let avail_min = if period_frames > 0 {
+                    period_frames
+                } else {
+                    (actual_rate as usize / 100).max(16)
+                };
+                let stop_threshold = if buffer_frames > 0 {
+                    buffer_frames
+                } else {
+                    usize::MAX / 2
+                };
                 let mut sw = SndPcmSwParams {
                     tstamp_mode: 0,
                     period_step: 1,
@@ -1692,7 +1738,7 @@ mod linux_impl {
                     avail_min,
                     xfer_align: 1,
                     start_threshold: 1,
-                    stop_threshold: usize::MAX / 2,
+                    stop_threshold,
                     silence_threshold: 0,
                     silence_size: 0,
                     boundary: 0,
@@ -1702,8 +1748,12 @@ mod linux_impl {
                 };
                 // SAFETY: `sw` matches Linux `<sound/asound.h>` `struct snd_pcm_sw_params`.
                 let _ = unsafe { ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &mut sw) };
-                // SAFETY: prepare the configured kernel PCM capture stream.
+                // SAFETY: prepare and explicitly start the configured kernel PCM
+                // capture stream so DMA runs and `poll(POLLIN)` wakes with frames.
                 if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) } < 0 {
+                    continue;
+                }
+                if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_START) } < 0 {
                     continue;
                 }
                 return Some((file, actual_rate, actual_ch, alsa_fmt));
@@ -1906,6 +1956,26 @@ mod linux_impl {
         ) -> Option<Self> {
             let order = channel_attempt_order(channels);
             let rate = if sample_rate == 0 { 48_000 } else { sample_rate };
+            // Prefer an actual non-monitor sound-server input source when
+            // PipeWire/PulseAudio is active, then fall back to the server's
+            // default source, and finally direct ALSA capture nodes.
+            let pulse_sources = list_pulse_sources_native();
+            let preferred_input: Option<String> = pulse_sources
+                .iter()
+                .find(|s| s.is_default && !s.name.ends_with(".monitor"))
+                .or_else(|| pulse_sources.iter().find(|s| !s.name.ends_with(".monitor")))
+                .map(|s| s.name.clone());
+            if let Some(ref src_name) = preferred_input {
+                if let Some(cap) = Self::open_pulse(
+                    "Audio Input",
+                    &[Some(src_name.as_str())],
+                    &order,
+                    rate,
+                    sample_format,
+                ) {
+                    return Some(cap);
+                }
+            }
             if let Some(cap) = Self::open_pulse(
                 "Audio Input",
                 &[Some("@DEFAULT_SOURCE@"), None],
@@ -1995,13 +2065,15 @@ mod linux_impl {
                     }
                     let ch = ch_u16 as u8;
                     for &pa_fmt in &pa_candidates {
-                        let Some((mut stream, channel)) = connect_pulse_record_stream_spec(
-                            stream_label,
-                            dev_opt,
-                            ch,
-                            sample_rate,
-                            pa_fmt,
-                        ) else {
+                        let Some((mut stream, channel, actual_fmt, actual_ch, actual_rate)) =
+                            connect_pulse_record_stream_spec(
+                                stream_label,
+                                dev_opt,
+                                ch,
+                                sample_rate,
+                                pa_fmt,
+                            )
+                        else {
                             continue;
                         };
                         let backend = if pipewire_daemon_active() {
@@ -2010,19 +2082,23 @@ mod linux_impl {
                             LinuxAudioBackend::PulseAudio
                         };
                         let ring = Arc::new(Mutex::new(SampleRingBuffer::new_channels(
-                            (sample_rate as usize / 4).max(480) * usize::from(ch),
-                            usize::from(ch),
+                            (actual_rate as usize / 4).max(480) * usize::from(actual_ch),
+                            usize::from(actual_ch),
                         )));
                         let stop = Arc::new(AtomicBool::new(false));
                         let ring_c = ring.clone();
                         let stop_c = stop.clone();
                         let worker = thread::spawn(move || {
-                            let mut pcm = Vec::with_capacity(960 * usize::from(ch));
+                            let mut pcm = Vec::with_capacity(960 * usize::from(actual_ch));
                             while !stop_c.load(Ordering::Relaxed) {
                                 match read_pstream_frame(&mut stream) {
                                     Ok((pkt_chan, payload)) => {
                                         if pkt_chan == channel && !payload.is_empty() {
-                                            decode_pulse_sample_bytes(pa_fmt, &payload, &mut pcm);
+                                            decode_pulse_sample_bytes(
+                                                actual_fmt,
+                                                &payload,
+                                                &mut pcm,
+                                            );
                                             if let Ok(mut guard) = ring_c.lock() {
                                                 guard.push_interleaved(&pcm);
                                             }
@@ -2050,9 +2126,9 @@ mod linux_impl {
                             worker: Some(worker),
                             backend,
                             device_label: dev_opt.unwrap_or("default").to_owned(),
-                            channels: u16::from(ch),
-                            sample_rate,
-                            sample_format: pa_proto::pa_to_sample_format(pa_fmt),
+                            channels: u16::from(actual_ch),
+                            sample_rate: actual_rate,
+                            sample_format: pa_proto::pa_to_sample_format(actual_fmt),
                         });
                     }
                 }
@@ -2069,8 +2145,24 @@ mod linux_impl {
             let cards = std::fs::read_to_string("/proc/asound/cards")
                 .map(|t| parse_proc_asound_card_entries(&t))
                 .unwrap_or_default();
+            let proc_capture_nodes: Vec<String> = std::fs::read_to_string("/proc/asound/pcm")
+                .map(|t| {
+                    crate::audio_input::parse_proc_asound_pcm(&t)
+                        .into_iter()
+                        .filter(|row| row.capture)
+                        .map(|row| format!("/dev/snd/pcmC{}D{}c", row.card, row.device))
+                        .collect()
+                })
+                .unwrap_or_default();
             for &spec in devices {
-                let nodes = resolve_alsa_capture_dev_nodes(spec, &cards);
+                let mut nodes = resolve_alsa_capture_dev_nodes(spec, &cards);
+                if matches!(spec.trim(), "default" | "pipewire" | "pulse" | "") {
+                    for cap_node in &proc_capture_nodes {
+                        if !nodes.contains(cap_node) {
+                            nodes.push(cap_node.clone());
+                        }
+                    }
+                }
                 for node in nodes {
                     if !Path::new(&node).exists() {
                         continue;
@@ -2139,9 +2231,11 @@ mod linux_impl {
                                         continue;
                                     }
                                     if err == EPIPE {
-                                        // Recover from ALSA overrun via SNDRV_PCM_IOCTL_PREPARE.
+                                        // Recover from ALSA overrun via PREPARE + START.
                                         // SAFETY: `fd` is an open ALSA capture stream.
-                                        if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) } < 0 {
+                                        if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) } < 0
+                                            || unsafe { ioctl(fd, SNDRV_PCM_IOCTL_START) } < 0
+                                        {
                                             break;
                                         }
                                         continue;
@@ -2153,12 +2247,18 @@ mod linux_impl {
                             let _ = unsafe { ioctl(fd, SNDRV_PCM_IOCTL_DROP) };
                             drop(file);
                         });
+                        let device_label =
+                            if matches!(spec.trim(), "default" | "pipewire" | "pulse" | "") {
+                                alsa_node_to_hw_name(&node).unwrap_or_else(|| node.clone())
+                            } else {
+                                spec.trim().to_owned()
+                            };
                         return Some(Self {
                             ring,
                             stop,
                             worker: Some(worker),
                             backend: LinuxAudioBackend::Alsa,
-                            device_label: node,
+                            device_label,
                             channels: actual_ch,
                             sample_rate: actual_rate,
                             sample_format: alsa_fmt_to_sample_format(alsa_fmt),
@@ -2493,5 +2593,47 @@ mod tests {
             pa_proto::PA_SAMPLE_S24LE,
         );
         assert!(rec.len() > pa_proto::PSTREAM_HEADER_LEN);
+        // Verify wire command IDs match PulseAudio native-common.h.
+        assert_eq!(pa_proto::PA_COMMAND_CREATE_RECORD_STREAM, 5);
+        assert_eq!(pa_proto::PA_COMMAND_DELETE_RECORD_STREAM, 6);
+        assert_eq!(pa_proto::PA_COMMAND_GET_SOURCE_INFO_LIST, 24);
+        let (rec_cmd, rec_tag, _) =
+            pa_proto::parse_reply_first_u32(&rec[pa_proto::PSTREAM_HEADER_LEN..]).unwrap();
+        assert_eq!(rec_cmd, 5);
+        assert_eq!(rec_tag, 5);
+
+        let src_list_req = pa_proto::build_get_source_info_list_packet(9);
+        let (list_cmd, list_tag, _) =
+            pa_proto::parse_reply_first_u32(&src_list_req[pa_proto::PSTREAM_HEADER_LEN..]).unwrap();
+        assert_eq!(list_cmd, 24);
+        assert_eq!(list_tag, 9);
+
+        // Verify CREATE_RECORD_STREAM reply extracts both channel and negotiated sample_spec.
+        let mut create_reply = pa_proto::TagWriter::new();
+        create_reply.put_u32(pa_proto::PA_COMMAND_REPLY);
+        create_reply.put_u32(3);
+        create_reply.put_u32(0); // channel
+        create_reply.put_u32(42); // stream_index
+        create_reply.put_u32(4_194_300); // maxlength
+        create_reply.put_u32(5760); // fragsize
+        create_reply.put_sample_spec(pa_proto::PA_SAMPLE_S24LE, 2, 48_000);
+        let parsed = pa_proto::parse_create_record_stream_reply(&create_reply.into_bytes()).unwrap();
+        assert_eq!(parsed, (0, Some((pa_proto::PA_SAMPLE_S24LE, 2, 48_000))));
+    }
+
+    #[test]
+    fn alsa_node_to_hw_name_and_start_ioctl_are_valid() {
+        assert_eq!(
+            alsa_node_to_hw_name("/dev/snd/pcmC1D0c").as_deref(),
+            Some("hw:1,0")
+        );
+        assert_eq!(
+            alsa_node_to_hw_name("/dev/snd/pcmC12D3c").as_deref(),
+            Some("hw:12,3")
+        );
+        assert_eq!(alsa_node_to_hw_name("/dev/snd/pcmC1D0p"), None);
+        assert_eq!(alsa_node_to_hw_name("hw:1,0"), None);
+        #[cfg(target_os = "linux")]
+        assert_eq!(linux_impl::SNDRV_PCM_IOCTL_START, 0x4142);
     }
 }

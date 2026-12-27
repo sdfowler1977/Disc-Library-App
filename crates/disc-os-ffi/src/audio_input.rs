@@ -571,6 +571,48 @@ pub fn parse_proc_asound_card_labels(text: &str) -> Vec<(u32, String)> {
     cards
 }
 
+/// Build an ALSA [`InputDevice`] from `/proc/asound/pcm` metadata and an
+/// optional real hardware capability probe.
+///
+/// When capability discovery fails (`caps` is `None`), all numeric bounds are
+/// reported as `0` and `sample_formats` is empty rather than fabricating
+/// fixed hardware limits.
+pub fn alsa_input_device_from_probe(
+    row: &AlsaPcmRow,
+    name: String,
+    caps: Option<AlsaCapabilities>,
+) -> InputDevice {
+    if let Some(caps) = caps {
+        InputDevice {
+            id: row.alsa_name(),
+            name,
+            backend: InputBackend::Alsa,
+            channels: caps.default_channels,
+            sample_rate: caps.default_sample_rate,
+            is_default: false,
+            min_channels: caps.min_channels,
+            max_channels: caps.max_channels,
+            min_sample_rate: caps.min_sample_rate,
+            max_sample_rate: caps.max_sample_rate,
+            sample_formats: caps.sample_formats,
+        }
+    } else {
+        InputDevice {
+            id: row.alsa_name(),
+            name,
+            backend: InputBackend::Alsa,
+            channels: 0,
+            sample_rate: 0,
+            is_default: false,
+            min_channels: 0,
+            max_channels: 0,
+            min_sample_rate: 0,
+            max_sample_rate: 0,
+            sample_formats: Vec::new(),
+        }
+    }
+}
+
 /// Enumerate every audio input device the host offers.
 ///
 /// A host with no input device returns an empty list; the caller decides how
@@ -731,8 +773,8 @@ mod platform {
             } else {
                 source.description.clone()
             };
-            let channels = source.channels.max(1);
-            let rate = if source.rate == 0 { 48_000 } else { source.rate };
+            let channels = source.channels;
+            let rate = source.rate;
             devices.push(InputDevice {
                 id: source.name.clone(),
                 name,
@@ -771,43 +813,8 @@ mod platform {
                 } else {
                     format!("{} {}", card_label, row.device_name)
                 };
-                if let Some(caps) = probe_alsa_device_capabilities(row.card, row.device) {
-                    let formats = if caps.sample_formats.is_empty() {
-                        vec![SampleFormat::S16Le]
-                    } else {
-                        caps.sample_formats
-                    };
-                    devices.push(InputDevice {
-                        id: row.alsa_name(),
-                        name,
-                        backend: InputBackend::Alsa,
-                        channels: caps.default_channels,
-                        sample_rate: caps.default_sample_rate,
-                        is_default: false,
-                        min_channels: caps.min_channels,
-                        max_channels: caps.max_channels,
-                        min_sample_rate: caps.min_sample_rate,
-                        max_sample_rate: caps.max_sample_rate,
-                        sample_formats: formats,
-                    });
-                } else {
-                    // Kernel node could not be queried (e.g., device busy and
-                    // no stream/hw_params metadata). Report zeroed bounds
-                    // rather than fabricated hardware limits.
-                    devices.push(InputDevice {
-                        id: row.alsa_name(),
-                        name,
-                        backend: InputBackend::Alsa,
-                        channels: 2,
-                        sample_rate: 48_000,
-                        is_default: false,
-                        min_channels: 1,
-                        max_channels: 2,
-                        min_sample_rate: 48_000,
-                        max_sample_rate: 48_000,
-                        sample_formats: vec![SampleFormat::S16Le],
-                    });
-                }
+                let caps = probe_alsa_device_capabilities(row.card, row.device);
+                devices.push(super::alsa_input_device_from_probe(&row, name, caps));
             }
         }
         devices
@@ -1185,5 +1192,47 @@ buffer_size: 4096
         assert_eq!(caps.default_channels, 4);
         assert_eq!(caps.default_sample_rate, 96_000);
         assert_eq!(caps.sample_formats, vec![SampleFormat::S24Le]);
+    }
+
+    #[test]
+    fn alsa_enumeration_does_not_fabricate_capabilities_when_discovery_fails() {
+        let row = AlsaPcmRow {
+            card: 1,
+            device: 0,
+            card_name: "USB Audio".to_owned(),
+            device_name: "USB Audio".to_owned(),
+            capture: true,
+        };
+        let undiscovered = alsa_input_device_from_probe(&row, "USB Audio".to_owned(), None);
+        assert_eq!(undiscovered.id, "hw:1,0");
+        assert_eq!(undiscovered.backend, InputBackend::Alsa);
+        assert_eq!(undiscovered.channels, 0);
+        assert_eq!(undiscovered.sample_rate, 0);
+        assert_eq!(undiscovered.min_channels, 0);
+        assert_eq!(undiscovered.max_channels, 0);
+        assert_eq!(undiscovered.min_sample_rate, 0);
+        assert_eq!(undiscovered.max_sample_rate, 0);
+        assert!(
+            undiscovered.sample_formats.is_empty(),
+            "failed discovery must not fabricate S16Le or any other format"
+        );
+
+        let partial = alsa_input_device_from_probe(
+            &row,
+            "USB Audio".to_owned(),
+            Some(AlsaCapabilities {
+                min_channels: 2,
+                max_channels: 2,
+                default_channels: 2,
+                min_sample_rate: 44_100,
+                max_sample_rate: 192_000,
+                default_sample_rate: 48_000,
+                sample_formats: Vec::new(),
+            }),
+        );
+        assert!(
+            partial.sample_formats.is_empty(),
+            "empty discovered format set must not be backfilled with fabricated S16Le"
+        );
     }
 }
