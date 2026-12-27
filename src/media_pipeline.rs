@@ -21,6 +21,9 @@ mod tests;
 pub use source::{probe, SourceKind};
 pub use types::{MarkerSpan, MediaTags};
 
+#[cfg(test)]
+use types::MemoryPolicy;
+
 use std::path::Path;
 
 /// A scratch directory for a test, emptied before the test uses it.
@@ -42,14 +45,10 @@ pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
 use crate::grain_dither;
 
 use compute::ComputeTopology;
-use h264::{BaselineH264Decoder, H264EncoderConfig, RealH264Encoder};
+use h264::{H264EncoderConfig, RealH264Encoder};
 use mp4::{AudioTrackSpec, Mp4Writer};
 use mpeg2::Mpeg2Reader;
 use ps::{EsKind, PsDemuxer};
-
-#[path = "media_pipeline/topology.rs"]
-mod topology;
-pub use topology::{active_memory_policy, active_topology};
 
 type R<T> = Result<T, String>;
 
@@ -698,27 +697,22 @@ fn calibrate_block_in_movie(source: &Path, step: usize, frames: usize) -> R<usiz
         .iter()
         .find(|t| t.is_video())
         .ok_or("The file has no picture track")?;
-    if !matches!(video.codec.as_str(), "avc1" | "avc3") {
-        return Err("The file does not hold H.264 video".into());
+    if !matches!(video.codec.as_str(), "avc1" | "avc3" | "av01") {
+        return Err("The file does not hold H.264 or AV1 video".into());
     }
-    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
     let mut file = std::fs::File::open(source).map_err(|e| format!("Cannot read the file: {e}"))?;
     let mut samples: Vec<u8> = Vec::new();
     let mut taken = 0usize;
     let mut index = 0usize;
-    for sample_index in 0..video.sizes.len() {
-        let sample = mp4::read_sample(&mut file, video, sample_index)?;
-        let frame = decoder.decode_avcc_sample(&sample)?;
+    analysis::stream_ordered_video_frames(&mut file, video, |_, frame| {
         index += 1;
         if step > 1 && index % step == 0 {
-            continue;
+            return Ok(true);
         }
         measure_block(&mut samples, &frame.y, frame.width, frame.height);
         taken += 1;
-        if taken >= frames.max(1) || samples.len() >= 320 * 240 * 4 * 4 {
-            break;
-        }
-    }
+        Ok(!(taken >= frames.max(1) || samples.len() >= 320 * 240 * 4 * 4))
+    })?;
     if samples.len() < 320 * 240 * 4 {
         return Err("No frames available to check for blocking".into());
     }
@@ -2610,8 +2604,8 @@ fn encode_movie(
         .iter()
         .find(|t| t.is_video())
         .ok_or("The movie has no video track")?;
-    if !matches!(video.codec.as_str(), "avc1" | "avc3") {
-        return Err("The movie does not hold H.264 video".into());
+    if !matches!(video.codec.as_str(), "avc1" | "avc3" | "av01") {
+        return Err("The movie does not hold H.264 or AV1 video".into());
     }
     let sound = tracks.iter().find(|t| t.handler == *b"soun");
     if let Some(track) = sound {
@@ -2712,7 +2706,7 @@ fn encode_movie(
     let mut pictures_written = 0u64;
     let cleanup = request.cleanup;
     let resampler = request.resampler;
-    video_track::stream_ordered_avc_frames(&mut file, video, |index, frame| {
+    video_track::stream_ordered_platform_video_frames(&mut file, video, |index, frame| {
         let (y, u, v) = prepare(
             &frame.y,
             &frame.u,
@@ -2733,7 +2727,7 @@ fn encode_movie(
             encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
         writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
         pictures_written += 1;
-        request.progress(index as f32 / total)?;
+        request.progress((index as f32 / total).min(1.0))?;
         Ok(true)
     })?;
     if pictures_written == 0 {
@@ -2943,7 +2937,7 @@ fn encode_matroska_from(
     let resampler = request.resampler;
 
     let mut h264_dec = if is_h264 {
-        Some(h264::BaselineH264Decoder::from_avcc(&video.codec_private)?)
+        Some(hardware_decode::VideoDecoder::from_avcc(&video.codec_private)?)
     } else {
         None
     };
@@ -3187,7 +3181,15 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         &tags,
         &src_chapters,
     )?;
-    writer.set_video_config(video.avcc_record.clone());
+    if video.timescale > 0 && video.sample_delta > 0 {
+        writer.set_picture_rate(video.timescale, video.sample_delta)?;
+    }
+    match video.codec.as_str() {
+        "av01" => writer.set_video_codec(*b"av01", *b"av1C", video.avcc_record.clone()),
+        "hvc1" => writer.set_video_codec(*b"hvc1", *b"hvcC", video.avcc_record.clone()),
+        "hev1" => writer.set_video_codec(*b"hev1", *b"hvcC", video.avcc_record.clone()),
+        _ => writer.set_video_config(video.avcc_record.clone()),
+    }
     let audio_track = audio.map(|track| {
         let spec = if track.is_ac3 {
             AudioTrackSpec::ac3(
@@ -3256,14 +3258,14 @@ pub fn preview_stream(
         let tracks = mp4::read_tracks(source)?;
         let video = tracks
             .iter()
-            .find(|t| t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3"))
-            .ok_or("Preview requires an AVC picture track")?;
+            .find(|t| t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3" | "av01"))
+            .ok_or("Preview requires an AVC or AV1 picture track")?;
         if video.sizes.is_empty() || video.timescale == 0 || video.sample_delta == 0 {
             return Err("The movie has no timed pictures".into());
         }
         let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
         let topology = active_topology(crate::overrides::accelerators_enabled());
-        video_track::stream_ordered_avc_frames(&mut file, video, |index, picture| {
+        video_track::stream_ordered_platform_video_frames(&mut file, video, |index, picture| {
             let (w, h) = fit(picture.width, picture.height);
             let (y, u, v) = if (w, h) == (picture.width, picture.height) {
                 (picture.y, picture.u, picture.v)
@@ -3392,7 +3394,6 @@ fn to_rgba(y: &[u8], u: &[u8], v: &[u8], width: usize, height: usize) -> Vec<u32
 mod active_topology_tests {
     use super::*;
     use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
-    use types::MemoryPolicy;
 
     #[test]
     fn active_topology_follows_standard_performance_and_yolo() {
@@ -3463,5 +3464,57 @@ mod active_topology_tests {
             active_topology(false).memory.resident_ceiling_bytes,
             restored_policy.system_ceiling()
         );
+    }
+
+    #[test]
+    fn preview_stream_decodes_real_av1_mp4_with_active_accelerator_topology() {
+        let _lock = crate::overrides::test_env_lock();
+        let dir = scratch_dir("av1-preview-stream", "mp4");
+        let src_mp4 = dir.join("preview_av1.mp4");
+
+        let (w, h) = (128usize, 128usize);
+        let mut enc = av1::RealAv1Encoder::new(w, h, 30, 16, 1);
+        let y0: Vec<u8> = (0..(w * h)).map(|i| (40 + (i % 160)) as u8).collect();
+        let y1: Vec<u8> = (0..(w * h)).map(|i| (64 + ((i * 3) % 140)) as u8).collect();
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+        let tu0 = enc.encode_yuv420p(&y0, &uv, &uv, true, true, 0xFF).unwrap();
+        let tu1 = enc.encode_yuv420p(&y1, &uv, &uv, false, true, 1 << 1).unwrap();
+
+        let mut writer = Mp4Writer::create(
+            &src_mp4,
+            w as u32,
+            h as u32,
+            30,
+            &MediaTags::default(),
+            &[],
+        )
+        .expect("create AV1 preview MP4");
+        writer.set_video_codec(*b"av01", *b"av1C", enc.av1c_record());
+        writer.write_video_sample(&tu0, true).unwrap();
+        writer.write_video_sample(&tu1, false).unwrap();
+        writer.finish().unwrap();
+
+        assert!(
+            crate::overrides::accelerators_enabled(),
+            "preview_stream must run with accelerators enabled by default"
+        );
+        let mut frames: Vec<(Vec<u32>, (u32, u32), i64)> = Vec::new();
+        preview_stream(&src_mp4, |rgba, dims, ms| {
+            frames.push((rgba, dims, ms));
+            true
+        })
+        .expect("preview_stream decodes AV1 MP4");
+
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].1, (w as u32, h as u32));
+        assert_eq!(frames[1].1, (w as u32, h as u32));
+        assert_eq!(frames[0].0.len(), w * h);
+        assert_eq!(frames[1].0.len(), w * h);
+        assert_eq!(frames[0].2, 0);
+        assert_eq!(frames[1].2, 33);
+        assert!(frames[0].0.iter().any(|&p| p != frames[0].0[0]));
+        assert_ne!(frames[0].0, frames[1].0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

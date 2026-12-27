@@ -143,10 +143,35 @@ pub struct VideoTrack {
     pub height: usize,
 }
 
-/// Decode every picture of a file that holds H.264.
-///
-/// The file is read back and decoded with the owned decoder, so a file that
-/// cannot be decoded is reported rather than counted.
+/// Decode every picture of a file that holds H.264 or AV1 and deliver them in
+/// display order without holding the entire track in memory.
+pub fn stream_ordered_video_frames(
+    file: &mut std::fs::File,
+    video: &mp4::Mp4Track,
+    mut on_frame: impl FnMut(usize, super::h264::DecodedYuvFrame) -> R<bool>,
+) -> R<()> {
+    if video.codec == "av01" {
+        let mut decoder = super::hardware_decode::Av1VideoDecoder::from_av1c(&video.avcc_record)?;
+        let mut sample = Vec::new();
+        let mut emitted = 0usize;
+        for index in 0..video.sizes.len() {
+            mp4::read_sample_into(file, video, index, &mut sample)?;
+            for frame in decoder.decode_temporal_unit(&sample)? {
+                let out_idx = emitted;
+                emitted += 1;
+                if !on_frame(out_idx, frame)? {
+                    return Ok(());
+                }
+            }
+        }
+        return Ok(());
+    }
+    if matches!(video.codec.as_str(), "avc1" | "avc3") {
+        return stream_ordered_avc_frames_from(file, video, 0, on_frame);
+    }
+    Err("The file does not hold H.264 or AV1 video".into())
+}
+
 /// Decode the H.264 samples of an MP4 track and deliver them in display order.
 ///
 /// When the track carries B-frame composition offsets that reorder display
@@ -171,7 +196,7 @@ pub fn stream_ordered_avc_frames_from(
     start: usize,
     on_frame: impl FnMut(usize, super::h264::DecodedYuvFrame) -> R<bool>,
 ) -> R<()> {
-    stream_ordered_avc_frames_from_software(file, video, start, on_frame)
+    stream_ordered_avc_frames_from_impl(file, video, start, true, on_frame)
 }
 
 /// Choose the sync-sample decode entry index for a reordered track when the
@@ -204,6 +229,40 @@ pub fn stream_ordered_avc_frames_from_software(
     file: &mut std::fs::File,
     video: &mp4::Mp4Track,
     start: usize,
+    on_frame: impl FnMut(usize, super::h264::DecodedYuvFrame) -> R<bool>,
+) -> R<()> {
+    stream_ordered_avc_frames_from_impl(file, video, start, false, on_frame)
+}
+
+enum AvcStreamDecoder {
+    Hardware(super::hardware_decode::VideoDecoder),
+    Software(BaselineH264Decoder),
+}
+
+impl AvcStreamDecoder {
+    fn from_avcc(avcc: &[u8], allow_hardware: bool) -> R<Self> {
+        if allow_hardware {
+            Ok(Self::Hardware(
+                super::hardware_decode::VideoDecoder::from_avcc(avcc)?,
+            ))
+        } else {
+            Ok(Self::Software(BaselineH264Decoder::from_avcc(avcc)?))
+        }
+    }
+
+    fn decode_avcc_sample(&mut self, sample: &[u8]) -> R<super::h264::DecodedYuvFrame> {
+        match self {
+            Self::Hardware(dec) => dec.decode_avcc_sample(sample),
+            Self::Software(dec) => dec.decode_avcc_sample(sample),
+        }
+    }
+}
+
+fn stream_ordered_avc_frames_from_impl(
+    file: &mut std::fs::File,
+    video: &mp4::Mp4Track,
+    start: usize,
+    allow_hardware: bool,
     mut on_frame: impl FnMut(usize, super::h264::DecodedYuvFrame) -> R<bool>,
 ) -> R<()> {
     if !matches!(video.codec.as_str(), "avc1" | "avc3") {
@@ -230,7 +289,7 @@ pub fn stream_ordered_avc_frames_from_software(
         }
         reordered
     };
-    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
+    let mut decoder = AvcStreamDecoder::from_avcc(&video.avcc_record, allow_hardware)?;
     let requested_start = start.min(video.sizes.len());
     if requested_start >= video.sizes.len() {
         return Ok(());
@@ -326,19 +385,45 @@ pub fn stream_ordered_avc_frames_from_software(
 }
 
 pub fn decode_video(path: &Path) -> R<VideoTrack> {
-    decode_video_software(path)
+    decode_video_impl(path, true)
 }
 
 /// Pure-Rust CPU software baseline decode of an MP4 video track.
 pub fn decode_video_software(path: &Path) -> R<VideoTrack> {
+    decode_video_impl(path, false)
+}
+
+fn decode_video_impl(path: &Path, allow_hardware: bool) -> R<VideoTrack> {
     let tracks = mp4::read_tracks(path)?;
     let video = tracks
         .iter()
         .find(|t| t.is_video())
         .ok_or("The file has no picture track")?;
     let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
+    if video.codec == "av01" {
+        let mut frames = Vec::with_capacity(video.sizes.len());
+        if allow_hardware {
+            let mut decoder =
+                super::hardware_decode::Av1VideoDecoder::from_av1c(&video.avcc_record)?;
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                frames.extend(decoder.decode_temporal_unit(&sample)?);
+            }
+        } else {
+            let mut decoder = super::av1::SoftwareAv1Decoder::from_av1c(&video.avcc_record)?;
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                frames.extend(decoder.decode_temporal_unit(&sample)?);
+            }
+        }
+        return Ok(VideoTrack {
+            width: video.width as usize,
+            height: video.height as usize,
+            frames,
+        });
+    }
     let mut frames = Vec::with_capacity(video.sizes.len());
-    stream_ordered_avc_frames_from_software(&mut file, video, 0, |_, frame| {
+    stream_ordered_avc_frames_from_impl(&mut file, video, 0, allow_hardware, |_, frame| {
         frames.push(frame);
         Ok(true)
     })?;
@@ -367,7 +452,7 @@ pub fn count_decoded_frames_with_progress(
     progress: Option<&Path>,
     duration_us: u64,
 ) -> R<u64> {
-    count_decoded_frames_software_with_progress(path, progress, duration_us)
+    count_decoded_frames_with_progress_impl(path, progress, duration_us, true)
 }
 
 /// Pure-Rust multicore CPU software frame verification and count.
@@ -376,14 +461,70 @@ pub fn count_decoded_frames_software_with_progress(
     progress: Option<&Path>,
     duration_us: u64,
 ) -> R<u64> {
+    count_decoded_frames_with_progress_impl(path, progress, duration_us, false)
+}
+
+fn count_decoded_frames_with_progress_impl(
+    path: &Path,
+    progress: Option<&Path>,
+    duration_us: u64,
+    allow_hardware: bool,
+) -> R<u64> {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let tracks = mp4::read_tracks(path)?;
     let video = tracks
         .iter()
         .find(|t| t.is_video())
         .ok_or("The file has no picture track")?;
+    if video.codec == "av01" {
+        let total = video.sizes.len();
+        let mut file =
+            std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
+        let mut count = 0u64;
+        let mut sample = Vec::new();
+        if allow_hardware {
+            let mut decoder =
+                super::hardware_decode::Av1VideoDecoder::from_av1c(&video.avcc_record)?;
+            for index in 0..total {
+                mp4::read_sample_into(&mut file, video, index, &mut sample)?;
+                count += decoder.decode_temporal_unit_checked(&sample)? as u64;
+                if let Some(target) = progress {
+                    if index % 64 == 63 {
+                        let us = if total > 0 {
+                            (u128::from(duration_us) * u128::from(count) / u128::from(total as u64))
+                                as u64
+                        } else {
+                            0
+                        };
+                        let _ = std::fs::write(target, format!("out_time_us={us}\n"));
+                    }
+                }
+            }
+        } else {
+            let mut decoder = super::av1::SoftwareAv1Decoder::from_av1c(&video.avcc_record)?;
+            for index in 0..total {
+                mp4::read_sample_into(&mut file, video, index, &mut sample)?;
+                count += decoder.decode_temporal_unit(&sample)?.len() as u64;
+                if let Some(target) = progress {
+                    if index % 64 == 63 {
+                        let us = if total > 0 {
+                            (u128::from(duration_us) * u128::from(count) / u128::from(total as u64))
+                                as u64
+                        } else {
+                            0
+                        };
+                        let _ = std::fs::write(target, format!("out_time_us={us}\n"));
+                    }
+                }
+            }
+        }
+        if let Some(target) = progress {
+            let _ = std::fs::write(target, format!("out_time_us={duration_us}\n"));
+        }
+        return Ok(count);
+    }
     if !matches!(video.codec.as_str(), "avc1" | "avc3") {
-        return Err("The file does not hold H.264 video".into());
+        return Err("The file does not hold H.264 or AV1 video".into());
     }
     let total = video.sizes.len();
     let progress_path = progress.map(|p| p.to_path_buf());
@@ -466,6 +607,9 @@ pub fn count_decoded_frames_software_with_progress(
                                 let Some(&(first, end)) = segments.get(segment) else {
                                     break;
                                 };
+                                // Multi-threaded GOP verification intentionally uses per-worker
+                                // pure-Rust decoders to avoid creating N concurrent Vulkan devices
+                                // on one verification pass; single-stream scans use VideoDecoder.
                                 let mut decoder =
                                     BaselineH264Decoder::from_avcc(&video.avcc_record)?;
                                 for index in first..end {
@@ -510,16 +654,28 @@ pub fn count_decoded_frames_software_with_progress(
             }
         }
     }
-    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
     let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot read the file: {e}"))?;
     let mut count = 0u64;
     let mut sample = Vec::new();
-    for index in 0..total {
-        mp4::read_sample_into(&mut file, video, index, &mut sample)?;
-        decoder.decode_avcc_sample_checked(&sample)?;
-        count += 1;
-        if index % 256 == 255 {
-            report(count);
+    if allow_hardware {
+        let mut decoder = super::hardware_decode::VideoDecoder::from_avcc(&video.avcc_record)?;
+        for index in 0..total {
+            mp4::read_sample_into(&mut file, video, index, &mut sample)?;
+            decoder.decode_avcc_sample_checked(&sample)?;
+            count += 1;
+            if index % 256 == 255 {
+                report(count);
+            }
+        }
+    } else {
+        let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
+        for index in 0..total {
+            mp4::read_sample_into(&mut file, video, index, &mut sample)?;
+            decoder.decode_avcc_sample_checked(&sample)?;
+            count += 1;
+            if index % 256 == 255 {
+                report(count);
+            }
         }
     }
     report(count);
@@ -900,5 +1056,54 @@ mod tests {
     fn a_picture_that_is_all_black_reads_as_black() {
         let gray = gray_plane(&vec![0u8; 16], 4, 4, 2, 2);
         assert!(gray.iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn av1_mp4_roundtrip_decodes_via_analysis_pipeline() {
+        use super::super::av1::RealAv1Encoder;
+        use super::super::mp4::Mp4Writer;
+        use super::super::types::MediaTags;
+
+        let (w, h) = (64usize, 64usize);
+        let mut enc = RealAv1Encoder::new(w, h, 30, 18, 0);
+        let y0 = vec![144u8; w * h];
+        let u0 = vec![112u8; (w / 2) * (h / 2)];
+        let v0 = vec![148u8; (w / 2) * (h / 2)];
+        let y1 = vec![96u8; w * h];
+        let u1 = vec![140u8; (w / 2) * (h / 2)];
+        let v1 = vec![104u8; (w / 2) * (h / 2)];
+
+        let tu0 = enc.encode_yuv420p(&y0, &u0, &v0, true, true, 0xFF).unwrap();
+        let tu1 = enc.encode_yuv420p(&y1, &u1, &v1, false, true, 1).unwrap();
+        let tu2 = enc.encode_show_existing_frame(0);
+
+        let dir = std::env::temp_dir().join(format!(
+            "disc_library_av1_mp4_roundtrip_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mp4_path = dir.join("av1_test.mp4");
+
+        let mut writer =
+            Mp4Writer::create(&mp4_path, w as u32, h as u32, 30, &MediaTags::default(), &[])
+                .expect("create av01 MP4");
+        writer.set_video_codec(*b"av01", *b"av1C", enc.av1c_record());
+        writer.write_video_sample(&tu0, true).expect("write keyframe");
+        writer.write_video_sample(&tu1, false).expect("write inter");
+        writer.write_video_sample(&tu2, false).expect("write show_existing");
+        writer.finish().expect("finish av01 MP4");
+
+        let track = decode_video(&mp4_path).expect("decode_video decodes av01 MP4");
+        assert_eq!(track.frames.len(), 3);
+        assert_eq!((track.width, track.height), (w, h));
+        assert!((f64::from(track.frames[0].y[0]) - 144.0).abs() < 4.0);
+        assert!((f64::from(track.frames[1].y[0]) - 96.0).abs() < 4.0);
+        assert!((f64::from(track.frames[2].y[0]) - 96.0).abs() < 4.0);
+
+        let counted =
+            count_decoded_frames(&mp4_path).expect("count_decoded_frames decodes av01 MP4");
+        assert_eq!(counted, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

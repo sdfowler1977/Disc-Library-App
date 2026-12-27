@@ -408,10 +408,6 @@ pub fn decode_media(
 
     let run_decode = || -> Result<Value, String> {
         let effective_policy = disc_library::media_pipeline::hw_decode::active_accelerator_policy();
-        let before = disc_library::media_pipeline::hw_decode::execution_telemetry();
-        let before_sessions = before
-            .sessions_hardware
-            .saturating_add(before.sessions_software);
         let started = Instant::now();
 
         let mut file = File::open(input).map_err(|e| format!("Cannot read the file: {e}"))?;
@@ -423,120 +419,116 @@ pub fn decode_media(
         let mut frame_stats: Vec<Value> = Vec::new();
         let mut written_frames: Vec<String> = Vec::new();
 
-        disc_library::media_pipeline::video_track::stream_ordered_video_planar_from(
-            &mut file,
-            video,
-            start_frame,
-            |sample_idx, frame| {
-                let fw = frame.width as usize;
-                let fh = frame.height as usize;
-                if frames_decoded == 0 {
-                    width = fw;
-                    height = fh;
-                }
-                let mut fhash: u64 = 0xcbf2_9ce4_8422_2325;
-                fhash = fnv1a_update(fhash, &frame.width.to_le_bytes());
-                fhash = fnv1a_update(fhash, &frame.height.to_le_bytes());
-                let (bd, luma_min, luma_max, luma_mean) = match &frame.planes {
-                    disc_os_ffi::video_decode::Planes::Eight { y, u, v } => {
-                        fhash = fnv1a_update(fhash, &[8]);
-                        fhash = fnv1a_update(fhash, y);
-                        fhash = fnv1a_update(fhash, u);
-                        fhash = fnv1a_update(fhash, v);
-                        let mut min_v = u16::MAX;
-                        let mut max_v = 0u16;
-                        let mut sum = 0u64;
-                        for &px in y {
-                            let pv = u16::from(px);
-                            min_v = min_v.min(pv);
-                            max_v = max_v.max(pv);
-                            sum += u64::from(px);
-                        }
-                        let mean = if y.is_empty() {
-                            0.0
-                        } else {
-                            sum as f64 / y.len() as f64
-                        };
-                        (8u8, if y.is_empty() { 0 } else { min_v }, max_v, mean)
-                    }
-                    disc_os_ffi::video_decode::Planes::Ten { y, u, v } => {
-                        fhash = fnv1a_update(fhash, &[10]);
-                        let mut min_v = u16::MAX;
-                        let mut max_v = 0u16;
-                        let mut sum = 0u64;
-                        for &px in y {
-                            fhash = fnv1a_update(fhash, &px.to_le_bytes());
-                            min_v = min_v.min(px);
-                            max_v = max_v.max(px);
-                            sum += u64::from(px);
-                        }
-                        for &px in u {
-                            fhash = fnv1a_update(fhash, &px.to_le_bytes());
-                        }
-                        for &px in v {
-                            fhash = fnv1a_update(fhash, &px.to_le_bytes());
-                        }
-                        let mean = if y.is_empty() {
-                            0.0
-                        } else {
-                            sum as f64 / y.len() as f64
-                        };
-                        (10u8, if y.is_empty() { 0 } else { min_v }, max_v, mean)
-                    }
-                };
-                bit_depth = bd;
-                track_digest = fnv1a_update(track_digest, &fhash.to_le_bytes());
-
-                if let Some(out_path) = out {
-                    if out_is_single_ppm {
+        let (decode_res, receipt) =
+            disc_library::media_pipeline::hw_decode::capture_execution_receipt(|| {
+                disc_library::media_pipeline::video_track::stream_ordered_video_planar_from(
+                    &mut file,
+                    video,
+                    start_frame,
+                    |sample_idx, frame| {
+                        let fw = frame.width as usize;
+                        let fh = frame.height as usize;
                         if frames_decoded == 0 {
-                            write_planar_ppm(&frame, out_path)?;
-                            written_frames.push(out_path.display().to_string());
+                            width = fw;
+                            height = fh;
                         }
-                    } else {
-                        let target = out_path.join(format!("frame_{frames_decoded:06}.ppm"));
-                        write_planar_ppm(&frame, &target)?;
-                        written_frames.push(target.display().to_string());
-                    }
-                }
+                        let mut fhash: u64 = 0xcbf2_9ce4_8422_2325;
+                        fhash = fnv1a_update(fhash, &frame.width.to_le_bytes());
+                        fhash = fnv1a_update(fhash, &frame.height.to_le_bytes());
+                        let (bd, luma_min, luma_max, luma_mean) = match &frame.planes {
+                            disc_os_ffi::video_decode::Planes::Eight { y, u, v } => {
+                                fhash = fnv1a_update(fhash, &[8]);
+                                fhash = fnv1a_update(fhash, y);
+                                fhash = fnv1a_update(fhash, u);
+                                fhash = fnv1a_update(fhash, v);
+                                let mut min_v = u16::MAX;
+                                let mut max_v = 0u16;
+                                let mut sum = 0u64;
+                                for &px in y {
+                                    let pv = u16::from(px);
+                                    min_v = min_v.min(pv);
+                                    max_v = max_v.max(pv);
+                                    sum += u64::from(px);
+                                }
+                                let mean = if y.is_empty() {
+                                    0.0
+                                } else {
+                                    sum as f64 / y.len() as f64
+                                };
+                                (8u8, if y.is_empty() { 0 } else { min_v }, max_v, mean)
+                            }
+                            disc_os_ffi::video_decode::Planes::Ten { y, u, v } => {
+                                fhash = fnv1a_update(fhash, &[10]);
+                                let mut min_v = u16::MAX;
+                                let mut max_v = 0u16;
+                                let mut sum = 0u64;
+                                for &px in y {
+                                    fhash = fnv1a_update(fhash, &px.to_le_bytes());
+                                    min_v = min_v.min(px);
+                                    max_v = max_v.max(px);
+                                    sum += u64::from(px);
+                                }
+                                for &px in u {
+                                    fhash = fnv1a_update(fhash, &px.to_le_bytes());
+                                }
+                                for &px in v {
+                                    fhash = fnv1a_update(fhash, &px.to_le_bytes());
+                                }
+                                let mean = if y.is_empty() {
+                                    0.0
+                                } else {
+                                    sum as f64 / y.len() as f64
+                                };
+                                (10u8, if y.is_empty() { 0 } else { min_v }, max_v, mean)
+                            }
+                        };
+                        bit_depth = bd;
+                        track_digest = fnv1a_update(track_digest, &fhash.to_le_bytes());
 
-                if include_frame_stats {
-                    frame_stats.push(json!({
-                        "index": frames_decoded,
-                        "sample_index": sample_idx,
-                        "width": fw,
-                        "height": fh,
-                        "bit_depth": bd,
-                        "luma_min": luma_min,
-                        "luma_max": luma_max,
-                        "luma_mean": luma_mean,
-                        "digest_hex": format!("{fhash:016x}"),
-                    }));
-                }
+                        if let Some(out_path) = out {
+                            if out_is_single_ppm {
+                                if frames_decoded == 0 {
+                                    write_planar_ppm(&frame, out_path)?;
+                                    written_frames.push(out_path.display().to_string());
+                                }
+                            } else {
+                                let target =
+                                    out_path.join(format!("frame_{frames_decoded:06}.ppm"));
+                                write_planar_ppm(&frame, &target)?;
+                                written_frames.push(target.display().to_string());
+                            }
+                        }
 
-                frames_decoded += 1;
-                if let Some(limit) = max_frames {
-                    if frames_decoded >= limit {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            },
-        )?;
+                        if include_frame_stats {
+                            frame_stats.push(json!({
+                                "index": frames_decoded,
+                                "sample_index": sample_idx,
+                                "width": fw,
+                                "height": fh,
+                                "bit_depth": bd,
+                                "luma_min": luma_min,
+                                "luma_max": luma_max,
+                                "luma_mean": luma_mean,
+                                "digest_hex": format!("{fhash:016x}"),
+                            }));
+                        }
+
+                        frames_decoded += 1;
+                        if let Some(limit) = max_frames {
+                            if frames_decoded >= limit {
+                                return Ok(false);
+                            }
+                        }
+                        Ok(true)
+                    },
+                )
+            });
+        decode_res?;
 
         if frames_decoded == 0 {
             return Err("No frames were decoded from the picture track".into());
         }
 
-        let after = disc_library::media_pipeline::hw_decode::execution_telemetry();
-        let after_sessions = after
-            .sessions_hardware
-            .saturating_add(after.sessions_software);
-        let receipt = if after_sessions > before_sessions {
-            after.last
-        } else {
-            None
-        };
         let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         let mut payload = json!({
@@ -758,5 +750,147 @@ pub fn rpc(name: &str, args: &Value) -> Result<Value, String> {
             )
         }
         _ => Err("Unknown accelerator method".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Barrier,
+    };
+
+    #[test]
+    fn concurrent_decode_media_requests_never_select_another_requests_receipt() {
+        use disc_library::media_pipeline::{
+            av1_cpu::Av1SoftwareEncoder,
+            compute::ComputeTopology,
+            h264::{H264EncoderConfig, RealH264Encoder},
+            hw_decode::{record_execution, DecodeExecutionReceipt},
+            mp4::Mp4Writer,
+            types::{MediaTags, MemoryPolicy},
+        };
+
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("concurrent-decode-telemetry");
+
+        // Build real H.264 (6 frames) and real AV1 (2 frames) MP4 inputs.
+        let (w, h) = (64usize, 48usize);
+        let h264_mp4 = data.path.join("real_h264.mp4");
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut cfg = H264EncoderConfig::new(w, h, 30, 600);
+        cfg.keyframe_interval = 3;
+        let mut h264_enc = RealH264Encoder::with_config(cfg);
+        let mut writer =
+            Mp4Writer::create(&h264_mp4, w as u32, h as u32, 30, &MediaTags::default(), &[])
+                .unwrap();
+        writer.set_video_config(h264_enc.avcc_record());
+        for f in 0..6u64 {
+            let mut y = vec![0u8; w * h];
+            for r in 0..h {
+                for c in 0..w {
+                    y[r * w + c] = (((c * 3 + r * 5 + (f as usize) * 19) % 200) + 24) as u8;
+                }
+            }
+            let u = vec![((104 + f * 6) % 220) as u8; (w / 2) * (h / 2)];
+            let v = vec![((144 + f * 4) % 220) as u8; (w / 2) * (h / 2)];
+            let (sample, _) = h264_enc.encode_yuv420p(&topo, &y, &u, &v, f * 33_333, f % 3 == 0);
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+
+        let av1_mp4 = data.path.join("real_av1.mp4");
+        let mut av1_enc = Av1SoftwareEncoder::new(w, h, 8, 0, 2, 1).unwrap();
+        let mut av1_writer =
+            Mp4Writer::create(&av1_mp4, w as u32, h as u32, 30, &MediaTags::default(), &[])
+                .unwrap();
+        av1_writer.set_video_codec(*b"av01", *b"av1C", av1_enc.av1c_record().to_vec());
+        for f in 0..2usize {
+            let y = vec![(60 + f * 50) as u8; w * h];
+            let u = vec![120u8; (w / 2) * (h / 2)];
+            let v = vec![136u8; (w / 2) * (h / 2)];
+            let (sample, is_key) = av1_enc.encode_yuv420p_8bit(&y, &u, &v, f == 0).unwrap();
+            av1_writer.write_video_sample_at(&sample, is_key, 0).unwrap();
+        }
+        av1_writer.finish().unwrap();
+
+        // Concurrently flood process-wide telemetry with a distinct conflicting
+        // hardware receipt while multiple threads decode the real H.264 and AV1
+        // files via `decode_media` with CPU policy.
+        let stop = Arc::new(AtomicBool::new(false));
+        let start_barrier = Arc::new(Barrier::new(4));
+
+        let stop_flood = Arc::clone(&stop);
+        let b_flood = Arc::clone(&start_barrier);
+        let flooder = std::thread::spawn(move || {
+            b_flood.wait();
+            let foreign = DecodeExecutionReceipt {
+                codec: "hevc".into(),
+                planned_decoder: "hardware".into(),
+                actual_decoder: "hardware".into(),
+                adapter: "Foreign Concurrent GPU".into(),
+                adapter_luid: "00000000:0000cafe".into(),
+                frames_decoded: 99,
+                bytes_read_back: 1_048_576,
+                host_transfers: 99,
+                transfer_mode: "staging_readback".into(),
+                surface_pool_bytes: 2_097_152,
+                measured_residency_bytes: 2_097_152,
+                process_video_memory_usage_bytes: 4_194_304,
+                os_video_memory_budget_bytes: 8_589_934_592,
+                unified_memory: true,
+                elapsed_ms: 999.0,
+                fallback_reason: Some("foreign concurrent request".into()),
+            };
+            while !stop_flood.load(Ordering::Relaxed) {
+                record_execution(foreign.clone());
+                std::thread::yield_now();
+            }
+        });
+
+        let mut workers = Vec::new();
+        for worker_idx in 0..3usize {
+            let b = Arc::clone(&start_barrier);
+            let path = if worker_idx % 2 == 0 {
+                h264_mp4.clone()
+            } else {
+                av1_mp4.clone()
+            };
+            let expected_codec = if worker_idx % 2 == 0 { "h264" } else { "av1" };
+            let expected_frames = if worker_idx % 2 == 0 { 6u64 } else { 2u64 };
+            workers.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..8 {
+                    let res = decode_media(&path, None, 0, None, false, Some("cpu"))
+                        .expect("concurrent CPU decode_media must succeed");
+                    assert_eq!(res["codec"], expected_codec, "{res}");
+                    assert_eq!(res["frames_decoded"], expected_frames, "{res}");
+                    assert_eq!(res["requested_policy"], "cpu", "{res}");
+                    assert_eq!(res["planned_decoder"], "software", "{res}");
+                    assert_eq!(res["actual_decoder"], "software", "{res}");
+                    assert_eq!(res["adapter"], "", "{res}");
+                    assert_eq!(res["adapter_luid"], "", "{res}");
+                    assert_eq!(res["transfer_mode"], "cpu_software", "{res}");
+                    assert_eq!(res["bytes_read_back"], 0, "{res}");
+                    assert_eq!(res["host_transfers"], 0, "{res}");
+                    assert_eq!(res["surface_pool_bytes"], 0, "{res}");
+                    assert_eq!(res["measured_residency_bytes"], 0, "{res}");
+                    assert_eq!(res["unified_memory"], false, "{res}");
+                    assert!(
+                        res["fallback_reason"].is_null(),
+                        "concurrent foreign fallback_reason leaked into CPU decode response: {res}"
+                    );
+                }
+            }));
+        }
+
+        for handle in workers {
+            handle.join().expect("decode worker must pass all assertions");
+        }
+        stop.store(true, Ordering::Relaxed);
+        flooder.join().expect("flooder thread must exit cleanly");
     }
 }

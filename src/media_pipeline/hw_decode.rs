@@ -111,12 +111,66 @@ pub struct DecodeTelemetrySnapshot {
 
 static TELEMETRY: OnceLock<Mutex<DecodeTelemetrySnapshot>> = OnceLock::new();
 
+thread_local! {
+    static SCOPED_EXECUTION_RECEIPTS: std::cell::RefCell<Vec<Option<DecodeExecutionReceipt>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct ReceiptCaptureGuard {
+    active: bool,
+}
+
+impl ReceiptCaptureGuard {
+    fn enter() -> Self {
+        SCOPED_EXECUTION_RECEIPTS.with(|stack| {
+            stack.borrow_mut().push(None);
+        });
+        Self { active: true }
+    }
+
+    fn finish(mut self) -> Option<DecodeExecutionReceipt> {
+        self.active = false;
+        SCOPED_EXECUTION_RECEIPTS.with(|stack| stack.borrow_mut().pop().flatten())
+    }
+}
+
+impl Drop for ReceiptCaptureGuard {
+    fn drop(&mut self) {
+        if self.active {
+            SCOPED_EXECUTION_RECEIPTS.with(|stack| {
+                let _ = stack.borrow_mut().pop();
+            });
+        }
+    }
+}
+
 fn telemetry_lock() -> &'static Mutex<DecodeTelemetrySnapshot> {
     TELEMETRY.get_or_init(|| Mutex::new(DecodeTelemetrySnapshot::default()))
 }
 
+/// Execute `f` while capturing the exact [`DecodeExecutionReceipt`] recorded on
+/// the current thread during `f`.
+///
+/// Concurrent decode executions on other threads cannot overwrite or leak into
+/// this capture scope, while process-wide aggregate telemetry continues to
+/// record every completed execution. Nested scopes capture independently and
+/// unwind cleanly if `f` panics.
+pub fn capture_execution_receipt<T, F: FnOnce() -> T>(
+    f: F,
+) -> (T, Option<DecodeExecutionReceipt>) {
+    let guard = ReceiptCaptureGuard::enter();
+    let result = f();
+    let receipt = guard.finish();
+    (result, receipt)
+}
+
 /// Record a measured video decode execution receipt.
 pub fn record_execution(receipt: DecodeExecutionReceipt) {
+    SCOPED_EXECUTION_RECEIPTS.with(|stack| {
+        if let Some(slot) = stack.borrow_mut().last_mut() {
+            *slot = Some(receipt.clone());
+        }
+    });
     let mut guard = telemetry_lock().lock().unwrap_or_else(|e| e.into_inner());
     if receipt.actual_decoder == "hardware" {
         guard.sessions_hardware = guard.sessions_hardware.saturating_add(1);
@@ -1674,15 +1728,14 @@ pub(crate) fn to_yuv_frame(frame: &PlanarFrame) -> Result<DecodedYuvFrame, Strin
             if y.len() < luma_len || u.len() < chroma_len || v.len() < chroma_len {
                 return Err("decoded 8-bit hardware picture planes are truncated".into());
             }
-            Ok(DecodedYuvFrame {
-                width: w,
-                height: h,
-                y: y[..luma_len].to_vec(),
-                u: u[..chroma_len].to_vec(),
-                v: v[..chroma_len].to_vec(),
-                field_order: crate::media_pipeline::h264::H264FieldOrder::Progressive,
-                high_bit_depth: None,
-            })
+            Ok(DecodedYuvFrame::from_8bit_420(
+                w,
+                h,
+                y[..luma_len].to_vec(),
+                u[..chroma_len].to_vec(),
+                v[..chroma_len].to_vec(),
+                crate::media_pipeline::h264::H264FieldOrder::Progressive,
+            ))
         }
         Planes::Ten { y, u, v } => {
             if y.len() < luma_len || u.len() < chroma_len || v.len() < chroma_len {
@@ -2054,5 +2107,134 @@ mod tests {
 
         drop(reservation);
         memory_budget::apply_shared_config(prev);
+    }
+
+    #[test]
+    fn capture_execution_receipt_isolates_concurrent_threads_and_unwinds_cleanly() {
+        use std::sync::{Arc, Barrier};
+
+        let receipt_a = DecodeExecutionReceipt {
+            codec: "h264".into(),
+            planned_decoder: "software".into(),
+            actual_decoder: "software".into(),
+            adapter: String::new(),
+            adapter_luid: String::new(),
+            frames_decoded: 3,
+            bytes_read_back: 0,
+            host_transfers: 0,
+            transfer_mode: "cpu_software".into(),
+            surface_pool_bytes: 0,
+            measured_residency_bytes: 0,
+            process_video_memory_usage_bytes: 0,
+            os_video_memory_budget_bytes: 0,
+            unified_memory: false,
+            elapsed_ms: 4.5,
+            fallback_reason: None,
+        };
+        let receipt_b = DecodeExecutionReceipt {
+            codec: "av1".into(),
+            planned_decoder: "hardware".into(),
+            actual_decoder: "hardware".into(),
+            adapter: "Concurrent Adapter".into(),
+            adapter_luid: "00000000:deadbeef".into(),
+            frames_decoded: 17,
+            bytes_read_back: 98_304,
+            host_transfers: 17,
+            transfer_mode: "staging_readback".into(),
+            surface_pool_bytes: 262_144,
+            measured_residency_bytes: 262_144,
+            process_video_memory_usage_bytes: 524_288,
+            os_video_memory_budget_bytes: 4_294_967_296,
+            unified_memory: false,
+            elapsed_ms: 1.25,
+            fallback_reason: Some("other thread fallback".into()),
+        };
+
+        let barrier_after_a = Arc::new(Barrier::new(2));
+        let barrier_after_b = Arc::new(Barrier::new(2));
+
+        let ra = receipt_a.clone();
+        let rb = receipt_b.clone();
+        let b1_a = Arc::clone(&barrier_after_a);
+        let b2_a = Arc::clone(&barrier_after_b);
+        let handle_a = std::thread::spawn(move || {
+            let ((), captured) = capture_execution_receipt(|| {
+                record_execution(ra.clone());
+                b1_a.wait();
+                // Wait until thread B has overwritten process-wide TELEMETRY.last.
+                b2_a.wait();
+            });
+            captured
+        });
+
+        let b1_b = Arc::clone(&barrier_after_a);
+        let b2_b = Arc::clone(&barrier_after_b);
+        let handle_b = std::thread::spawn(move || {
+            let ((), captured) = capture_execution_receipt(|| {
+                b1_b.wait();
+                record_execution(rb.clone());
+                b2_b.wait();
+            });
+            captured
+        });
+
+        let got_a = handle_a.join().expect("thread A must not panic");
+        let got_b = handle_b.join().expect("thread B must not panic");
+        assert_eq!(
+            got_a.as_ref(),
+            Some(&receipt_a),
+            "thread A must receive its own receipt even after thread B overwrites global last"
+        );
+        assert_eq!(got_b.as_ref(), Some(&receipt_b));
+
+        // A scope that records nothing on its thread must capture None even if
+        // another thread records concurrently.
+        let b_idle_1 = Arc::new(Barrier::new(2));
+        let b_idle_2 = Arc::new(Barrier::new(2));
+        let bi1 = Arc::clone(&b_idle_1);
+        let bi2 = Arc::clone(&b_idle_2);
+        let rb2 = receipt_b.clone();
+        let writer = std::thread::spawn(move || {
+            bi1.wait();
+            record_execution(rb2);
+            bi2.wait();
+        });
+        let ((), empty_capture) = capture_execution_receipt(|| {
+            b_idle_1.wait();
+            b_idle_2.wait();
+        });
+        writer.join().expect("writer thread must not panic");
+        assert_eq!(
+            empty_capture, None,
+            "idle scope must not steal a concurrent thread's receipt"
+        );
+
+        // Nested scopes stay isolated and panicking scopes unwind cleanly.
+        let (inner_res, outer_cap) = capture_execution_receipt(|| {
+            record_execution(receipt_a.clone());
+            let ((), inner_cap) = capture_execution_receipt(|| {
+                record_execution(receipt_b.clone());
+            });
+            inner_cap
+        });
+        assert_eq!(inner_res.as_ref(), Some(&receipt_b));
+        assert_eq!(outer_cap.as_ref(), Some(&receipt_a));
+
+        let panicked = std::panic::catch_unwind(|| {
+            let _ = capture_execution_receipt(|| {
+                record_execution(receipt_b.clone());
+                panic!("simulated panic inside capture scope");
+            });
+        });
+        assert!(panicked.is_err());
+
+        let ((), after_panic) = capture_execution_receipt(|| {
+            record_execution(receipt_a.clone());
+        });
+        assert_eq!(
+            after_panic.as_ref(),
+            Some(&receipt_a),
+            "stack must unwind cleanly after panic"
+        );
     }
 }

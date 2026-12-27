@@ -445,15 +445,14 @@ pub(crate) fn synthesize_gap_frames(
 
             // Restore crisp edge micro-contrast attenuated by bilinear subpixel warping.
             cleanup::cas_luma(&mut out_y, w, h, 0.25);
-            frames.push(DecodedYuvFrame {
-                width: w,
-                height: h,
-                y: out_y,
-                u: out_u,
-                v: out_v,
-                field_order: H264FieldOrder::Unknown,
-                high_bit_depth: None,
-            });
+            frames.push(DecodedYuvFrame::from_8bit_420(
+                w,
+                h,
+                out_y,
+                out_u,
+                out_v,
+                H264FieldOrder::Unknown,
+            ));
         }
         return (frames, GapBridgeKind::MotionInterpolated, mean_bidir_mad);
     }
@@ -536,15 +535,14 @@ pub(crate) fn synthesize_gap_frames(
             }
         }
 
-        frames.push(DecodedYuvFrame {
-            width: w,
-            height: h,
-            y: out_y,
-            u: out_u,
-            v: out_v,
-            field_order: H264FieldOrder::Unknown,
-            high_bit_depth: None,
-        });
+        frames.push(DecodedYuvFrame::from_8bit_420(
+            w,
+            h,
+            out_y,
+            out_u,
+            out_v,
+            H264FieldOrder::Unknown,
+        ));
     }
     (frames, GapBridgeKind::SceneCutDissolve, mean_bidir_mad)
 }
@@ -737,15 +735,7 @@ mod tests {
                 }
             }
         }
-        DecodedYuvFrame {
-            width: w,
-            height: h,
-            y,
-            u,
-            v,
-            field_order: H264FieldOrder::Unknown,
-            high_bit_depth: None,
-        }
+        DecodedYuvFrame::from_8bit_420(w, h, y, u, v, H264FieldOrder::Unknown)
     }
 
     fn luma_psnr(a: &[u8], b: &[u8]) -> f64 {
@@ -795,24 +785,22 @@ mod tests {
     #[test]
     fn hard_scene_cut_uses_cinematic_dissolve_without_artifacts() {
         let (w, h) = (160, 96);
-        let left = DecodedYuvFrame {
-            width: w,
-            height: h,
-            y: vec![24u8; w * h],
-            u: vec![90u8; (w / 2) * (h / 2)],
-            v: vec![160u8; (w / 2) * (h / 2)],
-            field_order: H264FieldOrder::Unknown,
-            high_bit_depth: None,
-        };
-        let right = DecodedYuvFrame {
-            width: w,
-            height: h,
-            y: vec![210u8; w * h],
-            u: vec![160u8; (w / 2) * (h / 2)],
-            v: vec![95u8; (w / 2) * (h / 2)],
-            field_order: H264FieldOrder::Unknown,
-            high_bit_depth: None,
-        };
+        let left = DecodedYuvFrame::from_8bit_420(
+            w,
+            h,
+            vec![24u8; w * h],
+            vec![90u8; (w / 2) * (h / 2)],
+            vec![160u8; (w / 2) * (h / 2)],
+            H264FieldOrder::Unknown,
+        );
+        let right = DecodedYuvFrame::from_8bit_420(
+            w,
+            h,
+            vec![210u8; w * h],
+            vec![160u8; (w / 2) * (h / 2)],
+            vec![95u8; (w / 2) * (h / 2)],
+            H264FieldOrder::Unknown,
+        );
         let (synth, kind, _mad) = synthesize_gap_frames(&left, None, &right, None, 5);
         assert_eq!(synth.len(), 5);
         assert_eq!(kind, GapBridgeKind::SceneCutDissolve);

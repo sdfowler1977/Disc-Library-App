@@ -266,6 +266,34 @@ pub fn decode_video(path: &Path) -> R<VideoTrack> {
     })
 }
 
+/// Stream ordered video frames (`avc1`/`avc3`, `hvc1`/`hev1`, `av01`) using
+/// the active platform hardware-first pipeline:
+/// - On Windows: D3D11VA hardware decode (`hw_decode`) with CPU fallback.
+/// - On non-Windows (Linux): Vulkan Video (`hardware_decode`) via
+///   `analysis::stream_ordered_video_frames` for H.264/AV1 when hardware is
+///   not disabled by the active accelerator policy, and `video_track` for HEVC
+///   or explicit CPU policy.
+pub fn stream_ordered_platform_video_frames(
+    file: &mut std::fs::File,
+    video: &mp4::Mp4Track,
+    on_frame: impl FnMut(usize, DecodedYuvFrame) -> R<bool>,
+) -> R<()> {
+    #[cfg(windows)]
+    {
+        stream_ordered_video_frames_from(file, video, 0, on_frame)
+    }
+    #[cfg(not(windows))]
+    {
+        if matches!(video.codec.as_str(), "avc1" | "avc3" | "av01")
+            && hw_decode::disabled_reason().is_none()
+        {
+            analysis::stream_ordered_video_frames(file, video, on_frame)
+        } else {
+            stream_ordered_video_frames_from(file, video, 0, on_frame)
+        }
+    }
+}
+
 /// Stream the pictures of an H.264, HEVC, or AV1 MP4 track starting from
 /// `start` in display order, preferring hardware decode when enabled by policy
 /// and falling back truthfully to CPU software.
@@ -459,15 +487,14 @@ fn hevc_frame_to_decoded_yuv(
             );
         }
     }
-    DecodedYuvFrame {
-        width: frame.width,
-        height: frame.height,
-        y: frame.y,
-        u: frame.u,
-        v: frame.v,
-        field_order: H264FieldOrder::Progressive,
-        high_bit_depth: None,
-    }
+    DecodedYuvFrame::from_8bit_420(
+        frame.width,
+        frame.height,
+        frame.y,
+        frame.u,
+        frame.v,
+        H264FieldOrder::Progressive,
+    )
 }
 
 fn stream_ordered_hevc_frames_from_software(
@@ -1136,15 +1163,14 @@ mod tests {
             0,
             true,
             |_file, _track, _start, cb| {
-                let dummy = DecodedYuvFrame {
-                    width: w,
-                    height: h,
-                    y: y0.clone(),
-                    u: u.clone(),
-                    v: v.clone(),
-                    field_order: H264FieldOrder::Progressive,
-                    high_bit_depth: None,
-                };
+                let dummy = DecodedYuvFrame::from_8bit_420(
+                    w,
+                    h,
+                    y0.clone(),
+                    u.clone(),
+                    v.clone(),
+                    H264FieldOrder::Progressive,
+                );
                 match cb(0, dummy) {
                     Ok(_) => Ok(HardwareRunStats::default()),
                     Err(error) => Err(StreamError::Consumer {
