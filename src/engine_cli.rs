@@ -4878,6 +4878,7 @@ pub fn help() -> String {
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
          --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
+         --studio CONNECTION_FILE dvd_remote JSON      DVD or Blu-ray virtual remote\n\
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
          --studio CONNECTION_FILE disc_mastering JSON  Optical disc mastering and burn operation\n\
          --playbook-list | --playbook-run NAME [--var KEY=VALUE]    List or execute capture playbooks\n\
@@ -4917,6 +4918,10 @@ pub fn help() -> String {
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
 --captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
 --captions decode_cea   '{"source":"movie.mp4","output":"captions.srt","format":"srt","cea_channel":"cc1"}'
+--dvd-remote inspect    '{"source":"disc"}'
+--dvd-remote press      '{"source":"disc","button":"next"}'
+--dvd-remote jump       '{"source":"disc","title":1,"chapter":2}'
+--dvd-remote keymap     '{"keymap":"apply","alias":"ok","button":"enter"}'
 --disc-mastering list_burners
 --disc-mastering master_iso '{"sources":["movie.mp4"],"output":"archive.iso","volume_label":"ARCHIVE","filesystem":"iso9660_udf"}'
 --disc-mastering append_session '{"image":"archive.iso","sources":["notes.txt"]}'
@@ -4930,6 +4935,7 @@ pub fn help() -> String {
 Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous.
 Audio formats (input and output): WAV, FLAC, ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG, Opus, MP4, MKV, MOV (plus legacy container inputs).
+Remote settings: dvd_remote.default_audio_language, dvd_remote.default_subtitle_language, dvd_remote.auto_skip_warnings, dvd_remote.resume_last_position, dvd_remote.repeat_delay_ms.
 Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
@@ -4966,6 +4972,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         name,
         "transport_srt"
             | "render_queue"
+            | "dvd_remote"
             | "network_delivery"
             | "memory_budget"
             | "output_projector"
@@ -4984,6 +4991,9 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "whep_studio"
     ) {
         return Err("Expected a JSON object".into());
+    }
+    if name == "dvd_remote" {
+        reject_duplicate_json_keys(body)?;
     }
     let mut values: serde_json::Map<String, Value> =
         serde_json::from_str(body).map_err(|e| e.to_string())?;
@@ -5393,6 +5403,9 @@ fn operation_defaults_inner(
         validate_strict_operation_fields(name, &values)?;
         crate::sound::validate_saved_audio_operation_defaults(name, &values)?;
     }
+    if name == "dvd_remote" {
+        crate::dvd_remote::validate_defaults(&values)?;
+    }
     if name == "capture_playbooks" {
         if let Some(limits) = values.get("limits") {
             crate::capture_playbooks::PlaybookLimits::from_json(limits)?;
@@ -5679,7 +5692,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route" | "photo_slideshow"
+        "audio_loudness" | "audio_mastering" | "audio_route" | "dvd_remote" | "photo_slideshow"
     ) {
         reject_duplicate_json_keys(input)?;
     }
@@ -5786,7 +5799,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "color_scopes" | "caption_burn_in" | "disc_mastering" | "photo_slideshow") {
+    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "caption_burn_in" | "disc_mastering" | "photo_slideshow") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -5893,6 +5906,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "audio_track_splitter" => Some("audio_track_splitter."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "dvd_remote" => Some("dvd_remote."),
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
         "caption_burn_in" => Some("caption_burn_in."),
@@ -6341,12 +6355,42 @@ fn live_layout_context(
     Ok((request.clone(), monitors))
 }
 
+pub(crate) fn gui_dvd_remote_with_frame(
+    input: &str,
+) -> R<(Value, Option<crate::dvd_remote::DecodedFrame>)> {
+    let x = operation_input("dvd_remote", input, true)?;
+    if x["action"] == "window" {
+        let report = crate::dvd_remote_window::window_operation(&x, &crate::queue::home())?;
+        return Ok((report, None));
+    }
+    let (report, frame) = crate::dvd_remote::operation_with_frame(&x, &crate::queue::home())?;
+    if let Some(source) = report["source"].as_str() {
+        crate::dvd_remote_window::notify_window_update(Path::new(source), &report, frame.as_ref());
+    }
+    Ok((report, frame))
+}
+
 fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::photo_slideshow::Progress>) -> R<Value> {
     use crate::*;
     let x = operation_input(name, input, gui)?;
     sync_memory_budget_settings()?;
     let result = match name {
         "dvd_nav" => dvd_nav::operation(&x),
+        "dvd_remote" => {
+            if x["action"] == "window" {
+                dvd_remote_window::window_operation(&x, &queue::home())
+            } else {
+                let (report, frame) = dvd_remote::operation_with_frame(&x, &queue::home())?;
+                if let Some(source) = report["source"].as_str() {
+                    dvd_remote_window::notify_window_update(
+                        Path::new(source),
+                        &report,
+                        frame.as_ref(),
+                    );
+                }
+                Ok(report)
+            }
+        }
         "render_queue" => render::operation(&x),
         "photo_slideshow" => photo_slideshow::operation(&x, movie.unwrap_or(&Default::default())),
         "disc_mastering" => disc_mastering::operation(&x),
