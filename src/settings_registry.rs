@@ -57,23 +57,25 @@ use std::path::Path;
 // The modes
 // ---------------------------------------------------------------------------
 
-/// The two modes the program runs.
+/// The two professional modes the program runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Mode {
-    /// The mode that records what plays, hands free.
-    Basic,
-    /// The mode that composites a scene and encodes it to a file.
+    /// Automated professional mode: hands-free disc/file conversion and
+    /// streamlined streaming capture with full professional output parity.
+    Standard,
+    /// Full manual studio mode: multi-layer scenes, live compositor, mixer,
+    /// and complete manual broadcast controls.
     Professional,
 }
 
 impl Mode {
     /// Both modes, in the order the program offers them.
-    pub const ALL: [Mode; 2] = [Mode::Basic, Mode::Professional];
+    pub const ALL: [Mode; 2] = [Mode::Standard, Mode::Professional];
 
     /// The name the program shows for the mode.
     pub fn label(self) -> &'static str {
         match self {
-            Mode::Basic => "Basic Mode",
+            Mode::Standard => "Standard Mode",
             Mode::Professional => "Professional Mode",
         }
     }
@@ -81,17 +83,17 @@ impl Mode {
     /// The name the mode is stored under.
     pub fn key(self) -> &'static str {
         match self {
-            Mode::Basic => "basic",
+            Mode::Standard => "standard",
             Mode::Professional => "professional",
         }
     }
 
-    /// Read a stored mode name. The name the earlier builds saved for the
-    /// professional mode is read as the professional mode, so a saved file
-    /// keeps working.
+    /// Read a stored mode name. Legacy names saved by earlier builds
+    /// (`basic` -> Standard, `advanced` -> Professional) migrate seamlessly so
+    /// saved files keep working.
     pub fn parse(text: &str) -> Option<Mode> {
         match text.trim().to_ascii_lowercase().as_str() {
-            "basic" => Some(Mode::Basic),
+            "standard" | LEGACY_STANDARD_MODE => Some(Mode::Standard),
             "professional" | LEGACY_PROFESSIONAL_MODE => Some(Mode::Professional),
             _ => None,
         }
@@ -99,10 +101,10 @@ impl Mode {
 }
 
 /// The modes that show every setting.
-const BOTH_MODES: &[Mode] = &[Mode::Basic, Mode::Professional];
-/// The modes that show the basic capture settings.
-const BASIC_ONLY: &[Mode] = &[Mode::Basic];
-/// The modes that show the professional capture settings.
+const BOTH_MODES: &[Mode] = &[Mode::Standard, Mode::Professional];
+/// The modes that show the automated Standard capture settings.
+const STANDARD_ONLY: &[Mode] = &[Mode::Standard];
+/// The modes that show the manual Professional studio capture settings.
 const PROFESSIONAL_ONLY: &[Mode] = &[Mode::Professional];
 
 // ---------------------------------------------------------------------------
@@ -989,6 +991,8 @@ pub enum Rule {
     SourceFiltersJson,
     /// Optional ISO 639-1/639-2 language specification for recorded audio tracks.
     AudioTrackLanguages,
+    /// Positive rational (`N/D`) or decimal frame rate text (e.g. `"25"`, `"29.97"`, `"30000/1001"`).
+    RationalFrameRate,
 }
 
 impl Rule {
@@ -1253,8 +1257,44 @@ impl Rule {
                 Some(text) => parse_audio_track_languages(text).map(|_| ()),
                 None => Err("output.audio_track_languages must be text".to_owned()),
             },
+            Rule::RationalFrameRate => match value.as_text() {
+                Some(text) => validate_rational_frame_rate(text),
+                None => Err("frame rate must be a rational or decimal string".to_owned()),
+            },
         }
     }
+}
+
+fn validate_rational_frame_rate(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("frame rate must not be empty".to_owned());
+    }
+    if let Some((n_str, d_str)) = trimmed.split_once('/') {
+        let num = n_str
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("invalid rational frame rate {raw:?}"))?;
+        let den = d_str
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("invalid rational frame rate {raw:?}"))?;
+        if num == 0 || den == 0 {
+            return Err(format!(
+                "frame rate numerator and denominator must be greater than zero (got {raw:?})"
+            ));
+        }
+        return Ok(());
+    }
+    let val = trimmed
+        .parse::<f64>()
+        .map_err(|_| format!("invalid frame rate {raw:?}"))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(format!(
+            "frame rate must be a finite number greater than zero (got {raw:?})"
+        ));
+    }
+    Ok(())
 }
 
 /// The largest value a setting may hold, when the world imposes one.
@@ -1458,6 +1498,9 @@ pub const CAPTURE_FRAGMENT_BYTES: i64 = 256 * 1024;
 
 /// The key the assistant switch is stored under.
 pub const ASSISTANT_KEY: &str = "cap.ai";
+
+/// The name the earlier builds saved for the Standard mode.
+const LEGACY_STANDARD_MODE: &str = "basic";
 
 /// The name the earlier builds saved for the professional mode.
 const LEGACY_PROFESSIONAL_MODE: &str = "advanced";
@@ -1670,8 +1713,8 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             "Capture mode",
             ValueType::Text,
             Unit::Choice,
-            SettingValue::Text("basic".to_owned()),
-            Rule::Choice(&["basic", "professional"]),
+            SettingValue::Text("standard".to_owned()),
+            Rule::Choice(&["standard", "professional"]),
             BOTH_MODES,
             3,
         ),
@@ -1693,7 +1736,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1703,7 +1746,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1713,7 +1756,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1723,7 +1766,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1733,7 +1776,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1743,7 +1786,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Choice,
             SettingValue::Text("auto".to_owned()),
             Rule::Choice(&["auto", "primary"]),
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1753,7 +1796,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::FramesPerSecond,
             SettingValue::Int(30),
             Rule::Positive,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             3,
         ),
         descriptor(
@@ -1763,7 +1806,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Level,
             SettingValue::Int(12),
             Rule::Positive,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1773,7 +1816,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Level,
             SettingValue::Int(25),
             Rule::NonNegative,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1783,7 +1826,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Fraction,
             SettingValue::Float(0.1),
             Rule::Fraction,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1793,7 +1836,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Seconds,
             SettingValue::Int(10),
             Rule::NonNegative,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1803,7 +1846,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Minutes,
             SettingValue::Int(0),
             Rule::NonNegative,
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         descriptor(
@@ -1813,7 +1856,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Choice,
             SettingValue::Text("none".to_owned()),
             Rule::Choice(&["none", "1080", "1440", "2160"]),
-            BASIC_ONLY,
+            STANDARD_ONLY,
             2,
         ),
         // The professional capture: a composed scene, encoded to a file.
@@ -2085,7 +2128,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Choice,
             SettingValue::Text("vbr".to_owned()),
             Rule::Choice(&["vbr", "vbr_2pass", "cbr", "crf", "cqp"]),
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2095,7 +2138,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::KilobitsPerSecond,
             SettingValue::Int(0),
             Rule::NonNegative,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2105,7 +2148,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Level,
             SettingValue::Int(18),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2115,7 +2158,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Level,
             SettingValue::Int(10),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2125,7 +2168,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Level,
             SettingValue::Int(46),
             Rule::Positive,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         // The sound: the level, the ceiling and the limiter around it.
@@ -2304,7 +2347,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
                 "deformable_mamba",
                 "streaming_diffusion",
             ]),
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             3,
         ),
         descriptor(
@@ -2384,7 +2427,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::None,
             SettingValue::Bool(true),
             Rule::Boolean,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2394,7 +2437,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Fraction,
             SettingValue::Float(0.24),
             Rule::Fraction,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2404,7 +2447,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Unit::Fraction,
             SettingValue::Float(0.25),
             Rule::Fraction,
-            PROFESSIONAL_ONLY,
+            BOTH_MODES,
             2,
         ),
         descriptor(
@@ -2778,11 +2821,17 @@ fn built_in_presets() -> BTreeMap<Mode, BTreeMap<String, SettingValue>> {
     basic.insert("studio.studio_mode".to_owned(), SettingValue::Bool(false));
     basic.insert("video.fps_num".to_owned(), SettingValue::Int(30));
     basic.insert("audio.bit_depth".to_owned(), SettingValue::Int(16));
-    for key in ["capture.auto_grab", "capture.auto_crop", "capture.auto_upscale",
-                "capture.auto_start", "capture.auto_levels", "capture.auto_calculate"] {
+    for key in [
+        "capture.auto_grab",
+        "capture.auto_crop",
+        "capture.auto_upscale",
+        "capture.auto_start",
+        "capture.auto_levels",
+        "capture.auto_calculate",
+    ] {
         basic.insert(key.to_owned(), SettingValue::Bool(true));
     }
-    presets.insert(Mode::Basic, basic);
+    presets.insert(Mode::Standard, basic);
 
     let mut professional = BTreeMap::new();
     professional.insert("cap.pro.fps".to_owned(), SettingValue::Int(30));
@@ -2989,7 +3038,7 @@ impl SettingsRegistry {
     pub fn mode(&self) -> Mode {
         self.mode_value()
             .and_then(|(value, _)| value.as_text().and_then(Mode::parse))
-            .unwrap_or(Mode::Basic)
+            .unwrap_or(Mode::Standard)
     }
 
     /// The mode value and the layer it came from.
@@ -3216,7 +3265,7 @@ impl SettingsRegistry {
             if !known {
                 return Err(RegistryError::Refused {
                     key: descriptor.key.to_owned(),
-                    reason: "the capture mode must be the basic mode or the professional mode".into(),
+                    reason: "the capture mode must be the standard mode or the professional mode".into(),
                 });
             }
             return Ok(());
@@ -3308,7 +3357,7 @@ impl SettingsRegistry {
                 .iter()
                 .copied()
                 .find(|m| *m != self.mode())
-                .unwrap_or(Mode::Basic);
+                .unwrap_or(Mode::Standard);
             return Err(RegistryError::WrongMode {
                 key: descriptor.key.to_owned(),
                 mode: owner,
@@ -3498,7 +3547,7 @@ impl SettingsRegistry {
                 .iter()
                 .copied()
                 .find(|m| *m != self.mode())
-                .unwrap_or(Mode::Basic);
+                .unwrap_or(Mode::Standard);
             return Err(RegistryError::WrongMode {
                 key: descriptor.key.to_owned(),
                 mode: owner,
@@ -4243,6 +4292,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"speed":1}"#,
     ),
     (
+        "alpha_channel_export",
+        "Alpha channel export (source, output, format, container, alpha, source_alpha, background)",
+        "{}",
+    ),
+    (
         "keyframe_motion",
         "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
@@ -4435,7 +4489,12 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "legacy_intake",
-        "Legacy tape survey and demux (source or sources)",
+        "Legacy tape and container intake (probe, inspect, demux, convert, remux, batch survey, Premiere rate control and mezzanine)",
+        r#"{}"#,
+    ),
+    (
+        "radio_podcast",
+        "Streaming internet radio ICY capture with song splitting and ID3 tags, parallel multi-station capture, requested-track wishlist, podcast RSS/Atom download, and recording scheduler",
         r#"{}"#,
     ),
     (
@@ -4673,6 +4732,34 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Text("auto".into()),
         Rule::Choice(&["auto", "gpu", "npu", "cpu"]),
         BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.format", "Alpha channel export format", ValueType::Text, Unit::Choice,
+        SettingValue::Text("prores_4444".into()),
+        Rule::Choice(&["prores_4444", "prores_4444_xq", "uncompressed_rgba"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.container", "Alpha channel export container", ValueType::Text, Unit::Choice,
+        SettingValue::Text("mov".into()),
+        Rule::Choice(&["mov", "mkv"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.alpha", "Exported colour against the alpha channel", ValueType::Text, Unit::Choice,
+        SettingValue::Text("keep".into()),
+        Rule::Choice(&["keep", "premultiplied", "straight", "discard"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.source_alpha", "How the source stores colour against its alpha channel", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "straight", "premultiplied"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.background", "Background colour used when the alpha channel is discarded", ValueType::Text, Unit::None,
+        SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
     ));
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),
@@ -5463,6 +5550,74 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    entries.push(descriptor(
+        "legacy_intake.default_output_container",
+        "Default output container for legacy intake conversion",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("mp4".into()),
+        Rule::Choice(&["mp4", "hybrid_mp4", "mkv", "mov", "webm", "wav", "flac"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "legacy_intake.default_tv_system",
+        "Default television system for legacy tape intake",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "ntsc", "pal"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "legacy_intake.fallback_fps",
+        "Fallback frame rate for untimed legacy transport streams (rational or decimal, e.g. 25, 29.97, 30000/1001)",
+        ValueType::Text,
+        Unit::FramesPerSecond,
+        SettingValue::Text("25".into()),
+        Rule::RationalFrameRate,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "legacy_intake.workers",
+        "Batch legacy intake parallel workers (zero for automatic multicore)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    for (key, label, value) in [
+        (
+            "legacy_intake.preserve_timecode",
+            "Preserve the source timecode in legacy intake outputs",
+            true,
+        ),
+        (
+            "legacy_intake.strict_header_validation",
+            "Reject truncated or corrupt legacy tape and container headers",
+            true,
+        ),
+        (
+            "legacy_intake.demux_extract_audio",
+            "Extract source audio streams during legacy intake demux",
+            true,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(value),
+            Rule::Boolean,
+            BOTH_MODES,
+            1,
+        ));
+    }
     // The timecode burn-in draws its overlays from the settings registry, so
     // every knob the job draws with is set here and not only in the request.
     // The gate that turns the burn-in on is not one of them: it belongs to
@@ -6954,6 +7109,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "proxy_smartrender"
         || key == "time_remap"
         || key.starts_with("time_remap.")
+        || key == "alpha_channel_export"
+        || key.starts_with("alpha_channel_export.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
         || key == "preview_viewport"

@@ -171,7 +171,11 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         "native_ui",
         crate::radio_podcast::default_schedule_poll_interval(),
     );
-    let _radio_scheduler = crate::radio_recorder::attach_global_scheduler_default();
+    let _radio_podcast_scheduler = crate::radio_podcast::SchedulerGuard::start(
+        crate::queue::home(),
+        crate::radio_podcast::DEFAULT_SCHEDULER_POLL_MS,
+    );
+    let _radio_recorder_scheduler = crate::radio_recorder::attach_global_scheduler_default();
     {
         let poll_ms = crate::bridge::configured_broadcast_schedule_poll_ms();
         let mode = crate::engine_cli::effective_memory_budget_policy()

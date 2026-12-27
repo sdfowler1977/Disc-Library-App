@@ -15,7 +15,7 @@ mod autopilot;
 mod bridge;
 mod capture;
 mod capture_select;
-#[allow(dead_code)] mod audio_sub_widgets;
+mod audio_sub_widgets;
 #[allow(dead_code)] mod capture_widgets;
 mod capture_studio_widgets;
 // The capture engine tree is reached from the product, but several of its
@@ -38,7 +38,7 @@ mod queue_widgets;
 #[allow(dead_code)] mod restore_widgets;
 #[allow(dead_code)] mod disc_optical;
 mod drive_health;
-#[allow(dead_code)] mod legacy_intake;
+use disc_library::{legacy_intake, radio_podcast, tape_media, vhs_restore, vhs_tbc};
 mod drive_watcher;
 pub use disc_library::mezzanine_codecs;
 pub use disc_library::overrides;
@@ -67,7 +67,7 @@ mod timecode_slate;
 #[allow(dead_code)] mod studio_widgets;
 #[allow(dead_code)]
 mod delivery_profiles;
-#[allow(dead_code)] mod codec_widgets;
+mod codec_widgets;
 mod detail;
 mod detail_reconstruct;
 mod engine_cli;
@@ -102,13 +102,11 @@ mod projector_window;
 mod quality;
 mod recipe_history;
 mod restoration;
-mod tape_media;
 mod vhs_calibration;
-mod vhs_restore;
-mod vhs_tbc;
 mod grain_dither;
 mod footage;
 mod legacy_footage;
+mod alpha_channel;
 mod captions_operation;
 mod edit;
 mod sound;
@@ -129,7 +127,7 @@ mod serve_controls;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, stream_ingest, transport_srt};
 use disc_library::{scaling_widgets, memory_budget};
 use disc_library::{streaming_outputs, stream_health, hdr_replay_widgets, monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, radio_podcast, radio_recorder, broadcast_capture, disc_mastering, render_queue, scene_collections, captions_engine, tape_audio};
+use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, radio_recorder, broadcast_capture, disc_mastering, render_queue, scene_collections, captions_engine, tape_audio};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/remote_disc.rs"]
@@ -311,9 +309,18 @@ fn main() {
     // shape falls through to command::cli, which routes it to the operation of
     // the same name, exactly as --dvd-nav does.
     if a.get(1).is_some_and(|s| s == "--legacy-intake")
-        && !a.get(2).is_some_and(|s| s.trim_start().starts_with('{'))
+        && !a.iter().skip(2).take(2).any(|s| s.trim_start().starts_with('{'))
     {
-        let text = legacy_intake::cli(&a).unwrap_or_default();
+        if let Err(error) = engine_cli::sync_memory_budget_settings() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        let defaults = engine_cli::operation_input("legacy_intake", "{}", false)
+            .unwrap_or_else(|error| {
+                eprintln!("{error}");
+                std::process::exit(1);
+            });
+        let text = legacy_intake::positional_survey(&a, &defaults).unwrap_or_default();
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
             if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
                 eprintln!("{err}");

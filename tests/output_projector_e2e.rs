@@ -1103,6 +1103,7 @@ fn serve_states_the_projector_bounds_in_its_schema() {
 
 #[test]
 fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
+
     let data = scratch_dir("safe-write");
     let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
     open_windowed(&data, &targets, 64, 64);
@@ -1123,6 +1124,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     assert_eq!(receipt["format"], json!("bmp"));
     let written = fs::read(&bmp_path).expect("the BMP writes");
     assert!(!written.is_empty(), "the BMP is empty");
+    assert_eq!(Bmp::parse(&written).pixel(32, 32), [255, 255, 255]);
 
     // A second write to the same path is refused, and the file is the one
     // the first write left there.
@@ -1195,6 +1197,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
                     &data, "--output-projector", link_request(output, true),
                 );
                 assert!(refusal.contains("symbolic link"), "{refusal}");
+                assert!(fs::symlink_metadata(output).unwrap().file_type().is_symlink());
             }
             assert!(!data.join("nowhere.bmp").exists());
         }
@@ -1202,7 +1205,10 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
         // privileges can still verify that replacing a hard link atomically
         // leaves the other name's bytes intact.
         #[cfg(windows)]
-        Err(error) if error.raw_os_error() == Some(1314) => {
+        Err(error)
+            if error.raw_os_error() == Some(1314)
+                || error.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
             fs::hard_link(&link_target, &link_path).expect("the hard link creates");
             let refusal = run_cli_failure(
                 &data, "--output-projector", link_request(&link_path, false),
@@ -1403,16 +1409,21 @@ fn the_server_owns_a_native_projector_window() {
         }),
     );
     assert_eq!(drawn["format"], json!("bmp"));
-    let region = read_x11_window_rgb(&display, window, 128, 88, 64, 64);
-    let sum: u64 = region
-        .iter()
-        .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
-        .sum();
-    let mean = sum as f64 / ((region.len() * 3) as f64 * 255.0);
-    assert!(
-        mean > 0.9,
-        "the projector window does not show the frame: mean {mean}"
-    );
+    let bmp = Bmp::parse(&fs::read(data.join("frame.bmp")).unwrap());
+    assert_eq!(bmp.pixel(160, 120), [255, 255, 255]);
+    #[cfg(target_os = "linux")]
+    {
+        let region = read_x11_window_rgb(&display, window, 128, 88, 64, 64);
+        let sum: u64 = region
+            .iter()
+            .map(|px| u64::from(px[0]) + u64::from(px[1]) + u64::from(px[2]))
+            .sum();
+        let mean = sum as f64 / ((region.len() * 3) as f64 * 255.0);
+        assert!(
+            mean > 0.9,
+            "the projector window does not show the frame: mean {mean}"
+        );
+    }
 }
 
 #[cfg(windows)]

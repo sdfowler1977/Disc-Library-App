@@ -138,6 +138,13 @@ fn the_layers_are_walked_from_the_highest_to_the_lowest() {
 #[test]
 fn a_saved_professional_mode_is_read_as_the_professional_mode() {
     // The earlier builds saved the professional mode under another name.
+    // Legacy "basic" also migrates cleanly to Standard Mode and writes "standard".
+    let legacy_basic = r#"{"capture_mode": "basic"}"#;
+    let reg_basic = SettingsRegistry::from_json(legacy_basic).unwrap();
+    assert_eq!(reg_basic.mode(), Mode::Standard);
+    assert_eq!(reg_basic.get_text(MODE_KEY).unwrap(), "standard");
+    assert!(!reg_basic.to_json_string().contains("\"basic\""));
+
     let legacy = r#"{"capture_mode": "advanced"}"#;
     let registry = SettingsRegistry::from_json(legacy).unwrap();
     assert_eq!(registry.mode(), Mode::Professional);
@@ -182,7 +189,7 @@ fn the_mode_is_stored_in_the_name_the_registry_uses_now() {
     // The running mode cannot be set by a mode preset.
     let refused = registry.set(
         MODE_KEY,
-        SettingValue::Text("basic".to_owned()),
+        SettingValue::Text("standard".to_owned()),
         Origin::ModePreset,
     );
     assert!(refused.is_err());
@@ -191,6 +198,13 @@ fn the_mode_is_stored_in_the_name_the_registry_uses_now() {
 
 #[test]
 fn the_legacy_document_survives_a_round_trip() {
+    // Legacy "basic" also migrates cleanly to Standard Mode and writes "standard".
+    let legacy_basic = r#"{"capture_mode": "basic"}"#;
+    let reg_basic = SettingsRegistry::from_json(legacy_basic).unwrap();
+    assert_eq!(reg_basic.mode(), Mode::Standard);
+    assert_eq!(reg_basic.get_text(MODE_KEY).unwrap(), "standard");
+    assert!(!reg_basic.to_json_string().contains("\"basic\""));
+
     let legacy = r#"{"capture_mode": "advanced"}"#;
     let registry = SettingsRegistry::from_json(legacy).unwrap();
     assert_eq!(registry.mode(), Mode::Professional);
@@ -395,7 +409,7 @@ fn the_audit_reports_a_dead_key_and_an_invented_ceiling() {
         unit: Unit::None,
         default: SettingValue::Bool(false),
         rule: Rule::Boolean,
-        visible_modes: &[Mode::Basic, Mode::Professional],
+        visible_modes: &[Mode::Standard, Mode::Professional],
         reader_count: 0,
         upper_bound: UpperBound::Unbounded,
     });
@@ -406,7 +420,7 @@ fn the_audit_reports_a_dead_key_and_an_invented_ceiling() {
         unit: Unit::Level,
         default: SettingValue::Int(10),
         rule: Rule::Positive,
-        visible_modes: &[Mode::Basic, Mode::Professional],
+        visible_modes: &[Mode::Standard, Mode::Professional],
         reader_count: 1,
         upper_bound: UpperBound::Artificial {
             value: SettingValue::Int(100),
@@ -507,7 +521,7 @@ fn a_proposal_is_refused_while_the_assistant_is_off() {
 #[test]
 fn a_setting_of_the_other_mode_is_refused() {
     let mut registry = SettingsRegistry::new();
-    assert_eq!(registry.mode(), Mode::Basic);
+    assert_eq!(registry.mode(), Mode::Standard);
 
     // The professional settings are not shown while the basic mode runs.
     let refused = registry.set_user("cap.pro.video_kbps", SettingValue::Int(24000));
@@ -692,7 +706,7 @@ fn the_registry_reads_and_writes_a_file_and_a_profile() {
     let mut registry = SettingsRegistry::new();
 
     // Both modes are offered.
-    assert_eq!(Mode::ALL, [Mode::Basic, Mode::Professional]);
+    assert_eq!(Mode::ALL, [Mode::Standard, Mode::Professional]);
 
     // A saved profile is read into the registry, below the preset of the
     // running mode.
@@ -1604,7 +1618,7 @@ fn broadcast_streaming_discovery_and_ingest_settings_are_accessible_and_tunable_
         "vhs.dropout_concealment",
     ];
 
-    for mode in [Mode::Basic, Mode::Professional] {
+    for mode in [Mode::Standard, Mode::Professional] {
         let mut reg = SettingsRegistry::new();
         reg.set_mode(mode);
         let visible: std::collections::HashSet<&str> = reg

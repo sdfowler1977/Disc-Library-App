@@ -555,7 +555,7 @@ fn replay_retention_growth_preserves_budget_and_mode_and_live_settings_adjust() 
 
     let server = Serve::start(&dir);
     let initial = server.structured("studio_status", json!({}));
-    assert_eq!(initial["replay"]["mode"], json!("Basic Mode"), "{initial}");
+    assert_eq!(initial["replay"]["mode"], json!("Standard Mode"), "{initial}");
     assert_eq!(initial["replay"]["retention_ms"], json!(5_000), "{initial}");
     assert_eq!(initial["replay"]["retention_seconds"], json!(5), "{initial}");
     assert_eq!(initial["replay"]["budget_bytes"], json!(8_388_608), "{initial}");
@@ -566,17 +566,17 @@ fn replay_retention_growth_preserves_budget_and_mode_and_live_settings_adjust() 
         json!({"duration_seconds": 12, "name": "grow-basic", "source_wav": wav}),
     );
     assert_eq!(saved["retention_grown"], json!(true), "{saved}");
-    assert_eq!(saved["mode"], json!("Basic Mode"), "{saved}");
+    assert_eq!(saved["mode"], json!("Standard Mode"), "{saved}");
 
     let after_grow = server.structured("studio_status", json!({}));
-    assert_eq!(after_grow["replay"]["mode"], json!("Basic Mode"), "{after_grow}");
+    assert_eq!(after_grow["replay"]["mode"], json!("Standard Mode"), "{after_grow}");
     assert_eq!(after_grow["replay"]["budget_bytes"], json!(8_388_608), "{after_grow}");
     assert_eq!(after_grow["replay"]["retention_ms"], json!(12_000), "{after_grow}");
 
     // Live-adjusting budget via CLI `--settings-set` must not clobber grown retention or mode.
     cli(&dir, &["--settings-set", "replay.budget_bytes=4194304"]);
     let after_cli_budget = server.structured("studio_status", json!({}));
-    assert_eq!(after_cli_budget["replay"]["mode"], json!("Basic Mode"), "{after_cli_budget}");
+    assert_eq!(after_cli_budget["replay"]["mode"], json!("Standard Mode"), "{after_cli_budget}");
     assert_eq!(after_cli_budget["replay"]["budget_bytes"], json!(4_194_304), "{after_cli_budget}");
     assert_eq!(after_cli_budget["replay"]["retention_ms"], json!(12_000), "{after_cli_budget}");
 
@@ -587,7 +587,7 @@ fn replay_retention_growth_preserves_budget_and_mode_and_live_settings_adjust() 
     );
     assert_eq!(rpc_ret["value"], json!(6), "{rpc_ret}");
     let after_rpc_ret = server.structured("studio_status", json!({}));
-    assert_eq!(after_rpc_ret["replay"]["mode"], json!("Basic Mode"), "{after_rpc_ret}");
+    assert_eq!(after_rpc_ret["replay"]["mode"], json!("Standard Mode"), "{after_rpc_ret}");
     assert_eq!(after_rpc_ret["replay"]["retention_ms"], json!(6_000), "{after_rpc_ret}");
     assert_eq!(after_rpc_ret["replay"]["retention_seconds"], json!(6), "{after_rpc_ret}");
     assert_eq!(after_rpc_ret["replay"]["budget_bytes"], json!(4_194_304), "{after_rpc_ret}");
@@ -599,7 +599,7 @@ fn replay_retention_growth_preserves_budget_and_mode_and_live_settings_adjust() 
     );
     assert_eq!(rpc_budget["value"], json!(16_777_216), "{rpc_budget}");
     let after_rpc_budget = server.structured("studio_status", json!({}));
-    assert_eq!(after_rpc_budget["replay"]["mode"], json!("Basic Mode"), "{after_rpc_budget}");
+    assert_eq!(after_rpc_budget["replay"]["mode"], json!("Standard Mode"), "{after_rpc_budget}");
     assert_eq!(after_rpc_budget["replay"]["budget_bytes"], json!(16_777_216), "{after_rpc_budget}");
     assert_eq!(after_rpc_budget["replay"]["retention_ms"], json!(6_000), "{after_rpc_budget}");
 

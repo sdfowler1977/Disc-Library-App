@@ -218,6 +218,17 @@ impl Drop for Server {
     }
 }
 #[test]
+fn served_audio_measurements_keep_cli_precision() {
+    // A result may pass through both the operation and the RPC envelope.
+    let peak = -15.405027966107253_f64;
+    let measurement = json!({"tracks": [{"true_peak_after_dbtp": peak}]});
+    let operation: Value = serde_json::from_str(&measurement.to_string()).unwrap();
+    let envelope = json!({"structuredContent": operation});
+    let reply: Value = serde_json::from_str(&envelope.to_string()).unwrap();
+    assert_eq!(reply["structuredContent"], measurement);
+}
+
+#[test]
 fn commands_and_served_operations_share_settings_and_results() {
     let dir = Path::new("bloat/tmp").join(format!(
         "disc-studio-{}-{}",

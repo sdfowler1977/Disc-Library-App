@@ -1781,12 +1781,12 @@ pub fn start_basic_capture_with_pause(
                 // settings, at the geometry the first recorded frame carried.
                 let video = settings::video_settings(
                     &settings,
-                    EngineMode::Basic,
+                    EngineMode::Standard,
                     geometry.0 as u32,
                     geometry.1 as u32,
                     EncodePixelFormat::Nv12,
                 );
-                let audio = settings::audio_tracks(&settings, EngineMode::Basic);
+                let audio = settings::audio_tracks(&settings, EngineMode::Standard);
                 let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
                 let opened = open_basic_recorder(
                     &out_dir,
@@ -3390,17 +3390,17 @@ mod tests {
         reg_sw
             .set_user("cap.pro.encoder", SettingValue::Text("software".into()))
             .unwrap();
-        reg_sw.set_mode(Mode::Basic);
+        reg_sw.set_mode(Mode::Standard);
 
         let mut reg_hw = SettingsRegistry::new();
         reg_hw.set_mode(Mode::Professional);
         reg_hw
             .set_user("cap.pro.encoder", SettingValue::Text("hardware".into()))
             .unwrap();
-        reg_hw.set_mode(Mode::Basic);
+        reg_hw.set_mode(Mode::Standard);
 
         let mut reg_force_sw = SettingsRegistry::new();
-        reg_force_sw.set_mode(Mode::Basic);
+        reg_force_sw.set_mode(Mode::Standard);
         reg_force_sw
             .set_user("enc.force_software", SettingValue::Bool(true))
             .unwrap();
@@ -3426,7 +3426,7 @@ mod tests {
 
         // 3. Explicit registry `enc.device=cpu` is preserved when EngineSettings encoder is Auto.
         let mut reg_cpu = SettingsRegistry::new();
-        reg_cpu.set_mode(Mode::Basic);
+        reg_cpu.set_mode(Mode::Standard);
         reg_cpu
             .set_user("enc.device", SettingValue::Text("cpu".into()))
             .unwrap();

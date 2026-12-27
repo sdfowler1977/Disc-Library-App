@@ -141,7 +141,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:c4bb2b18d524a256a3bfd1e391fcd1d18b4f97f1eb7d254c7bc7cd200fa483c2",
+  "content_digest": "sha256:8800b189544216b6f9c48ea21f4c521a318f418ea56089bbf523a0a84e450ea2",
   "data_contracts": [
     "macro-pad",
     "macro-pad.status",
@@ -262,7 +262,7 @@
             "children": [
               {
                 "children": [],
-                "id": "widget.disc-library.macro-pad.content.mode-state.basic",
+                "id": "widget.disc-library.macro-pad.content.mode-state.standard",
                 "layout": {
                   "container_queries": "required",
                   "minimum_height_dip": 34,
@@ -274,19 +274,19 @@
                   "translation_expansion_percent": 100
                 },
                 "properties": {
-                  "label": "Basic Mode",
-                  "mode": "basic",
-                  "off_state": "Basic Mode off",
-                  "on_state": "Basic Mode on",
+                  "label": "Standard Mode",
+                  "mode": "standard",
+                  "off_state": "Standard Mode off",
+                  "on_state": "Standard Mode on",
                   "summary": "Hands-free capture: the pad triggers the actions the engine holds.",
-                  "title": "Basic Mode"
+                  "title": "Standard Mode"
                 },
                 "semantics": {
                   "chart_or_scene_alternative": "not_applicable",
                   "description": "Hands-free capture: the pad triggers the actions the engine holds.",
                   "focusable": true,
                   "keyboard_operation": "complete",
-                  "name": "Basic Mode",
+                  "name": "Standard Mode",
                   "non_drag_alternative": "required",
                   "protected": false,
                   "role": "button",
@@ -353,7 +353,7 @@
               "gap_dip": 8,
               "label": "Product mode",
               "modes": [
-                "basic",
+                "standard",
                 "professional"
               ],
               "title": "Product mode",
@@ -857,7 +857,7 @@
     "runtime_authority": false
   },
   "state_matrix": [
-    "basic",
+    "standard",
     "professional",
     "idle",
     "on_air",

@@ -611,7 +611,7 @@ fn basic_preset_default_mp4_recording_survives_interruption_with_video_audio_and
 
     // Verify fresh Basic preset defaults without overriding capture.mode or output.container.
     let mode_setting = cli(&dir, &["--settings-get", "capture.mode"]);
-    assert_eq!(mode_setting["value"].as_str(), Some("basic"), "{mode_setting}");
+    assert_eq!(mode_setting["value"].as_str(), Some("standard"), "{mode_setting}");
     let container_setting = cli(&dir, &["--settings-get", "output.container"]);
     assert_eq!(
         container_setting["value"].as_str(),
@@ -625,7 +625,7 @@ fn basic_preset_default_mp4_recording_survives_interruption_with_video_audio_and
     let server = Serve::start(&dir);
     assert_eq!(
         server.structured("settings_get", json!({"key": "capture.mode"}))["value"],
-        "basic"
+        "standard"
     );
     assert_eq!(
         server.structured("settings_get", json!({"key": "output.container"}))["value"],
@@ -786,7 +786,7 @@ fn basic_mode_restores_non_default_encoder_preference_across_recovery_and_scoped
     // Start in default Basic mode with default mp4 container.
     assert_eq!(
         cli(&dir, &["--settings-get", "capture.mode"])["value"].as_str(),
-        Some("basic")
+        Some("standard")
     );
     assert_eq!(
         cli(&dir, &["--settings-get", "output.container"])["value"].as_str(),
@@ -806,7 +806,7 @@ fn basic_mode_restores_non_default_encoder_preference_across_recovery_and_scoped
     );
     assert_eq!(
         cli(&dir, &["--settings-get", "capture.mode"])["value"].as_str(),
-        Some("basic")
+        Some("standard")
     );
 
     // Generate real H.264 + AAC-LC media material and record under the restored preference.
@@ -814,7 +814,7 @@ fn basic_mode_restores_non_default_encoder_preference_across_recovery_and_scoped
     let server = Serve::start(&dir);
     assert_eq!(
         server.structured("settings_get", json!({"key": "capture.mode"}))["value"],
-        "basic"
+        "standard"
     );
     assert_eq!(
         server.structured("settings_get", json!({"key": "enc.force_software"}))["value"],
@@ -935,7 +935,7 @@ fn basic_mode_restores_non_default_encoder_preference_across_recovery_and_scoped
     );
     assert_eq!(
         server.structured("settings_get", json!({"key": "capture.mode"}))["value"],
-        "basic"
+        "standard"
     );
     assert_eq!(
         server.structured("recording_recovery_prompt", json!({"action": "list"}))["count"],
@@ -1118,7 +1118,7 @@ fn basic_engine_recording_killed_mid_capture_retains_video_audio_and_journal() {
     // Verify fresh Basic preset defaults without overriding capture.mode or output.container.
     assert_eq!(
         cli(&dir, &["--settings-get", "capture.mode"])["value"].as_str(),
-        Some("basic")
+        Some("standard")
     );
     assert_eq!(
         cli(&dir, &["--settings-get", "output.container"])["value"].as_str(),
