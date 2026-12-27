@@ -676,6 +676,11 @@ impl ContainerEncodeOptions {
         if let Ok(sync_ms) = reg.get_int("audio.sync_offset_ms") {
             self.audio_sync_offset_ms = sync_ms.clamp(-10_000, 10_000);
         }
+        self.primary_audio_language = disc_library::settings_registry::resolve_audio_track_language(
+            Some(reg),
+            1,
+            self.primary_audio_language,
+        );
         if let Ok(colr) = reg.get_bool("nle.write_nclx_colr_atom") {
             self.write_colr_nclx = colr;
         }
@@ -3393,6 +3398,7 @@ struct ExtraAudioTrackState {
     last_input: Vec<f32>,
     input_frames: u64,
     output_frames: u64,
+    samples_pushed: u64,
     samples_emitted: u64,
 }
 
@@ -3436,6 +3442,7 @@ pub struct ContainerMediaSink {
     last_input: Vec<f32>,
     input_frames: u64,
     output_frames: u64,
+    primary_audio_frames_pushed: u64,
     audio_samples_emitted: u64,
     vfr_durations: Vec<u32>,
     vfr_total_us: u64,
@@ -3951,6 +3958,7 @@ impl ContainerMediaSink {
                     last_input: Vec::new(),
                     input_frames: 0,
                     output_frames: 0,
+                    samples_pushed: 0,
                     samples_emitted: 0,
                 });
             }
@@ -4013,6 +4021,7 @@ impl ContainerMediaSink {
             last_input: Vec::new(),
             input_frames: 0,
             output_frames: 0,
+            primary_audio_frames_pushed: 0,
             audio_samples_emitted: 0,
             vfr_durations: Vec::new(),
             vfr_total_us: 0,
@@ -4870,8 +4879,10 @@ impl ContainerMediaSink {
         self.segment_index += 1;
         self.segment_frames = 0;
         self.segment_bytes = 0;
+        self.primary_audio_frames_pushed = 0;
         self.audio_samples_emitted = 0;
         for ex in &mut self.extra_audio {
+            ex.samples_pushed = 0;
             ex.samples_emitted = 0;
         }
         self.vfr_durations.clear();
@@ -5007,6 +5018,11 @@ impl ContainerMediaSink {
             resampled_f32 = with_delay;
         }
 
+        if self.audio_channels > 0 {
+            self.primary_audio_frames_pushed = self
+                .primary_audio_frames_pushed
+                .saturating_add((resampled_f32.len() / self.audio_channels) as u64);
+        }
         let packets = self.encode_audio_packets(&resampled_f32, false);
         self.write_encoded_audio_packets(packets)
     }
@@ -5105,9 +5121,74 @@ impl ContainerMediaSink {
             }
             converted
         };
+        if track.audio_channels > 0 {
+            track.samples_pushed = track
+                .samples_pushed
+                .saturating_add((resampled_f32.len() / track.audio_channels) as u64);
+        }
         let packets =
             encode_audio_coder_packets(&mut track.coder, track.audio_channels, &resampled_f32, false);
         self.write_encoded_extra_audio_packets(extra_index, packets)
+    }
+
+    /// Emit `frames` input-rate silence frames onto secondary audio track `extra_index`
+    /// so muted or inactive intervals keep exact timeline alignment with Track 1.
+    pub fn push_extra_audio_silence(&mut self, extra_index: usize, frames: usize) -> R<()> {
+        if frames == 0 {
+            return Ok(());
+        }
+        let Some(in_ch) = self
+            .extra_audio
+            .get(extra_index)
+            .map(|t| t.input_channels)
+            .filter(|&c| c > 0)
+        else {
+            return Ok(());
+        };
+        const CHUNK_FRAMES: usize = 4096;
+        let mut remaining = frames;
+        let zero_chunk = vec![0.0f32; remaining.min(CHUNK_FRAMES) * in_ch];
+        while remaining > 0 {
+            let step = remaining.min(CHUNK_FRAMES);
+            self.push_extra_audio(extra_index, &zero_chunk[..step * in_ch])?;
+            remaining -= step;
+        }
+        Ok(())
+    }
+
+    /// Pad secondary audio track `extra_index` with silence frames until its
+    /// pushed sample position matches the primary audio timeline in the current segment.
+    pub fn pad_extra_audio_to_primary(&mut self, extra_index: usize) -> R<()> {
+        let Some((ex_rate, ex_in_rate, ex_pushed)) = self
+            .extra_audio
+            .get(extra_index)
+            .map(|t| (t.output_rate.max(1), t.input_rate.max(1), t.samples_pushed))
+        else {
+            return Ok(());
+        };
+        let primary_rate = self.output_rate.max(1);
+        let target_ex_out = ((u128::from(self.primary_audio_frames_pushed) * u128::from(ex_rate))
+            / u128::from(primary_rate)) as u64;
+        if ex_pushed >= target_ex_out {
+            return Ok(());
+        }
+        let missing_out = target_ex_out - ex_pushed;
+        let missing_in = ((u128::from(missing_out) * u128::from(ex_in_rate))
+            / u128::from(ex_rate))
+            .max(1) as usize;
+        self.push_extra_audio_silence(extra_index, missing_in)
+    }
+
+    /// Total output-rate audio frames pushed to the primary track in the current segment.
+    pub fn primary_audio_frames_pushed(&self) -> u64 {
+        self.primary_audio_frames_pushed
+    }
+
+    /// Total output-rate audio frames pushed to secondary track `extra_index` in the current segment.
+    pub fn extra_audio_frames_pushed(&self, extra_index: usize) -> u64 {
+        self.extra_audio
+            .get(extra_index)
+            .map_or(0, |t| t.samples_pushed)
     }
 
     fn write_encoded_extra_audio_packets(
@@ -5153,8 +5234,12 @@ impl ContainerMediaSink {
                             }
                         }
                         if let Some(track) = track_opt {
-                            writer.set_audio_frame_samples(*track, sample_frames);
-                            writer.write_audio_sample(*track, &data)?;
+                            writer.set_audio_frame_samples(*track, sample_frames.max(1));
+                            writer.write_audio_sample_with_duration(
+                                *track,
+                                &data,
+                                sample_frames.max(1),
+                            )?;
                         }
                     }
                 }
@@ -5222,8 +5307,12 @@ impl ContainerMediaSink {
                         }
                     }
                     if let Some(track) = track_opt {
-                        writer.set_audio_frame_samples(*track, sample_frames);
-                        writer.write_audio_sample(*track, &data)?;
+                        writer.set_audio_frame_samples(*track, sample_frames.max(1));
+                        writer.write_audio_sample_with_duration(
+                            *track,
+                            &data,
+                            sample_frames.max(1),
+                        )?;
                     }
                 }
                 MuxBackend::CrashSafeMp4 {
@@ -5303,6 +5392,12 @@ impl ContainerMediaSink {
 
         let extra_count = self.extra_audio.len();
         for idx in 0..extra_count {
+            if self.audio_coder.is_some()
+                && self.primary_audio_frames_pushed > 0
+                && self.extra_audio[idx].samples_pushed == 0
+            {
+                self.pad_extra_audio_to_primary(idx)?;
+            }
             let extra_channels = self.extra_audio[idx].audio_channels;
             let tail = encode_audio_coder_packets(
                 &mut self.extra_audio[idx].coder,
@@ -5422,8 +5517,10 @@ impl ContainerMediaSink {
         self.frame_index = 0;
         self.segment_frames = 0;
         self.segment_bytes = 0;
+        self.primary_audio_frames_pushed = 0;
         self.audio_samples_emitted = 0;
         for ex in &mut self.extra_audio {
+            ex.samples_pushed = 0;
             ex.samples_emitted = 0;
         }
         let mut buffered_audio = std::mem::take(&mut tp.buffered_audio);

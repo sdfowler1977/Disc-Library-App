@@ -1819,24 +1819,12 @@ fn configured_whip_audio_channels() -> usize {
         .unwrap_or(2)
 }
 
-fn configured_whip_audio_track_ids() -> Vec<u64> {
+fn configured_whip_audio_track_ids() -> R<Vec<u64>> {
     let raw = crate::engine_cli::runtime_settings()
         .ok()
         .and_then(|reg| reg.get_text("stream.whip_audio_tracks").ok())
         .unwrap_or_default();
-    let mut ids = Vec::new();
-    for tok in raw.split(',') {
-        if let Ok(id) = tok.trim().parse::<u64>() {
-            if (1..=6).contains(&id) && !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-    }
-    if ids.is_empty() {
-        vec![1]
-    } else {
-        ids
-    }
+    disc_library::settings_registry::parse_whip_audio_tracks(&raw)
 }
 
 fn configured_whip_audio_bitrate_kbps() -> u32 {
@@ -1922,7 +1910,7 @@ impl WhipStreamSink {
         timeout: Duration,
     ) -> R<Self> {
         let audio_channels = configured_whip_audio_channels();
-        let audio_track_count = configured_whip_audio_track_ids().len();
+        let audio_track_count = configured_whip_audio_track_ids()?.len();
         let audio_bitrate_kbps = configured_whip_audio_bitrate_kbps();
         let audio_mode = configured_whip_audio_mode();
         Self::connect_with_audio_options(

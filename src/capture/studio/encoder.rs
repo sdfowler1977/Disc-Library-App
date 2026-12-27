@@ -587,6 +587,10 @@ pub trait PacketSink {
     /// Tell a sink how much wall time the recording has spent paused so a
     /// wall-clock stamped timeline can subtract it.
     fn set_paused_offset_ms(&mut self, _offset_ms: u64) {}
+    /// Notify a sink that a packet was dropped by an upstream gate (such as
+    /// recording pause or ad-skip) so any side-band queues paired with that
+    /// packet (e.g. isolated secondary audio tracks) are discarded identically.
+    fn discard_dropped_packet(&mut self, _kind: PacketKind) {}
 }
 
 /// The recording file output: an eight-byte magic header, the announcement of
