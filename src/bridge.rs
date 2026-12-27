@@ -6094,6 +6094,103 @@ impl Desktop {
                 props.insert("curve_points".into(), curve_points_schema);
                 props.insert("keys".into(), keys_schema);
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "loudness_normalizer" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                for path_key in ["source", "output", "output_directory", "report"] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "sources".into(),
+                    json!({"type": "array", "items": {"type": "string", "minLength": 1}}),
+                );
+                props.insert("name_template".into(), json!({"type": "string", "minLength": 1}));
+                props.insert(
+                    "profile".into(),
+                    json!({"type": "string", "enum": crate::loudness_normalizer::PROFILES}),
+                );
+                props.insert("track".into(), json!({"type": "integer", "minimum": 0}));
+                for flag_key in ["downmix", "overwrite", "strip_metadata", "limit", "shape_range", "yolo"]
+                {
+                    props.insert(flag_key.into(), json!({"type": "boolean"}));
+                }
+                props.insert("format".into(), json!({"type": "string", "minLength": 1}));
+                props.insert("bitrate_kbps".into(), json!({"type": "integer", "minimum": 0}));
+                let mut workers = json!({"type": "integer", "minimum": 0});
+                if !crate::memory_budget::shared_config().mode.is_yolo() {
+                    workers["maximum"] = json!(crate::loudness_normalizer::MAX_WORKERS);
+                }
+                props.insert("workers".into(), workers);
+                props.insert(
+                    "target_lufs".into(),
+                    json!({"type": "number", "minimum": -crate::loudness_normalizer::MAX_TARGET_LOUDNESS, "maximum": crate::loudness_normalizer::MAX_TARGET_LOUDNESS}),
+                );
+                props.insert(
+                    "ceiling_db".into(),
+                    json!({"type": "number", "minimum": -crate::loudness_normalizer::MAX_CEILING, "maximum": crate::loudness_normalizer::MAX_CEILING}),
+                );
+                props.insert(
+                    "target_range_lu".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": crate::loudness_normalizer::MAX_TARGET_RANGE}),
+                );
+                props.insert(
+                    "tolerance_lu".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": crate::loudness_normalizer::MAX_TOLERANCE}),
+                );
+                props.insert(
+                    "max_passes".into(),
+                    json!({"type": "integer", "minimum": 1, "maximum": crate::loudness_normalizer::MAX_PASSES}),
+                );
+                props.insert(
+                    "oversample".into(),
+                    json!({"type": "integer", "minimum": 1, "maximum": crate::loudness_normalizer::MAX_OVERSAMPLE}),
+                );
+                props.insert(
+                    "peak_kernel_half".into(),
+                    json!({"type": "integer", "minimum": 1, "maximum": crate::loudness_normalizer::MAX_PEAK_KERNEL_HALF}),
+                );
+                props.insert(
+                    "peak_kernel_window".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": crate::loudness_normalizer::MAX_PEAK_KERNEL_WINDOW}),
+                );
+                props.insert(
+                    "momentary_ms".into(),
+                    json!({"type": "integer", "minimum": 1, "maximum": crate::loudness_normalizer::MAX_MOMENTARY_MS}),
+                );
+                props.insert(
+                    "short_term_ms".into(),
+                    json!({"type": "integer", "minimum": 1, "maximum": crate::loudness_normalizer::MAX_SHORT_TERM_MS}),
+                );
+                props.insert(
+                    "hop_ms".into(),
+                    json!({"type": "integer", "minimum": 1, "maximum": crate::loudness_normalizer::MAX_ANALYSIS_HOP_MS}),
+                );
+                props.insert(
+                    "absolute_gate_lu".into(),
+                    json!({"type": "number", "maximum": crate::loudness_normalizer::MAX_ABSOLUTE_GATE}),
+                );
+                props.insert(
+                    "relative_gate_lu".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": crate::loudness_normalizer::MAX_RELATIVE_GATE}),
+                );
+                for percentile_key in ["range_low_percentile", "range_high_percentile"] {
+                    props.insert(
+                        percentile_key.into(),
+                        json!({"type": "number", "minimum": 0, "maximum": 100}),
+                    );
+                }
+                for timing_key in ["attack_ms", "release_ms", "lookahead_ms"] {
+                    props.insert(
+                        timing_key.into(),
+                        json!({"type": "number", "minimum": 0, "maximum": crate::loudness_normalizer::MAX_LIMITER_MS}),
+                    );
+                }
+                props.insert(
+                    "dynamics_ratio".into(),
+                    json!({"type": "number", "minimum": 1, "maximum": crate::loudness_normalizer::MAX_DYNAMICS_RATIO}),
+                );
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "radio_hub" {
                 entry["inputSchema"]["additionalProperties"] = json!(true);
                 entry["inputSchema"]["properties"] = json!({
@@ -6694,6 +6791,7 @@ impl App for Desktop {
                             | "scene_collections"
                             | "whep_studio"
                             | "color_scopes"
+                            | "loudness_normalizer"
                     ) =>
                 {
                     return Err("Operation input must be a JSON object or JSON text".into());

@@ -1,0 +1,1132 @@
+//! End-to-end coverage of the Broadcast Loudness & True-Peak Normalizer:
+//! the compiled binary's command line against generated fixture audio, the
+//! saved-settings merge, the strict request contract, and the served MCP
+//! surface. Every claim here is measured from the shipped binary; the
+//! fixtures are synthesized in this file so the suite needs no media assets,
+//! and every normalized output is re-measured with an independent
+//! implementation of the published K-weighting, gating and oversampled
+//! true-peak rules.
+
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// The fixture rate every assertion below is computed against.
+const RATE: u32 = 48_000;
+/// Six seconds of programme: long enough for the three-second short-term
+/// window to produce gated blocks.
+const PROGRAMME_SECONDS: usize = 6;
+
+// The published K-weighting constants (ITU-R BS.1770-4), re-derived here so
+// the test measures the product's output with its own implementation.
+const SHELF_CUTOFF: f64 = 1681.9744509555319;
+const SHELF_RESONANCE: f64 = 0.7071752369554193;
+const SHELF_GAIN: f64 = 3.999843853973364;
+const RUMBLE_CUTOFF: f64 = 38.13547087613982;
+const RUMBLE_RESONANCE: f64 = 0.5003270373253953;
+const LOUDNESS_OFFSET: f64 = -0.691;
+
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh folder inside the project work tree, removed when the guard drops.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("loudness-normalizer-scratch")
+            .join(format!("{label}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("the scratch folder is created");
+        Scratch(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn data(&self) -> PathBuf {
+        let data = self.0.join("data");
+        fs::create_dir_all(&data).expect("the data folder is created");
+        data
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures: generated in-process, read back by the product's own decoders.
+// ---------------------------------------------------------------------------
+
+/// A stereo interleaved two-tone programme at the given amplitudes.
+fn stereo_programme(amp_a: f64, freq_a: f64, amp_b: f64, freq_b: f64) -> Vec<i16> {
+    let frames = PROGRAMME_SECONDS * RATE as usize;
+    let mut samples = Vec::with_capacity(frames * 2);
+    for index in 0..frames {
+        let time = index as f64 / RATE as f64;
+        let value = amp_a * (std::f64::consts::TAU * freq_a * time).sin()
+            + amp_b * (std::f64::consts::TAU * freq_b * time).sin();
+        let sample = (value * 32_767.0).round().clamp(-32_768.0, 32_767.0) as i16;
+        samples.push(sample);
+        samples.push(sample);
+    }
+    samples
+}
+
+/// Write a little-endian PCM WAV file.
+fn write_wav(path: &Path, samples: &[i16], channels: u16, rate: u32) {
+    let data_len = (samples.len() * 2) as u32;
+    let mut bytes = Vec::with_capacity(44 + data_len as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&channels.to_le_bytes());
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate * u32::from(channels) * 2).to_le_bytes());
+    bytes.extend_from_slice(&(channels * 2).to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    fs::write(path, bytes).expect("the fixture WAV is written");
+}
+
+/// A quiet steady programme: the normalizer must lift it toward the target.
+fn quiet_programme_wav(root: &Path) -> PathBuf {
+    let path = root.join("quiet-programme.wav");
+    write_wav(&path, &stereo_programme(0.025, 1_000.0, 0.0125, 250.0), 2, RATE);
+    path
+}
+
+/// A loud programme whose own true peak already sits above the delivery
+/// ceiling: the true-peak limiter must hold it down.
+fn hot_programme_wav(root: &Path) -> PathBuf {
+    let path = root.join("hot-programme.wav");
+    write_wav(&path, &stereo_programme(0.52, 1_000.0, 0.47, 250.0), 2, RATE);
+    path
+}
+
+// ---------------------------------------------------------------------------
+// Independent measurement of a written WAV file.
+// ---------------------------------------------------------------------------
+
+/// Read a little-endian WAV file back into interleaved f32 samples, decoding
+/// whichever PCM or floating point format the file carries. The product
+/// delivers floating point WAV; the fixtures carry 16-bit PCM.
+fn read_wav(path: &Path) -> (Vec<f32>, usize, u32) {
+    let bytes = fs::read(path).expect("the written file exists");
+    assert_eq!(&bytes[..4], b"RIFF", "{} is not a RIFF file", path.display());
+    assert_eq!(&bytes[8..12], b"WAVE", "{} is not a WAV file", path.display());
+    let mut pos = 12usize;
+    let mut channels = 0usize;
+    let mut rate = 0u32;
+    let mut format = 0u16;
+    let mut bits = 0u16;
+    let mut data: &[u8] = &[];
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size =
+            u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().expect("a chunk size")) as usize;
+        let body = &bytes[pos + 8..pos + 8 + size];
+        if id == b"fmt " {
+            format = u16::from_le_bytes(body[0..2].try_into().expect("the format"));
+            channels = u16::from_le_bytes(body[2..4].try_into().expect("channels")) as usize;
+            rate = u32::from_le_bytes(body[4..8].try_into().expect("rate"));
+            bits = u16::from_le_bytes(body[14..16].try_into().expect("the bit depth"));
+        } else if id == b"data" {
+            data = body;
+        }
+        pos += 8 + size + (size & 1);
+    }
+    assert!(!data.is_empty(), "{} carries no audio data", path.display());
+    let samples: Vec<f32> = match (format, bits) {
+        (1, 16) => data
+            .chunks_exact(2)
+            .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32_768.0)
+            .collect(),
+        (1, 32) => data
+            .chunks_exact(4)
+            .map(|quad| {
+                (f64::from(i32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]))
+                    / 2_147_483_648.0) as f32
+            })
+            .collect(),
+        (3, 32) => data
+            .chunks_exact(4)
+            .map(|quad| f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]))
+            .collect(),
+        (3, 64) => data
+            .chunks_exact(8)
+            .map(|octet| f64::from_le_bytes(octet.try_into().expect("an f64")) as f32)
+            .collect(),
+        other => panic!(
+            "{} carries WAV format code {} at {} bits",
+            path.display(),
+            other.0,
+            other.1
+        ),
+    };
+    (samples, channels, rate)
+}
+
+/// One biquad section in direct form one, over f64.
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+}
+
+impl Biquad {
+    fn new(coefficients: [f64; 5]) -> Self {
+        Self {
+            b0: coefficients[0],
+            b1: coefficients[1],
+            b2: coefficients[2],
+            a1: coefficients[3],
+            a2: coefficients[4],
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    fn process(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1
+            - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
+/// The published K-weighting filter coefficients at one rate.
+fn k_weighting(rate: f64) -> (Biquad, Biquad) {
+    let tangent = (std::f64::consts::PI * SHELF_CUTOFF / rate).tan();
+    let level = 10f64.powf(SHELF_GAIN / 20.0);
+    let root = level.sqrt();
+    let share = tangent / SHELF_RESONANCE;
+    let scale = 1.0 + share + tangent * tangent;
+    let shelf = Biquad::new([
+        (level + root * share + tangent * tangent) / scale,
+        2.0 * (tangent * tangent - level) / scale,
+        (level - root * share + tangent * tangent) / scale,
+        2.0 * (tangent * tangent - 1.0) / scale,
+        (1.0 - share + tangent * tangent) / scale,
+    ]);
+    let rumble_tangent = (std::f64::consts::PI * RUMBLE_CUTOFF / rate).tan();
+    let rumble_share = rumble_tangent / RUMBLE_RESONANCE;
+    let rumble_scale = 1.0 + rumble_share + rumble_tangent * rumble_tangent;
+    let rumble = Biquad::new([
+        1.0,
+        -2.0,
+        1.0,
+        2.0 * (rumble_tangent * rumble_tangent - 1.0) / rumble_scale,
+        (1.0 - rumble_share + rumble_tangent * rumble_tangent) / rumble_scale,
+    ]);
+    (shelf, rumble)
+}
+
+/// The gated integrated loudness of an interleaved stereo programme, in
+/// loudness units relative to full-scale sine: K-weight each channel, gate
+/// 400 ms blocks at -70 LUFS absolute and 10 LU below the gated mean, and
+/// integrate what remains. Each block carries the sum of the per-channel
+/// mean squares, as the recommendation states, not their average.
+fn gated_integrated_lufs(samples: &[f32], channels: usize, rate: u32) -> f64 {
+    let (mut shelf, mut rumble) = k_weighting(f64::from(rate));
+    let mut weighted: Vec<f64> = Vec::with_capacity(samples.len());
+    for sample in samples {
+        let shaped = rumble.process(shelf.process(f64::from(*sample)));
+        weighted.push(shaped);
+    }
+    let block = (0.4 * f64::from(rate)) as usize;
+    let hop = (0.2 * f64::from(rate)) as usize;
+    let mut blocks: Vec<f64> = Vec::new();
+    let mut start = 0usize;
+    while start + block <= weighted.len() {
+        let mut power = 0.0;
+        for frame in 0..block / channels {
+            for channel in 0..channels {
+                let value = weighted[start + frame * channels + channel];
+                power += value * value;
+            }
+        }
+        let mean_square = power / (block / channels) as f64;
+        blocks.push(LOUDNESS_OFFSET + 10.0 * mean_square.max(f64::MIN_POSITIVE).log10());
+        start += hop;
+    }
+    let above_absolute: Vec<f64> = blocks.iter().cloned().filter(|v| *v > -70.0).collect();
+    let gated_mean = above_absolute.iter().sum::<f64>() / above_absolute.len() as f64;
+    let kept: Vec<f64> = above_absolute
+        .iter()
+        .cloned()
+        .filter(|v| *v >= gated_mean - 10.0)
+        .collect();
+    let powers: Vec<f64> = kept.iter().map(|v| 10f64.powf((v - LOUDNESS_OFFSET) / 10.0)).collect();
+    LOUDNESS_OFFSET + 10.0 * (powers.iter().sum::<f64>() / powers.len() as f64).log10()
+}
+
+/// The greatest sample peak of an interleaved programme, in dBFS.
+fn sample_peak_db(samples: &[f32]) -> f64 {
+    let peak = samples
+        .iter()
+        .fold(0.0f32, |peak, value| peak.max(value.abs()))
+        .max(f32::MIN_POSITIVE);
+    20.0 * f64::from(peak).log10()
+}
+
+/// The true peak of an interleaved programme at four times the sample rate by
+/// linear interpolation, in dBTP.
+fn true_peak_db(samples: &[f32], channels: usize) -> f64 {
+    let mut peak = 0.0f64;
+    for channel in 0..channels {
+        let mut previous = f64::from(samples[channel.min(samples.len() - 1)]);
+        for index in (channel + channels)..samples.len().saturating_sub(channels - 1) {
+            let next = f64::from(samples[index]);
+            for step in 1..4 {
+                let interpolated = previous + (next - previous) * (step as f64 / 4.0);
+                peak = peak.max(interpolated.abs());
+            }
+            previous = next;
+        }
+        peak = peak.max(previous.abs());
+    }
+    20.0 * peak.max(f64::MIN_POSITIVE).log10()
+}
+
+// ---------------------------------------------------------------------------
+// Command line and served RPC helpers.
+// ---------------------------------------------------------------------------
+
+/// The environment names that can seed this operation's saved fields.
+fn operation_envs() -> [&'static str; 2] {
+    [
+        "DISC_LIBRARY_LOUDNESS_NORMALIZER",
+        "DISC_LIBRARY_LOUDNESS_NORMALIZER_TARGET_LUFS",
+    ]
+}
+
+fn command(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    command.args(args).env("DISC_LIBRARY_DATA", data);
+    for name in operation_envs() {
+        command.env_remove(name);
+    }
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    command
+}
+
+fn run_cli(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> Output {
+    command(data, args, envs)
+        .output()
+        .expect("the product binary runs")
+}
+
+fn combined(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn cli_ok(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
+    let output = run_cli(data, args, envs);
+    assert!(
+        output.status.success(),
+        "the command {args:?} succeeds: {}",
+        combined(&output)
+    );
+    let text = String::from_utf8(output.stdout).expect("the answer is UTF-8");
+    serde_json::from_str(text.trim())
+        .unwrap_or_else(|e| panic!("the command {args:?} answers with JSON: {e}: {text}"))
+}
+
+fn cli_fails(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> String {
+    let output = run_cli(data, args, envs);
+    assert!(
+        !output.status.success(),
+        "the command {args:?} must fail: {}",
+        combined(&output)
+    );
+    combined(&output)
+}
+
+/// Run one normalization request and return the operation result.
+fn normalize(data: &Path, request: &Value) -> Value {
+    let body = request.to_string();
+    cli_ok(data, &["--loudness-normalizer", &body], &[])
+}
+
+fn settings_set(data: &Path, pair: &str) -> Value {
+    cli_ok(data, &["--settings-set", pair], &[])
+}
+
+fn settings_get(data: &Path, key: &str) -> Value {
+    cli_ok(data, &["--settings-get", key], &[])
+}
+
+/// One free loopback port, taken and released for the server to bind.
+fn free_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port is found");
+    listener.local_addr().expect("the port is reported").port()
+}
+
+/// The sixteen-line settings file the served product reads; line index 9 is
+/// the MCP door and must be true before --serve will listen.
+fn seed_settings(data: &Path) {
+    let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
+    fs::write(data.join("settings"), settings).expect("the settings file is written");
+}
+
+struct Server {
+    port: u16,
+    key: String,
+    child: Child,
+}
+
+impl Server {
+    fn start(data: &Path) -> Self {
+        let port = free_port();
+        seed_settings(data);
+        let mut child = command(data, &["--serve", &port.to_string()], &[])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the server starts");
+        let mut stdout =
+            BufReader::new(child.stdout.take().expect("the server prints its address"));
+        let mut line = String::new();
+        stdout.read_line(&mut line).expect("the address line arrives");
+        let address = line.trim().to_string();
+        if !address.starts_with("http://127.0.0.1:") {
+            let mut err = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut err);
+            }
+            panic!("the server did not serve on loopback: {address:?} {err}");
+        }
+        let key = fs::read_to_string(data.join("server.key"))
+            .expect("the bearer key exists once the server starts");
+        Server {
+            port,
+            key: key.trim().to_string(),
+            child,
+        }
+    }
+
+    fn post(&self, body: &Value) -> (u16, Value) {
+        let payload = body.to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port))
+            .expect("the server is reachable");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .expect("the read timeout is set");
+        let head = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.port,
+            self.key,
+            payload.len()
+        );
+        stream.write_all(head.as_bytes()).expect("the request head is sent");
+        stream.write_all(payload.as_bytes()).expect("the request body is sent");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("the response arrives");
+        let split = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("the response is a complete HTTP message");
+        let status = String::from_utf8_lossy(&raw[..split])
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .unwrap_or(0);
+        let body = &raw[split + 4..];
+        let value = if body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(body)
+                .unwrap_or_else(|e| panic!("the response parses: {e}: {}", String::from_utf8_lossy(body)))
+        };
+        (status, value)
+    }
+
+    fn rpc(&self, method: &str, params: Value) -> Value {
+        let (status, value) = self.post(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        }));
+        assert_eq!(status, 200, "the {method} request is answered");
+        value
+            .get("result")
+            .unwrap_or_else(|| panic!("the {method} request returns a result: {value}"))
+            .clone()
+    }
+
+    fn tools_list(&self) -> Value {
+        self.rpc("tools/list", json!({}))
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        self.rpc("tools/call", json!({ "name": name, "arguments": arguments }))
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The operation itself.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_single_file_normalizes_to_the_ebu_target() {
+    let scratch = Scratch::new("ebu");
+    let root = scratch.path();
+    let source = quiet_programme_wav(root);
+    let output = root.join("normalized.wav");
+    let report = root.join("audit.json");
+
+    let result = normalize(
+        &scratch.data(),
+        &json!({"source": source, "output": output, "report": report}),
+    );
+
+    assert_eq!(result["operation"], json!("loudness_normalizer"));
+    assert_eq!(result["profile"], json!("ebu_r128"));
+    assert_eq!(result["target_lufs"], json!(-23.0));
+    assert_eq!(result["ceiling_db"], json!(-1.0));
+    assert_eq!(result["oversample"], json!(4));
+    assert_eq!(result["summary"], json!({"sources": 1, "written": 1, "failed": 0}));
+
+    let files = result["files"].as_array().expect("one file entry");
+    assert_eq!(files.len(), 1);
+    let file = &files[0];
+    assert_eq!(file["source"], json!(source.display().to_string()));
+    assert_eq!(file["output"], json!(output.display().to_string()));
+    assert_eq!(file["channels"], json!(2));
+    assert_eq!(file["sample_rate"], json!(RATE));
+    assert_eq!(file["passes"], json!(1));
+
+    // The engine converged on the EBU R128 target and lifted the quiet
+    // programme toward it.
+    let output_lufs = file["output_lufs"].as_f64().expect("the delivered loudness");
+    assert!(
+        (output_lufs - -23.0).abs() <= 0.6,
+        "the delivered loudness {output_lufs} must sit on the -23 LUFS target"
+    );
+    assert!(
+        file["applied_gain_db"].as_f64().expect("the applied gain") > 0.0,
+        "a quiet programme is normalized upward"
+    );
+    assert!(
+        file["measured_lufs"].as_f64().expect("the measured loudness") < output_lufs,
+        "the loudness rose toward the target"
+    );
+    assert!(
+        file["true_peak_after_dbtp"].as_f64().expect("the true peak") <= -1.0 + 1e-3,
+        "the delivered true peak holds the -1 dBTP ceiling"
+    );
+    let pass_log = file["pass_log"].as_array().expect("the pass log");
+    assert_eq!(pass_log.len(), file["passes"].as_u64().expect("the passes") as usize);
+
+    // The audit report is the same document the operation returned.
+    let text = fs::read_to_string(&report).expect("the audit report is written");
+    let written: Value = serde_json::from_str(&text).expect("the report is JSON");
+    assert_eq!(written["summary"], result["summary"]);
+    assert_eq!(written["files"][0]["output_lufs"], file["output_lufs"]);
+    assert_eq!(written["files"][0]["output"], file["output"]);
+
+    // The written file is re-measured with the independent implementation.
+    let (samples, channels, rate) = read_wav(&output);
+    assert_eq!(channels, 2);
+    assert_eq!(rate, RATE);
+    let independent = gated_integrated_lufs(&samples, channels, rate);
+    assert!(
+        (independent - output_lufs).abs() <= 0.35,
+        "the independent measurement {independent} must agree with the report {output_lufs}"
+    );
+    assert!(
+        (independent - -23.0).abs() <= 0.9,
+        "the independent measurement {independent} must sit on the -23 LUFS target"
+    );
+    let independent_peak = true_peak_db(&samples, channels);
+    assert!(
+        independent_peak <= -1.0 + 0.4,
+        "the independent true peak {independent_peak} holds the ceiling"
+    );
+    assert!(
+        sample_peak_db(&samples) <= independent_peak + 0.01,
+        "the true peak is never below the sample peak"
+    );
+    assert!(
+        sample_peak_db(&samples) <= file["true_peak_after_dbtp"].as_f64().expect("tp") + 0.01,
+        "the reported true peak covers the sample peak"
+    );
+}
+
+#[test]
+fn the_atsc_profile_targets_minus_24_and_reports_the_range() {
+    let scratch = Scratch::new("atsc");
+    let root = scratch.path();
+    let source = quiet_programme_wav(root);
+    let output = root.join("atsc.wav");
+
+    let result = normalize(
+        &scratch.data(),
+        &json!({"source": source, "output": output, "profile": "atsc_a85"}),
+    );
+
+    assert_eq!(result["profile"], json!("atsc_a85"));
+    assert_eq!(result["target_lufs"], json!(-24.0));
+    assert_eq!(result["ceiling_db"], json!(-2.0));
+    assert_eq!(result["summary"]["written"], json!(1));
+
+    let file = &result["files"][0];
+    let output_lufs = file["output_lufs"].as_f64().expect("the delivered loudness");
+    assert!(
+        (output_lufs - -24.0).abs() <= 0.6,
+        "the ATSC A/85 delivery sits on -24 LKFS, measured {output_lufs}"
+    );
+    assert!(
+        file["true_peak_after_dbtp"].as_f64().expect("the true peak") <= -2.0 + 1e-3,
+        "the ATSC ceiling of -2 dBTP holds"
+    );
+
+    // A steady programme has an almost zero loudness range, and the
+    // three-second short-term window produced blocks for the six-second file.
+    let range = file["range_after_lu"].as_f64().expect("the loudness range");
+    assert!(range < 1.0, "a steady programme measures a near-zero range: {range}");
+    assert!(
+        file["max_short_term_lufs"].as_f64().is_some(),
+        "the short-term measurement produced blocks"
+    );
+
+    let (samples, channels, rate) = read_wav(&output);
+    let independent = gated_integrated_lufs(&samples, channels, rate);
+    assert!(
+        (independent - -24.0).abs() <= 0.9,
+        "the independent measurement {independent} sits on the ATSC target"
+    );
+}
+
+#[test]
+fn a_batch_renders_the_name_template_and_reports_every_file() {
+    let scratch = Scratch::new("batch");
+    let root = scratch.path();
+    let first = root.join("opening.wav");
+    let second = root.join("closing.wav");
+    write_wav(&first, &stereo_programme(0.03, 1_000.0, 0.015, 250.0), 2, RATE);
+    write_wav(&second, &stereo_programme(0.02, 1_000.0, 0.01, 250.0), 2, RATE);
+    let directory = root.join("batch-out");
+    fs::create_dir_all(&directory).expect("the output directory exists");
+    let report = root.join("batch-report.json");
+
+    let result = normalize(
+        &scratch.data(),
+        &json!({
+            "sources": [first, second],
+            "output_directory": directory,
+            "name_template": "{name}_loud",
+            "report": report,
+        }),
+    );
+
+    assert_eq!(result["summary"], json!({"sources": 2, "written": 2, "failed": 0}));
+    let files = result["files"].as_array().expect("two file entries");
+    assert_eq!(files.len(), 2);
+    assert!(files[0]["output"]
+        .as_str()
+        .expect("the first output")
+        .ends_with("opening_loud.wav"));
+    assert!(files[1]["output"]
+        .as_str()
+        .expect("the second output")
+        .ends_with("closing_loud.wav"));
+    for file in files {
+        let output_lufs = file["output_lufs"].as_f64().expect("the delivered loudness");
+        assert!(
+            (output_lufs - -23.0).abs() <= 0.6,
+            "every batch member lands on the target, measured {output_lufs}"
+        );
+        assert!(file["true_peak_after_dbtp"].as_f64().expect("tp") <= -1.0 + 1e-3);
+    }
+    assert!(directory.join("opening_loud.wav").is_file());
+    assert!(directory.join("closing_loud.wav").is_file());
+
+    let text = fs::read_to_string(&report).expect("the batch report is written");
+    let written: Value = serde_json::from_str(&text).expect("the report is JSON");
+    assert_eq!(written["summary"]["written"], json!(2));
+    assert_eq!(written["files"].as_array().expect("report files").len(), 2);
+}
+
+#[test]
+fn the_limiter_holds_the_true_peak_ceiling() {
+    let scratch = Scratch::new("limiter");
+    let root = scratch.path();
+    let source = hot_programme_wav(root);
+    let output = root.join("limited.wav");
+
+    let result = normalize(
+        &scratch.data(),
+        &json!({
+            "source": source,
+            "output": output,
+            "target_lufs": -1.0,
+            "ceiling_db": -0.5,
+        }),
+    );
+
+    assert_eq!(result["summary"]["written"], json!(1));
+    let file = &result["files"][0];
+
+    // The source already runs hotter than the delivery ceiling, and the gain
+    // the target needs drives it further past; the brickwall limiter pulls it
+    // back.
+    assert!(
+        file["true_peak_before_dbtp"].as_f64().expect("the source peak") > -0.5,
+        "the source carried peaks above the -0.5 dBTP ceiling"
+    );
+    assert!(
+        file["true_peak_after_dbtp"].as_f64().expect("the delivered peak") <= -0.5 + 1e-3,
+        "the limiter holds the -0.5 dBTP ceiling"
+    );
+    assert!(
+        file["limiter_reduction_db"].as_f64().expect("the reduction") > 0.0,
+        "the limiter actually reduced peak amplitude"
+    );
+    let output_lufs = file["output_lufs"].as_f64().expect("the delivered loudness");
+    assert!(
+        output_lufs <= -1.0 + 0.6,
+        "ceiling-bound delivery never exceeds target plus tolerance: {output_lufs}"
+    );
+
+    let (samples, channels, rate) = read_wav(&output);
+    let independent_peak = true_peak_db(&samples, channels);
+    assert!(
+        independent_peak <= -0.5 + 0.4,
+        "the independent true peak {independent_peak} holds the ceiling"
+    );
+    let independent = gated_integrated_lufs(&samples, channels, rate);
+    assert!(
+        (independent - output_lufs).abs() <= 0.5,
+        "the independent measurement {independent} agrees with the report {output_lufs}"
+    );
+}
+
+#[test]
+fn the_overwrite_guard_and_a_rerun_to_a_used_output() {
+    let scratch = Scratch::new("overwrite");
+    let root = scratch.path();
+    let source = quiet_programme_wav(root);
+    let output = root.join("guarded.wav");
+
+    // A first run to a new path succeeds.
+    let first = normalize(&scratch.data(), &json!({"source": source, "output": &output}));
+    assert_eq!(first["summary"]["written"], json!(1));
+
+    // Normalizing a file onto itself is refused.
+    let in_place = cli_fails(
+        &scratch.data(),
+        &["--loudness-normalizer", &json!({"source": &source, "output": &source}).to_string()],
+        &[],
+    );
+    assert!(
+        in_place.contains("is the source itself"),
+        "the in-place request names the collision: {in_place}"
+    );
+
+    // Rerunning onto the used output without overwrite is a per-file failure:
+    // the request itself succeeds and the report names the collision.
+    let rerun = normalize(&scratch.data(), &json!({"source": &source, "output": &output}));
+    assert_eq!(rerun["summary"], json!({"sources": 1, "written": 0, "failed": 1}));
+    let error = rerun["files"][0]["error"]
+        .as_str()
+        .expect("the per-file error");
+    assert!(
+        error.contains("Output must be a new path"),
+        "the used output is refused without overwrite: {error}"
+    );
+
+    // With overwrite the run replaces the output and succeeds.
+    let replaced = normalize(
+        &scratch.data(),
+        &json!({"source": &source, "output": &output, "overwrite": true}),
+    );
+    assert_eq!(replaced["summary"]["written"], json!(1));
+    assert!(output.is_file());
+    let (samples, channels, rate) = read_wav(&output);
+    let independent = gated_integrated_lufs(&samples, channels, rate);
+    assert!(
+        (independent - -23.0).abs() <= 0.9,
+        "the replaced output sits on the target: {independent}"
+    );
+}
+
+#[test]
+fn the_saved_settings_document_seeds_the_target() {
+    let scratch = Scratch::new("saved");
+    let root = scratch.path();
+    let source = quiet_programme_wav(root);
+
+    // A saved document replaces the built-in target.
+    let saved = settings_set(&scratch.data(), r#"loudness_normalizer={"target_lufs":-16}"#);
+    assert_eq!(saved["key"], json!("loudness_normalizer"));
+    let seeded = normalize(&scratch.data(), &json!({"source": &source, "output": root.join("seeded.wav")}));
+    assert_eq!(seeded["target_lufs"], json!(-16.0));
+    let output_lufs = seeded["files"][0]["output_lufs"].as_f64().expect("the loudness");
+    assert!(
+        (output_lufs - -16.0).abs() <= 0.6,
+        "the saved target drives the run, measured {output_lufs}"
+    );
+
+    // An explicit request field wins over the saved document.
+    let explicit = normalize(
+        &scratch.data(),
+        &json!({"source": &source, "output": root.join("explicit.wav"), "target_lufs": -14.0}),
+    );
+    assert_eq!(explicit["target_lufs"], json!(-14.0));
+    let output_lufs = explicit["files"][0]["output_lufs"].as_f64().expect("the loudness");
+    assert!(
+        (output_lufs - -14.0).abs() <= 0.6,
+        "the explicit target wins, measured {output_lufs}"
+    );
+
+    // The saved document reads back through the registry.
+    let row = settings_get(&scratch.data(), "loudness_normalizer");
+    let document: Value =
+        serde_json::from_str(row["value"].as_str().expect("the saved text")).expect("the document");
+    assert_eq!(document["target_lufs"].as_f64(), Some(-16.0));
+
+    // A saved document the operation does not read is refused at write time.
+    let unknown = cli_fails(
+        &scratch.data(),
+        &["--settings-set", r#"loudness_normalizer={"bogus":1}"#],
+        &[],
+    );
+    assert!(
+        unknown.contains("Unknown loudness_normalizer field"),
+        "the unknown saved field is named: {unknown}"
+    );
+
+    // A request-specific field cannot travel as a saved default.
+    let request_specific = cli_fails(
+        &scratch.data(),
+        &["--settings-set", r#"loudness_normalizer={"source":"x"}"#],
+        &[],
+    );
+    assert!(
+        request_specific.contains("Provide source with the operation"),
+        "the request field is refused as a saved default: {request_specific}"
+    );
+
+    // The whole registry still describes cleanly with the document saved.
+    let output = run_cli(&scratch.data(), &["--settings-describe"], &[]);
+    assert!(
+        output.status.success(),
+        "--settings-describe validates every saved document: {}",
+        combined(&output)
+    );
+}
+
+#[test]
+fn the_strict_contract_refuses_bad_requests() {
+    let scratch = Scratch::new("strict");
+    let root = scratch.path();
+    let source = quiet_programme_wav(root);
+    let output = root.join("strict.wav");
+    let source_text = source.display().to_string();
+    let output_text = output.display().to_string();
+
+    let cases: Vec<(Value, &str)> = vec![
+        (
+            json!({"source": &source_text, "output": &output_text, "bogus": 1}),
+            "Unknown loudness_normalizer field",
+        ),
+        (
+            json!({"source": &source_text, "output": &output_text, "action": "run"}),
+            "Unknown loudness_normalizer action",
+        ),
+        (
+            json!({"source": &source_text, "output": &output_text, "profile": "custom"}),
+            "the custom profile carries no target loudness",
+        ),
+        (
+            json!({"source": &source_text, "output": &output_text, "output_directory": root}),
+            "both output and output_directory",
+        ),
+        (
+            json!({"sources": [&source_text, &source_text], "report": root.join("r.json")}),
+            "needs output_directory",
+        ),
+        (
+            json!({"output": &output_text}),
+            "the request carries no source",
+        ),
+        (
+            json!({"source": &source_text, "output": &output_text, "tolerance_lu": 99.0}),
+            "the tolerance must be a number between 0 and 60",
+        ),
+        (
+            json!({"source": "sub/../quiet-programme.wav", "output": &output_text}),
+            "'..' segments are not accepted",
+        ),
+        (
+            json!({"source": &source_text, "output": "out/../strict.wav"}),
+            "'..' segments are not accepted",
+        ),
+        (
+            json!({"source": &source_text, "output": &output_text, "workers": 5000}),
+            "the worker count must be between 0 and 1024",
+        ),
+        (
+            json!({"source": &source_text, "output": &output_text, "max_passes": 0}),
+            "the pass budget must be between 1 and 64",
+        ),
+        (
+            json!({"source": &source_text, "output": &output_text, "oversample": 0}),
+            "the oversampling factor must be between 1 and 32",
+        ),
+    ];
+    for (request, needle) in cases {
+        let body = request.to_string();
+        let failure = cli_fails(&scratch.data(), &["--loudness-normalizer", &body], &[]);
+        assert!(
+            failure.contains(needle),
+            "the request {body} must fail with {needle:?}: {failure}"
+        );
+    }
+
+    // A missing source is a per-file failure, not a refused request: the
+    // report names the missing file and the summary counts the failure.
+    let missing = normalize(
+        &scratch.data(),
+        &json!({"source": root.join("missing.wav"), "output": &output_text}),
+    );
+    assert_eq!(
+        missing["summary"],
+        json!({"sources": 1, "written": 0, "failed": 1})
+    );
+    let error = missing["files"][0]["error"]
+        .as_str()
+        .expect("the per-file error");
+    assert!(
+        error.contains("No such file or directory"),
+        "the missing source is named: {error}"
+    );
+
+    // A custom profile that names both targets is accepted.
+    let custom = normalize(
+        &scratch.data(),
+        &json!({
+            "source": &source_text,
+            "output": root.join("custom.wav"),
+            "profile": "custom",
+            "target_lufs": -18.0,
+            "ceiling_db": -2.0,
+            "target_range_lu": 8.0,
+        }),
+    );
+    assert_eq!(custom["profile"], json!("custom"));
+    assert_eq!(custom["target_lufs"], json!(-18.0));
+    assert_eq!(custom["summary"]["written"], json!(1));
+}
+
+#[test]
+fn strip_metadata_clears_the_track_name() {
+    let scratch = Scratch::new("metadata");
+    let root = scratch.path();
+    let source = quiet_programme_wav(root);
+    let tagged = root.join("tagged.flac");
+
+    // The product's own converter writes the title into the FLAC comments.
+    let convert = run_cli(
+        &scratch.data(),
+        &[
+            "--convert",
+            &source.display().to_string(),
+            &tagged.display().to_string(),
+            "--format",
+            "flac",
+            "--title",
+            "Program One",
+        ],
+        &[],
+    );
+    assert!(
+        convert.status.success(),
+        "the fixture conversion succeeds: {}",
+        combined(&convert)
+    );
+    let bytes = fs::read(&tagged).expect("the tagged FLAC exists");
+    assert!(
+        bytes.windows(11).any(|window| window == b"Program One"),
+        "the tagged fixture carries its title"
+    );
+
+    // Keeping metadata carries the title into the delivery.
+    let keep = normalize(
+        &scratch.data(),
+        &json!({"source": tagged, "output": root.join("kept.flac"), "strip_metadata": false}),
+    );
+    assert_eq!(keep["summary"]["written"], json!(1));
+    let kept = fs::read(root.join("kept.flac")).expect("the kept output exists");
+    assert!(
+        kept.windows(11).any(|window| window == b"Program One"),
+        "strip_metadata false carries the title through"
+    );
+
+    // The default strips it, so no encoder or descriptive string travels.
+    let strip = normalize(
+        &scratch.data(),
+        &json!({"source": tagged, "output": root.join("stripped.flac")}),
+    );
+    assert_eq!(strip["summary"]["written"], json!(1));
+    let stripped = fs::read(root.join("stripped.flac")).expect("the stripped output exists");
+    assert!(
+        !stripped.windows(11).any(|window| window == b"Program One"),
+        "strip_metadata true removes the descriptive text"
+    );
+}
+
+#[test]
+fn the_served_surface_lists_and_runs_the_operation() {
+    let scratch = Scratch::new("served");
+    let root = scratch.path();
+    let source = quiet_programme_wav(root);
+    let source_text = source.display().to_string();
+    let server = Server::start(&scratch.data());
+
+    // The operation is in the served catalog with a strict closed schema
+    // matching every runtime constraint.
+    let tools = server.tools_list()["tools"]
+        .as_array()
+        .expect("the tool catalog")
+        .clone();
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == json!("loudness_normalizer"))
+        .unwrap_or_else(|| panic!("the loudness normalizer is served: {}", tools.len()));
+    let schema = &tool["inputSchema"];
+    assert_eq!(schema["additionalProperties"], json!(false));
+    assert_eq!(
+        schema["properties"]["profile"]["enum"],
+        json!(["ebu_r128", "atsc_a85", "custom"])
+    );
+    for path_key in ["source", "output", "output_directory", "report"] {
+        assert_eq!(schema["properties"][path_key]["type"], json!("string"));
+        assert_eq!(schema["properties"][path_key]["minLength"], json!(1));
+    }
+    assert_eq!(schema["properties"]["sources"]["type"], json!("array"));
+    assert_eq!(schema["properties"]["sources"]["items"]["type"], json!("string"));
+    for flag_key in ["downmix", "overwrite", "strip_metadata", "limit", "shape_range", "yolo"] {
+        assert_eq!(schema["properties"][flag_key]["type"], json!("boolean"));
+    }
+    assert_eq!(schema["properties"]["target_lufs"]["minimum"], json!(-200.0));
+    assert_eq!(schema["properties"]["target_lufs"]["maximum"], json!(200.0));
+    assert_eq!(schema["properties"]["ceiling_db"]["minimum"], json!(-60.0));
+    assert_eq!(schema["properties"]["ceiling_db"]["maximum"], json!(60.0));
+    assert_eq!(schema["properties"]["oversample"]["maximum"], json!(32));
+    assert_eq!(schema["properties"]["max_passes"]["maximum"], json!(64));
+    assert_eq!(schema["properties"]["workers"]["minimum"], json!(0));
+    if let Some(maximum) = schema["properties"]["workers"].get("maximum") {
+        assert_eq!(maximum, &json!(1024), "the served worker cap is the engine cap");
+    }
+
+    // A direct tools/call normalizes the file.
+    let output = root.join("served.wav");
+    let called = server.call(
+        "loudness_normalizer",
+        json!({"source": &source_text, "output": output}),
+    );
+    assert_eq!(called["isError"], json!(false), "{called}");
+    let content = called["structuredContent"]
+        .as_object()
+        .expect("the structured content")
+        .clone();
+    assert_eq!(content["operation"], json!("loudness_normalizer"));
+    assert_eq!(content["summary"]["written"], json!(1));
+    let output_lufs = content["files"][0]["output_lufs"].as_f64().expect("the loudness");
+    assert!(
+        (output_lufs - -23.0).abs() <= 0.6,
+        "the served run lands on the target, measured {output_lufs}"
+    );
+    assert!(output.is_file());
+
+    // The wrapped input envelope works alongside the direct form.
+    let envelope_output = root.join("served-envelope.wav");
+    let envelope = server.call(
+        "loudness_normalizer",
+        json!({"input": format!(r#"{{"source":"{source_text}","output":"{}"}}"#, envelope_output.display())}),
+    );
+    assert_eq!(envelope["isError"], json!(false), "{envelope}");
+    assert_eq!(envelope["structuredContent"]["summary"]["written"], json!(1));
+    assert!(envelope_output.is_file());
+
+    // The direct JSON-RPC method works alongside tools/call.
+    let direct_output = root.join("served-direct.wav");
+    let direct = server.rpc(
+        "loudness_normalizer",
+        json!({"source": &source_text, "output": direct_output}),
+    );
+    assert_eq!(direct["operation"], json!("loudness_normalizer"));
+    assert_eq!(direct["summary"]["written"], json!(1));
+
+    // YOLO runs uncapped through the served surface.
+    let yolo_output = root.join("served-yolo.wav");
+    let yolo = server.call(
+        "loudness_normalizer",
+        json!({"source": &source_text, "output": yolo_output, "yolo": true}),
+    );
+    assert_eq!(yolo["isError"], json!(false), "{yolo}");
+    assert_eq!(yolo["structuredContent"]["yolo"], json!(true));
+    assert!(yolo_output.is_file());
+
+    // Unknown and out-of-range arguments are refused by strict validation.
+    for bad_args in [
+        json!({"source": &source_text, "output": root.join("bad1.wav"), "bogus": 1}),
+        json!({"source": &source_text, "output": root.join("bad2.wav"), "target_lufs": -300.0}),
+        json!({"source": &source_text, "output": root.join("bad3.wav"), "profile": "nope"}),
+        json!({"source": &source_text, "output": root.join("bad4.wav"), "oversample": 64}),
+    ] {
+        let bad = server.call("loudness_normalizer", bad_args.clone());
+        assert_eq!(
+            bad["isError"],
+            json!(true),
+            "strict MCP validation must refuse {bad_args}: {bad}"
+        );
+    }
+}

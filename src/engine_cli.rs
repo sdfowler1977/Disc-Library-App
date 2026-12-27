@@ -1738,6 +1738,17 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "loudness_normalizer" => {
+            let allowed = crate::loudness_normalizer::FIELDS;
+            for (key, _value) in fields {
+                if key == "action" {
+                    return Err("Unknown loudness_normalizer action".into());
+                }
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown loudness_normalizer field {key:?}"));
+                }
+            }
+        }
         "audio_mastering" => {
             const ALLOWED: &[&str] = &[
                 "source",
@@ -5400,6 +5411,9 @@ fn operation_defaults_inner(
         validate_strict_operation_fields(name, &values)?;
         crate::sound::validate_saved_audio_operation_defaults(name, &values)?;
     }
+    if name == "loudness_normalizer" {
+        crate::loudness_normalizer::validate_defaults(&values)?;
+    }
     if name == "dvd_remote" {
         crate::dvd_remote::validate_defaults(&values)?;
     }
@@ -5683,7 +5697,12 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     };
     if matches!(
         name,
-        "audio_loudness" | "audio_mastering" | "audio_route" | "dvd_remote" | "photo_slideshow"
+        "audio_loudness"
+            | "audio_mastering"
+            | "audio_route"
+            | "dvd_remote"
+            | "photo_slideshow"
+            | "loudness_normalizer"
     ) {
         reject_duplicate_json_keys(input)?;
     }
@@ -5710,6 +5729,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "loudness_normalizer"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -5815,6 +5835,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 | "library_catalog"
                 | "restore_presets"
                 | "audio_track_splitter"
+                | "loudness_normalizer"
         ) {
             let allowed_saved: &[&str] = match name {
                 "network_delivery" => {
@@ -5832,6 +5853,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 _ => &["directory"],
             };
             for key in saved_map.keys() {
@@ -5841,6 +5863,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             }
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
+            }
+            if name == "loudness_normalizer" {
+                crate::loudness_normalizer::validate_defaults(&saved_map)?;
             }
         } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
             validate_strict_operation_fields(name, &saved_map)
@@ -6403,6 +6428,10 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
         "audio_track_splitter" => {
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
+        }
+        "loudness_normalizer" => {
+            sync_memory_budget_settings()?;
+            crate::loudness_normalizer::operation(&x)
         }
         "radio_hub" => crate::media_hub::radio_operation(&x),
         "podcast_hub" => crate::media_hub::podcast_operation(&x),
