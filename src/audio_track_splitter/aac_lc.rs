@@ -219,25 +219,31 @@ fn mdct_2048_sine(prev: &[f64; 1024], cur: &[f64; 1024]) -> [f64; 1024] {
     out
 }
 
+// The 32 kHz table has the most bands. The stream's actual sample rate
+// determines the band boundaries used for both quantization and coding.
+const LONG_BANDS: usize = SWB_OFFSET_1024_32.len() - 1;
+
 struct QuantizedChannel {
+    bands: &'static [usize],
     max_sfb: usize,
     global_gain: u8,
-    sfb_cb: [u8; 49],
-    sfb_sf: [u8; 49],
+    sfb_cb: [u8; LONG_BANDS],
+    sfb_sf: [u8; LONG_BANDS],
     quants: [i32; 1024],
 }
 
-fn quantize_channel(mdct: &[f64; 1024], target_bits: usize) -> QuantizedChannel {
+fn quantize_channel(mdct: &[f64; 1024], target_bits: usize, bands: &'static [usize]) -> QuantizedChannel {
     let mut peak = 0.0f64;
     for &x in mdct.iter() {
         peak = peak.max(x.abs());
     }
     if peak < 1e-3 {
         return QuantizedChannel {
+            bands,
             max_sfb: 0,
             global_gain: 0,
-            sfb_cb: [0; 49],
-            sfb_sf: [0; 49],
+            sfb_cb: [0; LONG_BANDS],
+            sfb_sf: [0; LONG_BANDS],
             quants: [0; 1024],
         };
     }
@@ -256,23 +262,23 @@ fn quantize_channel(mdct: &[f64; 1024], target_bits: usize) -> QuantizedChannel 
 
     let mut base_sf = start_sf;
     let mut best = QuantizedChannel {
+        bands,
         max_sfb: 0,
         global_gain: base_sf.clamp(0, 255) as u8,
-        sfb_cb: [0; 49],
-        sfb_sf: [0; 49],
+        sfb_cb: [0; LONG_BANDS],
+        sfb_sf: [0; LONG_BANDS],
         quants: [0; 1024],
     };
 
     for _iter in 0..6 {
         let mut quants = [0i32; 1024];
-        let mut sfb_cb = [0u8; 49];
-        let mut sfb_sf = [0u8; 49];
+        let mut sfb_cb = [0u8; LONG_BANDS];
+        let mut sfb_sf = [0u8; LONG_BANDS];
         let mut max_sfb = 0usize;
         let mut est_bits = 48usize;
 
-        for sfb in 0..49 {
-            let start = SWB_OFFSET_1024_48[sfb];
-            let end = SWB_OFFSET_1024_48[sfb + 1];
+        for (sfb, band) in bands.windows(2).enumerate() {
+            let (start, end) = (band[0], band[1]);
             let mut band_peak = 0.0f64;
             for &x in &mdct[start..end] {
                 band_peak = band_peak.max(x.abs());
@@ -326,6 +332,7 @@ fn quantize_channel(mdct: &[f64; 1024], target_bits: usize) -> QuantizedChannel 
             .unwrap_or(base_sf.clamp(0, 255) as u8);
 
         best = QuantizedChannel {
+            bands,
             max_sfb,
             global_gain: first_sf,
             sfb_cb,
@@ -346,7 +353,7 @@ fn write_ics_info(bw: &mut AacBitWriter, max_sfb: usize) {
     bw.write_bit(false); // ics_reserved_bit
     bw.write_bits(0, 2); // window_sequence = ONLY_LONG_SEQUENCE
     bw.write_bit(false); // window_shape = sine (0)
-    bw.write_bits((max_sfb.min(49)) as u32, 6);
+    bw.write_bits(max_sfb as u32, 6);
     bw.write_bit(false); // predictor_data_present = 0
 }
 
@@ -404,8 +411,8 @@ fn write_ics(bw: &mut AacBitWriter, qc: &QuantizedChannel, common_window: bool, 
     // 4. spectral_data (Codebook 11)
     for sfb in 0..max_sfb {
         if qc.sfb_cb[sfb] == 11 {
-            let start = SWB_OFFSET_1024_48[sfb];
-            let end = SWB_OFFSET_1024_48[sfb + 1];
+            let start = qc.bands[sfb];
+            let end = qc.bands[sfb + 1];
             let mut k = start;
             while k < end {
                 let x = qc.quants[k];
@@ -472,6 +479,7 @@ pub(crate) fn encode_aac_lc_frame(
     let total_frame_bits = ((bitrate_kbps as usize) * 1000 * 1024) / sr;
     let per_ch_bits = total_frame_bits / channels.max(1);
 
+    let bands = swb_tables_for_rate(sample_rate).0;
     let mut qcs = Vec::with_capacity(channels);
     for c in 0..channels {
         let mut cur = [0.0f64; 1024];
@@ -480,7 +488,7 @@ pub(crate) fn encode_aac_lc_frame(
         }
         let mdct = mdct_2048_sine(&prev_pcm[c], &cur);
         prev_pcm[c] = cur;
-        qcs.push(quantize_channel(&mdct, per_ch_bits));
+        qcs.push(quantize_channel(&mdct, per_ch_bits, bands));
     }
 
     let mut bw = AacBitWriter::new();

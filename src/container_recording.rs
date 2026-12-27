@@ -559,9 +559,12 @@ impl ContainerEncodeOptions {
             }
         }
 
-        if let Ok(c) = reg.get_text("output.container") {
-            if let Some(parsed) = RecordingContainer::parse(&c) {
-                self.container = parsed;
+        // A caller can already have selected a crash-safe container. Loading
+        // unrelated encoder settings must not replace it with the registry default.
+        if let Ok((SettingValue::Text(c), origin)) = reg.get_with_origin("output.container") {
+            if !matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) {
+                self.container = RecordingContainer::parse(&c)
+                    .ok_or_else(|| format!("Unknown recording container {c:?}"))?;
             }
         }
         if is_explicit("video.fps_num")
@@ -10385,6 +10388,7 @@ mod tests {
                     None,
                 );
                 opts.apply_registry(&reg).unwrap();
+                assert_eq!(opts.container, RecordingContainer::HybridMp4);
                 opts.keyframe_interval_frames = 4;
 
                 assert!(

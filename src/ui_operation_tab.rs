@@ -14138,6 +14138,8 @@ mod operation_tests {
         let _data = crate::overrides::TestDataDir::new("radio-podcast-ui");
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1200, 750);
+        app.action("cfg:set:radio.output_format:m4b").unwrap();
+        app.action("cfg:set:podcast.output_format:m4b").unwrap();
         app.action("operations_page").unwrap();
 
         // 1. Radio recorder: select kind, add station, check status, render panel & verify hits.
@@ -14168,6 +14170,7 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         let status_resp = app.operation.last_response.as_ref().expect("radio status response");
         assert_eq!(status_resp["stations_count"], 1, "{status_resp}");
+        assert_eq!(status_resp["output_format"], "m4b", "{status_resp}");
         app.draw(&mut canvas);
         assert!(app.hits.iter().any(|h| h.action == "op:action:station_add"));
         assert!(app.hits.iter().any(|h| h.action == "op:action:record_station"));
@@ -14191,6 +14194,7 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         let pod_resp = app.operation.last_response.as_ref().expect("podcast status response");
         assert_eq!(pod_resp["subscriptions_count"], 0, "{pod_resp}");
+        assert_eq!(pod_resp["output_format"], "m4b", "{pod_resp}");
         let (pod_lines, _) = operation_result_lines(
             "podcast_manager",
             Some(pod_resp),

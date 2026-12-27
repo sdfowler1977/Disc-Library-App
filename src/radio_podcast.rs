@@ -1562,6 +1562,7 @@ pub fn radio_operation(input: &Value) -> R<Value> {
 }
 
 fn radio_status(req: &RadioRequest) -> R<Value> {
+    let effective_format = validate_output_format(req.output_format.as_deref().unwrap_or("source"))?;
     let policy = resolve_resource_policy(req.resource_mode.as_deref())?;
     let effective_max_bytes = resolve_radio_byte_cap(
         req.max_bytes,
@@ -1588,12 +1589,6 @@ fn radio_status(req: &RadioRequest) -> R<Value> {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| default_radio_output_dir().display().to_string());
-    let effective_format = req
-        .output_format
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("source");
     Ok(json!({
         "action": "status",
         "stations_count": stations.stations.len(),
@@ -3082,6 +3077,7 @@ pub fn podcast_operation(input: &Value) -> R<Value> {
 }
 
 fn podcast_status(req: &PodcastRequest) -> R<Value> {
+    let effective_format = validate_output_format(req.output_format.as_deref().unwrap_or("source"))?;
     let policy = resolve_resource_policy(req.resource_mode.as_deref())?;
     let store: PodcastStore = read_json_or_default(&state_dir(), PODCASTS_FILE)?;
     let now = now_unix_secs();
@@ -3104,12 +3100,6 @@ fn podcast_status(req: &PodcastRequest) -> R<Value> {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| default_podcast_output_dir().display().to_string());
-    let effective_format = req
-        .output_format
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("source");
     Ok(json!({
         "action": "status",
         "subscriptions_count": store.subscriptions.len(),

@@ -2,8 +2,8 @@
 //!
 //! The product journals every recording the moment its container opens, and a
 //! run killed mid-delivery leaves that journal naming the unfinished file.
-//! Every leg here runs the shipped binary over a real MPEG-2 source built by
-//! the product's own generator: the prompt lists the interrupted recording
+//! The shipped binary records a live Studio scene or a real MPEG-2 source built by
+//! the product's own generator. The prompt lists the interrupted recording
 //! over the command line and the served MCP surface alike, the decision the
 //! user takes is carried out on the bytes, and the settings and declaration
 //! that drive the prompt hold their shape. The product decodes the result.
@@ -602,6 +602,56 @@ impl Drop for Serve {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn non_vbr_studio_recordings_survive_interruption_with_multipass_selected() {
+    for mode in ["crf", "cqp", "cbr"] {
+        let dir = scratch(mode);
+        for setting in [
+            "output.container=hybrid_mp4",
+            "output.video_encoder=h264",
+            "output.multipass=two_pass",
+            "output.fragment_frames=3",
+            &format!("output.rate_control={mode}"),
+        ] {
+            cli(&dir, &["--settings-set", setting]);
+        }
+        let server = Serve::start(&dir);
+        server.structured("scene_new", json!({"name": "Stage", "width": 64, "height": 64}));
+        server.structured("source_switch", json!({"kind": "color", "id": "color", "layer": "Fill"}));
+        let start = server.structured("capture_start", json!({"name": mode}));
+        let folder = Path::new(start["output_directory"].as_str().unwrap());
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let movie = loop {
+            let status = server.structured("studio_status", json!({}));
+            if status["capture"]["frames"].as_u64().unwrap_or(0) >= 3 {
+                let markers = server.structured("live_chapter_markers", json!({"action": "status"}));
+                let path = PathBuf::from(markers["output"].as_str().unwrap());
+                assert_eq!(path.parent(), Some(folder));
+                if disc_library::live_chapter_markers::media_duration_ms(&path).is_ok_and(|ms| ms > 0) {
+                    break path;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "{mode} did not flush live media: {status}");
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        // Kill only this test's server, without capture_stop or writer finalization.
+        drop(server);
+        let interrupted = fs::read(&movie).unwrap();
+        assert!(top_kinds(&interrupted, false).contains(b"moof"), "{mode}");
+        let listed = prompt_list(&dir);
+        assert_eq!(listed["recordings"][0]["path"], movie.to_str().unwrap(), "{listed}");
+        let result = cli(&dir, &[
+            "--recording-recovery-prompt", "recover", &json!({"path": movie}).to_string(),
+        ]);
+        assert_eq!(result["verified"], true, "{mode}: {result}");
+        assert_eq!(result["journal_cleared"], true, "{mode}: {result}");
+        let tracks = mp4::read_tracks(&movie).unwrap();
+        let video = tracks.iter().find(|t| t.is_video()).unwrap();
+        assert!(video.sizes.len() >= 3, "{mode}: {result}");
+        assert_eq!(prompt_list(&dir)["count"], 0);
     }
 }
 

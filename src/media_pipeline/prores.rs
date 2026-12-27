@@ -241,13 +241,13 @@ fn fdct8x8(block: &[i16; 64], cos: &[[f64; 8]; 8]) -> [i32; 64] {
 }
 
 /// Inverse 8x8 DCT from the SMPTE RDD 36 coefficient domain back to 10-bit centered samples `[-512..511]`.
-fn idct8x8(coeffs: &[i32; 64], cos: &[[f64; 8]; 8]) -> [i16; 64] {
+fn idct8x8(coeffs: &[f64; 64], cos: &[[f64; 8]; 8]) -> [i16; 64] {
     let mut tmp = [0.0f64; 64];
     for r in 0..8 {
         for u in 0..8 {
             let mut sum = 0.0;
             for v in 0..8 {
-                sum += f64::from(coeffs[v * 8 + u]) * cos[v][r];
+                sum += coeffs[v * 8 + u] * cos[v][r];
             }
             tmp[r * 8 + u] = sum;
         }
@@ -259,7 +259,7 @@ fn idct8x8(coeffs: &[i32; 64], cos: &[[f64; 8]; 8]) -> [i16; 64] {
             for u in 0..8 {
                 sum += tmp[r * 8 + u] * cos[u][c];
             }
-            out[r * 8 + c] = (sum / 8.0).round().clamp(-512.0, 511.0) as i16;
+            out[r * 8 + c] = sum.round().clamp(-512.0, 511.0) as i16;
         }
     }
     out
@@ -389,6 +389,9 @@ impl<'a> BitReader<'a> {
             Some((q << rice_order) + rem)
         } else {
             let extra = exp_order + (q - switch_bits - 1);
+            if extra >= u32::BITS {
+                return None;
+            }
             let suffix = self.read_bits(extra)?;
             Some(((1u32 << extra) + suffix) - (1u32 << exp_order) + ((switch_bits + 1) << rice_order))
         }
@@ -474,7 +477,7 @@ fn encode_slice_plane(blocks: &[[i32; 64]]) -> Vec<u8> {
 }
 
 /// Decode quantized blocks of one plane within a slice.
-fn decode_slice_plane(data: &[u8], num_blocks: usize) -> R<Vec<[i32; 64]>> {
+fn decode_slice_plane(data: &[u8], num_blocks: usize, legacy_dc: bool) -> R<Vec<[i32; 64]>> {
     let mut blocks = vec![[0i32; 64]; num_blocks];
     if num_blocks == 0 {
         return Ok(blocks);
@@ -487,24 +490,23 @@ fn decode_slice_plane(data: &[u8], num_blocks: usize) -> R<Vec<[i32; 64]>> {
         .ok_or("ProRes slice truncated in first DC coefficient")?;
     let mut prev_dc = code_to_signed(first_code);
     blocks[0][0] = prev_dc;
-    let mut prev_abs = 3u32;
+    // The original writer adapted to the magnitude of the previous delta.
+    // The progressive 422 writer adapts to the full unsigned code instead.
+    let mut selector = if legacy_dc { 3 } else { 5 };
     let mut sign = 1i32;
     for blk in &mut blocks[1..] {
-        let cb = DC_CODEBOOK[(prev_abs as usize).min(6)];
+        let cb = DC_CODEBOOK[selector];
         let code = br
             .read_codeword(cb)
             .ok_or("ProRes slice truncated in DC difference")?;
-        let diff = if code == 0 {
-            0
-        } else {
-            if (code & 1) != 0 {
-                sign = -sign;
-            }
-            sign * (((code + 1) >> 1) as i32)
-        };
-        prev_dc += diff;
+        let diff = sign * code_to_signed(code);
+        if !legacy_dc || diff != 0 {
+            sign = if diff < 0 { -1 } else { 1 };
+        }
+        prev_dc = prev_dc.checked_add(diff).ok_or("ProRes DC coefficient overflow")?;
         blk[0] = prev_dc;
-        prev_abs = (code + 1) >> 1;
+        let next = if legacy_dc { diff.unsigned_abs() } else { code };
+        selector = (next as usize).min(DC_CODEBOOK.len() - 1);
     }
 
     // 2. AC coefficients
@@ -806,6 +808,10 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
     if w < 2 || h < 2 || w % 2 != 0 || h % 2 != 0 {
         return Err("ProRes frame has invalid dimensions".into());
     }
+    // The original writer scales its forward transform by eight. Keep the
+    // original coefficient domain for those files and the full precision of
+    // the orthonormal transform for current progressive recordings.
+    let legacy = frame[12..16] == ENCODER_ID;
     let flags = frame[20];
     let chroma_format = (flags >> 6) & 3;
     if chroma_format != 2 {
@@ -895,14 +901,15 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
             let cb_data = &s[sh_size + y_len..sh_size + y_len + cb_len];
             let cr_data = &s[sh_size + y_len + cb_len..];
 
-            let y_qblocks = decode_slice_plane(y_data, sw * 4)?;
-            let cb_qblocks = decode_slice_plane(cb_data, sw * 2)?;
-            let cr_qblocks = decode_slice_plane(cr_data, sw * 2)?;
+            let y_qblocks = decode_slice_plane(y_data, sw * 4, legacy)?;
+            let cb_qblocks = decode_slice_plane(cb_data, sw * 2, legacy)?;
+            let cr_qblocks = decode_slice_plane(cr_data, sw * 2, legacy)?;
 
             let dequant_idct = |qb: &[i32; 64], qmat: &[u8; 64]| -> [i16; 64] {
-                let mut dct = [0i32; 64];
+                let mut dct = [0.0; 64];
                 for i in 0..64 {
-                    dct[i] = (qb[i] * i32::from(qmat[i]) * qscale) / 4;
+                    let value = f64::from(qb[i]) * f64::from(qmat[i]) * f64::from(qscale) / 4.0;
+                    dct[i] = if legacy { value.trunc() / 8.0 } else { value };
                 }
                 idct8x8(&dct, &cos)
             };

@@ -78,45 +78,30 @@ fn synth_wav(freq_hz: f32, duration_ms: usize) -> Vec<u8> {
 
 fn build_icy_stream_body(metaint: usize, tracks: &[(&str, &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut since_meta = 0usize;
-    for &(title, audio) in tracks {
-        // Emit metadata at the very next metaint boundary with the new StreamTitle.
-        let mut cursor = 0usize;
-        let mut sent_title = false;
-        while cursor < audio.len() {
-            let need = metaint - since_meta;
-            let take = need.min(audio.len() - cursor);
-            out.extend_from_slice(&audio[cursor..cursor + take]);
-            cursor += take;
-            since_meta += take;
-            if since_meta == metaint {
-                if !sent_title {
-                    let raw = format!("StreamTitle='{title}';");
-                    let blocks = raw.len().div_ceil(16);
-                    out.push(blocks as u8);
-                    out.extend_from_slice(raw.as_bytes());
-                    out.resize(out.len() + (blocks * 16 - raw.len()), 0);
-                    sent_title = true;
-                } else {
-                    out.push(0);
-                }
-                since_meta = 0;
-            }
-        }
-        // Pad to metaint boundary so the next track starts cleanly right after its StreamTitle.
-        if since_meta > 0 {
-            let pad = metaint - since_meta;
-            out.resize(out.len() + pad, 0);
-            if !sent_title {
+    for (index, &(title, audio)) in tracks.iter().enumerate() {
+        // ICY title changes apply to the following audio interval. Announce
+        // each change before the next WAV header so both tracks can decode.
+        let mut intervals = audio.chunks(metaint).peekable();
+        while let Some(chunk) = intervals.next() {
+            let first = out.is_empty();
+            out.extend_from_slice(chunk);
+            out.resize(out.len() + metaint - chunk.len(), 0);
+            let announcement = if first {
+                Some(title)
+            } else if intervals.peek().is_none() {
+                tracks.get(index + 1).map(|(next, _)| *next)
+            } else {
+                None
+            };
+            if let Some(title) = announcement {
                 let raw = format!("StreamTitle='{title}';");
-                let blocks = raw.len().div_ceil(16);
-                out.push(blocks as u8);
+                let blocks = u8::try_from(raw.len().div_ceil(16)).unwrap();
+                out.push(blocks);
                 out.extend_from_slice(raw.as_bytes());
-                out.resize(out.len() + (blocks * 16 - raw.len()), 0);
+                out.resize(out.len() + (usize::from(blocks) * 16 - raw.len()), 0);
             } else {
                 out.push(0);
             }
-            since_meta = 0;
         }
     }
     out
@@ -922,6 +907,18 @@ fn unattended_server_scheduler_yolo_caps_and_non_sequence_collisions_work_end_to
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn assert_m4b_audio(path: &Path, source_frames: usize) {
+    use disc_library::audio_track_splitter::stream::{decode_input, detect_format};
+    assert_eq!(path.extension().and_then(|e| e.to_str()), Some("m4b"), "{path:?}");
+    let bytes = fs::read(path).unwrap();
+    assert_eq!(bytes.get(4..12), Some(b"ftypM4B ".as_slice()), "{path:?}");
+    let format = detect_format(&bytes).expect("unrecognized M4B container");
+    let pcm = decode_input(format, &bytes, path).expect("M4B must decode cleanly");
+    assert_eq!((pcm.sample_rate, pcm.channels), (16_000, 1));
+    assert!(pcm.frames() >= source_frames, "{path:?} has only {} frames", pcm.frames());
+    assert!(pcm.samples.iter().any(|s| s.abs() > 0.01), "{path:?} is silent");
+}
+
 #[test]
 fn m4b_output_format_works_end_to_end_for_radio_and_podcast_settings_and_operations() {
     let dir = scratch("radio-podcast-m4b-e2e");
@@ -949,6 +946,10 @@ fn m4b_output_format_works_end_to_end_for_radio_and_podcast_settings_and_operati
     );
 
     // 1. Radio status reports `m4b` as both active output_format and supported_formats.
+    for operation in ["--radio-recorder", "--podcast-manager"] {
+        let error = cli_fail(&dir, &[operation, "status", r#"{"output_format":"invalid"}"#]);
+        assert!(error.contains("Unsupported audio output format"), "{error}");
+    }
     let r_status = cli(&dir, &["--radio-recorder", "status"]);
     assert_eq!(r_status["output_format"], "m4b", "{r_status}");
     assert!(
@@ -1007,19 +1008,29 @@ fn m4b_output_format_works_end_to_end_for_radio_and_podcast_settings_and_operati
         ],
     );
     let radio_files = rec["tracks"].as_array().expect("radio tracks array");
-    assert!(!radio_files.is_empty(), "radio m4b capture must write files: {rec}");
+    assert_eq!(radio_files.len(), 2, "both ICY tracks must be converted: {rec}");
     for entry in radio_files {
-        let p = PathBuf::from(entry["path"].as_str().unwrap());
-        assert_eq!(p.extension().and_then(|e| e.to_str()), Some("m4b"), "{entry}");
         assert_eq!(entry["format"], "m4b", "{entry}");
-        let bytes = fs::read(&p).unwrap();
-        assert!(bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && &bytes[8..12] == b"M4B ");
-        let in_fmt = disc_library::audio_track_splitter::stream::detect_format(&bytes)
-            .expect("rendered m4b must be recognized");
-        let pcm = disc_library::audio_track_splitter::stream::decode_input(in_fmt, &bytes, &p)
-            .expect("rendered radio m4b must decode cleanly");
-        assert!(pcm.frames() > 0);
+        assert_m4b_audio(Path::new(entry["path"].as_str().unwrap()), 4_000);
     }
+
+    // The hub shares the encoder. A non-audio response must never be saved
+    // under the requested extension or prevent a later recording.
+    let hub_dir = dir.join("hub_m4b");
+    let hub_request = |endpoint: &str| {
+        json!({
+            "stream_url": format!("{}/{endpoint}", server.base_url),
+            "output_dir": hub_dir,
+            "output_format": "m4b",
+            "split_songs": false
+        })
+        .to_string()
+    };
+    let bad = cli_fail(&dir, &["--radio-hub", "record_stream", &hub_request("podcast.xml")]);
+    assert!(bad.contains("Cannot identify radio audio"), "{bad}");
+    assert!(fs::read_dir(&hub_dir).unwrap().next().is_none());
+    let hub = cli(&dir, &["--radio-hub", "record_stream", &hub_request("ep1.wav")]);
+    assert_m4b_audio(Path::new(hub["tracks"][0]["path"].as_str().unwrap()), 6_400);
 
     // 3. Podcast status, subscribe, schedule_set, and download_episode inherit
     // `podcast.output_format=m4b` and produce a real decodable M4B file.
@@ -1078,19 +1089,27 @@ fn m4b_output_format_works_end_to_end_for_radio_and_podcast_settings_and_operati
             .to_string(),
         ],
     );
-    let ep_path = PathBuf::from(dl["path"].as_str().unwrap());
-    assert_eq!(ep_path.extension().and_then(|e| e.to_str()), Some("m4b"), "{dl}");
     assert_eq!(dl["format"], "m4b", "{dl}");
-    let ep_bytes = fs::read(&ep_path).unwrap();
-    assert!(ep_bytes.len() >= 12 && &ep_bytes[4..8] == b"ftyp" && &ep_bytes[8..12] == b"M4B ");
-    let ep_in_fmt = disc_library::audio_track_splitter::stream::detect_format(&ep_bytes)
-        .expect("rendered podcast m4b must be recognized");
-    let ep_pcm =
-        disc_library::audio_track_splitter::stream::decode_input(ep_in_fmt, &ep_bytes, &ep_path)
-            .expect("rendered podcast m4b must decode cleanly");
-    assert!(ep_pcm.frames() > 0);
+    assert_m4b_audio(Path::new(dl["path"].as_str().unwrap()), 6_400);
 
     let mcp = ServedMcp::start(&dir);
+    let (ok, multi) = mcp.call_tool(
+        "radio_recorder",
+        json!({
+            "action": "record_multi",
+            "station_ids": ["m4b-jazz"],
+            "output_dir": dir.join("multi_m4b"),
+            "duration_seconds": 2
+        }),
+    );
+    assert!(ok, "{multi}");
+    assert_eq!(multi["succeeded"], 1, "{multi}");
+    let tracks = multi["results"][0]["receipt"]["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 2, "{multi}");
+    for track in tracks {
+        assert_eq!(track["format"], "m4b", "{track}");
+        assert_m4b_audio(Path::new(track["path"].as_str().unwrap()), 4_000);
+    }
     for tool in ["radio_recorder", "podcast_manager"] {
         let (ok, status) = mcp.call_tool(tool, json!({"action": "status", "output_format": "m4b"}));
         assert!(ok, "{tool}: {status}");
