@@ -2193,3 +2193,102 @@ fn music_video_rip_executes_end_to_end_through_served_mcp_server() {
         Some("status")
     );
 }
+
+fn write_mono_wav_16(path: &Path, sample_rate: u32, samples: &[f32]) {
+    let data_bytes = (samples.len() * 2) as u32;
+    let riff_size = 36u32 + data_bytes;
+    let mut out = Vec::with_capacity((44 + data_bytes) as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &sample in samples {
+        let clamped = (sample.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+        out.extend_from_slice(&clamped.to_le_bytes());
+    }
+    fs::write(path, out).expect("write real PCM WAV");
+}
+
+#[test]
+fn detect_measures_accurate_tempo_and_honors_uncapped_caller_range_on_real_wav() {
+    let _guard = BUDGET_LOCK.read().unwrap();
+    let scratch = Scratch::new("tempo-real-wav");
+
+    // 1. Real 120 BPM WAV (500 ms spectral alternation between 440 Hz and 1760 Hz).
+    let wav_120 = scratch.path().join("pulse_120bpm.wav");
+    let rate_120 = 8_000u32;
+    let beat_samples = (rate_120 as usize) / 2; // 500 ms
+    let samples_120: Vec<f32> = (0..(rate_120 as usize) * 8)
+        .map(|i| {
+            let freq = if (i / beat_samples) % 2 == 0 {
+                440.0f32
+            } else {
+                1_760.0f32
+            };
+            (2.0 * std::f32::consts::PI * freq * i as f32 / rate_120 as f32).sin() * 0.6
+        })
+        .collect();
+    write_mono_wav_16(&wav_120, rate_120, &samples_120);
+
+    let report_120 = music_video_rip::operation(&json!({
+        "action": "detect",
+        "input": wav_120.to_string_lossy(),
+        "min_clip_ms": 1_000,
+        "fft_size": 256,
+        "frame_hop_ms": 25,
+        "tempo_min_bpm": 60.0,
+        "tempo_max_bpm": 180.0,
+    }))
+    .expect("detect succeeds on real 120 BPM WAV");
+    let measured_120 = report_120["segments"][0]["audio"]["tempo_bpm"]
+        .as_f64()
+        .expect("120 BPM WAV reports tempo_bpm");
+    assert!(
+        (measured_120 - 120.0).abs() < 3.0,
+        "expected ~120 BPM on real WAV (not 109 BPM lower-bin bias), got {measured_120}"
+    );
+
+    // 2. Real 5000 BPM pulse WAV (12 ms alternation at 48 kHz) with caller-configured
+    // range [1.0, 6000.0] spanning > 4096 integer BPMs (must NOT truncate at 4096).
+    let wav_5000 = scratch.path().join("pulse_5000bpm.wav");
+    let rate_fast = 48_000u32;
+    let period_samples = (rate_fast as usize * 12) / 1_000; // 576 samples = 12 ms
+    let samples_fast: Vec<f32> = (0..(rate_fast as usize) * 2)
+        .map(|i| {
+            let freq = if (i / period_samples) % 2 == 0 {
+                1_500.0f32
+            } else {
+                9_000.0f32
+            };
+            (2.0 * std::f32::consts::PI * freq * i as f32 / rate_fast as f32).sin() * 0.6
+        })
+        .collect();
+    write_mono_wav_16(&wav_5000, rate_fast, &samples_fast);
+
+    let report_fast = music_video_rip::operation(&json!({
+        "action": "detect",
+        "input": wav_5000.to_string_lossy(),
+        "min_clip_ms": 500,
+        "fft_size": 256,
+        "frame_hop_ms": 2,
+        "tempo_min_bpm": 1.0,
+        "tempo_max_bpm": 6_000.0,
+    }))
+    .expect("detect succeeds on real 5000 BPM WAV with wide range");
+    let measured_fast = report_fast["segments"][0]["audio"]["tempo_bpm"]
+        .as_f64()
+        .expect("5000 BPM WAV reports tempo_bpm without 4096 truncation");
+    assert!(
+        (measured_fast - 5_000.0).abs() < 150.0,
+        "expected ~5000 BPM across uncapped [1, 6000] range, got {measured_fast}"
+    );
+}

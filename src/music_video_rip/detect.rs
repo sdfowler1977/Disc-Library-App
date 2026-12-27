@@ -21,7 +21,7 @@
 //! caller decides how eager the detection is and how finely it looks.
 
 use std::cmp::Ordering;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -311,77 +311,211 @@ struct SoundAnalysis {
     tempo_bpm: Option<f64>,
 }
 
-/// Bounded O(1)-memory online tempo estimator that tracks inter-change
-/// intervals in a small sliding timestamp ring and accumulates BPM support in
-/// a fixed-width integer histogram.
+/// One bin in the sparse log-period tempo histogram.
+#[derive(Clone, Copy, Debug, Default)]
+struct TempoBin {
+    /// Distinct change timestamps that matched this candidate period.
+    hits: u32,
+    /// Closeness-weighted support accumulated over those hits.
+    weighted_support: f64,
+    /// Sum of `weight * delta_ms` used to recover the exact weighted mean period.
+    weighted_period_ms: f64,
+}
+
+/// Online tempo estimator that tracks inter-change intervals in a small
+/// sliding timestamp ring and accumulates closeness-weighted support in a
+/// sparse log-period histogram covering the full caller-configured BPM range
+/// without an artificial bucket cap.
 struct TempoTracker {
     hop_ms: u64,
-    min_bpm_int: u32,
-    bins: Vec<u32>,
+    min_bpm: f64,
+    max_bpm: f64,
+    min_period_ms: f64,
+    max_period_ms: f64,
+    min_bin: i64,
+    max_bin: i64,
+    bins: BTreeMap<i64, TempoBin>,
+    step_best: BTreeMap<i64, (f64, u64)>,
     recent: VecDeque<u64>,
     total_changes: usize,
 }
 
 impl TempoTracker {
     const RECENT_CAP: usize = 64;
+    /// Log-period bin width (~0.5% per bin; exact period is recovered from the
+    /// closeness-weighted mean of observed intervals inside the winning bin).
+    const LOG_STEP: f64 = 0.005;
+    /// Estimated heap bytes per sparse histogram entry (key + value + BTree node overhead).
+    const BIN_ENTRY_BYTES: u64 =
+        (std::mem::size_of::<i64>() + std::mem::size_of::<TempoBin>() + 32) as u64;
 
-    fn estimate_bytes(min_bpm: f64, max_bpm: f64) -> u64 {
-        let min_i = min_bpm.floor().max(1.0) as u32;
-        let max_i = max_bpm.ceil().max(f64::from(min_i)) as u32;
-        let bins = (max_i.saturating_sub(min_i) + 1).min(4096) as u64;
-        bins.saturating_mul(std::mem::size_of::<u32>() as u64)
-            .saturating_add((Self::RECENT_CAP as u64) * std::mem::size_of::<u64>() as u64)
+    fn estimate_bytes() -> u64 {
+        (Self::RECENT_CAP as u64)
+            .saturating_mul(std::mem::size_of::<u64>() as u64)
+            .saturating_add(Self::BIN_ENTRY_BYTES.saturating_mul(64))
+    }
+
+    fn period_to_bin_floor(period_ms: f64) -> i64 {
+        (period_ms.ln() / Self::LOG_STEP).floor() as i64
+    }
+
+    fn period_to_bin_ceil(period_ms: f64) -> i64 {
+        (period_ms.ln() / Self::LOG_STEP).ceil() as i64
+    }
+
+    fn bin_center_period(bin: i64) -> f64 {
+        (bin as f64 * Self::LOG_STEP).exp()
     }
 
     fn new(hop_ms: u64, min_bpm: f64, max_bpm: f64) -> Self {
-        let min_bpm_int = min_bpm.floor().max(1.0) as u32;
-        let max_bpm_int = max_bpm.ceil().max(f64::from(min_bpm_int)) as u32;
-        let count = (max_bpm_int.saturating_sub(min_bpm_int) + 1).min(4096) as usize;
+        let min_bpm = if min_bpm.is_finite() && min_bpm > 0.0 {
+            min_bpm
+        } else {
+            1.0
+        };
+        let max_bpm = if max_bpm.is_finite() && max_bpm >= min_bpm {
+            max_bpm
+        } else {
+            min_bpm
+        };
+        let min_period_ms = (60_000.0 / max_bpm).max(1e-12);
+        let max_period_ms = (60_000.0 / min_bpm).min(u64::MAX as f64).max(min_period_ms);
+        let min_bin = Self::period_to_bin_floor(min_period_ms);
+        let max_bin = Self::period_to_bin_ceil(max_period_ms);
         Self {
             hop_ms: hop_ms.max(1),
-            min_bpm_int,
-            bins: vec![0u32; count],
+            min_bpm,
+            max_bpm,
+            min_period_ms,
+            max_period_ms,
+            min_bin,
+            max_bin,
+            bins: BTreeMap::new(),
+            step_best: BTreeMap::new(),
             recent: VecDeque::with_capacity(Self::RECENT_CAP),
             total_changes: 0,
         }
     }
 
-    fn push(&mut self, time_ms: u64) {
+    fn try_push<F>(&mut self, time_ms: u64, mut reserve: F) -> R<()>
+    where
+        F: FnMut(u64) -> R<()>,
+    {
         self.total_changes += 1;
-        for (idx, count) in self.bins.iter_mut().enumerate() {
-            let bpm = f64::from(self.min_bpm_int + idx as u32);
-            let period = (60_000.0 / bpm).round().max(1.0) as u64;
-            let tolerance = (period / 10).max(self.hop_ms);
-            if self
-                .recent
-                .iter()
-                .any(|&prev| time_ms.saturating_sub(prev).abs_diff(period) <= tolerance)
-            {
-                *count = count.saturating_add(1);
+        self.step_best.clear();
+        let hop = self.hop_ms as f64;
+        let step_mult = Self::LOG_STEP.exp();
+        let half_bin_ratio = (0.5 * Self::LOG_STEP).exp() - 1.0;
+        let max_useful_delta = self.max_period_ms * 1.51;
+        let min_useful_delta = self.min_period_ms / 2.01;
+
+        for &prev in &self.recent {
+            let delta = time_ms.saturating_sub(prev);
+            if delta == 0 {
+                continue;
+            }
+            let d = delta as f64;
+            if d > max_useful_delta {
+                continue;
+            }
+            if d < min_useful_delta {
+                break;
+            }
+            let p_min = (d / 1.50).max((d / 1.10).min((d - hop).max(0.0))).max(1e-12);
+            let p_max = (2.0 * d).min((d / 0.90).max(d + hop));
+            let lo = Self::period_to_bin_floor(p_min).max(self.min_bin);
+            let hi = Self::period_to_bin_ceil(p_max).min(self.max_bin);
+            if lo > hi {
+                continue;
+            }
+            let mut p = Self::bin_center_period(lo);
+            for bin in lo..=hi {
+                let tol = (p * 0.10).max(hop.min(p * 0.50));
+                let err = (d - p).abs();
+                if err <= tol {
+                    let half_bin = p * half_bin_ratio;
+                    let eff_err = (err - half_bin).max(0.0);
+                    let weight = if tol > 0.0 {
+                        let norm = (eff_err / tol).min(1.0);
+                        1.0 - 0.9 * norm * norm
+                    } else {
+                        1.0
+                    };
+                    self.step_best
+                        .entry(bin)
+                        .and_modify(|best| {
+                            if weight > best.0 {
+                                *best = (weight, delta);
+                            }
+                        })
+                        .or_insert((weight, delta));
+                }
+                p *= step_mult;
             }
         }
+
+        let new_bins = self
+            .step_best
+            .keys()
+            .filter(|k| !self.bins.contains_key(k))
+            .count() as u64;
+        if new_bins > 0 {
+            reserve(new_bins.saturating_mul(Self::BIN_ENTRY_BYTES))?;
+        }
+        for (&bin, &(weight, delta)) in &self.step_best {
+            let entry = self.bins.entry(bin).or_default();
+            entry.hits = entry.hits.saturating_add(1);
+            entry.weighted_support += weight;
+            entry.weighted_period_ms += weight * (delta as f64);
+        }
+
         if self.recent.len() >= Self::RECENT_CAP {
             self.recent.pop_front();
         }
         self.recent.push_back(time_ms);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn push(&mut self, time_ms: u64) {
+        let _ = self.try_push(time_ms, |_| Ok(()));
     }
 
     fn finish(&self) -> Option<f64> {
         if self.total_changes < 4 || self.bins.is_empty() {
             return None;
         }
-        let mut best_idx = 0usize;
-        let mut best_count = 0u32;
-        for (idx, &count) in self.bins.iter().enumerate() {
-            if count > best_count {
-                best_count = count;
-                best_idx = idx;
+        let mut best: Option<(f64, u32, f64)> = None;
+        for bin in self.bins.values() {
+            if (bin.hits as usize) * 2 < self.total_changes || bin.weighted_support <= 0.0 {
+                continue;
+            }
+            let mean_period_ms = bin.weighted_period_ms / bin.weighted_support;
+            if !mean_period_ms.is_finite() || mean_period_ms <= 0.0 {
+                continue;
+            }
+            let raw_bpm = 60_000.0 / mean_period_ms;
+            if raw_bpm < self.min_bpm * (1.0 - 1e-9) || raw_bpm > self.max_bpm * (1.0 + 1e-9) {
+                continue;
+            }
+            let bpm = raw_bpm.clamp(self.min_bpm, self.max_bpm);
+            let better = match best {
+                None => true,
+                Some((best_support, best_hits, best_bpm)) => {
+                    if (bin.weighted_support - best_support).abs() > 1e-9 {
+                        bin.weighted_support > best_support
+                    } else if bin.hits != best_hits {
+                        bin.hits > best_hits
+                    } else {
+                        bpm > best_bpm
+                    }
+                }
+            };
+            if better {
+                best = Some((bin.weighted_support, bin.hits, bpm));
             }
         }
-        if (best_count as usize) * 2 < self.total_changes {
-            return None;
-        }
-        Some(f64::from(self.min_bpm_int + best_idx as u32))
+        best.map(|(_, _, bpm)| bpm)
     }
 }
 
@@ -490,7 +624,7 @@ impl<'a> SoundStreamAnalyzer<'a> {
         let repeat_bytes = (repeat_window as u64)
             .saturating_mul(2)
             .saturating_mul(std::mem::size_of::<f32>() as u64);
-        let tempo_bytes = TempoTracker::estimate_bytes(settings.tempo_min_bpm, settings.tempo_max_bpm);
+        let tempo_bytes = TempoTracker::estimate_bytes();
         let working_bytes = rms_bytes
             .saturating_add(mono_bytes)
             .saturating_add(fft_bytes)
@@ -618,6 +752,27 @@ impl<'a> SoundStreamAnalyzer<'a> {
         self.reserve_event_bytes(std::mem::size_of::<u64>() as u64)?;
         self.onsets.push(time_ms);
         Ok(())
+    }
+
+    fn push_tempo(&mut self, time_ms: u64) -> R<()> {
+        let policy = self.policy;
+        let leases = &mut self._leases;
+        let reserved = &mut self.output_reserved_bytes;
+        let used = &mut self.output_used_bytes;
+        self.tempo.try_push(time_ms, |bytes| {
+            let next = used.saturating_add(bytes);
+            while next > *reserved {
+                let lease = super::acquire_budget(
+                    policy,
+                    "detect_audio_events",
+                    EVENT_BUDGET_CHUNK_BYTES,
+                )?;
+                leases.push(lease);
+                *reserved = reserved.saturating_add(EVENT_BUDGET_CHUNK_BYTES);
+            }
+            *used = next;
+            Ok(())
+        })
     }
 
     /// Process one streaming RMS level window online without retaining dense
@@ -764,7 +919,7 @@ impl<'a> SoundStreamAnalyzer<'a> {
                 let time_ms = self.spectral_frame_idx * self.spectral_hop_ms;
                 self.spectral_frame_idx = self.spectral_frame_idx.saturating_add(1);
                 if change > 0.0 {
-                    self.tempo.push(time_ms);
+                    self.push_tempo(time_ms)?;
                     self.push_spectral_event(time_ms, change as f32)?;
                     if change >= f64::from(self.spectral_change_percent) {
                         self.push_onset(time_ms)?;
@@ -2247,6 +2402,7 @@ fn join(sound: &SoundAnalysis, pictures: &PictureAnalysis, settings: &DetectSett
                 confidence: 1.0,
                 audio: AudioEvidence {
                     available: sound.available,
+                    tempo_bpm: sound.tempo_bpm,
                     ..AudioEvidence::default()
                 },
                 video: VideoEvidence {
@@ -2548,6 +2704,122 @@ mod tests {
         }
         let bpm = estimate_tempo(&change, hop, 60.0, 180.0).expect("a tempo is measured");
         assert!((bpm - 120.0).abs() < 2.0, "tempo {bpm} near 120");
+    }
+
+    #[test]
+    fn tempo_estimator_accurately_tracks_multiple_tempos_and_jitter() {
+        // Exact pulses across the default range must not bias toward lower bins.
+        for &(spacing_hops, expected_bpm) in &[(40usize, 150.0f64), (50, 120.0), (60, 100.0), (75, 80.0)] {
+            let mut change = vec![0.0f64; spacing_hops * 12];
+            let mut idx = 0usize;
+            while idx < change.len() {
+                change[idx] = 1.0;
+                idx += spacing_hops;
+            }
+            let bpm = estimate_tempo(&change, 10, 60.0, 180.0)
+                .expect("regular pulse tempo is measured");
+            assert!(
+                (bpm - expected_bpm).abs() < 0.5,
+                "expected {expected_bpm} BPM, got {bpm}"
+            );
+        }
+
+        // Jittered 120 BPM pulse (+/- 10 ms around 500 ms).
+        let mut jittered = TempoTracker::new(10, 60.0, 180.0);
+        let mut t = 0u64;
+        for step in 0..16 {
+            jittered.push(t);
+            t += if step % 2 == 0 { 490 } else { 510 };
+        }
+        let bpm = jittered.finish().expect("jittered 120 BPM is measured");
+        assert!((bpm - 120.0).abs() < 1.0, "jittered tempo {bpm} near 120");
+
+        // Non-periodic dense burst followed by irregular timestamps must not
+        // falsely pass the 50% support threshold via double-counting.
+        let mut burst = TempoTracker::new(10, 60.0, 180.0);
+        for ts in [0u64, 10, 20, 30, 40, 500, 2_000, 3_700, 5_300, 7_100] {
+            burst.push(ts);
+        }
+        assert_eq!(burst.finish(), None, "irregular burst must not fabricate tempo");
+
+        // Pulse strictly outside the configured [min_bpm, max_bpm] range.
+        let mut out_of_range = TempoTracker::new(10, 120.0, 180.0);
+        for i in 0..12u64 {
+            out_of_range.push(i * 300); // 200 BPM
+        }
+        assert_eq!(
+            out_of_range.finish(),
+            None,
+            "200 BPM pulse must not match [120, 180]"
+        );
+    }
+
+    #[test]
+    fn tempo_estimator_honors_full_configured_range_beyond_4096_buckets() {
+        // Range span > 4096 BPM with a pulse at 5000 BPM (12 ms period).
+        let mut fast = TempoTracker::new(1, 1.0, 6_000.0);
+        for i in 0..20u64 {
+            fast.push(i * 12);
+        }
+        let bpm = fast.finish().expect("5000 BPM inside [1, 6000] is measured");
+        assert!((bpm - 5_000.0).abs() < 5.0, "expected ~5000 BPM, got {bpm}");
+
+        // Range span > 10,000 BPM with a pulse at 6000 BPM (10 ms period).
+        let mut faster = TempoTracker::new(1, 1.0, 10_000.0);
+        for i in 0..20u64 {
+            faster.push(i * 10);
+        }
+        let bpm = faster.finish().expect("6000 BPM inside [1, 10000] is measured");
+        assert!((bpm - 6_000.0).abs() < 5.0, "expected ~6000 BPM, got {bpm}");
+
+        // Sub-1-BPM configured range (0.5 BPM = 120,000 ms period).
+        let mut slow = TempoTracker::new(1_000, 0.25, 10.0);
+        for i in 0..10u64 {
+            slow.push(i * 120_000);
+        }
+        let bpm = slow.finish().expect("0.5 BPM inside [0.25, 10] is measured");
+        assert!((bpm - 0.5).abs() < 0.01, "expected ~0.5 BPM, got {bpm}");
+
+        // Very wide range [0.1, 100_000.0] still accurately resolves 120 BPM.
+        let mut wide = TempoTracker::new(10, 0.1, 100_000.0);
+        for i in 0..16u64 {
+            wide.push(i * 500);
+        }
+        let bpm = wide.finish().expect("120 BPM inside [0.1, 100000] is measured");
+        assert!((bpm - 120.0).abs() < 0.5, "expected ~120 BPM, got {bpm}");
+    }
+
+    #[test]
+    fn streaming_sound_analyzer_measures_real_pcm_tempo_across_wide_range() {
+        let mut cfg = settings();
+        cfg.frame_hop_ms = 25;
+        cfg.fft_size = 256;
+        cfg.tempo_min_bpm = 1.0;
+        cfg.tempo_max_bpm = 10_000.0;
+        let policy = crate::memory_budget::shared_system_policy();
+        let rate = 8_000u32;
+        let mut analyzer = SoundStreamAnalyzer::try_new(rate, 1, &cfg, &policy)
+            .expect("streaming analyzer allocates for wide tempo range");
+        // 8 seconds of real PCM alternating 440 Hz and 1760 Hz every 500 ms (120 BPM).
+        let total_samples = (rate as usize) * 8;
+        let half_beat = (rate as usize) / 2;
+        let pcm: Vec<f32> = (0..total_samples)
+            .map(|i| {
+                let freq = if (i / half_beat) % 2 == 0 {
+                    440.0f32
+                } else {
+                    1_760.0f32
+                };
+                (2.0 * std::f32::consts::PI * freq * i as f32 / rate as f32).sin() * 0.6
+            })
+            .collect();
+        analyzer.push_interleaved(&pcm).unwrap();
+        let result = analyzer.finish().unwrap();
+        let bpm = result.tempo_bpm.expect("real PCM 120 BPM tempo is measured");
+        assert!(
+            (bpm - 120.0).abs() < 3.0,
+            "streaming analyzer measured {bpm} BPM on real 120 BPM PCM"
+        );
     }
 
     #[test]
