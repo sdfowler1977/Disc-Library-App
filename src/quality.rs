@@ -197,7 +197,7 @@ fn check(out: &Path, info: &media::Info, w: u32, h: u32) -> R<u64> {
     if video.sizes.is_empty() {
         return Err("The encoded file holds no pictures".into());
     }
-    if info.audio > 0 {
+    if info.audio != 0 {
         let audio = tracks
             .iter()
             .find(|t| !t.is_video())

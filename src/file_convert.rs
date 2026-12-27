@@ -1,6 +1,6 @@
 //! Pure-Rust universal File & Audio Conversion + Mastering Engine for the File Library.
 //!
-//! Exceeds the Audials One feature floor in 100% pure Rust with zero external binaries:
+//! Complete universal media & audio mastering engine in 100% pure Rust with zero external binaries:
 //! - Video container conversion & AI restoration/upscaling (`.mp4`, `.m4v`, `.mov`, `.mkv`)
 //!   from `.mp4`, `.m4v`, `.mov`, `.mkv`, `.m2ts`, `.ts`, `.mpg`, `.mpeg`, `.vob`, `.m2v`
 //!   with bit-exact lossless remuxing, `ParallelNeuralPool` AI upscaling, HDR/10-bit EBML

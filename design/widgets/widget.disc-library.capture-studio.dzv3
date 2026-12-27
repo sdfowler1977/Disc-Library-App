@@ -141,7 +141,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:dec9516cd9a0d46614a276de309572d5d780ec56119aee47a1f2634333481277",
+  "content_digest": "sha256:e35ce7476cce0f55332cc5cc5d9eadfeb4a96235c8054c05eff03152a21a1b10",
   "data_contracts": [
     "capture.studio",
     "capture.studio.status",
@@ -263,7 +263,7 @@
             "children": [
               {
                 "children": [],
-                "id": "widget.disc-library.capture-studio.content.mode-state.basic",
+                "id": "widget.disc-library.capture-studio.content.mode-state.standard",
                 "layout": {
                   "container_queries": "required",
                   "minimum_height_dip": 34,
@@ -276,7 +276,7 @@
                 },
                 "properties": {
                   "label": "Standard Mode",
-                  "mode": "basic",
+                  "mode": "standard",
                   "off_state": "Standard Mode off",
                   "on_state": "Standard Mode on",
                   "summary": "Hands-free automatic capture: the engine holds the source, the rate, the rate-control and the codec.",
@@ -354,7 +354,7 @@
               "gap_dip": 8,
               "label": "Product mode",
               "modes": [
-                "basic",
+                "standard",
                 "professional"
               ],
               "title": "Product mode",
@@ -967,7 +967,7 @@
     "runtime_authority": false
   },
   "state_matrix": [
-    "basic",
+    "standard",
     "professional",
     "idle",
     "recording",

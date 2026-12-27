@@ -19,7 +19,7 @@
     },
     {
       "expected": [
-        "A saved basic value selects Standard Mode.",
+        "A saved standard or legacy basic value selects Standard Mode.",
         "A saved value written before the rename is shown as Professional Mode.",
         "The migrated choice is saved under the new value."
       ],
@@ -141,7 +141,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:c6ecd4838fec3a6fb2e959e9b055b10342a2b295067fc51cfc38b70b80c309cd",
+  "content_digest": "sha256:3b393e739e38527a7d0fa4bbb5c5911777e90fd5103df89ac9bf96c50dc76d94",
   "data_contracts": [
     "product.mode"
   ],
@@ -259,7 +259,7 @@
             "children": [
               {
                 "children": [],
-                "id": "widget.disc-library.mode-selector.content.modes.basic",
+                "id": "widget.disc-library.mode-selector.content.modes.standard",
                 "layout": {
                   "container_queries": "required",
                   "minimum_height_dip": 34,
@@ -272,7 +272,7 @@
                 },
                 "properties": {
                   "label": "Standard Mode",
-                  "mode": "basic",
+                  "mode": "standard",
                   "off_state": "Standard Mode off",
                   "on_state": "Standard Mode on",
                   "summary": "Simple disc and DVD capture with hands-free automatic capture.",
@@ -350,7 +350,7 @@
               "gap_dip": 8,
               "label": "Product modes",
               "modes": [
-                "basic",
+                "standard",
                 "professional"
               ],
               "title": "Product modes",
@@ -449,7 +449,7 @@
       },
       {
         "children": [],
-        "id": "widget.disc-library.mode-selector.actions.basic",
+        "id": "widget.disc-library.mode-selector.actions.standard",
         "layout": {
           "container_queries": "required",
           "minimum_height_dip": 34,
@@ -462,7 +462,7 @@
         },
         "properties": {
           "anchor": "fill",
-          "command": "capmode:basic",
+          "command": "capmode:standard",
           "icon": "controls",
           "label": "Standard Mode",
           "parameters": []

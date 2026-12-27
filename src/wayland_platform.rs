@@ -1990,6 +1990,26 @@ pub(crate) fn window_is_focused(win: H) -> bool {
     })
 }
 
+pub(crate) fn focus_window(win: H) {
+    if win == 0 {
+        return;
+    }
+    let d = state(|s| {
+        if s.d.is_null() || s.hidden {
+            return null_mut();
+        }
+        if let Some(w) = s.wins.iter().find(|x| x.hwnd == win && !x.closed) {
+            if !w.surface.is_null() {
+                wl::marshal(w.surface, 6, null_mut(), 1, 0, null_mut());
+            }
+        }
+        s.d
+    });
+    if !d.is_null() {
+        wl::flush(d);
+    }
+}
+
 
 fn present(win: &mut Win, slot: usize) {
     if !win.configured { return; }
@@ -2048,7 +2068,7 @@ pub(crate) fn show_pixels(w: H, buf: &[u32], cw: i32, ch: i32) {
     }
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub(crate) fn test_key(hwnd: H, wp: usize) {
     state(|s| {
         s.pending.push_back(Msg {
@@ -2060,7 +2080,7 @@ pub(crate) fn test_key(hwnd: H, wp: usize) {
     })
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub(crate) fn test_key_chord(
     hwnd: H,
     wp: usize,
@@ -2084,12 +2104,12 @@ pub(crate) fn test_key_chord(
     })
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub(crate) fn test_set_window_focused(focused: bool) {
     state(|s| s.focused = focused)
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub(crate) fn test_global_hotkey(
     hwnd: H,
     wp: usize,

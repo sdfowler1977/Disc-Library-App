@@ -2,7 +2,9 @@
 //! the audit and the saved document.
 
 pub use disc_library::audio_track_splitter;
+pub use disc_library::cd_rip;
 pub use disc_library::media_hub;
+pub use disc_library::premiere_ingest;
 
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
@@ -137,6 +139,13 @@ fn the_layers_are_walked_from_the_highest_to_the_lowest() {
 #[test]
 fn a_saved_professional_mode_is_read_as_the_professional_mode() {
     // The earlier builds saved the professional mode under another name.
+    // Legacy "basic" also migrates cleanly to Standard Mode and writes "standard".
+    let legacy_basic = r#"{"capture_mode": "basic"}"#;
+    let reg_basic = SettingsRegistry::from_json(legacy_basic).unwrap();
+    assert_eq!(reg_basic.mode(), Mode::Standard);
+    assert_eq!(reg_basic.get_text(MODE_KEY).unwrap(), "standard");
+    assert!(!reg_basic.to_json_string().contains("\"basic\""));
+
     let legacy = r#"{"capture_mode": "advanced"}"#;
     let registry = SettingsRegistry::from_json(legacy).unwrap();
     assert_eq!(registry.mode(), Mode::Professional);
@@ -181,7 +190,7 @@ fn the_mode_is_stored_in_the_name_the_registry_uses_now() {
     // The running mode cannot be set by a mode preset.
     let refused = registry.set(
         MODE_KEY,
-        SettingValue::Text("basic".to_owned()),
+        SettingValue::Text("standard".to_owned()),
         Origin::ModePreset,
     );
     assert!(refused.is_err());
@@ -190,6 +199,13 @@ fn the_mode_is_stored_in_the_name_the_registry_uses_now() {
 
 #[test]
 fn the_legacy_document_survives_a_round_trip() {
+    // Legacy "basic" also migrates cleanly to Standard Mode and writes "standard".
+    let legacy_basic = r#"{"capture_mode": "basic"}"#;
+    let reg_basic = SettingsRegistry::from_json(legacy_basic).unwrap();
+    assert_eq!(reg_basic.mode(), Mode::Standard);
+    assert_eq!(reg_basic.get_text(MODE_KEY).unwrap(), "standard");
+    assert!(!reg_basic.to_json_string().contains("\"basic\""));
+
     let legacy = r#"{"capture_mode": "advanced"}"#;
     let registry = SettingsRegistry::from_json(legacy).unwrap();
     assert_eq!(registry.mode(), Mode::Professional);
@@ -394,7 +410,7 @@ fn the_audit_reports_a_dead_key_and_an_invented_ceiling() {
         unit: Unit::None,
         default: SettingValue::Bool(false),
         rule: Rule::Boolean,
-        visible_modes: &[Mode::Basic, Mode::Professional],
+        visible_modes: &[Mode::Standard, Mode::Professional],
         reader_count: 0,
         upper_bound: UpperBound::Unbounded,
     });
@@ -405,7 +421,7 @@ fn the_audit_reports_a_dead_key_and_an_invented_ceiling() {
         unit: Unit::Level,
         default: SettingValue::Int(10),
         rule: Rule::Positive,
-        visible_modes: &[Mode::Basic, Mode::Professional],
+        visible_modes: &[Mode::Standard, Mode::Professional],
         reader_count: 1,
         upper_bound: UpperBound::Artificial {
             value: SettingValue::Int(100),
@@ -506,7 +522,7 @@ fn a_proposal_is_refused_while_the_assistant_is_off() {
 #[test]
 fn a_setting_of_the_other_mode_is_refused() {
     let mut registry = SettingsRegistry::new();
-    assert_eq!(registry.mode(), Mode::Basic);
+    assert_eq!(registry.mode(), Mode::Standard);
     assert_eq!(registry.mode().label(), "Standard Mode");
 
     // Both Standard Mode and Professional Mode expose full capture, studio,
@@ -693,7 +709,7 @@ fn the_registry_reads_and_writes_a_file_and_a_profile() {
     let mut registry = SettingsRegistry::new();
 
     // Both modes are offered.
-    assert_eq!(Mode::ALL, [Mode::Basic, Mode::Professional]);
+    assert_eq!(Mode::ALL, [Mode::Standard, Mode::Professional]);
 
     // A saved profile is read into the registry, below the preset of the
     // running mode.
@@ -1576,7 +1592,7 @@ fn broadcast_streaming_discovery_and_ingest_settings_are_accessible_and_tunable_
         "vhs.dropout_concealment",
     ];
 
-    for mode in [Mode::Basic, Mode::Professional] {
+    for mode in [Mode::Standard, Mode::Professional] {
         let mut reg = SettingsRegistry::new();
         reg.set_mode(mode);
         let visible: std::collections::HashSet<&str> = reg
@@ -1709,4 +1725,108 @@ fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
         settings_registry::resolve_audio_track_language(Some(&registry), 3, *b"und"),
         *b"fra"
     );
+}
+
+#[test]
+fn premiere_ingest_settings_enforce_exact_schema_numeric_bounds_and_workers() {
+    let mut reg = SettingsRegistry::new();
+    // Registry audit passes cleanly with zero findings on premiere_ingest.*.
+    let findings = reg.audit();
+    assert!(
+        findings.iter().all(|f| !f.key.starts_with("premiere_ingest.")),
+        "unexpected audit findings for premiere_ingest settings: {findings:?}"
+    );
+
+    // target_bitrate and max_bitrate require 1..=u32::MAX.
+    for key in ["premiere_ingest.target_bitrate", "premiere_ingest.max_bitrate"] {
+        assert!(reg.set_user(key, SettingValue::Int(0)).is_err(), "{key} must refuse 0");
+        assert!(reg.set_user(key, SettingValue::Int(-1)).is_err(), "{key} must refuse -1");
+        assert!(
+            reg.set_user(key, SettingValue::Int(i64::from(u32::MAX) + 1)).is_err(),
+            "{key} must refuse u32::MAX + 1"
+        );
+        assert!(reg.set_user(key, SettingValue::Int(1)).is_ok(), "{key} must accept 1");
+        assert!(
+            reg.set_user(key, SettingValue::Int(i64::from(u32::MAX))).is_ok(),
+            "{key} must accept u32::MAX"
+        );
+    }
+
+    // crf requires 0..=51.
+    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(-1)).is_err());
+    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(52)).is_err());
+    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(255)).is_err());
+    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(0)).is_ok());
+    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(51)).is_ok());
+
+    // frame_rate accepts named preset choices and arbitrary valid positive
+    // finite rational/decimal rates, rejecting only invalid rates.
+    for valid_rate in ["23.976", "24", "12.5", "24000/1001", "0.5", "144", "1000"] {
+        assert!(
+            reg.set_user(
+                "premiere_ingest.frame_rate",
+                SettingValue::Text(valid_rate.into())
+            )
+            .is_ok(),
+            "premiere_ingest.frame_rate must accept {valid_rate:?}"
+        );
+    }
+    for bad_rate in [
+        "",
+        "   ",
+        "0",
+        "0.0",
+        "-12.5",
+        "-24",
+        "nan",
+        "inf",
+        "-inf",
+        "24/0",
+        "0/1",
+        "-24/1",
+        "4294967296",
+        "1/4294967296",
+        "1e20",
+        "1e-20",
+        "twelve",
+    ] {
+        assert!(
+            reg.set_user(
+                "premiere_ingest.frame_rate",
+                SettingValue::Text(bad_rate.into())
+            )
+            .is_err(),
+            "premiere_ingest.frame_rate must refuse {bad_rate:?}"
+        );
+    }
+
+    // workers accepts 0 (auto) and any positive u32 (runtime configurable, uncapped).
+    assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(-1)).is_err());
+    assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(0)).is_ok());
+    assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(16)).is_ok());
+    assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(64)).is_ok());
+
+    // mkv_metadata_limit_bytes defaults to 64 MiB, accepts 0 (uncapped) and any
+    // non-negative byte count without an artificial ceiling, and refuses negatives.
+    assert_eq!(
+        reg.get_int("premiere_ingest.mkv_metadata_limit_bytes").unwrap(),
+        crate::premiere_ingest::DEFAULT_MKV_METADATA_LIMIT_BYTES as i64
+    );
+    assert!(
+        reg.set_user(
+            "premiere_ingest.mkv_metadata_limit_bytes",
+            SettingValue::Int(-1)
+        )
+        .is_err()
+    );
+    for valid_bytes in [0i64, 1024, 128 * 1024 * 1024, i64::MAX] {
+        assert!(
+            reg.set_user(
+                "premiere_ingest.mkv_metadata_limit_bytes",
+                SettingValue::Int(valid_bytes)
+            )
+            .is_ok(),
+            "premiere_ingest.mkv_metadata_limit_bytes must accept {valid_bytes}"
+        );
+    }
 }

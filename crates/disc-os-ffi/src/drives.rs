@@ -77,9 +77,14 @@ pub fn mci_send_string(command: &str) -> u32 {
     unsafe { mciSendStringW(w.as_ptr(), 0, 0, 0) }
 }
 
-/// Eject a Linux optical block device directly via kernel syscalls (`umount2`,
-/// `CDROM_LOCKDOOR`, `CDROMEJECT`, and `SG_IO` SCSI `START STOP UNIT`), with
-/// zero external subprocesses.
+/// Eject a Linux optical drive directly via kernel `umount2` + `CDROM_LOCKDOOR` / `CDROMEJECT`
+/// ioctls with zero external `eject` subprocess.
+#[cfg(target_os = "linux")]
+pub fn linux_eject_optical(dev: &std::path::Path, mount_root: Option<&std::path::Path>) -> Result<(), String> {
+    eject_optical_device(dev, mount_root)
+}
+
+/// Eject an optical device through the Linux kernel without an external process.
 #[cfg(target_os = "linux")]
 pub fn eject_optical_device(
     device: &std::path::Path,

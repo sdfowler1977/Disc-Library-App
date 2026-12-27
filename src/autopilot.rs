@@ -2915,6 +2915,30 @@ fn engine() -> Engine {
 /// The actions the operation answers.
 pub const ACTIONS: [&str; 6] = ["status", "propose", "accept", "execute", "plan", "undo"];
 
+/// Direct fields shared by the local, served and wrapped operation contracts.
+pub(crate) fn input_properties() -> Value {
+    let mut properties = json!({
+        "action": {"type":"string", "enum": ACTIONS},
+        "peer_access": {"type":"boolean"},
+        "execute": {"type":"boolean"},
+        "constant_frame_rate": {"type":"boolean"},
+        "chapter_interval_minutes": {"type":"integer", "minimum":1, "maximum":u16::MAX},
+        "target_bitrate_kbps": {"type":"integer", "minimum":1, "maximum":u32::MAX},
+        "max_bitrate_kbps": {"type":"integer", "minimum":1, "maximum":u32::MAX},
+        "passes": {"type":"integer", "enum":[1,2]},
+        "crf": {"type":"number", "minimum":0, "maximum":51},
+        "cqp": {"type":"integer", "minimum":0, "maximum":51},
+        "audio_resync_ms": {"type":"integer"},
+        "audio_speed_ratio": {"type":"number"},
+    });
+    for key in ["source", "proposal_id", "subject", "output", "output_format",
+        "source_class", "tier", "target", "chaptering", "encoder", "label",
+        "video_codec", "rate_control", "frame_rate", "audio_sync_reference"] {
+        properties[key] = json!({"type": "string"});
+    }
+    properties
+}
+
 /// Only the peer preference is persistent. A saved action or path could
 /// silently turn a status query into a write.
 pub(crate) fn validate_fields(fields: &serde_json::Map<String, Value>, defaults: bool) -> R<()> {

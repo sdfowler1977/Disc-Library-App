@@ -273,6 +273,17 @@ pub(crate) fn GetClientRect(w: H, r: &mut Rect) {
         }
     })
 }
+pub(crate) fn focus_window(w: H) {
+    if w == 0 {
+        return;
+    }
+    state(|s| {
+        if !s.d.is_null() {
+            ffi::safe_XMapWindow(s.d, w);
+            ffi::safe_XFlush(s.d);
+        }
+    });
+}
 pub(crate) fn cursor(hand: bool) {
     state(|s| {
         let c = if hand { s.hand } else { s.arrow };
@@ -308,7 +319,7 @@ pub(crate) fn TranslateMessage(_m: &Msg) {
 pub(crate) fn DispatchMessageW(_m: &Msg) {
     state(|s| s.text = None)
 }
-#[cfg(test)]
+#[doc(hidden)]
 pub(crate) fn test_key(hwnd: H, wp: usize) {
     state(|s| {
         s.pending.push_back(Msg {
@@ -319,7 +330,7 @@ pub(crate) fn test_key(hwnd: H, wp: usize) {
         })
     })
 }
-#[cfg(test)]
+#[doc(hidden)]
 pub(crate) fn test_key_chord(
     hwnd: H,
     wp: usize,
@@ -633,12 +644,12 @@ pub(crate) fn sync_global_hotkeys(
     })
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub(crate) fn test_set_window_focused(focused: bool) {
     state(|s| s.focused = focused)
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub(crate) fn test_global_hotkey(
     hwnd: H,
     wp: usize,

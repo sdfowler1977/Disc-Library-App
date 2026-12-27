@@ -1003,9 +1003,11 @@ fn find_mode_node<'a>(node: &'a Value) -> Option<&'a Value> {
         .and_then(|properties| properties.get("modes"))
         .and_then(|modes| modes.as_array());
     if let Some(modes) = modes {
-        let has_basic = modes.iter().any(|mode| mode == "basic");
+        let has_standard = modes
+            .iter()
+            .any(|mode| mode == "standard" || mode == "basic");
         let has_professional = modes.iter().any(|mode| mode == "professional");
-        if has_basic && has_professional {
+        if has_standard && has_professional {
             return Some(node);
         }
     }
@@ -1017,7 +1019,7 @@ fn find_mode_node<'a>(node: &'a Value) -> Option<&'a Value> {
 }
 
 /// The rules the mode states must satisfy: the state matrix carries the
-/// Basic and Professional states, a node declares both modes, and a toggle
+/// Standard and Professional states, a node declares both modes, and a toggle
 /// answers to each of them.
 fn check_mode_state(document: &Value) -> Result<(), BindingError> {
     let matrix = document
@@ -1027,7 +1029,7 @@ fn check_mode_state(document: &Value) -> Result<(), BindingError> {
             message: "the document carries no state matrix".to_owned(),
         })?;
     let states: Vec<&str> = matrix.iter().filter_map(|state| state.as_str()).collect();
-    for mode in ["basic", "professional"] {
+    for mode in ["standard", "professional"] {
         if !states.contains(&mode) {
             return Err(BindingError::Node {
                 message: format!("the state matrix does not carry the {mode:?} mode state"),
@@ -1040,7 +1042,7 @@ fn check_mode_state(document: &Value) -> Result<(), BindingError> {
             message: "the document carries no object tree".to_owned(),
         })?;
     let mode_node = find_mode_node(tree).ok_or_else(|| BindingError::Node {
-        message: "the declaration carries no Basic and Professional mode state".to_owned(),
+        message: "the declaration carries no Standard and Professional mode state".to_owned(),
     })?;
     let children = mode_node
         .get("children")
@@ -1048,7 +1050,7 @@ fn check_mode_state(document: &Value) -> Result<(), BindingError> {
         .ok_or_else(|| BindingError::Node {
             message: "the mode state carries no children".to_owned(),
         })?;
-    for mode in ["basic", "professional"] {
+    for mode in ["standard", "professional"] {
         let carried = children.iter().any(|child| {
             child
                 .get("properties")
@@ -1270,9 +1272,9 @@ pub fn validate_shipped_declarations() -> Result<(), BindingError> {
 /// The two product modes the widgets carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProductMode {
-    /// Hands-free automatic capture; the engine holds the controls.
-    Basic,
-    /// The operator holds the controls; the workspace is live.
+    /// Automated professional capture; the engine manages the studio controls.
+    Standard,
+    /// The operator holds every manual control; the studio workspace is live.
     Professional,
 }
 
@@ -1280,16 +1282,17 @@ impl ProductMode {
     /// The label the mode carries.
     pub fn label(self) -> &'static str {
         match self {
-            ProductMode::Basic => "Standard",
+            ProductMode::Standard => "Standard",
             ProductMode::Professional => "Professional",
         }
     }
 
-    /// The mode a declaration string names.
+    /// The mode a declaration string names. Accepts legacy `"basic"` as
+    /// Standard mode for migration compatibility.
     pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "basic" | "standard" => Some(ProductMode::Basic),
-            "professional" => Some(ProductMode::Professional),
+        match text.trim().to_ascii_lowercase().as_str() {
+            "standard" | "basic" => Some(ProductMode::Standard),
+            "professional" | "advanced" => Some(ProductMode::Professional),
             _ => None,
         }
     }
@@ -1302,12 +1305,20 @@ pub enum SourceKind {
     Screen,
     /// An application window.
     Window,
+    /// Dedicated fullscreen or windowed game capture.
+    GameCapture,
     /// A camera.
     Camera,
     /// A microphone.
     Microphone,
     /// A media file.
     Media,
+    /// An image or image slideshow source.
+    Image,
+    /// A text overlay / file-backed text source.
+    Text,
+    /// A pure-Rust HTML/CSS/SVG browser scene source.
+    Browser,
     /// An SDI input.
     Sdi,
     /// A color source.
@@ -1320,9 +1331,13 @@ impl SourceKind {
         match self {
             SourceKind::Screen => "screen",
             SourceKind::Window => "window",
+            SourceKind::GameCapture => "game_capture",
             SourceKind::Camera => "camera",
             SourceKind::Microphone => "microphone",
             SourceKind::Media => "media",
+            SourceKind::Image => "image",
+            SourceKind::Text => "text",
+            SourceKind::Browser => "browser",
             SourceKind::Sdi => "sdi",
             SourceKind::Color => "color",
         }
@@ -1330,12 +1345,16 @@ impl SourceKind {
 
     /// The source family a declaration string names.
     pub fn parse(text: &str) -> Option<Self> {
-        match text {
+        match text.trim().to_ascii_lowercase().as_str() {
             "screen" => Some(SourceKind::Screen),
             "window" => Some(SourceKind::Window),
+            "game_capture" | "game" | "game_hook" => Some(SourceKind::GameCapture),
             "camera" => Some(SourceKind::Camera),
             "microphone" => Some(SourceKind::Microphone),
             "media" => Some(SourceKind::Media),
+            "image" | "picture" => Some(SourceKind::Image),
+            "text" | "label" => Some(SourceKind::Text),
+            "browser" | "web" | "html" => Some(SourceKind::Browser),
             "sdi" => Some(SourceKind::Sdi),
             "color" => Some(SourceKind::Color),
             _ => None,
@@ -1384,6 +1403,9 @@ pub enum SceneTransition {
     Fade,
     /// A swipe between the two scenes.
     Swipe,
+    FadeToColor,
+    Slide,
+    Stinger,
     /// A luma wipe between the two scenes.
     LumaWipe,
 }
@@ -1396,6 +1418,9 @@ impl SceneTransition {
             SceneTransition::Fade => "fade",
             SceneTransition::Swipe => "swipe",
             SceneTransition::LumaWipe => "luma_wipe",
+            SceneTransition::FadeToColor => "fade_to_color",
+            SceneTransition::Slide => "slide",
+            SceneTransition::Stinger => "stinger",
         }
     }
 
@@ -1403,7 +1428,10 @@ impl SceneTransition {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "cut" => Some(SceneTransition::Cut),
-            "fade" => Some(SceneTransition::Fade),
+            "fade" | "cross_fade" => Some(SceneTransition::Fade),
+            "fade_to_color" => Some(SceneTransition::FadeToColor),
+            "slide" => Some(SceneTransition::Slide),
+            "stinger" => Some(SceneTransition::Stinger),
             "swipe" => Some(SceneTransition::Swipe),
             "luma_wipe" => Some(SceneTransition::LumaWipe),
             _ => None,
@@ -1470,6 +1498,9 @@ pub struct CaptureReceipt {
 pub struct ClipReceipt {
     /// The window the clip was asked for, in seconds.
     pub requested_seconds: u32,
+    /// The actual saved clip span in milliseconds, when measured by the live
+    /// studio writer.
+    pub duration_ms: Option<u64>,
     /// Whether the retention window grew to hold the request.
     pub retention_grown: bool,
     /// The packets the ring held at the save.
@@ -1480,6 +1511,62 @@ pub struct ClipReceipt {
     pub empty: bool,
     /// The media file path written on disk, when produced by the live studio.
     pub saved_path: Option<String>,
+}
+
+/// Format a measured clip span in milliseconds for human display.
+///
+/// Sub-second spans stay in milliseconds so short clips never appear as zero
+/// seconds; exact whole seconds omit the decimal, and longer fractional spans
+/// use deterministic integer rounding to tenths of a second with no upper cap.
+pub fn format_clip_duration_ms(duration_ms: u64) -> String {
+    if duration_ms == 0 {
+        "0.0 s".to_owned()
+    } else if duration_ms < 1_000 {
+        format!("{duration_ms} ms")
+    } else if duration_ms % 1_000 == 0 {
+        format!("{} s", duration_ms / 1_000)
+    } else {
+        let tenths = duration_ms.saturating_add(50) / 100;
+        format!("{}.{} s", tenths / 10, tenths % 10)
+    }
+}
+
+impl ClipReceipt {
+    /// Short Macro Pad summary distinguishing actual saved duration from the
+    /// requested window.
+    pub fn pad_summary(&self) -> String {
+        match self.duration_ms {
+            Some(ms) => format!(
+                "Saved {} (req {} s, {} pkts)",
+                format_clip_duration_ms(ms),
+                self.requested_seconds,
+                self.packet_count
+            ),
+            None => format!(
+                "Requested {} s ({} pkts)",
+                self.requested_seconds,
+                self.packet_count
+            ),
+        }
+    }
+
+    /// Short Capture Studio summary distinguishing actual saved duration from
+    /// the requested window.
+    pub fn studio_summary(&self) -> String {
+        match self.duration_ms {
+            Some(ms) => format!(
+                "last clip {} (req {} s, {} pkts)",
+                format_clip_duration_ms(ms),
+                self.requested_seconds,
+                self.packet_count
+            ),
+            None => format!(
+                "last clip req {} s ({} pkts)",
+                self.requested_seconds,
+                self.packet_count
+            ),
+        }
+    }
 }
 
 /// What a playbook run executed.
@@ -1514,9 +1601,13 @@ fn default_sources() -> Vec<SourceEntry> {
     [
         (SourceKind::Screen, "Screen"),
         (SourceKind::Window, "Window"),
+        (SourceKind::GameCapture, "Game Capture"),
         (SourceKind::Camera, "Camera"),
         (SourceKind::Microphone, "Microphone"),
         (SourceKind::Media, "Media"),
+        (SourceKind::Image, "Image"),
+        (SourceKind::Text, "Text"),
+        (SourceKind::Browser, "Browser"),
         (SourceKind::Sdi, "SDI"),
         (SourceKind::Color, "Color"),
     ]
@@ -1899,6 +1990,7 @@ impl CaptureStudioState {
         }
         let receipt = ClipReceipt {
             requested_seconds: window_seconds,
+            duration_ms: None,
             retention_grown,
             packet_count: self.retained_packets,
             byte_count: self.retained_bytes,
@@ -2388,6 +2480,7 @@ impl StreamDeckPadState {
         }
         let receipt = ClipReceipt {
             requested_seconds: window,
+            duration_ms: None,
             retention_grown,
             packet_count: self.retained_packets,
             byte_count: self.retained_bytes,
@@ -2453,6 +2546,7 @@ impl StreamDeckPadState {
                     }
                     ClipReceipt {
                         requested_seconds: window,
+                        duration_ms: None,
                         retention_grown,
                         packet_count: self.retained_packets,
                         byte_count: self.retained_bytes,
@@ -2611,6 +2705,9 @@ fn clip_receipt_json(receipt: &ClipReceipt) -> Value {
         "byte_count": receipt.byte_count,
         "empty": receipt.empty,
     });
+    if let Some(duration_ms) = receipt.duration_ms {
+        value["duration_ms"] = json!(duration_ms);
+    }
     if let Some(path) = &receipt.saved_path {
         value["saved_path"] = json!(path);
     }

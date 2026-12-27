@@ -123,7 +123,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:a04436e7aa700d8295c2b0dccf503aea390084e6c7d68363072d6bda75dc5b74",
+  "content_digest": "sha256:b3d2a19893958b52b519bef7299748cbb8263d4a9e3ea34bfd740132248b1054",
   "data_contracts": [
     "product.mode",
     "studio.workspace",
@@ -246,7 +246,7 @@
             "children": [
               {
                 "children": [],
-                "id": "widget.disc-library.pro-studio-workspace.content.modes.basic",
+                "id": "widget.disc-library.pro-studio-workspace.content.modes.standard",
                 "layout": {
                   "container_queries": "required",
                   "minimum_height_dip": 28,
@@ -258,9 +258,9 @@
                   "translation_expansion_percent": 100
                 },
                 "properties": {
-                  "command": "capmode:basic",
+                  "command": "capmode:standard",
                   "label": "Standard Mode",
-                  "mode": "basic",
+                  "mode": "standard",
                   "off_state": "Standard Mode off",
                   "on_state": "Standard Mode on",
                   "summary": "Hands-free disc intake and standard MP4 capture.",
@@ -338,7 +338,7 @@
               "enabled": true,
               "label": "Operating mode",
               "modes": [
-                "basic",
+                "standard",
                 "professional"
               ],
               "title": "Operating mode",
@@ -1082,7 +1082,7 @@
     "runtime_authority": false
   },
   "state_matrix": [
-    "basic",
+    "standard",
     "professional",
     "standby",
     "recording",

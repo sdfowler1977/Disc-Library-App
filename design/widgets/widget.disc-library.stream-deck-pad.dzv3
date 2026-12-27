@@ -141,7 +141,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:d9b305e2a510913f1282755cfd710d0c2b873e4d3632aefccd16e68ee0b59188",
+  "content_digest": "sha256:4a471c5784d9b2723a8e7c8d8dfd669ff896bf76696245dc72619bd721a0de97",
   "data_contracts": [
     "stream-deck.pad",
     "stream-deck.pad.status",
@@ -262,7 +262,7 @@
             "children": [
               {
                 "children": [],
-                "id": "widget.disc-library.stream-deck-pad.content.mode-state.basic",
+                "id": "widget.disc-library.stream-deck-pad.content.mode-state.standard",
                 "layout": {
                   "container_queries": "required",
                   "minimum_height_dip": 34,
@@ -275,7 +275,7 @@
                 },
                 "properties": {
                   "label": "Standard Mode",
-                  "mode": "basic",
+                  "mode": "standard",
                   "off_state": "Standard Mode off",
                   "on_state": "Standard Mode on",
                   "summary": "Hands-free capture: the pad triggers the actions the engine holds.",
@@ -353,7 +353,7 @@
               "gap_dip": 8,
               "label": "Product mode",
               "modes": [
-                "basic",
+                "standard",
                 "professional"
               ],
               "title": "Product mode",
@@ -857,7 +857,7 @@
     "runtime_authority": false
   },
   "state_matrix": [
-    "basic",
+    "standard",
     "professional",
     "idle",
     "on_air",
