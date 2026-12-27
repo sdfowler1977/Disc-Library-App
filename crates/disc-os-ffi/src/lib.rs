@@ -32,6 +32,7 @@ pub mod wayland_client;
 pub mod audio_linux;
 pub mod audio_out;
 pub mod h264_annexb;
+pub mod midi;
 pub mod vcam_com;
 pub mod vcam_win;
 #[cfg(target_os = "linux")]
