@@ -89,6 +89,29 @@ pub type GraphReservationCallback = fn(&str, u64, u64, u64) -> Result<GraphReser
 static GRAPH_RESERVATION: std::sync::OnceLock<GraphReservationCallback> =
     std::sync::OnceLock::new();
 static GRAPH_POLICY_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SHARED_MEMORY_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn shared_memory_mode() -> ComputeMemoryMode {
+    match SHARED_MEMORY_MODE.load(std::sync::atomic::Ordering::Acquire) {
+        1 => ComputeMemoryMode::Performance,
+        2 => ComputeMemoryMode::Yolo,
+        _ => ComputeMemoryMode::Standard,
+    }
+}
+
+pub fn set_shared_memory_mode(mode: ComputeMemoryMode) {
+    let encoded = match mode {
+        ComputeMemoryMode::Standard => 0,
+        ComputeMemoryMode::Performance => 1,
+        ComputeMemoryMode::Yolo => 2,
+    };
+    SHARED_MEMORY_MODE.store(encoded, std::sync::atomic::Ordering::Release);
+}
+
+pub fn is_yolo_compute_mode() -> bool {
+    shared_memory_mode() == ComputeMemoryMode::Yolo
+        || JOB_MEMORY_MODE.with(|slot| slot.get() == ComputeMemoryMode::Yolo)
+}
 
 pub fn graph_policy_epoch() -> u64 {
     GRAPH_POLICY_EPOCH.load(std::sync::atomic::Ordering::Acquire)
