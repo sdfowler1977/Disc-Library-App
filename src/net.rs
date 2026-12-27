@@ -257,6 +257,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "restore_presets"
                 | "recording_pause"
                 | "color_scopes"
+                | "caption_burn_in"
                 | "streaming_outputs"
                 | "live_chapter_markers"
                 | "scene_collections"

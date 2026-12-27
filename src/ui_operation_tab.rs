@@ -3719,6 +3719,103 @@ fn format_captions_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_caption_burn_in_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("report");
+    let source_kind = response["source_kind"].as_str().unwrap_or("sidecar");
+    let format = response["output_format"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let cues = response["cue_count"].as_u64().unwrap_or(0);
+    let cue_word = if cues == 1 { "cue" } else { "cues" };
+
+    let headline = match action {
+        "report" => {
+            let blocks = response["layout"]["blocks"].as_array().map_or(0, Vec::len);
+            format!(
+                "Caption report · Source: {source_kind} · {cues} {cue_word} · {blocks} blocks laid out"
+            )
+        }
+        "preview" => {
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            let glyphs = response["glyphs"].as_u64().unwrap_or(0);
+            format!(
+                "Caption preview · {width}x{height} · {glyphs} glyphs · {cues} {cue_word} ({source_kind})"
+            )
+        }
+        "burn" => {
+            let frames = response["frames"].as_u64();
+            match frames {
+                Some(frames) => format!(
+                    "Caption burn-in · {frames} frames burned · {cues} {cue_word} ({format})"
+                ),
+                None => {
+                    let glyphs = response["glyphs"].as_u64().unwrap_or(0);
+                    format!(
+                        "Caption burn-in · {}x{} · {glyphs} glyphs · {cues} {cue_word} ({format})",
+                        response["width"].as_u64().unwrap_or(0),
+                        response["height"].as_u64().unwrap_or(0)
+                    )
+                }
+            }
+        }
+        "inject" => {
+            let video_samples = response["video_samples"].as_u64();
+            match video_samples {
+                Some(video_samples) => format!(
+                    "Caption inject · {video_samples} video samples carried · {cues} {cue_word} muxed ({format})"
+                ),
+                None => format!(
+                    "Caption inject · {cues} {cue_word} muxed ({format})"
+                ),
+            }
+        }
+        "decode_cea" => {
+            let packets = response["packet_count"].as_u64().unwrap_or(0);
+            let channel = response["cea_channel"].as_str().unwrap_or("cc1");
+            format!(
+                "Decoded CEA ({channel}) · {packets} packets -> {cues} {cue_word} ({format})"
+            )
+        }
+        other => format!("Caption burn-in ({other}) · {cues} {cue_word} ({format})"),
+    };
+    push_wrapped(&mut lines, headline);
+
+    if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    if let Some(video) = response["video"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Video: {video}"));
+    }
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    if action == "report" {
+        if let (Some(first), Some(last)) = (
+            response["first_cue_ms"].as_u64(),
+            response["last_cue_ms"].as_u64(),
+        ) {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Span: {} -> {}",
+                    crate::captions_engine::format_vtt_time(first),
+                    crate::captions_engine::format_vtt_time(last),
+                ),
+            );
+        }
+    }
+    if let Some(bytes) = response["bytes"].as_u64().filter(|b| *b > 0) {
+        push_wrapped(&mut lines, format!("Output size: {bytes} bytes"));
+    }
+    if let Some(digest) = response["sha256"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("SHA-256: {digest}"));
+    }
+    lines
+}
+
 fn format_disc_mastering_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("master_iso");
@@ -4309,6 +4406,12 @@ fn operation_result_lines(
                 return Some((lines, "Scopes"));
             }
         }
+        if kind == "caption_burn_in" {
+            let lines = format_caption_burn_in_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "streaming_outputs" {
             let lines = format_streaming_outputs_lines(resp);
             if !lines.is_empty() {
@@ -4394,6 +4497,7 @@ fn operation_result_lines(
                 | "legacy_intake"
                 | "restore_presets"
                 | "color_scopes"
+                | "caption_burn_in"
                 | "streaming_outputs"
                 | "recording_pause"
                 | "scene_collections"
@@ -4882,6 +4986,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "caption_burn_in" {
+            if let Ok(allowed) = crate::caption_burn_in::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -4960,6 +5072,7 @@ impl OperationPanel {
                 | "audiobook_hub"
                 | "recording_pause"
                 | "color_scopes"
+                | "caption_burn_in"
                 | "captions"
                 | "streaming_outputs"
                 | "live_chapter_markers"
@@ -5712,6 +5825,8 @@ impl App {
                 "status"
             } else if value == "color_scopes" {
                 "measure"
+            } else if value == "caption_burn_in" {
+                "report"
             } else if value == "captions" {
                 "report"
             } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections" {
@@ -6857,6 +6972,11 @@ impl App {
                 ("color_scopes", "measure") => "Measure",
                 ("color_scopes", "grade") => "Grade",
                 ("color_scopes", "export_lut") => "Export LUT",
+                ("caption_burn_in", "report") => "Report",
+                ("caption_burn_in", "preview") => "Preview",
+                ("caption_burn_in", "burn") => "Burn",
+                ("caption_burn_in", "inject") => "Inject",
+                ("caption_burn_in", "decode_cea") => "Decode CEA",
                 ("captions", "report") => "Report",
                 ("captions", "convert") => "Convert",
                 ("captions", "conform") => "Conform",
@@ -7496,6 +7616,7 @@ impl App {
                                     | "legacy_intake"
                                     | "restore_presets"
                                     | "color_scopes"
+                                    | "caption_burn_in"
                                     | "streaming_outputs"
                                     | "disc_mastering"
                                     | "live_chapter_markers"

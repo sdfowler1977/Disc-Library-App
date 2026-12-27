@@ -1,0 +1,1108 @@
+//! Live closed-caption and subtitle burn-in: the CEA-608/708 capture
+//! decoder, the timed-text muxer and the styled glyph burn-in, exercised end
+//! to end over the command line and the served RPC surface.
+//!
+//! The product modules that build and read the container are compiled into
+//! this binary through the same `#[path]` convention the other integration
+//! tests use, so the fixture recording is written by the product's own
+//! encoder and the injected file is read back by the product's own reader.
+//! The captions, the capture dumps and the recording are real material: a
+//! two-cue sidecar, CEA-608 pop-on and CEA-708 service packets, and an
+//! H.264 recording with an AAC soundtrack.
+
+#![allow(dead_code)]
+
+use disc_library::capture_studio_widgets::canonical_digest;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+#[path = "../src/media_pipeline/types.rs"]
+pub mod types;
+#[path = "../src/overrides.rs"]
+pub mod overrides;
+#[path = "../src/media_pipeline/metadata.rs"]
+pub mod metadata;
+#[path = "../src/media_pipeline/compute.rs"]
+pub mod compute;
+#[path = "../src/media_pipeline/h264_cabac.rs"]
+pub mod h264_cabac;
+#[path = "../src/media_pipeline/h264_deblock.rs"]
+pub mod h264_deblock;
+#[path = "../src/media_pipeline/h264.rs"]
+pub mod h264;
+#[path = "../src/media_pipeline/aac_lc.rs"]
+pub mod aac_lc;
+#[path = "../src/media_pipeline/aac.rs"]
+pub mod aac;
+#[path = "../src/media_pipeline/mp2.rs"]
+pub mod mp2;
+#[path = "../src/media_pipeline/mp4.rs"]
+pub mod mp4;
+#[path = "../src/media_pipeline/mpeg2.rs"]
+pub mod mpeg2;
+#[path = "../src/media_pipeline/picture_clock.rs"]
+pub mod picture_clock;
+#[path = "../src/media_pipeline/ps.rs"]
+pub mod ps;
+#[path = "../src/media_pipeline/source.rs"]
+pub mod source;
+#[path = "../src/media_pipeline/containers.rs"]
+pub mod containers;
+#[path = "../src/media_pipeline/profile.rs"]
+pub mod profile;
+#[path = "../src/media_pipeline/legacy.rs"]
+pub mod legacy;
+#[path = "../src/media_pipeline/analysis.rs"]
+pub mod analysis;
+#[path = "../src/media_pipeline/ac3.rs"]
+pub mod ac3;
+#[path = "../src/media_pipeline/transport.rs"]
+pub mod transport;
+mod media_pipeline {
+    pub(crate) use crate::{aac, ac3, analysis, compute, h264, mp4, mpeg2, types};
+
+    /// A scratch directory for a test, emptied before the test uses it.
+    #[cfg(test)]
+    pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("{prefix}-{stamp}-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+}
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A fresh folder inside the project work tree, removed when the guard drops.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("caption-burn-in-scratch")
+            .join(format!("{label}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("the scratch folder is created");
+        Scratch(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn scratch(label: &str) -> Scratch {
+    Scratch::new(label)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+fn process(dir: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    command.env("DISC_LIBRARY_DATA", dir);
+    command
+}
+
+/// Runs one caption burn-in request over the command line and answers with
+/// the receipt.
+fn operation(dir: &Path, request: Value) -> Value {
+    let output = process(dir)
+        .args(["--caption-burn-in", &request.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{request}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("{request} gave no JSON receipt: {error}"))
+}
+
+/// Runs one caption burn-in request and answers with the refusal.
+fn refused(dir: &Path, request: Value) -> String {
+    let output = process(dir)
+        .args(["--caption-burn-in", &request.to_string()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "the product must refuse {request}: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures: real captions and a real recording.
+// ---------------------------------------------------------------------------
+
+const SRT: &str = "1\n00:00:00,500 --> 00:00:01,500\nFIRST CAPTION\n\n2\n00:00:01,600 --> 00:00:02,000\nSECOND CAPTION\n\n";
+
+/// Writes the two-cue sidecar and answers with its path.
+fn write_sidecar(dir: &Path) -> PathBuf {
+    let path = dir.join("captions.srt");
+    fs::write(&path, SRT).unwrap();
+    path
+}
+
+/// Writes a CEA-608 capture dump that decodes to one pop-on cue.
+fn write_cea608_capture(dir: &Path) -> PathBuf {
+    let text = "# a CEA-608 capture, channel 1\n\
+                1000 14 40\n\
+                1010 57 48\n\
+                1020 41 54\n\
+                1030 14 2F\n";
+    let path = dir.join("capture-608.txt");
+    fs::write(&path, text).unwrap();
+    path
+}
+
+/// Writes a CEA-708 capture dump that decodes to one service cue.
+fn write_cea708_capture(dir: &Path) -> PathBuf {
+    let block = [
+        0x98u8, 0x20, 0x00, 0x00, 0x01, 0x13, 0x00, 0x80, 0x89, 0x01, 0x4F, 0x4B,
+    ];
+    let mut payload = vec![(1u8 << 5) | block.len() as u8];
+    payload.extend_from_slice(&block);
+    let hex: String = payload
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .concat();
+    let text = format!("# a CEA-708 capture, service 1\n2000 1 {hex}\n");
+    let path = dir.join("capture-708.txt");
+    fs::write(&path, text).unwrap();
+    path
+}
+
+/// The recording geometry every video test works with.
+const VIDEO_WIDTH: u32 = 128;
+const VIDEO_HEIGHT: u32 = 96;
+const VIDEO_FPS: u32 = 25;
+const VIDEO_FRAMES: usize = 50;
+
+/// Writes an H.264 recording with an AAC soundtrack through the product's own
+/// encoder and container writer, and answers with its path.
+fn write_recording(dir: &Path) -> PathBuf {
+    let path = dir.join("recording.mp4");
+    let width = VIDEO_WIDTH as usize;
+    let height = VIDEO_HEIGHT as usize;
+    let mut cfg = h264::H264EncoderConfig::new(width, height, VIDEO_FPS, 600);
+    let mut enc = h264::RealH264Encoder::with_config(cfg);
+    let topo = compute::ComputeTopology::discover(types::MemoryPolicy::Standard, true);
+    let mut writer = mp4::Mp4Writer::create(
+        &path,
+        VIDEO_WIDTH,
+        VIDEO_HEIGHT,
+        VIDEO_FPS,
+        &types::MediaTags::default(),
+        &[],
+    )
+    .expect("the recording writer creates");
+    writer.set_picture_rate(VIDEO_FPS, 1).expect("picture rate");
+    writer.set_video_config(enc.avcc_record());
+    let cw = width / 2;
+    let ch = height / 2;
+    for f in 0..VIDEO_FRAMES {
+        let mut y = vec![0u8; width * height];
+        for row in 0..height {
+            for col in 0..width {
+                y[row * width + col] = (32 + ((row * 2 + col + f * 5) % 180)) as u8;
+            }
+        }
+        let u = vec![(112 + (f % 16)) as u8; cw * ch];
+        let v = vec![(144 - (f % 16)) as u8; cw * ch];
+        let pts_us = (f as u64) * 1_000_000 / u64::from(VIDEO_FPS);
+        let (sample, _) = enc.encode_yuv420p(&topo, &y, &u, &v, pts_us, f == 0);
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .expect("video sample written");
+    }
+    let rate = 44_100u32;
+    let channels = 1u16;
+    let a_enc = aac::AacEncoder::new(rate, channels, 128);
+    let asc = a_enc.audio_specific_config();
+    let track = writer.add_audio(mp4::AudioTrackSpec::aac(
+        "Sound 1",
+        *b"eng",
+        rate,
+        channels,
+        asc,
+    ));
+    let duration_secs = VIDEO_FRAMES as f64 / f64::from(VIDEO_FPS);
+    let total_frames = ((duration_secs * f64::from(rate)).round() as usize).max(2048);
+    let mut pcm = Vec::with_capacity(total_frames * usize::from(channels));
+    for n in 0..total_frames {
+        let s = ((2.0 * std::f32::consts::PI * 440.0 * n as f32 / rate as f32).sin() * 18_000.0)
+            as i16;
+        for _ in 0..channels {
+            pcm.push(s);
+        }
+    }
+    let mut stream = aac::AacPcmStream::new(a_enc);
+    for pkt in stream.push(&pcm) {
+        writer
+            .set_audio_frame_samples(track, pkt.samples_per_channel as u32);
+        writer
+            .write_audio_sample(track, &pkt.data)
+            .expect("audio sample written");
+    }
+    for pkt in stream.finish() {
+        writer
+            .set_audio_frame_samples(track, pkt.samples_per_channel as u32);
+        writer
+            .write_audio_sample(track, &pkt.data)
+            .expect("tail audio sample written");
+    }
+    writer.finish().expect("the recording finishes");
+    path
+}
+
+/// Reads a picture the product wrote back off the disk.
+fn read_picture(path: &Path) -> (u32, u32, Vec<(u8, u8, u8)>) {
+    let bytes = fs::read(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let mut at = 0usize;
+    let mut tokens = Vec::new();
+    while tokens.len() < 4 {
+        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let start = at;
+        while at < bytes.len() && !bytes[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        tokens.push(String::from_utf8(bytes[start..at].to_vec()).unwrap());
+    }
+    assert_eq!(
+        tokens[0], "P6",
+        "the operation did not write a picture in the plain sample format"
+    );
+    let width: u32 = tokens[1].parse().unwrap();
+    let height: u32 = tokens[2].parse().unwrap();
+    assert_eq!(tokens[3], "255", "the operation wrote a picture at another peak");
+    at += 1;
+    let need = width as usize * height as usize;
+    assert_eq!(
+        bytes.len() - at,
+        need * 3,
+        "the picture carries the wrong number of samples"
+    );
+    let pixels = (0..need)
+        .map(|index| {
+            (
+                bytes[at + index * 3],
+                bytes[at + index * 3 + 1],
+                bytes[at + index * 3 + 2],
+            )
+        })
+        .collect();
+    (width, height, pixels)
+}
+
+fn white_pixels_in_band(pixels: &[(u8, u8, u8)], width: u32, from_row: u32, to_row: u32) -> usize {
+    pixels
+        .iter()
+        .enumerate()
+        .filter(|(index, pixel)| {
+            let row = (*index as u32) / width;
+            row >= from_row && row < to_row && **pixel == (255u8, 255u8, 255u8)
+        })
+        .count()
+}
+
+// ---------------------------------------------------------------------------
+// The served RPC surface.
+// ---------------------------------------------------------------------------
+
+struct Serve {
+    child: Child,
+    port: u16,
+    key: String,
+}
+
+impl Serve {
+    fn start_in(data: &Path) -> Self {
+        fs::create_dir_all(data).unwrap();
+        fs::write(
+            data.join("settings"),
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+        command
+            .arg("--serve")
+            .arg(port.to_string())
+            .env("DISC_LIBRARY_DATA", data)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut address = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        assert!(
+            address.starts_with("http://127.0.0.1:"),
+            "unexpected serve output: {address:?}"
+        );
+        let key = fs::read_to_string(data.join("server.key")).unwrap();
+        Self { child, port, key }
+    }
+
+    fn raw_rpc(&self, request: Value) -> Value {
+        let body = request.to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            self.port,
+            self.key.trim(),
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        let split = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("HTTP response header separator");
+        serde_json::from_slice(&response[split + 4..]).unwrap()
+    }
+
+    fn rpc(&self, request: Value) -> Value {
+        let reply = self.raw_rpc(request);
+        assert!(reply.get("error").is_none(), "RPC protocol error: {reply}");
+        reply["result"].clone()
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        self.rpc(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments},
+        }))
+    }
+
+    fn structured(&self, name: &str, arguments: Value) -> Value {
+        let result = self.call(name, arguments);
+        assert_eq!(result["isError"], false, "RPC {name} failed: {result}");
+        result["structuredContent"].clone()
+    }
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The operation reports what it read.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn report_reports_sidecar_cues_and_style() {
+    let dir = scratch("report-sidecar");
+    let source = write_sidecar(dir.path());
+    let receipt = operation(
+        dir.path(),
+        json!({"action": "report", "source": source.to_str().unwrap(), "timestamp_ms": 1000}),
+    );
+    assert_eq!(receipt["action"], json!("report"));
+    assert_eq!(receipt["source_kind"], json!("sidecar"));
+    assert_eq!(receipt["cue_count"], json!(2));
+    let cues = receipt["cues"].as_array().unwrap();
+    assert_eq!(cues[0]["text"], json!("FIRST CAPTION"));
+    assert_eq!(cues[0]["start_ms"], json!(500));
+    assert_eq!(cues[1]["text"], json!("SECOND CAPTION"));
+    assert_eq!(cues[1]["end_ms"], json!(2000));
+    assert_eq!(receipt["first_cue_ms"], json!(500));
+    assert_eq!(receipt["last_cue_ms"], json!(2000));
+    // The style rides along with the receipt, and the shipped defaults are
+    // the ones an empty request answers with.
+    let style = &receipt["style"];
+    assert_eq!(style["font_size"], json!(28));
+    assert_eq!(style["position"], json!("bottom"));
+    assert_eq!(style["anchor"], json!("center"));
+    assert_eq!(style["fill_color"], json!("#FFFFFF"));
+    assert_eq!(receipt["layout"]["glyph_scale"], json!(4));
+    let blocks = receipt["layout"]["blocks"].as_array().unwrap();
+    assert!(!blocks.is_empty(), "the report lays the visible cue out");
+}
+
+#[test]
+fn report_reads_the_style_from_the_request() {
+    let dir = scratch("report-style");
+    let source = write_sidecar(dir.path());
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "report",
+            "source": source.to_str().unwrap(),
+            "timestamp_ms": 1700,
+            "font_size": 14,
+            "position": "top",
+            "anchor": "right",
+            "background_box": true,
+            "fill_color": "#FF8800",
+            "line_spacing": 3,
+            "wrap_chars": 6,
+        }),
+    );
+    let style = &receipt["style"];
+    assert_eq!(style["font_size"], json!(14));
+    assert_eq!(style["position"], json!("top"));
+    assert_eq!(style["anchor"], json!("right"));
+    assert_eq!(style["background_box"], json!(true));
+    assert_eq!(style["fill_color"], json!("#FF8800"));
+    assert_eq!(style["line_spacing"], json!(3));
+    assert_eq!(style["wrap_chars"], json!(6));
+    assert_eq!(receipt["layout"]["glyph_scale"], json!(2));
+    // The cue on screen at 1700 ms is the second one.
+    let visible = receipt["visible"].as_array().unwrap();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0]["text"], json!("SECOND CAPTION"));
+}
+
+// ---------------------------------------------------------------------------
+// The CEA captures decode into the same cue model.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn decode_cea_decodes_a_six_oh_eight_capture() {
+    let dir = scratch("decode-608");
+    let source = write_cea608_capture(dir.path());
+    let report = operation(
+        dir.path(),
+        json!({"action": "report", "source": source.to_str().unwrap()}),
+    );
+    assert_eq!(report["source_kind"], json!("cea608"));
+    assert_eq!(report["cue_count"], json!(1));
+    assert_eq!(report["cues"][0]["text"], json!("WHAT"));
+    let output = dir.join("decoded.srt");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "decode_cea",
+            "source": source.to_str().unwrap(),
+            "output": output.to_str().unwrap(),
+            "format": "srt",
+        }),
+    );
+    assert_eq!(receipt["action"], json!("decode_cea"));
+    assert_eq!(receipt["source_kind"], json!("cea608"));
+    assert_eq!(receipt["cue_count"], json!(1));
+    let text = fs::read_to_string(&output).unwrap();
+    assert!(text.contains("WHAT"), "the decoded sidecar carries the cue: {text}");
+    assert!(text.contains("00:00:01,030"), "the decoded sidecar keeps the time: {text}");
+    assert_eq!(
+        receipt["sha256"],
+        sha256_hex(&fs::read(&output).unwrap()),
+        "the receipt pins the file it wrote"
+    );
+}
+
+#[test]
+fn decode_cea_decodes_a_seven_oh_eight_capture() {
+    let dir = scratch("decode-708");
+    let source = write_cea708_capture(dir.path());
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "decode_cea",
+            "source": source.to_str().unwrap(),
+            "output": dir.join("decoded.vtt").to_str().unwrap(),
+            "format": "vtt",
+            "cea_channel": "708",
+        }),
+    );
+    assert_eq!(receipt["source_kind"], json!("cea708"));
+    assert_eq!(receipt["cue_count"], json!(1));
+    let text = fs::read_to_string(dir.join("decoded.vtt")).unwrap();
+    assert!(text.starts_with("WEBVTT"), "the decoded sidecar is WebVTT: {text}");
+    assert!(text.contains("OK"), "the decoded sidecar carries the cue: {text}");
+}
+
+#[test]
+fn decode_cea_refuses_a_plain_sidecar_and_an_mp4_output() {
+    let dir = scratch("decode-608-refusals");
+    let source = write_sidecar(dir.path());
+    let refusal = refused(
+        dir.path(),
+        json!({
+            "action": "decode_cea",
+            "source": source.to_str().unwrap(),
+            "output": dir.join("x.srt").to_str().unwrap(),
+            "format": "srt",
+        }),
+    );
+    assert!(refusal.contains("CEA"), "the refusal names the capture: {refusal}");
+    let capture = write_cea608_capture(dir.path());
+    let refusal = refused(
+        dir.path(),
+        json!({
+            "action": "decode_cea",
+            "source": capture.to_str().unwrap(),
+            "output": dir.join("x.mp4").to_str().unwrap(),
+            "format": "mp4",
+        }),
+    );
+    assert!(refusal.contains("mp4"), "the refusal names the format: {refusal}");
+}
+
+// ---------------------------------------------------------------------------
+// The burn-in draws on real pixels.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn preview_burns_captions_into_a_picture() {
+    let dir = scratch("preview-canvas");
+    let source = write_sidecar(dir.path());
+    let output = dir.join("preview.ppm");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "preview",
+            "source": source.to_str().unwrap(),
+            "output": output.to_str().unwrap(),
+            "timestamp_ms": 1000,
+            "width": 320,
+            "height": 180,
+            "canvas_color": "#000000",
+            "fill_color": "#FFFFFF",
+            "position": "bottom",
+            "font_size": 28,
+        }),
+    );
+    assert_eq!(receipt["action"], json!("preview"));
+    assert_eq!(receipt["picture_source"], json!("canvas"));
+    assert_eq!(receipt["width"], json!(320));
+    assert_eq!(receipt["height"], json!(180));
+    assert!(receipt["glyphs"].as_u64().unwrap() > 0);
+    assert!(receipt["lines"].as_u64().unwrap() >= 1);
+    assert_eq!(receipt["sha256"], sha256_hex(&fs::read(&output).unwrap()));
+    let (width, height, pixels) = read_picture(&output);
+    assert_eq!((width, height), (320, 180));
+    // The caption sits in the bottom band; the top of the picture is untouched.
+    assert!(
+        white_pixels_in_band(&pixels, width, 100, 180) > 20,
+        "the caption is drawn in the bottom band"
+    );
+    assert_eq!(
+        white_pixels_in_band(&pixels, width, 0, 80),
+        0,
+        "the top of the picture stays clear"
+    );
+}
+
+#[test]
+fn preview_burns_into_a_decoded_video_frame() {
+    let dir = scratch("preview-video");
+    let source = write_sidecar(dir.path());
+    let video = write_recording(dir.path());
+    let output = dir.join("frame.ppm");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "preview",
+            "source": source.to_str().unwrap(),
+            "video": video.to_str().unwrap(),
+            "output": output.to_str().unwrap(),
+            "timestamp_ms": 1000,
+            "fill_color": "#FFFFFF",
+            "position": "bottom",
+        }),
+    );
+    assert_eq!(receipt["picture_source"], json!("video"));
+    assert_eq!(receipt["width"], json!(VIDEO_WIDTH));
+    assert_eq!(receipt["height"], json!(VIDEO_HEIGHT));
+    assert_eq!(receipt["video_frame"], json!(25));
+    let (width, height, pixels) = read_picture(&output);
+    assert_eq!((width, height), (VIDEO_WIDTH, VIDEO_HEIGHT));
+    assert!(
+        white_pixels_in_band(&pixels, width, 60, 96) > 10,
+        "the caption is drawn over the video frame"
+    );
+}
+
+#[test]
+fn burn_writes_a_burned_movie() {
+    let dir = scratch("burn-movie");
+    let source = write_sidecar(dir.path());
+    let video = write_recording(dir.path());
+    let output = dir.join("burned.mov");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "source": source.to_str().unwrap(),
+            "video": video.to_str().unwrap(),
+            "output": output.to_str().unwrap(),
+            "fill_color": "#FFFFFF",
+            "position": "bottom",
+        }),
+    );
+    assert_eq!(receipt["action"], json!("burn"));
+    assert_eq!(receipt["output_format"], json!("mov"));
+    assert_eq!(receipt["frames"], json!(VIDEO_FRAMES as u64));
+    assert_eq!(receipt["sha256"], sha256_hex(&fs::read(&output).unwrap()));
+    // The burned movie carries the recording's tracks and geometry.
+    let tracks = mp4::read_tracks(&output).expect("the burned movie reads back");
+    let video_tracks: Vec<_> = tracks.iter().filter(|t| t.is_video()).collect();
+    assert_eq!(video_tracks.len(), 1);
+    assert_eq!(video_tracks[0].width, VIDEO_WIDTH);
+    assert_eq!(video_tracks[0].height, VIDEO_HEIGHT);
+    assert_eq!(video_tracks[0].sample_durations.len(), VIDEO_FRAMES);
+    let audio_tracks: Vec<_> = tracks.iter().filter(|t| t.is_audio()).collect();
+    assert_eq!(audio_tracks.len(), 1, "the soundtrack rides through");
+    assert!(!audio_tracks[0].sizes.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The muxer writes real containers.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn inject_muxes_captions_and_carries_the_recording() {
+    let dir = scratch("inject-mp4");
+    let source = write_sidecar(dir.path());
+    let video = write_recording(dir.path());
+    let source_tracks = mp4::read_tracks(&video).unwrap();
+    let source_audio_samples = source_tracks
+        .iter()
+        .find(|t| t.is_audio())
+        .map(|t| t.sizes.len())
+        .unwrap();
+    let output = dir.join("injected.mp4");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "inject",
+            "source": source.to_str().unwrap(),
+            "video": video.to_str().unwrap(),
+            "output": output.to_str().unwrap(),
+            "format": "mp4",
+        }),
+    );
+    assert_eq!(receipt["action"], json!("inject"));
+    assert_eq!(receipt["output_format"], json!("mp4"));
+    assert_eq!(receipt["video_samples"], json!(VIDEO_FRAMES as u64));
+    assert_eq!(receipt["audio_samples"], json!(source_audio_samples as u64));
+    assert_eq!(receipt["subtitle_samples"], json!(2));
+    assert_eq!(receipt["sha256"], sha256_hex(&fs::read(&output).unwrap()));
+    // The injected file reads back with the recording's pictures, its sound
+    // and a timed-text caption track.
+    let tracks = mp4::read_tracks(&output).expect("the injected file reads back");
+    let video_tracks: Vec<_> = tracks.iter().filter(|t| t.is_video()).collect();
+    assert_eq!(video_tracks.len(), 1);
+    assert_eq!(video_tracks[0].width, VIDEO_WIDTH);
+    assert_eq!(video_tracks[0].sample_durations.len(), VIDEO_FRAMES);
+    let audio_tracks: Vec<_> = tracks.iter().filter(|t| t.is_audio()).collect();
+    assert_eq!(audio_tracks.len(), 1);
+    assert_eq!(audio_tracks[0].sizes.len(), source_audio_samples);
+    let subtitle_tracks: Vec<_> = tracks.iter().filter(|t| t.is_subtitle()).collect();
+    assert_eq!(subtitle_tracks.len(), 1, "the caption track is muxed in");
+    let subtitles = &subtitle_tracks[0];
+    let mut file = std::fs::File::open(&output).unwrap();
+    let mut found_first = false;
+    let mut found_second = false;
+    for index in 0..subtitles.sizes.len() {
+        let sample = mp4::read_sample(&mut file, subtitles, index).unwrap();
+        if sample.len() < 2 {
+            continue;
+        }
+        let length = u16::from_be_bytes([sample[0], sample[1]]) as usize;
+        if sample.len() != 2 + length {
+            continue;
+        }
+        let text = String::from_utf8(sample[2..].to_vec()).unwrap();
+        if text == "FIRST CAPTION" {
+            found_first = true;
+        }
+        if text == "SECOND CAPTION" {
+            found_second = true;
+        }
+    }
+    assert!(found_first && found_second, "both cues ride in the caption track");
+}
+
+#[test]
+fn inject_without_video_writes_a_caption_only_mp4() {
+    let dir = scratch("inject-caption-only");
+    let source = write_sidecar(dir.path());
+    let output = dir.join("captions.mp4");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "inject",
+            "source": source.to_str().unwrap(),
+            "output": output.to_str().unwrap(),
+            "format": "mp4",
+            "width": 320,
+            "height": 240,
+        }),
+    );
+    assert_eq!(receipt["subtitle_samples"], json!(2));
+    let tracks = mp4::read_tracks(&output).unwrap();
+    assert_eq!(tracks.iter().filter(|t| t.is_video()).count(), 0);
+    let subtitles: Vec<_> = tracks.iter().filter(|t| t.is_subtitle()).collect();
+    assert_eq!(subtitles.len(), 1);
+    assert!(!subtitles[0].sizes.is_empty());
+}
+
+#[test]
+fn inject_writes_sidecars_in_every_format() {
+    let dir = scratch("inject-sidecars");
+    let source = write_sidecar(dir.path());
+    for format in ["srt", "vtt", "ass", "ttml"] {
+        let output = dir.join(format!("sidecar.{format}"));
+        let receipt = operation(
+            dir.path(),
+            json!({
+                "action": "inject",
+                "source": source.to_str().unwrap(),
+                "output": output.to_str().unwrap(),
+                "format": format,
+            }),
+        );
+        assert_eq!(receipt["output_format"], json!(format));
+        let text = fs::read_to_string(&output).unwrap_or_else(|error| {
+            panic!("{}: {error}", output.display())
+        });
+        assert!(!text.is_empty(), "the {format} sidecar is written");
+        match format {
+            "srt" => assert!(text.contains("FIRST CAPTION")),
+            "vtt" => {
+                assert!(text.starts_with("WEBVTT"));
+                assert!(text.contains("SECOND CAPTION"));
+            }
+            "ass" => {
+                assert!(text.contains("Dialogue:"));
+                assert!(text.contains("FIRST CAPTION"));
+            }
+            "ttml" => {
+                assert!(text.contains("tt"));
+                assert!(text.contains("FIRST CAPTION"));
+            }
+            _ => unreachable!(),
+        }
+        assert_eq!(receipt["sha256"], sha256_hex(text.as_bytes()));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Path safety, overwrites and the strict schema.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn path_safety_and_overwrite_rules() {
+    let dir = scratch("path-safety");
+    let source = write_sidecar(dir.path());
+    // A '..' component in the output is refused.
+    let refusal = refused(
+        dir.path(),
+        json!({
+            "action": "preview",
+            "source": source.to_str().unwrap(),
+            "output": dir.join("nested").join("..").join("x.ppm").to_str().unwrap(),
+            "width": 64,
+            "height": 48,
+        }),
+    );
+    assert!(refusal.contains(".."), "the refusal names the traversal: {refusal}");
+    // An existing output is refused until overwrite is allowed.
+    let output = dir.join("picture.ppm");
+    let request = json!({
+        "action": "preview",
+        "source": source.to_str().unwrap(),
+        "output": output.to_str().unwrap(),
+        "timestamp_ms": 1000,
+        "width": 64,
+        "height": 48,
+    });
+    operation(dir.path(), request.clone());
+    let refusal = refused(dir.path(), request.clone());
+    assert!(refusal.contains("overwrite"), "the refusal names the rule: {refusal}");
+    // With overwrite the picture is replaced.
+    let mut replaced_request = request.clone();
+    replaced_request["overwrite"] = json!(true);
+    let replaced = operation(dir.path(), replaced_request);
+    assert_eq!(replaced["sha256"], sha256_hex(&fs::read(&output).unwrap()));
+    // A symlink at the destination is refused.
+    let link = dir.join("link.ppm");
+    std::os::unix::fs::symlink(&output, &link).unwrap();
+    let refusal = refused(
+        dir.path(),
+        json!({
+            "action": "preview",
+            "source": source.to_str().unwrap(),
+            "output": link.to_str().unwrap(),
+            "overwrite": true,
+            "width": 64,
+            "height": 48,
+        }),
+    );
+    assert!(refusal.contains("symlink"), "the refusal names the link: {refusal}");
+}
+
+#[test]
+fn strict_validation_refuses_bad_requests() {
+    let dir = scratch("strict-refusals");
+    let source = write_sidecar(dir.path());
+    let base = json!({
+        "action": "report",
+        "source": source.to_str().unwrap(),
+    });
+    // An unknown field is refused and named.
+    let mut unknown = base.clone();
+    unknown["no_such_field"] = json!(1);
+    let refusal = refused(dir.path(), unknown);
+    assert!(refusal.contains("no_such_field"), "{refusal}");
+    // A cross-action field is refused: frame does not belong to inject.
+    let refusal = refused(
+        dir.path(),
+        json!({
+            "action": "inject",
+            "source": source.to_str().unwrap(),
+            "output": dir.join("x.mp4").to_str().unwrap(),
+            "format": "mp4",
+            "frame": 3,
+        }),
+    );
+    assert!(refusal.contains("frame"), "{refusal}");
+    // Bad values are refused with their field named.
+    for bad in [
+        json!({"action": "report", "source": source.to_str().unwrap(), "font_size": "big"}),
+        json!({"action": "report", "source": source.to_str().unwrap(), "fill_opacity": 1.5}),
+        json!({"action": "report", "source": source.to_str().unwrap(), "position": "centre"}),
+        json!({"action": "report", "source": source.to_str().unwrap(), "fill_color": "#GGHHII"}),
+        json!({"action": "report", "source": source.to_str().unwrap(), "anchor": "centre"}),
+        json!({"action": "report", "source": source.to_str().unwrap(), "cea_channel": "cc9"}),
+    ] {
+        let refusal = refused(dir.path(), bad.clone());
+        assert!(!refusal.is_empty(), "{bad} must be refused");
+    }
+    // A missing source is refused.
+    let refusal = refused(dir.path(), json!({"action": "report"}));
+    assert!(refusal.contains("source"), "{refusal}");
+}
+
+#[test]
+fn the_yolo_flag_lifts_the_budget_and_the_receipt_says_so() {
+    let dir = scratch("yolo-budget");
+    let source = write_sidecar(dir.path());
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "preview",
+            "source": source.to_str().unwrap(),
+            "output": dir.join("charged.ppm").to_str().unwrap(),
+            "timestamp_ms": 1000,
+            "width": 64,
+            "height": 48,
+        }),
+    );
+    assert_eq!(receipt["budget"], json!("charged"));
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "preview",
+            "source": source.to_str().unwrap(),
+            "output": dir.join("unbounded.ppm").to_str().unwrap(),
+            "timestamp_ms": 1000,
+            "width": 64,
+            "height": 48,
+            "yolo": true,
+        }),
+    );
+    assert_eq!(receipt["budget"], json!("unbounded"));
+}
+
+// ---------------------------------------------------------------------------
+// The operation is served over RPC and carried by the widget.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_operation_is_served_over_rpc() {
+    let dir = scratch("rpc");
+    let source = write_sidecar(dir.path());
+    let server = Serve::start_in(dir.path());
+
+    // The operation is advertised with a closed schema.
+    let listed = server.rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/list",
+        "params": {},
+    }));
+    let tool = listed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == json!("caption_burn_in"))
+        .unwrap_or_else(|| panic!("the operation is not served: {listed}"));
+    assert!(
+        tool["description"]
+            .as_str()
+            .is_some_and(|text| text.contains("closed-caption")),
+        "the served tool must carry the operation's description: {tool}"
+    );
+    assert_eq!(
+        tool["inputSchema"]["additionalProperties"],
+        json!(false),
+        "the served schema must forbid additionalProperties: {tool}"
+    );
+    assert!(
+        tool["inputSchema"]["properties"]["input"].is_object(),
+        "the served tool must take an input: {tool}"
+    );
+    assert_eq!(
+        tool["inputSchema"]["properties"]["action"]["enum"],
+        json!(["report", "preview", "burn", "inject", "decode_cea"]),
+        "the served schema must carry the actions: {tool}"
+    );
+    assert!(
+        tool["inputSchema"]["properties"]["font_size"].is_object(),
+        "the served schema must carry the style: {tool}"
+    );
+
+    // The served report is the report the command line gave.
+    let served = server.structured(
+        "caption_burn_in",
+        json!({"input": {"action": "report", "source": source.to_str().unwrap()}}),
+    );
+    assert_eq!(served["action"], json!("report"));
+    assert_eq!(served["cue_count"], json!(2));
+
+    // A refusal reaches the caller as an error rather than as a receipt.
+    let refused_unknown = server.call(
+        "caption_burn_in",
+        json!({"action": "report", "source": source.to_str().unwrap(), "no_such_field": 1}),
+    );
+    assert_eq!(refused_unknown["isError"], json!(true), "{refused_unknown}");
+    assert!(
+        refused_unknown.to_string().contains("no_such_field"),
+        "the refusal must name the field: {refused_unknown}"
+    );
+
+    // Saved caption defaults fill the gaps an empty request leaves, and the
+    // registry refuses defaults that could poison studio.json.
+    let valid_set = server.structured(
+        "settings_set",
+        json!({"key": "caption_burn_in", "value": r#"{"font_size":14,"position":"top"}"#}),
+    );
+    assert_eq!(valid_set["key"], json!("caption_burn_in"));
+    let filled = server.structured(
+        "caption_burn_in",
+        json!({"action": "report", "source": source.to_str().unwrap()}),
+    );
+    assert_eq!(filled["style"]["font_size"], json!(14));
+    assert_eq!(filled["style"]["position"], json!("top"));
+    let bad_set = server.call(
+        "settings_set",
+        json!({"key": "caption_burn_in", "value": r#"{"font_size":"big"}"#}),
+    );
+    assert_eq!(bad_set["isError"], json!(true), "{bad_set}");
+    let bad_set = server.call(
+        "settings_set",
+        json!({"key": "caption_burn_in", "value": r#"{"format":"mkv"}"#}),
+    );
+    assert_eq!(bad_set["isError"], json!(true), "{bad_set}");
+}
+
+#[test]
+fn the_operations_widget_carries_the_operation() {
+    const WIDGET: &str = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+    let document: Value = serde_json::from_str(WIDGET).expect("the widget parses");
+    assert_eq!(
+        document["content_digest"].as_str(),
+        Some(canonical_digest(WIDGET).as_str()),
+        "the widget digest covers the document"
+    );
+    let entry = &document["controls"]["caption_burn_in"];
+    assert!(entry.is_object(), "the widget carries the operation");
+    assert_eq!(entry["label"], json!("Caption burn-in"));
+    let actions = entry["actions"].as_array().unwrap();
+    for action in ["report", "preview", "burn", "inject", "decode_cea"] {
+        assert!(
+            actions.iter().any(|item| item == action),
+            "the widget carries the {action} action: {entry}"
+        );
+    }
+    let fields: Vec<&str> = entry["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|field| field.split(':').next().unwrap_or(""))
+        .collect();
+    for field in [
+        "source",
+        "video",
+        "output",
+        "format",
+        "cea_channel",
+        "font_size",
+        "position",
+        "anchor",
+        "fill_color",
+        "fill_opacity",
+        "edge_color",
+        "edge_width",
+        "edge_opacity",
+        "background_box",
+        "background_color",
+        "background_opacity",
+        "box_padding_x",
+        "box_padding_y",
+        "canvas_color",
+        "strip_metadata",
+        "overwrite",
+        "yolo",
+    ] {
+        assert!(fields.contains(&field), "the widget carries {field}: {entry}");
+    }
+}

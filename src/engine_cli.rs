@@ -1582,6 +1582,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "color_scopes" => {
             crate::color_scopes::validate_request(&Value::Object(fields.clone()))?;
         }
+        "caption_burn_in" => {
+            crate::caption_burn_in::validate_request(&Value::Object(fields.clone()))?;
+        }
         "captions" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "report",
@@ -5488,6 +5491,9 @@ fn operation_defaults_inner(
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "caption_burn_in" {
+        crate::caption_burn_in::validate_saved_defaults(&values)?;
+    }
     if name == "scene_collections" {
         crate::scene_collections::validate_saved_defaults(&values)?;
     }
@@ -5513,6 +5519,9 @@ pub(crate) fn validate_dotted_operation_setting(
 ) -> R<()> {
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("caption_burn_in.") {
+        crate::caption_burn_in::validate_default_field(field, value.to_json())?;
     }
     Ok(())
 }
@@ -5689,6 +5698,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "restore_presets"
             | "recording_pause"
             | "color_scopes"
+            | "caption_burn_in"
             | "captions"
             | "streaming_outputs"
             | "live_chapter_markers"
@@ -5711,6 +5721,20 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             .and_then(Value::as_str)
             .ok_or("The request carries no action")?;
         let allowed = crate::color_scopes::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
+    // The caption burn-in action is optional, so the request without one
+    // takes the report action's field list; the request itself is validated
+    // against the same list before it reaches the operation.
+    let caption_burn_in_allowed = if name == "caption_burn_in" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("report");
+        let allowed = crate::caption_burn_in::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -5762,7 +5786,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "color_scopes" | "disc_mastering" | "photo_slideshow") {
+    if gui && !matches!(name, "dvd_nav" | "color_scopes" | "caption_burn_in" | "disc_mastering" | "photo_slideshow") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -5836,6 +5860,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         if let Some(allowed) = color_scopes_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
+        if let Some(allowed) = caption_burn_in_allowed {
+            saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+        }
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
         } else if gui && name == "restore_presets" {
@@ -5868,6 +5895,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
+        "caption_burn_in" => Some("caption_burn_in."),
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
         // The sound settings carry the output format, bitrate, delivery
@@ -6383,6 +6411,11 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
             sync_memory_budget_settings()?;
             register_scope_codecs();
             color_scopes::operation(&x)
+        }
+        "caption_burn_in" => {
+            sync_memory_budget_settings()?;
+            register_scope_codecs();
+            crate::caption_burn_in::operation(&x)
         }
         "captions" => crate::captions_operation::operation(&x),
         // The live actions reach the recording running in this process; the
