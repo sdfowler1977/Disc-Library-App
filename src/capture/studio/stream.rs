@@ -2161,6 +2161,13 @@ impl SrtStreamSink {
     /// Cumulative SRT datagram wire bytes written by this sink.
     pub fn wire_bytes_sent(&self) -> u64 { self.wire_bytes_sent }
 
+    /// The round-trip time the last SRT acknowledgement measured, in
+    /// milliseconds, or `None` while no acknowledgement has arrived or the
+    /// link is down.
+    pub fn network_rtt_ms(&self) -> Option<u64> {
+        self.link.as_ref().and_then(|link| link.network_rtt_ms())
+    }
+
     fn poll_reconnect(&mut self) -> R<()> {
         use crate::streaming_outputs::ReconnectPoll;
         use std::sync::mpsc::TryRecvError;

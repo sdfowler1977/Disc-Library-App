@@ -590,7 +590,7 @@ fn spawn_srt_binary_listener(
     (port, child)
 }
 
-const ACTIONS: [&str; 10] = [
+const ACTIONS: [&str; 11] = [
     "add",
     "remove",
     "list",
@@ -601,15 +601,18 @@ const ACTIONS: [&str; 10] = [
     "record_template",
     "vcam",
     "hotkey",
+    "failover",
 ];
 
-const ACTION_FIELDS: [&[&str]; 10] = [
+const ACTION_FIELDS: [&[&str]; 11] = [
     &[
         "id",
         "name",
         "url",
         "protocol",
         "stream_key",
+        "backup_url",
+        "backup_stream_key",
         "enabled",
         "bitrate_kbps",
         "width",
@@ -661,6 +664,7 @@ const ACTION_FIELDS: [&[&str]; 10] = [
         "focused",
         "pressed",
     ],
+    &["id", "command", "failback", "promote_after_failures", "hold_ms"],
 ];
 
 #[test]
@@ -1041,7 +1045,10 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     let status = cli_ok(&data, json!({"action": "status"}));
     assert_eq!(status["count"], json!(5));
     assert_eq!(status["ladder"]["rungs"], json!([1000, 2000, 4000, 8000]));
-    assert_eq!(status["ladder"]["rung"], json!(1));
+    // The dead destination's refusal marked the last fan-out congested, so
+    // the automatic adaptation already walked the ladder down to the bottom
+    // rung before any manual rate_step runs.
+    assert_eq!(status["ladder"]["rung"], json!(0));
     assert_eq!(status["reconnect"]["max_attempts"], json!(null));
     assert_eq!(status["reconnect"]["initial_delay_ms"], json!(1000));
     assert_eq!(status["reconnect"]["growth"], json!(2.0));
@@ -1051,10 +1058,10 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     assert_eq!(one["target"]["frames_sent"], json!(3));
 
     let down = cli_ok(&data, json!({"action": "rate_step", "direction": "down"}));
-    assert_eq!(down["previous_rung"], json!(1));
+    assert_eq!(down["previous_rung"], json!(0));
     assert_eq!(down["rung"], json!(0));
     assert_eq!(down["bitrate_kbps"], json!(1000));
-    assert_eq!(down["decision"]["decision"], json!("stepped_down"));
+    assert_eq!(down["decision"]["decision"], json!("unchanged"));
 
     let up = cli_ok(&data, json!({"action": "rate_step", "direction": "up"}));
     assert_eq!(up["rung"], json!(1));

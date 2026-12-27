@@ -2577,7 +2577,75 @@ fn streaming_target_line(target: &OperationValue) -> String {
     } else {
         "  ·  no stream key"
     };
-    format!("{name} ({id})  ·  {protocol}  ·  {state}{enabled}{key}")
+    let endpoint = match target["failover"]["active"].as_str() {
+        Some("backup") => "  ·  on backup endpoint",
+        _ => "",
+    };
+    let dropped = target["dropped_frames"].as_u64().unwrap_or(0);
+    let dropped = if dropped > 0 {
+        format!("  ·  {dropped} frames dropped")
+    } else {
+        String::new()
+    };
+    let rtt = target["rtt_ms"].as_u64().unwrap_or(0);
+    let rtt = if rtt > 0 {
+        format!("  ·  {rtt} ms round trip")
+    } else {
+        String::new()
+    };
+    format!("{name} ({id})  ·  {protocol}  ·  {state}{enabled}{key}{endpoint}{dropped}{rtt}")
+}
+
+/// The encoder-sharing plan as one or two lines.
+fn encoder_sharing_lines(plan: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let destinations = plan["destinations"].as_u64().unwrap_or(0);
+    let encoders = plan["encoders"].as_u64().unwrap_or(0);
+    let saved = plan["saved_encoders"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Encoder sharing: {encoders} encoder{} for {destinations} destination{} {}",
+            if encoders == 1 { "" } else { "s" },
+            if destinations == 1 { "" } else { "s" },
+            saved_note(saved),
+        ),
+    );
+    if let Some(groups) = plan["groups"].as_array() {
+        for group in groups {
+            let members = group["members"]
+                .as_array()
+                .map(|members| {
+                    members
+                        .iter()
+                        .filter_map(|member| member.as_str())
+                        .collect::<Vec<&str>>()
+                        .join(", ")
+                })
+                .unwrap_or_else(|| "?".to_string());
+            let signature = &group["signature"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "  Shared picture {}x{} at {} fps {} {} kbps: {members}",
+                    signature["width"].as_u64().unwrap_or(0),
+                    signature["height"].as_u64().unwrap_or(0),
+                    signature["frame_rate"].as_u64().unwrap_or(0),
+                    signature["codec"].as_str().unwrap_or("?"),
+                    signature["bitrate_kbps"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+    }
+    lines
+}
+
+fn saved_note(saved: u64) -> String {
+    if saved > 0 {
+        format!("  ·  {saved} encoder{} saved", if saved == 1 { "" } else { "s" })
+    } else {
+        String::new()
+    }
 }
 
 fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
@@ -2661,6 +2729,11 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
                         format_byte_count(target["wire_bytes"].as_u64().unwrap_or(0))
                     ),
                 );
+                if let Some(reason) =
+                    target["failover"]["last_reason"].as_str().filter(|s| !s.is_empty())
+                {
+                    push_wrapped(&mut lines, format!("Failover reason: {reason}"));
+                }
                 return lines;
             }
             push_wrapped(
@@ -2739,6 +2812,62 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
                     format_byte_count(fanout["wire_bytes_published"].as_u64().unwrap_or(0))
                 ),
             );
+            if let Some(plan) = response["encoder_sharing"].as_object() {
+                lines.extend(encoder_sharing_lines(&OperationValue::Object(
+                    plan.clone(),
+                )));
+            }
+        }
+        "failover" => {
+            let endpoint = response["endpoint_label"]
+                .as_str()
+                .or_else(|| response["endpoint"].as_str())
+                .unwrap_or("?");
+            let changed = response["changed"].as_bool().unwrap_or(false);
+            let mut head = format!(
+                "Failover {}: now on the {endpoint} endpoint",
+                response["id"].as_str().unwrap_or("?")
+            );
+            if let Some(event) = response["event"].as_str().filter(|s| !s.is_empty()) {
+                head.push_str(&format!("  ·  {event}"));
+            } else if changed {
+                head.push_str("  ·  the endpoint moved");
+            } else {
+                head.push_str("  ·  no move");
+            }
+            push_wrapped(&mut lines, head);
+            if let Some(reason) = response["last_reason"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Reason: {reason}"));
+            }
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Failovers: {}  ·  failbacks: {}  ·  primary refusals in a row: {}",
+                    response["failovers"].as_u64().unwrap_or(0),
+                    response["failbacks"].as_u64().unwrap_or(0),
+                    response["primary_failures"].as_u64().unwrap_or(0)
+                ),
+            );
+            let policy = &response["policy"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Policy: promote after {} refusal{}  ·  failback {}  ·  hold {} ms",
+                    policy["promote_after_failures"].as_u64().unwrap_or(0),
+                    if policy["promote_after_failures"].as_u64().unwrap_or(0) == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                    policy["failback"].as_str().unwrap_or("?"),
+                    policy["hold_ms"].as_u64().unwrap_or(0)
+                ),
+            );
+            if let Some(plan) = response["encoder_sharing"].as_object() {
+                lines.extend(encoder_sharing_lines(&OperationValue::Object(
+                    plan.clone(),
+                )));
+            }
         }
         "fanout" => {
             push_wrapped(
@@ -2759,8 +2888,19 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
                 ),
             );
             for target in targets {
+                let endpoint = match target["endpoint"].as_str() {
+                    Some("backup") => "  ·  on backup",
+                    Some(_) => "  ·  on primary",
+                    None => "",
+                };
+                let rtt = target["rtt_ms"].as_u64().unwrap_or(0);
+                let rtt = if rtt > 0 {
+                    format!("  ·  {rtt} ms round trip")
+                } else {
+                    String::new()
+                };
                 lines.push(format!(
-                    "  {}  ·  {}  ·  {} frames  ·  {}  ·  {} on the wire",
+                    "  {}  ·  {}  ·  {} frames  ·  {}  ·  {} on the wire{endpoint}{rtt}",
                     target["name"].as_str().unwrap_or("?"),
                     target["state_label"]
                         .as_str()

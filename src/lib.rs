@@ -11,6 +11,7 @@ pub mod settings_registry;
 pub mod projector_limits;
 pub mod denoise_grain;
 pub mod streaming_outputs;
+pub mod simulcast_failover;
 pub mod capture_studio_widgets;
 pub mod hdr_replay_widgets;
 pub mod monitor_picker;

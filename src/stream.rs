@@ -119,6 +119,12 @@ impl LiveLink {
     pub fn peer_is_idle(&self) -> bool {
         self.socket.peer_is_idle()
     }
+
+    /// The round-trip time the last acknowledgement on this link measured,
+    /// in milliseconds. `None` until an acknowledgement has arrived.
+    pub fn network_rtt_ms(&self) -> Option<u64> {
+        self.socket.network_rtt_ms()
+    }
 }
 
 fn field<'a>(x: &'a Value, name: &str) -> Result<&'a str, String> {

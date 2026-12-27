@@ -3803,7 +3803,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "streaming_outputs",
-        "Manage live streaming destinations, fan-out, bitrate ladders, reconnect backoff, recording templates, the virtual camera and stream hotkeys",
+        "Manage live streaming destinations, multi-destination fan-out with backup failover, bitrate ladders, reconnect backoff, recording templates, the virtual camera and stream hotkeys",
         "{}",
     ),
     (

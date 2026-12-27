@@ -52,6 +52,12 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
+use crate::simulcast_failover::{
+    decide, plan_encoder_sharing, probe_order, EncoderSharePlan, EncoderSignature, FailbackPolicy,
+    FailoverEndpoint, FailoverEvent, FailoverPolicy, FailoverRecord, ProbeOrder,
+    FAILOVER_COMMANDS,
+};
+
 /// The result of an operation the module can refuse.
 pub type R<T> = Result<T, String>;
 
@@ -520,6 +526,13 @@ pub trait FrameSink: Send {
     fn negotiation(&self) -> Option<SinkNegotiation> {
         None
     }
+
+    /// The round-trip time the destination's transport last measured, in
+    /// milliseconds. A transport that measures no round-trip time answers
+    /// `None` and the destination reports none.
+    fn network_rtt_ms(&self) -> Option<u64> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -625,6 +638,12 @@ impl TargetSlot {
     /// Truthful runtime negotiation metadata from this destination's sink.
     pub fn negotiation(&self) -> Option<SinkNegotiation> {
         self.sink.negotiation()
+    }
+
+    /// The round-trip time this destination's transport last measured, in
+    /// milliseconds; a transport that measures none answers `None`.
+    pub fn network_rtt_ms(&self) -> Option<u64> {
+        self.sink.network_rtt_ms()
     }
 }
 
@@ -2812,7 +2831,7 @@ fn percentile(sorted: &[u64], percent: f64) -> u64 {
 use serde_json::{json, Map, Value};
 
 /// The actions the operation carries, in the order the panel offers them.
-pub const ACTIONS: [&str; 10] = [
+pub const ACTIONS: [&str; 11] = [
     "add",
     "remove",
     "list",
@@ -2823,6 +2842,7 @@ pub const ACTIONS: [&str; 10] = [
     "record_template",
     "vcam",
     "hotkey",
+    "failover",
 ];
 
 /// The fields one action reads. A field the action does not read is refused,
@@ -2843,11 +2863,23 @@ pub fn allowed_fields(action: &str) -> &'static [&'static str] {
             "codec",
             "keyframe_interval_seconds",
             "audio_tracks",
+            "backup_url",
+            "backup_stream_key",
+            "failback",
+            "promote_after_failures",
+            "hold_ms",
         ],
         "remove" => &["id", "name"],
         "list" => &[],
         "status" => &["id"],
         "fanout" => &["targets", "frames"],
+        "failover" => &[
+            "id",
+            "command",
+            "failback",
+            "promote_after_failures",
+            "hold_ms",
+        ],
         "rate_step" => &[
             "direction",
             "rung",
@@ -3160,6 +3192,24 @@ pub struct TargetRecord {
     pub reconnect_attempts: u32,
     pub reconnect_at_ms: u64,
     pub last_error: String,
+    /// The backup endpoint this destination fails over to; empty when the
+    /// destination carries none.
+    pub backup_url: String,
+    /// The backup endpoint's stream key, held in memory only.
+    pub backup_stream_key: String,
+    /// Whether the destination carries a backup stream key.
+    pub has_backup_stream_key: bool,
+    /// The persisted reference of the backup stream key.
+    pub backup_stream_key_ref: String,
+    /// How this destination fails over.
+    pub failover_policy: FailoverPolicy,
+    /// Where this destination stands in its failover.
+    pub failover: FailoverRecord,
+    /// How many pictures the destination refused across fan-outs.
+    pub dropped_frames: u64,
+    /// The last round-trip time the destination's transport measured, in
+    /// milliseconds; zero when the transport measures none.
+    pub rtt_ms: u64,
 }
 
 impl TargetRecord {
@@ -3167,6 +3217,60 @@ impl TargetRecord {
     /// memory or recorded in the owner-only secret store).
     pub fn has_key(&self) -> bool {
         self.has_stream_key || !self.stream_key.is_empty()
+    }
+
+    /// Whether this destination carries a configured backup stream key.
+    pub fn has_backup_key(&self) -> bool {
+        self.has_backup_stream_key || !self.backup_stream_key.is_empty()
+    }
+
+    /// Whether this destination carries a backup endpoint to fail over to.
+    pub fn has_backup(&self) -> bool {
+        !self.backup_url.trim().is_empty()
+    }
+
+    /// The secret-store key the destination's backup stream key is held
+    /// under.
+    pub fn backup_secret_key(&self) -> String {
+        format!("{}.backup", self.id)
+    }
+
+    /// The destination as it publishes through its backup endpoint: the
+    /// backup url and key swapped in. A destination without its own backup
+    /// key publishes with the primary's key, the same program on another
+    /// server.
+    pub fn backup_record(&self) -> TargetRecord {
+        let mut record = self.clone();
+        record.url = self.backup_url.trim().to_string();
+        record.stream_key = if self.backup_stream_key.is_empty() {
+            self.stream_key.clone()
+        } else {
+            self.backup_stream_key.clone()
+        };
+        record
+    }
+
+    /// The destination as it publishes through the endpoint the failover
+    /// record names: the backup endpoint when the stream is on the backup,
+    /// the destination's own url and key otherwise.
+    pub fn active_record(&self) -> TargetRecord {
+        if self.failover.active == FailoverEndpoint::Backup && self.has_backup() {
+            self.backup_record()
+        } else {
+            self.clone()
+        }
+    }
+
+    /// The encoder signature this destination asks of a shared encoder.
+    pub fn encoder_signature(&self) -> EncoderSignature {
+        EncoderSignature {
+            width: self.width,
+            height: self.height,
+            frame_rate: self.frame_rate,
+            codec: self.codec.clone(),
+            bitrate_kbps: self.bitrate_kbps,
+            keyframe_interval_seconds: self.keyframe_interval_seconds,
+        }
     }
 
     /// Effective picture width for this destination.
@@ -3240,8 +3344,21 @@ impl TargetRecord {
                 "reconnect_attempts",
                 "reconnect_at_ms",
                 "last_error",
+                "backup_url",
+                "has_backup_stream_key",
+                "backup_stream_key_ref",
+                "failover_policy",
+                "failover",
+                "dropped_frames",
+                "rtt_ms",
             ],
         )?;
+        if object.contains_key("backup_stream_key") {
+            return Err(
+                "the destination field 'backup_stream_key' must not be stored in settings; use streaming_outputs action 'add' to store secrets in the owner-only secret store"
+                    .into(),
+            );
+        }
         let get_text = |key: &str| -> R<Option<String>> {
             match object.get(key) {
                 None => Ok(None),
@@ -3395,6 +3512,46 @@ impl TargetRecord {
             None => 2,
             Some(v) => validate_audio_tracks(v)?,
         };
+        let backup_url = get_text("backup_url")?.unwrap_or_default();
+        let backup_url = backup_url.trim().to_string();
+        if !backup_url.is_empty() {
+            let (backup_protocol, _, _, _) = split_destination_url(&backup_url)?;
+            if let Some(from_url) = backup_protocol {
+                if from_url != protocol {
+                    return Err(format!(
+                        "the destination '{name}' backup url transport '{}' does not match protocol '{}'",
+                        from_url.id(),
+                        protocol.id()
+                    ));
+                }
+            }
+        }
+        let has_backup_stream_key = match object.get("has_backup_stream_key") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(other) => {
+                return Err(format!(
+                    "the destination field 'has_backup_stream_key' must be true or false, not {}",
+                    describe_value(other)
+                ))
+            }
+        };
+        if let Some(key_ref) = get_text("backup_stream_key_ref")? {
+            let expected = format!("secret:streaming_outputs/{}.backup", id);
+            if !key_ref.is_empty() && key_ref != expected {
+                return Err(format!(
+                    "the destination field 'backup_stream_key_ref' must be empty or '{expected}'"
+                ));
+            }
+        }
+        let failover_policy = match object.get("failover_policy") {
+            None => FailoverPolicy::default(),
+            Some(value) => FailoverPolicy::from_value(value)?,
+        };
+        let failover = match object.get("failover") {
+            None => FailoverRecord::default(),
+            Some(value) => FailoverRecord::from_value(value)?,
+        };
         let record = Self {
             id,
             name,
@@ -3417,6 +3574,14 @@ impl TargetRecord {
             reconnect_attempts: get_optional_u32("reconnect_attempts")?.unwrap_or(0),
             reconnect_at_ms: get_u64("reconnect_at_ms")?,
             last_error: get_text("last_error")?.unwrap_or_default(),
+            backup_url,
+            backup_stream_key: String::new(),
+            has_backup_stream_key,
+            backup_stream_key_ref: get_text("backup_stream_key_ref")?.unwrap_or_default(),
+            failover_policy,
+            failover,
+            dropped_frames: get_u64("dropped_frames")?,
+            rtt_ms: get_u64("rtt_ms")?,
         };
         let _ = record.to_stream_target(2_000)?;
         Ok(record)
@@ -3426,6 +3591,12 @@ impl TargetRecord {
         let has_key = self.has_key();
         let key_ref = if has_key {
             format!("secret:streaming_outputs/{}", self.id)
+        } else {
+            String::new()
+        };
+        let has_backup_key = self.has_backup_key();
+        let backup_key_ref = if has_backup_key {
+            format!("secret:streaming_outputs/{}.backup", self.id)
         } else {
             String::new()
         };
@@ -3451,6 +3622,13 @@ impl TargetRecord {
             "reconnect_attempts": self.reconnect_attempts,
             "reconnect_at_ms": self.reconnect_at_ms,
             "last_error": self.last_error,
+            "backup_url": self.backup_url,
+            "has_backup_stream_key": has_backup_key,
+            "backup_stream_key_ref": backup_key_ref,
+            "failover_policy": self.failover_policy.to_value(),
+            "failover": self.failover.to_value(),
+            "dropped_frames": self.dropped_frames,
+            "rtt_ms": self.rtt_ms,
         })
     }
 
@@ -4120,6 +4298,12 @@ pub struct FanoutCounters {
     pub frames_published: u64,
     pub bytes_published: u64,
     pub wire_bytes_published: u64,
+    /// How many fan-outs in a row reached every destination without a
+    /// refusal; the automatic adaptation steps the ladder up on this count.
+    pub clean_fanouts: u32,
+    /// How many fan-outs in a row met a refusal; the automatic adaptation
+    /// steps the ladder down when this climbs.
+    pub congested_fanouts: u32,
 }
 
 impl FanoutCounters {
@@ -4134,6 +4318,8 @@ impl FanoutCounters {
                 "frames_published",
                 "bytes_published",
                 "wire_bytes_published",
+                "clean_fanouts",
+                "congested_fanouts",
             ],
         )?;
         let get_u64 = |key: &str| -> R<u64> {
@@ -4148,10 +4334,17 @@ impl FanoutCounters {
                 )),
             }
         };
+        let get_u32 = |key: &str| -> R<u32> {
+            get_u64(key)?
+                .try_into()
+                .map_err(|_| format!("the fan-out field '{key}' is too large"))
+        };
         Ok(Self {
             frames_published: get_u64("frames_published")?,
             bytes_published: get_u64("bytes_published")?,
             wire_bytes_published: get_u64("wire_bytes_published")?,
+            clean_fanouts: get_u32("clean_fanouts")?,
+            congested_fanouts: get_u32("congested_fanouts")?,
         })
     }
 
@@ -4160,6 +4353,8 @@ impl FanoutCounters {
             "frames_published": self.frames_published,
             "bytes_published": self.bytes_published,
             "wire_bytes_published": self.wire_bytes_published,
+            "clean_fanouts": self.clean_fanouts,
+            "congested_fanouts": self.congested_fanouts,
         })
     }
 }
@@ -4525,6 +4720,9 @@ impl OperationState {
             if !target.stream_key.is_empty() {
                 secrets.insert(target.id.clone(), target.stream_key.clone());
             }
+            if !target.backup_stream_key.is_empty() {
+                secrets.insert(target.backup_secret_key(), target.backup_stream_key.clone());
+            }
         }
         secrets
     }
@@ -4539,6 +4737,12 @@ impl OperationState {
                     target.has_stream_key = true;
                 }
             }
+            if let Some(secret) = secrets.get(&target.backup_secret_key()) {
+                if !secret.is_empty() {
+                    target.backup_stream_key = secret.clone();
+                    target.has_backup_stream_key = true;
+                }
+            }
         }
     }
 
@@ -4547,6 +4751,7 @@ impl OperationState {
         let mut redactor = SecretRedactor::new();
         for target in &self.targets {
             redactor.register(&target.stream_key);
+            redactor.register(&target.backup_stream_key);
         }
         redactor
     }
@@ -4576,6 +4781,13 @@ pub fn sanitize_state_text(raw: &str) -> String {
                     let non_empty = removed.as_str().is_some_and(|s| !s.is_empty());
                     if non_empty {
                         obj.insert("has_stream_key".into(), Value::Bool(true));
+                    }
+                }
+                if let Some(removed) = obj.remove("backup_stream_key") {
+                    changed = true;
+                    let non_empty = removed.as_str().is_some_and(|s| !s.is_empty());
+                    if non_empty {
+                        obj.insert("has_backup_stream_key".into(), Value::Bool(true));
                     }
                 }
             }
@@ -4619,6 +4831,17 @@ pub struct TargetFanoutResult {
     pub reconnect_attempts: u32,
     pub last_error: String,
     pub negotiation: Option<SinkNegotiation>,
+    /// The endpoint the destination published through: "primary" or "backup".
+    pub endpoint: String,
+    /// The failover move the fan-out made, when it made one.
+    pub failover_event: Option<String>,
+    /// The failover record the fan-out leaves the destination holding.
+    pub failover: FailoverRecord,
+    /// How many pictures this fan-out's destination refused.
+    pub dropped_frames: u64,
+    /// The round-trip time the destination's transport measured, in
+    /// milliseconds; zero when the transport measures none.
+    pub rtt_ms: u64,
 }
 
 /// Completed network fan-out execution result ready to be merged atomically
@@ -4673,6 +4896,7 @@ pub fn operation_with_runtime(
         "record_template" => action_record_template(object, &mut state)?,
         "vcam" => action_vcam(object, &mut state, runtime)?,
         "hotkey" => action_hotkey(object, &mut state, runtime)?,
+        "failover" => action_failover(object, &mut state)?,
         _ => return Err(format!("the streaming_outputs action '{action}' is not known")),
     };
     let redactor = state.redactor();
@@ -5029,7 +5253,56 @@ fn action_add(object: &Map<String, Value>, state: &mut OperationState) -> R<Valu
         None => 2,
         Some(v) => validate_audio_tracks(v)?,
     };
+    let backup_url = optional_text(object, "backup_url")?.unwrap_or_default();
+    let backup_url = backup_url.trim().to_string();
+    if !backup_url.is_empty() {
+        let (backup_protocol, _, _, _) = split_destination_url(&backup_url)?;
+        if let Some(from_url) = backup_protocol {
+            if from_url != protocol {
+                return Err(format!(
+                    "the destination backup url transport '{}' does not match protocol '{}'",
+                    from_url.id(),
+                    protocol.id()
+                ));
+            }
+        }
+    }
+    let backup_stream_key = optional_text(object, "backup_stream_key")?.unwrap_or_default();
+    let mut failover_policy = FailoverPolicy::default();
+    if let Some(failback) = optional_nonempty_text(object, "failback")? {
+        failover_policy.failback = FailbackPolicy::parse(&failback.to_ascii_lowercase())
+            .ok_or_else(|| {
+                format!(
+                    "the streaming_outputs failback policy '{failback}' is not known; use 'auto' or 'manual'"
+                )
+            })?;
+    }
+    if let Some(promote) = optional_u32(object, "promote_after_failures")? {
+        if promote == 0 || promote > crate::simulcast_failover::MAX_PROMOTE_AFTER_FAILURES {
+            return Err(format!(
+                "the streaming_outputs field 'promote_after_failures' must be between 1 and {}",
+                crate::simulcast_failover::MAX_PROMOTE_AFTER_FAILURES
+            ));
+        }
+        failover_policy.promote_after_failures = promote;
+    }
+    if let Some(hold) = optional_u64(object, "hold_ms")? {
+        if hold > crate::simulcast_failover::MAX_FAILOVER_HOLD_MS {
+            return Err(format!(
+                "the streaming_outputs field 'hold_ms' must not exceed {}",
+                crate::simulcast_failover::MAX_FAILOVER_HOLD_MS
+            ));
+        }
+        failover_policy.hold_ms = hold;
+    }
+    failover_policy.validate()?;
     let has_stream_key = !stream_key.is_empty();
+    let has_backup_stream_key = !backup_stream_key.is_empty();
+    let backup_stream_key_ref = if has_backup_stream_key {
+        format!("secret:streaming_outputs/{id}.backup")
+    } else {
+        String::new()
+    };
     let record = TargetRecord {
         id,
         name,
@@ -5052,10 +5325,22 @@ fn action_add(object: &Map<String, Value>, state: &mut OperationState) -> R<Valu
         reconnect_attempts: 0,
         reconnect_at_ms: 0,
         last_error: String::new(),
+        backup_url,
+        backup_stream_key,
+        has_backup_stream_key,
+        backup_stream_key_ref,
+        failover_policy,
+        failover: FailoverRecord::default(),
+        dropped_frames: 0,
+        rtt_ms: 0,
     };
     let _ = record.to_stream_target(state.ladder.rungs[state.ladder.rung])?;
+    if record.has_backup() {
+        let _ = record.active_record().to_stream_target(state.ladder.rungs[state.ladder.rung])?;
+    }
     let mut redactor = state.redactor();
     redactor.register(&record.stream_key);
+    redactor.register(&record.backup_stream_key);
     let value = public_target(&record, &redactor);
     state.targets.push(record);
     Ok(json!({
@@ -5063,6 +5348,105 @@ fn action_add(object: &Map<String, Value>, state: &mut OperationState) -> R<Valu
         "target": value,
         "count": state.targets.len(),
     }))
+}
+
+/// Promote, fail back, or report where a destination stands in its failover.
+fn action_failover(object: &Map<String, Value>, state: &mut OperationState) -> R<Value> {
+    let id = validate_identifier_token(&require_text(object, "id", "failover")?, "destination id")?;
+    let command = match optional_nonempty_text(object, "command")? {
+        None => "status".to_string(),
+        Some(text) => {
+            let lower = text.to_ascii_lowercase();
+            if !FAILOVER_COMMANDS.contains(&lower.as_str()) {
+                return Err(format!(
+                    "the streaming_outputs failover command '{text}' is not known; use 'promote', 'failback' or 'status'"
+                ));
+            }
+            lower
+        }
+    };
+    let index = state
+        .targets
+        .iter()
+        .position(|target| target.id == id)
+        .ok_or_else(|| format!("no destination named '{id}' is held"))?;
+    if let Some(failback) = optional_nonempty_text(object, "failback")? {
+        state.targets[index].failover_policy.failback =
+            FailbackPolicy::parse(&failback.to_ascii_lowercase()).ok_or_else(|| {
+                format!(
+                    "the streaming_outputs failback policy '{failback}' is not known; use 'auto' or 'manual'"
+                )
+            })?;
+    }
+    if let Some(promote) = optional_u32(object, "promote_after_failures")? {
+        if promote == 0 || promote > crate::simulcast_failover::MAX_PROMOTE_AFTER_FAILURES {
+            return Err(format!(
+                "the streaming_outputs field 'promote_after_failures' must be between 1 and {}",
+                crate::simulcast_failover::MAX_PROMOTE_AFTER_FAILURES
+            ));
+        }
+        state.targets[index].failover_policy.promote_after_failures = promote;
+    }
+    if let Some(hold) = optional_u64(object, "hold_ms")? {
+        if hold > crate::simulcast_failover::MAX_FAILOVER_HOLD_MS {
+            return Err(format!(
+                "the streaming_outputs field 'hold_ms' must not exceed {}",
+                crate::simulcast_failover::MAX_FAILOVER_HOLD_MS
+            ));
+        }
+        state.targets[index].failover_policy.hold_ms = hold;
+    }
+    state.targets[index].failover_policy.validate()?;
+    let has_backup = state.targets[index].has_backup();
+    if command == "promote" && !has_backup {
+        return Err(format!(
+            "the destination '{id}' carries no backup endpoint to promote"
+        ));
+    }
+    if command == "failback" && state.targets[index].failover.active != FailoverEndpoint::Backup {
+        return Err(format!(
+            "the destination '{id}' already publishes through its primary endpoint"
+        ));
+    }
+    let mut record = state.targets[index].failover.clone();
+    let decision = decide(
+        has_backup,
+        &mut record,
+        &state.targets[index].failover_policy,
+        None,
+        None,
+        now_ms(),
+        Some(command.as_str()),
+    );
+    if command != "status" {
+        state.targets[index].failover = record.clone();
+    }
+    let share = encoder_share_plan(&state.targets);
+    Ok(json!({
+        "action": "failover",
+        "id": id,
+        "command": command,
+        "endpoint": record.active.id(),
+        "endpoint_label": record.active.label(),
+        "has_backup": has_backup,
+        "changed": decision.changed,
+        "event": decision.event.as_ref().map(FailoverEvent::describe),
+        "failovers": record.failovers,
+        "failbacks": record.failbacks,
+        "primary_failures": record.primary_failures,
+        "last_reason": record.last_reason,
+        "policy": state.targets[index].failover_policy.to_value(),
+        "encoder_sharing": share.to_value(),
+    }))
+}
+
+/// The encoder-sharing plan over every held destination.
+fn encoder_share_plan(targets: &[TargetRecord]) -> EncoderSharePlan {
+    let members: Vec<(String, EncoderSignature)> = targets
+        .iter()
+        .map(|target| (target.id.clone(), target.encoder_signature()))
+        .collect();
+    plan_encoder_sharing(&members)
 }
 
 /// Take a destination out.
@@ -5143,6 +5527,7 @@ fn action_status(object: &Map<String, Value>, state: &OperationState) -> R<Value
         "ladder": state.ladder.to_public_value(),
         "reconnect": state.reconnect.to_public_value(),
         "fanout": state.fanout.to_value(),
+        "encoder_sharing": encoder_share_plan(&state.targets).to_value(),
     }))
 }
 
@@ -5248,8 +5633,31 @@ pub fn prepare_fanout(input: &Value, state: &OperationState) -> R<FanoutPlan> {
     })
 }
 
+/// Where one destination stands after the connection phase of a fan-out.
+struct FanoutOutcome {
+    /// The sink the destination publishes through, when one connected.
+    sink: Option<Box<dyn FrameSink>>,
+    /// The record whose endpoint connected.
+    connected_record: Option<TargetRecord>,
+    /// The failover record the destination now holds.
+    record: FailoverRecord,
+    /// The endpoint the destination publishes through, when one connected.
+    endpoint: Option<FailoverEndpoint>,
+    /// The failover move the fan-out made, when it made one.
+    event: Option<FailoverEvent>,
+    /// Why the destination refused, when none connected.
+    error: Option<String>,
+}
+
 /// Execute a prepared fan-out over real parallel destination connections and
 /// parallel multicore encoding/transmission without holding `studio.lock`.
+///
+/// A destination that carries a backup endpoint and whose active endpoint
+/// refuses the connection fails over to that backup inside this same
+/// fan-out: the program keeps moving and only the refused destination
+/// moves. The decision itself is pure and lives in
+/// [`crate::simulcast_failover`]; the local recording and every other
+/// destination are untouched by one destination's failover.
 pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<FanoutExecution> {
     let mut manager = FanOutManager::new(ReconnectController::new(
         plan.reconnect.to_policy()?,
@@ -5258,14 +5666,38 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
     let mut redactor = SecretRedactor::new();
     for target in &plan.targets {
         redactor.register(&target.stream_key);
+        redactor.register(&target.backup_stream_key);
     }
+
+    // The failover decision for every destination is taken before any socket
+    // is opened: the record says which endpoint the destination tries first.
+    let now = now_ms();
+    let mut records: Vec<FailoverRecord> =
+        plan.targets.iter().map(|target| target.failover.clone()).collect();
+    let first_attempts: Vec<ProbeOrder> = plan
+        .targets
+        .iter()
+        .zip(&records)
+        .map(|(target, record)| {
+            probe_order(target.has_backup(), record, &target.failover_policy, now)
+        })
+        .collect();
+    let attempt_records: Vec<TargetRecord> = plan
+        .targets
+        .iter()
+        .zip(&first_attempts)
+        .map(|(target, order)| match order {
+            ProbeOrder::PrimaryFirst => target.clone(),
+            ProbeOrder::BackupFirst => target.backup_record(),
+        })
+        .collect();
 
     // Connect all destinations concurrently over a bounded multicore worker
     // scope so one unreachable/slow peer cannot stall healthy peers.
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let connect_results: Vec<(usize, R<Box<dyn FrameSink>>)> =
         if plan.targets.len() <= 1 || cores <= 1 {
-            plan.targets
+            attempt_records
                 .iter()
                 .enumerate()
                 .map(|(idx, target)| {
@@ -5277,7 +5709,7 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
         } else {
             let worker_count = cores.min(plan.targets.len());
             let queue: std::sync::Mutex<VecDeque<(usize, &TargetRecord)>> =
-                std::sync::Mutex::new(plan.targets.iter().enumerate().collect());
+                std::sync::Mutex::new(attempt_records.iter().enumerate().collect());
             let out: std::sync::Mutex<Vec<(usize, R<Box<dyn FrameSink>>)>> =
                 std::sync::Mutex::new(Vec::with_capacity(plan.targets.len()));
             std::thread::scope(|scope| {
@@ -5302,23 +5734,143 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
             results.sort_by_key(|(idx, _)| *idx);
             results
         };
+    let mut attempts: Vec<Option<R<Box<dyn FrameSink>>>> =
+        (0..plan.targets.len()).map(|_| None).collect();
+    for (idx, outcome) in connect_results {
+        attempts[idx] = Some(outcome);
+    }
+
+    // Failover: a destination whose first endpoint refused is moved to the
+    // other endpoint when it carries one, and the move is recorded.
+    let mut outcomes: Vec<FanoutOutcome> = Vec::with_capacity(plan.targets.len());
+    for idx in 0..plan.targets.len() {
+        let target = &plan.targets[idx];
+        let has_backup = target.has_backup();
+        let policy = &target.failover_policy;
+        let attempted_backup = first_attempts[idx] == ProbeOrder::BackupFirst;
+        let attempt = attempts[idx]
+            .take()
+            .expect("every destination has a connection attempt");
+        let bitrate = target.effective_bitrate(plan.bitrate_kbps);
+        let fps = target.effective_fps(plan.default_fps);
+        match attempt {
+            Ok(sink) => {
+                // The endpoint took the stream: record its health and any
+                // automatic failback the record was waiting for.
+                let primary_observed = if attempted_backup { None } else { Some(true) };
+                let decision = decide(
+                    has_backup,
+                    &mut records[idx],
+                    policy,
+                    primary_observed,
+                    None,
+                    now,
+                    None,
+                );
+                let connected = if attempted_backup {
+                    target.backup_record()
+                } else {
+                    target.clone()
+                };
+                outcomes.push(FanoutOutcome {
+                    sink: Some(sink),
+                    connected_record: Some(connected),
+                    record: records[idx].clone(),
+                    endpoint: Some(decision.endpoint),
+                    event: decision.event,
+                    error: None,
+                });
+            }
+            Err(first_reason) => {
+                let mut event = None;
+                let mut sink = None;
+                let mut connected_record = None;
+                let mut error = Some(first_reason.clone());
+                if attempted_backup {
+                    // The backup refused on its probe: the primary is the
+                    // last resort even though the record still names the
+                    // backup.
+                    if let Ok(primary_sink) = runtime.connect_target(target, bitrate, fps) {
+                        let reason = "the backup endpoint refused the connection; the primary endpoint carried the stream".to_string();
+                        records[idx].active = FailoverEndpoint::Primary;
+                        records[idx].primary_failures = 0;
+                        records[idx].failbacks = records[idx].failbacks.saturating_add(1);
+                        records[idx].last_reason = reason.clone();
+                        records[idx].switched_at_ms = now;
+                        event = Some(FailoverEvent::FailedBack { reason });
+                        sink = Some(primary_sink);
+                        connected_record = Some(target.clone());
+                        error = None;
+                    } else {
+                        error = Some(format!(
+                            "{first_reason}; the primary endpoint also refused the connection"
+                        ));
+                    }
+                } else {
+                    let decision = decide(
+                        has_backup,
+                        &mut records[idx],
+                        policy,
+                        Some(false),
+                        None,
+                        now,
+                        None,
+                    );
+                    event = decision.event.clone();
+                    if has_backup && decision.endpoint == FailoverEndpoint::Backup {
+                        let backup = target.backup_record();
+                        match runtime.connect_target(&backup, bitrate, fps) {
+                            Ok(backup_sink) => {
+                                sink = Some(backup_sink);
+                                connected_record = Some(backup);
+                                error = None;
+                            }
+                            Err(backup_reason) => {
+                                error = Some(format!(
+                                    "{first_reason}; the backup endpoint also refused the connection: {backup_reason}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                let endpoint = if sink.is_some() {
+                    Some(records[idx].active)
+                } else {
+                    None
+                };
+                outcomes.push(FanoutOutcome {
+                    sink,
+                    connected_record,
+                    record: records[idx].clone(),
+                    endpoint,
+                    event,
+                    error,
+                });
+            }
+        }
+    }
 
     let mut refused: Vec<(String, String)> = Vec::new();
     let mut master_width = 0u32;
     let mut master_height = 0u32;
 
-    for (idx, connect_outcome) in connect_results {
+    for (idx, outcome) in outcomes.iter_mut().enumerate() {
         let target = &plan.targets[idx];
         let stream_target = target.to_stream_target(plan.bitrate_kbps)?;
         master_width = master_width.max(stream_target.settings.width);
         master_height = master_height.max(stream_target.settings.height);
-        match connect_outcome {
-            Ok(sink) => {
-                manager.add_target(stream_target, sink)?;
+        match (outcome.sink.take(), outcome.connected_record.take()) {
+            (Some(sink), Some(record)) => {
+                let live_target = record.to_stream_target(plan.bitrate_kbps)?;
+                manager.add_target(live_target, sink)?;
                 manager.start(&target.id)?;
                 manager.connected(&target.id)?;
             }
-            Err(reason) => {
+            _ => {
+                let reason = outcome
+                    .error
+                    .take()
+                    .unwrap_or_else(|| "the destination refused the connection".to_string());
                 let clean = redactor.redact(&reason);
                 manager.add_target(
                     stream_target,
@@ -5380,8 +5932,11 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
     let per_target: Vec<TargetFanoutResult> = plan
         .targets
         .iter()
-        .filter_map(|target| {
+        .enumerate()
+        .filter_map(|(idx, target)| {
             let slot = manager.target(&target.id)?;
+            let outcome = &outcomes[idx];
+            let endpoint = outcome.endpoint.unwrap_or(outcome.record.active);
             Some(TargetFanoutResult {
                 id: target.id.clone(),
                 name: target.name.clone(),
@@ -5392,6 +5947,14 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
                 reconnect_attempts: slot.attempt,
                 last_error: slot.last_error.clone().unwrap_or_default(),
                 negotiation: slot.negotiation(),
+                endpoint: endpoint.id().to_string(),
+                failover_event: outcome.event.as_ref().map(FailoverEvent::describe),
+                failover: outcome.record.clone(),
+                dropped_frames: refused
+                    .iter()
+                    .filter(|(id, _)| id == &target.id)
+                    .count() as u64,
+                rtt_ms: slot.network_rtt_ms().unwrap_or(0),
             })
         })
         .collect();
@@ -5435,6 +5998,11 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
             target.state = result.state;
             target.last_error = result.last_error.clone();
             target.reconnect_attempts = result.reconnect_attempts;
+            target.failover = result.failover.clone();
+            target.dropped_frames = target.dropped_frames.saturating_add(result.dropped_frames);
+            if result.rtt_ms > 0 {
+                target.rtt_ms = result.rtt_ms;
+            }
             json!({
                 "id": target.id,
                 "name": target.name,
@@ -5443,6 +6011,10 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
                 "frames_sent": target.frames_sent,
                 "bytes_sent": target.bytes_sent,
                 "wire_bytes": target.wire_bytes,
+                "endpoint": result.endpoint,
+                "failover": target.failover.to_value(),
+                "dropped_frames": target.dropped_frames,
+                "rtt_ms": target.rtt_ms,
             })
         } else {
             json!({
@@ -5453,8 +6025,16 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
                 "frames_sent": result.frames_sent,
                 "bytes_sent": result.bytes_sent,
                 "wire_bytes": result.wire_bytes,
+                "endpoint": result.endpoint,
+                "failover": result.failover.to_value(),
+                "dropped_frames": result.dropped_frames,
+                "rtt_ms": result.rtt_ms,
             })
         };
+        if let (Some(obj), Some(event)) = (entry.as_object_mut(), result.failover_event.as_deref())
+        {
+            obj.insert("failover_event".into(), json!(event));
+        }
         if let (Some(obj), Some(neg)) = (entry.as_object_mut(), result.negotiation.as_ref()) {
             obj.insert("codec".into(), json!(neg.codec));
             obj.insert("encoder".into(), json!(neg.encoder));
@@ -5480,6 +6060,42 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
         .fanout
         .wire_bytes_published
         .saturating_add(execution.wire_bytes);
+
+    // Automatic bitrate adaptation on network congestion: a fan-out in which
+    // a destination refused a picture or a connection is congestion, and the
+    // ladder steps down; fan-outs that reach every destination step it back
+    // up once the clear count reaches the ladder's own threshold.
+    let mut rate_adaptation: Option<Value> = None;
+    if execution.refused.is_empty() && !execution.per_target.is_empty() {
+        state.fanout.congested_fanouts = 0;
+        state.fanout.clean_fanouts = state.fanout.clean_fanouts.saturating_add(1);
+        let threshold = state.ladder.clear_samples_before_step_up.max(1);
+        if state.fanout.clean_fanouts >= threshold
+            && state.ladder.rung + 1 < state.ladder.rungs.len()
+        {
+            let step = state.ladder.rungs_per_step.max(1) as usize;
+            state.ladder.rung = (state.ladder.rung + step).min(state.ladder.rungs.len() - 1);
+            state.fanout.clean_fanouts = 0;
+            rate_adaptation = Some(json!({
+                "direction": "up",
+                "rung": state.ladder.rung,
+                "bitrate_kbps": state.ladder.rungs[state.ladder.rung],
+            }));
+        }
+    } else {
+        state.fanout.clean_fanouts = 0;
+        state.fanout.congested_fanouts = state.fanout.congested_fanouts.saturating_add(1);
+        if state.ladder.rung > 0 {
+            let step = state.ladder.rungs_per_step.max(1) as usize;
+            state.ladder.rung = state.ladder.rung.saturating_sub(step);
+            rate_adaptation = Some(json!({
+                "direction": "down",
+                "rung": state.ladder.rung,
+                "bitrate_kbps": state.ladder.rungs[state.ladder.rung],
+            }));
+        }
+    }
+
     let coverage = execution.published as f64
         / (execution.selected_count.max(1) as f64 * f64::from(execution.frames.max(1)))
         * 100.0;
@@ -5501,6 +6117,7 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
         "frames_published": state.fanout.frames_published,
         "bytes_published": state.fanout.bytes_published,
         "wire_bytes_published": state.fanout.wire_bytes_published,
+        "rate_adaptation": rate_adaptation,
         "telemetry": {
             "frame_time_ms": snap.frame_time_ms,
             "frame_time_p95_ms": snap.frame_time_p95_ms,

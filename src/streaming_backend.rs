@@ -547,6 +547,16 @@ impl ProductTransport {
         }
     }
 
+    /// The round-trip time the transport's own acknowledgements measure.
+    /// Only the SRT link answers with acknowledgements, so the RTMP and
+    /// WHIP paths report `None` and the status panel shows no RTT for them.
+    fn network_rtt_ms(&self) -> Option<u64> {
+        match self {
+            Self::Srt { sink, .. } => sink.network_rtt_ms(),
+            Self::Rtmp(_) | Self::Whip(_) => None,
+        }
+    }
+
     fn audio_tracks_transmitted(&self, configured: u32) -> u32 {
         if configured == 0 {
             return 0;
@@ -1412,6 +1422,10 @@ impl FrameSink for ProductDestinationSink {
         Some(self.last_wire_bytes)
     }
 
+    fn network_rtt_ms(&self) -> Option<u64> {
+        self.transport.network_rtt_ms()
+    }
+
     fn picture_bytes(&self, _frame: &Frame) -> usize {
         PixelFormat::I420
             .frame_size(self.target_width, self.target_height)
@@ -1818,6 +1832,14 @@ mod tests {
             reconnect_attempts: 0,
             reconnect_at_ms: 0,
             last_error: String::new(),
+            backup_url: String::new(),
+            backup_stream_key: String::new(),
+            has_backup_stream_key: false,
+            backup_stream_key_ref: String::new(),
+            failover_policy: disc_library::simulcast_failover::FailoverPolicy::default(),
+            failover: disc_library::simulcast_failover::FailoverRecord::default(),
+            dropped_frames: 0,
+            rtt_ms: 0,
         }
     }
 

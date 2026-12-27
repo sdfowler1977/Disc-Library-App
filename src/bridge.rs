@@ -6120,6 +6120,38 @@ impl Desktop {
                     json!({"type": "string", "enum": ["always", "focused", "unfocused"]}),
                 );
                 props.insert(
+                    "backup_url".into(),
+                    json!({"type": "string", "minLength": 1}),
+                );
+                props.insert(
+                    "backup_stream_key".into(),
+                    json!({"type": "string", "writeOnly": true, "minLength": 0}),
+                );
+                props.insert(
+                    "failback".into(),
+                    json!({"type": "string", "enum": crate::simulcast_failover::FAILBACK_POLICIES}),
+                );
+                props.insert(
+                    "promote_after_failures".into(),
+                    json!({
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": crate::simulcast_failover::MAX_PROMOTE_AFTER_FAILURES
+                    }),
+                );
+                props.insert(
+                    "hold_ms".into(),
+                    json!({
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": crate::simulcast_failover::MAX_FAILOVER_HOLD_MS
+                    }),
+                );
+                props.insert(
+                    "command".into(),
+                    json!({"type": "string", "enum": crate::simulcast_failover::FAILOVER_COMMANDS}),
+                );
+                props.insert(
                     "targets".into(),
                     json!({
                         "type": "array",

@@ -1245,6 +1245,14 @@ fn persisted_state_never_serializes_plaintext_stream_key_and_rejects_raw_key_inp
         reconnect_attempts: 0,
         reconnect_at_ms: 0,
         last_error: String::new(),
+        backup_url: String::new(),
+        backup_stream_key: String::new(),
+        has_backup_stream_key: false,
+        backup_stream_key_ref: String::new(),
+        failover_policy: disc_library::simulcast_failover::FailoverPolicy::default(),
+        failover: disc_library::simulcast_failover::FailoverRecord::default(),
+        dropped_frames: 0,
+        rtt_ms: 0,
     });
     let persisted = state.to_text();
     assert!(

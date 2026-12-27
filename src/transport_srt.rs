@@ -2979,6 +2979,7 @@ pub struct Link {
     loss_reports: u64,
     loss_repairs: u64,
     acknowledgements: u64,
+    last_ack_rtt_us: Option<u64>,
 }
 
 impl Link {
@@ -3004,6 +3005,7 @@ impl Link {
             loss_reports: 0,
             loss_repairs: 0,
             acknowledgements: 0,
+            last_ack_rtt_us: None,
         })
     }
 
@@ -3046,6 +3048,13 @@ impl Link {
     /// The number of acknowledgements the link has taken in.
     pub fn acknowledgements(&self) -> u64 {
         self.acknowledgements
+    }
+
+    /// The round-trip time the last acknowledgement measured, in
+    /// microseconds, taken from the moment the acknowledged packet was last
+    /// sent. `None` until the first acknowledgement arrives.
+    pub fn last_ack_round_trip_us(&self) -> Option<u64> {
+        self.last_ack_rtt_us
     }
 
     /// Split a message into packets and hand back the datagrams that carry
@@ -3099,6 +3108,12 @@ impl Link {
                 match control.control_type {
                     ControlType::Ack => {
                         if let Ok(info) = AckInfo::decode(&control.payload) {
+                            // The round-trip is measured before the window
+                            // lets the packet go, because the window keeps the
+                            // only record of when the packet was last sent.
+                            if let Some(packet) = self.sender.get(info.ack_sequence) {
+                                self.last_ack_rtt_us = Some(now_us.saturating_sub(packet.sent_at_us));
+                            }
                             self.sender.acknowledge(info.ack_sequence);
                             self.acknowledgements += 1;
                         }
@@ -3472,6 +3487,12 @@ impl SocketLink {
     /// The link the socket carries.
     pub fn link(&self) -> &Link {
         &self.link
+    }
+
+    /// The round-trip time the last acknowledgement on this socket measured,
+    /// in milliseconds. `None` until an acknowledgement has arrived.
+    pub fn network_rtt_ms(&self) -> Option<u64> {
+        self.link.last_ack_round_trip_us().map(|us| us / 1_000)
     }
 
     /// The number of datagrams the socket has sent.
