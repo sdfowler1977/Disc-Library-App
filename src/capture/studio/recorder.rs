@@ -4502,6 +4502,19 @@ fn register_scene_sources(
                     }
                 }
             }
+            SourceKind::Camera if is_active => {
+                // A scene refresh can name the device a running source already
+                // holds, and the guided tape deck registers its own camera
+                // source before the scene sources are resolved.
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                // A host with no capture device leaves the layer unserved: the
+                // compositor skips it and every other source keeps recording.
+                // The video_capture_device operation is what reports the
+                // missing device, so one absent camera never fails a session.
+                let _ = crate::video_capture_device::register(session.registry_mut(), &id);
+            }
             _ => {}
         }
     }

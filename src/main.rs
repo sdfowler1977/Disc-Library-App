@@ -104,6 +104,7 @@ mod quality;
 mod recipe_history;
 mod restoration;
 mod tape_media;
+mod video_capture_device;
 mod vhs_calibration;
 mod vhs_restore;
 mod vhs_tbc;

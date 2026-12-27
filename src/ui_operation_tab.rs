@@ -5186,6 +5186,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "video_capture_device" {
+            let lines = format_video_capture_device_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -5243,6 +5249,7 @@ fn operation_result_lines(
                 | "restore_presets"
                 | "color_scopes"
                 | "timecode_slate"
+                | "video_capture_device"
                 | "streaming_outputs"
                 | "stream_health"
                 | "recording_pause"
@@ -5258,6 +5265,149 @@ fn operation_result_lines(
         }
     }
     None
+}
+
+fn format_video_capture_device_lines(resp: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let status = resp["status"].as_str().unwrap_or_default();
+    if status == "unavailable" {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "No capture device  ·  {}",
+                resp["message"].as_str().unwrap_or_default()
+            ),
+        );
+        return lines;
+    }
+    let device = resp["device"].as_str().filter(|s| !s.is_empty());
+    let picture = || {
+        format!(
+            "{}x{}",
+            resp["width"].as_u64().unwrap_or(0),
+            resp["height"].as_u64().unwrap_or(0)
+        )
+    };
+    let rate = resp["frame_rate"].as_str().filter(|s| !s.is_empty());
+    match status {
+        "listed" => {
+            let count = resp["device_count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Capture devices: {count}"),
+            );
+            for entry in resp["devices"].as_array().into_iter().flatten() {
+                let formats = entry["formats"].as_array().map_or(0, Vec::len);
+                let controls = entry["controls"].as_array().map_or(0, Vec::len);
+                let inputs = entry["inputs"].as_array().map_or(0, Vec::len);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}  ·  {}  ·  {formats} formats  ·  {inputs} inputs  ·  {controls} controls",
+                        entry["name"].as_str().unwrap_or_default(),
+                        entry["path"].as_str().unwrap_or_default(),
+                    ),
+                );
+            }
+            for error in resp["errors"].as_array().into_iter().flatten() {
+                push_wrapped(&mut lines, format!("Unreadable: {error}"));
+            }
+        }
+        "configured" | "idle" => {
+            let mut head = String::from("Capture device");
+            if let Some(device) = device {
+                head.push_str(&format!("  ·  {device}"));
+            }
+            head.push_str(&format!("  ·  {}", picture()));
+            if let Some(rate) = rate {
+                head.push_str(&format!("  ·  {rate} fps"));
+            }
+            if let Some(format) = resp["pixel_format"].as_str().filter(|s| !s.is_empty()) {
+                head.push_str(&format!("  ·  {format}"));
+            }
+            push_wrapped(&mut lines, head);
+            if resp["adjusted"].as_bool().unwrap_or(false) {
+                push_wrapped(&mut lines, "Nearest picture the device reports");
+            }
+            if let Some(path) = resp["path"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Device: {path}"));
+            }
+        }
+        "recording" => {
+            let mut head = format!(
+                "Recording  ·  {}  ·  {} fps  ·  {} pictures",
+                picture(),
+                rate.unwrap_or("0/0"),
+                resp["frames"].as_u64().unwrap_or(0)
+            );
+            if let Some(device) = device {
+                head.push_str(&format!("  ·  {device}"));
+            }
+            push_wrapped(&mut lines, head);
+            if let Some(output) = resp["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+        }
+        "reported" => {
+            let reported = resp["controls"].as_array().map_or(0, Vec::len);
+            let mut head = format!("Camera controls: {reported}");
+            if let Some(device) = device {
+                head.push_str(&format!("  ·  {device}"));
+            }
+            push_wrapped(&mut lines, head);
+            for control in resp["controls"].as_array().into_iter().flatten() {
+                let bounds = match (
+                    control["minimum"].as_i64(),
+                    control["maximum"].as_i64(),
+                ) {
+                    (Some(minimum), Some(maximum)) => {
+                        format!(" {minimum}..={maximum}")
+                    }
+                    _ => String::new(),
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}{}  ·  {}  ·  {}",
+                        control["label"].as_str().unwrap_or_default(),
+                        bounds,
+                        control["value"].as_i64().unwrap_or(0),
+                        control["name"].as_str().unwrap_or_default(),
+                    ),
+                );
+            }
+        }
+        "set" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{} set to {}  ·  read back {}  ·  {}",
+                    resp["control"].as_str().unwrap_or_default(),
+                    resp["value"].as_i64().unwrap_or(0),
+                    resp["read_back"].as_i64().unwrap_or(0),
+                    resp["name"].as_str().unwrap_or_default(),
+                ),
+            );
+            if let Some(device) = device {
+                push_wrapped(&mut lines, format!("Device: {device}"));
+            }
+        }
+        "stopped" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Stopped  ·  {} pictures  ·  {} ms",
+                    resp["frames"].as_u64().unwrap_or(0),
+                    resp["elapsed_ms"].as_u64().unwrap_or(0)
+                ),
+            );
+            if let Some(output) = resp["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+        }
+        _ => {}
+    }
+    lines
 }
 
 fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String> {
@@ -5924,6 +6074,7 @@ impl OperationPanel {
                 | "output_projector"
                 | "audio_track_splitter"
                 | "radio_hub"
+                | "video_capture_device"
                 | "podcast_hub"
                 | "audiobook_hub"
                 | "recording_pause"
@@ -6862,7 +7013,10 @@ impl App {
                 "burn"
             } else if value == "captions" {
                 "report"
-            } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections" {
+            } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections"
+            {
+                "list"
+            } else if value == "video_capture_device" {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"

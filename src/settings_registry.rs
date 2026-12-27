@@ -105,6 +105,136 @@ const BASIC_ONLY: &[Mode] = &[Mode::Basic];
 /// The modes that show the professional capture settings.
 const PROFESSIONAL_ONLY: &[Mode] = &[Mode::Professional];
 
+/// Every camera control the video capture device operation can name, with the
+/// label a panel shows. A device that does not expose one simply does not
+/// report it, and the setting for it stays unused.
+pub const VIDEO_CAPTURE_CONTROLS: [(&str, &str); 24] = [
+    ("brightness", "Brightness"),
+    ("contrast", "Contrast"),
+    ("saturation", "Saturation"),
+    ("hue", "Hue"),
+    ("gamma", "Gamma"),
+    ("sharpness", "Sharpness"),
+    ("gain", "Gain"),
+    ("auto_gain", "Automatic gain"),
+    ("backlight", "Backlight compensation"),
+    ("white_balance", "White balance"),
+    ("auto_white_balance", "Automatic white balance"),
+    ("red_balance", "Red balance"),
+    ("blue_balance", "Blue balance"),
+    ("exposure", "Exposure"),
+    ("auto_exposure", "Automatic exposure"),
+    ("exposure_bias", "Exposure bias"),
+    ("focus", "Focus"),
+    ("auto_focus", "Automatic focus"),
+    ("iris", "Iris"),
+    ("zoom", "Zoom"),
+    ("power_line_frequency", "Power line frequency"),
+    ("horizontal_flip", "Horizontal flip"),
+    ("vertical_flip", "Vertical flip"),
+    ("privacy", "Privacy shutter"),
+];
+
+/// The pixel formats the video capture device operation converts, in the
+/// preference order a device is asked for when the user names none.
+pub const VIDEO_CAPTURE_PIXEL_FORMATS: [&str; 13] = [
+    "yuyv", "uyvy", "nv12", "nv21", "nv16", "nv61", "yu12", "yv12", "rgb24", "bgr24", "rgb32",
+    "bgr32", "mjpeg",
+];
+
+/// The recording containers a video capture device recording can be written
+/// into.
+pub const VIDEO_CAPTURE_CONTAINERS: [&str; 5] = ["mp4", "mkv", "webm", "mov", "ts"];
+
+/// The video codecs a video capture device recording can be encoded with.
+pub const VIDEO_CAPTURE_CODECS: [&str; 4] = ["auto", "h264", "hevc", "av1"];
+
+/// The persisted video capture device camera control settings, one per control
+/// the operation can name.
+const VIDEO_CAPTURE_CONTROL_SETTINGS: [(&str, &str); 24] = [
+    (
+        "video_capture_device.control_brightness",
+        "Video capture device brightness",
+    ),
+    (
+        "video_capture_device.control_contrast",
+        "Video capture device contrast",
+    ),
+    (
+        "video_capture_device.control_saturation",
+        "Video capture device saturation",
+    ),
+    (
+        "video_capture_device.control_hue",
+        "Video capture device hue",
+    ),
+    ("video_capture_device.control_gamma", "Video capture device gamma"),
+    (
+        "video_capture_device.control_sharpness",
+        "Video capture device sharpness",
+    ),
+    ("video_capture_device.control_gain", "Video capture device gain"),
+    (
+        "video_capture_device.control_auto_gain",
+        "Video capture device automatic gain",
+    ),
+    (
+        "video_capture_device.control_backlight",
+        "Video capture device backlight compensation",
+    ),
+    (
+        "video_capture_device.control_white_balance",
+        "Video capture device white balance",
+    ),
+    (
+        "video_capture_device.control_auto_white_balance",
+        "Video capture device automatic white balance",
+    ),
+    (
+        "video_capture_device.control_red_balance",
+        "Video capture device red balance",
+    ),
+    (
+        "video_capture_device.control_blue_balance",
+        "Video capture device blue balance",
+    ),
+    (
+        "video_capture_device.control_exposure",
+        "Video capture device exposure",
+    ),
+    (
+        "video_capture_device.control_auto_exposure",
+        "Video capture device automatic exposure",
+    ),
+    (
+        "video_capture_device.control_exposure_bias",
+        "Video capture device exposure bias",
+    ),
+    ("video_capture_device.control_focus", "Video capture device focus"),
+    (
+        "video_capture_device.control_auto_focus",
+        "Video capture device automatic focus",
+    ),
+    ("video_capture_device.control_iris", "Video capture device iris"),
+    ("video_capture_device.control_zoom", "Video capture device zoom"),
+    (
+        "video_capture_device.control_power_line_frequency",
+        "Video capture device power line frequency",
+    ),
+    (
+        "video_capture_device.control_horizontal_flip",
+        "Video capture device horizontal flip",
+    ),
+    (
+        "video_capture_device.control_vertical_flip",
+        "Video capture device vertical flip",
+    ),
+    (
+        "video_capture_device.control_privacy",
+        "Video capture device privacy shutter",
+    ),
+];
+
 // ---------------------------------------------------------------------------
 // The values
 // ---------------------------------------------------------------------------
@@ -4447,6 +4577,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "SMPTE timecode burn-in, broadcast slate card and title/action safe-area guides (burn, slate or guides; source, output, report, output_depth, codec, bitrate_kbps, rate_control, quality, gop, clock rate and start reading, timecode position and size, slate words and background, safe-area percentages, guide style)",
         r#"{}"#,
     ),
+    (
+        "video_capture_device",
+        "Native video capture device source for UVC webcams, HDMI and USB capture cards and analogue grabbers (list, configure, controls, set_control, start, stop, status; device, width, height, pixel_format, frame_rate, input, control, value, output, container, video_codec, bitrate_kbps, duration_ms)",
+        r#"{}"#,
+    ),
 ];
 
 pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;
@@ -5551,6 +5686,103 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             Unit::None,
             SettingValue::Text(defaults.into()),
             Rule::Text,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, value_type, unit, default, rule) in [
+        (
+            "video_capture_device.device",
+            "Video capture device",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "video_capture_device.width",
+            "Video capture device picture width",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+        ),
+        (
+            "video_capture_device.height",
+            "Video capture device picture height",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+        ),
+        (
+            "video_capture_device.pixel_format",
+            "Video capture device pixel format",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text(String::new()),
+            Rule::Choice(&VIDEO_CAPTURE_PIXEL_FORMATS),
+        ),
+        (
+            "video_capture_device.frame_rate",
+            "Video capture device frame rate",
+            ValueType::Text,
+            Unit::FramesPerSecond,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "video_capture_device.input",
+            "Video capture device input",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+        ),
+        (
+            "video_capture_device.container",
+            "Video capture device recording container",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("mp4".into()),
+            Rule::Choice(&VIDEO_CAPTURE_CONTAINERS),
+        ),
+        (
+            "video_capture_device.video_codec",
+            "Video capture device recording codec",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(&VIDEO_CAPTURE_CODECS),
+        ),
+        (
+            "video_capture_device.bitrate_kbps",
+            "Video capture device recording bitrate",
+            ValueType::Int,
+            Unit::KilobitsPerSecond,
+            SettingValue::Int(8_000),
+            Rule::Positive,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            value_type,
+            unit,
+            default,
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label) in VIDEO_CAPTURE_CONTROL_SETTINGS {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(0),
+            Rule::AnyInt,
             BOTH_MODES,
             1,
         ));
