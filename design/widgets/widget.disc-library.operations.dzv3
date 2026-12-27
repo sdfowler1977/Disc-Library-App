@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:b123a779083aa380e70675e22d1409445fdee47c4cc11632bd9419de53167b1c",
+  "content_digest": "sha256:968c27dd193f757611f7a0acd02be79df1cef837097a3ff10f8db4e9a47e95d4",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -526,6 +526,48 @@
         "frames_sent:uint",
         "bytes_sent:uint",
         "recorded_at_ms:uint"
+      ]
+    },
+    "jpeg2000": {
+      "label": "Wavelet codec",
+      "actions": [
+        "status",
+        "probe",
+        "encode_image",
+        "decode_image",
+        "encode_video",
+        "decode_video",
+        "transcode",
+        "verify"
+      ],
+      "fields": [
+        "source:path",
+        "sources:list:source.path",
+        "output:path",
+        "output_dir:path",
+        "reference:path",
+        "mode:choice:lossless|lossy",
+        "container:choice:j2k|jp2|mp4|mov|mj2",
+        "decomposition_levels:uint",
+        "codeblock_width:uint",
+        "codeblock_height:uint",
+        "tile_width:uint",
+        "tile_height:uint",
+        "progression_order:choice:lrcp|rlcp|rpcl|pcrl|cprl",
+        "quality_layers:uint",
+        "quantization_step:float",
+        "compression_ratio:float",
+        "color_transform:choice:auto|rct|ict|none",
+        "guard_bits:uint",
+        "workers:uint",
+        "yolo:bool",
+        "fps_num:uint",
+        "fps_den:uint",
+        "bit_depth:uint",
+        "signed_components:bool",
+        "frame_start:uint",
+        "frame_count:uint",
+        "output_format:choice:pam|png|ppm|pgm"
       ]
     },
     "motion_graphics": {
