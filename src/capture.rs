@@ -267,6 +267,9 @@ impl CaptureHandle {
     pub fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
     }
+    pub fn finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+    }
     pub fn pause_controller(&self) -> Arc<Mutex<PauseController>> {
         self.pause.clone()
     }
@@ -349,6 +352,14 @@ impl ActiveCapture {
         match self {
             ActiveCapture::Window(handle) => handle.elapsed(),
             ActiveCapture::Engine(handle) => handle.elapsed(),
+        }
+    }
+
+    /// Whether the capture worker has exited.
+    pub fn finished(&self) -> bool {
+        match self {
+            ActiveCapture::Window(handle) => handle.finished(),
+            ActiveCapture::Engine(handle) => handle.finished(),
         }
     }
 

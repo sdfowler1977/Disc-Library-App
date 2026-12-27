@@ -382,6 +382,14 @@ impl StudioState {
         })
     }
 
+    fn capture_running(&self) -> bool {
+        self.capture.as_ref().is_some_and(|c| !c.handle.finished())
+    }
+
+    fn stream_running(&self) -> bool {
+        self.stream.as_ref().is_some_and(|s| !s.handle.finished())
+    }
+
     fn replay_policy(&self) -> crate::memory_budget::BudgetPolicy {
         match self.replay_resource_mode {
             Some(mode) => crate::memory_budget::system_policy_for(mode),
@@ -1729,14 +1737,14 @@ impl Studio {
         let st = self.lock();
         let (cap_running, cap_name, cap_frames, cap_elapsed_ms) = match &st.capture {
             Some(running) => (
-                true,
+                !running.handle.finished(),
                 running.name.clone(),
                 running.handle.frames(),
                 running.handle.elapsed().as_millis() as u64,
             ),
             None => (false, String::new(), 0, 0),
         };
-        let stream_running = st.stream.is_some();
+        let stream_running = st.stream_running();
         let track1 = st.audio.get(&1);
         let audio_muted = track1.is_some_and(|t| t.muted);
         let audio_gain_db = track1.map_or(0.0, |t| t.gain_db);
@@ -2047,7 +2055,15 @@ impl Studio {
         }));
         Ok(json!({
             "capture": capture,
-            "stream": st.stream.as_ref().map(|running| json!({"running":true,"name":running.name,"frames":running.handle.frames()})).unwrap_or_else(||json!({"running":false})),
+            "stream": st.stream.as_ref().map(|running| {
+                let finished = running.handle.finished();
+                json!({
+                    "running": !finished,
+                    "name": running.name,
+                    "frames": running.handle.frames(),
+                    "state": if finished { "finished" } else { "running" },
+                })
+            }).unwrap_or_else(|| json!({"running": false})),
             "scene": {
                 "active": scenes.active,
                 "name": scenes.active_scene().map(|s| s.name.clone()).unwrap_or_default(),
@@ -2141,6 +2157,13 @@ impl Studio {
     fn capture_start(&self, name: Option<&str>, scene: Option<&str>) -> R<V> {
         let (result, event) = {
             let mut st = self.lock();
+            if let Some(previous) = st.capture.take_if(|c| c.handle.finished()) {
+                let detail = match previous.handle.stop() {
+                    Ok(saved) => format!("Saved {}", saved.output.display()),
+                    Err(error) => format!("Recording interrupted: {error}"),
+                };
+                self.log(&mut st, "capture_stopped", &detail);
+            }
             if st.capture.is_some() {
                 return Err("A capture is already running".into());
             }
@@ -2244,7 +2267,11 @@ impl Studio {
         self.refresh_settings()?;
         let (controller, enabled, name) = {
             let st = self.lock();
-            let running = st.capture.as_ref().ok_or("No recording is active")?;
+            let running = st
+                .capture
+                .as_ref()
+                .filter(|c| !c.handle.finished())
+                .ok_or("No recording is active")?;
             (
                 running.handle.pause_controller(),
                 st.limits
@@ -2419,6 +2446,13 @@ impl Studio {
     fn stream_start(&self, endpoint: Option<&str>) -> R<V> {
         let (mut result, event, auto_record) = {
             let mut st = self.lock();
+            if let Some(previous) = st.stream.take_if(|s| s.handle.finished()) {
+                let detail = match previous.handle.stop() {
+                    Ok(saved) => format!("Saved {}", saved.output.display()),
+                    Err(error) => format!("Stream interrupted: {error}"),
+                };
+                self.log(&mut st, "stream_stopped", &detail);
+            }
             if st.stream.is_some() {
                 return Err("A stream is already running".into());
             }
@@ -2465,7 +2499,7 @@ impl Studio {
                 .limits
                 .get_bool("studio.auto_record_when_streaming")
                 .unwrap_or(false)
-                && st.capture.is_none();
+                && !st.capture_running();
             let event = self.log(&mut st, "stream_started", &format!("name={name}"));
             (json!({"running": true, "name": name, "auto_record": auto_record}), event, auto_record)
         };
@@ -2487,7 +2521,7 @@ impl Studio {
                 .limits
                 .get_bool("studio.keep_recording_when_stream_stops")
                 .unwrap_or(true);
-            let stop_rec = !keep_rec && st.capture.is_some();
+            let stop_rec = !keep_rec && st.capture_running();
             let (mut receipt, detail) = Self::stop_receipt(&running.name, &summary);
             receipt["running"] = json!(false);
             let event = self.log(&mut st, "stream_stopped", &detail);
@@ -2503,7 +2537,7 @@ impl Studio {
     }
 
     fn stream_toggle(&self, endpoint: Option<&str>) -> R<V> {
-        let running = self.lock().stream.is_some();
+        let running = self.lock().stream_running();
         if running {
             self.stream_stop()
         } else {
@@ -3427,7 +3461,7 @@ impl Studio {
                 context["resource_mode"].as_str(),
             ),
             Operation::ToggleRecording => {
-                if self.lock().capture.is_some() {
+                if self.lock().capture_running() {
                     self.capture_stop()
                 } else {
                     self.capture_start(context["name"].as_str(), context["scene"].as_str())
@@ -3954,8 +3988,8 @@ impl Studio {
         let st = self.lock();
         let window = st.replay.lock().unwrap_or_else(|p| p.into_inner()).inspect();
         crate::capture_studio_widgets::LiveRuntimeState {
-            recording: st.capture.is_some(),
-            streaming: st.stream.is_some(),
+            recording: st.capture_running(),
+            streaming: st.stream_running(),
             retained_packets: window.packet_count as u64,
             retained_bytes: window.resident_bytes,
         }
@@ -4576,7 +4610,7 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
         use crate::streaming_outputs::{DispatchPhase, HotkeyAction};
         match action {
             HotkeyAction::ToggleRecord => {
-                let active = self.lock().capture.is_some();
+                let active = self.lock().capture_running();
                 if active {
                     let res = self.capture_stop()?;
                     Ok(Some(("Live studio recording stopped".into(), res)))
@@ -4599,7 +4633,7 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
                                 .ok()
                                 .filter(|s| !s.trim().is_empty())
                         });
-                    (st.stream.is_some(), ep.is_some())
+                    (st.stream_running(), ep.is_some())
                 };
                 if streaming {
                     let res = self.stream_stop()?;
@@ -4735,7 +4769,7 @@ impl State {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .is_some_and(|st| st.stream.is_some())
+            .is_some_and(StudioState::stream_running)
     }
     pub(crate) fn studio_playbook_run(&self, name: &str) -> R<V> {
         self.shared.studio.refresh_settings()?;
@@ -9179,5 +9213,126 @@ audio_mute track=1 mute=false
                 "mid-capture corrupted scene must preserve {track} in all_discrete deliverable: {xml}"
             );
         }
+    }
+
+    #[test]
+    fn capture_start_and_studio_status_stay_consistent_across_placeholder_real_and_failed_media() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("capture-start-status-consistency");
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+        studio
+            .encode_profile_select("hevc", Some("software"))
+            .unwrap();
+
+        // 1. Repro path from Stream Deck RPC harness: unbound `"media"` slot
+        // alongside a live `"color"` layer on the active scene must start
+        // cleanly, keep `studio_status.capture.running == true`, block a second
+        // `capture_start`, and produce a real playable MP4 on stop.
+        studio
+            .source_switch("media", None, None, Some("Untitled"))
+            .unwrap();
+        studio
+            .source_switch("color", Some("c1"), Some("backdrop"), Some("Untitled"))
+            .unwrap();
+
+        let started = studio.capture_start(Some("placeholder-cap"), None).unwrap();
+        assert_eq!(started["running"], json!(true));
+        assert_eq!(started["name"], "placeholder-cap");
+        assert!(
+            studio
+                .capture_start(None, None)
+                .unwrap_err()
+                .contains("already")
+        );
+        let status = studio.status(0).unwrap();
+        assert_eq!(status["capture"]["running"], json!(true), "{status}");
+        assert_eq!(status["capture"]["name"], "placeholder-cap");
+        assert!(studio.live_runtime_state().recording);
+
+        let stopped = studio.capture_stop().unwrap();
+        assert_eq!(stopped["stopped"], json!(true), "{stopped}");
+        assert_eq!(stopped["name"], "placeholder-cap");
+        let output = PathBuf::from(stopped["output"].as_str().unwrap());
+        assert!(output.is_file(), "capture output must exist: {}", output.display());
+        let probed = crate::mp4_mux::probe_mp4(&output).unwrap();
+        assert!(probed.has_moov && probed.has_mdat);
+        assert!(
+            probed.tracks.iter().any(|t| t.handler == *b"vide"),
+            "capture output must carry a video track"
+        );
+        let status_after = studio.status(0).unwrap();
+        assert_eq!(status_after["capture"]["running"], json!(false));
+        assert!(!studio.live_runtime_state().recording);
+
+        // 2. Scoped failure on a corrupted bound media file: `capture_start`
+        // must fail honestly instead of reporting `running == true` with a dead
+        // worker, `studio_status` must stay `running == false`, no spurious
+        // `capture_started` event may be logged, and an inactive broken scene
+        // must not prevent capturing a valid active scene.
+        let corrupt_media = data.path.join("corrupt.mp4");
+        fs::write(&corrupt_media, b"not a valid mp4 container").unwrap();
+        studio.scene_new("BrokenMedia", Some(160), Some(90)).unwrap();
+        studio
+            .source_switch(
+                "media",
+                Some(&corrupt_media.to_string_lossy()),
+                Some("broken-clip"),
+                Some("BrokenMedia"),
+            )
+            .unwrap();
+
+        let before_events = studio.lock().events.len();
+        let failed = studio.capture_start(Some("broken-cap"), Some("BrokenMedia"));
+        assert!(
+            failed.is_err(),
+            "corrupted active media source must refuse capture_start honestly: {failed:?}"
+        );
+        let failed_status = studio.status(0).unwrap();
+        assert_eq!(
+            failed_status["capture"]["running"],
+            json!(false),
+            "studio_status must agree with failed capture_start: {failed_status}"
+        );
+        assert!(!studio.live_runtime_state().recording);
+        assert!(
+            studio
+                .capture_stop()
+                .unwrap_err()
+                .contains("No capture")
+        );
+        assert!(
+            !studio
+                .lock()
+                .events
+                .iter()
+                .skip(before_events)
+                .any(|e| e.kind == "capture_started"),
+            "a failed capture_start must not log capture_started"
+        );
+
+        // 3. Recovery & inactive-scene isolation: with `BrokenMedia` still
+        // present as an inactive scene, starting capture on a valid real-media
+        // scene succeeds immediately without needing a server reset.
+        let real_media = crate::guided::tests::playback(&data.path, true);
+        studio.scene_new("ValidMedia", Some(160), Some(96)).unwrap();
+        studio
+            .source_switch(
+                "media",
+                Some(&real_media.to_string_lossy()),
+                Some("recorded-clip"),
+                Some("ValidMedia"),
+            )
+            .unwrap();
+        let recovered = studio
+            .capture_start(Some("recovered-cap"), Some("ValidMedia"))
+            .unwrap();
+        assert_eq!(recovered["running"], json!(true));
+        let live_status = studio.status(0).unwrap();
+        assert_eq!(live_status["capture"]["running"], json!(true), "{live_status}");
+        assert_eq!(live_status["capture"]["name"], "recovered-cap");
+        let rec_stop = studio.capture_stop().unwrap();
+        assert_eq!(rec_stop["stopped"], json!(true), "{rec_stop}");
+        assert_eq!(studio.status(0).unwrap()["capture"]["running"], json!(false));
     }
 }

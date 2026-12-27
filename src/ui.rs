@@ -816,6 +816,16 @@ impl App {
             self.studio_settings_checked = Some(Instant::now());
             change |= self.refresh_studio_settings_from_disk();
         }
+        // Reconcile a capture worker that exited mid-flight so the GUI never
+        // stays stuck showing a recording in progress after a worker stops.
+        if self
+            .capture
+            .as_ref()
+            .is_some_and(crate::capture::ActiveCapture::finished)
+        {
+            self.stop_real_capture();
+            change = true;
+        }
         // Sync real encoded packet and byte counts from the live replay ring
         // into the Capture Studio and Macro Pad widgets (never estimated bytes).
         if self.capture.is_some() {

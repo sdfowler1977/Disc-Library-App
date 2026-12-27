@@ -610,6 +610,7 @@ pub fn start_studio_capture_with_pause(
     let stop_c = stop.clone();
     let frames_c = frames.clone();
     let pause_c = pause.clone();
+    let is_guided = settings.guided.is_some();
     let settings = settings.clone();
     let name = name.to_string();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -626,10 +627,33 @@ pub fn start_studio_capture_with_pause(
             Some(ready_tx),
         )
     });
-    // Wait until one-time platform encoder/audio initialization completes (or
-    // exits early on error / blocking SRT listener wait) so callers immediately
-    // receive live frames and replay packets once `start_capture` returns.
-    let _ = ready_rx.recv_timeout(Duration::from_secs(10));
+    // Guided live launches start asynchronously ("state": "starting") so
+    // playback-waiting or an unreadable source transitions to "finished" in
+    // studio_status and can be reaped by the next start.
+    // Standard Studio captures wait until one-time source/encoder/audio
+    // initialization completes (or fails early) so a successful start means
+    // the worker is genuinely running and `studio_status` immediately reports
+    // `capture.running == true`.
+    if !is_guided {
+        match ready_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return match worker.join() {
+                    Ok(Err(err)) => Err(err),
+                    Ok(Ok(_)) => Err("Studio capture exited before becoming ready".into()),
+                    Err(_) => Err("The studio capture worker panicked".into()),
+                };
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if worker.is_finished() {
+            return match worker.join() {
+                Ok(Err(err)) => Err(err),
+                Ok(Ok(_)) => Err("Studio capture exited before becoming ready".into()),
+                Err(_) => Err("The studio capture worker panicked".into()),
+            };
+        }
+    }
     Ok(StudioHandle {
         stop,
         started: Instant::now(),
@@ -791,6 +815,11 @@ fn run(
     let mut input_offset = 0;
     let mut crop = None;
     if settings.automation.start || settings.automation.crop {
+        // Sources and display bounds have already been validated; release
+        // callers before entering the unbounded playback/audio probe wait.
+        if let Some(tx) = ready_tx.take() {
+            let _ = tx.try_send(());
+        }
         let mut probe = guidance::Probe::default();
         let armed = Instant::now();
         let source_ids = audio_sources(session.scenes());
@@ -4003,10 +4032,28 @@ fn register_scene_sources(
             }
             SourceKind::MediaFile => {
                 if !session.registry_mut().contains(&id) {
-                    session.registry_mut().register(
-                        &id,
-                        Box::new(MediaFileSource::open(Path::new(&id), clock.clone())?),
-                    );
+                    // `source_switch` without an explicit `id` creates an unbound
+                    // placeholder slot whose id equals `SourceKind::MediaFile.name()`
+                    // (`"media"`). Only open a file when an actual path is bound
+                    // (or a file literally exists at that path); bound paths on
+                    // the active scene still fail honestly if unreadable.
+                    let is_unbound_placeholder =
+                        id == SourceKind::MediaFile.name() && !Path::new(&id).is_file();
+                    if !is_unbound_placeholder {
+                        match MediaFileSource::open(Path::new(&id), clock.clone()) {
+                            Ok(src) => {
+                                session.registry_mut().register(&id, Box::new(src));
+                            }
+                            Err(err) if is_active => return Err(err),
+                            Err(_) => {
+                                // Only an inactive scene references a missing or
+                                // unreadable media file; do not fail the active
+                                // scene. Switching to that scene re-runs
+                                // `register_scene_sources` with `is_active = true`
+                                // and reports the error honestly.
+                            }
+                        }
+                    }
                 }
             }
             SourceKind::Srt if is_active => {
@@ -5712,13 +5759,10 @@ fn open_recording(
         .and_then(|r| r.get_text("output.multipass").ok())
         .is_some_and(|m| !m.eq_ignore_ascii_case("single"))
         || settings.studio.rate_control.eq_ignore_ascii_case("vbr_2pass");
-    if parsed_container != crate::container_recording::RecordingContainer::Mp4
-        || needs_split
-        || audio_channels != 2
-        || !extra_track_ids.is_empty()
-        || needs_owned_codec
-        || multipass_enabled
-    {
+    let open_owned = |output: PathBuf,
+                      live_settings: live_chapter_markers::LiveSettings,
+                      extra_track_ids: Vec<u64>|
+     -> R<Recording> {
         let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
             parsed_container,
             config.width as usize,
@@ -5750,7 +5794,7 @@ fn open_recording(
         )?;
         live_chapter_markers::attach_pause_controller(&markers, pause);
         sink.attach_markers(markers)?;
-        return Ok(Recording {
+        Ok(Recording {
             sink: Box::new(OwnedContainerSink {
                 sink: Some(sink),
                 audio_channels,
@@ -5761,7 +5805,16 @@ fn open_recording(
             backend: format!("Studio compositor + owned Rust {}", parsed_container.label()),
             markers: None,
             extra_track_bus,
-        });
+        })
+    };
+    if parsed_container != crate::container_recording::RecordingContainer::Mp4
+        || needs_split
+        || audio_channels != 2
+        || !extra_track_ids.is_empty()
+        || needs_owned_codec
+        || multipass_enabled
+    {
+        return open_owned(output, live_settings, extra_track_ids);
     }
     let mut video = settings::video_settings(
         settings,
@@ -5788,18 +5841,23 @@ fn open_recording(
             };
             video.codec = EncodeVideoCodec::H264;
             video.pixel_format = EncodePixelFormat::Nv12;
-            let writer =
-                open_writer(&output, config.preference, &video, &audio).map_err(|_| first)?;
-            (
-                writer,
-                fallback_profile,
-                Some(CodecAdjustment::CarryPath {
-                    asked: config.profile.codec,
-                    allowed: VideoCodec::H264,
-                    asked_depth: config.profile.bit_depth,
-                    allowed_depth: 8,
-                }),
-            )
+            match open_writer(&output, config.preference, &video, &audio) {
+                Ok(writer) => (
+                    writer,
+                    fallback_profile,
+                    Some(CodecAdjustment::CarryPath {
+                        asked: config.profile.codec,
+                        allowed: VideoCodec::H264,
+                        asked_depth: config.profile.bit_depth,
+                        allowed_depth: 8,
+                    }),
+                ),
+                Err(_) if config.preference != super::super::config::EncoderPreference::Hardware => {
+                    let _ = std::fs::remove_file(&output);
+                    return open_owned(output, live_settings, extra_track_ids);
+                }
+                Err(_) => return Err(first),
+            }
         }
     };
     // The receipt names the codec and the picture format the writer really
