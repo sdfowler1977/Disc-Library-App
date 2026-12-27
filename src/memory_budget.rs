@@ -869,6 +869,96 @@ pub fn touch_shared(name: &str) -> bool {
     ledger.touch(name)
 }
 
+/// RAII system-memory reservation pinned in the shared R16 residency ledger
+/// and released automatically when the owning allocation drops.
+///
+/// In YOLO mode (either global `ResourceMode::Yolo` or per-operation `yolo`),
+/// software budget caps are lifted so no ledger ceiling is imposed.
+#[derive(Debug, Default)]
+pub struct BudgetLease {
+    name: String,
+    bytes: u64,
+}
+
+impl BudgetLease {
+    /// An empty reservation holding zero bytes.
+    pub fn empty() -> Self {
+        Self {
+            name: String::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Reserve `bytes` of resident system memory under `scope` unless
+    /// `bytes == 0` or YOLO mode is active.
+    pub fn reserve(scope: &str, bytes: u64, yolo: bool) -> Result<Self, String> {
+        let mut lease = Self::empty();
+        lease.resize(scope, bytes, yolo)?;
+        Ok(lease)
+    }
+
+    /// Bytes currently held in the shared ledger by this reservation.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Update this reservation to match an allocation's actual live byte
+    /// capacity.
+    ///
+    /// Passing `0` or running in YOLO mode releases any active reservation.
+    /// If an increase exceeds the active budget, the prior reservation stays
+    /// intact and a truthful error is returned.
+    pub fn resize(&mut self, scope: &str, bytes: u64, yolo: bool) -> Result<(), String> {
+        if bytes == 0 || yolo || shared_config().mode.is_yolo() {
+            self.release();
+            return Ok(());
+        }
+        if !self.name.is_empty() && self.bytes == bytes {
+            return Ok(());
+        }
+        let name = if self.name.is_empty() {
+            static LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
+            let id = LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
+            format!("{scope}:{id}")
+        } else {
+            self.name.clone()
+        };
+        let fresh = measure_system();
+        let mut ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+        if ledger.policy().mode.is_yolo() {
+            drop(ledger);
+            self.release();
+            return Ok(());
+        }
+        ledger.refresh_host_capacity(fresh);
+        ledger.load(&name, bytes, 0).map_err(|failure| {
+            format!(
+                "{scope} needs {} bytes of resident memory and the active memory budget allows {}",
+                failure.system_bytes, failure.ceiling
+            )
+        })?;
+        ledger.pin(&name);
+        self.name = name;
+        self.bytes = bytes;
+        Ok(())
+    }
+
+    /// Release this reservation from the shared ledger immediately.
+    pub fn release(&mut self) {
+        if !self.name.is_empty() {
+            let name = std::mem::take(&mut self.name);
+            let _ = unload_shared(&name);
+        }
+        self.bytes = 0;
+    }
+}
+
+impl Drop for BudgetLease {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// Load a module on demand against the running program's budget.
 pub fn load_shared(
     name: &str,

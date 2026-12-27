@@ -1404,6 +1404,7 @@ fn burn(settings: &Settings) -> R<Value> {
         "timecode_position": settings.timecode_position,
         "safe_areas": settings.safe_areas,
         "workers": settings.effective_workers(),
+        "accelerators_enabled": outcome.accelerators_enabled,
     }))
 }
 
@@ -1618,5 +1619,103 @@ mod tests {
             "frame_rate_den": 400_000
         }))
         .is_ok());
+    }
+
+    #[test]
+    fn per_frame_metadata_and_writer_durations_are_accounted_and_released() {
+        let count = 1024usize;
+        let scope_dur = "timecode_slate:test_durations";
+        let scope_ord = "timecode_slate:test_order";
+
+        let find_scope = |prefix: &str| -> Vec<(String, u64)> {
+            let ledger = crate::memory_budget::shared_ledger()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            ledger
+                .resident_modules()
+                .into_iter()
+                .filter(|m| m.name.starts_with(prefix))
+                .map(|m| (m.name, m.system_bytes))
+                .collect()
+        };
+
+        // 1. AccountedVec tracks actual live capacity for durations and order and releases on drop.
+        {
+            let mut durs: render::AccountedVec<u32> =
+                render::AccountedVec::try_with_exact_capacity(count, scope_dur, "test durations", false)
+                    .unwrap();
+            let mut ord: render::AccountedVec<(i128, usize)> =
+                render::AccountedVec::try_with_exact_capacity(count, scope_ord, "test order", false)
+                    .unwrap();
+            for i in 0..count {
+                durs.push(100 + (i as u32 % 3) * 50).unwrap();
+                ord.push((i128::from(i as u64 * 100), i)).unwrap();
+            }
+            let expected_dur_bytes = (durs.capacity() * std::mem::size_of::<u32>()) as u64;
+            let expected_ord_bytes = (ord.capacity() * std::mem::size_of::<(i128, usize)>()) as u64;
+            let dur_entries = find_scope(scope_dur);
+            let ord_entries = find_scope(scope_ord);
+            assert_eq!(dur_entries.len(), 1);
+            assert_eq!(dur_entries[0].1, expected_dur_bytes);
+            assert_eq!(ord_entries.len(), 1);
+            assert_eq!(ord_entries[0].1, expected_ord_bytes);
+
+            drop(ord);
+            assert!(
+                find_scope(scope_ord).is_empty(),
+                "order reservation must be released immediately when order drops"
+            );
+            assert_eq!(find_scope(scope_dur).len(), 1);
+        }
+        assert!(
+            find_scope(scope_dur).is_empty(),
+            "durations reservation must be released when durations drops"
+        );
+
+        // 2. Mp4Writer::set_video_durations accounts for the writer copy's actual live capacity
+        //    and releases the reservation when the writer drops.
+        let tmp = std::env::temp_dir().join(format!(
+            "disc-library-writer-dur-acct-{}.mp4",
+            std::process::id()
+        ));
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &tmp,
+                64,
+                64,
+                25,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            let dummy = [0u8, 0, 0, 1, 0x65];
+            for _ in 0..count {
+                writer.write_video_sample(&dummy, true).unwrap();
+            }
+            let durs = vec![100u32; count];
+            writer.set_video_durations(&durs).unwrap();
+            let writer_entries = find_scope("mp4_writer:video_durations:");
+            assert!(
+                writer_entries
+                    .iter()
+                    .any(|(_, bytes)| *bytes >= (count * std::mem::size_of::<u32>()) as u64),
+                "Mp4Writer::set_video_durations must account for its live copy: {writer_entries:?}"
+            );
+        }
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            find_scope("mp4_writer:video_durations:").is_empty(),
+            "Mp4Writer duration reservation must be released when writer drops"
+        );
+
+        // 3. YOLO mode leaves software budget caps uncapped while fallible allocation stays active.
+        let yolo_vec: render::AccountedVec<u32> =
+            render::AccountedVec::try_with_exact_capacity(count, "timecode_slate:test_yolo", "yolo durations", true)
+                .unwrap();
+        assert!(
+            find_scope("timecode_slate:test_yolo").is_empty(),
+            "YOLO allocation must not impose a software budget reservation"
+        );
+        drop(yolo_vec);
     }
 }

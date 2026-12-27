@@ -10,8 +10,6 @@
 //! sources keep their precision end to end. Allocations use fallible
 //! reservation and consult the active R16 memory budget outside YOLO mode.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use super::R;
 
 /// The glyphs of the built-in five-by-seven face, from the space to the
@@ -118,15 +116,7 @@ const DIGIT_SEGMENTS: [u8; 10] = [
 pub const PEAK: u16 = u16::MAX;
 
 /// A memory-budget reservation released automatically on drop.
-pub struct MemoryLease(String);
-
-impl Drop for MemoryLease {
-    fn drop(&mut self) {
-        if !self.0.is_empty() {
-            let _ = crate::memory_budget::unload_shared(&self.0);
-        }
-    }
-}
+pub use crate::memory_budget::BudgetLease as MemoryLease;
 
 /// Reserves `bytes` against the active R16 memory budget when not in YOLO mode.
 ///
@@ -135,25 +125,112 @@ impl Drop for MemoryLease {
 /// actual allocation failure is still caught truthfully by fallible
 /// `try_reserve_exact`.
 pub fn reserve_memory(bytes: u64, yolo: bool) -> R<MemoryLease> {
-    if bytes == 0 || yolo || crate::memory_budget::shared_config().mode.is_yolo() {
-        return Ok(MemoryLease(String::new()));
+    MemoryLease::reserve("timecode_slate", bytes, yolo)
+}
+
+/// A heap vector paired with an R16 memory-budget reservation tracking its
+/// actual live capacity (`vec.capacity() * size_of::<T>()`).
+///
+/// `vec` is declared before `lease` so the heap allocation is always freed
+/// before its ledger reservation is released. In YOLO mode software budget
+/// caps remain uncapped while fallible allocation still guards against OOM.
+pub struct AccountedVec<T> {
+    vec: Vec<T>,
+    lease: MemoryLease,
+    scope: &'static str,
+    yolo: bool,
+}
+
+impl<T> AccountedVec<T> {
+    /// Allocates an empty vector with exact initial capacity `cap`, reserving
+    /// estimated bytes up front and syncing the lease to the allocator's
+    /// actual live capacity immediately afterward.
+    pub fn try_with_exact_capacity(
+        cap: usize,
+        scope: &'static str,
+        what: &str,
+        yolo: bool,
+    ) -> R<Self> {
+        let elem_bytes = std::mem::size_of::<T>() as u64;
+        let requested_bytes = (cap as u64)
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Byte count for {what} overflows memory accounting"))?;
+        let mut lease = MemoryLease::reserve(scope, requested_bytes, yolo)?;
+        let mut vec = Vec::new();
+        vec.try_reserve_exact(cap)
+            .map_err(|error| format!("Could not allocate {what}: {error}"))?;
+        let live_bytes = (vec.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Live capacity for {what} overflows memory accounting"))?;
+        lease.resize(scope, live_bytes, yolo)?;
+        Ok(Self {
+            vec,
+            lease,
+            scope,
+            yolo,
+        })
     }
-    static LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
-    let id = LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = format!("timecode_slate:{id}");
-    let fresh = crate::memory_budget::measure_system();
-    let mut ledger = crate::memory_budget::shared_ledger()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    ledger.refresh_host_capacity(fresh);
-    ledger.load(&name, bytes, 0).map_err(|failure| {
-        format!(
-            "Timecode slate needs {} bytes of resident memory and the active memory budget allows {}",
-            failure.system_bytes, failure.ceiling
-        )
-    })?;
-    ledger.pin(&name);
-    Ok(MemoryLease(name))
+
+    /// Pushes one element, reserving and syncing live capacity whenever the
+    /// underlying buffer has to grow.
+    pub fn push(&mut self, value: T) -> R<()> {
+        if self.vec.len() == self.vec.capacity() {
+            let elem_bytes = std::mem::size_of::<T>() as u64;
+            let next_cap = self
+                .vec
+                .capacity()
+                .checked_mul(2)
+                .unwrap_or_else(|| self.vec.len().saturating_add(1))
+                .max(self.vec.len().saturating_add(1));
+            let est_bytes = (next_cap as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector growth overflows memory accounting")?;
+            let prev_live_bytes = (self.vec.capacity() as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector capacity overflows memory accounting")?;
+            self.lease.resize(self.scope, est_bytes, self.yolo)?;
+            if let Err(error) = self.vec.try_reserve(1) {
+                let _ = self.lease.resize(self.scope, prev_live_bytes, self.yolo);
+                return Err(format!("Could not grow accounted buffer: {error}"));
+            }
+            self.vec.push(value);
+            let live_bytes = (self.vec.capacity() as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector live capacity overflows memory accounting")?;
+            self.lease.resize(self.scope, live_bytes, self.yolo)?;
+        } else {
+            self.vec.push(value);
+        }
+        Ok(())
+    }
+
+    /// Number of initialized elements.
+    pub fn len(&self) -> usize {
+        self.vec.len()
+    }
+
+    /// Live allocated element capacity.
+    #[allow(dead_code)]
+    pub fn capacity(&self) -> usize {
+        self.vec.capacity()
+    }
+
+    /// Shared slice view of the elements.
+    pub fn as_slice(&self) -> &[T] {
+        &self.vec
+    }
+
+    /// Transfers ownership of the backing `Vec` and its active `MemoryLease`.
+    pub fn into_parts(self) -> (Vec<T>, MemoryLease) {
+        (self.vec, self.lease)
+    }
+}
+
+impl<T: Ord> AccountedVec<T> {
+    /// Sorts elements in place without extra heap allocation.
+    pub fn sort_unstable(&mut self) {
+        self.vec.sort_unstable();
+    }
 }
 
 /// Allocates a vector of `len` copies of `zero` using fallible reservation.
@@ -238,13 +315,20 @@ impl Picture {
             .checked_mul(channels)
             .and_then(|n| n.checked_mul(std::mem::size_of::<u16>() as u64))
             .ok_or_else(|| format!("Picture byte count {width}x{height} overflows accounting"))?;
-        let lease = reserve_memory(bytes, yolo)?;
+        let mut lease = reserve_memory(bytes, yolo)?;
         let rgb = try_zeroed_vec(rgb_len, 0u16, "picture RGB samples")?;
         let alpha = if with_alpha {
             Some(try_zeroed_vec(pixels, 0u16, "picture alpha samples")?)
         } else {
             None
         };
+        let live_samples = (rgb.capacity() as u64)
+            .checked_add(alpha.as_ref().map_or(0, |plane| plane.capacity() as u64))
+            .ok_or_else(|| format!("Picture live capacity {width}x{height} overflows accounting"))?;
+        let live_bytes = live_samples
+            .checked_mul(std::mem::size_of::<u16>() as u64)
+            .ok_or_else(|| format!("Picture live byte count {width}x{height} overflows accounting"))?;
+        lease.resize("timecode_slate", live_bytes, yolo)?;
         Ok(Picture {
             width,
             height,

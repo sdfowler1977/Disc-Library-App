@@ -179,6 +179,9 @@ struct VideoState {
     /// time of every picture here, so the file plays at the speed the disc
     /// was recorded at.
     durations: Vec<u32>,
+    /// R16 memory reservation tracking `durations`'s actual live capacity;
+    /// declared after `durations` so the heap buffer drops before its lease.
+    durations_lease: crate::memory_budget::BudgetLease,
     /// The composition offset of every sample, in frames, in decode order.
     ///
     /// A negative offset means the picture is shown before the sample that
@@ -347,6 +350,7 @@ impl Mp4Writer {
                 sizes: Vec::new(),
                 keyframes: Vec::new(),
                 durations: Vec::new(),
+                durations_lease: crate::memory_budget::BudgetLease::empty(),
                 composition_offsets: Vec::new(),
             },
             audio: Vec::new(),
@@ -643,30 +647,90 @@ impl Mp4Writer {
     /// The list holds one time for every picture that was written, in the
     /// units of the media clock. A title whose clock changes while it runs
     /// needs this, so the file plays at the speed the disc was recorded at.
+    /// The writer's copy is accounted against the active R16 memory budget
+    /// (uncapped in YOLO mode) and released when the writer drops.
     pub fn set_video_durations(&mut self, durations: &[u32]) -> R<()> {
+        self.set_video_durations_budgeted(durations, false)
+    }
+
+    /// Set per-picture durations with explicit YOLO override for the writer's
+    /// internal duration table allocation, accounting for actual live capacity
+    /// and releasing the reservation when the writer drops or durations are
+    /// replaced.
+    pub fn set_video_durations_budgeted(&mut self, durations: &[u32], yolo: bool) -> R<()> {
         if durations.len() != self.video.sizes.len() {
             return Err("The picture times do not match the pictures".into());
         }
-        self.video.durations = durations.to_vec();
+        // Release any previous table and its reservation before allocating a replacement.
+        self.video.durations = Vec::new();
+        self.video.durations_lease.release();
+
+        let elem_bytes = std::mem::size_of::<u32>() as u64;
+        let requested_bytes = (durations.len() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or("Video duration table byte count overflows memory accounting")?;
+        let mut lease = crate::memory_budget::BudgetLease::reserve(
+            "mp4_writer:video_durations",
+            requested_bytes,
+            yolo,
+        )?;
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(durations.len())
+            .map_err(|error| format!("Could not allocate writer video duration table: {error}"))?;
+        copy.extend_from_slice(durations);
+        let live_bytes = (copy.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or("Video duration table capacity overflows memory accounting")?;
+        lease.resize("mp4_writer:video_durations", live_bytes, yolo)?;
+        self.video.durations = copy;
+        self.video.durations_lease = lease;
+        Ok(())
+    }
+
+    /// Transfer ownership of an already-allocated duration vector and its
+    /// memory reservation directly into the writer without copying, syncing
+    /// the reservation to the vector's actual live capacity.
+    #[allow(dead_code)]
+    pub fn take_video_durations(
+        &mut self,
+        durations: Vec<u32>,
+        mut lease: crate::memory_budget::BudgetLease,
+        yolo: bool,
+    ) -> R<()> {
+        if durations.len() != self.video.sizes.len() {
+            return Err("The picture times do not match the pictures".into());
+        }
+        self.video.durations = Vec::new();
+        self.video.durations_lease.release();
+
+        let elem_bytes = std::mem::size_of::<u32>() as u64;
+        let live_bytes = (durations.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or("Video duration table capacity overflows memory accounting")?;
+        lease.resize("mp4_writer:video_durations", live_bytes, yolo)?;
+        self.video.durations = durations;
+        self.video.durations_lease = lease;
         Ok(())
     }
 
     /// The length of the picture track, in milliseconds.
     fn picture_duration_ms(&self) -> u32 {
         if let Some((numerator, denominator)) = self.picture_rate {
-            let ticks: u64 = if self.video.durations.is_empty() {
-                self.video.sizes.len() as u64 * u64::from(denominator)
+            let ticks: u128 = if self.video.durations.is_empty() {
+                u128::from(self.video.sizes.len() as u64) * u128::from(denominator)
             } else {
-                self.video.durations.iter().map(|&d| u64::from(d)).sum()
+                self.video.durations.iter().map(|&d| u128::from(d)).sum()
             };
-            return (ticks.saturating_mul(1000) / u64::from(numerator)) as u32;
+            return (ticks.saturating_mul(1000) / u128::from(numerator))
+                .min(u128::from(u32::MAX)) as u32;
         }
-        let fps = u64::from(self.fps.max(1));
+        let fps = u128::from(self.fps.max(1));
         if self.video.durations.is_empty() {
-            ((self.video.sizes.len() as u64 * 1000) / fps) as u32
+            ((u128::from(self.video.sizes.len() as u64) * 1000) / fps)
+                .min(u128::from(u32::MAX)) as u32
         } else {
-            let ticks: u64 = self.video.durations.iter().map(|&d| u64::from(d)).sum();
-            ((ticks * 1000) / (fps * 1000)) as u32
+            let ticks: u128 = self.video.durations.iter().map(|&d| u128::from(d)).sum();
+            ((ticks * 1000) / (fps * 1000)).min(u128::from(u32::MAX)) as u32
         }
     }
 

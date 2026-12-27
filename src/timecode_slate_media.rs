@@ -23,7 +23,7 @@ use crate::media_pipeline::{
     prores, MediaTags,
 };
 
-use super::render::{reserve_memory, try_zeroed_vec, MemoryLease, Picture};
+use super::render::{reserve_memory, try_zeroed_vec, AccountedVec, MemoryLease, Picture};
 use super::{FrameRate, R, Settings};
 
 /// What a finished export carries.
@@ -46,6 +46,8 @@ pub struct BurnOutcome {
     pub last_timecode: String,
     /// The sound tracks the export carries.
     pub audio_tracks: usize,
+    /// Whether hardware accelerators were enabled by the active scheduling policy.
+    pub accelerators_enabled: bool,
 }
 
 /// The file extension of a path, in lower case.
@@ -105,7 +107,7 @@ pub fn read_picture(path: &Path, yolo: bool) -> R<Picture> {
         ));
     }
     let file_len = meta.len();
-    let _read_lease = reserve_memory(file_len, yolo)?;
+    let mut read_lease = reserve_memory(file_len, yolo)?;
     let byte_cap = usize::try_from(file_len)
         .map_err(|_| format!("The source picture at {} exceeds host address space", path.display()))?;
     let mut bytes = Vec::new();
@@ -124,10 +126,11 @@ pub fn read_picture(path: &Path, yolo: bool) -> R<Picture> {
             path.display()
         )
     })?;
+    read_lease.resize("timecode_slate:picture_read", bytes.capacity() as u64, yolo)?;
 
     let (frame, _format) = crate::color_scopes::decode_still_picture(path, &bytes, true)?;
     drop(bytes);
-    drop(_read_lease);
+    drop(read_lease);
 
     let width = u32::try_from(frame.width).map_err(|_| "Source picture width exceeds 32 bits")?;
     let height =
@@ -212,7 +215,7 @@ fn picture_to_frame(
         .checked_mul(channels)
         .and_then(|n| n.checked_mul(std::mem::size_of::<u16>() as u64))
         .ok_or("Picture plane byte count overflows")?;
-    let lease = reserve_memory(plane_bytes, yolo)?;
+    let mut lease = reserve_memory(plane_bytes, yolo)?;
     let mut red = try_zeroed_vec(count, 0u16, "red output plane")?;
     let mut green = try_zeroed_vec(count, 0u16, "green output plane")?;
     let mut blue = try_zeroed_vec(count, 0u16, "blue output plane")?;
@@ -230,6 +233,15 @@ fn picture_to_frame(
     } else {
         None
     };
+    let live_samples = (red.capacity() as u64)
+        .checked_add(green.capacity() as u64)
+        .and_then(|n| n.checked_add(blue.capacity() as u64))
+        .and_then(|n| n.checked_add(alpha.as_ref().map_or(0, |a| a.capacity() as u64)))
+        .ok_or("Picture live plane sample count overflows")?;
+    let live_bytes = live_samples
+        .checked_mul(std::mem::size_of::<u16>() as u64)
+        .ok_or("Picture live plane byte count overflows")?;
+    lease.resize("timecode_slate:frame", live_bytes, yolo)?;
     let frame = crate::color_scopes::Frame {
         width: picture.width as usize,
         height: picture.height as usize,
@@ -349,6 +361,53 @@ enum VideoEncoder {
     LosslessPng,
 }
 
+/// Resolves whether hardware accelerators are enabled under the user's active
+/// scheduling configuration (CLI `--accelerator` / `--cpu`, environment
+/// `DISC_SOFTWARE` / `DISC_LIBRARY_DISABLE_ACCELERATORS`, persisted
+/// `adv.accelerator`, `enc.force_software`, and `enc.device`).
+///
+/// Enabled by default (R20) unless the user explicitly disables accelerators.
+pub(super) fn accelerators_enabled_by_policy() -> bool {
+    let extra = crate::overrides::load_extra_settings();
+    if crate::overrides::resolve_force_software(&extra).value {
+        return false;
+    }
+    if std::env::var("DISC_LIBRARY_DISABLE_ACCELERATORS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    {
+        return false;
+    }
+    if let Some((_, value)) = crate::overrides::get_cli_override("accelerator") {
+        return !value.trim().eq_ignore_ascii_case("cpu");
+    }
+    if !crate::overrides::accelerators_enabled() {
+        return false;
+    }
+    if let Ok(settings) = crate::engine_cli::runtime_settings() {
+        if settings.get_bool("enc.force_software").unwrap_or(false) {
+            return false;
+        }
+        if let Ok((val, origin)) = settings.get_with_origin("enc.device") {
+            if origin != disc_library::settings_registry::Origin::BuiltInDefault {
+                return !val
+                    .as_text()
+                    .is_some_and(|dev| dev.trim().eq_ignore_ascii_case("cpu"));
+            }
+        }
+    }
+    if crate::queue_device::saved_device_is_cpu(&crate::queue::home()) {
+        return false;
+    }
+    true
+}
+
+/// Converts media-clock `ticks` at `timescale` into rounded milliseconds.
+fn ticks_to_milliseconds(ticks: u128, timescale: u32) -> u64 {
+    let scale = u128::from(timescale.max(1));
+    ((ticks.saturating_mul(1000) + scale / 2) / scale).min(u128::from(u64::MAX)) as u64
+}
+
 /// A file that is removed when the export is not published.
 struct StagedFile(PathBuf);
 
@@ -409,6 +468,26 @@ pub fn burn_video(
     let frame_count = video.sample_durations.len();
     if frame_count == 0 {
         return Err("The video track of the source carries no pictures".into());
+    }
+    if video.sizes.len() != frame_count {
+        return Err(format!(
+            "The video track sample table is inconsistent ({} sample sizes for {} sample durations)",
+            video.sizes.len(),
+            frame_count
+        ));
+    }
+    let media_timescale = video.timescale;
+    if media_timescale == 0 {
+        return Err("The video track of the source has no media timescale".into());
+    }
+    let default_delta = video
+        .sample_durations
+        .iter()
+        .copied()
+        .find(|&duration| duration > 0)
+        .unwrap_or(video.sample_delta);
+    if default_delta == 0 {
+        return Err("The video track of the source has no frame length".into());
     }
 
     let (mut decoder, source_depth) = match video.codec.as_str() {
@@ -475,8 +554,11 @@ pub fn burn_video(
         }
     }
 
-    let mut topology = media_pipeline::active_topology(false);
+    let mut topology = media_pipeline::active_topology(accelerators_enabled_by_policy());
     topology.default_workers = settings.effective_workers();
+    if settings.yolo {
+        topology.memory.policy = media_pipeline::types::MemoryPolicy::Yolo;
+    }
 
     // Reserve bounded per-frame decode/encode working set (independent of total
     // frame count). In YOLO mode software caps are lifted while fallible
@@ -503,10 +585,28 @@ pub fn burn_video(
     let (base_primaries, base_transfer, base_matrix, base_full_range) =
         resolve_colour(width, height, initial_vui, video.color_description);
 
-    // Keep container playback rate pinned to `source_rate` so audio tracks stay
-    // synchronized even when the caller overrides the SMPTE timecode clock rate.
-    let container_rate = source_rate;
-    let rounded = container_rate.nominal();
+    // Preserve the source's exact media timescale and per-frame durations so
+    // variable-frame-rate sources keep their true timeline and audio stays
+    // synchronized even when the SMPTE timecode clock rate (`rate`) is
+    // overridden independently.
+    let source_total_ticks: u128 = video
+        .sample_durations
+        .iter()
+        .map(|&delta| u128::from(delta))
+        .sum();
+    let rounded = if source_total_ticks > 0 {
+        let avg_fps = ((frame_count as f64) * f64::from(media_timescale)
+            / (source_total_ticks as f64))
+            .round()
+            .max(1.0);
+        if avg_fps >= f64::from(u32::MAX) {
+            u32::MAX
+        } else {
+            (avg_fps as u32).max(1)
+        }
+    } else {
+        source_rate.nominal()
+    };
     let (staged, file) = mp4::open_unique_scratch_file(&settings.output, container)?;
     let guard = StagedFile(staged.clone());
     let mut writer = Mp4Writer::create_with_file(
@@ -518,7 +618,7 @@ pub fn burn_video(
         &MediaTags::default(),
         &[],
     )?;
-    writer.set_picture_rate(container_rate.numerator, container_rate.denominator)?;
+    writer.set_picture_rate(media_timescale, default_delta)?;
 
     let (mut encoder, expected_fourcc, codec_name) = if high_depth {
         writer.set_brand(Mp4Brand::QuickTime);
@@ -553,7 +653,9 @@ pub fn burn_video(
     };
 
     // Declare every passthrough audio track before writing the first video sample.
-    let slate_ms = slate_milliseconds(settings, container_rate);
+    let slate_frame_delta = default_delta;
+    let slate_ticks = u128::from(settings.slate_frames) * u128::from(slate_frame_delta);
+    let slate_ms = ticks_to_milliseconds(slate_ticks, media_timescale);
     let mut out_audio_indices = Vec::new();
     for track in &audio_tracks {
         let name = if track.name.is_empty() {
@@ -612,11 +714,14 @@ pub fn burn_video(
     let total_expected = frame_count
         .checked_add(settings.slate_frames as usize)
         .ok_or("Total output frame count overflows")?;
-    let mut durations: Vec<u32> = Vec::new();
-    durations
-        .try_reserve_exact(total_expected)
-        .map_err(|error| format!("Could not allocate frame duration table: {error}"))?;
+    let mut durations: AccountedVec<u32> = AccountedVec::try_with_exact_capacity(
+        total_expected,
+        "timecode_slate:video_durations",
+        "frame duration table",
+        settings.yolo,
+    )?;
     let mut written = 0u64;
+    let mut elapsed_ticks = 0u64;
 
     // Stream slate frames reusing a single Picture allocation.
     if settings.slate_frames > 0 {
@@ -638,19 +743,23 @@ pub fn burn_video(
                 base_full_range,
                 settings.yolo,
                 &mut durations,
-                container_rate,
-                written,
+                media_timescale,
+                elapsed_ticks,
+                slate_frame_delta,
                 true,
             )?;
+            elapsed_ticks = elapsed_ticks.saturating_add(u64::from(slate_frame_delta));
             written += 1;
         }
     }
 
-    // Build presentation order (24 bytes/frame, never decoded pixels).
-    let mut order: Vec<(i128, usize)> = Vec::new();
-    order
-        .try_reserve_exact(frame_count)
-        .map_err(|error| format!("Could not allocate presentation order table: {error}"))?;
+    // Build presentation order with R16-accounted live capacity (no decoded pixels).
+    let mut order: AccountedVec<(i128, usize)> = AccountedVec::try_with_exact_capacity(
+        frame_count,
+        "timecode_slate:presentation_order",
+        "presentation order table",
+        settings.yolo,
+    )?;
     let mut tick = 0i128;
     for (index, &delta) in video.sample_durations.iter().enumerate() {
         let offset = video
@@ -658,10 +767,13 @@ pub fn burn_video(
             .get(index)
             .copied()
             .unwrap_or_default() as i128;
-        order.push((tick + offset, index));
+        order.push((tick + offset, index))?;
         tick += i128::from(delta);
     }
+    let total_source_ticks = tick;
     order.sort_unstable();
+    let first_pts = order.as_slice().first().map_or(0, |entry| entry.0);
+    let end_pts = first_pts + total_source_ticks;
 
     let mut input = std::fs::File::open(source).map_err(|error| {
         format!(
@@ -678,13 +790,31 @@ pub fn burn_video(
     let mut ready_hevc: VecDeque<crate::legacy_footage::hevc::SignalPicture> = VecDeque::new();
     let mut next = 0usize;
 
-    for (display_index, (_, target)) in order.into_iter().enumerate() {
+    for display_index in 0..order.len() {
+        let (pts, target) = order.as_slice()[display_index];
+        let next_pts = order
+            .as_slice()
+            .get(display_index + 1)
+            .map_or(end_pts, |entry| entry.0);
+        let raw_delta = next_pts - pts;
+        let frame_duration = if raw_delta > 0 {
+            u32::try_from(raw_delta).unwrap_or(u32::MAX)
+        } else {
+            video
+                .sample_durations
+                .get(target)
+                .copied()
+                .filter(|&d| d > 0)
+                .unwrap_or(default_delta)
+        };
         let mut picture = match &mut decoder {
             Source::Avc(avc) => {
                 while next <= target {
                     mp4::read_sample_into(&mut input, video, next, &mut sample_buf)?;
                     let decoded = avc.decode_avcc_sample(&sample_buf)?;
-                    let yuv_bytes = (decoded.y.len() + decoded.u.len() + decoded.v.len()) as u64;
+                    let yuv_bytes = (decoded.y.capacity()
+                        + decoded.u.capacity()
+                        + decoded.v.capacity()) as u64;
                     let lease = reserve_memory(yuv_bytes, settings.yolo)?;
                     pending_avc.insert(next, (decoded, lease));
                     next += 1;
@@ -831,14 +961,23 @@ pub fn burn_video(
             base_full_range,
             settings.yolo,
             &mut durations,
-            container_rate,
-            written,
+            media_timescale,
+            elapsed_ticks,
+            frame_duration,
             display_index == 0,
         )?;
+        elapsed_ticks = elapsed_ticks.saturating_add(u64::from(frame_duration));
         written += 1;
     }
 
-    writer.set_video_durations(&durations)?;
+    // Release presentation-order table and its memory reservation immediately
+    // after the video loop completes.
+    drop(order);
+
+    // Transfer ownership of the duration vector and its live-capacity memory
+    // reservation directly into the writer (zero copy; released when writer drops).
+    let (durations_vec, durations_lease) = durations.into_parts();
+    writer.take_video_durations(durations_vec, durations_lease, settings.yolo)?;
 
     // Stream compressed audio packets directly from source into output one
     // sample at a time (O(1) memory, zero generational re-encode loss).
@@ -878,14 +1017,20 @@ pub fn burn_video(
         || out_video.height != height
         || out_video.sizes.len() as u64 != written
         || out_video.sizes.contains(&0)
+        || out_video.timescale != media_timescale
+        || out_video.duration_ticks != elapsed_ticks
     {
         return Err(format!(
-            "Finalized export video track failed integrity verification (codec={}, {}x{}, {} of {} frames)",
+            "Finalized export video track failed integrity verification (codec={}, {}x{}, {} of {} frames, timescale={} expected {}, duration={} expected {})",
             out_video.codec,
             out_video.width,
             out_video.height,
             out_video.sizes.len(),
-            written
+            written,
+            out_video.timescale,
+            media_timescale,
+            out_video.duration_ticks,
+            elapsed_ticks
         ));
     }
     let out_audio: Vec<&Mp4Track> = out_tracks.iter().filter(|t| t.is_audio()).collect();
@@ -937,6 +1082,7 @@ pub fn burn_video(
         first_timecode: first.format_for(rate, settings.drop_frame),
         last_timecode: last.format_for(rate, settings.drop_frame),
         audio_tracks: audio_tracks.len(),
+        accelerators_enabled: topology.accelerators_enabled,
     })
 }
 
@@ -1157,15 +1303,8 @@ fn rgb16_to_yuv420p_8bit(
     Ok((y, cb, cr))
 }
 
-/// The length of the slate in milliseconds.
-fn slate_milliseconds(settings: &Settings, rate: &FrameRate) -> u64 {
-    let frames = u128::from(settings.slate_frames);
-    let numerator = u128::from(rate.numerator).max(1);
-    let denominator = u128::from(rate.denominator);
-    ((frames * denominator * 1000) / numerator).min(u128::from(u64::MAX)) as u64
-}
-
-/// Encodes one picture and writes it into the export.
+/// Encodes one picture and writes it into the export, recording its exact
+/// duration on the source media clock.
 #[allow(clippy::too_many_arguments)]
 fn write_video_frame(
     writer: &mut Mp4Writer,
@@ -1175,9 +1314,10 @@ fn write_video_frame(
     matrix: u16,
     full_range: bool,
     yolo: bool,
-    durations: &mut Vec<u32>,
-    rate: &FrameRate,
-    index: u64,
+    durations: &mut AccountedVec<u32>,
+    media_timescale: u32,
+    elapsed_ticks: u64,
+    frame_duration: u32,
     keyframe: bool,
 ) -> R<()> {
     match encoder {
@@ -1190,9 +1330,8 @@ fn write_video_frame(
                 full_range,
                 topology.default_workers,
             )?;
-            let numerator = u128::from(rate.numerator.max(1));
-            let denominator = u128::from(rate.denominator.max(1));
-            let pts_us = ((u128::from(index) * 1_000_000 * denominator) / numerator)
+            let scale = u128::from(media_timescale.max(1));
+            let pts_us = ((u128::from(elapsed_ticks) * 1_000_000) / scale)
                 .min(u128::from(u64::MAX)) as u64;
             let (sample, _) = enc.encode_yuv420p(topology, &y, &u, &v, pts_us, keyframe);
             writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
@@ -1203,6 +1342,6 @@ fn write_video_frame(
             writer.write_video_sample(&png, true)?;
         }
     }
-    durations.push(rate.denominator);
+    durations.push(frame_duration)?;
     Ok(())
 }

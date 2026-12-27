@@ -1535,8 +1535,8 @@ fn real_90khz_2997_mp4_with_aac_audio_preserves_drop_frame_sync_and_clock_overri
     );
 
     // 2. Overriding the SMPTE clock rate (frame_rate_source=false, 24/1) must
-    // count timecode at 24fps while keeping container playback rate at 30000/1001
-    // so the audio track stays synchronized.
+    // count timecode at 24fps while preserving the exact 90kHz source media
+    // clock (90000/3003 = 30000/1001) so the audio track stays synchronized.
     let burned_override = dir.join("burned_clock_override.mp4");
     let override_receipt = operation(
         dir.path(),
@@ -1557,7 +1557,296 @@ fn real_90khz_2997_mp4_with_aac_audio_preserves_drop_frame_sync_and_clock_overri
     assert_eq!(override_receipt["last_timecode"], "00:00:01:03");
     let override_tracks = mp4::read_tracks(&burned_override).unwrap();
     let ov_video = override_tracks.iter().find(|t| t.is_video()).unwrap();
-    assert_eq!((ov_video.timescale, ov_video.sample_delta), (30_000, 1_001));
+    assert_eq!((ov_video.timescale, ov_video.sample_delta), (90_000, 3_003));
+    assert_eq!(ov_video.duration_ticks, total_video_frames * 3_003);
+}
+
+#[test]
+fn real_vfr_mp4_preserves_media_clock_frame_durations_audio_sync_and_distinct_timecode_clock() {
+    use disc_library::media_pipeline::{
+        aac::AacEncoder,
+        compute::ComputeTopology,
+        h264::{H264EncoderConfig, RateControlMode, RealH264Encoder},
+        mp4::{self, AudioTrackSpec, Mp4Writer},
+        types::{MediaTags, MemoryPolicy},
+    };
+
+    let dir = scratch("timecode-slate-vfr");
+    let src_vfr = dir.join("source_vfr_600ms.mp4");
+    let w = 160u32;
+    let h = 96u32;
+    // 4 frames with variable durations [100, 200, 100, 200] ms on a 1000 Hz
+    // media clock = 600 ms total (a bug discarding VFR durations collapses this
+    // to 4 * 100 ms = 400 ms).
+    let vfr_durations: Vec<u32> = vec![100, 200, 100, 200];
+    let total_vfr_ms: u64 = vfr_durations.iter().map(|&d| u64::from(d)).sum();
+    assert_eq!(total_vfr_ms, 600);
+
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut cfg = H264EncoderConfig::new(w as usize, h as usize, 10, 1200);
+    cfg.rate_control = RateControlMode::Crf { crf: 18 };
+    cfg.full_range = false;
+    let mut h264_enc = RealH264Encoder::with_config(cfg);
+    let aac_enc = AacEncoder::new(48_000, 2, 128);
+
+    let mut writer = Mp4Writer::create(&src_vfr, w, h, 10, &MediaTags::default(), &[]).unwrap();
+    writer.set_picture_rate(1000, 100).unwrap();
+    writer.set_video_config(h264_enc.avcc_record());
+    let a_idx = writer.add_audio(AudioTrackSpec::aac(
+        "VFR Audio",
+        *b"eng",
+        48_000,
+        2,
+        aac_enc.audio_specific_config(),
+    ));
+
+    let mut pts_ms = 0u64;
+    for (i, &dur_ms) in vfr_durations.iter().enumerate() {
+        let luma = 50u8.saturating_add((i as u8) * 35);
+        let y = vec![luma; (w * h) as usize];
+        let u = vec![128u8; ((w * h) / 4) as usize];
+        let v = vec![128u8; ((w * h) / 4) as usize];
+        let (sample, _) = h264_enc.encode_yuv420p(&topology, &y, &u, &v, pts_ms * 1000, i == 0);
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .unwrap();
+        pts_ms += u64::from(dur_ms);
+    }
+    writer.set_video_durations(&vfr_durations).unwrap();
+
+    // 600 ms of real stereo 440 Hz PCM encoded as AAC-LC to match the 600 ms VFR video.
+    let pcm_samples = 48_000 * 600 / 1000;
+    let mut pcm = Vec::with_capacity(pcm_samples * 2);
+    for n in 0..pcm_samples {
+        let s = ((n as f64 * 440.0 * std::f64::consts::TAU / 48_000.0).sin() * 12_000.0) as i16;
+        pcm.push(s);
+        pcm.push(s);
+    }
+    let aac_frames = aac_enc.encode_pcm(&pcm, 0);
+    assert!(!aac_frames.is_empty());
+    for frame in &aac_frames {
+        writer
+            .write_audio_sample_with_duration(a_idx, &frame.data, 1024)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+
+    // Sanity-check source VFR track before burning.
+    let src_tracks = mp4::read_tracks(&src_vfr).unwrap();
+    let src_video = src_tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(src_video.timescale, 1000);
+    assert_eq!(src_video.sample_durations, vfr_durations);
+    assert_eq!(src_video.duration_ticks, 600);
+
+    // 1. Direct VFR burn without slate: 600 ms source MUST stay 600 ms with exact
+    //    [100, 200, 100, 200] durations, timescale 1000, and audio in sync.
+    let burned_vfr = dir.join("burned_vfr_600ms.mp4");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_vfr.to_string_lossy(),
+            "output": burned_vfr.to_string_lossy(),
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(receipt["frames"], 4);
+    assert_eq!(receipt["audio_tracks"], 1);
+    let out_tracks = mp4::read_tracks(&burned_vfr).unwrap();
+    let out_video = out_tracks.iter().find(|t| t.is_video()).unwrap();
+    let out_audio = out_tracks.iter().find(|t| t.is_audio()).unwrap();
+    assert_eq!(out_video.timescale, 1000, "source media timescale must be preserved");
+    assert_eq!(
+        out_video.sample_durations, vfr_durations,
+        "every VFR frame duration must be preserved verbatim"
+    );
+    assert_eq!(
+        out_video.duration_ticks, 600,
+        "600 ms VFR source must remain 600 ms (never collapsed to 400 ms)"
+    );
+    assert_eq!(out_audio.codec, "mp4a");
+    assert_eq!(out_audio.sizes.len(), aac_frames.len());
+    assert_eq!(out_audio.start_delay_ms, 0);
+
+    // 2. VFR burn WITH 2-frame slate AND distinct SMPTE timecode clock override (24/1):
+    //    timecode counts at 24fps while container keeps 1000 Hz media clock,
+    //    [100, 100, 100, 200, 100, 200] durations (800 ms), and audio delayed by exact 200 ms.
+    let burned_vfr_slate = dir.join("burned_vfr_slate_24tc.mp4");
+    let slate_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_vfr.to_string_lossy(),
+            "output": burned_vfr_slate.to_string_lossy(),
+            "slate_frames": 2,
+            "slate_title": "VFR SLATE",
+            "frame_rate_source": false,
+            "frame_rate_num": 24,
+            "frame_rate_den": 1,
+            "start_frame": 22,
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(slate_receipt["frame_rate"], "24/1");
+    assert_eq!(slate_receipt["first_timecode"], "00:00:00:22");
+    assert_eq!(slate_receipt["last_timecode"], "00:00:01:03");
+    assert_eq!(slate_receipt["frames"], 6);
+
+    let slate_tracks = mp4::read_tracks(&burned_vfr_slate).unwrap();
+    let sl_video = slate_tracks.iter().find(|t| t.is_video()).unwrap();
+    let sl_audio = slate_tracks.iter().find(|t| t.is_audio()).unwrap();
+    assert_eq!(sl_video.timescale, 1000);
+    assert_eq!(sl_video.sample_durations, vec![100, 100, 100, 200, 100, 200]);
+    assert_eq!(sl_video.duration_ticks, 800);
+    assert_eq!(
+        sl_audio.start_delay_ms, 200,
+        "audio lead must match exact 200 ms slate duration on source media clock"
+    );
+    assert_eq!(sl_audio.sizes.len(), aac_frames.len());
+}
+
+#[test]
+fn video_burn_honors_user_configured_accelerator_scheduling_and_yolo_memory_mode() {
+    use disc_library::media_pipeline::{
+        compute::ComputeTopology,
+        h264::{H264EncoderConfig, RateControlMode, RealH264Encoder},
+        mp4::Mp4Writer,
+        types::{MediaTags, MemoryPolicy},
+    };
+
+    let dir = scratch("timecode-slate-accel-yolo");
+    let src_mp4 = dir.join("small.mp4");
+    let w = 64u32;
+    let h = 64u32;
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut cfg = H264EncoderConfig::new(w as usize, h as usize, 25, 800);
+    cfg.rate_control = RateControlMode::Crf { crf: 18 };
+    let mut enc = RealH264Encoder::with_config(cfg);
+    let mut writer = Mp4Writer::create(&src_mp4, w, h, 25, &MediaTags::default(), &[]).unwrap();
+    writer.set_picture_rate(25, 1).unwrap();
+    writer.set_video_config(enc.avcc_record());
+    let y = vec![80u8; (w * h) as usize];
+    let u = vec![128u8; ((w * h) / 4) as usize];
+    let v = vec![128u8; ((w * h) / 4) as usize];
+    for i in 0..3u64 {
+        let (sample, _) = enc.encode_yuv420p(&topology, &y, &u, &v, i * 40_000, i == 0);
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+
+    // 1. Default scheduling enables accelerators per R20 (not hardcoded false).
+    let out_default = dir.join("accel_default.mp4");
+    let default_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": out_default.to_string_lossy(),
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(
+        default_receipt["accelerators_enabled"], true,
+        "video burn must use configured accelerator scheduling (enabled by default)"
+    );
+
+    // 2. CLI `--accelerator cpu` explicitly disables accelerators.
+    let out_cpu_cli = dir.join("accel_cpu_cli.mp4");
+    let cpu_req = json!({
+        "action": "burn",
+        "burn_in": true,
+        "source": src_mp4.to_string_lossy(),
+        "output": out_cpu_cli.to_string_lossy(),
+        "safe_areas": false,
+    })
+    .to_string();
+    let cpu_receipt = cli(
+        dir.path(),
+        &["--accelerator", "cpu", "--timecode-slate", &cpu_req],
+    );
+    assert_eq!(
+        cpu_receipt["accelerators_enabled"], false,
+        "`--accelerator cpu` must disable accelerators in timecode_slate video burn"
+    );
+
+    // 3. Persisted `enc.device=cpu` disables accelerators without CLI flag.
+    cli(dir.path(), &["--settings-set", "enc.device=cpu"]);
+    let out_cpu_cfg = dir.join("accel_cpu_cfg.mp4");
+    let cfg_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": out_cpu_cfg.to_string_lossy(),
+            "safe_areas": false,
+        }),
+    );
+    assert_eq!(
+        cfg_receipt["accelerators_enabled"], false,
+        "persisted `enc.device=cpu` must disable accelerators in timecode_slate video burn"
+    );
+
+    // 4. Tight memory ceiling refuses Standard burn cleanly while YOLO remains uncapped.
+    let mem_dir = scratch("timecode-slate-tight-budget");
+    cli(
+        mem_dir.path(),
+        &["--settings-set", "memory_budget.ceiling_bytes=1024"],
+    );
+    let out_refused = mem_dir.join("tight_std.mp4");
+    let err = refused(
+        mem_dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": out_refused.to_string_lossy(),
+            "safe_areas": false,
+        }),
+    );
+    assert!(
+        err.contains("memory") || err.contains("budget"),
+        "tight Standard budget must refuse cleanly: {err}"
+    );
+    assert!(!out_refused.exists());
+
+    // Per-request `"yolo": true` bypasses software cap and succeeds.
+    let out_yolo_req = mem_dir.join("tight_yolo_req.mp4");
+    let yolo_req_receipt = operation(
+        mem_dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": out_yolo_req.to_string_lossy(),
+            "safe_areas": false,
+            "yolo": true,
+        }),
+    );
+    assert_eq!(yolo_req_receipt["frames"], 3);
+    assert!(out_yolo_req.is_file());
+
+    // Global `--yolo` CLI flag also keeps burn uncapped.
+    let out_yolo_cli = mem_dir.join("tight_yolo_cli.mp4");
+    let yolo_cli_req = json!({
+        "action": "burn",
+        "burn_in": true,
+        "source": src_mp4.to_string_lossy(),
+        "output": out_yolo_cli.to_string_lossy(),
+        "safe_areas": false,
+    })
+    .to_string();
+    let yolo_cli_receipt = cli(
+        mem_dir.path(),
+        &["--yolo", "--timecode-slate", &yolo_cli_req],
+    );
+    assert_eq!(yolo_cli_receipt["frames"], 3);
+    assert!(out_yolo_cli.is_file());
 }
 
 #[test]
