@@ -1803,3 +1803,522 @@ fn uncapped_silence_black_and_repeat_thresholds_work_end_to_end_on_real_media() 
         "repeat_ms=35000 must detect the 40s repeated spots with 'repeat' cue: {rep_scan}"
     );
 }
+
+fn mp4_box(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + body.len());
+    out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(body);
+    out
+}
+
+fn mp4_full_box(tag: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+    let mut full = Vec::with_capacity(4 + body.len());
+    full.push(version);
+    full.extend_from_slice(&flags.to_be_bytes()[1..]);
+    full.extend_from_slice(body);
+    mp4_box(tag, &full)
+}
+
+fn avcc_nal(nal: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + nal.len());
+    out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+    out.extend_from_slice(nal);
+    out
+}
+
+fn rbsp_to_ebsp_nal(header: u8, rbsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + rbsp.len() + 4);
+    out.push(header);
+    let mut zeros = 0usize;
+    for &b in rbsp {
+        if zeros >= 2 && b <= 3 {
+            out.push(3);
+            zeros = 0;
+        }
+        out.push(b);
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+    }
+    out
+}
+
+fn sei_nal_from_messages(messages: &[(u32, &[u8])]) -> Vec<u8> {
+    let mut rbsp = Vec::new();
+    for &(mut ptype, payload) in messages {
+        while ptype >= 255 {
+            rbsp.push(0xFF);
+            ptype -= 255;
+        }
+        rbsp.push(ptype as u8);
+        let mut psize = payload.len();
+        while psize >= 255 {
+            rbsp.push(0xFF);
+            psize -= 255;
+        }
+        rbsp.push(psize as u8);
+        rbsp.extend_from_slice(payload);
+    }
+    rbsp.push(0x80);
+    rbsp_to_ebsp_nal(0x06, &rbsp)
+}
+
+/// Build a minimal finalized H.264 MP4 whose video samples are written verbatim
+/// (allowing tests to construct realistic external inputs carrying encoder SEI
+/// or forbidden NAL units that `Mp4Writer` itself refuses to emit).
+fn write_raw_h264_mp4(
+    path: &std::path::Path,
+    width: u16,
+    height: u16,
+    fps: u32,
+    avcc_record: &[u8],
+    samples: &[Vec<u8>],
+    hdlr_name: &str,
+    compressor_name: Option<&str>,
+) {
+    let ftyp = mp4_box(b"ftyp", b"isom\x00\x00\x02\x00isomiso2avc1mp41");
+    let timescale = fps * 1000;
+    let sample_delta = 1000u32;
+    let total_ticks = samples.len() as u32 * sample_delta;
+    let duration_ms = (samples.len() as u32) * 1000 / fps;
+
+    let mut mdat_body = Vec::new();
+    for s in samples {
+        mdat_body.extend_from_slice(s);
+    }
+    let mdat = mp4_box(b"mdat", &mdat_body);
+    let mdat_payload_offset = (ftyp.len() + 8) as u32;
+
+    // mvhd (version 0, deliberately non-zero creation/mod timestamps to verify sanitization)
+    let mut mvhd_body = Vec::new();
+    mvhd_body.extend_from_slice(&123456u32.to_be_bytes()); // creation_time
+    mvhd_body.extend_from_slice(&654321u32.to_be_bytes()); // modification_time
+    mvhd_body.extend_from_slice(&1000u32.to_be_bytes()); // timescale
+    mvhd_body.extend_from_slice(&duration_ms.to_be_bytes());
+    mvhd_body.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate
+    mvhd_body.extend_from_slice(&0x0100u16.to_be_bytes()); // volume
+    mvhd_body.extend_from_slice(&[0u8; 10]); // reserved
+    for v in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+        mvhd_body.extend_from_slice(&v.to_be_bytes());
+    }
+    mvhd_body.extend_from_slice(&[0u8; 24]); // pre_defined
+    mvhd_body.extend_from_slice(&2u32.to_be_bytes()); // next_track_ID
+    let mvhd = mp4_full_box(b"mvhd", 0, 0, &mvhd_body);
+
+    // tkhd (version 0, flags=3)
+    let mut tkhd_body = Vec::new();
+    tkhd_body.extend_from_slice(&111u32.to_be_bytes()); // creation_time
+    tkhd_body.extend_from_slice(&222u32.to_be_bytes()); // modification_time
+    tkhd_body.extend_from_slice(&1u32.to_be_bytes()); // track_ID
+    tkhd_body.extend_from_slice(&0u32.to_be_bytes()); // reserved
+    tkhd_body.extend_from_slice(&duration_ms.to_be_bytes());
+    tkhd_body.extend_from_slice(&[0u8; 8]); // reserved
+    tkhd_body.extend_from_slice(&0i16.to_be_bytes()); // layer
+    tkhd_body.extend_from_slice(&0i16.to_be_bytes()); // alternate_group
+    tkhd_body.extend_from_slice(&0i16.to_be_bytes()); // volume
+    tkhd_body.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    for v in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+        tkhd_body.extend_from_slice(&v.to_be_bytes());
+    }
+    tkhd_body.extend_from_slice(&(u32::from(width) << 16).to_be_bytes());
+    tkhd_body.extend_from_slice(&(u32::from(height) << 16).to_be_bytes());
+    let tkhd = mp4_full_box(b"tkhd", 0, 3, &tkhd_body);
+
+    // mdhd
+    let mut mdhd_body = Vec::new();
+    mdhd_body.extend_from_slice(&333u32.to_be_bytes());
+    mdhd_body.extend_from_slice(&444u32.to_be_bytes());
+    mdhd_body.extend_from_slice(&timescale.to_be_bytes());
+    mdhd_body.extend_from_slice(&total_ticks.to_be_bytes());
+    mdhd_body.extend_from_slice(&0x55C4u16.to_be_bytes()); // und
+    mdhd_body.extend_from_slice(&0u16.to_be_bytes());
+    let mdhd = mp4_full_box(b"mdhd", 0, 0, &mdhd_body);
+
+    // hdlr
+    let mut hdlr_body = Vec::new();
+    hdlr_body.extend_from_slice(&0u32.to_be_bytes());
+    hdlr_body.extend_from_slice(b"vide");
+    hdlr_body.extend_from_slice(&[0u8; 12]);
+    hdlr_body.extend_from_slice(hdlr_name.as_bytes());
+    hdlr_body.push(0);
+    let hdlr = mp4_full_box(b"hdlr", 0, 0, &hdlr_body);
+
+    // stsd -> avc1 -> avcC
+    let mut vis = Vec::new();
+    vis.extend_from_slice(&[0u8; 6]);
+    vis.extend_from_slice(&1u16.to_be_bytes());
+    vis.extend_from_slice(&[0u8; 16]);
+    vis.extend_from_slice(&width.to_be_bytes());
+    vis.extend_from_slice(&height.to_be_bytes());
+    vis.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+    vis.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+    vis.extend_from_slice(&0u32.to_be_bytes());
+    vis.extend_from_slice(&1u16.to_be_bytes());
+    let mut comp = [0u8; 32];
+    if let Some(cname) = compressor_name {
+        let bytes = cname.as_bytes();
+        let len = bytes.len().min(31);
+        comp[0] = len as u8;
+        comp[1..1 + len].copy_from_slice(&bytes[..len]);
+    }
+    vis.extend_from_slice(&comp);
+    vis.extend_from_slice(&0x0018u16.to_be_bytes());
+    vis.extend_from_slice(&(-1i16).to_be_bytes());
+    vis.extend_from_slice(&mp4_box(b"avcC", avcc_record));
+    let avc1 = mp4_box(b"avc1", &vis);
+    let mut stsd_body = Vec::new();
+    stsd_body.extend_from_slice(&1u32.to_be_bytes());
+    stsd_body.extend_from_slice(&avc1);
+    let stsd = mp4_full_box(b"stsd", 0, 0, &stsd_body);
+
+    // stts
+    let mut stts_body = Vec::new();
+    stts_body.extend_from_slice(&1u32.to_be_bytes());
+    stts_body.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+    stts_body.extend_from_slice(&sample_delta.to_be_bytes());
+    let stts = mp4_full_box(b"stts", 0, 0, &stts_body);
+
+    // stss (every frame is IDR in this fixture)
+    let mut stss_body = Vec::new();
+    stss_body.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+    for i in 0..samples.len() {
+        stss_body.extend_from_slice(&(i as u32 + 1).to_be_bytes());
+    }
+    let stss = mp4_full_box(b"stss", 0, 0, &stss_body);
+
+    // stsc
+    let mut stsc_body = Vec::new();
+    stsc_body.extend_from_slice(&1u32.to_be_bytes());
+    stsc_body.extend_from_slice(&1u32.to_be_bytes());
+    stsc_body.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+    stsc_body.extend_from_slice(&1u32.to_be_bytes());
+    let stsc = mp4_full_box(b"stsc", 0, 0, &stsc_body);
+
+    // stsz
+    let mut stsz_body = Vec::new();
+    stsz_body.extend_from_slice(&0u32.to_be_bytes());
+    stsz_body.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+    for s in samples {
+        stsz_body.extend_from_slice(&(s.len() as u32).to_be_bytes());
+    }
+    let stsz = mp4_full_box(b"stsz", 0, 0, &stsz_body);
+
+    // stco
+    let mut stco_body = Vec::new();
+    stco_body.extend_from_slice(&1u32.to_be_bytes());
+    stco_body.extend_from_slice(&mdat_payload_offset.to_be_bytes());
+    let stco = mp4_full_box(b"stco", 0, 0, &stco_body);
+
+    let mut stbl_body = Vec::new();
+    stbl_body.extend_from_slice(&stsd);
+    stbl_body.extend_from_slice(&stts);
+    stbl_body.extend_from_slice(&stss);
+    stbl_body.extend_from_slice(&stsc);
+    stbl_body.extend_from_slice(&stsz);
+    stbl_body.extend_from_slice(&stco);
+    let stbl = mp4_box(b"stbl", &stbl_body);
+
+    let vmhd = mp4_full_box(b"vmhd", 0, 1, &[0u8; 8]);
+    let url = mp4_full_box(b"url ", 0, 1, &[]);
+    let mut dref_body = Vec::new();
+    dref_body.extend_from_slice(&1u32.to_be_bytes());
+    dref_body.extend_from_slice(&url);
+    let dref = mp4_full_box(b"dref", 0, 0, &dref_body);
+    let dinf = mp4_box(b"dinf", &dref);
+
+    let mut minf_body = Vec::new();
+    minf_body.extend_from_slice(&vmhd);
+    minf_body.extend_from_slice(&dinf);
+    minf_body.extend_from_slice(&stbl);
+    let minf = mp4_box(b"minf", &minf_body);
+
+    let mut mdia_body = Vec::new();
+    mdia_body.extend_from_slice(&mdhd);
+    mdia_body.extend_from_slice(&hdlr);
+    mdia_body.extend_from_slice(&minf);
+    let mdia = mp4_box(b"mdia", &mdia_body);
+
+    let mut trak_body = Vec::new();
+    trak_body.extend_from_slice(&tkhd);
+    trak_body.extend_from_slice(&mdia);
+    let trak = mp4_box(b"trak", &trak_body);
+
+    let mut moov_body = Vec::new();
+    moov_body.extend_from_slice(&mvhd);
+    moov_body.extend_from_slice(&trak);
+    let moov = mp4_box(b"moov", &moov_body);
+
+    let mut file = Vec::with_capacity(ftyp.len() + mdat.len() + moov.len());
+    file.extend_from_slice(&ftyp);
+    file.extend_from_slice(&mdat);
+    file.extend_from_slice(&moov);
+    fs::write(path, file).unwrap();
+}
+
+#[test]
+fn mp4_sample_copy_strips_non_playback_h264_sei_rebuilds_sizes_and_keeps_user_chapters() {
+    let job = Job::new("mp4-sei-strip");
+    let source = job.0.join("source.mp4");
+    let (w, h) = (64, 48);
+    let cpu = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut enc = RealH264Encoder::new(w, h, 2, 300);
+    let uv = vec![128u8; w * h / 4];
+
+    // 1. Exact reproduction: one-frame H.264 MP4 carrying a user_data_unregistered
+    //    SEI NAL with the encoder string "FFmpeg", plus playback pic_timing SEI.
+    let mut y0 = vec![120u8; w * h];
+    for row in 0..16 {
+        for col in 0..16 {
+            y0[row * w + col] = 210;
+        }
+    }
+    let (frame0, _) = enc.encode_yuv420p(&cpu, &y0, &uv, &uv, 0, true);
+    let unreg_payload = b"0123456789abcdefFFmpeg Lavc x264 signature\x00\x00\x01tail";
+    let unreg_sei = sei_nal_from_messages(&[(5, unreg_payload)]);
+    let playback_sei = sei_nal_from_messages(&[(1, &[0x11, 0x22])]);
+    let mut dirty_sample0 = Vec::new();
+    dirty_sample0.extend_from_slice(&avcc_nal(&unreg_sei));
+    dirty_sample0.extend_from_slice(&avcc_nal(&playback_sei));
+    dirty_sample0.extend_from_slice(&frame0.avcc_sample);
+
+    write_raw_h264_mp4(
+        &source,
+        w as u16,
+        h as u16,
+        2,
+        &enc.avcc_record(),
+        &[dirty_sample0.clone()],
+        "FFmpeg VideoHandler",
+        Some("x264 encoder"),
+    );
+    let src_bytes = fs::read(&source).unwrap();
+    assert!(
+        src_bytes.windows(6).any(|win| win == b"FFmpeg"),
+        "source fixture must contain FFmpeg SEI"
+    );
+
+    let auto = job.operation("auto", json!({"source": source}));
+    let clean_path = job.0.join("source.clean.mp4");
+    assert_eq!(auto["output"], json!(clean_path));
+    let clean_bytes = fs::read(&clean_path).unwrap();
+    assert!(
+        !clean_bytes.windows(6).any(|win| win == b"FFmpeg"),
+        "clean copy must not retain FFmpeg encoder signature"
+    );
+    assert!(
+        !clean_bytes.windows(4).any(|win| win == b"Lavc"),
+        "clean copy must not retain Lavc encoder signature"
+    );
+    assert!(
+        !clean_bytes.windows(4).any(|win| win == b"x264"),
+        "clean copy must not retain x264 encoder signature"
+    );
+    disc_library::media_pipeline::metadata::verify_clean_metadata(&clean_bytes)
+        .expect("clean copy container metadata must be clean");
+
+    // Verify rebuilt sample table sizes and playable H.264 bitstream.
+    let tracks = mp4::read_tracks(&clean_path).unwrap();
+    assert_eq!(tracks.len(), 1);
+    assert_eq!(tracks[0].sizes.len(), 1);
+    assert!(
+        (tracks[0].sizes[0] as usize) < dirty_sample0.len(),
+        "rebuilt stsz sample size must reflect stripped SEI bytes"
+    );
+    let mut reader = File::open(&clean_path).unwrap();
+    let out_sample = mp4::read_sample(&mut reader, &tracks[0], 0).unwrap();
+    disc_library::media_pipeline::h264::verify_avcc_sample_clean(&out_sample)
+        .expect("output video sample must pass H.264 cleanliness validation");
+    assert!(
+        out_sample.windows(2).any(|win| win == &[0x11, 0x22]),
+        "playback pic_timing SEI should be preserved"
+    );
+    let mut dec = BaselineH264Decoder::from_avcc(&tracks[0].avcc_record).unwrap();
+    let decoded = dec.decode_avcc_sample(&out_sample).unwrap();
+    assert_eq!((decoded.width, decoded.height), (w, h));
+
+    // 2. Multi-frame MP4 with mixed-message SEI (playback + unregistered in the
+    //    same SEI NAL), an explicit cut, and user-supplied chapter markers
+    //    (which must be preserved verbatim even if the user names them freely).
+    let multi_source = job.0.join("multi.mp4");
+    let mut enc2 = RealH264Encoder::new(w, h, 2, 300);
+    let mut multi_samples = Vec::new();
+    for i in 0..8u64 {
+        let luma = if (2..4).contains(&i) { 16 } else { 100 + (i as u8) * 10 };
+        let y = vec![luma; w * h];
+        let (f, _) = enc2.encode_yuv420p(&cpu, &y, &uv, &uv, i * 500_000, true);
+        let mixed_sei = sei_nal_from_messages(&[
+            (1, &[0x33, i as u8]),
+            (5, b"fedcba9876543210FFmpeg-multi-frame-signature"),
+        ]);
+        let mut s = avcc_nal(&mixed_sei);
+        s.extend_from_slice(&f.avcc_sample);
+        multi_samples.push(s);
+    }
+    write_raw_h264_mp4(
+        &multi_source,
+        w as u16,
+        h as u16,
+        2,
+        &enc2.avcc_record(),
+        &multi_samples,
+        "VideoHandler",
+        None,
+    );
+    let multi_out = job.0.join("multi.clean.mp4");
+    let exported = job.operation(
+        "export",
+        json!({
+            "source": multi_source,
+            "output": multi_out,
+            "cuts": [{"start_ms": 1000, "end_ms": 2000}],
+            "markers": [
+                {"at_ms": 0, "label": "Opening Act"},
+                {"at_ms": 2500, "label": "After Break"}
+            ]
+        }),
+    );
+    assert_eq!(exported["output"], json!(multi_out));
+    let multi_bytes = fs::read(&multi_out).unwrap();
+    assert!(
+        !multi_bytes.windows(6).any(|win| win == b"FFmpeg"),
+        "multi-frame clean export must strip mixed-NAL FFmpeg SEI"
+    );
+    disc_library::media_pipeline::metadata::verify_clean_metadata(&multi_bytes)
+        .expect("multi-frame export metadata must be clean");
+    let saved_chapters = disc_library::live_chapter_markers::read_chapters(&multi_out).unwrap();
+    assert!(
+        saved_chapters.iter().any(|c| c.start_ms == 0 && c.label == "Opening Act"),
+        "user-supplied chapter 1 must be preserved: {saved_chapters:?}"
+    );
+    assert!(
+        saved_chapters.iter().any(|c| c.start_ms == 1500 && c.label == "After Break"),
+        "user-supplied chapter 2 must be retimed and preserved: {saved_chapters:?}"
+    );
+    let multi_tracks = mp4::read_tracks(&multi_out).unwrap();
+    assert_eq!(multi_tracks[0].sizes.len(), 6);
+    let mut mreader = File::open(&multi_out).unwrap();
+    let mut mdec = BaselineH264Decoder::from_avcc(&multi_tracks[0].avcc_record).unwrap();
+    for idx in 0..6 {
+        let sample = mp4::read_sample(&mut mreader, &multi_tracks[0], idx).unwrap();
+        disc_library::media_pipeline::h264::verify_avcc_sample_clean(&sample)
+            .unwrap_or_else(|e| panic!("sample {idx} failed clean check: {e}"));
+        assert!(
+            sample.windows(1).any(|win| win == &[0x33]),
+            "playback SEI message inside mixed SEI NAL should be preserved on sample {idx}"
+        );
+        let pic = mdec.decode_avcc_sample(&sample).unwrap();
+        assert_eq!((pic.width, pic.height), (w, h));
+    }
+
+    // 3. A source sample carrying a forbidden non-playback NAL type (type 19
+    //    auxiliary coded picture) cannot be silently copied and must be rejected
+    //    without leaving a partial output file behind.
+    let bad_source = job.0.join("forbidden_nal.mp4");
+    let bad_out = job.0.join("forbidden_nal.clean.mp4");
+    let forbidden_nal = rbsp_to_ebsp_nal(0x13, b"FFmpeg-forbidden-nal\x80");
+    let mut bad_sample = avcc_nal(&forbidden_nal);
+    bad_sample.extend_from_slice(&frame0.avcc_sample);
+    write_raw_h264_mp4(
+        &bad_source,
+        w as u16,
+        h as u16,
+        2,
+        &enc.avcc_record(),
+        &[bad_sample],
+        "VideoHandler",
+        None,
+    );
+    let rejected = job.run(&[
+        "--ad-breaks",
+        "export",
+        &json!({"source": bad_source, "output": bad_out, "cuts": []}).to_string(),
+    ]);
+    assert!(
+        !rejected.status.success(),
+        "export with forbidden NAL type must fail"
+    );
+    assert!(
+        !bad_out.exists(),
+        "rejected export must not leave an output file on disk"
+    );
+
+    // 4. Explicit user-supplied chapter titles are kept verbatim while
+    //    encoder SEI, provenance handler names, and compressor strings are
+    //    stripped from the exported movie.
+    let titled_out = job.0.join("user_chapter.mp4");
+    let titled = job.operation(
+        "export",
+        json!({
+            "source": source,
+            "output": titled_out,
+            "cuts": [],
+            "markers": [{"at_ms": 0, "label": "Director's Commentary: AC/DC Live"}]
+        }),
+    );
+    assert_eq!(titled["output"], json!(titled_out));
+    let titled_bytes = fs::read(&titled_out).unwrap();
+    assert!(
+        !titled_bytes.windows(6).any(|win| win == b"FFmpeg"),
+        "exported file must not retain FFmpeg SEI or handler provenance"
+    );
+    disc_library::media_pipeline::metadata::verify_clean_metadata(&titled_bytes)
+        .expect("exported file with user-supplied chapter must be clean");
+    let titled_chapters = disc_library::live_chapter_markers::read_chapters(&titled_out).unwrap();
+    assert_eq!(titled_chapters.len(), 1);
+    assert_eq!(titled_chapters[0].label, "Director's Commentary: AC/DC Live");
+    let titled_tracks = mp4::read_tracks(&titled_out).unwrap();
+    let mut treader = File::open(&titled_out).unwrap();
+    let titled_sample = mp4::read_sample(&mut treader, &titled_tracks[0], 0).unwrap();
+    disc_library::media_pipeline::h264::verify_avcc_sample_clean(&titled_sample)
+        .expect("video sample must be clean");
+
+    // 5. Non-4-byte AVCC NAL length prefixes (lengthSizeMinusOne = 1 => 2-byte)
+    //    must strip non-playback SEI, preserve 2-byte prefixes, and decode cleanly.
+    let len2_source = job.0.join("len2.mp4");
+    let mut avcc2 = enc.avcc_record();
+    avcc2[4] = (avcc2[4] & 0xFC) | 1; // nal_length_size = 2
+    let mut len2_sample = Vec::new();
+    let push_len2 = |dst: &mut Vec<u8>, nal: &[u8]| {
+        dst.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+        dst.extend_from_slice(nal);
+    };
+    push_len2(&mut len2_sample, &unreg_sei);
+    // Re-frame frame0.avcc_sample from 4-byte prefixes to 2-byte prefixes.
+    let mut p = 0usize;
+    while p + 4 <= frame0.avcc_sample.len() {
+        let nlen = u32::from_be_bytes(frame0.avcc_sample[p..p + 4].try_into().unwrap()) as usize;
+        p += 4;
+        push_len2(&mut len2_sample, &frame0.avcc_sample[p..p + nlen]);
+        p += nlen;
+    }
+    write_raw_h264_mp4(
+        &len2_source,
+        w as u16,
+        h as u16,
+        2,
+        &avcc2,
+        &[len2_sample.clone()],
+        "VideoHandler",
+        None,
+    );
+    let len2_out = job.0.join("len2.clean.mp4");
+    job.operation(
+        "export",
+        json!({"source": len2_source, "output": len2_out, "cuts": []}),
+    );
+    let len2_bytes = fs::read(&len2_out).unwrap();
+    assert!(
+        !len2_bytes.windows(6).any(|win| win == b"FFmpeg"),
+        "2-byte-length AVCC copy must strip FFmpeg SEI"
+    );
+    disc_library::media_pipeline::metadata::verify_clean_metadata(&len2_bytes)
+        .expect("2-byte-length AVCC export metadata must be clean");
+    let len2_tracks = mp4::read_tracks(&len2_out).unwrap();
+    assert!((len2_tracks[0].sizes[0] as usize) < len2_sample.len());
+    let mut l2reader = File::open(&len2_out).unwrap();
+    let l2sample = mp4::read_sample(&mut l2reader, &len2_tracks[0], 0).unwrap();
+    disc_library::media_pipeline::h264::verify_avcc_sample_clean_with_len_size(&l2sample, 2)
+        .expect("2-byte-length output sample must be clean");
+    let mut l2dec = BaselineH264Decoder::from_avcc(&len2_tracks[0].avcc_record).unwrap();
+    let l2pic = l2dec.decode_avcc_sample(&l2sample).unwrap();
+    assert_eq!((l2pic.width, l2pic.height), (w, h));
+}

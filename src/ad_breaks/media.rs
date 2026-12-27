@@ -891,16 +891,7 @@ impl Recording {
                     .collect();
                 let output = File::create(path).map_err(|e| e.to_string())?;
                 mp4::sample_edits::copy_selection(source, output, tracks, &track_edits, chapters)?;
-                let delivered = mp4::read_tracks(path)?;
-                if delivered.len() != expected_counts.len()
-                    || delivered
-                        .iter()
-                        .zip(&expected_counts)
-                        .any(|(t, &count)| t.sizes.len() != count)
-                {
-                    return Err("Incomplete copied movie".into());
-                }
-                Ok(())
+                mp4::sample_edits::verify_copied_movie(path, &expected_counts)
             }
             Media::Wave => wave(
                 source,
