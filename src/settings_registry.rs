@@ -3346,6 +3346,14 @@ impl SettingsRegistry {
                 },
             )?;
         }
+        if let Some(field) = descriptor.key.strip_prefix("premiere_ingest.") {
+            crate::premiere_ingest::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -3662,6 +3670,16 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("premiere_ingest.") {
+                if let Err(reason) =
+                    crate::premiere_ingest::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -3707,6 +3725,17 @@ impl SettingsRegistry {
                         }
                         if let Some(field) = d.key.strip_prefix("audio_track_splitter.") {
                             if let Err(reason) = crate::audio_track_splitter::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("premiere_ingest.") {
+                            if let Err(reason) = crate::premiere_ingest::validate_default_field(
                                 field,
                                 value.to_json(),
                             ) {
@@ -4080,6 +4109,9 @@ pub fn validate_descriptor_value(
             return Err("restore_presets target_height must be 0 or between 16 and 4320".into());
         }
     }
+    if let Some(field) = descriptor.key.strip_prefix("premiere_ingest.") {
+        crate::premiere_ingest::validate_default_field(field, value.to_json())?;
+    }
     Ok(())
 }
 
@@ -4351,6 +4383,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"speed":1}"#,
     ),
     (
+        "alpha_channel_export",
+        "Alpha channel export (source, output, format, container, alpha, source_alpha, background)",
+        "{}",
+    ),
+    (
         "keyframe_motion",
         "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
@@ -4497,6 +4534,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"output_format":"flac","silence_threshold_db":-45.0,"min_silence_seconds":1.2}"#,
     ),
     (
+        "premiere_ingest",
+        "Premiere ingest pre-work (status, analyze, plan, render, split, proxy; input, output, proxy_output, output_dir, frame_rate, codec, rate_control, target_bitrate, max_bitrate, crf, preset, stem_layout, proxy_scale, resource_mode)",
+        r#"{"stem_layout":"track","proxy_scale":"quarter"}"#,
+    ),
+    (
         "crash_safe_recover",
         "Crash-safe MP4 recovery (finish the interrupted hybrid recordings at a path, then report what each holds)",
         r#"{}"#,
@@ -4574,6 +4616,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "stream_health",
         "Live network stream health over SRT, RTMP, RTMPS and WHIP (status, sample, ladder, thresholds, evaluate, window, protocol, clear, reset); a telemetry ring of round-trip time, jitter, packet loss, delivered bitrate and dropped frames drives the adaptive bitrate ladder",
+        "{}",
+    ),
+    (
+        "jpeg2000",
+        "JPEG 2000 image and Motion JPEG 2000 video codec (probe, encode_image, decode_image, encode_video, decode_video, transcode, verify, status) across raw J2K codestreams, JP2 files, and MP4/MOV/MJ2 containers with lossless 5/3 and lossy 9/7 wavelets, alpha channels, and high bit depths",
         "{}",
     ),
     (
@@ -4781,6 +4828,34 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Text("auto".into()),
         Rule::Choice(&["auto", "gpu", "npu", "cpu"]),
         BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.format", "Alpha channel export format", ValueType::Text, Unit::Choice,
+        SettingValue::Text("prores_4444".into()),
+        Rule::Choice(&["prores_4444", "prores_4444_xq", "uncompressed_rgba"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.container", "Alpha channel export container", ValueType::Text, Unit::Choice,
+        SettingValue::Text("mov".into()),
+        Rule::Choice(&["mov", "mkv"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.alpha", "Exported colour against the alpha channel", ValueType::Text, Unit::Choice,
+        SettingValue::Text("keep".into()),
+        Rule::Choice(&["keep", "premultiplied", "straight", "discard"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.source_alpha", "How the source stores colour against its alpha channel", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "straight", "premultiplied"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "alpha_channel_export.background", "Background colour used when the alpha channel is discarded", ValueType::Text, Unit::None,
+        SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
     ));
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),
@@ -5145,6 +5220,48 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // Hardware video decoding runtime controls (Vulkan Video H.264/AV1 + startup
+    // pixel-verification window and tolerance).
+    entries.push(descriptor(
+        "hardware_decode.enabled",
+        "Enable hardware video decoding (Vulkan Video H.264/AV1)",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "hardware_decode.av1_enabled",
+        "Enable Vulkan Video AV1 hardware decoding",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "hardware_decode.av1_verify_window_frames",
+        "AV1 hardware decode verification window in frames (zero disables startup check)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(4),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "hardware_decode.av1_verify_max_plane_mae",
+        "Maximum AV1 hardware verification per-plane MAE (8-bit equivalent)",
+        ValueType::Float,
+        Unit::Level,
+        SettingValue::Float(0.25),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
     // The audio track splitter: the listening room the cut detector works
     // in, and the container, name and tag policy the split files carry.
     entries.push(descriptor(
@@ -5214,6 +5331,132 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Bool(true),
         Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    // The Premiere ingest pre-work: the codec and the rate control the
+    // mezzanine is written with, the way the stems are cut, the size of the
+    // edit proxy and the resource mode the run works in.
+    entries.push(descriptor(
+        "premiere_ingest.preset",
+        "Ingest mezzanine preset",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("prores_422_master".into()),
+        Rule::Choice(crate::premiere_ingest::PRESET_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.codec",
+        "Ingest mezzanine codec",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("prores_422".into()),
+        Rule::Choice(crate::premiere_ingest::CODEC_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.rate_control",
+        "Ingest encoder rate control",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("vbr_1pass".into()),
+        Rule::Choice(crate::premiere_ingest::RATE_CONTROL_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.frame_rate",
+        "Ingest picture frame rate",
+        ValueType::Text,
+        Unit::FramesPerSecond,
+        SettingValue::Text("24".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.target_bitrate",
+        "Ingest target bitrate in kilobits per second",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(8_000),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.max_bitrate",
+        "Ingest peak bitrate ceiling in kilobits per second",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(12_000),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.crf",
+        "Ingest constant rate factor",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(23),
+        Rule::BoundedInt {
+            min: i64::from(crate::premiere_ingest::MIN_CRF),
+            max: i64::from(crate::premiere_ingest::MAX_CRF),
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.stem_layout",
+        "Ingest stem layout",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("track".into()),
+        Rule::Choice(crate::premiere_ingest::STEM_LAYOUT_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.proxy_scale",
+        "Ingest edit proxy scale",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("quarter".into()),
+        Rule::Choice(crate::premiere_ingest::PROXY_SCALE_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.resource_mode",
+        "Ingest resource mode",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("standard".into()),
+        Rule::Choice(crate::premiere_ingest::RESOURCE_MODE_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.workers",
+        "Ingest parallel frame workers (zero auto)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.mkv_metadata_limit_bytes",
+        "Matroska metadata read limit in bytes (zero uncapped)",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(crate::premiere_ingest::DEFAULT_MKV_METADATA_LIMIT_BYTES as i64),
+        Rule::NonNegative,
         BOTH_MODES,
         1,
     ));
@@ -6618,6 +6861,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("vhs.tbc_enabled", "Analog tape time base corrector", false),
         ("vhs.dropout_concealment", "Analog tape dropout concealment", true),
         ("radio.wishlist_only", "Capture only songs matching the radio wishlist", false),
+        ("jpeg2000.signed_components", "Encode JPEG 2000 components as signed samples", false),
+        ("jpeg2000.yolo", "Lift software thread and memory throttling for JPEG 2000 encoding", false),
     ];
     for &(key, label, default_val) in studio_bools {
         entries.push(descriptor(
@@ -6702,6 +6947,17 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
         ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
         ("radio.max_parallel_stations", "Concurrent radio station streams", 100, Unit::Count, Rule::Positive),
+        ("jpeg2000.decomposition_levels", "JPEG 2000 wavelet decomposition levels", 5, Unit::Count, Rule::NonNegative),
+        ("jpeg2000.codeblock_width", "JPEG 2000 code-block width in samples", 64, Unit::Pixels, Rule::Positive),
+        ("jpeg2000.codeblock_height", "JPEG 2000 code-block height in samples", 64, Unit::Pixels, Rule::Positive),
+        ("jpeg2000.tile_width", "JPEG 2000 tile width in pixels (zero single tile)", 0, Unit::Pixels, Rule::NonNegative),
+        ("jpeg2000.tile_height", "JPEG 2000 tile height in pixels (zero single tile)", 0, Unit::Pixels, Rule::NonNegative),
+        ("jpeg2000.quality_layers", "JPEG 2000 quality layers", 1, Unit::Count, Rule::Positive),
+        ("jpeg2000.guard_bits", "JPEG 2000 quantization guard bits", 2, Unit::Count, Rule::NonNegative),
+        ("jpeg2000.workers", "JPEG 2000 parallel worker threads (zero auto)", 0, Unit::Count, Rule::NonNegative),
+        ("jpeg2000.fps_num", "Motion JPEG 2000 frame rate numerator", 24, Unit::FramesPerSecond, Rule::Positive),
+        ("jpeg2000.fps_den", "Motion JPEG 2000 frame rate denominator", 1, Unit::Count, Rule::Positive),
+        ("jpeg2000.bit_depth", "JPEG 2000 target bit depth (zero preserves source precision)", 0, Unit::Count, Rule::NonNegative),
     ];
     for &(key, label, value, unit, rule) in studio_ints {
         entries.push(descriptor(
@@ -6753,6 +7009,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream_health.packet_loss_step_up_percent", "Packet loss percent that holds the ladder up", 1.0, Unit::None, Rule::Percentage),
         ("stream_health.send_buffer_step_down_percent", "Send-buffer percent that steps the ladder down (zero does not watch it)", 80.0, Unit::None, Rule::Percentage),
         ("stream_health.send_buffer_step_up_percent", "Send-buffer percent that holds the ladder up", 40.0, Unit::None, Rule::Percentage),
+        ("jpeg2000.quantization_step", "JPEG 2000 lossy base quantization step", 0.25, Unit::None, Rule::Positive),
+        ("jpeg2000.compression_ratio", "JPEG 2000 lossy target compression ratio (zero uses quantization step)", 0.0, Unit::Ratio, Rule::NonNegative),
     ];
     for &(key, label, value, unit, rule) in studio_floats {
         entries.push(descriptor(
@@ -6776,6 +7034,11 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.bind_ip", "Outgoing network bind IP", ""),
         ("stream_health.ladder_rungs", "Bitrate ladder rungs in kilobits per second, comma-separated", "400,800,1500,3000,6000"),
         ("stream_health.watch", "Destinations watched for health, name=protocol;name=protocol", ""),
+        ("jpeg2000.mode", "JPEG 2000 coding mode (lossless or lossy)", "lossless"),
+        ("jpeg2000.container", "JPEG 2000 container (j2k, jp2, mp4, mov, mj2)", "jp2"),
+        ("jpeg2000.progression_order", "JPEG 2000 packet progression order (lrcp, rlcp, rpcl, pcrl, cprl)", "lrcp"),
+        ("jpeg2000.color_transform", "JPEG 2000 color transform (auto, rct, ict, none)", "auto"),
+        ("jpeg2000.output_format", "Decoded image output format (pam, png, ppm, pgm)", "pam"),
         ("output.directory", "Recording output folder", ""),
         ("broadcast_capture.output_dir", "Broadcast radio and podcast output folder (blank uses default)", ""),
         ("output.filename_template", "Recording filename pattern", "%Y-%m-%d_%H-%M-%S"),
@@ -7037,7 +7300,11 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == MODE_KEY
     {
         "broadcast_output"
-    } else if key.starts_with("audio.") || key.starts_with("video.") {
+    } else if key.starts_with("audio.")
+        || key.starts_with("video.")
+        || key.starts_with("jpeg2000.")
+        || key == "jpeg2000"
+    {
         "audio_video"
     } else if key.starts_with("nle.")
         || key.starts_with("preview_viewport.")
@@ -7048,6 +7315,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "proxy_smartrender"
         || key == "time_remap"
         || key.starts_with("time_remap.")
+        || key == "alpha_channel_export"
+        || key.starts_with("alpha_channel_export.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
         || key == "preview_viewport"
@@ -7068,6 +7337,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("render.")
         || key.starts_with("daemon.")
         || key.starts_with("memory_budget.")
+        || key.starts_with("hardware_decode.")
         || key.starts_with("network_delivery.")
         || key.starts_with("output_projector.")
     {

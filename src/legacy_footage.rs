@@ -2850,6 +2850,33 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
             false,
             fallback_color,
         ),
+        "V_QUICKTIME" => {
+            // The QuickTime ImageDescription carries the ProRes fourcc behind
+            // the atom size and type.
+            let code = video
+                .private
+                .get(4..8)
+                .and_then(|v| <[u8; 4]>::try_from(v).ok())
+                .unwrap_or(fourcc);
+            match disc_library::mezzanine_codecs::ProResProfile::from_fourcc(&code) {
+                Some(profile) => (
+                    profile.bit_depth(),
+                    if profile.is_444() {
+                        disc_library::time_remap::ChromaSubsampling::Yuv444
+                    } else {
+                        disc_library::time_remap::ChromaSubsampling::Yuv422
+                    },
+                    profile.is_444(),
+                    fallback_color,
+                ),
+                None => {
+                    return Err(format!(
+                        "Unsupported Matroska ProRes FourCC {}",
+                        String::from_utf8_lossy(&code)
+                    ));
+                }
+            }
+        }
         "V_UNCOMPRESSED" => match &fourcc {
             b"b64a" => (
                 16u8,
