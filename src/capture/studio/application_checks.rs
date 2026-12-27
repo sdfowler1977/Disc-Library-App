@@ -106,7 +106,12 @@ fn application_recording_round_trips_labels_and_aligned_stems() {
             paused: Arc::new(AtomicBool::new(false)),
             inner: Box::new(PausingSink {
                 pause: Arc::new(Mutex::new(PauseController::new())),
-                inner: Box::new(OwnedContainerSink { sink: Some(sink) }),
+                inner: Box::new(OwnedContainerSink {
+                    sink: Some(sink),
+                    audio_channels: 2,
+                    extra_track_ids: Vec::new(),
+                    extra_track_bus: None,
+                }),
             }),
         }));
         session.step(0, None).unwrap();

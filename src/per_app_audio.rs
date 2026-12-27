@@ -331,9 +331,13 @@ fn start(input: &Value) -> R<Value> {
                 )
             }))
             .unwrap_or_else(|_| Err("The application audio worker stopped unexpectedly.".into()));
+            // Restore the prior signal disposition and re-raise any captured
+            // interrupt before waking callers waiting on `finished`, so a
+            // one-shot process with default disposition exits on that signal
+            // after finalizing rather than racing out with status 0.
+            drop(signals);
             *lock(&worker.finished) = Some(result);
             worker.changed.notify_all();
-            drop(signals);
         })
         .map_err(|e| format!("Cannot start application recording: {e}"))?;
     tracks.insert(label.clone(), track.clone());

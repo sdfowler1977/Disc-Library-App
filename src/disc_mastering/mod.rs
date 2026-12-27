@@ -53,7 +53,7 @@ pub struct MasteringProgress {
 
 /// Resolve the active R16 [`MemoryPolicy`] from `crate::memory_budget::shared_policy()`.
 pub fn active_memory_policy() -> crate::media_pipeline::types::MemoryPolicy {
-    match crate::memory_budget::shared_policy().mode {
+    match crate::memory_budget::shared_config().mode {
         crate::memory_budget::ResourceMode::Standard => {
             crate::media_pipeline::types::MemoryPolicy::Standard
         }
@@ -82,7 +82,7 @@ pub fn active_compute_topology() -> crate::media_pipeline::compute::ComputeTopol
 /// Performance mode scales up proportionally, and YOLO mode lifts software batch caps.
 pub fn active_streaming_frame_batch_len(width: u16, height: u16, workers: usize) -> usize {
     let frame_bytes = (usize::from(width.max(16)) * usize::from(height.max(16)) * 3 / 2).max(1);
-    let policy = crate::memory_budget::shared_policy();
+    let policy = crate::memory_budget::shared_system_policy();
     let ceiling = policy.system_ceiling();
     let min_batch = workers.clamp(1, 32);
     match policy.mode {

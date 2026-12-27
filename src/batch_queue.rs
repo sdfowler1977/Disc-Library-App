@@ -1915,12 +1915,15 @@ mod tests {
 
     #[test]
     fn budget_blocks_dispatch_until_work_finishes() {
-        let (_scratch, path) = fresh("budget");
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("batch-budget-blocks");
+        let (_scratch, path) = fresh_unlocked("budget");
         let mut policy = Policy::default();
         policy.item_resident_bytes = 2 << 30;
         let mut queue = BatchQueue::open_with(&path, policy).unwrap();
         // An 8 GiB system under Standard mode keeps a 4 GiB ceiling; each
         // item plans for 2 GiB of residency.
+        queue.set_mode(ResourceMode::Standard);
         queue.set_capacity(MemoryCapacity::new(8 << 30, 8 << 30, 0, 0, false));
         let a = queue.enqueue("Alpha", Origin::file("/media/a.mkv")).unwrap();
         let b = queue.enqueue("Bravo", Origin::file("/media/b.mkv")).unwrap();

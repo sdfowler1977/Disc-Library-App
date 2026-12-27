@@ -53,33 +53,45 @@ pub struct LinuxAudioProbe {
     pub alsa_cards: Vec<String>,
 }
 
-/// Bounded PCM16 interleaved-stereo ring buffer shared between the Linux
+/// Bounded PCM16 interleaved (`1..=8` channel) ring buffer shared between the Linux
 /// audio capture worker thread and the real-time video/studio loop.
 #[derive(Debug)]
 pub struct AudioRingBuffer {
     samples: VecDeque<i16>,
     capacity: usize,
+    channels: usize,
     dropped_samples: u64,
 }
 
 impl AudioRingBuffer {
     pub fn new(capacity: usize) -> Self {
-        let cap = capacity.max(4) & !1;
+        Self::new_channels(capacity, 2)
+    }
+
+    pub fn new_channels(capacity: usize, channels: usize) -> Self {
+        let ch = channels.clamp(1, 8);
+        let cap = (capacity.max(ch * 2) / ch) * ch;
         Self {
             samples: VecDeque::with_capacity(cap),
             capacity: cap,
+            channels: ch,
             dropped_samples: 0,
         }
     }
 
-    /// Append stereo-interleaved i16 samples, evicting the oldest stereo pairs
-    /// if the ring exceeds its latency cap so live capture never builds lag.
-    pub fn push_stereo(&mut self, incoming: &[i16]) {
-        let even_len = incoming.len() & !1;
-        if even_len == 0 {
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// Append interleaved i16 samples aligned to `self.channels`, evicting oldest
+    /// complete frames when the ring exceeds its latency cap.
+    pub fn push_interleaved(&mut self, incoming: &[i16]) {
+        let ch = self.channels;
+        let aligned_len = (incoming.len() / ch) * ch;
+        if aligned_len == 0 {
             return;
         }
-        let slice = &incoming[..even_len];
+        let slice = &incoming[..aligned_len];
         if slice.len() >= self.capacity {
             let skip = slice.len() - self.capacity;
             self.dropped_samples = self
@@ -91,12 +103,18 @@ impl AudioRingBuffer {
         }
         let overflow = (self.samples.len() + slice.len()).saturating_sub(self.capacity);
         if overflow > 0 {
-            let drop_count = (overflow + 1) & !1;
-            let actual = drop_count.min(self.samples.len());
+            let drop_frames = overflow.div_ceil(ch);
+            let actual = (drop_frames * ch).min(self.samples.len());
             self.samples.drain(..actual);
             self.dropped_samples = self.dropped_samples.saturating_add(actual as u64);
         }
         self.samples.extend(slice.iter().copied());
+    }
+
+    /// Append stereo-interleaved i16 samples, evicting the oldest stereo pairs
+    /// if the ring exceeds its latency cap so live capture never builds lag.
+    pub fn push_stereo(&mut self, incoming: &[i16]) {
+        self.push_interleaved(incoming);
     }
 
     /// Append mono i16 samples, promoting each sample cleanly to both L & R channels.
@@ -104,22 +122,28 @@ impl AudioRingBuffer {
         if incoming.is_empty() {
             return;
         }
-        let mut stereo = Vec::with_capacity(incoming.len() * 2);
-        for &s in incoming {
-            stereo.push(s);
-            stereo.push(s);
+        if self.channels == 1 {
+            self.push_interleaved(incoming);
+            return;
         }
-        self.push_stereo(&stereo);
+        let mut expanded = Vec::with_capacity(incoming.len() * self.channels);
+        for &s in incoming {
+            for _ in 0..self.channels {
+                expanded.push(s);
+            }
+        }
+        self.push_interleaved(&expanded);
     }
 
-    /// Drain all currently buffered stereo 48 kHz samples as little-endian PCM16 bytes.
+    /// Drain all currently buffered interleaved 48 kHz samples as little-endian PCM16 bytes.
     pub fn drain_le_bytes(&mut self) -> Vec<u8> {
-        let even_len = self.samples.len() & !1;
-        if even_len == 0 {
+        let ch = self.channels;
+        let aligned_len = (self.samples.len() / ch) * ch;
+        if aligned_len == 0 {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(even_len * 2);
-        for _ in 0..even_len {
+        let mut out = Vec::with_capacity(aligned_len * 2);
+        for _ in 0..aligned_len {
             if let Some(s) = self.samples.pop_front() {
                 out.extend_from_slice(&s.to_le_bytes());
             }
@@ -350,7 +374,7 @@ mod linux_impl {
     // transferred once from the opening thread to its dedicated capture worker thread.
     unsafe impl Send for SendPtr {}
 
-    /// Live non-blocking 48 kHz stereo PCM16 Linux audio capture handle
+    /// Live non-blocking 48 kHz multichannel (`1..=8` ch) PCM16 Linux audio capture handle
     /// (PipeWire/PulseAudio with automatic ALSA fallback).
     pub struct LinuxAudioCapture {
         ring: Arc<Mutex<AudioRingBuffer>>,
@@ -358,134 +382,177 @@ mod linux_impl {
         worker: Option<JoinHandle<()>>,
         backend: LinuxAudioBackend,
         device_label: String,
+        channels: u16,
+    }
+
+    fn channel_attempt_order(requested: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(4);
+        let req = requested.clamp(1, 8);
+        out.push(req);
+        for c in [6u8, 2u8, 1u8] {
+            if c <= req && !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        if !out.contains(&2) {
+            out.push(2);
+        }
+        if !out.contains(&1) {
+            out.push(1);
+        }
+        out
     }
 
     impl LinuxAudioCapture {
-        /// Open system desktop loopback capture (Track 1) on Linux.
-        ///
-        /// Tries PipeWire/PulseAudio `@DEFAULT_MONITOR@` first, then ALSA
-        /// loopback (`hw:Loopback,1,0`, `dsnoop:Loopback`).
+        /// Open system desktop loopback capture (Track 1) on Linux with stereo default.
         pub fn open_loopback() -> Option<Self> {
-            if let Some(cap) = Self::open_pulse(
-                "Desktop Loopback",
-                &[Some("@DEFAULT_MONITOR@")],
-            ) {
-                return Some(cap);
-            }
-            Self::open_alsa(&["hw:Loopback,1,0", "plughw:Loopback,1,0"])
+            Self::open_loopback_channels(2)
         }
 
-        /// Open live microphone capture (Track 2) on Linux.
-        ///
-        /// Tries PipeWire/PulseAudio `@DEFAULT_SOURCE@` / default source first,
-        /// then native ALSA (`default`, `pipewire`, `pulse`, `hw:0,0`).
-        pub fn open_microphone() -> Option<Self> {
-            if let Some(cap) = Self::open_pulse(
-                "Microphone",
-                &[Some("@DEFAULT_SOURCE@"), None],
-            ) {
+        /// Open system desktop loopback capture requesting `1..=8` native channels
+        /// (PipeWire/PulseAudio `@DEFAULT_MONITOR@` first, then ALSA loopback).
+        pub fn open_loopback_channels(requested_channels: u8) -> Option<Self> {
+            let order = channel_attempt_order(requested_channels);
+            if let Some(cap) =
+                Self::open_pulse("Desktop Loopback", &[Some("@DEFAULT_MONITOR@")], &order)
+            {
                 return Some(cap);
             }
-            Self::open_alsa(&["default", "pipewire", "pulse", "plughw:0,0"])
+            Self::open_alsa(&["hw:Loopback,1,0", "plughw:Loopback,1,0"], &order)
+        }
+
+        /// Open live microphone capture (Track 2) on Linux with stereo default.
+        pub fn open_microphone() -> Option<Self> {
+            Self::open_microphone_channels(2)
+        }
+
+        /// Open live microphone / multichannel audio interface capture requesting `1..=8` channels.
+        pub fn open_microphone_channels(requested_channels: u8) -> Option<Self> {
+            let order = channel_attempt_order(requested_channels);
+            if let Some(cap) =
+                Self::open_pulse("Microphone", &[Some("@DEFAULT_SOURCE@"), None], &order)
+            {
+                return Some(cap);
+            }
+            Self::open_alsa(&["default", "pipewire", "pulse", "plughw:0,0"], &order)
         }
 
         /// A named microphone is an explicit choice. Never substitute the
         /// default device if the requested source is absent or invalid.
         pub fn open_named_microphone(name: &str) -> Option<Self> {
+            Self::open_named_microphone_channels(name, 2)
+        }
+
+        /// Open a named microphone / capture source requesting `1..=8` channels
+        /// without falling back to the default source.
+        pub fn open_named_microphone_channels(name: &str, requested_channels: u8) -> Option<Self> {
             let name = name.trim();
             if name.is_empty() || name.contains('\0') {
                 return None;
             }
-            Self::open_pulse("Microphone", &[Some(name)])
+            let order = channel_attempt_order(requested_channels);
+            Self::open_pulse("Microphone", &[Some(name)], &order)
         }
 
-        fn open_pulse(stream_label: &str, devices: &[Option<&str>]) -> Option<Self> {
+        fn open_pulse(
+            stream_label: &str,
+            devices: &[Option<&str>],
+            channel_order: &[u8],
+        ) -> Option<Self> {
             let api = load_pulse_simple()?;
-            let app_name = CString::new("Disc Library").ok()?;
+            let app_name = CString::new("Audio Capture").ok()?;
             let stream_name = CString::new(stream_label).ok()?;
-            let ss = PaSampleSpec {
-                format: PA_SAMPLE_S16LE,
-                rate: 48_000,
-                channels: 2,
-            };
-            // 20 ms chunk size (960 stereo frames * 4 bytes/frame = 3840 bytes).
-            let attr = PaBufferAttr {
-                maxlength: u32::MAX,
-                tlength: u32::MAX,
-                prebuf: u32::MAX,
-                minreq: u32::MAX,
-                fragsize: 960 * 4,
-            };
             for &dev_opt in devices {
                 let dev_c = dev_opt.and_then(|d| CString::new(d).ok());
                 let dev_ptr = dev_c.as_ref().map_or(null(), |c| c.as_ptr());
-                let mut err = 0i32;
-                // SAFETY: all pointers are live NUL-terminated C strings or valid repr(C) structs.
-                let handle = unsafe {
-                    (api.new)(
-                        null(),
-                        app_name.as_ptr(),
-                        PA_STREAM_RECORD,
-                        dev_ptr,
-                        stream_name.as_ptr(),
-                        &ss,
-                        null(),
-                        &attr,
-                        &mut err,
-                    )
-                };
-                if handle.is_null() {
-                    continue;
-                }
-                let backend = if pipewire_daemon_active() {
-                    LinuxAudioBackend::PipeWirePulse
-                } else {
-                    LinuxAudioBackend::PulseAudio
-                };
-                let ring = Arc::new(Mutex::new(AudioRingBuffer::new(MAX_RING_SAMPLES)));
-                let stop = Arc::new(AtomicBool::new(false));
-                let ring_c = ring.clone();
-                let stop_c = stop.clone();
-                let owned = SendPtr(handle);
-                let worker = thread::spawn(move || {
-                    let h = owned;
-                    let mut raw = vec![0u8; 960 * 4];
-                    let mut pcm = Vec::with_capacity(960 * 2);
-                    while !stop_c.load(Ordering::Relaxed) {
-                        let mut read_err = 0i32;
-                        // SAFETY: `h.0` is a live `pa_simple*` owned exclusively by this thread.
-                        let rc = unsafe {
-                            (api.read)(h.0, raw.as_mut_ptr().cast(), raw.len(), &mut read_err)
-                        };
-                        if rc < 0 {
-                            break;
-                        }
-                        decode_s16le_bytes(&raw, &mut pcm);
-                        if let Ok(mut guard) = ring_c.lock() {
-                            guard.push_stereo(&pcm);
-                        }
+                for &ch in channel_order {
+                    let ss = PaSampleSpec {
+                        format: PA_SAMPLE_S16LE,
+                        rate: 48_000,
+                        channels: ch,
+                    };
+                    let frame_bytes = (ch as usize) * 2;
+                    let chunk_bytes = 960 * frame_bytes;
+                    let attr = PaBufferAttr {
+                        maxlength: u32::MAX,
+                        tlength: u32::MAX,
+                        prebuf: u32::MAX,
+                        minreq: u32::MAX,
+                        fragsize: chunk_bytes as u32,
+                    };
+                    let mut err = 0i32;
+                    // SAFETY: all pointers are live NUL-terminated C strings or valid repr(C) structs.
+                    let handle = unsafe {
+                        (api.new)(
+                            null(),
+                            app_name.as_ptr(),
+                            PA_STREAM_RECORD,
+                            dev_ptr,
+                            stream_name.as_ptr(),
+                            &ss,
+                            null(),
+                            &attr,
+                            &mut err,
+                        )
+                    };
+                    if handle.is_null() {
+                        continue;
                     }
-                    // SAFETY: `h.0` is freed once on worker exit after the read loop ends.
-                    unsafe { (api.free)(h.0) };
-                });
-                return Some(Self {
-                    ring,
-                    stop,
-                    worker: Some(worker),
-                    backend,
-                    device_label: dev_opt.unwrap_or("default").to_owned(),
-                });
+                    let backend = if pipewire_daemon_active() {
+                        LinuxAudioBackend::PipeWirePulse
+                    } else {
+                        LinuxAudioBackend::PulseAudio
+                    };
+                    let ring = Arc::new(Mutex::new(AudioRingBuffer::new_channels(
+                        (48_000 / 4) * usize::from(ch),
+                        usize::from(ch),
+                    )));
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let ring_c = ring.clone();
+                    let stop_c = stop.clone();
+                    let owned = SendPtr(handle);
+                    let worker = thread::spawn(move || {
+                        let h = owned;
+                        let mut raw = vec![0u8; chunk_bytes];
+                        let mut pcm = Vec::with_capacity(960 * usize::from(ch));
+                        while !stop_c.load(Ordering::Relaxed) {
+                            let mut read_err = 0i32;
+                            // SAFETY: `h.0` is a live `pa_simple*` owned exclusively by this thread.
+                            let rc = unsafe {
+                                (api.read)(h.0, raw.as_mut_ptr().cast(), raw.len(), &mut read_err)
+                            };
+                            if rc < 0 {
+                                break;
+                            }
+                            decode_s16le_bytes(&raw, &mut pcm);
+                            if let Ok(mut guard) = ring_c.lock() {
+                                guard.push_interleaved(&pcm);
+                            }
+                        }
+                        // SAFETY: `h.0` is freed once on worker exit after the read loop ends.
+                        unsafe { (api.free)(h.0) };
+                    });
+                    return Some(Self {
+                        ring,
+                        stop,
+                        worker: Some(worker),
+                        backend,
+                        device_label: dev_opt.unwrap_or("default").to_owned(),
+                        channels: u16::from(ch),
+                    });
+                }
             }
             None
         }
 
-        fn open_alsa(devices: &[&str]) -> Option<Self> {
+        fn open_alsa(devices: &[&str], channel_order: &[u8]) -> Option<Self> {
             let api = load_alsa()?;
             for &dev in devices {
                 let Ok(dev_c) = CString::new(dev) else {
                     continue;
                 };
-                for channels in [2u32, 1u32] {
+                for &ch in channel_order {
+                    let channels = u32::from(ch);
                     let mut handle: P = null_mut();
                     // SAFETY: `handle` is a valid out pointer and `dev_c` is NUL-terminated.
                     let rc = unsafe {
@@ -516,7 +583,10 @@ mod linux_impl {
                         unsafe { (api.close)(handle) };
                         continue;
                     }
-                    let ring = Arc::new(Mutex::new(AudioRingBuffer::new(MAX_RING_SAMPLES)));
+                    let ring = Arc::new(Mutex::new(AudioRingBuffer::new_channels(
+                        (48_000 / 4) * usize::from(ch),
+                        usize::from(ch),
+                    )));
                     let stop = Arc::new(AtomicBool::new(false));
                     let ring_c = ring.clone();
                     let stop_c = stop.clone();
@@ -546,11 +616,7 @@ mod linux_impl {
                             if got > 0 {
                                 let sample_count = (got as usize) * channels as usize;
                                 if let Ok(mut guard) = ring_c.lock() {
-                                    if channels == 2 {
-                                        guard.push_stereo(&buf[..sample_count]);
-                                    } else {
-                                        guard.push_mono(&buf[..sample_count]);
-                                    }
+                                    guard.push_interleaved(&buf[..sample_count]);
                                 }
                             } else if got < 0 {
                                 let err = got as i32;
@@ -574,6 +640,7 @@ mod linux_impl {
                         worker: Some(worker),
                         backend: LinuxAudioBackend::Alsa,
                         device_label: dev.to_owned(),
+                        channels: u16::from(ch),
                     });
                 }
             }
@@ -590,13 +657,43 @@ mod linux_impl {
             &self.device_label
         }
 
+        /// Native channel count captured from the Linux audio backend (`1..=8`).
+        pub fn channels(&self) -> u16 {
+            self.channels
+        }
+
+        /// Drain all captured 48 kHz multichannel PCM16 bytes since the last call.
+        pub fn read_multichannel_48k_pcm(&self) -> (u16, Vec<u8>) {
+            let bytes = self
+                .ring
+                .lock()
+                .map(|mut guard| guard.drain_le_bytes())
+                .unwrap_or_default();
+            (self.channels, bytes)
+        }
+
         /// Drain all captured 48 kHz stereo PCM16 bytes since the last call
         /// without blocking the video capture thread.
         pub fn read_stereo_48k_pcm(&self) -> Vec<u8> {
-            self.ring
+            let bytes = self
+                .ring
                 .lock()
                 .map(|mut guard| guard.drain_le_bytes())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let ch = usize::from(self.channels.max(1));
+            if ch == 2 || bytes.is_empty() {
+                return bytes;
+            }
+            let mut decoded = Vec::new();
+            decode_s16le_bytes(&bytes, &mut decoded);
+            let mut out = Vec::with_capacity((decoded.len() / ch) * 4);
+            for frame in decoded.chunks_exact(ch) {
+                let l = frame[0];
+                let r = frame[1.min(ch - 1)];
+                out.extend_from_slice(&l.to_le_bytes());
+                out.extend_from_slice(&r.to_le_bytes());
+            }
+            out
         }
     }
 
@@ -670,5 +767,24 @@ mod tests {
                 "Loopback - Loopback",
             ]
         );
+    }
+
+    #[test]
+    fn ring_buffer_preserves_eight_channel_frame_alignment() {
+        let mut ring = AudioRingBuffer::new_channels(16, 8);
+        assert_eq!(ring.channels(), 8);
+        let f1 = [10, 20, 30, 40, 50, 60, 70, 80];
+        let f2 = [-10, -20, -30, -40, -50, -60, -70, -80];
+        let f3 = [100, 200, 300, 400, 500, 600, 700, 800];
+        ring.push_interleaved(&f1);
+        ring.push_interleaved(&f2);
+        ring.push_interleaved(&f3); // drops f1 on 8-sample boundary
+        assert_eq!(ring.len(), 16);
+        assert_eq!(ring.dropped_samples(), 8);
+        let bytes = ring.drain_le_bytes();
+        let mut out = Vec::new();
+        decode_s16le_bytes(&bytes, &mut out);
+        assert_eq!(&out[..8], &f2);
+        assert_eq!(&out[8..], &f3);
     }
 }

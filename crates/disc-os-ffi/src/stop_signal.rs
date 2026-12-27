@@ -13,7 +13,7 @@ static STOPPED: AtomicBool = AtomicBool::new(false);
 
 /// Whether an interrupt has been requested since the process started.
 pub fn stop_requested() -> bool {
-    STOPPED.load(Ordering::Relaxed)
+    STOPPED.load(Ordering::Acquire)
 }
 
 /// The signal number the interrupt arrived on, or zero when none has. Set by
@@ -84,7 +84,7 @@ extern "C" {
 #[cfg(unix)]
 unsafe extern "C" fn record_stop(sig: i32) {
     STOP_SIGNO.store(sig as u32, Ordering::Relaxed);
-    STOPPED.store(true, Ordering::Relaxed);
+    STOPPED.store(true, Ordering::Release);
 }
 
 #[cfg(unix)]
@@ -110,16 +110,27 @@ impl StopSignalGuard {
             let action = SigAction {
                 handler: record_stop as *const () as usize,
                 mask: prior.mask,
-                // Keep the prior flags (including any SA_RESTART or SA_SIGINFO
-                // the application set); only clear SA_RESETHAND, which would
-                // reset the disposition to SIG_DFL after the first delivery.
-                flags: prior.flags & !(0x8000_0000u32 as i32),
+                // Keep the prior flags (such as SA_RESTART) while clearing
+                // SA_RESETHAND (which would reset to SIG_DFL on first delivery)
+                // and SA_SIGINFO (record_stop uses the single-argument handler
+                // signature).
+                flags: prior.flags & !((0x8000_0000u32 | 0x0000_0004u32) as i32),
                 _pad: 0,
                 restorer: prior.restorer,
             };
-            let rc = unsafe { sigaction(signo, &action, std::ptr::null_mut()) };
+            let mut replaced = SigAction {
+                handler: 0,
+                mask: [0; 16],
+                flags: 0,
+                _pad: 0,
+                restorer: 0,
+            };
+            let rc = unsafe { sigaction(signo, &action, &mut replaced) };
             if rc == 0 {
-                saved.push(SavedAction { signo, action });
+                saved.push(SavedAction {
+                    signo,
+                    action: replaced,
+                });
             }
         }
         Self { saved }
@@ -153,10 +164,12 @@ impl Drop for StopSignalGuard {
 pub fn reraise_stop() {
     #[cfg(unix)]
     {
-        let sig = STOP_SIGNO.load(Ordering::Relaxed);
-        if sig != 0 {
-            unsafe {
-                kill(getpid(), sig as i32);
+        if stop_requested() {
+            let sig = STOP_SIGNO.load(Ordering::Relaxed);
+            if sig != 0 {
+                unsafe {
+                    kill(getpid(), sig as i32);
+                }
             }
         }
     }
@@ -222,6 +235,166 @@ impl Drop for StopSignalGuard {
             unsafe {
                 SetConsoleCtrlHandler(record_stop, 0);
             }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Command;
+
+    const SIG_DFL: usize = 0;
+
+    extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+
+    unsafe extern "C" fn dummy_handler(_sig: i32) {}
+
+    fn current_action(signo: i32) -> SigAction {
+        let mut act = SigAction {
+            handler: 0,
+            mask: [0; 16],
+            flags: 0,
+            _pad: 0,
+            restorer: 0,
+        };
+        let rc = unsafe { sigaction(signo, std::ptr::null(), &mut act) };
+        assert_eq!(rc, 0, "sigaction query for signal {signo} failed");
+        act
+    }
+
+    #[test]
+    fn guard_restores_exact_prior_action_for_sigint_and_sigterm() {
+        let orig_int = current_action(SIGINT);
+        let orig_term = current_action(SIGTERM);
+
+        // Case 1: known default disposition (SIG_DFL).
+        unsafe {
+            signal(SIGINT, SIG_DFL);
+            signal(SIGTERM, SIG_DFL);
+        }
+        let before_int = current_action(SIGINT);
+        let before_term = current_action(SIGTERM);
+        assert_eq!(before_int.handler, SIG_DFL);
+        assert_eq!(before_term.handler, SIG_DFL);
+
+        {
+            let _guard = StopSignalGuard::install();
+            let active_int = current_action(SIGINT);
+            let active_term = current_action(SIGTERM);
+            assert_eq!(active_int.handler, record_stop as *const () as usize);
+            assert_eq!(active_term.handler, record_stop as *const () as usize);
+        }
+
+        let after_int = current_action(SIGINT);
+        let after_term = current_action(SIGTERM);
+        assert_eq!(after_int.handler, before_int.handler);
+        assert_eq!(after_int.flags, before_int.flags);
+        assert_eq!(after_int.mask, before_int.mask);
+        assert_eq!(after_term.handler, before_term.handler);
+        assert_eq!(after_term.flags, before_term.flags);
+        assert_eq!(after_term.mask, before_term.mask);
+
+        // Case 2: custom prior handler is preserved and restored.
+        unsafe {
+            signal(SIGINT, dummy_handler as *const () as usize);
+            signal(SIGTERM, dummy_handler as *const () as usize);
+        }
+        let custom_int = current_action(SIGINT);
+        let custom_term = current_action(SIGTERM);
+        assert_eq!(custom_int.handler, dummy_handler as *const () as usize);
+        assert_eq!(custom_term.handler, dummy_handler as *const () as usize);
+
+        {
+            let _guard = StopSignalGuard::install();
+            assert_eq!(
+                current_action(SIGINT).handler,
+                record_stop as *const () as usize
+            );
+            assert_eq!(
+                current_action(SIGTERM).handler,
+                record_stop as *const () as usize
+            );
+        }
+
+        let restored_int = current_action(SIGINT);
+        let restored_term = current_action(SIGTERM);
+        assert_eq!(restored_int.handler, custom_int.handler);
+        assert_eq!(restored_int.flags, custom_int.flags);
+        assert_eq!(restored_int.mask, custom_int.mask);
+        assert_eq!(restored_term.handler, custom_term.handler);
+        assert_eq!(restored_term.flags, custom_term.flags);
+        assert_eq!(restored_term.mask, custom_term.mask);
+
+        // Restore original test-runner dispositions.
+        unsafe {
+            sigaction(SIGINT, &orig_int, std::ptr::null_mut());
+            sigaction(SIGTERM, &orig_term, std::ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn reraise_exits_child_under_default_disposition_for_sigint_and_sigterm() {
+        const CHILD_ENV: &str = "DISC_STOP_SIGNAL_CHILD_SIGNO";
+        const SENTINEL_ENV: &str = "DISC_STOP_SIGNAL_SENTINEL";
+
+        if let Ok(sig_text) = std::env::var(CHILD_ENV) {
+            let signo: i32 = sig_text.parse().expect("valid signal number");
+            let sentinel = std::env::var(SENTINEL_ENV).expect("sentinel path");
+            let guard = StopSignalGuard::install();
+            unsafe {
+                assert_eq!(kill(getpid(), signo), 0, "self-signal succeeded");
+            }
+            assert!(stop_requested(), "guard caught signal {signo}");
+            assert_eq!(stop_signal(), signo as u32);
+            // Simulate finalizing the recording before restoring and re-raising.
+            std::fs::write(&sentinel, b"finalized").expect("sentinel written");
+            drop(guard);
+            reraise_stop();
+            // If restore() failed and reinstalled record_stop, execution reaches here.
+            std::process::exit(42);
+        }
+
+        let exe = std::env::current_exe().expect("test binary path");
+        for signo in [SIGINT, SIGTERM] {
+            let sentinel = std::env::temp_dir().join(format!(
+                "disc-stop-signal-{}-{}.txt",
+                std::process::id(),
+                signo
+            ));
+            let _ = std::fs::remove_file(&sentinel);
+
+            let mut cmd = Command::new(&exe);
+            cmd.arg("--exact")
+                .arg("stop_signal::tests::reraise_exits_child_under_default_disposition_for_sigint_and_sigterm")
+                .arg("--nocapture")
+                .env(CHILD_ENV, signo.to_string())
+                .env(SENTINEL_ENV, &sentinel);
+            // Establish a known default disposition before exec so the parent
+            // shell's signal mask cannot turn SIGINT/SIGTERM into SIG_IGN.
+            unsafe {
+                cmd.pre_exec(|| {
+                    signal(SIGINT, SIG_DFL);
+                    signal(SIGTERM, SIG_DFL);
+                    Ok(())
+                });
+            }
+            let status = cmd.status().expect("child test process ran");
+            let finalized = std::fs::read(&sentinel).ok();
+            let _ = std::fs::remove_file(&sentinel);
+            assert_eq!(
+                finalized.as_deref(),
+                Some(&b"finalized"[..]),
+                "child must finalize before re-raising signal {signo}"
+            );
+            assert_eq!(
+                status.signal(),
+                Some(signo),
+                "child with SIG_DFL must exit by re-raised signal {signo}, got {status:?}"
+            );
         }
     }
 }

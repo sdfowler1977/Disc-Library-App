@@ -431,7 +431,8 @@ impl LiveServer {
         let mut rows = vec!["127.0.0.1"; 11];
         rows[9] = "true";
         fs::write(data.join("settings"), rows.join("\n")).expect("the MCP switch is written");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+        command
             .env_clear()
             .env("CUDA_VISIBLE_DEVICES", "")
             .env("DISC_LIBRARY_DATA", &data)
@@ -442,9 +443,10 @@ impl LiveServer {
             .current_dir(&data)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("the served process starts");
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        reset_default_interrupt_signals(&mut command);
+        let mut child = command.spawn().expect("the served process starts");
         let stdout = child.stdout.as_mut().expect("the served stdout");
         let mut lines = BufReader::new(stdout);
         let mut banner = String::new();
@@ -829,13 +831,29 @@ fn a_known_tone_is_captured_to_a_real_wav_file() {
     );
 }
 
+#[cfg(unix)]
+fn reset_default_interrupt_signals(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    const SIG_DFL: usize = 0;
+    // SAFETY: signal() with SIG_DFL is async-signal-safe.
+    unsafe {
+        command.pre_exec(|| {
+            signal(SIGINT, SIG_DFL);
+            signal(SIGTERM, SIG_DFL);
+            Ok(())
+        });
+    }
+}
+
 /// An interrupt signal ends a self-contained recording early: the file is
-/// written with what was captured, and the recording stops well before its
-/// full requested length. How the process itself ends depends on the signal
-/// disposition it inherited - on the signal under the default disposition,
-/// or after reporting the interrupted recording when the interrupt was
-/// ignored - so the report is asserted whenever the process lives to print
-/// it.
+/// written with what was captured, the recording stops well before its full
+/// requested length, and under a known default disposition the process exits
+/// on the re-raised signal after finalizing the recording.
 #[test]
 fn an_interrupt_finalizes_the_recording_early() {
     let scratch = Scratch::new();
@@ -850,8 +868,8 @@ fn an_interrupt_finalizes_the_recording_early() {
     wait_for_session(&scratch, child.pid);
 
     let output = scratch.recordings.join("interrupted.wav");
-    let mut recorder = scratch
-        .command()
+    let mut command = scratch.command();
+    command
         .arg(format!("--{OPERATION}"))
         .arg(json!({
             "action": "start",
@@ -864,9 +882,10 @@ fn an_interrupt_finalizes_the_recording_early() {
         })
         .to_string())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the recording process starts");
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    reset_default_interrupt_signals(&mut command);
+    let mut recorder = command.spawn().expect("the recording process starts");
 
     // Let the recording run, then interrupt it well before its full length.
     std::thread::sleep(Duration::from_millis(2500));
@@ -878,17 +897,26 @@ fn an_interrupt_finalizes_the_recording_early() {
     assert!(delivered.success(), "the interrupt signal was delivered");
 
     let deadline = Instant::now() + Duration::from_secs(10);
-    while recorder.try_wait().unwrap().is_none() {
+    let _status = loop {
+        if let Some(status) = recorder.try_wait().unwrap() {
+            break status;
+        }
         if Instant::now() >= deadline {
             let _ = recorder.kill();
             let _ = recorder.wait();
             panic!("the recording did not finalize after interruption");
         }
         std::thread::sleep(Duration::from_millis(50));
-    }
-    let mut report = String::new();
-    if let Some(mut pipe) = recorder.stdout.take() {
-        let _ = pipe.read_to_string(&mut report);
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            _status.signal(),
+            Some(2),
+            "with SIG_DFL restored, the recorder must exit by SIGINT after finalizing: {_status:?}"
+        );
     }
 
     let bytes = fs::read(&output).expect("the interrupted recording landed on disk");
@@ -902,26 +930,135 @@ fn an_interrupt_finalizes_the_recording_early() {
     let mono: Vec<f32> = wav.samples.iter().step_by(wav.channels as usize).copied().collect();
     let near = tone_magnitude(&mono, wav.sample_rate, 440.0);
     assert!(near > 0.05, "the interrupted recording carries the tone: {near}");
+}
 
-    // When the process survived the re-raised signal, its report must say
-    // the recording was cut short rather than run to its end.
-    if !report.trim().is_empty() {
-        let reported: Value =
-            serde_json::from_str(report.trim()).expect("the process report is JSON");
-        assert_eq!(reported["status"], json!("stopped"));
-        assert_eq!(reported["pid"], json!(child.pid));
+/// Under a known default disposition, both SIGINT and SIGTERM finalize an
+/// active per-application recording and then terminate the process via the
+/// restored disposition — both for one-shot CLI recordings (exiting on the
+/// re-raised signal) and for the headless server (restoring its shutdown
+/// handler so the server exits cleanly after finalizing).
+#[cfg(unix)]
+#[test]
+fn default_disposition_sigint_and_sigterm_finalize_and_exit_the_process() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let scratch = Scratch::new();
+    if !live_audio_available(&scratch) {
+        assert_honest_error(&scratch.operation_error(json!({"action": "list_sessions"})));
+        return;
+    }
+
+    let tone = scratch.root.join("tone-440-signals.wav");
+    write_tone(&tone, 440.0, 20.0);
+    let child = ChildGuard::spawn(&tone);
+    wait_for_session(&scratch, child.pid);
+
+    for (flag, signo, tag) in [("-INT", 2, "sigint"), ("-TERM", 15, "sigterm")] {
+        // 1. One-shot CLI recording with known SIG_DFL must finalize and exit on `signo`.
+        let cli_out = scratch.recordings.join(format!("cli-{tag}.wav"));
+        let mut command = scratch.command();
+        command
+            .arg(format!("--{OPERATION}"))
+            .arg(
+                json!({
+                    "action": "start",
+                    "pid": child.pid,
+                    "audio_source": "per_application",
+                    "format": "wav",
+                    "output": cli_out.display().to_string(),
+                    "mute_speakers": false,
+                    "duration_ms": 3_600_001,
+                })
+                .to_string(),
+            )
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        reset_default_interrupt_signals(&mut command);
+        let mut recorder = command.spawn().expect("the CLI recorder starts");
+
+        std::thread::sleep(Duration::from_millis(1800));
+        let delivered = Command::new("kill")
+            .arg(flag)
+            .arg(recorder.id().to_string())
+            .status()
+            .expect("kill delivers the signal");
+        assert!(delivered.success(), "kill {flag} succeeded");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = recorder.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = recorder.kill();
+                let _ = recorder.wait();
+                panic!("CLI recorder did not exit after {tag}");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
         assert_eq!(
-            reported["interrupted"],
-            json!(true),
-            "the report says the recording was cut short by the interrupt"
+            status.signal(),
+            Some(signo),
+            "CLI recorder with SIG_DFL must terminate via {tag} ({signo}), got {status:?}"
         );
+        let bytes = fs::read(&cli_out).expect("CLI recording finalized on disk");
+        let wav = parse_wav(&bytes);
+        assert!(wav.data_size > 0, "CLI recording carries audio frames for {tag}");
+        let mono: Vec<f32> = wav.samples.iter().step_by(wav.channels as usize).copied().collect();
+        let near = tone_magnitude(&mono, wav.sample_rate, 440.0);
+        assert!(near > 0.05, "CLI recording carries the 440 Hz tone for {tag}: {near}");
+
+        // 2. Headless server with an active recording must finalize the file and exit
+        //    once the prior shutdown handler is restored and the signal is re-raised.
+        let srv_out = scratch.recordings.join(format!("serve-{tag}.wav"));
+        let mut server = LiveServer::start(&scratch.root);
+        let started = server.call(
+            OPERATION,
+            json!({
+                "action": "start",
+                "pid": child.pid,
+                "audio_source": "per_application",
+                "format": "wav",
+                "output": srv_out.display().to_string(),
+                "mute_speakers": false,
+            }),
+        );
+        assert_eq!(started["status"], json!("recording"));
+
+        std::thread::sleep(Duration::from_millis(1500));
+        let delivered = Command::new("kill")
+            .arg(flag)
+            .arg(server.child.id().to_string())
+            .status()
+            .expect("kill delivers the signal to server");
+        assert!(delivered.success(), "kill {flag} to server succeeded");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let srv_status = loop {
+            if let Some(status) = server.child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = server.child.kill();
+                let _ = server.child.wait();
+                panic!("headless server stayed alive after {tag} instead of exiting");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(
+            srv_status.success() || srv_status.signal() == Some(signo),
+            "headless server must exit cleanly or by {tag}, got {srv_status:?}"
+        );
+        let bytes = fs::read(&srv_out).expect("server recording finalized on disk");
+        let wav = parse_wav(&bytes);
+        assert!(wav.data_size > 0, "server recording carries audio frames for {tag}");
     }
 }
 
 /// An interrupt signal ends an active recording without any further request:
-/// the recording's watcher finalizes it - the file lands on disk - and the
-/// next status report delivers what the interrupted recording wrote, exactly
-/// once.
+/// the recording's watcher finalizes it - the file lands on disk - and
+/// restoring the server's prior shutdown handler lets the served process exit
+/// after finalizing.
 #[test]
 fn an_interrupt_ends_an_active_recording_without_a_request() {
     let scratch = Scratch::new();
@@ -960,43 +1097,30 @@ fn an_interrupt_ends_an_active_recording_without_a_request() {
     assert!(delivered.success(), "the interrupt signal was delivered");
 
     // The watcher finalizes the recording: the file lands on disk before the
-    // signal is re-raised, so wait for it. The served process then ends the
-    // way its inherited signal disposition dictates.
+    // prior shutdown handler is restored and the signal is re-raised.
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !output.exists() {
+    let _status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = server.child.kill();
+            let _ = server.child.wait();
+            panic!("the served process did not exit after finalizing the interrupted recording");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
         assert!(
-            Instant::now() < deadline,
-            "the interrupted recording never landed on disk"
+            _status.success() || _status.signal() == Some(2),
+            "the served process exited cleanly or by SIGINT: {_status:?}"
         );
-        std::thread::sleep(Duration::from_millis(100));
     }
     let bytes = fs::read(&output).expect("the interrupted recording landed on disk");
     let wav = parse_wav(&bytes);
     assert!(wav.data_size > 0, "the file holds the capture");
-
-    // When the served process survived the re-raised signal, its next status
-    // report must deliver what the interrupted recording wrote, exactly once.
-    if server.child.try_wait().ok().flatten().is_none() {
-        let reported = loop {
-            let report = server.call(OPERATION, json!({"action": "status"}));
-            if report["status"] == json!("stopped") {
-                break report;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the interrupted recording never reported: {report}"
-            );
-            std::thread::sleep(Duration::from_millis(250));
-        };
-        assert_eq!(reported["pid"], json!(child.pid));
-        assert_eq!(reported["interrupted"], json!(true));
-        let frames = reported["frames"].as_u64().expect("the frame count");
-        assert!(frames > 0, "the interrupted recording still holds its capture");
-
-        // The report is delivered once; the next status finds nothing active.
-        let after = server.call(OPERATION, json!({"action": "status"}));
-        assert_eq!(after["status"], json!("idle"));
-    }
 }
 
 /// The other two containers carry their real magic bytes and real encoded

@@ -49,6 +49,11 @@ pub mod sdi;
 pub mod effects;
 #[path = "studio/recorder.rs"]
 pub mod recorder;
+#[path = "studio/guidance.rs"]
+pub mod guidance;
+#[cfg(windows)]
+#[path = "studio/deck.rs"]
+pub(crate) mod deck;
 
 use super::ai;
 use super::analysis::AudioChunk;
@@ -169,6 +174,7 @@ impl StudioVideoProcessing {
 /// injectable - no FFI beyond the SDI capability probe - so the whole studio
 /// pipeline is testable against mock frames.
 pub struct StudioSession {
+    crop: Option<super::frame::Rect>,
     settings: EngineSettings,
     scenes: SceneSet,
     registry: SourceRegistry,
@@ -214,6 +220,7 @@ impl StudioSession {
         let packetizer = Packetizer::new(encoder, KEY_INTERVAL_SECONDS)?;
         let sdi = SdiSurface::probe(&settings.studio.sdi_device);
         Ok(Self {
+            crop: None,
             settings: settings.clone(),
             scenes,
             registry: SourceRegistry::new(),
@@ -263,11 +270,12 @@ impl StudioSession {
         Ok(session)
     }
 
-    /// The production entry: load the persisted scene collection - falling
-    /// back to a fresh set when the file is missing or broken - and build the
-    /// session from the persisted settings and active `studio.json` processing.
+    /// The production entry: load the persisted scene collection - a fresh set
+    /// when the file is missing, the file's real error when it is broken - and
+    /// build the session from the persisted settings and active `studio.json`
+    /// processing.
     pub fn load(settings: &EngineSettings) -> R<Self> {
-        let scenes = SceneSet::load().unwrap_or_else(|_| SceneSet::default_set());
+        let scenes = SceneSet::load_or_default()?;
         Self::load_with_scenes(settings, scenes)
     }
 
@@ -457,13 +465,32 @@ impl StudioSession {
     /// whose source is not registered, or has no frame ready, is skipped -
     /// never fatal.
     pub fn step(&mut self, pts_ms: u64, audio: Option<&AudioChunk>) -> R<StudioStepResult> {
-        self.step_with_stems(pts_ms, audio, &[])
+        self.step_with_audio_pts_and_stems(pts_ms, audio.map(|chunk| (pts_ms, chunk)), &[])
     }
 
-    fn step_with_stems(
+    /// Render the active scene at `pts_ms` while stamping any scheduled audio
+    /// block at its own latency-compensated `audio_pts_ms`.
+    pub fn step_with_audio_pts(
+        &mut self,
+        pts_ms: u64,
+        audio: Option<(u64, &AudioChunk)>,
+    ) -> R<StudioStepResult> {
+        self.step_with_audio_pts_and_stems(pts_ms, audio, &[])
+    }
+
+    pub(crate) fn step_with_stems(
         &mut self,
         pts_ms: u64,
         audio: Option<&AudioChunk>,
+        stems: &[&[f32]],
+    ) -> R<StudioStepResult> {
+        self.step_with_audio_pts_and_stems(pts_ms, audio.map(|chunk| (pts_ms, chunk)), stems)
+    }
+
+    fn step_with_audio_pts_and_stems(
+        &mut self,
+        pts_ms: u64,
+        audio: Option<(u64, &AudioChunk)>,
         stems: &[&[f32]],
     ) -> R<StudioStepResult> {
         if self.scenes.active_scene().is_none() {
@@ -484,6 +511,9 @@ impl StudioSession {
             }
         }
 
+        if let Some(rect) = self.crop {
+            canvas = canvas.crop(rect)?;
+        }
         // Apply live VHS / TBC / deinterlace / chroma-shift / restoration filter chain.
         apply_studio_video_filters(&mut canvas, &self.video_processing, self.prev_processed_frame.as_ref());
 
@@ -565,21 +595,8 @@ impl StudioSession {
         }
 
         let mut audio_scheduled = false;
-        if let Some(chunk) = audio {
-            let mut chunk = chunk.clone();
-            if self.settings.studio.mic_effects {
-                apply_mic_effects(&mut chunk.samples, &self.mic_fx);
-            }
-            self.packetizer.next_audio(pts_ms)?;
-            let packet = Packet {
-                kind: PacketKind::Audio,
-                pts_ms,
-                bytes: audio_packet_bytes(&chunk),
-            };
-            for sink in self.sinks.iter_mut() {
-                sink.write_bundle(&packet, stems)?;
-                sent += 1;
-            }
+        if let Some((audio_pts_ms, chunk)) = audio {
+            sent += self.flush_audio_with_stems(audio_pts_ms, chunk, stems)?;
             audio_scheduled = true;
         }
         self.frames += 1;
@@ -589,6 +606,47 @@ impl StudioSession {
             audio_scheduled,
             packets_sent: sent,
         })
+    }
+
+    /// Schedule and emit a standalone audio block (used both during `step` and
+    /// when draining buffered lookahead DSP frames before `finish()`).
+    pub fn flush_audio(&mut self, audio_pts_ms: u64, chunk: &AudioChunk) -> R<usize> {
+        self.flush_audio_with_stems(audio_pts_ms, chunk, &[])
+    }
+
+    fn flush_audio_with_stems(
+        &mut self,
+        audio_pts_ms: u64,
+        chunk: &AudioChunk,
+        stems: &[&[f32]],
+    ) -> R<usize> {
+        if chunk.samples.is_empty() {
+            return Ok(0);
+        }
+        let mut chunk = chunk.clone();
+        if self.settings.studio.mic_effects {
+            apply_mic_effects(&mut chunk.samples, &self.mic_fx);
+        }
+        let monotonic_pts = match self.packetizer.last_audio_pts() {
+            Some(prev) if audio_pts_ms <= prev => prev.saturating_add(1),
+            _ => audio_pts_ms,
+        };
+        self.packetizer.next_audio(monotonic_pts)?;
+        let packet = Packet {
+            kind: PacketKind::Audio,
+            pts_ms: monotonic_pts,
+            bytes: audio_packet_bytes(&chunk),
+        };
+        let mut sent = 0;
+        for sink in self.sinks.iter_mut() {
+            if stems.is_empty() {
+                sink.write_packet(&packet)?;
+            } else {
+                sink.write_bundle(&packet, stems)?;
+            }
+            sent += 1;
+        }
+        Ok(sent)
     }
 
     /// Flush and close every sink. Idempotent.
