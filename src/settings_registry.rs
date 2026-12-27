@@ -4231,7 +4231,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "cd_rip",
-        "Audio CD rip into the library (status, drives, inspect, cdtext, rip; source, output_dir, tracks, output_format, name_template, write_tags, write_track_sheet, include_pregap, overwrite, bitrate_kbps)",
+        "Audio CD rip into the library (status, drives, inspect, cdtext, rip; source, output_dir, tracks, output_format, name_template, write_tags, write_track_sheet, include_pregap, overwrite, bitrate_kbps, extraction_mode, verify_reads, max_rereads, jitter_correction, overlap_frames, read_offset_samples, abort_on_unrecoverable, block_frames)",
         r#"{}"#,
     ),
     (
@@ -4773,6 +4773,89 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::KilobitsPerSecond,
         SettingValue::Int(192),
         Rule::AudioBitrate,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.extraction_mode",
+        "Audio CD sector extraction mode (burst or secure)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text(crate::cd_rip::secure::DEFAULT_EXTRACTION_MODE.into()),
+        Rule::Choice(crate::cd_rip::EXTRACTION_MODES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.verify_reads",
+        "Matching verification read passes required per block in secure mode",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_VERIFY_READS)),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.max_rereads",
+        "Maximum additional rereads per block on mismatch or read error",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_MAX_REREADS)),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.jitter_correction",
+        "Enable overlap-based sample-accurate jitter correction",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(crate::cd_rip::secure::DEFAULT_JITTER_CORRECTION),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.overlap_frames",
+        "Overlapping CD-DA frames read across block boundaries for jitter alignment",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_OVERLAP_FRAMES)),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.read_offset_samples",
+        "Drive read sample offset compensation in stereo samples",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_READ_OFFSET_SAMPLES)),
+        Rule::BoundedInt {
+            min: i64::from(i32::MIN),
+            max: i64::from(i32::MAX),
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.abort_on_unrecoverable",
+        "Fail a track if secure rereads cannot reach consensus on a block",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(crate::cd_rip::secure::DEFAULT_ABORT_ON_UNRECOVERABLE),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.block_frames",
+        "CD-DA frames requested per read block",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_BLOCK_FRAMES)),
+        Rule::PositiveU32,
         BOTH_MODES,
         1,
     ));

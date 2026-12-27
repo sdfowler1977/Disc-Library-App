@@ -2095,13 +2095,17 @@ fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
                 push_wrapped(&mut lines, format!("Output formats: {summary}"));
             }
             let summary = format!(
-                "{}  ·  {}  ·  {} Hz / {} ch  ·  tags {}  ·  track sheet {}",
+                "{}  ·  {}  ·  {} Hz / {} ch  ·  tags {}  ·  track sheet {}  ·  {} ({}x verify, {} rereads, jitter {})",
                 response["output_format"].as_str().unwrap_or("flac"),
                 response["name_template"].as_str().unwrap_or(""),
                 response["sample_rate"].as_u64().unwrap_or(0),
                 response["channels"].as_u64().unwrap_or(0),
                 if response["write_tags"].as_bool().unwrap_or(false) { "on" } else { "off" },
                 if response["write_track_sheet"].as_bool().unwrap_or(false) { "on" } else { "off" },
+                response["extraction_mode"].as_str().unwrap_or("secure"),
+                response["verify_reads"].as_u64().unwrap_or(2),
+                response["max_rereads"].as_u64().unwrap_or(8),
+                if response["jitter_correction"].as_bool().unwrap_or(true) { "on" } else { "off" },
             );
             push_wrapped(&mut lines, summary);
             let layout = response["library_layout"].as_str().unwrap_or("");
@@ -2193,11 +2197,15 @@ fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
             }
         }
         "rip" => {
+            let rip_status = response["status"].as_str().unwrap_or("completed");
+            let failed = response["failed"].as_u64().unwrap_or(0);
             let summary = format!(
-                "{}  ·  {}  ·  {} track(s)  ·  {} as {}",
+                "{}  ·  {}  ·  {} ({} written, {} failed)  ·  {} as {}",
                 response["album"].as_str().unwrap_or("—"),
                 response["artist"].as_str().unwrap_or("—"),
+                rip_status,
                 response["written"].as_u64().unwrap_or(0),
+                failed,
                 format_byte_count(response["bytes"].as_u64().unwrap_or(0)),
                 response["output_format"].as_str().unwrap_or("flac"),
             );
@@ -2210,15 +2218,29 @@ fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
                 for track in tracks {
                     let number = track["number"].as_u64().unwrap_or(0);
                     let title = track["title"].as_str().unwrap_or("");
-                    let output = track["output"].as_str().unwrap_or("");
-                    push_wrapped(
-                        &mut lines,
-                        format!(
-                            "Track {number}: {title}  ·  {}",
-                            format_byte_count(track["bytes"].as_u64().unwrap_or(0))
-                        ),
-                    );
-                    push_wrapped(&mut lines, format!("  {output}"));
+                    let track_status = track["status"].as_str().unwrap_or("completed");
+                    if track_status == "failed" {
+                        let reason = track["error"].as_str().unwrap_or("read failed");
+                        push_wrapped(
+                            &mut lines,
+                            format!("Track {number}: {title}  ·  FAILED: {reason}"),
+                        );
+                    } else {
+                        let output = track["output"].as_str().unwrap_or("");
+                        let secure_note = track.get("secure").and_then(|s| s.as_object()).map(|s| {
+                            let rereads = s.get("rereads").and_then(OperationValue::as_u64).unwrap_or(0);
+                            let jitter = s.get("jitter_corrections").and_then(OperationValue::as_u64).unwrap_or(0);
+                            format!("  ·  rereads {rereads}, jitter {jitter}")
+                        }).unwrap_or_default();
+                        push_wrapped(
+                            &mut lines,
+                            format!(
+                                "Track {number}: {title}  ·  {}{secure_note}",
+                                format_byte_count(track["bytes"].as_u64().unwrap_or(0))
+                            ),
+                        );
+                        push_wrapped(&mut lines, format!("  {output}"));
+                    }
                 }
             }
             if let Some(sheet) = response["track_sheet"].as_str().filter(|s| !s.is_empty()) {
@@ -4962,6 +4984,14 @@ impl OperationPanel {
                             | "include_pregap"
                             | "overwrite"
                             | "bitrate_kbps"
+                            | "extraction_mode"
+                            | "verify_reads"
+                            | "max_rereads"
+                            | "jitter_correction"
+                            | "overlap_frames"
+                            | "read_offset_samples"
+                            | "abort_on_unrecoverable"
+                            | "block_frames"
                             | "album"
                             | "artist"
                             | "genre"
@@ -5430,6 +5460,14 @@ impl OperationPanel {
                             | "include_pregap"
                             | "overwrite"
                             | "bitrate_kbps"
+                            | "extraction_mode"
+                            | "verify_reads"
+                            | "max_rereads"
+                            | "jitter_correction"
+                            | "overlap_frames"
+                            | "read_offset_samples"
+                            | "abort_on_unrecoverable"
+                            | "block_frames"
                             | "album"
                             | "artist"
                             | "genre"
@@ -6259,6 +6297,8 @@ impl App {
                     ("write_track_sheet", true),
                     ("include_pregap", false),
                     ("overwrite", false),
+                    ("jitter_correction", true),
+                    ("abort_on_unrecoverable", false),
                 ] {
                     let mut effective = configured[key].as_bool().unwrap_or(default_on);
                     let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault

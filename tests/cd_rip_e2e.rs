@@ -573,6 +573,14 @@ fn the_settings_registry_carries_the_rip_preferences() {
         "cd_rip.include_pregap",
         "cd_rip.overwrite",
         "cd_rip.bitrate_kbps",
+        "cd_rip.extraction_mode",
+        "cd_rip.verify_reads",
+        "cd_rip.max_rereads",
+        "cd_rip.jitter_correction",
+        "cd_rip.overlap_frames",
+        "cd_rip.read_offset_samples",
+        "cd_rip.abort_on_unrecoverable",
+        "cd_rip.block_frames",
     ] {
         assert!(
             registry.descriptors().iter().any(|d| d.key == key),
@@ -819,6 +827,21 @@ fn the_served_mcp_surface_rips_a_disc() {
         "the tool takes a track list"
     );
     assert!(properties.get("action").is_some(), "the tool takes an action");
+    for field in [
+        "extraction_mode",
+        "verify_reads",
+        "max_rereads",
+        "jitter_correction",
+        "overlap_frames",
+        "read_offset_samples",
+        "abort_on_unrecoverable",
+        "block_frames",
+    ] {
+        assert!(
+            properties.get(field).is_some(),
+            "the MCP cd_rip schema exposes {field}"
+        );
+    }
 
     let called = server.call(
         "cd_rip",
@@ -827,6 +850,11 @@ fn the_served_mcp_surface_rips_a_disc() {
             "source": disc.cue.to_string_lossy(),
             "output_dir": library_dir(&scratch).to_string_lossy(),
             "output_format": "wav",
+            "extraction_mode": "secure",
+            "verify_reads": 2,
+            "max_rereads": 4,
+            "jitter_correction": true,
+            "overlap_frames": 2,
         }),
     );
     let text = called["content"][0]["text"]
@@ -838,4 +866,472 @@ fn the_served_mcp_surface_rips_a_disc() {
     );
     assert!(album_dir(&scratch).join("01 - Opening.wav").is_file());
     assert!(album_dir(&scratch).join("02 - Closing.wav").is_file());
+}
+
+// ---------------------------------------------------------------------------
+// Repair regressions covering all 9 findings end-to-end.
+// ---------------------------------------------------------------------------
+
+/// Write an uncompressed 44.1 kHz 16-bit stereo AIFF file.
+fn write_aiff(path: &Path, samples: &[i16]) {
+    let sample_frames = (samples.len() / 2) as u32;
+    let ssnd_data_len = samples.len() as u32 * 2;
+    let ssnd_chunk_size = 8 + ssnd_data_len;
+    let comm_chunk_size = 18u32;
+    let form_size = 4 + (8 + comm_chunk_size) + (8 + ssnd_chunk_size);
+    let mut bytes = Vec::with_capacity(form_size as usize + 8);
+    bytes.extend_from_slice(b"FORM");
+    bytes.extend_from_slice(&form_size.to_be_bytes());
+    bytes.extend_from_slice(b"AIFF");
+    // COMM chunk
+    bytes.extend_from_slice(b"COMM");
+    bytes.extend_from_slice(&comm_chunk_size.to_be_bytes());
+    bytes.extend_from_slice(&2u16.to_be_bytes()); // channels
+    bytes.extend_from_slice(&sample_frames.to_be_bytes());
+    bytes.extend_from_slice(&16u16.to_be_bytes()); // sample size
+    // 44100.0 as 80-bit IEEE 754 extended float: 0x400E 0xAC44 0x0000 0x0000 0x0000
+    bytes.extend_from_slice(&[0x40, 0x0e, 0xac, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    // SSND chunk
+    bytes.extend_from_slice(b"SSND");
+    bytes.extend_from_slice(&ssnd_chunk_size.to_be_bytes());
+    bytes.extend_from_slice(&0u32.to_be_bytes()); // offset
+    bytes.extend_from_slice(&0u32.to_be_bytes()); // blockSize
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_be_bytes());
+    }
+    fs::write(path, bytes).expect("the AIFF file is written");
+}
+
+#[test]
+fn track_metadata_and_templates_cannot_escape_output_dir() {
+    let scratch = Scratch::new("escape");
+    let image = scratch.join("image");
+    fs::create_dir_all(&image).unwrap();
+
+    let samples = sine(440.0, 0.2);
+    let mut pcm = Vec::with_capacity(samples.len() * 2);
+    for s in &samples {
+        pcm.extend_from_slice(&s.to_le_bytes());
+    }
+    let bin = image.join("evil.bin");
+    fs::write(&bin, &pcm).unwrap();
+    let cue = image.join("evil.cue");
+    fs::write(
+        &cue,
+        "\
+TITLE \"../../escaped_album\"
+PERFORMER \"../../../escaped_artist\"
+FILE \"evil.bin\" BINARY
+  TRACK 01 AUDIO
+    TITLE \"../../../../pwned\\track\"
+    PERFORMER \"../evil\"
+    INDEX 01 00:00:00
+",
+    )
+    .unwrap();
+
+    let out_root = scratch.join("safe_library");
+    let resp = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": cue.to_string_lossy(),
+        "output_dir": out_root.to_string_lossy(),
+        "output_format": "wav",
+    }))
+    .expect("malicious disc metadata is sanitized safely");
+
+    assert_eq!(resp["status"], "completed");
+    assert_eq!(resp["written"], 1);
+    let written_path = PathBuf::from(resp["tracks"][0]["output"].as_str().unwrap());
+    assert!(written_path.is_file());
+    let canon_root = fs::canonicalize(&out_root).unwrap();
+    let canon_written = fs::canonicalize(&written_path).unwrap();
+    assert!(
+        canon_written.starts_with(&canon_root),
+        "ripped track {} must stay inside {}",
+        canon_written.display(),
+        canon_root.display()
+    );
+    assert!(!scratch.join("pwned").exists());
+    assert!(!scratch.join("escaped_album").exists());
+
+    // Traversal in name_template is refused outright.
+    let err = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": cue.to_string_lossy(),
+        "output_dir": out_root.to_string_lossy(),
+        "output_format": "wav",
+        "name_template": "../{index} - {title}",
+    }))
+    .expect_err("traversal template must be refused");
+    assert!(err.contains("name template"), "clear refusal: {err}");
+}
+
+#[test]
+fn multi_file_cue_file_kinds_and_synthetic_pregap_work_end_to_end() {
+    let scratch = Scratch::new("multifile");
+    let image = scratch.join("image");
+    fs::create_dir_all(&image).unwrap();
+
+    // 1 second each = 75 frames = 44100 stereo samples.
+    let t1_samples = sine(440.0, 1.0);
+    let t2_samples = sine(554.37, 1.0);
+    // Stored INDEX 00 pregap for Track 3 appended to end of track02.bin (0.2s = 15 frames)
+    let t3_pregap_samples = sine(220.0, 0.2);
+    let t3_samples = sine(659.25, 1.0);
+
+    // File 1: WAVE
+    write_wav(&image.join("track01.wav"), &t1_samples);
+    // File 2: MOTOROLA (big-endian raw 2352-byte frames): Track 2 + Track 3 INDEX 00 stored pregap
+    let mut motorola = Vec::with_capacity((t2_samples.len() + t3_pregap_samples.len()) * 2);
+    for s in t2_samples.iter().chain(t3_pregap_samples.iter()) {
+        motorola.extend_from_slice(&s.to_be_bytes());
+    }
+    fs::write(image.join("track02.bin"), &motorola).unwrap();
+    // File 3: AIFF (big-endian PCM inside FORM/AIFF)
+    write_aiff(&image.join("track03.aiff"), &t3_samples);
+
+    let cue = image.join("multi.cue");
+    fs::write(
+        &cue,
+        "\
+TITLE \"Multi File Suite\"
+PERFORMER \"Quartet\"
+FILE \"track01.wav\" WAVE
+  TRACK 01 AUDIO
+    TITLE \"Wave One\"
+    PREGAP 00:01:00
+    INDEX 01 00:00:00
+FILE \"track02.bin\" MOTOROLA
+  TRACK 02 AUDIO
+    TITLE \"Motorola Two\"
+    PREGAP 00:01:00
+    INDEX 01 00:00:00
+  TRACK 03 AUDIO
+    TITLE \"Aiff Three\"
+    INDEX 00 00:01:00
+FILE \"track03.aiff\" AIFF
+    INDEX 01 00:00:00
+",
+    )
+    .unwrap();
+
+    // Inspect verifies synthetic PREGAP did not truncate Track 1 and INDEX 00 is preserved.
+    let inspected = cd_rip::operation(&json!({
+        "action": "inspect",
+        "source": cue.to_string_lossy(),
+    }))
+    .expect("multi-file CUE inspects cleanly");
+    let trks = inspected["tracks"].as_array().unwrap();
+    assert_eq!(trks.len(), 3);
+    assert_eq!(trks[0]["frames"], 75);
+    assert_eq!(trks[0]["synthetic_pregap_frames"], 75);
+    assert_eq!(trks[1]["frames"], 75);
+    assert_eq!(trks[1]["synthetic_pregap_frames"], 75);
+    assert_eq!(trks[2]["frames"], 75);
+    assert_eq!(trks[2]["stored_pregap_frames"], 15);
+
+    // Rip WITHOUT pregap: every track matches exact original PCM sample-for-sample.
+    let plain = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": cue.to_string_lossy(),
+        "output_dir": scratch.join("plain").to_string_lossy(),
+        "output_format": "wav",
+    }))
+    .expect("multi-file rip without pregap succeeds");
+    assert_eq!(plain["written"], 3);
+    assert_eq!(wav_samples(Path::new(plain["tracks"][0]["output"].as_str().unwrap())), t1_samples);
+    assert_eq!(wav_samples(Path::new(plain["tracks"][1]["output"].as_str().unwrap())), t2_samples);
+    assert_eq!(wav_samples(Path::new(plain["tracks"][2]["output"].as_str().unwrap())), t3_samples);
+
+    // Rip WITH pregap: Track 1 & 2 get 1s synthetic silence; Track 3 gets stored INDEX 00 audio.
+    let with_gap = cd_rip::operation(&json!({
+        "action": "rip",
+        "source": cue.to_string_lossy(),
+        "output_dir": scratch.join("with_gap").to_string_lossy(),
+        "output_format": "wav",
+        "include_pregap": true,
+    }))
+    .expect("multi-file rip with pregap succeeds");
+    let silence_1s = 75 * SECTOR_SAMPLES * 2;
+    let t1_gap = wav_samples(Path::new(with_gap["tracks"][0]["output"].as_str().unwrap()));
+    assert_eq!(t1_gap.len(), silence_1s + t1_samples.len());
+    assert!(t1_gap[..silence_1s].iter().all(|&s| s == 0));
+    assert_eq!(&t1_gap[silence_1s..], &t1_samples[..]);
+
+    let t2_gap = wav_samples(Path::new(with_gap["tracks"][1]["output"].as_str().unwrap()));
+    assert_eq!(t2_gap.len(), silence_1s + t2_samples.len());
+    assert!(t2_gap[..silence_1s].iter().all(|&s| s == 0));
+    assert_eq!(&t2_gap[silence_1s..], &t2_samples[..]);
+
+    let t3_gap = wav_samples(Path::new(with_gap["tracks"][2]["output"].as_str().unwrap()));
+    let mut expected_t3 = t3_pregap_samples.clone();
+    expected_t3.extend_from_slice(&t3_samples);
+    assert_eq!(t3_gap, expected_t3);
+
+    // Unsupported declared file kind (MP3) is refused instead of treated as raw PCM.
+    let bad_cue = image.join("bad.cue");
+    fs::write(&bad_cue, "FILE \"track01.wav\" MP3\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n").unwrap();
+    let bad_err = cd_rip::operation(&json!({
+        "action": "inspect",
+        "source": bad_cue.to_string_lossy(),
+    }))
+    .expect_err("MP3 file kind is refused");
+    assert!(bad_err.contains("MP3"), "refusal names unsupported kind: {bad_err}");
+}
+
+/// Synthetic CD-DA media for testing partial read failures, rereads, jitter, and receipts.
+struct TestDriveMedia {
+    toc: cd_rip::toc::Toc,
+    pcm: Vec<u8>,
+    fail_from_frame: Option<u64>,
+    passes_by_frame: std::collections::BTreeMap<u64, usize>,
+    corrupt_once: std::collections::BTreeMap<u64, Vec<usize>>,
+    io_fail_once: std::collections::BTreeSet<u64>,
+    jitter_by_frame: std::collections::BTreeMap<u64, i32>,
+}
+
+impl TestDriveMedia {
+    fn two_tracks(t1: &[i16], t2: &[i16]) -> Self {
+        let mut pcm = Vec::with_capacity((t1.len() + t2.len()) * 2);
+        for s in t1.iter().chain(t2.iter()) {
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let t1_frames = (t1.len() * 2 / SECTOR_BYTES) as u64;
+        let total_frames = (pcm.len() / SECTOR_BYTES) as u64;
+        let toc = cd_rip::toc::Toc::from_starts(&[(1, 0, None, 1), (2, t1_frames, None, 1)], total_frames);
+        Self {
+            toc,
+            pcm,
+            fail_from_frame: None,
+            passes_by_frame: std::collections::BTreeMap::new(),
+            corrupt_once: std::collections::BTreeMap::new(),
+            io_fail_once: std::collections::BTreeSet::new(),
+            jitter_by_frame: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl cd_rip::media::CddaMedia for TestDriveMedia {
+    fn toc(&mut self) -> Result<cd_rip::toc::Toc, String> {
+        Ok(self.toc.clone())
+    }
+
+    fn cd_text(&mut self) -> Result<Option<cd_rip::cdtext::CdText>, String> {
+        Ok(None)
+    }
+
+    fn read_frames(&mut self, frame: u64, frames: u32) -> Result<Vec<u8>, String> {
+        let pass = {
+            let e = self.passes_by_frame.entry(frame).or_insert(0);
+            let p = *e;
+            *e += 1;
+            p
+        };
+        if let Some(cut) = self.fail_from_frame {
+            if frame + u64::from(frames) > cut {
+                return Err(format!("unreadable scratch at frame {cut}"));
+            }
+        }
+        if pass == 0 && self.io_fail_once.contains(&frame) {
+            return Err(format!("transient drive read fault at frame {frame}"));
+        }
+        let total_samples = self.pcm.len() / 4;
+        let want_samples = frames as usize * SECTOR_SAMPLES;
+        let base_sample = frame as isize * SECTOR_SAMPLES as isize;
+        let shift = self.jitter_by_frame.get(&frame).copied().unwrap_or(0) as isize;
+        let mut out = vec![0u8; want_samples * 4];
+        for i in 0..want_samples {
+            let src = base_sample + (i as isize) - shift;
+            if src >= 0 && (src as usize) < total_samples {
+                let s = src as usize * 4;
+                let d = i * 4;
+                out[d..d + 4].copy_from_slice(&self.pcm[s..s + 4]);
+            }
+        }
+        if pass == 0 {
+            if let Some(idxs) = self.corrupt_once.get(&frame) {
+                for &idx in idxs {
+                    if idx < out.len() {
+                        out[idx] ^= 0xff;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn describe(&self) -> String {
+        "synthetic test drive".to_owned()
+    }
+
+    fn total_frames(&self) -> Option<u64> {
+        Some(self.toc.lead_out_frame)
+    }
+}
+
+#[test]
+fn failed_reads_stage_cleanly_publish_completed_tracks_and_remove_incomplete_wavs() {
+    let scratch = Scratch::new("staged-fail");
+    let t1 = sine(440.0, 0.4); // 30 frames
+    let t2 = sine(660.0, 0.4); // 30 frames (frames 30..60)
+    let mut media = TestDriveMedia::two_tracks(&t1, &t2);
+    // Fail midway through Track 2 (after block 0 of Track 2 has already written WAV bytes!).
+    media.fail_from_frame = Some(45);
+
+    let req: cd_rip::RipRequest = serde_json::from_value(json!({
+        "action": "rip",
+        "output_dir": library_dir(&scratch).to_string_lossy(),
+        "output_format": "wav",
+        "extraction_mode": "burst",
+        "block_frames": 10,
+        "album": "Staged Album",
+        "artist": "Staged Artist",
+    }))
+    .unwrap();
+
+    let resp = cd_rip::rip_with_media(&req, &mut media).expect("returns truthful per-track report");
+    assert_eq!(resp["status"], "partial");
+    assert_eq!(resp["written"], 1);
+    assert_eq!(resp["failed"], 1);
+
+    let tracks = resp["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 2);
+    assert_eq!(tracks[0]["status"], "completed");
+    assert_eq!(tracks[1]["status"], "failed");
+    assert!(tracks[1]["output"].is_null());
+    assert!(tracks[1]["error"].as_str().unwrap().contains("unreadable scratch"));
+
+    // Track 1 is published and exact; Track 2 has NO partial WAV and NO leftover staging file!
+    let album = library_dir(&scratch).join("Music").join("Staged Artist").join("Staged Album");
+    let t1_path = PathBuf::from(tracks[0]["output"].as_str().unwrap());
+    assert_eq!(wav_samples(&t1_path), t1);
+    assert!(!album.join("02 - Track 02.wav").exists(), "no partial WAV left behind");
+    for entry in fs::read_dir(&album).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!name.contains(".staging-"), "no leftover staging file: {name}");
+    }
+}
+
+#[test]
+fn descriptive_sha256_read_failure_does_not_turn_completed_output_into_failure() {
+    let scratch = Scratch::new("sha-desc");
+    let t1 = sine(440.0, 0.2);
+    let t2 = sine(660.0, 0.2);
+    let mut media = TestDriveMedia::two_tracks(&t1, &t2);
+    let req: cd_rip::RipRequest = serde_json::from_value(json!({
+        "action": "rip",
+        "output_dir": library_dir(&scratch).to_string_lossy(),
+        "output_format": "wav",
+        "tracks": [1],
+        "album": "Receipt Album",
+        "artist": "Receipt Artist",
+    }))
+    .unwrap();
+
+    let resp = cd_rip::rip_with_media_and_hasher(&req, &mut media, |_| {
+        Err("simulated post-write readback error".to_owned())
+    })
+    .expect("completed track stays completed even if descriptive SHA-256 read fails");
+
+    assert_eq!(resp["status"], "completed");
+    assert_eq!(resp["written"], 1);
+    assert_eq!(resp["failed"], 0);
+    let track = &resp["tracks"][0];
+    assert_eq!(track["status"], "completed");
+    assert!(track["sha256"].is_null());
+    assert!(track["sha256_error"]
+        .as_str()
+        .unwrap()
+        .contains("simulated post-write readback error"));
+    let out_path = PathBuf::from(track["output"].as_str().unwrap());
+    assert_eq!(wav_samples(&out_path), t1);
+}
+
+#[test]
+fn secure_extraction_rereads_and_jitter_correction_recover_bit_exact_audio() {
+    let scratch = Scratch::new("secure-e2e");
+    let t1 = sine(440.0, 0.4); // 30 frames (0..30)
+    let t2 = sine(587.33, 0.4); // 30 frames (30..60)
+    let mut media = TestDriveMedia::two_tracks(&t1, &t2);
+    // Track 1: corrupt pass 0 at frame 0, inject transient I/O error at block 1 (frame 8 with 2-frame overlap).
+    media.corrupt_once.insert(0, vec![120, 121, 900]);
+    media.io_fail_once.insert(8);
+    // Track 2: inject +19 sample jitter at block 1 (frame 38) and -27 sample jitter at block 2 (frame 48).
+    media.jitter_by_frame.insert(38, 19);
+    media.jitter_by_frame.insert(48, -27);
+
+    let req: cd_rip::RipRequest = serde_json::from_value(json!({
+        "action": "rip",
+        "output_dir": library_dir(&scratch).to_string_lossy(),
+        "output_format": "wav",
+        "extraction_mode": "secure",
+        "verify_reads": 2,
+        "max_rereads": 6,
+        "jitter_correction": true,
+        "overlap_frames": 2,
+        "abort_on_unrecoverable": true,
+        "block_frames": 10,
+        "album": "Secure Album",
+        "artist": "Secure Artist",
+    }))
+    .unwrap();
+
+    let resp = cd_rip::rip_with_media(&req, &mut media).expect("secure rip succeeds");
+    assert_eq!(resp["status"], "completed");
+    assert_eq!(resp["written"], 2);
+    assert_eq!(resp["failed"], 0);
+
+    let tr1 = &resp["tracks"][0];
+    let tr2 = &resp["tracks"][1];
+    assert_eq!(wav_samples(Path::new(tr1["output"].as_str().unwrap())), t1);
+    assert_eq!(wav_samples(Path::new(tr2["output"].as_str().unwrap())), t2);
+    assert_eq!(tr1["secure"]["verified"], true);
+    assert!(tr1["secure"]["rereads"].as_u64().unwrap() >= 2);
+    assert_eq!(tr1["secure"]["recovered_blocks"], 2);
+    assert_eq!(tr2["secure"]["verified"], true);
+    assert!(tr2["secure"]["jitter_corrections"].as_u64().unwrap() >= 2);
+    assert_eq!(tr2["secure"]["max_jitter_samples"], 27);
+}
+
+#[test]
+fn drive_toc_skips_data_tracks_and_windows_cdda_is_implemented() {
+    // Mixed-mode & CD-Extra filtering keeps audio tracks only and clips audio before data tracks.
+    let toc = cd_rip::toc::Toc::from_drive_entries(
+        &[(1, 150, true), (2, 1000, true), (3, 2000, false)],
+        5000,
+    )
+    .expect("audio tracks kept");
+    assert_eq!(toc.tracks.len(), 2);
+    assert_eq!(toc.tracks[1].end_frame, 1999);
+
+    // MMC CD-TEXT CDB uses opcode 0x43 format 0x05 (never 0xbe).
+    let cdb = disc_os_ffi::cdda::build_read_cd_text_cdb(1024);
+    assert_eq!(cdb[0], 0x43);
+    assert_eq!(cdb[2], 0x05);
+    assert_eq!(u16::from_be_bytes([cdb[7], cdb[8]]), 1024);
+
+    // On Windows, opening a non-existent device path exercises native Win32 CreateFileW
+    // and returns an OS error rather than ErrorKind::Unsupported.
+    #[cfg(windows)]
+    {
+        let err = disc_os_ffi::cdda::CddaDrive::open(Path::new(r"\\.\CdRom254"))
+            .err()
+            .expect("non-existent device fails");
+        assert_ne!(
+            err.kind(),
+            std::io::ErrorKind::Unsupported,
+            "Windows CD-DA drive access must be natively implemented, not Unsupported: {err}"
+        );
+    }
+
+    // Status exposes all configurable secure extraction parameters.
+    let st = cd_rip::operation(&json!({"action": "status"})).unwrap();
+    assert_eq!(st["extraction_mode"], "secure");
+    assert_eq!(st["verify_reads"], 2);
+    assert_eq!(st["max_rereads"], 8);
+    assert_eq!(st["jitter_correction"], true);
+    assert_eq!(st["overlap_frames"], 2);
+    assert_eq!(st["read_offset_samples"], 0);
+    assert_eq!(st["abort_on_unrecoverable"], false);
+    assert_eq!(st["block_frames"], 75);
 }

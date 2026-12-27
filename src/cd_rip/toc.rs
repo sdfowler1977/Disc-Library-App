@@ -20,18 +20,23 @@ pub fn msf_to_frame(minute: u8, second: u8, frame: u8) -> u64 {
 pub struct Track {
     /// The Red Book track number, counting from one.
     pub number: u8,
-    /// The frame the track's audio starts at.
+    /// The frame the track's audio starts at (`INDEX 01`).
     pub start_frame: u64,
     /// The frame the track's audio ends at, inclusive.
     pub end_frame: u64,
-    /// The frame the track's pregap starts at, when the disc gives one.
+    /// The frame the track's stored pregap starts at (`INDEX 00`), when the
+    /// disc image stores pregap frames before `INDEX 01`.
     pub pregap_start_frame: Option<u64>,
+    /// Synthetic silence pregap frames declared by a CUE `PREGAP` directive
+    /// that are not stored in the image file.
+    pub synthetic_pregap_frames: u64,
     /// The index the track's audio starts at.
     pub index: u8,
 }
 
 impl Track {
-    /// The number of audio frames the track holds.
+    /// The number of audio frames the track holds (from `INDEX 01` through
+    /// `end_frame`, inclusive).
     pub fn frames(&self) -> u64 {
         self.end_frame.saturating_sub(self.start_frame) + 1
     }
@@ -51,19 +56,26 @@ impl Track {
         frames_to_msf(self.end_frame)
     }
 
-    /// The number of frames the pregap holds, when the disc gives one.
-    pub fn pregap_frames(&self) -> u64 {
+    /// The number of stored pregap frames (`INDEX 00` to `INDEX 01`).
+    pub fn stored_pregap_frames(&self) -> u64 {
         match self.pregap_start_frame {
             Some(start) => self.start_frame.saturating_sub(start),
             None => 0,
         }
+    }
+
+    /// The total number of pregap frames (stored `INDEX 00` plus synthetic
+    /// `PREGAP` silence).
+    pub fn pregap_frames(&self) -> u64 {
+        self.stored_pregap_frames()
+            .saturating_add(self.synthetic_pregap_frames)
     }
 }
 
 /// The disc's table of contents.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Toc {
-    /// The tracks, in the order the disc holds them.
+    /// The audio tracks, in the order the disc holds them.
     pub tracks: Vec<Track>,
     /// The frame the lead-out starts at.
     pub lead_out_frame: u64,
@@ -90,29 +102,88 @@ impl Toc {
     ///
     /// Every track runs until the frame before the next track starts, and
     /// the last track runs until the frame before the lead-out. A track
-    /// that carries a pregap owns it, so the track before it stops at the
-    /// frame the pregap starts at.
+    /// that carries a stored `INDEX 00` pregap owns those stored frames, so
+    /// the track before it stops at the frame the stored pregap starts at.
     pub fn from_starts(starts: &[(u8, u64, Option<u64>, u8)], lead_out_frame: u64) -> Self {
-        let mut tracks = Vec::with_capacity(starts.len());
-        for (index, (number, start_frame, pregap_start_frame, index_point)) in starts.iter().enumerate() {
-            let end_frame = match starts.get(index + 1) {
-                Some((_, next_start, next_pregap, _)) => next_pregap
-                    .unwrap_or(*next_start)
+        let descriptors: Vec<(u8, u64, Option<u64>, u64, u8)> = starts
+            .iter()
+            .map(|&(number, start, pregap_start, index)| (number, start, pregap_start, 0, index))
+            .collect();
+        Self::from_descriptors(&descriptors, lead_out_frame)
+    }
+
+    /// Build the table of contents from full track descriptors including
+    /// separate stored (`INDEX 00`) and synthetic (`PREGAP`) pregaps.
+    ///
+    /// Synthetic `PREGAP` silence is not stored in the image stream, so it
+    /// never truncates the preceding track.
+    pub fn from_descriptors(
+        descriptors: &[(u8, u64, Option<u64>, u64, u8)],
+        lead_out_frame: u64,
+    ) -> Self {
+        let mut tracks = Vec::with_capacity(descriptors.len());
+        for (index, &(number, start_frame, pregap_start_frame, synthetic_pregap_frames, index_point)) in
+            descriptors.iter().enumerate()
+        {
+            let end_frame = match descriptors.get(index + 1) {
+                Some(&(_, next_start, next_pregap, _, _)) => next_pregap
+                    .unwrap_or(next_start)
                     .saturating_sub(1),
                 None => lead_out_frame.saturating_sub(1),
             };
             tracks.push(Track {
-                number: *number,
-                start_frame: *start_frame,
-                end_frame: end_frame.max(*start_frame),
-                pregap_start_frame: *pregap_start_frame,
-                index: *index_point,
+                number,
+                start_frame,
+                end_frame: end_frame.max(start_frame),
+                pregap_start_frame,
+                synthetic_pregap_frames,
+                index: index_point,
             });
         }
         Toc {
             tracks,
             lead_out_frame,
         }
+    }
+
+    /// Build an audio-only TOC from raw drive TOC entries `(track, start_frame, is_audio)`.
+    ///
+    /// Track end boundaries are computed against the full disc track table
+    /// *before* skipping non-audio tracks, so an audio track immediately
+    /// preceding a data track (such as a CD-Extra session) stops before the
+    /// data track begins rather than reading data sectors as audio.
+    pub fn from_drive_entries(
+        entries: &[(u8, u64, bool)],
+        lead_out_frame: u64,
+    ) -> Result<Self, String> {
+        let mut tracks = Vec::new();
+        for (idx, &(number, start_frame, is_audio)) in entries.iter().enumerate() {
+            if !is_audio {
+                continue;
+            }
+            let next_boundary = entries
+                .get(idx + 1)
+                .map(|&(_, next_start, _)| next_start)
+                .unwrap_or(lead_out_frame);
+            if next_boundary <= start_frame {
+                continue;
+            }
+            tracks.push(Track {
+                number,
+                start_frame,
+                end_frame: next_boundary - 1,
+                pregap_start_frame: None,
+                synthetic_pregap_frames: 0,
+                index: 1,
+            });
+        }
+        if tracks.is_empty() {
+            return Err("the disc contains no audio tracks".to_owned());
+        }
+        Ok(Toc {
+            tracks,
+            lead_out_frame,
+        })
     }
 }
 
@@ -159,5 +230,51 @@ mod tests {
         assert_eq!(toc.track(1).unwrap().frames(), 150);
         assert_eq!(toc.track(2).unwrap().pregap_frames(), 150);
         assert_eq!(toc.track(2).unwrap().frames(), 150);
+    }
+
+    #[test]
+    fn synthetic_pregap_does_not_truncate_previous_track() {
+        let toc = Toc::from_descriptors(
+            &[(1, 0, None, 150, 1), (2, 300, None, 150, 1)],
+            600,
+        );
+        assert_eq!(toc.track(1).unwrap().end_frame, 299);
+        assert_eq!(toc.track(1).unwrap().frames(), 300);
+        assert_eq!(toc.track(1).unwrap().synthetic_pregap_frames, 150);
+        assert_eq!(toc.track(1).unwrap().pregap_frames(), 150);
+        assert_eq!(toc.track(2).unwrap().start_frame, 300);
+        assert_eq!(toc.track(2).unwrap().synthetic_pregap_frames, 150);
+        assert_eq!(toc.track(2).unwrap().pregap_frames(), 150);
+    }
+
+    #[test]
+    fn drive_entries_skip_data_tracks_and_preserve_audio_boundaries() {
+        // CD-Extra: tracks 1 & 2 audio, track 3 data, lead-out at 20000
+        let toc = Toc::from_drive_entries(
+            &[(1, 150, true), (2, 5000, true), (3, 10000, false)],
+            20000,
+        )
+        .expect("audio tracks remain");
+        assert_eq!(toc.tracks.len(), 2);
+        assert_eq!(toc.tracks[0].number, 1);
+        assert_eq!(toc.tracks[0].end_frame, 4999);
+        assert_eq!(toc.tracks[1].number, 2);
+        assert_eq!(toc.tracks[1].end_frame, 9999);
+
+        // Mixed-mode: track 1 data, tracks 2 & 3 audio
+        let mixed = Toc::from_drive_entries(
+            &[(1, 150, false), (2, 5000, true), (3, 10000, true)],
+            15000,
+        )
+        .expect("audio tracks remain");
+        assert_eq!(mixed.tracks.len(), 2);
+        assert_eq!(mixed.tracks[0].number, 2);
+        assert_eq!(mixed.tracks[0].start_frame, 5000);
+        assert_eq!(mixed.tracks[0].end_frame, 9999);
+        assert_eq!(mixed.tracks[1].number, 3);
+        assert_eq!(mixed.tracks[1].end_frame, 14999);
+
+        // Data-only disc is refused cleanly
+        assert!(Toc::from_drive_entries(&[(1, 150, false)], 10000).is_err());
     }
 }

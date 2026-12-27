@@ -6255,6 +6255,29 @@ impl Desktop {
                         "minimum": 16,
                         "maximum": 2304
                     },
+                    "extraction_mode": {
+                        "type": "string",
+                        "enum": crate::cd_rip::EXTRACTION_MODES
+                    },
+                    "verify_reads": {
+                        "type": "integer",
+                        "minimum": 1
+                    },
+                    "max_rereads": {
+                        "type": "integer",
+                        "minimum": 0
+                    },
+                    "jitter_correction": {"type": "boolean"},
+                    "overlap_frames": {
+                        "type": "integer",
+                        "minimum": 0
+                    },
+                    "read_offset_samples": {"type": "integer"},
+                    "abort_on_unrecoverable": {"type": "boolean"},
+                    "block_frames": {
+                        "type": "integer",
+                        "minimum": 1
+                    },
                     "album": {"type": "string"},
                     "artist": {"type": "string"},
                     "genre": {"type": "string"},

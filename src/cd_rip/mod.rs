@@ -5,27 +5,35 @@
 //! selected tracks into the library as audio files that carry the disc's
 //! own metadata.
 //!
-//! The audio itself is never held whole: the sectors arrive in blocks and go
-//! straight into the file being written. A WAV file takes them as they come;
-//! the other containers are rendered by the product's own encoders, which
-//! take the whole track.
+//! Tracks are written to hidden staging files inside the album directory and
+//! published atomically only after extraction and encoding complete cleanly,
+//! so failed reads never leave partial files behind.
 //!
 //! This is intake. Mastering an audio CD, and burning one, belong to the
 //! disc mastering engine.
 
 pub mod cdtext;
 pub mod media;
+pub mod secure;
 pub mod toc;
 pub mod writer;
 
 use crate::audio_track_splitter::stream::OutputFormat;
 use crate::audio_track_splitter::tags::TrackTags;
-use media::{CddaMedia, Source, READ_BLOCK_FRAMES};
+use media::{CddaMedia, Source};
+use secure::{
+    ExtractionMode, SecureConfig, SecureTrackReport, DEFAULT_ABORT_ON_UNRECOVERABLE,
+    DEFAULT_BLOCK_FRAMES, DEFAULT_EXTRACTION_MODE, DEFAULT_JITTER_CORRECTION,
+    DEFAULT_MAX_REREADS, DEFAULT_OVERLAP_FRAMES, DEFAULT_READ_OFFSET_SAMPLES,
+    DEFAULT_VERIFY_READS, EXTRACTION_MODE_CHOICES,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The result type every entry point of this operation returns.
 pub type R<T> = Result<T, String>;
@@ -34,6 +42,9 @@ pub type R<T> = Result<T, String>;
 pub const OUTPUT_FORMAT_CHOICES: &[&str] = &[
     "wav", "flac", "mp3", "mp2", "ogg", "opus", "m4a", "alac", "aiff",
 ];
+
+/// Re-exported extraction mode choices for settings and schema wiring.
+pub const EXTRACTION_MODES: &[&str] = EXTRACTION_MODE_CHOICES;
 
 /// The container a ripped track is written in when the caller names none.
 pub const DEFAULT_OUTPUT_FORMAT: &str = "flac";
@@ -65,6 +76,8 @@ pub const UNKNOWN_ARTIST: &str = "Unknown Artist";
 /// The name given to an album whose title the disc does not carry.
 pub const UNKNOWN_ALBUM: &str = "Unknown Album";
 
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// The fields that may be persisted as saved defaults for `cd_rip`.
 ///
 /// Request-specific fields (`action`, `source`, `output_dir`, `tracks`,
@@ -79,6 +92,14 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "include_pregap",
     "overwrite",
     "bitrate_kbps",
+    "extraction_mode",
+    "verify_reads",
+    "max_rereads",
+    "jitter_correction",
+    "overlap_frames",
+    "read_offset_samples",
+    "abort_on_unrecoverable",
+    "block_frames",
 ];
 
 /// The operation input, with every field this operation understands.
@@ -120,6 +141,30 @@ pub struct RipRequest {
     /// The bitrate a lossy container is written at.
     #[serde(default)]
     pub bitrate_kbps: Option<u32>,
+    /// Extraction mode: `burst` or `secure`.
+    #[serde(default)]
+    pub extraction_mode: Option<String>,
+    /// Number of matching read passes required per block in secure mode.
+    #[serde(default)]
+    pub verify_reads: Option<u32>,
+    /// Maximum additional rereads per block on mismatch or read error.
+    #[serde(default)]
+    pub max_rereads: Option<u32>,
+    /// Whether overlap-based sample-accurate jitter correction is active.
+    #[serde(default)]
+    pub jitter_correction: Option<bool>,
+    /// Number of overlapping CD-DA frames read across block boundaries.
+    #[serde(default)]
+    pub overlap_frames: Option<u32>,
+    /// Drive read sample offset compensation in stereo samples.
+    #[serde(default)]
+    pub read_offset_samples: Option<i32>,
+    /// Whether to fail a track when rereads do not reach consensus.
+    #[serde(default)]
+    pub abort_on_unrecoverable: Option<bool>,
+    /// Number of CD-DA frames requested per read block.
+    #[serde(default)]
+    pub block_frames: Option<u32>,
     /// The album title that replaces the one the disc carries.
     #[serde(default)]
     pub album: Option<String>,
@@ -145,6 +190,7 @@ pub struct RipSettings {
     pub include_pregap: bool,
     pub overwrite: bool,
     pub bitrate_kbps: u32,
+    pub secure: SecureConfig,
 }
 
 /// Run one audio CD rip operation.
@@ -224,6 +270,31 @@ fn settings_from(request: &RipRequest) -> R<RipSettings> {
             "cd_rip: bitrate_kbps must be between 16 and 2304 kbps, got {bitrate_kbps}"
         ));
     }
+    let mode = ExtractionMode::parse(
+        request
+            .extraction_mode
+            .as_deref()
+            .unwrap_or(DEFAULT_EXTRACTION_MODE),
+    )?;
+    let verify_reads = request.verify_reads.unwrap_or(DEFAULT_VERIFY_READS);
+    if verify_reads == 0 {
+        return Err("cd_rip: verify_reads must be at least 1".to_owned());
+    }
+    let max_rereads = request.max_rereads.unwrap_or(DEFAULT_MAX_REREADS);
+    let jitter_correction = request
+        .jitter_correction
+        .unwrap_or(DEFAULT_JITTER_CORRECTION);
+    let overlap_frames = request.overlap_frames.unwrap_or(DEFAULT_OVERLAP_FRAMES);
+    let read_offset_samples = request
+        .read_offset_samples
+        .unwrap_or(DEFAULT_READ_OFFSET_SAMPLES);
+    let abort_on_unrecoverable = request
+        .abort_on_unrecoverable
+        .unwrap_or(DEFAULT_ABORT_ON_UNRECOVERABLE);
+    let block_frames = request.block_frames.unwrap_or(DEFAULT_BLOCK_FRAMES);
+    if block_frames == 0 {
+        return Err("cd_rip: block_frames must be at least 1".to_owned());
+    }
     Ok(RipSettings {
         output_format,
         name_template: name_template.to_owned(),
@@ -232,6 +303,16 @@ fn settings_from(request: &RipRequest) -> R<RipSettings> {
         include_pregap: request.include_pregap.unwrap_or(DEFAULT_INCLUDE_PREGAP),
         overwrite: request.overwrite.unwrap_or(DEFAULT_OVERWRITE),
         bitrate_kbps,
+        secure: SecureConfig {
+            mode,
+            verify_reads,
+            max_rereads,
+            jitter_correction,
+            overlap_frames,
+            read_offset_samples,
+            abort_on_unrecoverable,
+            block_frames,
+        },
     })
 }
 
@@ -241,6 +322,7 @@ fn status(settings: &RipSettings) -> R<Value> {
         "action": "status",
         "capabilities": ["status", "drives", "inspect", "cdtext", "rip"],
         "output_formats": OUTPUT_FORMAT_CHOICES,
+        "extraction_modes": EXTRACTION_MODE_CHOICES,
         "output_format": settings.output_format,
         "name_template": settings.name_template,
         "write_tags": settings.write_tags,
@@ -248,6 +330,14 @@ fn status(settings: &RipSettings) -> R<Value> {
         "include_pregap": settings.include_pregap,
         "overwrite": settings.overwrite,
         "bitrate_kbps": settings.bitrate_kbps,
+        "extraction_mode": settings.secure.mode.as_str(),
+        "verify_reads": settings.secure.verify_reads,
+        "max_rereads": settings.secure.max_rereads,
+        "jitter_correction": settings.secure.jitter_correction,
+        "overlap_frames": settings.secure.overlap_frames,
+        "read_offset_samples": settings.secure.read_offset_samples,
+        "abort_on_unrecoverable": settings.secure.abort_on_unrecoverable,
+        "block_frames": settings.secure.block_frames,
         "sample_rate": writer::SAMPLE_RATE,
         "channels": writer::CHANNELS,
         "frame_bytes": media::FRAME_BYTES,
@@ -264,15 +354,22 @@ fn drives() -> R<Value> {
     Ok(json!({ "action": "drives", "drives": drives }))
 }
 
-/// The disc behind a source, with its table of contents and its CD-TEXT.
-struct Disc {
-    source: Source,
+/// The disc metadata collected when opening a source.
+struct DiscInfo {
     toc: toc::Toc,
     cd_text: Option<cdtext::CdText>,
     cd_text_error: Option<String>,
+    sheet_album: Option<String>,
+    sheet_artist: Option<String>,
     sheet_titles: std::collections::BTreeMap<u8, (Option<String>, Option<String>)>,
     sheet_genre: Option<String>,
     sheet_date: Option<String>,
+}
+
+/// The disc behind a source, with its table of contents and its CD-TEXT.
+struct Disc {
+    source: Source,
+    info: DiscInfo,
 }
 
 /// Open a source and read its table of contents and its CD-TEXT.
@@ -284,25 +381,34 @@ fn open_disc(source_path: &str) -> R<Disc> {
         Ok(text) => (text, None),
         Err(reason) => (None, Some(reason)),
     };
-    let sheet_titles = match &source {
-        Source::Image(image) => image.sheet_titles().clone(),
-        Source::Drive(_) => std::collections::BTreeMap::new(),
-    };
-    let (sheet_genre, sheet_date) = match &source {
+    let (sheet_album, sheet_artist, sheet_titles, sheet_genre, sheet_date) = match &source {
         Source::Image(image) => (
+            image.sheet_album().map(str::to_owned),
+            image.sheet_artist().map(str::to_owned),
+            image.sheet_titles().clone(),
             image.sheet_genre().map(str::to_owned),
             image.sheet_date().map(str::to_owned),
         ),
-        Source::Drive(_) => (None, None),
+        Source::Drive(_) => (
+            None,
+            None,
+            std::collections::BTreeMap::new(),
+            None,
+            None,
+        ),
     };
     Ok(Disc {
         source,
-        toc,
-        cd_text,
-        cd_text_error,
-        sheet_titles,
-        sheet_genre,
-        sheet_date,
+        info: DiscInfo {
+            toc,
+            cd_text,
+            cd_text_error,
+            sheet_album,
+            sheet_artist,
+            sheet_titles,
+            sheet_genre,
+            sheet_date,
+        },
     })
 }
 
@@ -326,10 +432,13 @@ struct DiscMeta {
 }
 
 /// Read the metadata a disc carries.
-fn disc_meta(disc: &Disc, request: &RipRequest) -> (DiscMeta, std::collections::BTreeMap<u8, TrackMeta>) {
+fn disc_meta(
+    info: &DiscInfo,
+    request: &RipRequest,
+) -> (DiscMeta, std::collections::BTreeMap<u8, TrackMeta>) {
     let mut meta = DiscMeta::default();
     let mut tracks: std::collections::BTreeMap<u8, TrackMeta> = std::collections::BTreeMap::new();
-    if let Some(text) = &disc.cd_text {
+    if let Some(text) = &info.cd_text {
         meta.album = text.album_title.clone();
         meta.genre = text.genre.clone();
         for (number, track) in &text.tracks {
@@ -345,7 +454,7 @@ fn disc_meta(disc: &Disc, request: &RipRequest) -> (DiscMeta, std::collections::
             );
         }
     }
-    for (number, (title, performer)) in &disc.sheet_titles {
+    for (number, (title, performer)) in &info.sheet_titles {
         let entry = tracks.entry(*number).or_default();
         if entry.title.is_none() {
             entry.title = title.clone();
@@ -354,13 +463,17 @@ fn disc_meta(disc: &Disc, request: &RipRequest) -> (DiscMeta, std::collections::
             entry.performer = performer.clone();
         }
     }
-    // A sheet records the genre and the date of the disc itself, so they
-    // stand in when the CD-TEXT carries neither.
+    if meta.album.is_none() {
+        meta.album = info.sheet_album.clone();
+    }
+    if meta.artist.is_none() {
+        meta.artist = info.sheet_artist.clone();
+    }
     if meta.genre.is_none() {
-        meta.genre = disc.sheet_genre.clone();
+        meta.genre = info.sheet_genre.clone();
     }
     if meta.year.is_none() {
-        meta.year = disc.sheet_date.clone();
+        meta.year = info.sheet_date.clone();
     }
     if let Some(album) = request.album.as_ref().filter(|a| !a.trim().is_empty()) {
         meta.album = Some(album.trim().to_owned());
@@ -408,10 +521,11 @@ fn inspect(request: &RipRequest) -> R<Value> {
         "cd_rip: the inspect action needs a source: an optical drive or a disc image",
     )?;
     let disc = open_disc(source_path)?;
-    let (meta, tracks) = disc_meta(&disc, request);
+    let (meta, tracks) = disc_meta(&disc.info, request);
     let artist = album_artist(&meta, &tracks);
     let album = meta.album.clone().unwrap_or_else(|| UNKNOWN_ALBUM.to_owned());
     let track_values: Vec<Value> = disc
+        .info
         .toc
         .tracks
         .iter()
@@ -426,11 +540,13 @@ fn inspect(request: &RipRequest) -> R<Value> {
                 "frames": track.frames(),
                 "duration_ms": track.duration_ms(),
                 "pregap_frames": track.pregap_frames(),
+                "stored_pregap_frames": track.stored_pregap_frames(),
+                "synthetic_pregap_frames": track.synthetic_pregap_frames,
             })
         })
         .collect();
     let source_kind = disc.source.describe();
-    let cd_text_value = match (&disc.cd_text, &disc.cd_text_error) {
+    let cd_text_value = match (&disc.info.cd_text, &disc.info.cd_text_error) {
         (Some(text), _) => json!({
             "present": true,
             "album_title": text.album_title,
@@ -453,8 +569,8 @@ fn inspect(request: &RipRequest) -> R<Value> {
         "album": album,
         "artist": artist,
         "genre": meta.genre,
-        "total_frames": disc.toc.total_frames(),
-        "duration_ms": disc.toc.duration_ms(),
+        "total_frames": disc.info.toc.total_frames(),
+        "duration_ms": disc.info.toc.duration_ms(),
         "cd_text": cd_text_value,
         "tracks": track_values,
     }))
@@ -467,9 +583,9 @@ fn cd_text_action(request: &RipRequest) -> R<Value> {
         .as_deref()
         .ok_or("cd_rip: the cdtext action needs a source: an optical drive or a disc image")?;
     let disc = open_disc(source_path)?;
-    let (meta, tracks) = disc_meta(&disc, request);
+    let (meta, tracks) = disc_meta(&disc.info, request);
     let source_kind = disc.source.describe();
-    let cd_text_value = match (&disc.cd_text, &disc.cd_text_error) {
+    let cd_text_value = match (&disc.info.cd_text, &disc.info.cd_text_error) {
         (Some(text), _) => {
             let packs: Vec<Value> = text
                 .packs
@@ -548,20 +664,135 @@ fn pack_kind_name(kind: cdtext::PackKind) -> &'static str {
     }
 }
 
-/// What one ripped track produced.
+/// What one ripped track produced (or why it failed).
 #[derive(Debug, Clone, Serialize)]
 struct RippedTrack {
     number: u8,
+    status: String,
     title: String,
     performer: String,
     album: String,
     start_msf: String,
     frames: u64,
     duration_ms: u64,
-    output: String,
+    output: Option<String>,
     bytes: u64,
-    sha256: String,
+    sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sha256_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
     tags: TrackTags,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secure: Option<SecureTrackReport>,
+}
+
+/// RAII staged output file that deletes its temporary staging file on drop
+/// unless published to `final_path`.
+struct StagedOutput {
+    staging_path: PathBuf,
+    final_path: PathBuf,
+    published: bool,
+}
+
+impl StagedOutput {
+    fn new(final_path: PathBuf) -> R<Self> {
+        let parent = final_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                format!(
+                    "cd_rip: output path {} has no parent directory",
+                    final_path.display()
+                )
+            })?;
+        let name = final_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| {
+                format!(
+                    "cd_rip: output path {} has no file name",
+                    final_path.display()
+                )
+            })?;
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let staging_path = parent.join(format!(".{name}.staging-{pid}-{seq}.tmp"));
+        Ok(Self {
+            staging_path,
+            final_path,
+            published: false,
+        })
+    }
+
+    fn staging_path(&self) -> &Path {
+        &self.staging_path
+    }
+
+    fn publish(mut self, overwrite: bool) -> R<()> {
+        refuse_existing(&self.final_path, overwrite)?;
+        if !overwrite {
+            fs::rename(&self.staging_path, &self.final_path).map_err(|e| {
+                format!(
+                    "Cannot publish {} from staging file: {e}",
+                    self.final_path.display()
+                )
+            })?;
+            self.published = true;
+            return Ok(());
+        }
+
+        // Overwrite path: try direct atomic rename first (succeeds on POSIX),
+        // and if the destination already exists (e.g. on Windows), swap via a
+        // temporary backup so an error never loses the pre-existing file.
+        match fs::rename(&self.staging_path, &self.final_path) {
+            Ok(()) => {
+                self.published = true;
+                Ok(())
+            }
+            Err(first_err) => {
+                if fs::symlink_metadata(&self.final_path).is_err() {
+                    return Err(format!(
+                        "Cannot publish {} from staging file: {first_err}",
+                        self.final_path.display()
+                    ));
+                }
+                let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+                let backup = self.final_path.with_extension(format!(
+                    "replace-{}-{seq}.tmp",
+                    std::process::id()
+                ));
+                fs::rename(&self.final_path, &backup).map_err(|e| {
+                    format!(
+                        "Cannot stage replacement of {}: {e}",
+                        self.final_path.display()
+                    )
+                })?;
+                match fs::rename(&self.staging_path, &self.final_path) {
+                    Ok(()) => {
+                        let _ = fs::remove_file(&backup);
+                        self.published = true;
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let _ = fs::rename(&backup, &self.final_path);
+                        Err(format!(
+                            "Cannot publish {} from staging file: {e}",
+                            self.final_path.display()
+                        ))
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for StagedOutput {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_file(&self.staging_path);
+        }
+    }
 }
 
 /// Rip the selected tracks of a disc into the library.
@@ -570,26 +801,97 @@ fn rip(request: &RipRequest, settings: &RipSettings) -> R<Value> {
         .source
         .as_deref()
         .ok_or("cd_rip: the rip action needs a source: an optical drive or a disc image")?;
-    let output_dir = request
+    let mut disc = open_disc(source_path)?;
+    rip_loaded(request, settings, source_path, &mut disc.source, &disc.info, sha256_of)
+}
+
+/// Rip from any [`CddaMedia`] implementation (used for direct hardware/fault testing).
+pub fn rip_with_media<M: CddaMedia>(request: &RipRequest, media: &mut M) -> R<Value> {
+    rip_with_media_and_hasher(request, media, sha256_of)
+}
+
+/// Rip from any [`CddaMedia`] with a caller-supplied descriptive SHA-256 reader.
+pub fn rip_with_media_and_hasher<M, H>(
+    request: &RipRequest,
+    media: &mut M,
+    hasher: H,
+) -> R<Value>
+where
+    M: CddaMedia,
+    H: FnMut(&Path) -> R<String>,
+{
+    let settings = settings_from(request)?;
+    let toc = media.toc()?;
+    let (cd_text, cd_text_error) = match media.cd_text() {
+        Ok(text) => (text, None),
+        Err(reason) => (None, Some(reason)),
+    };
+    let info = DiscInfo {
+        toc,
+        cd_text,
+        cd_text_error,
+        sheet_album: None,
+        sheet_artist: None,
+        sheet_titles: std::collections::BTreeMap::new(),
+        sheet_genre: None,
+        sheet_date: None,
+    };
+    let source_label = request
+        .source
+        .as_deref()
+        .unwrap_or("synthetic-media");
+    rip_loaded(request, &settings, source_label, media, &info, hasher)
+}
+
+struct PlannedTrack {
+    track: toc::Track,
+    title: String,
+    performer: String,
+    output_path: PathBuf,
+    read_start: u64,
+    read_frames: u64,
+    synthetic_pregap_frames: u64,
+    total_frames: u64,
+    info_tags: InfoTagsFor,
+    tags: TrackTags,
+}
+
+fn rip_loaded<M, H>(
+    request: &RipRequest,
+    settings: &RipSettings,
+    source_path: &str,
+    media: &mut M,
+    disc_info: &DiscInfo,
+    mut hasher: H,
+) -> R<Value>
+where
+    M: CddaMedia,
+    H: FnMut(&Path) -> R<String>,
+{
+    let output_dir_str = request
         .output_dir
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or("cd_rip: the rip action needs an output_dir: the library folder the tracks go into")?;
+    let output_root = Path::new(output_dir_str);
     let output_format = OutputFormat::from_option(&settings.output_format)
         .map_err(|e| format!("cd_rip: {e}"))?;
 
-    let mut disc = open_disc(source_path)?;
-    let (meta, tracks) = disc_meta(&disc, request);
+    let (meta, tracks) = disc_meta(disc_info, request);
     let artist = album_artist(&meta, &tracks);
     let album = meta.album.clone().unwrap_or_else(|| UNKNOWN_ALBUM.to_owned());
 
-    let selected = select_tracks(&disc.toc, request.tracks.as_deref())?;
-    let album_dir = library_album_dir(Path::new(output_dir), &artist, &album)?;
-    fs::create_dir_all(&album_dir)
-        .map_err(|e| format!("Cannot create the library folder {}: {e}", album_dir.display()))?;
+    let selected = select_tracks(&disc_info.toc, request.tracks.as_deref())?;
+    let album_dir = library_album_dir(output_root, &artist, &album)?;
+    let (canon_root, canon_album_dir, created_dirs) =
+        ensure_contained_album_dir(output_root, &album_dir)?;
 
-    let mut ripped: Vec<RippedTrack> = Vec::with_capacity(selected.len());
+    // Pre-flight validate every output path before writing a single byte so
+    // template collisions, containment violations, or overwrite refusals fail
+    // cleanly before touching disk.
+    let mut planned: Vec<PlannedTrack> = Vec::with_capacity(selected.len());
+    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
     for track in &selected {
         let track_meta = tracks.get(&track.number).cloned().unwrap_or_default();
         let title = track_meta
@@ -610,17 +912,35 @@ fn rip(request: &RipRequest, settings: &RipSettings) -> R<Value> {
             &album,
         )?;
         let file_name = format!("{name}.{}", output_format.extension());
-        let output_path = album_dir.join(&file_name);
-        refuse_existing(&output_path, settings.overwrite)?;
+        let output_path =
+            resolve_contained_output_file(&canon_root, &canon_album_dir, &album_dir, &file_name)?;
+        if !seen_paths.insert(output_path.clone()) {
+            cleanup_empty_dirs(&created_dirs);
+            return Err(format!(
+                "cd_rip: name_template {:?} maps multiple tracks to the same file {}",
+                settings.name_template,
+                output_path.display()
+            ));
+        }
+        if let Err(err) = refuse_existing(&output_path, settings.overwrite) {
+            cleanup_empty_dirs(&created_dirs);
+            return Err(err);
+        }
 
-        let start = if settings.include_pregap {
+        let read_start = if settings.include_pregap {
             track.pregap_start_frame.unwrap_or(track.start_frame)
         } else {
             track.start_frame
         };
-        let frames = track.end_frame.saturating_sub(start) + 1;
+        let read_frames = track.end_frame.saturating_sub(read_start) + 1;
+        let synthetic_pregap_frames = if settings.include_pregap {
+            track.synthetic_pregap_frames
+        } else {
+            0
+        };
+        let total_frames = read_frames.saturating_add(synthetic_pregap_frames);
 
-        let info = InfoTagsFor {
+        let info_tags = InfoTagsFor {
             title: title.clone(),
             artist: performer.clone(),
             album: album.clone(),
@@ -661,63 +981,190 @@ fn rip(request: &RipRequest, settings: &RipSettings) -> R<Value> {
             ..TrackTags::default()
         };
 
-        let mut writer = if matches!(output_format, OutputFormat::Wav) {
-            writer::TrackWriter::wav(&output_path, Some(&info.into()))?
-        } else {
-            writer::TrackWriter::encoded(output_format, tags.clone(), settings.bitrate_kbps)
-        };
-
-        let mut remaining = frames;
-        let mut cursor = start;
-        while remaining > 0 {
-            let block = remaining.min(READ_BLOCK_FRAMES as u64) as u32;
-            let bytes = disc.source.read_frames(cursor, block)?;
-            writer.write_samples(&bytes)?;
-            cursor += block as u64;
-            remaining -= block as u64;
-        }
-        let bytes = writer.finish(&output_path)?;
-        let sha256 = sha256_of(&output_path)?;
-
-        ripped.push(RippedTrack {
-            number: track.number,
+        planned.push(PlannedTrack {
+            track: track.clone(),
             title,
             performer,
-            album: album.clone(),
-            start_msf: track.start_msf(),
-            frames,
-            duration_ms: track.duration_ms(),
-            output: output_path.display().to_string(),
-            bytes,
-            sha256,
+            output_path,
+            read_start,
+            read_frames,
+            synthetic_pregap_frames,
+            total_frames,
+            info_tags,
             tags,
         });
     }
 
-    let track_sheet = if settings.write_track_sheet {
-        Some(write_track_sheet(&album_dir, &album, &artist, &meta, &ripped)?)
+    let disc_end_frame = media.total_frames().or(Some(disc_info.toc.lead_out_frame));
+    let mut results: Vec<RippedTrack> = Vec::with_capacity(planned.len());
+    let mut written_count: usize = 0;
+    let mut failed_count: usize = 0;
+
+    for plan in planned {
+        let staged = match StagedOutput::new(plan.output_path.clone()) {
+            Ok(s) => s,
+            Err(err) => {
+                failed_count += 1;
+                results.push(RippedTrack {
+                    number: plan.track.number,
+                    status: "failed".to_owned(),
+                    title: plan.title,
+                    performer: plan.performer,
+                    album: album.clone(),
+                    start_msf: plan.track.start_msf(),
+                    frames: plan.total_frames,
+                    duration_ms: plan.total_frames * 1000 / toc::FRAMES_PER_SECOND,
+                    output: None,
+                    bytes: 0,
+                    sha256: None,
+                    sha256_error: None,
+                    error: Some(err),
+                    tags: plan.tags,
+                    secure: None,
+                });
+                continue;
+            }
+        };
+        let stage_path = staged.staging_path().to_path_buf();
+
+        // Scope the writer inside the closure so its file handle is always
+        // closed before `staged` either publishes or removes `stage_path`.
+        let extract_result = (|| -> R<(u64, SecureTrackReport)> {
+            let mut writer = if matches!(output_format, OutputFormat::Wav) {
+                let wav_info: writer::InfoTags = plan.info_tags.into();
+                writer::TrackWriter::wav(
+                    &stage_path,
+                    if settings.write_tags { Some(&wav_info) } else { None },
+                )?
+            } else {
+                writer::TrackWriter::encoded(
+                    output_format,
+                    plan.tags.clone(),
+                    settings.bitrate_kbps,
+                )
+            };
+
+            let report = secure::extract_track(
+                media,
+                plan.read_start,
+                plan.read_frames,
+                plan.synthetic_pregap_frames,
+                disc_end_frame,
+                &settings.secure,
+                |pcm| writer.write_samples(pcm),
+            )?;
+            let bytes = writer.finish(&stage_path)?;
+            Ok((bytes, report))
+        })();
+
+        match extract_result.and_then(|(bytes, report)| {
+            staged.publish(settings.overwrite)?;
+            Ok((bytes, report))
+        }) {
+            Ok((bytes, report)) => {
+                written_count += 1;
+                // Descriptive SHA-256 receipt only: a readback error after the
+                // completed track has been published must never turn a completed
+                // output into a reported failure.
+                let (sha256, sha256_error) = match hasher(&plan.output_path) {
+                    Ok(digest) => (Some(digest), None),
+                    Err(reason) => (None, Some(reason)),
+                };
+                results.push(RippedTrack {
+                    number: plan.track.number,
+                    status: "completed".to_owned(),
+                    title: plan.title,
+                    performer: plan.performer,
+                    album: album.clone(),
+                    start_msf: plan.track.start_msf(),
+                    frames: plan.total_frames,
+                    duration_ms: plan.total_frames * 1000 / toc::FRAMES_PER_SECOND,
+                    output: Some(plan.output_path.display().to_string()),
+                    bytes,
+                    sha256,
+                    sha256_error,
+                    error: None,
+                    tags: plan.tags,
+                    secure: Some(report),
+                });
+            }
+            Err(err) => {
+                failed_count += 1;
+                results.push(RippedTrack {
+                    number: plan.track.number,
+                    status: "failed".to_owned(),
+                    title: plan.title,
+                    performer: plan.performer,
+                    album: album.clone(),
+                    start_msf: plan.track.start_msf(),
+                    frames: plan.total_frames,
+                    duration_ms: plan.total_frames * 1000 / toc::FRAMES_PER_SECOND,
+                    output: None,
+                    bytes: 0,
+                    sha256: None,
+                    sha256_error: None,
+                    error: Some(err),
+                    tags: plan.tags,
+                    secure: None,
+                });
+            }
+        }
+    }
+
+    let track_sheet = if settings.write_track_sheet && written_count > 0 {
+        Some(write_track_sheet(
+            &canon_root,
+            &canon_album_dir,
+            &album_dir,
+            &album,
+            &artist,
+            &meta,
+            &results,
+        )?)
     } else {
+        if written_count == 0 {
+            cleanup_empty_dirs(&created_dirs);
+        }
         None
     };
 
-    let total_bytes: u64 = ripped.iter().map(|t| t.bytes).sum();
+    let overall_status = if failed_count == 0 {
+        "completed"
+    } else if written_count > 0 {
+        "partial"
+    } else {
+        "failed"
+    };
+    let total_bytes: u64 = results.iter().map(|t| t.bytes).sum();
     Ok(json!({
         "action": "rip",
+        "status": overall_status,
         "source": source_path,
-        "source_kind": disc.source.describe(),
+        "source_kind": media.describe(),
         "album": album,
         "artist": artist,
         "genre": meta.genre,
         "output_format": output_format.name(),
         "output_dir": album_dir.display().to_string(),
-        "cd_text": match (&disc.cd_text, &disc.cd_text_error) {
+        "cd_text": match (&disc_info.cd_text, &disc_info.cd_text_error) {
             (Some(text), _) => json!({ "present": true, "pack_count": text.packs.len() }),
             (None, Some(reason)) => json!({ "present": false, "reason": reason }),
             (None, None) => json!({ "present": false }),
         },
-        "written": ripped.len(),
+        "secure_extraction": {
+            "extraction_mode": settings.secure.mode.as_str(),
+            "verify_reads": settings.secure.verify_reads,
+            "max_rereads": settings.secure.max_rereads,
+            "jitter_correction": settings.secure.jitter_correction,
+            "overlap_frames": settings.secure.overlap_frames,
+            "read_offset_samples": settings.secure.read_offset_samples,
+            "abort_on_unrecoverable": settings.secure.abort_on_unrecoverable,
+            "block_frames": settings.secure.block_frames,
+        },
+        "written": written_count,
+        "failed": failed_count,
         "bytes": total_bytes,
-        "tracks": ripped,
+        "tracks": results,
         "track_sheet": track_sheet,
     }))
 }
@@ -775,18 +1222,211 @@ fn select_tracks(toc: &toc::Toc, requested: Option<&[u8]>) -> R<Vec<toc::Track>>
 
 /// The library folder one album's tracks go into.
 fn library_album_dir(root: &Path, artist: &str, album: &str) -> R<PathBuf> {
+    let raw = root.to_string_lossy();
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err("cd_rip: output_dir must not be empty or contain NUL bytes".to_owned());
+    }
     if root
         .components()
-        .any(|component| matches!(component, std::path::Component::ParentDir))
+        .any(|component| matches!(component, Component::ParentDir))
+        || raw.split(['/', '\\']).any(|seg| seg == "..")
     {
         return Err(format!(
             "cd_rip: refusing the library folder {} because it contains '..'",
             root.display()
         ));
     }
-    let artist = safe_component(artist)?;
-    let album = safe_component(album)?;
+    let artist = sanitize_path_metadata(artist, UNKNOWN_ARTIST);
+    let album = sanitize_path_metadata(album, UNKNOWN_ALBUM);
     Ok(root.join(LIBRARY_CATEGORY).join(artist).join(album))
+}
+
+/// Create `root` and `album_dir` safely, refusing any symbolic link along the
+/// library sub-path and verifying canonical containment inside `root`.
+fn ensure_contained_album_dir(
+    root: &Path,
+    album_dir: &Path,
+) -> R<(PathBuf, PathBuf, Vec<PathBuf>)> {
+    let mut created = Vec::new();
+    if !root.exists() {
+        fs::create_dir_all(root)
+            .map_err(|e| format!("Cannot create the output folder {}: {e}", root.display()))?;
+    }
+    let canon_root = fs::canonicalize(root)
+        .map_err(|e| format!("Cannot resolve the output folder {}: {e}", root.display()))?;
+    let rel = album_dir.strip_prefix(root).map_err(|_| {
+        format!(
+            "cd_rip: album directory {} escapes output_dir {}",
+            album_dir.display(),
+            root.display()
+        )
+    })?;
+
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            cleanup_empty_dirs(&created);
+            return Err(format!(
+                "cd_rip: refusing unsafe path component in {}",
+                album_dir.display()
+            ));
+        };
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    cleanup_empty_dirs(&created);
+                    return Err(format!(
+                        "cd_rip: refusing to write through the symlink directory {}",
+                        cur.display()
+                    ));
+                }
+                if !meta.is_dir() {
+                    cleanup_empty_dirs(&created);
+                    return Err(format!(
+                        "cd_rip: path {} exists and is not a directory",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(_) => {
+                if let Err(e) = fs::create_dir(&cur) {
+                    cleanup_empty_dirs(&created);
+                    return Err(format!(
+                        "Cannot create the library folder {}: {e}",
+                        cur.display()
+                    ));
+                }
+                created.push(cur.clone());
+            }
+        }
+    }
+
+    let canon_album = fs::canonicalize(&cur).map_err(|e| {
+        cleanup_empty_dirs(&created);
+        format!("Cannot resolve the library folder {}: {e}", cur.display())
+    })?;
+    if !canon_album.starts_with(&canon_root) || canon_album == canon_root {
+        cleanup_empty_dirs(&created);
+        return Err(format!(
+            "cd_rip: album folder {} resolves outside output_dir {}",
+            album_dir.display(),
+            root.display()
+        ));
+    }
+    Ok((canon_root, canon_album, created))
+}
+
+fn cleanup_empty_dirs(created: &[PathBuf]) {
+    for dir in created.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+/// Resolve one output file strictly inside `album_dir` and `canon_root`.
+fn resolve_contained_output_file(
+    canon_root: &Path,
+    canon_album_dir: &Path,
+    album_dir: &Path,
+    file_name: &str,
+) -> R<PathBuf> {
+    if file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains('\0')
+    {
+        return Err(format!(
+            "cd_rip: refusing unsafe output file name {file_name:?}"
+        ));
+    }
+    let mut comps = Path::new(file_name).components();
+    let single_normal = matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
+    if !single_normal {
+        return Err(format!(
+            "cd_rip: refusing output file name {file_name:?} because it is not a single file name"
+        ));
+    }
+    let canon_candidate = canon_album_dir.join(file_name);
+    if canon_candidate.parent() != Some(canon_album_dir) || !canon_candidate.starts_with(canon_root) {
+        return Err(format!(
+            "cd_rip: output file {file_name:?} escapes output directory"
+        ));
+    }
+    let output_path = album_dir.join(file_name);
+    if let Ok(meta) = fs::symlink_metadata(&output_path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "cd_rip: refusing to write through the symlink {}",
+                output_path.display()
+            ));
+        }
+    }
+    Ok(output_path)
+}
+
+/// Whether `name` (or its stem before `.`) is a reserved Windows device name.
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Sanitize a single disc metadata value (artist, album, or track title) so it
+/// can never inject path separators, traversal segments, control characters, or
+/// reserved device names.
+fn sanitize_metadata_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for character in value.trim().chars() {
+        match character {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => out.push('-'),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    while out.contains("..") {
+        out = out.replace("..", "--");
+    }
+    let mut cleaned = out.trim().trim_end_matches('.').trim().to_owned();
+    if is_windows_reserved_name(&cleaned) {
+        cleaned.push('_');
+    }
+    cleaned
+}
+
+/// Sanitize metadata for folder naming, falling back to `fallback` if the raw
+/// disc metadata consists solely of unsafe or empty characters (e.g. `".."`).
+fn sanitize_path_metadata(value: &str, fallback: &str) -> String {
+    let cleaned = sanitize_metadata_segment(value);
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned.chars().all(|c| c == '-') {
+        fallback.to_owned()
+    } else {
+        cleaned
+    }
 }
 
 /// Make one path component safe to put on disk.
@@ -803,16 +1443,42 @@ fn safe_component(value: &str) -> R<String> {
             c => out.push(c),
         }
     }
-    let out = out.trim().trim_end_matches('.').trim().to_owned();
+    let mut out = out.trim().trim_end_matches('.').trim().to_owned();
     if out.is_empty() || out == "." || out == ".." {
         return Err(format!(
             "cd_rip: refusing the name {value:?} because it cannot be a folder name"
         ));
     }
+    if is_windows_reserved_name(&out) {
+        out.push('_');
+    }
+    let mut comps = Path::new(&out).components();
+    let single_normal = matches!(comps.next(), Some(Component::Normal(_))) && comps.next().is_none();
+    if !single_normal {
+        return Err(format!(
+            "cd_rip: refusing the name {value:?} because it is not a single path component"
+        ));
+    }
     Ok(out)
 }
 
-/// Render a file name from the template.
+/// Validate one literal segment of `name_template` outside `{...}` placeholders.
+fn validate_template_literal(segment: &str) -> R<()> {
+    for ch in segment.chars() {
+        if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || ch.is_control() {
+            return Err(format!(
+                "cd_rip: the name template contains disallowed path character {ch:?}"
+            ));
+        }
+    }
+    if segment.contains("..") {
+        return Err("cd_rip: the name template must not contain '..'".to_owned());
+    }
+    Ok(())
+}
+
+/// Render a safe single-component file name stem from the template and
+/// sanitized track metadata.
 fn render_name(
     template: &str,
     index: usize,
@@ -820,10 +1486,16 @@ fn render_name(
     artist: &str,
     album: &str,
 ) -> R<String> {
-    let mut out = String::with_capacity(template.len());
+    let safe_title = sanitize_path_metadata(title, &format!("Track {index:02}"));
+    let safe_artist = sanitize_path_metadata(artist, UNKNOWN_ARTIST);
+    let safe_album = sanitize_path_metadata(album, UNKNOWN_ALBUM);
+
+    let mut out = String::with_capacity(template.len() + safe_title.len());
     let mut rest = template;
     while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
+        let literal = &rest[..open];
+        validate_template_literal(literal)?;
+        out.push_str(literal);
         let after = &rest[open + 1..];
         let Some(close) = after.find('}') else {
             return Err(format!(
@@ -834,9 +1506,9 @@ fn render_name(
         match name {
             "index" => out.push_str(&format!("{index:02}")),
             "track" => out.push_str(&index.to_string()),
-            "title" => out.push_str(title),
-            "artist" => out.push_str(artist),
-            "album" => out.push_str(album),
+            "title" => out.push_str(&safe_title),
+            "artist" => out.push_str(&safe_artist),
+            "album" => out.push_str(&safe_album),
             other => {
                 return Err(format!(
                     "cd_rip: the name template placeholder {{{other}}} is unknown; use index, track, title, artist or album"
@@ -845,12 +1517,13 @@ fn render_name(
         }
         rest = &after[close + 1..];
     }
+    validate_template_literal(rest)?;
     out.push_str(rest);
-    let out = out.trim().to_owned();
-    if out.is_empty() {
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
         return Err("cd_rip: the name template renders an empty name".to_owned());
     }
-    Ok(out)
+    safe_component(trimmed)
 }
 
 /// Refuse to replace a file the caller did not ask to replace.
@@ -875,15 +1548,20 @@ fn refuse_existing(path: &Path, overwrite: bool) -> R<()> {
     }
 }
 
-/// Write the track sheet that sits beside the tracks of an album.
+/// Write the track sheet that sits beside the tracks of an album, using a
+/// staged file and atomic publication.
 fn write_track_sheet(
+    canon_root: &Path,
+    canon_album_dir: &Path,
     album_dir: &Path,
     album: &str,
     artist: &str,
     meta: &DiscMeta,
     ripped: &[RippedTrack],
 ) -> R<String> {
-    let path = album_dir.join("track-sheet.json");
+    let path =
+        resolve_contained_output_file(canon_root, canon_album_dir, album_dir, "track-sheet.json")?;
+    let staged = StagedOutput::new(path.clone())?;
     let document = json!({
         "album": album,
         "artist": artist,
@@ -893,10 +1571,15 @@ fn write_track_sheet(
     });
     let bytes = serde_json::to_vec_pretty(&document)
         .map_err(|e| format!("Cannot render the track sheet: {e}"))?;
-    let mut file = File::create(&path)
-        .map_err(|e| format!("Cannot create the track sheet {}: {e}", path.display()))?;
-    file.write_all(&bytes)
-        .map_err(|e| format!("Cannot write the track sheet {}: {e}", path.display()))?;
+    {
+        let mut file = File::create(staged.staging_path())
+            .map_err(|e| format!("Cannot create the track sheet {}: {e}", path.display()))?;
+        file.write_all(&bytes)
+            .map_err(|e| format!("Cannot write the track sheet {}: {e}", path.display()))?;
+        file.flush()
+            .map_err(|e| format!("Cannot flush the track sheet {}: {e}", path.display()))?;
+    }
+    staged.publish(true)?;
     Ok(path.display().to_string())
 }
 
@@ -915,7 +1598,9 @@ mod tests {
     fn the_name_template_renders_the_placeholders_it_carries() {
         let name = render_name("{index} - {title}", 3, "Opening", "The Lantern", "Night").unwrap();
         assert_eq!(name, "03 - Opening");
-        let name = render_name("{track}. {artist} - {album}", 3, "Opening", "The Lantern", "Night").unwrap();
+        let name =
+            render_name("{track}. {artist} - {album}", 3, "Opening", "The Lantern", "Night")
+                .unwrap();
         assert_eq!(name, "3. The Lantern - Night");
     }
 
@@ -925,10 +1610,40 @@ mod tests {
     }
 
     #[test]
+    fn malicious_metadata_and_templates_cannot_escape_output_dir() {
+        // Traversal in template is refused outright.
+        assert!(render_name("../{index} - {title}", 1, "Song", "Artist", "Album").is_err());
+        assert!(render_name("..\\{title}", 1, "Song", "Artist", "Album").is_err());
+        assert!(render_name("sub/{title}", 1, "Song", "Artist", "Album").is_err());
+
+        // Traversal in track title/artist/album metadata is sanitized into a single safe component.
+        let rendered = render_name(
+            "{index} - {title}",
+            1,
+            "../../../outside\\escape",
+            "../EvilArtist",
+            "../../EvilAlbum",
+        )
+        .expect("sanitized metadata renders safely");
+        assert!(!rendered.contains('/'));
+        assert!(!rendered.contains('\\'));
+        assert!(!rendered.contains(".."));
+
+        let root = Path::new("library");
+        let album_dir = library_album_dir(root, "../../../evil", "..").unwrap();
+        assert!(album_dir.starts_with(root.join(LIBRARY_CATEGORY)));
+        assert!(!album_dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir)));
+    }
+
+    #[test]
     fn a_path_component_is_never_a_path() {
         assert_eq!(safe_component("AC/DC").unwrap(), "AC-DC");
         assert_eq!(safe_component("..").is_err(), true);
         assert_eq!(safe_component("  ").is_err(), true);
+        assert_eq!(safe_component("CON").unwrap(), "CON_");
+        assert_eq!(safe_component("nul.txt").unwrap(), "nul.txt_");
     }
 
     #[test]
@@ -943,13 +1658,33 @@ mod tests {
         let mut values = Map::new();
         values.insert("output_format".to_owned(), json!("flac"));
         values.insert("write_tags".to_owned(), json!(true));
+        values.insert("extraction_mode".to_owned(), json!("secure"));
+        values.insert("verify_reads".to_owned(), json!(3));
+        values.insert("max_rereads".to_owned(), json!(16));
+        values.insert("jitter_correction".to_owned(), json!(true));
+        values.insert("overlap_frames".to_owned(), json!(4));
+        values.insert("read_offset_samples".to_owned(), json!(6));
+        values.insert("abort_on_unrecoverable".to_owned(), json!(false));
+        values.insert("block_frames".to_owned(), json!(75));
         validate_defaults(&values).expect("the fields are accepted");
     }
 
     #[test]
-    fn an_unsupported_format_is_refused() {
+    fn an_unsupported_format_or_mode_is_refused() {
         let mut values = Map::new();
         values.insert("output_format".to_owned(), json!("8-track"));
         assert!(validate_defaults(&values).is_err());
+
+        let mut bad_mode = Map::new();
+        bad_mode.insert("extraction_mode".to_owned(), json!("warp"));
+        assert!(validate_defaults(&bad_mode).is_err());
+
+        let mut bad_verify = Map::new();
+        bad_verify.insert("verify_reads".to_owned(), json!(0));
+        assert!(validate_defaults(&bad_verify).is_err());
+
+        let mut bad_block = Map::new();
+        bad_block.insert("block_frames".to_owned(), json!(0));
+        assert!(validate_defaults(&bad_block).is_err());
     }
 }
