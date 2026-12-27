@@ -1903,6 +1903,86 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "radio_recorder" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The radio_recorder action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "status" => &["action", "store_path", "now_epoch_secs"],
+                "scheduler_status" | "scheduler_stop" | "wishlist_list" | "schedule_list" => {
+                    &["action", "store_path"]
+                }
+                "scheduler_start" => &[
+                    "action",
+                    "store_path",
+                    "poll_interval_ms",
+                    "max_concurrent",
+                ],
+                "wishlist_add" => &[
+                    "action",
+                    "store_path",
+                    "artist",
+                    "title",
+                    "genre",
+                    "enabled",
+                ],
+                "wishlist_remove" | "schedule_remove" => &["action", "store_path", "id"],
+                "schedule_add" => &[
+                    "action",
+                    "store_path",
+                    "station_name",
+                    "stream_url",
+                    "start_epoch_secs",
+                    "duration_secs",
+                    "repeat",
+                    "output_dir",
+                    "output_format",
+                    "split_songs",
+                    "wishlist_only",
+                    "enabled",
+                ],
+                "schedule_due" => &["action", "store_path", "now_epoch_secs"],
+                "schedule_run_due" => &[
+                    "action",
+                    "store_path",
+                    "now_epoch_secs",
+                    "max_concurrent",
+                ],
+                "record" => &[
+                    "action",
+                    "store_path",
+                    "stream_url",
+                    "station_name",
+                    "output_dir",
+                    "output_format",
+                    "duration_secs",
+                    "max_bytes",
+                    "max_tracks",
+                    "split_songs",
+                    "wishlist_only",
+                    "write_tags",
+                    "bitrate_kbps",
+                ],
+                "record_multi" => &[
+                    "action",
+                    "store_path",
+                    "stations",
+                    "output_dir",
+                    "output_format",
+                    "duration_secs",
+                    "split_songs",
+                    "wishlist_only",
+                    "write_tags",
+                    "bitrate_kbps",
+                    "max_concurrent",
+                ],
+                other => return Err(format!("Unknown radio_recorder action {other}")),
+            };
+            reject_unknown_fields(&Value::Object(fields.clone()), "radio_recorder", allowed)?;
+        }
         "per_app_audio" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => {
@@ -2101,11 +2181,37 @@ fn read_memory_budget_settings() -> R<ParsedMemoryBudgetSettings> {
     })
 }
 
+/// Sync runtime preview decode chunk size from environment or persisted settings.
+fn sync_preview_decode_chunk_setting() {
+    if let Ok(Some((_, raw))) =
+        crate::overrides::studio_environment("preview_viewport.decode_chunk_bytes")
+    {
+        if let Ok(v) = raw.trim().parse::<i64>() {
+            if let Ok(valid) = disc_library::preview_media_io::validate_decode_chunk_bytes(v) {
+                disc_library::preview_media_io::set_preview_decode_chunk_bytes(valid);
+                return;
+            }
+        }
+    }
+    if let Ok(settings) = runtime_settings() {
+        if let Ok(v) = settings.get_int("preview_viewport.decode_chunk_bytes") {
+            if let Ok(valid) = disc_library::preview_media_io::validate_decode_chunk_bytes(v) {
+                disc_library::preview_media_io::set_preview_decode_chunk_bytes(valid);
+                return;
+            }
+        }
+    }
+    disc_library::preview_media_io::set_preview_decode_chunk_bytes(
+        disc_library::preview_media_io::DEFAULT_PREVIEW_DECODE_CHUNK_BYTES,
+    );
+}
+
 /// Applies the saved and environment memory budget preferences to the
 /// running budget when they changed since the last apply. Unchanged
 /// preferences are not re-applied, so a mode configured through the served
 /// operation stays in force until the saved settings themselves change.
 pub(crate) fn sync_memory_budget_settings() -> R<()> {
+    sync_preview_decode_chunk_setting();
     let parsed = read_memory_budget_settings()?;
     let mut last = LAST_MEMORY_BUDGET_SYNC
         .lock()
@@ -5056,6 +5162,7 @@ pub fn help() -> String {
          --studio CONNECTION_FILE render_queue JSON    Render queue operation\n\
          --studio CONNECTION_FILE dvd_remote JSON      DVD or Blu-ray virtual remote\n\
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
+         --studio CONNECTION_FILE preview_viewport JSON    Preview framing and comparison\n\
          --studio CONNECTION_FILE disc_mastering JSON  Optical disc mastering and burn operation\n\
          --playbook-list | --playbook-run NAME [--var KEY=VALUE]    List or execute capture playbooks\n\
          --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
@@ -5068,6 +5175,8 @@ pub fn help() -> String {
          --legacy-intake FILE [FILE ...]                            Survey and demux legacy tape/disc files\n\
          --presets [PRESET_ID WIDTH HEIGHT [TARGET_HEIGHT]]         Catalog or plan restoration presets\n\
          --guided digitize|record [--source PATH] [--directory DIR] [--duration-ms N] (Enter stops live recording)\n\
+         --studio-transition JSON | --studio-transition-override JSON | --studio-transition-frame JSON\n\
+         Scene takes use scene, transition, duration_ms and video.transition_* parameters without the prefix. Frame preview adds from and elapsed_ms.\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
     );
@@ -5096,6 +5205,12 @@ Time remap settings include time_remap.speed, time_remap.direction, time_remap.r
 --render-queue watch_status
 --render-queue watch_stop
 --render-queue status   '{"id":1}'
+--preview-viewport inspect '{"source":"clip.mp4","frame":0}'
+--preview-viewport transform '{"source":"clip.mp4","output":"preview.png","width":1280,"height":720,"fit":"fit","resampler":"lanczos"}'
+--preview-viewport compare '{"source_a":"before.mp4","source_b":"after.mp4","compare_mode":"split","compare_align":"match_a","split_ratio":0.5}'
+--preview-viewport guides '{"width":1920,"height":1080}'
+--preview-viewport scopes '{"source":"clip.mp4","frame":0}'
+Preview settings: preview_viewport.default_fit_mode, preview_viewport.show_safe_guides, preview_viewport.split_compare_ratio, preview_viewport.zoom_step_percent, preview_viewport.checkerboard_alpha, preview_viewport.resampler, preview_viewport.tone_map, preview_viewport.accelerator, preview_viewport.cache_max_frames, preview_viewport.cache_max_bytes, preview_viewport.decode_chunk_bytes.
 --render-queue cancel   '{"id":1}'
 --captions report       '{"source":"captions.srt"}'
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
@@ -5126,7 +5241,7 @@ Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous.
 Audio formats (input and output): WAV, FLAC, ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG, Opus, MP4, MKV, MOV (plus legacy container inputs).
 Remote settings: dvd_remote.default_audio_language, dvd_remote.default_subtitle_language, dvd_remote.auto_skip_warnings, dvd_remote.resume_last_position, dvd_remote.repeat_delay_ms.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine, radio.max_parallel_stations.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -5165,8 +5280,10 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "dvd_remote"
             | "network_delivery"
             | "memory_budget"
+            | "preview_viewport"
             | "output_projector"
             | "audio_track_splitter"
+            | "radio_recorder"
             | "radio_hub"
             | "podcast_hub"
             | "audiobook_hub"
@@ -5680,6 +5797,9 @@ fn operation_defaults_inner(
             }
         }
     }
+    if name == "preview_viewport" {
+        crate::preview_viewport::validate_defaults(&values)?;
+    }
     if name == "output_projector" {
         crate::output_projector::validate_persisted_defaults(&Value::Object(values.clone()))?;
     }
@@ -5927,6 +6047,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             .and_then(|_| crate::restore_presets::validate_options(request)),
         "captions" | "streaming_outputs" | "recording_pause" =>
             validate_strict_operation_fields(name, fields),
+        "preview_viewport" => crate::preview_viewport::validate_request_fields(request),
         "per_app_audio" => crate::per_app_audio::validate_request(request),
         "time_remap" => {
             let mut normalized = fields.clone();
@@ -6025,6 +6146,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "per_app_audio"
             | "output_projector"
             | "audio_track_splitter"
+            | "radio_recorder"
             | "radio_hub"
             | "podcast_hub"
             | "audiobook_hub"
@@ -6142,6 +6264,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 | "color_scopes"
                 | "timecode_slate"
                 | "disc_mastering"
+                | "preview_viewport"
                 | "ad_breaks"
                 | "photo_slideshow"
                 | "time_remap"
@@ -6235,6 +6358,11 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                     fields.insert(k, v);
                 }
             }
+        } else if name == "preview_viewport" {
+            let action = explicit.get("action").and_then(Value::as_str).unwrap_or("inspect");
+            fields.extend(saved_map.into_iter().filter(|(key, _)| {
+                preview_viewport::accepts_field(action, key)
+            }));
         } else if let Some(sc_action) = scene_collections_action {
             let allowed = crate::scene_collections::allowed_fields_for_action(sc_action);
             for (k, v) in saved_map {
@@ -6258,6 +6386,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         "audio_track_splitter" => Some("audio_track_splitter."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
+        "preview_viewport" => Some("preview_viewport."),
         "dvd_remote" => Some("dvd_remote."),
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
@@ -6874,6 +7003,10 @@ pub(crate) fn run_operation(
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
         }
+        "radio_recorder" => {
+            sync_memory_budget_settings()?;
+            crate::radio_recorder::operation(&x)
+        }
         "radio_hub" => crate::media_hub::radio_operation(&x),
         "podcast_hub" => crate::media_hub::podcast_operation(&x),
         "audiobook_hub" => crate::media_hub::audiobook_operation(&x),
@@ -6895,6 +7028,10 @@ pub(crate) fn run_operation(
         "stream_health" => stream_health_operation(&x),
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
+        "preview_viewport" => {
+            sync_memory_budget_settings()?;
+            preview_viewport::operation(&x)
+        }
         "vhs_calibration" => crate::vhs_calibration::operation(&x),
         "vhs_restore" => crate::vhs_restore::operation(&x),
         "legacy_intake" => crate::legacy_intake::operation(&x),
@@ -8750,12 +8887,21 @@ pub(crate) fn load_capture_studio_widgets() -> R<(
         .ok_or_else(|| "studio.json: capture_studio_widgets: expected text".to_owned())?;
     let document: Value = serde_json::from_str(raw)
         .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?;
-    if origin == Origin::BuiltInDefault {
-        crate::capture_studio_widgets::states_from_document(&document)
+    let (mut studio, pad) = if origin == Origin::BuiltInDefault {
+        crate::capture_studio_widgets::states_from_document(&document)?
     } else {
         crate::capture_studio_widgets::validate_persisted_document(&document)
-            .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))
+            .map_err(|e| format!("studio.json: capture_studio_widgets: {e}"))?
+    };
+    let (kind, source) = settings.get_with_origin("video.transition_kind").map_err(|e| e.to_string())?;
+    if studio.mode() == crate::capture_studio_widgets::ProductMode::Professional
+        && (origin == Origin::BuiltInDefault || source != Origin::BuiltInDefault)
+    {
+        let transition = kind.as_text().and_then(crate::capture_studio_widgets::SceneTransition::parse)
+            .ok_or("Invalid scene transition")?;
+        studio.set_transition(transition).map_err(|e| e.to_string())?;
     }
+    Ok((studio, pad))
 }
 
 /// Save Capture Studio and Macro Pad states from the GUI into `studio.json`.
@@ -9049,6 +9195,17 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 rows.iter()
                     .map(|row| {
                         let mut j = view_to_json(row);
+                        if let Some(field) = row.key.strip_prefix("video.transition_") {
+                            j["scene_parameter"] = Value::from(if field == "kind" { "transition" } else { field });
+                            if let Some(crate::settings_registry::Rule::Choice(options)) =
+                                settings.descriptor(row.key).map(|d| d.rule)
+                            {
+                                j["choices"] = serde_json::json!(options);
+                            }
+                            if field == "duration_ms" {
+                                j["automatic"] = Value::from("300 ms, or the source length for a stinger");
+                            }
+                        }
                         if row.key == "streaming_outputs" {
                             if let Some(text) = j.get("value").and_then(Value::as_str) {
                                 j["value"] = Value::String(

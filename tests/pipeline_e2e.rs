@@ -3523,6 +3523,9 @@ mod mp4_mux;
 #[cfg(windows)]
 #[path = "../src/replay_buffer.rs"]
 mod replay_buffer;
+#[cfg(windows)]
+#[path = "../src/streaming_backend/camera.rs"]
+mod streaming_backend;
 // The planner's full tree reaches the queue, playback and provider stack,
 // which this standalone harness does not carry. The weights lookup the
 // quality module needs is copied verbatim from the source file.
@@ -3589,10 +3592,6 @@ mod queue_device;
 pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 #[cfg(windows)]
 pub use disc_library::{monitor_picker, streaming_outputs, transport_srt};
-
-#[cfg(windows)]
-#[path = "../src/streaming_backend/camera.rs"]
-mod streaming_backend;
 
 #[cfg(windows)]
 #[path = "../src/stream.rs"]

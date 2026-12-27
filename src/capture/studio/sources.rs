@@ -28,7 +28,7 @@ use std::time::Duration;
 #[path = "application_audio.rs"]
 pub(super) mod application_audio;
 
-/// The kinds of input a Studio scene layer can name (full OBS Studio source parity
+/// The kinds of input a Studio scene layer can name (full Studio source set
 /// without browser views, plus broadcast SDI, SRT, Network, and WHEP inputs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceKind {
@@ -56,7 +56,7 @@ pub enum SourceKind {
     ImageSlideshow,
     /// A native vector/bitmap text overlay source.
     Text,
-    /// A nested scene rendered as a source layer (OBS Scene-as-Source).
+    /// A nested scene rendered as a source layer (Scene-as-Source).
     NestedScene,
     /// A logical group of child sources sharing transform, visibility, and filters.
     Group,
@@ -201,6 +201,11 @@ pub fn list_sources() -> Vec<SourceInfo> {
 /// compositor treats as "skip this layer", never as a failure.
 pub trait FrameSource {
     fn read_frame(&mut self) -> R<Option<Frame>>;
+    /// Media sources can skip the time spent off air without emitting a backlog.
+    fn take_audio_since(&mut self, _start_ms: u64, end_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+        self.take_audio(end_ms)
+    }
+
     fn take_audio(&mut self, _pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> { Ok(None) }
 }
 
@@ -507,7 +512,7 @@ impl SourceRegistry {
     }
 }
 
-/// Pure-Rust static image frame source (wraps an owned BGRA frame for OBS Image sources).
+/// Pure-Rust static image frame source (wraps an owned BGRA frame for Studio Image sources).
 pub struct ImageFrameSource {
     frame: Frame,
 }
