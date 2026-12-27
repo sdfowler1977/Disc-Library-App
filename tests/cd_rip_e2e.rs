@@ -691,7 +691,8 @@ fn the_command_line_refuses_what_the_operation_refuses() {
     assert!(!output.status.success(), "the command line refuses");
     let text = combined(&output);
     assert!(
-        text.contains("unsupported output format"),
+        text.contains("8-track")
+            && (text.contains("output_format") || text.contains("unsupported output format")),
         "the refusal names the container: {text}"
     );
 }
