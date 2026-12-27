@@ -12,6 +12,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use disc_library::memory_budget::BudgetLease;
 use disc_os_ffi::audio_input::{
     decode_samples_f64, encode_samples_f64, f64_to_i16_samples, InputStream,
 };
@@ -881,8 +882,8 @@ pub fn capture_frames_to_file(
     )
     .map_err(|e| format!("{}: {e}", output.display()))?;
     let stall_timeout = Duration::from_millis(stall_hint_ms.clamp(250, 5_000));
-    let (report, _) = match run_capture(&mut capture, target_frames, stall_timeout, Some(&mut writer)) {
-        Ok(outcome) => outcome,
+    let report = match run_capture(&mut capture, target_frames, stall_timeout, Some(&mut writer)) {
+        Ok(report) => report,
         Err(reason) => {
             // Close the handle before removing so cleanup never fails on Windows.
             writer.abort();
@@ -902,6 +903,9 @@ pub fn capture_level(config: &CaptureConfig, duration_ms: u64) -> R<CaptureRepor
 }
 
 /// Capture an exact number of frames without writing a file.
+///
+/// Streams blocks directly through [`LevelAccumulator`] under an R16
+/// [`BudgetLease`] without retaining historical samples in memory.
 pub fn capture_frames_level(
     config: &CaptureConfig,
     target_frames: u64,
@@ -912,8 +916,7 @@ pub fn capture_frames_level(
     }
     let mut capture = Capture::open(config.clone()).map_err(|e| e.to_string())?;
     let stall_timeout = Duration::from_millis(stall_hint_ms.clamp(250, 5_000));
-    let (report, _) = run_capture(&mut capture, target_frames, stall_timeout, None)?;
-    Ok(report)
+    run_capture(&mut capture, target_frames, stall_timeout, None)
 }
 
 /// Run the capture loop until `target_frames` frames have been captured.
@@ -922,7 +925,7 @@ fn run_capture(
     target_frames: u64,
     stall_timeout: Duration,
     writer: Option<&mut WavWriter>,
-) -> R<(CaptureReport, Vec<f64>)> {
+) -> R<CaptureReport> {
     let device_label = capture.device_label().to_owned();
     let backend = capture.backend();
     let sample_rate = capture.sample_rate();
@@ -948,7 +951,8 @@ fn run_capture(
 
 /// Core frame-exact capture loop decoupled from the OS stream handle so unit
 /// tests can verify exact frame capture, multichannel RMS, 24-bit WAV writing,
-/// and stall refusal on real output files.
+/// R16 streaming memory-budget accounting, and stall refusal on real output
+/// files.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_capture_from_source<F>(
     target_frames: u64,
@@ -960,13 +964,18 @@ pub(crate) fn run_capture_from_source<F>(
     stall_timeout: Duration,
     mut writer: Option<&mut WavWriter>,
     mut read_next: F,
-) -> R<(CaptureReport, Vec<f64>)>
+) -> R<CaptureReport>
 where
     F: FnMut() -> R<Vec<f64>>,
 {
     let target_frames = target_frames.max(1);
     let ch = usize::from(channels.max(1));
-    let mut samples: Vec<f64> = Vec::new();
+    let budget_scope = if writer.is_some() {
+        "audio_input_capture:capture"
+    } else {
+        "audio_input_capture:probe"
+    };
+    let mut block_lease = BudgetLease::empty();
     let mut acc = LevelAccumulator::default();
     let mut frames_captured = 0u64;
     let mut last_audio_at = Instant::now();
@@ -976,6 +985,8 @@ where
         let block = read_next()?;
         let block_frames = block.len() / ch;
         if block_frames == 0 {
+            drop(block);
+            block_lease.release();
             let limit = if frames_captured == 0 {
                 stall_timeout
             } else {
@@ -997,14 +1008,35 @@ where
         last_audio_at = Instant::now();
         let remaining = target_frames - frames_captured;
         let take_frames = remaining.min(block_frames as u64) as usize;
-        let slice = &block[..take_frames * ch];
-        acc.push_f64(slice);
-        frames_captured += take_frames as u64;
-        if let Some(writer) = writer.as_deref_mut() {
-            writer.write_f64_samples(slice).map_err(|e| e.to_string())?;
+        let block_bytes = (block.capacity().max(block.len()) as u64)
+            .checked_mul(std::mem::size_of::<f64>() as u64)
+            .ok_or_else(|| {
+                "Audio input capture block size overflows memory accounting".to_string()
+            })?;
+        let writer_bytes = if writer.is_some() {
+            (take_frames as u64)
+                .checked_mul(ch as u64)
+                .and_then(|count| count.checked_mul(sample_format.bytes_per_sample() as u64))
+                .ok_or_else(|| {
+                    "Audio input capture write buffer overflows memory accounting".to_string()
+                })?
         } else {
-            samples.extend_from_slice(slice);
+            0
+        };
+        let live_bytes = block_bytes.checked_add(writer_bytes).ok_or_else(|| {
+            "Audio input capture buffer size overflows memory accounting".to_string()
+        })?;
+        block_lease.resize(budget_scope, live_bytes, false)?;
+        {
+            let slice = &block[..take_frames * ch];
+            acc.push_f64(slice);
+            frames_captured += take_frames as u64;
+            if let Some(writer) = writer.as_deref_mut() {
+                writer.write_f64_samples(slice).map_err(|e| e.to_string())?;
+            }
         }
+        drop(block);
+        block_lease.release();
     }
 
     let level = acc.finish();
@@ -1014,21 +1046,18 @@ where
     } else {
         0
     };
-    Ok((
-        CaptureReport {
-            device: device_label.to_owned(),
-            backend,
-            sample_rate,
-            channels: channels.max(1),
-            sample_format,
-            frames: frames_captured,
-            duration_ms,
-            peak: level.peak,
-            rms_db: level.rms_db,
-            output: None,
-        },
-        samples,
-    ))
+    Ok(CaptureReport {
+        device: device_label.to_owned(),
+        backend,
+        sample_rate,
+        channels: channels.max(1),
+        sample_format,
+        frames: frames_captured,
+        duration_ms,
+        peak: level.peak,
+        rms_db: level.rms_db,
+        output: None,
+    })
 }
 
 /// The device names the operation offers.

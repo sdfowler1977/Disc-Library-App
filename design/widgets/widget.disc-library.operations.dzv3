@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:463c1776e35a3d6484e1bb12cf6185ee17dd2f46b0a0bc7d006928f474d27b4e",
+  "content_digest": "sha256:d69cd94361ebf6646e0a21799e16fb7bad3e9fbce0a57a5ceed9c8d4ffab58b0",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1571,6 +1571,35 @@
         "enabled:bool"
       ],
       "label": "Radio and podcasts"
+    },
+    "premiere_ingest": {
+      "label": "Premiere ingest",
+      "actions": [
+        "status",
+        "analyze",
+        "plan",
+        "render",
+        "split",
+        "proxy"
+      ],
+      "fields": [
+        "input:path",
+        "output:path",
+        "proxy_output:path",
+        "output_dir:path",
+        "frame_rate:text",
+        "codec:choice:prores_proxy|prores_lt|prores_422|prores_hq|dnxhr_lb|dnxhr_sq|dnxhr_hq|dnxhr_hqx|h264",
+        "preset:choice:prores_422_master|prores_hq_master|prores_proxy_edit|dnxhr_lb_master|dnxhr_hq_master|dnxhr_sq_master|dnxhr_hqx_master|h264_vbr_1pass_1080p|h264_vbr_2pass_1080p|h264_vbr_1pass_4k|h264_vbr_2pass_4k|h264_crf_18",
+        "rate_control:choice:vbr_1pass|vbr_2pass|crf|cqp",
+        "target_bitrate:uint",
+        "max_bitrate:uint",
+        "crf:uint",
+        "stem_layout:choice:track|channel",
+        "proxy_scale:choice:half|quarter|eighth",
+        "resource_mode:choice:standard|performance|yolo",
+        "workers:uint",
+        "mkv_metadata_limit_bytes:uint"
+      ]
     }
   }
 }

@@ -787,6 +787,29 @@ pub fn start_studio_capture_with_replay(
     start_studio_capture_with_pause(settings, out_dir, name, replay, control, None)
 }
 
+fn await_studio_worker_ready<T>(
+    ready_rx: &std::sync::mpsc::Receiver<()>,
+    worker: &mut Option<thread::JoinHandle<R<T>>>,
+    timeout: Duration,
+) -> R<()> {
+    match ready_rx.recv_timeout(timeout) {
+        Ok(()) => Ok(()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let handle = worker
+                .take()
+                .ok_or_else(|| "Studio source initialization failed".to_owned())?;
+            Err(handle
+                .join()
+                .map_err(|_| "Studio source initialization failed".to_owned())?
+                .err()
+                .unwrap_or_else(|| {
+                    "Studio capture exited before completing initialization".to_owned()
+                }))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(()),
+    }
+}
+
 pub fn start_studio_capture_with_pause(
     settings: &EngineSettings,
     out_dir: PathBuf,
@@ -809,7 +832,7 @@ pub fn start_studio_capture_with_pause(
     let settings = settings.clone();
     let name = name.to_string();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
-    let worker = thread::spawn(move || {
+    let mut worker = Some(thread::spawn(move || {
         run(
             &settings,
             out_dir,
@@ -824,9 +847,12 @@ pub fn start_studio_capture_with_pause(
             opened,
             Some(ready_tx),
         )
-    });
+    }));
     if wait_for_inputs && ready.recv().is_err() {
-        return Err(worker
+        let handle = worker
+            .take()
+            .ok_or_else(|| "Studio source initialization failed".to_owned())?;
+        return Err(handle
             .join()
             .map_err(|_| "Studio source initialization failed")?
             .err()
@@ -834,14 +860,16 @@ pub fn start_studio_capture_with_pause(
     }
     // Wait until one-time platform encoder/audio initialization completes (or
     // exits early on error / blocking SRT listener wait) so callers immediately
-    // receive live frames and replay packets once `start_capture` returns.
-    let _ = ready_rx.recv_timeout(Duration::from_secs(10));
+    // receive live frames and replay packets once `start_capture` returns, and
+    // any initialization failure (such as an explicit microphone open error)
+    // is propagated as a scoped start failure instead of reporting `running: true`.
+    await_studio_worker_ready(&ready_rx, &mut worker, Duration::from_secs(10))?;
     Ok(StudioHandle {
         stop,
         started: Instant::now(),
         frames,
         pause,
-        worker: Some(worker),
+        worker,
     })
 }
 
@@ -10430,6 +10458,50 @@ mod tests {
             err.contains("could not be opened"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn await_studio_worker_ready_propagates_early_open_failure_instead_of_returning_ok() {
+        // 1. Worker exits early with an explicit microphone open error before
+        //    signaling ready_tx: must propagate the exact error and join worker.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let mut worker = Some(thread::spawn(move || -> R<()> {
+            let _hold = tx;
+            Err("The selected audio input device could not be opened: missing".to_owned())
+        }));
+        let err = await_studio_worker_ready(&rx, &mut worker, Duration::from_secs(2))
+            .expect_err("early worker error must propagate instead of returning Ok");
+        assert!(
+            err.contains("selected audio input device could not be opened"),
+            "unexpected error: {err}"
+        );
+        assert!(worker.is_none(), "failed worker handle must be consumed on join");
+
+        // 2. Worker signals ready_tx: returns Ok and keeps live worker handle.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let mut live_worker = Some(thread::spawn(move || -> R<()> {
+            let _ = tx.try_send(());
+            Ok(())
+        }));
+        await_studio_worker_ready(&rx, &mut live_worker, Duration::from_secs(2))
+            .expect("signaled ready must succeed");
+        assert!(live_worker.is_some());
+        live_worker.unwrap().join().unwrap().unwrap();
+
+        // 3. Worker still initializing past timeout (e.g. automation wait): returns Ok
+        //    without dropping the live worker handle.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let mut slow_worker = Some(thread::spawn(move || -> R<()> {
+            let _hold = tx;
+            let _ = release_rx.recv();
+            Ok(())
+        }));
+        await_studio_worker_ready(&rx, &mut slow_worker, Duration::from_millis(25))
+            .expect("still-initializing worker must keep running on timeout");
+        assert!(slow_worker.is_some());
+        let _ = release_tx.send(());
+        slow_worker.unwrap().join().unwrap().unwrap();
     }
 
     #[test]

@@ -261,6 +261,17 @@ pub struct NativePulseSource {
     pub is_default: bool,
 }
 
+/// True when `name` matches an enumerated PulseAudio/PipeWire source exactly.
+///
+/// PipeWire's PulseAudio compatibility server can accept an unknown
+/// `source_name` on `PA_COMMAND_CREATE_RECORD_STREAM` and silently attach it
+/// to the default source; explicit device opens therefore require an exact
+/// match in the live source list first.
+pub fn pulse_source_exists(sources: &[NativePulseSource], name: &str) -> bool {
+    let target = name.trim();
+    !target.is_empty() && sources.iter().any(|source| source.name == target)
+}
+
 /// Decode raw ALSA kernel PCM bytes (`SNDRV_PCM_FORMAT_*`) into lossless
 /// normalized `f64` samples in `[-1.0, 1.0)`.
 ///
@@ -2031,6 +2042,10 @@ mod linux_impl {
                 }
                 return Self::open_alsa(&[&alsa_name, &plughw], &order, rate, sample_format);
             }
+            let pulse_sources = list_pulse_sources_native();
+            if !super::pulse_source_exists(&pulse_sources, name) {
+                return None;
+            }
             Self::open_pulse("Audio Input", &[Some(name)], &order, rate, sample_format)
         }
 
@@ -2635,5 +2650,21 @@ mod tests {
         assert_eq!(alsa_node_to_hw_name("hw:1,0"), None);
         #[cfg(target_os = "linux")]
         assert_eq!(linux_impl::SNDRV_PCM_IOCTL_START, 0x4142);
+    }
+
+    #[test]
+    fn explicit_pulse_source_validation_rejects_missing_devices() {
+        let sources = vec![NativePulseSource {
+            name: "disc-library-selected-mic-42".to_owned(),
+            description: "Selected Virtual Mic".to_owned(),
+            rate: 48_000,
+            channels: 2,
+            sample_format: crate::audio_input::SampleFormat::S16Le,
+            is_default: false,
+        }];
+        assert!(pulse_source_exists(&sources, "disc-library-selected-mic-42"));
+        assert!(!pulse_source_exists(&sources, "definitely-missing-studio-input"));
+        assert!(!pulse_source_exists(&sources, ""));
+        assert!(!pulse_source_exists(&[], "disc-library-selected-mic-42"));
     }
 }

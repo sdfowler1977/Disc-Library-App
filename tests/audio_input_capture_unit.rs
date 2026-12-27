@@ -124,7 +124,7 @@ mod tests {
 
             // Also verify through the streaming capture loop on real chunks.
             let mut sent = false;
-            let (report, _) = run_capture_from_source(
+            let report = run_capture_from_source(
                 frames as u64,
                 48_000,
                 channels as u16,
@@ -272,7 +272,7 @@ mod tests {
             vec![-0.25; 400 * 2],
             vec![0.5; 600 * 2], // 333 + 400 + 600 = 1333 > 1000 requested
         ]);
-        let (report, _) = run_capture_from_source(
+        let report = run_capture_from_source(
             1_000,
             48_000,
             2,
@@ -371,5 +371,132 @@ mod tests {
         // Empty and "default" both select the host default device (hw:1,0), not index 0.
         assert_eq!(resolve_device(&devices, ""), Ok("hw:1,0".to_owned()));
         assert_eq!(resolve_device(&devices, "default"), Ok("hw:1,0".to_owned()));
+    }
+
+    #[test]
+    fn probe_streams_under_memory_budget_without_retaining_samples_and_keeps_yolo_uncapped() {
+        use disc_library::memory_budget::{
+            apply_shared_config, shared_config, shared_ledger, BudgetConfig, Ceiling, ResourceMode,
+        };
+        use std::sync::Mutex;
+
+        static BUDGET_TEST_LOCK: Mutex<()> = Mutex::new(());
+        let _lock = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = shared_config();
+        struct Restore(BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(saved);
+
+        // 1. Tight 64 KiB Standard-mode ceiling: stream 2,048 blocks of 512 stereo
+        //    frames (1,048,576 frames = 16 MiB of f64 audio, >250x the ceiling!).
+        //    Because probe streams block-by-block instead of retaining every sample,
+        //    peak live working memory is one 8 KiB block and the probe must succeed
+        //    with exact peak & RMS dBFS and 0 bytes left reserved afterward.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(64 * 1024),
+            reserve: None,
+        });
+        let block_frames = 512usize;
+        let total_blocks = 2_048u64;
+        let target_frames = total_blocks * block_frames as u64;
+        let mut produced = 0u64;
+        // Real 1 kHz stereo sine wave at 48 kHz (exact peak ~1.0, RMS ~-3.01 dBFS).
+        let report = run_capture_from_source(
+            target_frames,
+            48_000,
+            2,
+            SampleFormat::S24Le,
+            "streaming-probe-mic",
+            InputBackend::Alsa,
+            Duration::from_millis(500),
+            None,
+            || {
+                let base_frame = produced * block_frames as u64;
+                produced += 1;
+                let mut block = Vec::with_capacity(block_frames * 2);
+                for i in 0..block_frames {
+                    let t = (base_frame + i as u64) as f64 / 48_000.0;
+                    let sample = (2.0 * std::f64::consts::PI * 1000.0 * t).sin();
+                    block.push(sample);
+                    block.push(sample);
+                }
+                Ok(block)
+            },
+        )
+        .expect("long streaming probe must fit within a 64 KiB budget without retaining all samples");
+        assert_eq!(report.frames, target_frames);
+        assert!((report.peak - 1.0).abs() < 1e-4, "peak={}", report.peak);
+        assert!(
+            (report.rms_db - (-3.0103)).abs() < 0.05,
+            "expected ~-3.01 dBFS for full-scale sine, got {}",
+            report.rms_db
+        );
+        {
+            let ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                ledger.resident_system(),
+                0,
+                "probe must release its memory-budget reservation on completion"
+            );
+        }
+
+        // 2. A single probe block that itself exceeds the active Standard-mode ceiling
+        //    must be truthfully refused against the memory budget (and leave 0 bytes reserved).
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(4 * 1024),
+            reserve: None,
+        });
+        let err = run_capture_from_source(
+            1_024,
+            48_000,
+            2,
+            SampleFormat::S16Le,
+            "oversized-block-mic",
+            InputBackend::Alsa,
+            Duration::from_millis(500),
+            None,
+            || Ok(vec![0.5f64; 1_024 * 2]), // 16 KiB > 4 KiB ceiling
+        )
+        .expect_err("single probe block exceeding Standard memory budget must be refused");
+        assert!(
+            err.contains("memory budget") && err.contains("audio_input_capture:probe"),
+            "unexpected budget refusal error: {err}"
+        );
+        {
+            let ledger = shared_ledger().lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                ledger.resident_system(),
+                0,
+                "failed probe must release any ledger reservation"
+            );
+        }
+
+        // 3. In YOLO mode, software ceiling caps are lifted and the exact same
+        //    16 KiB block succeeds cleanly (R16).
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(4 * 1024),
+            reserve: None,
+        });
+        let yolo_report = run_capture_from_source(
+            1_024,
+            48_000,
+            2,
+            SampleFormat::S16Le,
+            "yolo-block-mic",
+            InputBackend::Alsa,
+            Duration::from_millis(500),
+            None,
+            || Ok(vec![0.5f64; 1_024 * 2]),
+        )
+        .expect("YOLO mode must lift software budget ceiling for probe capture");
+        assert_eq!(yolo_report.frames, 1_024);
+        assert!((yolo_report.peak - 0.5).abs() < 1e-5);
     }
 }

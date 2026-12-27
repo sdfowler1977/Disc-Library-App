@@ -6606,6 +6606,9 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         }
                     }
                 });
+            } else if name == "premiere_ingest" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::premiere_ingest::IngestRequest::properties();
             } else if name == "captions" {
                 // The captions tool is strict on the wire: the shipped DZV3
                 // widget injects its typed field properties into this schema
@@ -9650,5 +9653,62 @@ audio_mute track=1 mute=false
                 "mid-capture corrupted scene must preserve {track} in all_discrete deliverable: {xml}"
             );
         }
+    }
+
+    #[test]
+    fn studio_capture_start_propagates_explicit_microphone_open_failure() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("studio-mic-open-failure");
+
+        let mut reg = crate::engine_cli::runtime_settings().unwrap();
+        reg.set_user(
+            "capture.audio_input_device",
+            crate::settings_registry::SettingValue::Text(
+                "definitely-missing-studio-input".into(),
+            ),
+        )
+        .unwrap();
+        reg.set_user(
+            "audio.mic_device_1",
+            crate::settings_registry::SettingValue::Text("Default".into()),
+        )
+        .unwrap();
+        crate::engine_cli::save_runtime_settings_and_encode_device(&reg, None).unwrap();
+
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+        studio
+            .scene_new("MissingMic", Some(160), Some(90))
+            .unwrap();
+
+        let err = studio
+            .capture_start(Some("missing-mic"), Some("MissingMic"))
+            .expect_err(
+                "capture_start must propagate explicit microphone open failure instead of returning running: true",
+            );
+        assert!(
+            err.contains("could not be opened"),
+            "expected explicit microphone open error, got: {err}"
+        );
+        assert!(
+            studio.lock().capture.is_none(),
+            "failed capture_start must leave studio capture slot empty"
+        );
+
+        // Scoped-failure isolation: disabling Studio mic leaves the studio healthy
+        // and able to start and stop a capture cleanly on the same session.
+        reg.set_user(
+            "audio.mic_device_1",
+            crate::settings_registry::SettingValue::Text("Disabled".into()),
+        )
+        .unwrap();
+        crate::engine_cli::save_runtime_settings_and_encode_device(&reg, None).unwrap();
+        studio.refresh_settings().unwrap();
+        let started = studio
+            .capture_start(Some("disabled-mic-ok"), Some("MissingMic"))
+            .expect("disabling Studio mic must recover cleanly after scoped open failure");
+        assert_eq!(started["running"], true);
+        let stopped = studio.capture_stop().expect("capture_stop succeeds");
+        assert_eq!(stopped["stopped"], true);
     }
 }
