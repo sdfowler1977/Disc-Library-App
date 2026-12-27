@@ -25,7 +25,7 @@ use secure::{
     ExtractionMode, SecureConfig, SecureTrackReport, DEFAULT_ABORT_ON_UNRECOVERABLE,
     DEFAULT_BLOCK_FRAMES, DEFAULT_EXTRACTION_MODE, DEFAULT_JITTER_CORRECTION,
     DEFAULT_MAX_REREADS, DEFAULT_OVERLAP_FRAMES, DEFAULT_READ_OFFSET_SAMPLES,
-    DEFAULT_VERIFY_READS, EXTRACTION_MODE_CHOICES,
+    DEFAULT_TRANSFER_FRAMES, DEFAULT_VERIFY_READS, EXTRACTION_MODE_CHOICES,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -100,6 +100,7 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "read_offset_samples",
     "abort_on_unrecoverable",
     "block_frames",
+    "transfer_frames",
 ];
 
 /// The operation input, with every field this operation understands.
@@ -165,6 +166,9 @@ pub struct RipRequest {
     /// Number of CD-DA frames requested per read block.
     #[serde(default)]
     pub block_frames: Option<u32>,
+    /// Maximum CD-DA frames transferred per single OS optical drive I/O call.
+    #[serde(default)]
+    pub transfer_frames: Option<u32>,
     /// The album title that replaces the one the disc carries.
     #[serde(default)]
     pub album: Option<String>,
@@ -295,6 +299,10 @@ fn settings_from(request: &RipRequest) -> R<RipSettings> {
     if block_frames == 0 {
         return Err("cd_rip: block_frames must be at least 1".to_owned());
     }
+    let transfer_frames = request.transfer_frames.unwrap_or(DEFAULT_TRANSFER_FRAMES);
+    if transfer_frames == 0 {
+        return Err("cd_rip: transfer_frames must be at least 1".to_owned());
+    }
     Ok(RipSettings {
         output_format,
         name_template: name_template.to_owned(),
@@ -312,6 +320,7 @@ fn settings_from(request: &RipRequest) -> R<RipSettings> {
             read_offset_samples,
             abort_on_unrecoverable,
             block_frames,
+            transfer_frames,
         },
     })
 }
@@ -338,6 +347,7 @@ fn status(settings: &RipSettings) -> R<Value> {
         "read_offset_samples": settings.secure.read_offset_samples,
         "abort_on_unrecoverable": settings.secure.abort_on_unrecoverable,
         "block_frames": settings.secure.block_frames,
+        "transfer_frames": settings.secure.transfer_frames,
         "sample_rate": writer::SAMPLE_RATE,
         "channels": writer::CHANNELS,
         "frame_bytes": media::FRAME_BYTES,
@@ -995,6 +1005,7 @@ where
         });
     }
 
+    media.set_transfer_frames(settings.secure.transfer_frames)?;
     let disc_end_frame = media.total_frames().or(Some(disc_info.toc.lead_out_frame));
     let mut results: Vec<RippedTrack> = Vec::with_capacity(planned.len());
     let mut written_count: usize = 0;
@@ -1140,6 +1151,34 @@ where
         "failed"
     };
     let total_bytes: u64 = results.iter().map(|t| t.bytes).sum();
+    let mut secure_summary = json!({
+        "extraction_mode": settings.secure.mode.as_str(),
+        "verify_reads": settings.secure.verify_reads,
+        "max_rereads": settings.secure.max_rereads,
+        "jitter_correction": settings.secure.jitter_correction,
+        "overlap_frames": settings.secure.overlap_frames,
+        "read_offset_samples": settings.secure.read_offset_samples,
+        "abort_on_unrecoverable": settings.secure.abort_on_unrecoverable,
+        "block_frames": settings.secure.block_frames,
+        "transfer_frames": settings.secure.transfer_frames,
+    });
+    if let Some(stats) = media.transfer_stats() {
+        if let Some(obj) = secure_summary.as_object_mut() {
+            obj.insert(
+                "effective_transfer_frames".to_owned(),
+                json!(stats.effective_transfer_frames),
+            );
+            obj.insert(
+                "adapter_limit_frames".to_owned(),
+                json!(stats.adapter_limit_frames),
+            );
+            obj.insert("transfers_issued".to_owned(), json!(stats.transfers_issued));
+            obj.insert(
+                "constraint_reductions".to_owned(),
+                json!(stats.constraint_reductions),
+            );
+        }
+    }
     Ok(json!({
         "action": "rip",
         "status": overall_status,
@@ -1155,16 +1194,7 @@ where
             (None, Some(reason)) => json!({ "present": false, "reason": reason }),
             (None, None) => json!({ "present": false }),
         },
-        "secure_extraction": {
-            "extraction_mode": settings.secure.mode.as_str(),
-            "verify_reads": settings.secure.verify_reads,
-            "max_rereads": settings.secure.max_rereads,
-            "jitter_correction": settings.secure.jitter_correction,
-            "overlap_frames": settings.secure.overlap_frames,
-            "read_offset_samples": settings.secure.read_offset_samples,
-            "abort_on_unrecoverable": settings.secure.abort_on_unrecoverable,
-            "block_frames": settings.secure.block_frames,
-        },
+        "secure_extraction": secure_summary,
         "written": written_count,
         "failed": failed_count,
         "bytes": total_bytes,

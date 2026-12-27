@@ -6,7 +6,7 @@
 
 use super::cdtext::{self, CdText};
 use super::toc::{msf_to_frame, Toc};
-use disc_os_ffi::cdda::{CddaDrive, Msf};
+use disc_os_ffi::cdda::{CddaDrive, Msf, TransferStats};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -17,6 +17,9 @@ pub const FRAME_BYTES: u64 = 2352;
 
 /// How many frames one read asks the media for by default.
 pub const READ_BLOCK_FRAMES: u32 = 75;
+
+/// Default CD-DA frames transferred per single OS drive I/O call.
+pub const DEFAULT_TRANSFER_FRAMES: u32 = disc_os_ffi::cdda::DEFAULT_TRANSFER_FRAMES;
 
 /// A CD-DA source the rip can read.
 pub trait CddaMedia {
@@ -30,6 +33,16 @@ pub trait CddaMedia {
     fn describe(&self) -> String;
     /// Total readable frame count of the medium, when known in advance.
     fn total_frames(&self) -> Option<u64> {
+        None
+    }
+    /// Configure the maximum CD-DA frames transferred per single OS drive I/O
+    /// call. Media backends without OS drive transfers ignore this setting.
+    fn set_transfer_frames(&mut self, _transfer_frames: u32) -> Result<(), String> {
+        Ok(())
+    }
+    /// Measured OS drive transfer statistics, when backed by an optical drive
+    /// or transfer-chunked reader.
+    fn transfer_stats(&self) -> Option<TransferStats> {
         None
     }
 }
@@ -118,6 +131,20 @@ impl CddaMedia for Source {
         match self {
             Source::Image(image) => image.total_frames(),
             Source::Drive(drive) => drive.total_frames(),
+        }
+    }
+
+    fn set_transfer_frames(&mut self, transfer_frames: u32) -> Result<(), String> {
+        match self {
+            Source::Image(image) => image.set_transfer_frames(transfer_frames),
+            Source::Drive(drive) => drive.set_transfer_frames(transfer_frames),
+        }
+    }
+
+    fn transfer_stats(&self) -> Option<TransferStats> {
+        match self {
+            Source::Image(image) => image.transfer_stats(),
+            Source::Drive(drive) => drive.transfer_stats(),
         }
     }
 }
@@ -801,6 +828,16 @@ impl CddaMedia for DriveMedia {
 
     fn describe(&self) -> String {
         format!("optical drive {}", self.device.display())
+    }
+
+    fn set_transfer_frames(&mut self, transfer_frames: u32) -> Result<(), String> {
+        self.drive
+            .set_transfer_frames(transfer_frames)
+            .map_err(|e| format!("cd_rip: {e}"))
+    }
+
+    fn transfer_stats(&self) -> Option<TransferStats> {
+        Some(self.drive.transfer_stats())
     }
 }
 

@@ -4243,7 +4243,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "cd_rip",
-        "Audio CD rip into the library (status, drives, inspect, cdtext, rip; source, output_dir, tracks, output_format, name_template, write_tags, write_track_sheet, include_pregap, overwrite, bitrate_kbps, extraction_mode, verify_reads, max_rereads, jitter_correction, overlap_frames, read_offset_samples, abort_on_unrecoverable, block_frames)",
+        "Audio CD rip into the library (status, drives, inspect, cdtext, rip; source, output_dir, tracks, output_format, name_template, write_tags, write_track_sheet, include_pregap, overwrite, bitrate_kbps, extraction_mode, verify_reads, max_rereads, jitter_correction, overlap_frames, read_offset_samples, abort_on_unrecoverable, block_frames, transfer_frames)",
         r#"{}"#,
     ),
     (
@@ -4872,6 +4872,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::Count,
         SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_BLOCK_FRAMES)),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.transfer_frames",
+        "CD-DA frames transferred per optical drive I/O call",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_TRANSFER_FRAMES)),
         Rule::PositiveU32,
         BOTH_MODES,
         1,

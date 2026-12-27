@@ -15,6 +15,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// The device file of a drive, on Linux.
 #[cfg(target_os = "linux")]
@@ -22,6 +23,231 @@ use std::fs::File;
 
 /// One CD-DA audio frame: 588 stereo 16-bit samples.
 pub const CDDA_FRAME_BYTES: usize = 2352;
+
+/// Default number of CD-DA frames transferred per single OS drive I/O call.
+///
+/// 26 frames (61,152 bytes) fits inside the 64 KiB transfer ceiling common on
+/// Windows USB/ATAPI/SATA optical controllers while callers can configure any
+/// positive transfer size at runtime.
+pub const DEFAULT_TRANSFER_FRAMES: u32 = 26;
+
+/// Upper bound imposed by 32-bit byte-length fields in Win32 `DeviceIoControl`
+/// and SCSI pass-through descriptors (`u32::MAX / 2352` = 1,826,091 frames).
+pub const WIN32_MAX_TRANSFER_FRAMES: u32 = u32::MAX / CDDA_FRAME_BYTES as u32;
+
+/// Measured transfer sizing statistics for optical drive CD-DA reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TransferStats {
+    /// Transfer chunk size (in CD-DA frames) requested by the caller.
+    pub requested_transfer_frames: u32,
+    /// Effective transfer chunk size (in CD-DA frames) after honoring any real
+    /// adapter or driver transfer limit.
+    pub effective_transfer_frames: u32,
+    /// Adapter-reported maximum CD-DA frames per transfer (for example from
+    /// Windows `IOCTL_STORAGE_QUERY_PROPERTY`), when reported by the OS.
+    pub adapter_limit_frames: Option<u32>,
+    /// Total OS drive transfer calls completed.
+    pub transfers_issued: u64,
+    /// Number of times the transfer size was reduced to satisfy a real OS
+    /// adapter or driver transfer constraint.
+    pub constraint_reductions: u64,
+}
+
+/// Classification of a single OS CD-DA drive transfer failure.
+#[derive(Debug)]
+pub enum TransferFailure {
+    /// The OS driver or storage controller rejected the transfer size as too
+    /// large, so retrying with a smaller transfer chunk is warranted.
+    TransferTooLarge(io::Error),
+    /// Any other I/O, media, permission, or device error that must be surfaced
+    /// directly without masking it via chunk reduction.
+    Other(io::Error),
+}
+
+/// Compute the CD-DA frame transfer limit implied by a Windows storage
+/// adapter's `MaximumTransferLength` and `MaximumPhysicalPages` values.
+///
+/// Returns `None` when neither value reports a positive hardware limit.
+pub fn adapter_max_transfer_frames(
+    max_transfer_length: u32,
+    max_physical_pages: u32,
+    page_size: u32,
+) -> Option<u32> {
+    let len_bytes = (max_transfer_length > 0).then_some(max_transfer_length as usize);
+    let page_bytes = if max_physical_pages > 0 && page_size > 0 {
+        let usable_pages = max_physical_pages.saturating_sub(1).max(1) as usize;
+        Some(usable_pages.saturating_mul(page_size as usize))
+    } else {
+        None
+    };
+    let max_bytes = match (len_bytes, page_bytes) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return None,
+    };
+    let frames = max_bytes / CDDA_FRAME_BYTES;
+    if frames == 0 {
+        Some(1)
+    } else {
+        Some(u32::try_from(frames).unwrap_or(u32::MAX))
+    }
+}
+
+/// Parse `MaximumTransferLength` and `MaximumPhysicalPages` from a raw Windows
+/// `STORAGE_ADAPTER_DESCRIPTOR` returned by `IOCTL_STORAGE_QUERY_PROPERTY`.
+pub fn parse_windows_storage_adapter_descriptor(buf: &[u8]) -> Option<(u32, u32)> {
+    if buf.len() < 16 {
+        return None;
+    }
+    let declared_size = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    if declared_size < 16 {
+        return None;
+    }
+    let max_transfer_length = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    let max_physical_pages = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+    Some((max_transfer_length, max_physical_pages))
+}
+
+/// Whether a Win32 error code from `IOCTL_CDROM_RAW_READ` or
+/// `IOCTL_SCSI_PASS_THROUGH_DIRECT` indicates a driver or controller transfer
+/// size or buffer constraint.
+pub fn is_windows_transfer_size_error(raw_os_error: i32) -> bool {
+    matches!(
+        raw_os_error,
+        8      // ERROR_NOT_ENOUGH_MEMORY
+        | 87   // ERROR_INVALID_PARAMETER
+        | 122  // ERROR_INSUFFICIENT_BUFFER
+        | 1450 // ERROR_NO_SYSTEM_RESOURCES
+        | 1784 // ERROR_INVALID_USER_BUFFER
+    )
+}
+
+/// Whether a SCSI CHECK CONDITION sense response indicates the drive rejected
+/// the requested transfer length (`Illegal Request` `0x05`, ASC `0x24`
+/// Invalid Field in CDB).
+pub fn is_scsi_transfer_size_sense(scsi_status: u8, sense: &[u8]) -> bool {
+    scsi_status == 0x02
+        && sense.len() >= 14
+        && (sense[2] & 0x0f) == 0x05
+        && sense[12] == 0x24
+}
+
+/// Execute a multi-frame CD-DA read using `requested_transfer_frames` per
+/// transfer while handling real adapter/driver transfer constraints truthfully.
+///
+/// - Never silently caps `requested_transfer_frames` to a hardcoded constant.
+/// - When `adapter_limit_frames` reports a real hardware ceiling smaller than
+///   `requested_transfer_frames`, honors that ceiling and records the reduction
+///   in [`TransferStats`].
+/// - When `learned_limit_frames` holds a driver limit already discovered on a
+///   previous transfer for this drive, reuses it without repeating failed
+///   oversized transfers.
+/// - When `transfer_fn` returns [`TransferFailure::TransferTooLarge`] for a
+///   transfer larger than 1 frame, halves the transfer size and retries the
+///   same frame cursor, recording each reduction in [`TransferStats`].
+/// - Non-size errors ([`TransferFailure::Other`]) and 1-frame failures are
+///   returned immediately without masking the underlying OS error.
+pub fn execute_chunked_transfer<F>(
+    start_frame: u32,
+    total_frames: u32,
+    requested_transfer_frames: u32,
+    adapter_limit_frames: Option<u32>,
+    learned_limit_frames: Option<u32>,
+    buf: &mut [u8],
+    mut transfer_fn: F,
+) -> io::Result<(usize, TransferStats)>
+where
+    F: FnMut(u32, u32, &mut [u8]) -> Result<usize, TransferFailure>,
+{
+    if requested_transfer_frames == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "CD-DA transfer_frames must be at least 1",
+        ));
+    }
+    let wanted = total_frames as usize * CDDA_FRAME_BYTES;
+    if buf.len() < wanted {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "the frame buffer holds {} bytes but {total_frames} CD-DA frames need {wanted}",
+                buf.len()
+            ),
+        ));
+    }
+
+    let mut active_limit = requested_transfer_frames;
+    let mut constraint_reductions = 0u64;
+    if let Some(hw) = adapter_limit_frames.filter(|&l| l >= 1 && l < active_limit) {
+        active_limit = hw;
+        if learned_limit_frames.is_none() {
+            constraint_reductions += 1;
+        }
+    }
+    if let Some(learned) = learned_limit_frames.filter(|&l| l >= 1 && l < active_limit) {
+        active_limit = learned;
+    }
+
+    if total_frames == 0 {
+        return Ok((
+            0,
+            TransferStats {
+                requested_transfer_frames,
+                effective_transfer_frames: active_limit,
+                adapter_limit_frames,
+                transfers_issued: 0,
+                constraint_reductions,
+            },
+        ));
+    }
+
+    let mut remaining = total_frames;
+    let mut frame_cursor = start_frame;
+    let mut byte_offset = 0usize;
+    let mut transfers_issued = 0u64;
+
+    while remaining > 0 {
+        let chunk = remaining.min(active_limit);
+        let chunk_bytes = chunk as usize * CDDA_FRAME_BYTES;
+        let dest = &mut buf[byte_offset..byte_offset + chunk_bytes];
+        match transfer_fn(frame_cursor, chunk, dest) {
+            Ok(got) => {
+                if got != chunk_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "CD-DA drive transfer returned {got} bytes, expected {chunk_bytes}"
+                        ),
+                    ));
+                }
+                frame_cursor = frame_cursor.saturating_add(chunk);
+                byte_offset += chunk_bytes;
+                remaining -= chunk;
+                transfers_issued += 1;
+            }
+            Err(TransferFailure::TransferTooLarge(err)) => {
+                if chunk <= 1 {
+                    return Err(err);
+                }
+                active_limit = (chunk / 2).max(1);
+                constraint_reductions += 1;
+            }
+            Err(TransferFailure::Other(err)) => return Err(err),
+        }
+    }
+
+    Ok((
+        wanted,
+        TransferStats {
+            requested_transfer_frames,
+            effective_transfer_frames: active_limit,
+            adapter_limit_frames,
+            transfers_issued,
+            constraint_reductions,
+        },
+    ))
+}
 
 /// The two-second lead-in that Red Book places before track one.
 pub const LEAD_IN_FRAMES: u32 = 150;
@@ -271,6 +497,18 @@ pub struct CddaDrive {
     #[cfg(windows)]
     has_write_access: bool,
     device: PathBuf,
+    /// Requested maximum frames per single OS drive transfer.
+    transfer_frames: AtomicU32,
+    /// Effective maximum frames per transfer after honoring real OS constraints.
+    effective_transfer_frames: AtomicU32,
+    /// Real adapter-reported maximum transfer frames, when reported by the OS.
+    adapter_limit_frames: Option<u32>,
+    /// Driver-enforced limit learned at runtime from a transfer-size rejection (`0` = none).
+    learned_driver_limit: AtomicU32,
+    /// Total completed OS transfers on this drive handle.
+    transfers_issued: AtomicU64,
+    /// Number of times transfer size was reduced for a real adapter/driver limit.
+    constraint_reductions: AtomicU64,
 }
 
 #[cfg(windows)]
@@ -294,6 +532,76 @@ impl CddaDrive {
     /// The device path this drive was opened from.
     pub fn device(&self) -> &Path {
         &self.device
+    }
+
+    /// Configure the maximum number of CD-DA frames transferred per single OS
+    /// drive I/O call.
+    pub fn set_transfer_frames(&self, transfer_frames: u32) -> io::Result<()> {
+        if transfer_frames == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CD-DA transfer_frames must be at least 1",
+            ));
+        }
+        let previous = self.transfer_frames.swap(transfer_frames, Ordering::Relaxed);
+        if previous != transfer_frames {
+            self.learned_driver_limit.store(0, Ordering::Relaxed);
+            let initial_effective = self
+                .adapter_limit_frames
+                .filter(|&l| l >= 1 && l < transfer_frames)
+                .unwrap_or(transfer_frames);
+            self.effective_transfer_frames
+                .store(initial_effective, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// The currently configured transfer size (in CD-DA frames).
+    pub fn transfer_frames(&self) -> u32 {
+        self.transfer_frames.load(Ordering::Relaxed).max(1)
+    }
+
+    /// Real maximum CD-DA frames per transfer reported by the OS storage
+    /// adapter, when available.
+    pub fn adapter_max_transfer_frames(&self) -> Option<u32> {
+        self.adapter_limit_frames
+    }
+
+    /// Measured transfer sizing statistics accumulated on this drive handle.
+    pub fn transfer_stats(&self) -> TransferStats {
+        TransferStats {
+            requested_transfer_frames: self.transfer_frames(),
+            effective_transfer_frames: self
+                .effective_transfer_frames
+                .load(Ordering::Relaxed)
+                .max(1),
+            adapter_limit_frames: self.adapter_limit_frames,
+            transfers_issued: self.transfers_issued.load(Ordering::Relaxed),
+            constraint_reductions: self.constraint_reductions.load(Ordering::Relaxed),
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn learned_limit(&self) -> Option<u32> {
+        let v = self.learned_driver_limit.load(Ordering::Relaxed);
+        (v > 0).then_some(v)
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn record_transfer_stats(&self, stats: TransferStats) {
+        self.effective_transfer_frames
+            .store(stats.effective_transfer_frames, Ordering::Relaxed);
+        if stats.effective_transfer_frames < stats.requested_transfer_frames {
+            let prev = self.learned_driver_limit.load(Ordering::Relaxed);
+            if prev == 0 || stats.effective_transfer_frames < prev {
+                self.learned_driver_limit
+                    .store(stats.effective_transfer_frames, Ordering::Relaxed);
+            }
+        }
+        self.transfers_issued
+            .fetch_add(stats.transfers_issued, Ordering::Relaxed);
+        self.constraint_reductions
+            .fetch_add(stats.constraint_reductions, Ordering::Relaxed);
     }
 }
 
@@ -347,12 +655,13 @@ pub fn optical_drives() -> Vec<PathBuf> {
 #[cfg(target_os = "linux")]
 mod imp {
     use super::{
-        build_read_cd_text_cdb, cd_text_total_length, CddaDrive, Msf, TocHeader, TrackAddress,
-        CDDA_FRAME_BYTES,
+        build_read_cd_text_cdb, cd_text_total_length, execute_chunked_transfer, CddaDrive, Msf,
+        TocHeader, TrackAddress, TransferFailure, CDDA_FRAME_BYTES, DEFAULT_TRANSFER_FRAMES,
     };
     use std::io;
     use std::os::fd::AsRawFd;
     use std::path::Path;
+    use std::sync::atomic::{AtomicU32, AtomicU64};
 
     const CDROMREADTOCHDR: usize = 0x5305;
     const CDROMREADTOCENTRY: usize = 0x5306;
@@ -465,6 +774,12 @@ mod imp {
             Ok(Self {
                 file,
                 device: device.to_path_buf(),
+                transfer_frames: AtomicU32::new(DEFAULT_TRANSFER_FRAMES),
+                effective_transfer_frames: AtomicU32::new(DEFAULT_TRANSFER_FRAMES),
+                adapter_limit_frames: None,
+                learned_driver_limit: AtomicU32::new(0),
+                transfers_issued: AtomicU64::new(0),
+                constraint_reductions: AtomicU64::new(0),
             })
         }
 
@@ -537,54 +852,73 @@ mod imp {
             })
         }
 
-        /// Read raw 2352-byte audio frames starting at `address`.
-        ///
-        /// The buffer must hold `frames` frames; the number of bytes the
-        /// drive delivered is returned.
+        /// Read raw 2352-byte audio frames starting at `address` using this
+        /// drive's configured `transfer_frames` chunk size.
         pub fn read_audio(
             &self,
             address: Msf,
             frames: u32,
             buf: &mut [u8],
         ) -> io::Result<usize> {
-            let wanted = frames as usize * CDDA_FRAME_BYTES;
-            if buf.len() < wanted {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "the frame buffer holds {} bytes but {frames} CD-DA frames need {wanted}",
-                        buf.len()
-                    ),
-                ));
-            }
-            if frames == 0 {
-                return Ok(0);
-            }
-            let mut request = CdromReadAudio {
-                addr: CdromAddr {
-                    msf: CdromMsf0 {
-                        minute: address.minute,
-                        second: address.second,
-                        frame: address.frame,
-                    },
+            self.read_audio_with_transfer_frames(address, frames, self.transfer_frames(), buf)
+        }
+
+        /// Read raw 2352-byte audio frames starting at `address`, requesting
+        /// `transfer_frames` per `CDROMREADAUDIO` ioctl and stepping down only
+        /// if the kernel/driver rejects an oversized transfer.
+        pub fn read_audio_with_transfer_frames(
+            &self,
+            address: Msf,
+            frames: u32,
+            transfer_frames: u32,
+            buf: &mut [u8],
+        ) -> io::Result<usize> {
+            let learned = if transfer_frames == self.transfer_frames() {
+                self.learned_limit()
+            } else {
+                None
+            };
+            let (bytes, stats) = execute_chunked_transfer(
+                address.frame_number(),
+                frames,
+                transfer_frames,
+                self.adapter_limit_frames,
+                learned,
+                buf,
+                |frame_cursor, chunk, dest| {
+                    let mut request = CdromReadAudio {
+                        addr: CdromAddr {
+                            msf: CdromMsf0 {
+                                minute: (frame_cursor / (60 * 75)) as u8,
+                                second: ((frame_cursor / 75) % 60) as u8,
+                                frame: (frame_cursor % 75) as u8,
+                            },
+                        },
+                        addr_format: CDROM_MSF,
+                        nframes: chunk as i32,
+                        buf: dest.as_mut_ptr(),
+                    };
+                    // SAFETY: `request` is a live `cdrom_read_audio` whose buffer
+                    // pointer names `chunk * 2352` writable bytes inside `dest`.
+                    let rc = unsafe {
+                        ioctl(
+                            self.file.as_raw_fd(),
+                            CDROMREADAUDIO as std::ffi::c_ulong,
+                            &mut request as *mut CdromReadAudio,
+                        )
+                    };
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if matches!(err.raw_os_error(), Some(12 | 22)) {
+                            return Err(TransferFailure::TransferTooLarge(err));
+                        }
+                        return Err(TransferFailure::Other(err));
+                    }
+                    Ok(chunk as usize * CDDA_FRAME_BYTES)
                 },
-                addr_format: CDROM_MSF,
-                nframes: frames as i32,
-                buf: buf.as_mut_ptr(),
-            };
-            // SAFETY: `request` is a live `cdrom_read_audio` whose buffer
-            // pointer names `frames * 2352` writable bytes inside `buf`.
-            let rc = unsafe {
-                ioctl(
-                    self.file.as_raw_fd(),
-                    CDROMREADAUDIO as std::ffi::c_ulong,
-                    &mut request as *mut CdromReadAudio,
-                )
-            };
-            if rc < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(wanted)
+            )?;
+            self.record_transfer_stats(stats);
+            Ok(bytes)
         }
 
         fn sg_io_read(&self, cdb: &mut [u8], buffer: &mut [u8]) -> io::Result<usize> {
@@ -663,14 +997,18 @@ mod imp {
 #[cfg(windows)]
 mod imp {
     use super::{
-        build_read_cd_cdda_cdb, build_read_cd_text_cdb, cd_text_total_length,
-        normalize_windows_device_path, parse_windows_cdrom_toc, CddaDrive, Msf, TocHeader,
-        TrackAddress, CDDA_FRAME_BYTES, LEAD_IN_FRAMES, MMC_TOC_FORMAT_CD_TEXT,
+        adapter_max_transfer_frames, build_read_cd_cdda_cdb, build_read_cd_text_cdb,
+        cd_text_total_length, execute_chunked_transfer, is_scsi_transfer_size_sense,
+        is_windows_transfer_size_error, normalize_windows_device_path, parse_windows_cdrom_toc,
+        parse_windows_storage_adapter_descriptor, CddaDrive, Msf, TocHeader, TrackAddress,
+        TransferFailure, DEFAULT_TRANSFER_FRAMES, LEAD_IN_FRAMES, MMC_TOC_FORMAT_CD_TEXT,
+        WIN32_MAX_TRANSFER_FRAMES,
     };
     use std::ffi::OsStr;
     use std::io;
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
+    use std::sync::atomic::{AtomicU32, AtomicU64};
 
     type Handle = isize;
     const INVALID_HANDLE_VALUE: Handle = -1;
@@ -685,11 +1023,35 @@ mod imp {
     const IOCTL_CDROM_RAW_READ: u32 = 0x0002_403E;
     const IOCTL_CDROM_READ_TOC_EX: u32 = 0x0002_4054;
     const IOCTL_SCSI_PASS_THROUGH_DIRECT: u32 = 0x0004_D014;
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+
+    const STORAGE_ADAPTER_PROPERTY: u32 = 1;
+    const PROPERTY_STANDARD_QUERY: u32 = 0;
 
     const SCSI_IOCTL_DATA_IN: u8 = 1;
     const TRACK_MODE_CDDA: u32 = 2;
     const COOKED_SECTOR_SIZE: i64 = 2048;
-    const MAX_FRAMES_PER_TRANSFER: u32 = 26;
+
+    #[repr(C)]
+    struct StoragePropertyQuery {
+        property_id: u32,
+        query_type: u32,
+        additional_parameters: [u8; 4],
+    }
+
+    #[repr(C)]
+    struct SystemInfo {
+        oem_id: u32,
+        page_size: u32,
+        min_app_address: *mut std::ffi::c_void,
+        max_app_address: *mut std::ffi::c_void,
+        active_processor_mask: usize,
+        number_of_processors: u32,
+        processor_type: u32,
+        allocation_granularity: u32,
+        processor_level: u16,
+        processor_revision: u16,
+    }
 
     #[repr(C)]
     struct RawReadInfo {
@@ -750,10 +1112,66 @@ mod imp {
             returned: *mut u32,
             overlapped: *mut std::ffi::c_void,
         ) -> i32;
+        fn GetSystemInfo(info: *mut SystemInfo);
     }
 
     fn wide(s: &OsStr) -> Vec<u16> {
         s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn system_page_size() -> u32 {
+        let mut info = SystemInfo {
+            oem_id: 0,
+            page_size: 0,
+            min_app_address: std::ptr::null_mut(),
+            max_app_address: std::ptr::null_mut(),
+            active_processor_mask: 0,
+            number_of_processors: 0,
+            processor_type: 0,
+            allocation_granularity: 0,
+            processor_level: 0,
+            processor_revision: 0,
+        };
+        // SAFETY: `info` is a live writable `SYSTEM_INFO` struct.
+        unsafe {
+            GetSystemInfo(&mut info);
+        }
+        if info.page_size > 0 {
+            info.page_size
+        } else {
+            4096
+        }
+    }
+
+    fn query_adapter_transfer_limit(handle: Handle) -> Option<u32> {
+        let query = StoragePropertyQuery {
+            property_id: STORAGE_ADAPTER_PROPERTY,
+            query_type: PROPERTY_STANDARD_QUERY,
+            additional_parameters: [0; 4],
+        };
+        let mut out = [0u8; 64];
+        let mut returned = 0u32;
+        // SAFETY: `handle` is an open optical device handle; `query` and `out`
+        // remain live across the synchronous `DeviceIoControl` call.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                &query as *const StoragePropertyQuery as *const u8,
+                std::mem::size_of::<StoragePropertyQuery>() as u32,
+                out.as_mut_ptr(),
+                out.len() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let valid = (returned as usize).min(out.len());
+        let (max_transfer_length, max_physical_pages) =
+            parse_windows_storage_adapter_descriptor(&out[..valid])?;
+        adapter_max_transfer_frames(max_transfer_length, max_physical_pages, system_page_size())
     }
 
     impl CddaDrive {
@@ -787,36 +1205,44 @@ mod imp {
                     0,
                 )
             };
-            if handle != INVALID_HANDLE_VALUE {
-                return Ok(Self {
-                    handle,
-                    has_write_access: true,
-                    device: device.to_path_buf(),
-                });
-            }
-            let first_err = io::Error::last_os_error();
-            if first_err.raw_os_error() != Some(ERROR_ACCESS_DENIED) {
-                return Err(first_err);
-            }
-            // SAFETY: `w` is a NUL-terminated UTF-16 Win32 device path.
-            let ro_handle = unsafe {
-                CreateFileW(
-                    w.as_ptr(),
-                    GENERIC_READ,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    std::ptr::null_mut(),
-                    OPEN_EXISTING,
-                    0,
-                    0,
-                )
+            let (handle, has_write_access) = if handle != INVALID_HANDLE_VALUE {
+                (handle, true)
+            } else {
+                let first_err = io::Error::last_os_error();
+                if first_err.raw_os_error() != Some(ERROR_ACCESS_DENIED) {
+                    return Err(first_err);
+                }
+                // SAFETY: `w` is a NUL-terminated UTF-16 Win32 device path.
+                let ro_handle = unsafe {
+                    CreateFileW(
+                        w.as_ptr(),
+                        GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        std::ptr::null_mut(),
+                        OPEN_EXISTING,
+                        0,
+                        0,
+                    )
+                };
+                if ro_handle == INVALID_HANDLE_VALUE {
+                    return Err(io::Error::last_os_error());
+                }
+                (ro_handle, false)
             };
-            if ro_handle == INVALID_HANDLE_VALUE {
-                return Err(io::Error::last_os_error());
-            }
+            let adapter_limit_frames = query_adapter_transfer_limit(handle);
+            let initial_effective = adapter_limit_frames
+                .filter(|&l| l >= 1 && l < DEFAULT_TRANSFER_FRAMES)
+                .unwrap_or(DEFAULT_TRANSFER_FRAMES);
             Ok(Self {
-                handle: ro_handle,
-                has_write_access: false,
+                handle,
+                has_write_access,
                 device: device.to_path_buf(),
+                transfer_frames: AtomicU32::new(DEFAULT_TRANSFER_FRAMES),
+                effective_transfer_frames: AtomicU32::new(initial_effective),
+                adapter_limit_frames,
+                learned_driver_limit: AtomicU32::new(0),
+                transfers_issued: AtomicU64::new(0),
+                constraint_reductions: AtomicU64::new(0),
             })
         }
 
@@ -844,13 +1270,24 @@ mod imp {
             parse_windows_cdrom_toc(&toc[..valid])
         }
 
-        fn sptd_read(&self, cdb: &[u8], data: &mut [u8], timeout_secs: u32) -> io::Result<usize> {
+        fn sptd_read_classified(
+            &self,
+            cdb: &[u8],
+            data: &mut [u8],
+            timeout_secs: u32,
+        ) -> Result<usize, TransferFailure> {
             if !self.has_write_access {
-                return Err(io::Error::new(
+                return Err(TransferFailure::Other(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "SCSI pass-through requires read/write access to the optical drive",
-                ));
+                )));
             }
+            let data_len = u32::try_from(data.len()).map_err(|_| {
+                TransferFailure::TransferTooLarge(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "SCSI pass-through transfer length exceeds 32-bit Win32 limit",
+                ))
+            })?;
             let mut req = ScsiPassThroughDirectWithSense {
                 spt: ScsiPassThroughDirect {
                     length: std::mem::size_of::<ScsiPassThroughDirect>() as u16,
@@ -861,7 +1298,7 @@ mod imp {
                     cdb_length: cdb.len() as u8,
                     sense_info_length: 32,
                     data_in: SCSI_IOCTL_DATA_IN,
-                    data_transfer_length: data.len() as u32,
+                    data_transfer_length: data_len,
                     time_out_value: timeout_secs,
                     data_buffer: if data.is_empty() {
                         std::ptr::null_mut()
@@ -891,10 +1328,17 @@ mod imp {
                 )
             };
             if ok == 0 {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                if err
+                    .raw_os_error()
+                    .is_some_and(is_windows_transfer_size_error)
+                {
+                    return Err(TransferFailure::TransferTooLarge(err));
+                }
+                return Err(TransferFailure::Other(err));
             }
             if req.spt.scsi_status != 0 {
-                return Err(io::Error::new(
+                let err = io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
                         "SCSI command 0x{:02x} returned status 0x{:02x} (sense {:02x}/{:02x}/{:02x})",
@@ -904,9 +1348,20 @@ mod imp {
                         req.sense[12],
                         req.sense[13]
                     ),
-                ));
+                );
+                if is_scsi_transfer_size_sense(req.spt.scsi_status, &req.sense) {
+                    return Err(TransferFailure::TransferTooLarge(err));
+                }
+                return Err(TransferFailure::Other(err));
             }
             Ok((req.spt.data_transfer_length as usize).min(data.len()))
+        }
+
+        fn sptd_read(&self, cdb: &[u8], data: &mut [u8], timeout_secs: u32) -> io::Result<usize> {
+            self.sptd_read_classified(cdb, data, timeout_secs)
+                .map_err(|failure| match failure {
+                    TransferFailure::TransferTooLarge(err) | TransferFailure::Other(err) => err,
+                })
         }
 
         /// The first and last track numbers the disc carries.
@@ -926,100 +1381,120 @@ mod imp {
             })
         }
 
-        /// Read raw 2352-byte audio frames starting at `address`.
+        /// Read raw 2352-byte audio frames starting at `address` using this
+        /// drive's configured `transfer_frames` chunk size.
         pub fn read_audio(
             &self,
             address: Msf,
             frames: u32,
             buf: &mut [u8],
         ) -> io::Result<usize> {
-            let wanted = frames as usize * CDDA_FRAME_BYTES;
-            if buf.len() < wanted {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "the frame buffer holds {} bytes but {frames} CD-DA frames need {wanted}",
-                        buf.len()
-                    ),
-                ));
-            }
-            if frames == 0 {
-                return Ok(0);
-            }
-            let mut remaining = frames;
-            let mut frame_cursor = address.frame_number();
-            let mut byte_offset = 0usize;
-            while remaining > 0 {
-                let chunk = remaining.min(MAX_FRAMES_PER_TRANSFER);
-                let chunk_bytes = chunk as usize * CDDA_FRAME_BYTES;
-                let dest = &mut buf[byte_offset..byte_offset + chunk_bytes];
-                if frame_cursor >= LEAD_IN_FRAMES {
-                    let lba = (frame_cursor - LEAD_IN_FRAMES) as i64;
-                    let info = RawReadInfo {
-                        disk_offset: lba * COOKED_SECTOR_SIZE,
-                        sector_count: chunk,
-                        track_mode: TRACK_MODE_CDDA,
-                    };
-                    let mut returned = 0u32;
-                    // SAFETY: `self.handle` is a valid optical volume handle;
-                    // `info` is a live `RAW_READ_INFO` and `dest` has exact size `chunk * 2352`.
-                    let ok = unsafe {
-                        DeviceIoControl(
-                            self.handle,
-                            IOCTL_CDROM_RAW_READ,
-                            &info as *const RawReadInfo as *const u8,
-                            std::mem::size_of::<RawReadInfo>() as u32,
-                            dest.as_mut_ptr(),
-                            dest.len() as u32,
-                            &mut returned,
-                            std::ptr::null_mut(),
-                        )
-                    };
-                    if ok != 0 && returned as usize == chunk_bytes {
-                        frame_cursor += chunk;
-                        byte_offset += chunk_bytes;
-                        remaining -= chunk;
-                        continue;
-                    }
-                    let raw_err = if ok == 0 {
-                        io::Error::last_os_error()
-                    } else {
-                        io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            format!(
-                                "IOCTL_CDROM_RAW_READ returned {returned} bytes, expected {chunk_bytes}"
-                            ),
-                        )
-                    };
-                    if self.has_write_access {
-                        let signed_lba = frame_cursor as i32 - LEAD_IN_FRAMES as i32;
-                        let cdb = build_read_cd_cdda_cdb(signed_lba, chunk)?;
-                        let got = self.sptd_read(&cdb, dest, 30)?;
-                        if got != chunk_bytes {
-                            return Err(io::Error::new(
+            self.read_audio_with_transfer_frames(address, frames, self.transfer_frames(), buf)
+        }
+
+        /// Read raw 2352-byte audio frames starting at `address`, requesting
+        /// `transfer_frames` per OS drive transfer and handling any real
+        /// Windows adapter or driver transfer limit without silently ignoring
+        /// the user's configuration.
+        pub fn read_audio_with_transfer_frames(
+            &self,
+            address: Msf,
+            frames: u32,
+            transfer_frames: u32,
+            buf: &mut [u8],
+        ) -> io::Result<usize> {
+            let hw_limit = match self.adapter_limit_frames {
+                Some(hw) => Some(hw.min(WIN32_MAX_TRANSFER_FRAMES)),
+                None if transfer_frames > WIN32_MAX_TRANSFER_FRAMES => {
+                    Some(WIN32_MAX_TRANSFER_FRAMES)
+                }
+                None => None,
+            };
+            let learned = if transfer_frames == self.transfer_frames() {
+                self.learned_limit()
+            } else {
+                None
+            };
+            let (bytes, stats) = execute_chunked_transfer(
+                address.frame_number(),
+                frames,
+                transfer_frames,
+                hw_limit,
+                learned,
+                buf,
+                |frame_cursor, chunk, dest| {
+                    let chunk_bytes = dest.len();
+                    if frame_cursor >= LEAD_IN_FRAMES {
+                        let lba = (frame_cursor - LEAD_IN_FRAMES) as i64;
+                        let info = RawReadInfo {
+                            disk_offset: lba * COOKED_SECTOR_SIZE,
+                            sector_count: chunk,
+                            track_mode: TRACK_MODE_CDDA,
+                        };
+                        let mut returned = 0u32;
+                        // SAFETY: `self.handle` is a valid optical volume handle;
+                        // `info` is a live `RAW_READ_INFO` and `dest` has exact size `chunk * 2352`.
+                        let ok = unsafe {
+                            DeviceIoControl(
+                                self.handle,
+                                IOCTL_CDROM_RAW_READ,
+                                &info as *const RawReadInfo as *const u8,
+                                std::mem::size_of::<RawReadInfo>() as u32,
+                                dest.as_mut_ptr(),
+                                dest.len() as u32,
+                                &mut returned,
+                                std::ptr::null_mut(),
+                            )
+                        };
+                        if ok != 0 && returned as usize == chunk_bytes {
+                            return Ok(chunk_bytes);
+                        }
+                        let raw_err = if ok == 0 {
+                            io::Error::last_os_error()
+                        } else {
+                            io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
-                                format!("READ CD returned {got} bytes, expected {chunk_bytes}"),
-                            ));
+                                format!(
+                                    "IOCTL_CDROM_RAW_READ returned {returned} bytes, expected {chunk_bytes}"
+                                ),
+                            )
+                        };
+                        let raw_is_size_err = ok == 0
+                            && raw_err
+                                .raw_os_error()
+                                .is_some_and(is_windows_transfer_size_error);
+                        if self.has_write_access {
+                            let signed_lba = frame_cursor as i32 - LEAD_IN_FRAMES as i32;
+                            let cdb = build_read_cd_cdda_cdb(signed_lba, chunk)
+                                .map_err(TransferFailure::Other)?;
+                            match self.sptd_read_classified(&cdb, dest, 30) {
+                                Ok(got) => Ok(got),
+                                Err(TransferFailure::TransferTooLarge(err)) => {
+                                    Err(TransferFailure::TransferTooLarge(err))
+                                }
+                                Err(TransferFailure::Other(sptd_err)) => {
+                                    if raw_is_size_err {
+                                        Err(TransferFailure::TransferTooLarge(raw_err))
+                                    } else {
+                                        Err(TransferFailure::Other(sptd_err))
+                                    }
+                                }
+                            }
+                        } else if raw_is_size_err {
+                            Err(TransferFailure::TransferTooLarge(raw_err))
+                        } else {
+                            Err(TransferFailure::Other(raw_err))
                         }
                     } else {
-                        return Err(raw_err);
+                        let signed_lba = frame_cursor as i32 - LEAD_IN_FRAMES as i32;
+                        let cdb = build_read_cd_cdda_cdb(signed_lba, chunk)
+                            .map_err(TransferFailure::Other)?;
+                        self.sptd_read_classified(&cdb, dest, 30)
                     }
-                } else {
-                    let signed_lba = frame_cursor as i32 - LEAD_IN_FRAMES as i32;
-                    let cdb = build_read_cd_cdda_cdb(signed_lba, chunk)?;
-                    let got = self.sptd_read(&cdb, dest, 30)?;
-                    if got != chunk_bytes {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            format!("READ CD returned {got} bytes, expected {chunk_bytes}"),
-                        ));
-                    }
-                }
-                frame_cursor += chunk;
-                byte_offset += chunk_bytes;
-                remaining -= chunk;
-            }
-            Ok(wanted)
+                },
+            )?;
+            self.record_transfer_stats(stats);
+            Ok(bytes)
         }
 
         fn read_cd_text_ioctl(&self) -> io::Result<Vec<u8>> {
@@ -1138,6 +1613,19 @@ mod imp {
             ))
         }
 
+        pub fn read_audio_with_transfer_frames(
+            &self,
+            _address: Msf,
+            _frames: u32,
+            _transfer_frames: u32,
+            _buf: &mut [u8],
+        ) -> io::Result<usize> {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this platform has no CD-DA drive interface",
+            ))
+        }
+
         pub fn read_cd_text(&self) -> io::Result<Vec<u8>> {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -1236,5 +1724,166 @@ mod tests {
         assert!(!entries[1].is_audio());
         assert_eq!(entries[1].control, 0x04);
         assert_eq!(entries[2].track, 0xaa);
+    }
+
+    #[test]
+    fn chunked_transfer_honors_user_transfer_size_above_default_without_hardcoded_cap() {
+        let mut observed_chunks: Vec<(u32, u32)> = Vec::new();
+        let total_frames = 75u32;
+        let mut buf = vec![0u8; total_frames as usize * CDDA_FRAME_BYTES];
+
+        let (bytes, stats) = execute_chunked_transfer(
+            150,
+            total_frames,
+            75,
+            None,
+            None,
+            &mut buf,
+            |start, chunk, dest| {
+                observed_chunks.push((start, chunk));
+                for (i, byte) in dest.iter_mut().enumerate() {
+                    *byte = ((start as usize + i) & 0xff) as u8;
+                }
+                Ok(dest.len())
+            },
+        )
+        .expect("75-frame single transfer succeeds");
+
+        assert_eq!(bytes, 75 * CDDA_FRAME_BYTES);
+        assert_eq!(observed_chunks, vec![(150, 75)]);
+        assert_eq!(stats.requested_transfer_frames, 75);
+        assert_eq!(stats.effective_transfer_frames, 75);
+        assert_eq!(stats.adapter_limit_frames, None);
+        assert_eq!(stats.transfers_issued, 1);
+        assert_eq!(stats.constraint_reductions, 0);
+    }
+
+    #[test]
+    fn chunked_transfer_handles_real_driver_size_constraint_and_reports_reduction() {
+        let mut attempted: Vec<u32> = Vec::new();
+        let mut succeeded: Vec<(u32, u32)> = Vec::new();
+        let total_frames = 60u32;
+        let mut buf = vec![0u8; total_frames as usize * CDDA_FRAME_BYTES];
+
+        // Simulated Windows driver that rejects any transfer > 20 frames with ERROR_INVALID_PARAMETER (87).
+        let (bytes, stats) = execute_chunked_transfer(
+            150,
+            total_frames,
+            60,
+            None,
+            None,
+            &mut buf,
+            |start, chunk, dest| {
+                attempted.push(chunk);
+                if chunk > 20 {
+                    return Err(TransferFailure::TransferTooLarge(io::Error::from_raw_os_error(87)));
+                }
+                succeeded.push((start, chunk));
+                for f in 0..chunk {
+                    let frame_slice =
+                        &mut dest[f as usize * CDDA_FRAME_BYTES..(f as usize + 1) * CDDA_FRAME_BYTES];
+                    frame_slice.fill(((start + f) & 0xff) as u8);
+                }
+                Ok(dest.len())
+            },
+        )
+        .expect("step-down transfer succeeds");
+
+        assert_eq!(bytes, 60 * CDDA_FRAME_BYTES);
+        // 60 -> rejected -> 30 -> rejected -> 15 -> succeeds (4 chunks of 15 = 60 frames)
+        assert_eq!(attempted, vec![60, 30, 15, 15, 15, 15]);
+        assert_eq!(succeeded, vec![(150, 15), (165, 15), (180, 15), (195, 15)]);
+        assert_eq!(stats.requested_transfer_frames, 60);
+        assert_eq!(stats.effective_transfer_frames, 15);
+        assert_eq!(stats.transfers_issued, 4);
+        assert_eq!(stats.constraint_reductions, 2);
+        // Verify data integrity of every frame
+        for f in 0..total_frames {
+            let expected = ((150 + f) & 0xff) as u8;
+            let frame_slice =
+                &buf[f as usize * CDDA_FRAME_BYTES..(f as usize + 1) * CDDA_FRAME_BYTES];
+            assert!(frame_slice.iter().all(|&b| b == expected));
+        }
+    }
+
+    #[test]
+    fn chunked_transfer_respects_adapter_descriptor_limit_and_surfaces_non_size_errors() {
+        // Adapter descriptor with 65536 max transfer length and 17 pages (4096 bytes/page -> 16*4096 = 65536 -> 27 frames)
+        let mut desc = [0u8; 32];
+        desc[0..4].copy_from_slice(&32u32.to_le_bytes());
+        desc[4..8].copy_from_slice(&32u32.to_le_bytes());
+        desc[8..12].copy_from_slice(&65536u32.to_le_bytes());
+        desc[12..16].copy_from_slice(&17u32.to_le_bytes());
+        let (max_len, max_pages) = parse_windows_storage_adapter_descriptor(&desc).unwrap();
+        assert_eq!(adapter_max_transfer_frames(max_len, max_pages, 4096), Some(27));
+
+        let mut chunks = Vec::new();
+        let mut buf = vec![0u8; 75 * CDDA_FRAME_BYTES];
+        let (_, stats) = execute_chunked_transfer(
+            150,
+            75,
+            75,
+            Some(27),
+            None,
+            &mut buf,
+            |_, chunk, dest| {
+                chunks.push(chunk);
+                Ok(dest.len())
+            },
+        )
+        .unwrap();
+        assert_eq!(chunks, vec![27, 27, 21]);
+        assert_eq!(stats.requested_transfer_frames, 75);
+        assert_eq!(stats.effective_transfer_frames, 27);
+        assert_eq!(stats.adapter_limit_frames, Some(27));
+        assert_eq!(stats.constraint_reductions, 1);
+
+        // Non-size error (e.g. CRC/media read error) must NOT shrink and retry silently.
+        let mut non_size_attempts = 0u32;
+        let err = execute_chunked_transfer(
+            150,
+            30,
+            30,
+            None,
+            None,
+            &mut buf,
+            |_, _, _| {
+                non_size_attempts += 1;
+                Err(TransferFailure::Other(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unrecoverable disc scratch",
+                )))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(non_size_attempts, 1);
+        assert!(err.to_string().contains("unrecoverable disc scratch"));
+
+        // Zero transfer_frames is rejected immediately.
+        assert_eq!(
+            execute_chunked_transfer(150, 10, 0, None, None, &mut buf, |_, _, dest| Ok(dest.len()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn windows_error_and_scsi_sense_classifiers_distinguish_size_constraints() {
+        assert!(is_windows_transfer_size_error(87)); // ERROR_INVALID_PARAMETER
+        assert!(is_windows_transfer_size_error(1450)); // ERROR_NO_SYSTEM_RESOURCES
+        assert!(is_windows_transfer_size_error(8)); // ERROR_NOT_ENOUGH_MEMORY
+        assert!(!is_windows_transfer_size_error(5)); // ERROR_ACCESS_DENIED
+        assert!(!is_windows_transfer_size_error(23)); // ERROR_CRC
+
+        let mut sense_invalid_field = [0u8; 32];
+        sense_invalid_field[2] = 0x05; // Illegal Request
+        sense_invalid_field[12] = 0x24; // Invalid Field in CDB
+        assert!(is_scsi_transfer_size_sense(0x02, &sense_invalid_field));
+
+        let mut sense_medium_error = [0u8; 32];
+        sense_medium_error[2] = 0x03; // Medium Error
+        sense_medium_error[12] = 0x11; // Unrecovered Read Error
+        assert!(!is_scsi_transfer_size_sense(0x02, &sense_medium_error));
     }
 }

@@ -6328,6 +6328,10 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         "type": "integer",
                         "minimum": 1
                     },
+                    "transfer_frames": {
+                        "type": "integer",
+                        "minimum": 1
+                    },
                     "album": {"type": "string"},
                     "artist": {"type": "string"},
                     "genre": {"type": "string"},

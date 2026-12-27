@@ -2459,7 +2459,7 @@ fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
                 push_wrapped(&mut lines, format!("Output formats: {summary}"));
             }
             let summary = format!(
-                "{}  ·  {}  ·  {} Hz / {} ch  ·  tags {}  ·  track sheet {}  ·  {} ({}x verify, {} rereads, jitter {})",
+                "{}  ·  {}  ·  {} Hz / {} ch  ·  tags {}  ·  track sheet {}  ·  {} ({}x verify, {} rereads, jitter {}, block {} / transfer {} frames)",
                 response["output_format"].as_str().unwrap_or("flac"),
                 response["name_template"].as_str().unwrap_or(""),
                 response["sample_rate"].as_u64().unwrap_or(0),
@@ -2470,6 +2470,8 @@ fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
                 response["verify_reads"].as_u64().unwrap_or(2),
                 response["max_rereads"].as_u64().unwrap_or(8),
                 if response["jitter_correction"].as_bool().unwrap_or(true) { "on" } else { "off" },
+                response["block_frames"].as_u64().unwrap_or(75),
+                response["transfer_frames"].as_u64().unwrap_or(26),
             );
             push_wrapped(&mut lines, summary);
             let layout = response["library_layout"].as_str().unwrap_or("");
@@ -2578,6 +2580,26 @@ fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
                 &mut lines,
                 format!("Library folder: {}", response["output_dir"].as_str().unwrap_or("")),
             );
+            if let Some(sec) = response.get("secure_extraction").and_then(|v| v.as_object()) {
+                let requested = sec.get("transfer_frames").and_then(OperationValue::as_u64);
+                let effective = sec
+                    .get("effective_transfer_frames")
+                    .and_then(OperationValue::as_u64);
+                if let (Some(req), Some(eff)) = (requested, effective) {
+                    if eff < req {
+                        let reductions = sec
+                            .get("constraint_reductions")
+                            .and_then(OperationValue::as_u64)
+                            .unwrap_or(0);
+                        push_wrapped(
+                            &mut lines,
+                            format!(
+                                "Drive transfer size: requested {req} frames, driver limited to {eff} frames ({reductions} adjustment(s))"
+                            ),
+                        );
+                    }
+                }
+            }
             if let Some(tracks) = response["tracks"].as_array() {
                 for track in tracks {
                     let number = track["number"].as_u64().unwrap_or(0);
@@ -5384,6 +5406,7 @@ impl OperationPanel {
                             | "read_offset_samples"
                             | "abort_on_unrecoverable"
                             | "block_frames"
+                            | "transfer_frames"
                             | "album"
                             | "artist"
                             | "genre"
@@ -5917,6 +5940,7 @@ impl OperationPanel {
                             | "read_offset_samples"
                             | "abort_on_unrecoverable"
                             | "block_frames"
+                            | "transfer_frames"
                             | "album"
                             | "artist"
                             | "genre"

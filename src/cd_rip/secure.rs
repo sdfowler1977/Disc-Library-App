@@ -2,7 +2,7 @@
 //! sector reconstruction, overlap-based sample-accurate jitter correction, and
 //! drive read sample offset compensation.
 
-use super::media::{CddaMedia, FRAME_BYTES, READ_BLOCK_FRAMES};
+use super::media::{CddaMedia, DEFAULT_TRANSFER_FRAMES as MEDIA_DEFAULT_TRANSFER_FRAMES, FRAME_BYTES, READ_BLOCK_FRAMES};
 use serde::Serialize;
 
 /// Stereo 16-bit sample frames per 2352-byte CD-DA sector.
@@ -29,6 +29,8 @@ pub const DEFAULT_READ_OFFSET_SAMPLES: i32 = 0;
 pub const DEFAULT_ABORT_ON_UNRECOVERABLE: bool = false;
 /// Default frames requested per read block.
 pub const DEFAULT_BLOCK_FRAMES: u32 = READ_BLOCK_FRAMES;
+/// Default frames transferred per single OS drive I/O call.
+pub const DEFAULT_TRANSFER_FRAMES: u32 = MEDIA_DEFAULT_TRANSFER_FRAMES;
 
 /// Extraction strategy for reading CD-DA audio sectors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +72,7 @@ pub struct SecureConfig {
     pub read_offset_samples: i32,
     pub abort_on_unrecoverable: bool,
     pub block_frames: u32,
+    pub transfer_frames: u32,
 }
 
 impl Default for SecureConfig {
@@ -83,6 +86,7 @@ impl Default for SecureConfig {
             read_offset_samples: DEFAULT_READ_OFFSET_SAMPLES,
             abort_on_unrecoverable: DEFAULT_ABORT_ON_UNRECOVERABLE,
             block_frames: DEFAULT_BLOCK_FRAMES,
+            transfer_frames: DEFAULT_TRANSFER_FRAMES,
         }
     }
 }
@@ -97,6 +101,15 @@ pub struct SecureTrackReport {
     pub overlap_frames: u32,
     pub read_offset_samples: i32,
     pub block_frames: u32,
+    pub transfer_frames: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_transfer_frames: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_limit_frames: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transfers_issued: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub constraint_reductions: Option<u64>,
     pub blocks_read: u64,
     pub total_read_passes: u64,
     pub rereads: u64,
@@ -118,6 +131,11 @@ impl SecureTrackReport {
             overlap_frames: config.overlap_frames,
             read_offset_samples: config.read_offset_samples,
             block_frames: config.block_frames,
+            transfer_frames: config.transfer_frames,
+            effective_transfer_frames: None,
+            adapter_limit_frames: None,
+            transfers_issued: None,
+            constraint_reductions: None,
             blocks_read: 0,
             total_read_passes: 0,
             rereads: 0,
@@ -150,6 +168,8 @@ where
     F: FnMut(&[u8]) -> Result<(), String>,
 {
     let mut report = SecureTrackReport::new(config);
+    media.set_transfer_frames(config.transfer_frames.max(1))?;
+    let start_transfer_stats = media.transfer_stats();
     let block_frames = config.block_frames.max(1) as u64;
 
     // 1. Emit synthetic PREGAP silence (not stored in image/disc audio).
@@ -283,6 +303,16 @@ where
 
     if trailing_zero_samples > 0 {
         emit_zero_samples(trailing_zero_samples, &mut on_pcm)?;
+    }
+
+    if let Some(end_stats) = media.transfer_stats() {
+        let base_transfers = start_transfer_stats.map_or(0, |s| s.transfers_issued);
+        let base_reductions = start_transfer_stats.map_or(0, |s| s.constraint_reductions);
+        report.effective_transfer_frames = Some(end_stats.effective_transfer_frames);
+        report.adapter_limit_frames = end_stats.adapter_limit_frames;
+        report.transfers_issued = Some(end_stats.transfers_issued.saturating_sub(base_transfers));
+        report.constraint_reductions =
+            Some(end_stats.constraint_reductions.saturating_sub(base_reductions));
     }
 
     Ok(report)
@@ -800,6 +830,7 @@ mod tests {
             read_offset_samples: 0,
             abort_on_unrecoverable: true,
             block_frames: 10,
+            transfer_frames: DEFAULT_TRANSFER_FRAMES,
         };
         let mut out = Vec::new();
         let report = extract_track(&mut media, 0, 30, 0, Some(30), &config, |chunk| {
@@ -837,6 +868,7 @@ mod tests {
             read_offset_samples: 0,
             abort_on_unrecoverable: true,
             block_frames: 10,
+            transfer_frames: DEFAULT_TRANSFER_FRAMES,
         };
         let mut out = Vec::new();
         let report = extract_track(&mut media, 0, 30, 0, Some(30), &config, |chunk| {
@@ -869,6 +901,7 @@ mod tests {
             read_offset_samples: 0,
             abort_on_unrecoverable: true,
             block_frames: 10,
+            transfer_frames: DEFAULT_TRANSFER_FRAMES,
         };
         assert!(extract_track(&mut media, 0, 10, 0, Some(10), &strict, |_| Ok(())).is_err());
 
@@ -903,6 +936,7 @@ mod tests {
             read_offset_samples: 12,
             abort_on_unrecoverable: false,
             block_frames: 10,
+            transfer_frames: DEFAULT_TRANSFER_FRAMES,
         };
         let mut out = Vec::new();
         let report = extract_track(&mut media, 0, 5, 0, Some(10), &config, |c| {
@@ -930,6 +964,7 @@ mod tests {
             read_offset_samples: 0,
             abort_on_unrecoverable: false,
             block_frames: 10,
+            transfer_frames: DEFAULT_TRANSFER_FRAMES,
         };
         let mut out = Vec::new();
         let report = extract_track(&mut media, 0, 20, 0, Some(20), &burst, |c| {
@@ -960,6 +995,7 @@ mod tests {
             read_offset_samples: 0,
             abort_on_unrecoverable: false,
             block_frames: 10,
+            transfer_frames: DEFAULT_TRANSFER_FRAMES,
         };
         let single_report = extract_track(&mut media, 0, 20, 0, Some(20), &single_secure, |_| Ok(()))
             .expect("single-pass secure extraction succeeds");

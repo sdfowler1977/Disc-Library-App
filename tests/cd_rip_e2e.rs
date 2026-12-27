@@ -9,6 +9,7 @@
 use disc_library::cd_rip;
 use disc_library::disc_mastering;
 use serde_json::{json, Value};
+use sha2::Digest;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -581,12 +582,33 @@ fn the_settings_registry_carries_the_rip_preferences() {
         "cd_rip.read_offset_samples",
         "cd_rip.abort_on_unrecoverable",
         "cd_rip.block_frames",
+        "cd_rip.transfer_frames",
     ] {
         assert!(
             registry.descriptors().iter().any(|d| d.key == key),
             "the registry carries {key}"
         );
     }
+
+    assert_eq!(registry.get_int("cd_rip.transfer_frames").unwrap(), 26);
+    registry
+        .set(
+            "cd_rip.transfer_frames",
+            SettingValue::Int(75),
+            Origin::UserOverride,
+        )
+        .expect("any positive transfer_frames is accepted without artificial cap");
+    assert_eq!(registry.get_int("cd_rip.transfer_frames").unwrap(), 75);
+    assert!(
+        registry
+            .set(
+                "cd_rip.transfer_frames",
+                SettingValue::Int(0),
+                Origin::UserOverride,
+            )
+            .is_err(),
+        "zero transfer_frames is refused"
+    );
 
     registry
         .set(
@@ -837,6 +859,7 @@ fn the_served_mcp_surface_rips_a_disc() {
         "read_offset_samples",
         "abort_on_unrecoverable",
         "block_frames",
+        "transfer_frames",
     ] {
         assert!(
             properties.get(field).is_some(),
@@ -856,14 +879,15 @@ fn the_served_mcp_surface_rips_a_disc() {
             "max_rereads": 4,
             "jitter_correction": true,
             "overlap_frames": 2,
+            "transfer_frames": 64,
         }),
     );
     let text = called["content"][0]["text"]
         .as_str()
         .expect("the tool answers");
     assert!(
-        text.contains("\"written\":2"),
-        "the tool reports the rip: {text}"
+        text.contains("\"written\":2") && text.contains("\"transfer_frames\":64"),
+        "the tool reports the rip with configured transfer_frames: {text}"
     );
     assert!(album_dir(&scratch).join("01 - Opening.wav").is_file());
     assert!(album_dir(&scratch).join("02 - Closing.wav").is_file());
@@ -1335,6 +1359,7 @@ fn drive_toc_skips_data_tracks_and_windows_cdda_is_implemented() {
     assert_eq!(st["read_offset_samples"], 0);
     assert_eq!(st["abort_on_unrecoverable"], false);
     assert_eq!(st["block_frames"], 75);
+    assert_eq!(st["transfer_frames"], 26);
 }
 
 #[test]
@@ -1607,4 +1632,375 @@ fn burst_extraction_reports_truthfully_unverified_while_secure_verifies() {
     assert_eq!(sec_two["unverified_blocks"], 0);
     let blocks = sec_two["blocks_read"].as_u64().unwrap();
     assert!(sec_two["total_read_passes"].as_u64().unwrap() >= blocks * 2);
+}
+
+/// Optical drive test double that routes every frame read through
+/// `disc_os_ffi::cdda::execute_chunked_transfer`, faithfully modeling
+/// user-configured transfer sizes, adapter descriptor limits, and real
+/// Windows driver transfer-size rejections (`ERROR_INVALID_PARAMETER = 87`).
+struct ChunkedDriveMedia {
+    pcm: Vec<u8>,
+    toc: cd_rip::toc::Toc,
+    transfer_frames: u32,
+    effective_transfer_frames: u32,
+    adapter_limit_frames: Option<u32>,
+    driver_max_frames: Option<u32>,
+    learned_driver_limit: Option<u32>,
+    transfers_issued: u64,
+    constraint_reductions: u64,
+    observed_chunks: Vec<u32>,
+}
+
+impl ChunkedDriveMedia {
+    fn two_tracks(
+        t1: &[i16],
+        t2: &[i16],
+        adapter_limit_frames: Option<u32>,
+        driver_max_frames: Option<u32>,
+    ) -> Self {
+        let f1 = (t1.len() * 2) as u64 / 2352;
+        let f2 = (t2.len() * 2) as u64 / 2352;
+        let mut pcm = Vec::with_capacity(((f1 + f2) * 2352) as usize);
+        for &s in t1.iter().chain(t2.iter()) {
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        let toc = cd_rip::toc::Toc::from_drive_entries(&[(1, 0, true), (2, f1, true)], f1 + f2)
+            .expect("valid test TOC");
+        let default_tf = disc_os_ffi::cdda::DEFAULT_TRANSFER_FRAMES;
+        let effective = adapter_limit_frames
+            .filter(|&l| l >= 1 && l < default_tf)
+            .unwrap_or(default_tf);
+        Self {
+            pcm,
+            toc,
+            transfer_frames: default_tf,
+            effective_transfer_frames: effective,
+            adapter_limit_frames,
+            driver_max_frames,
+            learned_driver_limit: None,
+            transfers_issued: 0,
+            constraint_reductions: 0,
+            observed_chunks: Vec::new(),
+        }
+    }
+}
+
+impl cd_rip::media::CddaMedia for ChunkedDriveMedia {
+    fn toc(&mut self) -> Result<cd_rip::toc::Toc, String> {
+        Ok(self.toc.clone())
+    }
+
+    fn cd_text(&mut self) -> Result<Option<cd_rip::cdtext::CdText>, String> {
+        Ok(None)
+    }
+
+    fn read_frames(&mut self, frame: u64, frames: u32) -> Result<Vec<u8>, String> {
+        let mut buf = vec![0u8; frames as usize * disc_os_ffi::cdda::CDDA_FRAME_BYTES];
+        let driver_max = self.driver_max_frames;
+        let pcm = &self.pcm;
+        let observed = &mut self.observed_chunks;
+        let (_, stats) = disc_os_ffi::cdda::execute_chunked_transfer(
+            frame as u32,
+            frames,
+            self.transfer_frames,
+            self.adapter_limit_frames,
+            self.learned_driver_limit,
+            &mut buf,
+            |cursor, chunk, dest| {
+                observed.push(chunk);
+                if let Some(limit) = driver_max {
+                    if chunk > limit {
+                        return Err(disc_os_ffi::cdda::TransferFailure::TransferTooLarge(
+                            std::io::Error::from_raw_os_error(87),
+                        ));
+                    }
+                }
+                let start = cursor as usize * disc_os_ffi::cdda::CDDA_FRAME_BYTES;
+                let end = start + dest.len();
+                if end > pcm.len() {
+                    return Err(disc_os_ffi::cdda::TransferFailure::Other(
+                        std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "past end of disc"),
+                    ));
+                }
+                dest.copy_from_slice(&pcm[start..end]);
+                Ok(dest.len())
+            },
+        )
+        .map_err(|e| format!("simulated drive read error: {e}"))?;
+        self.effective_transfer_frames = stats.effective_transfer_frames;
+        if stats.effective_transfer_frames < stats.requested_transfer_frames {
+            self.learned_driver_limit = Some(stats.effective_transfer_frames);
+        }
+        self.transfers_issued += stats.transfers_issued;
+        self.constraint_reductions += stats.constraint_reductions;
+        Ok(buf)
+    }
+
+    fn describe(&self) -> String {
+        "simulated chunked optical drive".to_owned()
+    }
+
+    fn total_frames(&self) -> Option<u64> {
+        Some(self.toc.lead_out_frame)
+    }
+
+    fn set_transfer_frames(&mut self, transfer_frames: u32) -> Result<(), String> {
+        if transfer_frames == 0 {
+            return Err("cd_rip: transfer_frames must be at least 1".to_owned());
+        }
+        if self.transfer_frames != transfer_frames {
+            self.transfer_frames = transfer_frames;
+            self.learned_driver_limit = None;
+            self.effective_transfer_frames = self
+                .adapter_limit_frames
+                .filter(|&l| l >= 1 && l < transfer_frames)
+                .unwrap_or(transfer_frames);
+        }
+        Ok(())
+    }
+
+    fn transfer_stats(&self) -> Option<disc_os_ffi::cdda::TransferStats> {
+        Some(disc_os_ffi::cdda::TransferStats {
+            requested_transfer_frames: self.transfer_frames,
+            effective_transfer_frames: self.effective_transfer_frames,
+            adapter_limit_frames: self.adapter_limit_frames,
+            transfers_issued: self.transfers_issued,
+            constraint_reductions: self.constraint_reductions,
+        })
+    }
+}
+
+#[test]
+fn transfer_frames_is_runtime_configurable_and_handles_real_driver_constraints() {
+    let scratch = Scratch::new("transfer-frames");
+    // Two 0.8s tracks = 60 frames each.
+    let t1 = sine(440.0, 0.8);
+    let t2 = sine(554.37, 0.8);
+
+    // 1. Default transfer_frames (26) retains Windows-compatible chunking.
+    let mut default_drive = ChunkedDriveMedia::two_tracks(&t1, &t2, None, None);
+    let default_req: cd_rip::RipRequest = serde_json::from_value(json!({
+        "action": "rip",
+        "output_dir": scratch.join("default_lib").to_string_lossy(),
+        "output_format": "wav",
+        "extraction_mode": "burst",
+        "jitter_correction": false,
+        "block_frames": 60,
+        "tracks": [1],
+        "album": "Default Transfer",
+        "artist": "Transfer Artist",
+    }))
+    .unwrap();
+    let default_resp = cd_rip::rip_with_media(&default_req, &mut default_drive).unwrap();
+    assert_eq!(default_drive.observed_chunks, vec![26, 26, 8]);
+    assert_eq!(default_resp["secure_extraction"]["transfer_frames"], 26);
+    assert_eq!(
+        default_resp["secure_extraction"]["effective_transfer_frames"],
+        26
+    );
+    assert_eq!(default_resp["secure_extraction"]["constraint_reductions"], 0);
+    assert_eq!(
+        wav_samples(Path::new(default_resp["tracks"][0]["output"].as_str().unwrap())),
+        t1
+    );
+
+    // 2. User-configured transfer_frames=60 is honored directly with NO hardcoded cap at 26.
+    let mut large_drive = ChunkedDriveMedia::two_tracks(&t1, &t2, None, None);
+    let large_req: cd_rip::RipRequest = serde_json::from_value(json!({
+        "action": "rip",
+        "output_dir": scratch.join("large_lib").to_string_lossy(),
+        "output_format": "wav",
+        "extraction_mode": "burst",
+        "jitter_correction": false,
+        "block_frames": 60,
+        "transfer_frames": 60,
+        "album": "Large Transfer",
+        "artist": "Transfer Artist",
+    }))
+    .unwrap();
+    let large_resp = cd_rip::rip_with_media(&large_req, &mut large_drive).unwrap();
+    assert_eq!(
+        large_drive.observed_chunks,
+        vec![60, 60],
+        "60-frame transfer_frames must not be silently subdivided at 26"
+    );
+    assert_eq!(large_resp["secure_extraction"]["transfer_frames"], 60);
+    assert_eq!(
+        large_resp["secure_extraction"]["effective_transfer_frames"],
+        60
+    );
+    assert_eq!(large_resp["secure_extraction"]["transfers_issued"], 2);
+    assert_eq!(large_resp["secure_extraction"]["constraint_reductions"], 0);
+    assert_eq!(
+        wav_samples(Path::new(large_resp["tracks"][0]["output"].as_str().unwrap())),
+        t1
+    );
+    assert_eq!(
+        wav_samples(Path::new(large_resp["tracks"][1]["output"].as_str().unwrap())),
+        t2
+    );
+
+    // 3. Real Windows driver constraint (rejects > 20 frames with ERROR_INVALID_PARAMETER=87):
+    //    steps down dynamically from 60 -> 30 -> 15 on Track 1, learns 15 for Track 2 without
+    //    repeating failed oversized calls, extracts bit-exact audio, and reports the reduction.
+    let mut constrained_drive = ChunkedDriveMedia::two_tracks(&t1, &t2, None, Some(20));
+    let constrained_req: cd_rip::RipRequest = serde_json::from_value(json!({
+        "action": "rip",
+        "output_dir": scratch.join("constrained_lib").to_string_lossy(),
+        "output_format": "wav",
+        "extraction_mode": "burst",
+        "jitter_correction": false,
+        "block_frames": 60,
+        "transfer_frames": 60,
+        "album": "Constrained Transfer",
+        "artist": "Transfer Artist",
+    }))
+    .unwrap();
+    let constrained_resp =
+        cd_rip::rip_with_media(&constrained_req, &mut constrained_drive).unwrap();
+    assert_eq!(
+        constrained_drive.observed_chunks,
+        vec![60, 30, 15, 15, 15, 15, 15, 15, 15, 15]
+    );
+    assert_eq!(constrained_resp["secure_extraction"]["transfer_frames"], 60);
+    assert_eq!(
+        constrained_resp["secure_extraction"]["effective_transfer_frames"],
+        15
+    );
+    assert_eq!(constrained_resp["secure_extraction"]["constraint_reductions"], 2);
+    assert_eq!(constrained_resp["secure_extraction"]["transfers_issued"], 8);
+    assert_eq!(
+        constrained_resp["tracks"][0]["secure"]["effective_transfer_frames"],
+        15
+    );
+    assert_eq!(
+        constrained_resp["tracks"][0]["secure"]["constraint_reductions"],
+        2
+    );
+    assert_eq!(
+        constrained_resp["tracks"][1]["secure"]["constraint_reductions"],
+        0,
+        "track 2 reuses the driver limit learned on track 1"
+    );
+    assert_eq!(
+        wav_samples(Path::new(
+            constrained_resp["tracks"][0]["output"].as_str().unwrap()
+        )),
+        t1
+    );
+    assert_eq!(
+        wav_samples(Path::new(
+            constrained_resp["tracks"][1]["output"].as_str().unwrap()
+        )),
+        t2
+    );
+
+    // 4. Adapter descriptor ceiling (27 frames = 64 KiB) is honored and reported explicitly.
+    let mut adapter_drive = ChunkedDriveMedia::two_tracks(&t1, &t2, Some(27), None);
+    let adapter_req: cd_rip::RipRequest = serde_json::from_value(json!({
+        "action": "rip",
+        "output_dir": scratch.join("adapter_lib").to_string_lossy(),
+        "output_format": "wav",
+        "extraction_mode": "burst",
+        "jitter_correction": false,
+        "block_frames": 60,
+        "transfer_frames": 60,
+        "tracks": [1],
+        "album": "Adapter Transfer",
+        "artist": "Transfer Artist",
+    }))
+    .unwrap();
+    let adapter_resp = cd_rip::rip_with_media(&adapter_req, &mut adapter_drive).unwrap();
+    assert_eq!(adapter_drive.observed_chunks, vec![27, 27, 6]);
+    assert_eq!(adapter_resp["secure_extraction"]["transfer_frames"], 60);
+    assert_eq!(
+        adapter_resp["secure_extraction"]["effective_transfer_frames"],
+        27
+    );
+    assert_eq!(adapter_resp["secure_extraction"]["adapter_limit_frames"], 27);
+    assert_eq!(adapter_resp["secure_extraction"]["constraint_reductions"], 1);
+    assert_eq!(
+        wav_samples(Path::new(adapter_resp["tracks"][0]["output"].as_str().unwrap())),
+        t1
+    );
+
+    // 5. CLI + saved settings persistence for cd_rip.transfer_frames and refusal of 0.
+    let set_out = command(
+        scratch.data().as_path(),
+        &["--settings-set", "cd_rip.transfer_frames=48"],
+    )
+    .output()
+    .expect("settings-set runs");
+    assert!(
+        set_out.status.success(),
+        "settings-set cd_rip.transfer_frames=48 succeeds: {}",
+        combined(&set_out)
+    );
+    let status_out = command(scratch.data().as_path(), &["--cd-rip", "status"])
+        .output()
+        .expect("cd-rip status runs");
+    assert!(
+        status_out.status.success(),
+        "cd-rip status succeeds: {}",
+        combined(&status_out)
+    );
+    let status_json: Value =
+        serde_json::from_slice(&status_out.stdout).expect("status JSON parses");
+    assert_eq!(status_json["transfer_frames"], 48);
+
+    // Explicit CLI transfer_frames overrides the saved default without artificial cap.
+    let override_out = command(
+        scratch.data().as_path(),
+        &["--cd-rip", r#"{"action":"status","transfer_frames":120}"#],
+    )
+    .output()
+    .expect("cd-rip status override runs");
+    assert!(
+        override_out.status.success(),
+        "cd-rip status override succeeds: {}",
+        combined(&override_out)
+    );
+    let override_json: Value =
+        serde_json::from_slice(&override_out.stdout).expect("override status JSON parses");
+    assert_eq!(override_json["transfer_frames"], 120);
+
+    let zero_out = command(
+        scratch.data().as_path(),
+        &["--cd-rip", r#"{"action":"status","transfer_frames":0}"#],
+    )
+    .output()
+    .expect("zero transfer_frames CLI check runs");
+    assert!(!zero_out.status.success(), "CLI refuses transfer_frames=0");
+
+    // 6. Operations DZV3 widget preserves both cd_rip (with transfer_frames) and stream_health.
+    let widget_raw = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("design/widgets/widget.disc-library.operations.dzv3"),
+    )
+    .expect("operations widget readable");
+    let widget: Value = serde_json::from_str(&widget_raw).expect("operations widget parses");
+    let controls = widget["controls"].as_object().expect("controls object");
+    assert!(
+        controls.contains_key("stream_health"),
+        "merged widget preserves master stream_health"
+    );
+    let cd_fields = controls["cd_rip"]["fields"]
+        .as_array()
+        .expect("cd_rip fields array");
+    assert!(
+        cd_fields
+            .iter()
+            .any(|f| f.as_str() == Some("transfer_frames:uint")),
+        "GUI operations widget exposes transfer_frames:uint"
+    );
+    // Verify content_digest matches canonicalized JSON without content_digest.
+    let declared_digest = widget["content_digest"].as_str().expect("content_digest present");
+    let mut body = widget.clone();
+    body.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&body).unwrap();
+    let computed_digest = format!("sha256:{:x}", sha2::Sha256::digest(canonical.as_bytes()));
+    assert_eq!(
+        declared_digest, computed_digest,
+        "widget.disc-library.operations.dzv3 content_digest must match document"
+    );
 }
