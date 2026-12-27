@@ -46,7 +46,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 #[path = "color_scopes_media.rs"]
-mod media;
+pub(crate) mod media;
 
 /// Frame or timestamp selector when reading a multi-frame video container.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
