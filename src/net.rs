@@ -527,6 +527,12 @@ pub(crate) fn enrich_tool(entry: &mut V) {
             "proxy_smartrender" | "keyframe_motion" => {
                 props["source_path"] = json!({"type":"string"});
             }
+            "timecode_slate" => {
+                props["bitrate_kbps"] =
+                    json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+                props["quality"] = json!({"type":"integer","minimum":0,"maximum":51});
+                props["gop"] = json!({"type":"integer","minimum":0,"maximum":u32::MAX});
+            }
             "interchange_atoms" => {
                 props["source_path"] = json!({"type":"string"});
                 props["pixel_aspect_ratio"] = json!({"type":"object"});

@@ -177,7 +177,7 @@ pub(super) fn decode_ppm(path: &Path, bytes: &[u8]) -> R<Frame> {
     }
 }
 
-pub(super) fn encode_ppm(frame: &Frame) -> R<Vec<u8>> {
+pub(crate) fn encode_ppm(frame: &Frame) -> R<Vec<u8>> {
     let deep = frame.depth > 8;
     let total = frame
         .width
@@ -426,7 +426,7 @@ fn zlib_compress_fixed(raw: &[u8]) -> Vec<u8> {
 }
 
 /// Encodes RGB or straight-alpha RGBA with the frame's source precision.
-pub(super) fn encode_png(frame: &Frame) -> R<Vec<u8>> {
+pub(crate) fn encode_png(frame: &Frame) -> R<Vec<u8>> {
     let w = u32::try_from(frame.width).map_err(|_| "PNG width exceeds 32-bit range")?;
     let h = u32::try_from(frame.height).map_err(|_| "PNG height exceeds 32-bit range")?;
     let deep = frame.depth > 8;

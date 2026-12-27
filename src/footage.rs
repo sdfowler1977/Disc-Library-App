@@ -3405,6 +3405,7 @@ pub(crate) fn write_rgba_mov_with_audio(
     writer.set_brand(mp4::Mp4Brand::QuickTime);
     writer.set_picture_rate(clip.fps.0, clip.fps.1)?;
     writer.set_video_codec(*b"png ", *b"glbl", Vec::new());
+    writer.set_video_sample_depth(0x0020);
 
     let mut audio_encoders = Vec::new();
     for track in if compressed.is_some() { &[][..] } else { &clip.audio[..] } {
