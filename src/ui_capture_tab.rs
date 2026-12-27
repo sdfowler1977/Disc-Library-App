@@ -2493,7 +2493,7 @@ impl App {
             *p = mix(*p, 0x050a12, 0.72);
         }
         let sw = (w - 48).min(880);
-        let sh = (h - 48).min(620);
+        let sh = (h - 48).min(660);
         let l = (w - sw) / 2;
         let t = (h - sh) / 2;
         let x = l + 24;
@@ -2515,12 +2515,71 @@ impl App {
         self.btn(c, right - 204, t + 14, 104, 32, "midi:reload", "Reload", 0);
 
         let half = (span - 16) / 2;
-        c.txt(x, t + 56, half, "Trigger", 12, true, WHITE);
+        let dev_y = t + 54;
+        let input_selected = midi_port_label(&self.midi_inputs, &self.midi_input_device);
+        let output_selected = midi_port_label(&self.midi_outputs, &self.midi_output_device);
+        c.txt(
+            x,
+            dev_y,
+            half,
+            &format!("Input ports ({})", self.midi_inputs.len()),
+            12,
+            true,
+            WHITE,
+        );
+        self.btn(c, x, dev_y + 16, 26, 26, "midi:input_prev", "<", 0);
+        self.btn(
+            c,
+            x + 30,
+            dev_y + 16,
+            half - 60,
+            26,
+            "midi:input_next",
+            &input_selected,
+            0,
+        );
+        self.btn(c, x + half - 26, dev_y + 16, 26, 26, "midi:input_next", ">", 0);
+
+        c.txt(
+            x + half + 16,
+            dev_y,
+            half,
+            &format!("Output ports ({})", self.midi_outputs.len()),
+            12,
+            true,
+            WHITE,
+        );
+        self.btn(c, x + half + 16, dev_y + 16, 26, 26, "midi:output_prev", "<", 0);
+        self.btn(
+            c,
+            x + half + 46,
+            dev_y + 16,
+            half - 60,
+            26,
+            "midi:output_next",
+            &output_selected,
+            0,
+        );
+        self.btn(
+            c,
+            x + half + 16 + half - 26,
+            dev_y + 16,
+            26,
+            26,
+            "midi:output_next",
+            ">",
+            0,
+        );
+        let ports_summary = midi_ports_summary(&self.midi_inputs, &self.midi_outputs);
+        c.txt(x, dev_y + 46, span, &ports_summary, 11, false, MUTED);
+
+        let field_y = t + 118;
+        c.txt(x, field_y, half, "Trigger", 12, true, WHITE);
         let trigger = self.midi_trigger_buf.clone();
         self.studio_field(
             c,
             x,
-            t + 72,
+            field_y + 16,
             half,
             28,
             "midi:edit:trigger",
@@ -2528,12 +2587,12 @@ impl App {
             &trigger,
             "note:36",
         );
-        c.txt(x + half + 16, t + 56, half, "Target action", 12, true, WHITE);
+        c.txt(x + half + 16, field_y, half, "Target action", 12, true, WHITE);
         let target = self.midi_target_buf.clone();
         self.studio_field(
             c,
             x + half + 16,
-            t + 72,
+            field_y + 16,
             half,
             28,
             "midi:edit:target",
@@ -2542,7 +2601,7 @@ impl App {
             "toggle_recording",
         );
 
-        let button_y = t + 112;
+        let button_y = t + 172;
         let mut bx = x;
         for (command, fallback, kind) in [
             ("midi_bind", "Bind", 1),
@@ -2554,6 +2613,9 @@ impl App {
             let label = decl.action_label(command, fallback).to_owned();
             self.btn(c, bx, button_y, 126, 30, &format!("midi:action:{command}"), &label, kind);
             bx += 134;
+        }
+        if self.midi_learning.is_some() || self.midi_listener.is_some() {
+            self.btn(c, bx, button_y, 118, 30, "midi:learn_cancel", "Cancel learn", 0);
         }
         let feedback_label = if self.midi_feedback {
             "Feedback on"
@@ -2570,7 +2632,7 @@ impl App {
             self.midi_feedback,
         );
 
-        let profile_y = t + 190;
+        let profile_y = t + 246;
         c.txt(x, profile_y, 96, "Profile", 12, true, WHITE);
         let profile_name = self
             .midi_profiles
@@ -2590,7 +2652,7 @@ impl App {
             c,
             x + 358,
             profile_y - 6,
-            half - 342,
+            (span - 428).max(160),
             26,
             "midi:edit:profile",
             self.midi_editing == "profile",
@@ -2598,9 +2660,9 @@ impl App {
             "Profile name",
         );
 
-        let list_top = t + 232;
+        let list_top = t + 288;
         let row_step = 30;
-        let visible = ((bottom - 92 - list_top).max(row_step) / row_step).max(1) as usize;
+        let visible = ((bottom - 56 - list_top).max(row_step) / row_step).max(1) as usize;
         let bindings = self.midi_bindings.clone();
         let max_scroll = bindings.len().saturating_sub(visible);
         self.midi_scroll = self.midi_scroll.min(max_scroll);
@@ -2634,19 +2696,25 @@ impl App {
                 0,
             );
         }
+        let learn_suffix = match (&self.midi_learning, self.midi_listener.is_some()) {
+            (Some(target), true) => format!("   /   Listening ({target})"),
+            (Some(target), false) => format!("   /   Learn armed ({target})"),
+            (None, _) => String::new(),
+        };
         c.txt(
             x,
             list_top - 20,
             span,
             &format!(
-                "Bindings ({})   /   Profiles ({})   /   Active: {}",
+                "Bindings ({})   /   Profiles ({})   /   Active: {}{}",
                 bindings.len(),
                 self.midi_profiles.len(),
                 if self.midi_active.is_empty() {
                     "none"
                 } else {
                     &self.midi_active
-                }
+                },
+                learn_suffix,
             ),
             12,
             true,
@@ -2676,7 +2744,7 @@ impl App {
             }
         }
         let note = self.midi_note.clone();
-        c.txt(x, bottom - 44, span, &note, 13, false, AMBER);
+        c.txt(x, bottom - 40, span, &note, 13, false, AMBER);
     }
 
     fn format_hotkey_operation(op: &crate::hotkey_macros::Operation) -> String {
@@ -3507,18 +3575,103 @@ impl App {
         }
     }
 
+    /// Starts background MIDI listening after Learn is armed so a real press
+    /// on the selected input port binds automatically without blocking the UI.
+    fn start_midi_learn_listener(&mut self) {
+        self.stop_midi_listener();
+        let chosen = if !self.midi_input_device.trim().is_empty() {
+            Some(self.midi_input_device.trim().to_owned())
+        } else {
+            self.midi_inputs.first().map(|(id, _)| id.clone())
+        };
+        let Some(port_id) = chosen else {
+            self.midi_note =
+                "Learning armed; no MIDI input port is detected on this host.".into();
+            return;
+        };
+        let port_label = midi_port_label(&self.midi_inputs, &port_id);
+        match self.mcp.start_midi_learn_listen(Some(port_id), 30_000) {
+            Ok((stop, rx)) => {
+                self.midi_listener = Some(MidiListenSession { stop, rx });
+                self.midi_note = format!(
+                    "Listening on {port_label}: press a MIDI control to bind it."
+                );
+            }
+            Err(error) => {
+                self.midi_note = format!("Learning armed, but could not listen: {error}");
+            }
+        }
+    }
+
+    /// Selects the previous or next MIDI input/output port and persists the
+    /// choice in runtime settings.
+    fn step_midi_port(&mut self, output: bool, delta: isize) -> R<()> {
+        let ports = if output {
+            &self.midi_outputs
+        } else {
+            &self.midi_inputs
+        };
+        let key = if output {
+            "midi.output_device"
+        } else {
+            "midi.input_device"
+        };
+        if ports.is_empty() {
+            self.midi_note = if output {
+                "No MIDI output ports are published by this host.".into()
+            } else {
+                "No MIDI input ports are published by this host.".into()
+            };
+            return Ok(());
+        }
+        let current = if output {
+            self.midi_output_device.as_str()
+        } else {
+            self.midi_input_device.as_str()
+        };
+        let next_idx = match ports.iter().position(|(id, _)| id == current) {
+            Some(idx) => {
+                let len = ports.len() as isize;
+                (((idx as isize + delta) % len) + len) % len
+            }
+            None => 0,
+        } as usize;
+        let (id, name) = ports[next_idx].clone();
+        let _ = crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            format!("{key}={id}"),
+        ])?;
+        if output {
+            self.midi_output_device = id;
+            self.midi_note = format!("Selected MIDI output {name}.");
+        } else {
+            self.midi_input_device = id;
+            self.midi_note = format!("Selected MIDI input {name}.");
+        }
+        Ok(())
+    }
+
     /// The control-surface panel's own actions. Each one runs the same
     /// operation the command line and the served surface run, so a pad the
     /// user binds in the window is the pad the surface sends.
     fn midi_action(&mut self, action: &str) -> R<()> {
         match action {
             "close" => {
+                self.stop_midi_listener();
                 self.midi_open = false;
                 self.midi_editing.clear();
             }
             "reload" => {
                 self.refresh_midi_state();
-                self.midi_note = "Reloaded the saved control-surface mapping.".into();
+                self.midi_note = "Reloaded MIDI ports and saved control-surface mapping.".into();
+            }
+            "input_prev" => self.step_midi_port(false, -1)?,
+            "input_next" => self.step_midi_port(false, 1)?,
+            "output_prev" => self.step_midi_port(true, -1)?,
+            "output_next" => self.step_midi_port(true, 1)?,
+            "learn_cancel" => {
+                self.stop_midi_listener();
+                self.run_midi(serde_json::json!({ "action": "learn_cancel" }), "Cancelled MIDI learn.")?;
             }
             "scroll_prev" => self.midi_scroll = self.midi_scroll.saturating_sub(1),
             "scroll_next" => self.midi_scroll = self.midi_scroll.saturating_add(1),
@@ -3549,6 +3702,9 @@ impl App {
                     return Ok(());
                 };
                 self.run_midi(request, midi_command_note(command))?;
+                if command == "midi_learn" {
+                    self.start_midi_learn_listener();
+                }
             }
             _ if action.starts_with("edit:") => {
                 self.midi_editing = action["edit:".len()..].into();
@@ -3558,6 +3714,44 @@ impl App {
         }
         Ok(())
     }
+}
+
+/// Formats the selected MIDI port label for display in the panel.
+pub(crate) fn midi_port_label(ports: &[(String, String)], selected: &str) -> String {
+    let selected = selected.trim();
+    if !selected.is_empty() {
+        if let Some((_, name)) = ports.iter().find(|(id, _)| id == selected) {
+            return name.clone();
+        }
+        return selected.to_owned();
+    }
+    ports
+        .first()
+        .map(|(_, name)| format!("{name} (auto)"))
+        .unwrap_or_else(|| "None detected".to_owned())
+}
+
+/// Compact summary listing the enumerated MIDI input and output device ports.
+pub(crate) fn midi_ports_summary(
+    inputs: &[(String, String)],
+    outputs: &[(String, String)],
+) -> String {
+    let format_list = |ports: &[(String, String)]| -> String {
+        if ports.is_empty() {
+            "none".to_owned()
+        } else {
+            ports
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    format!(
+        "Detected ports — In: {}   |   Out: {}",
+        format_list(inputs),
+        format_list(outputs)
+    )
 }
 
 /// The request one declared panel command sends. The panel and the widget

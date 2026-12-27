@@ -7,6 +7,8 @@
 
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use disc_library::midi_control::{
     self, ActionSink, LibraryAction, MidiAction, OperationContext, StudioActions,
@@ -60,6 +62,36 @@ pub fn operation_with_studio(
     };
     let result = midi_control::operation(request, &mut context)?;
     Ok(result)
+}
+
+/// Listens on the configured MIDI input port with cooperative cancellation,
+/// reaching the live studio when the host has one. Used by GUI Learn to
+/// capture the next incoming control-surface message without blocking the UI.
+pub fn listen_with_stop(
+    request: &Value,
+    window: Duration,
+    studio: Option<&dyn StudioActions>,
+    stop: Option<&AtomicBool>,
+    stop_on_learn: bool,
+) -> crate::disc::R<Value> {
+    let path = mapping_path();
+    let input = text(request, "input_device");
+    let output = text(request, "output_device");
+    let profile = text(request, "active_profile");
+    let feedback = request.get("feedback_enabled").and_then(Value::as_bool);
+    let mut sink = HostSink {
+        studio,
+        context: request.clone(),
+    };
+    let mut context = OperationContext {
+        path: path.as_path(),
+        input,
+        output,
+        feedback,
+        profile,
+        sink: &mut sink,
+    };
+    midi_control::listen_with_stop(window, &mut context, stop, stop_on_learn)
 }
 
 /// Applies the actions a control surface fires.

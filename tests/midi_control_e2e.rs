@@ -565,3 +565,210 @@ fn the_saved_mapping_is_a_named_document_the_product_owns() {
         .expect("the port setting is known");
     assert_eq!(origin, Origin::UserOverride);
 }
+
+#[test]
+fn saving_an_existing_profile_by_name_preserves_its_bindings() {
+    let space = workspace("preserve-bindings");
+    let data = space.join("data");
+
+    control(&data, "profile_save", json!({"name": "Live"}));
+    control(
+        &data,
+        "bind",
+        json!({"profile": "Live", "trigger": "note:36", "target": "toggle_recording"}),
+    );
+    let resaved = control(&data, "profile_save", json!({"name": "Live"}));
+    assert_eq!(
+        resaved["profile"]["bindings"]
+            .as_array()
+            .expect("bindings")
+            .len(),
+        1,
+        "{resaved}"
+    );
+    let replay = control(&data, "run", json!({"bytes": "144,36,100"}));
+    assert_eq!(replay["fired"].as_array().unwrap().len(), 1, "{replay}");
+}
+
+#[test]
+fn zero_data_system_status_and_song_triggers_work_end_to_end() {
+    let space = workspace("system-status");
+    let data = space.join("data");
+
+    control(&data, "profile_save", json!({"name": "Live"}));
+    control(
+        &data,
+        "bind",
+        json!({"profile": "Live", "trigger": "note:36", "target": "toggle_recording"}),
+    );
+    control(
+        &data,
+        "bind",
+        json!({"profile": "Live", "trigger": "sys:song_position=261", "target": "toggle_streaming"}),
+    );
+    control(
+        &data,
+        "bind",
+        json!({"profile": "Live", "trigger": "sys:song_select=7", "target": "library_status"}),
+    );
+
+    // 0xF6 (Tune Request) must not stall subsequent Note On, Song Position 261, or Song Select 7.
+    let replay = control(
+        &data,
+        "run",
+        json!({"bytes": [0xF6, 0x90, 36, 100, 0xF2, 0x05, 0x02, 0xF3, 7]}),
+    );
+    let fired = replay["fired"].as_array().expect("fired actions");
+    assert_eq!(fired.len(), 3, "{replay}");
+    assert_eq!(fired[0]["trigger"], "note:36");
+    assert_eq!(fired[1]["trigger"], "sys:song_position=261");
+    assert_eq!(fired[2]["trigger"], "sys:song_select=7");
+
+    // Non-matching song position / song select values must not fire.
+    let miss = control(
+        &data,
+        "run",
+        json!({"bytes": [0xF2, 0x00, 0x00, 0xF3, 0]}),
+    );
+    assert!(miss["fired"].as_array().unwrap().is_empty(), "{miss}");
+}
+
+#[test]
+fn learn_start_emits_learning_feedback_and_fired_note_emits_note_off() {
+    let space = workspace("feedback-wired");
+    let data = space.join("data");
+
+    control(&data, "profile_save", json!({"name": "Live"}));
+    control(
+        &data,
+        "bind",
+        json!({"profile": "Live", "trigger": "note:36", "target": "toggle_recording"}),
+    );
+
+    let armed = control(
+        &data,
+        "learn_start",
+        json!({"profile": "Live", "target": "toggle_streaming"}),
+    );
+    assert_eq!(
+        armed["feedback"],
+        json!([176, 16, 127, 176, 17, 127, 176, 18, 0]),
+        "{armed}"
+    );
+    let cancelled = control(&data, "learn_cancel", json!({}));
+    assert_eq!(
+        cancelled["feedback"],
+        json!([176, 16, 0, 176, 17, 0, 176, 18, 0]),
+        "{cancelled}"
+    );
+
+    let fired = control(&data, "run", json!({"bytes": "144,36,100"}));
+    let fb: Vec<u64> = fired["feedback"]
+        .as_array()
+        .expect("feedback bytes")
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    // Includes Note On [144, 36, 100], fired green light, AND Note Off [128, 36, 0].
+    assert!(fb.windows(3).any(|w| w == [144, 36, 100]), "{fb:?}");
+    assert!(fb.windows(3).any(|w| w == [128, 36, 0]), "{fb:?}");
+}
+
+#[test]
+fn recorded_fixture_is_valid_format_one_and_running_status_multitrack_smf_replays_in_tick_order() {
+    let parsed = disc_library::midi_file::MidiFile::from_path(&recording())
+        .expect("shipped fixture parses cleanly");
+    assert_eq!(parsed.format, 1, "shipped 2-track fixture must be Format 1");
+    assert_eq!(parsed.events.len(), 6);
+
+    // Build a real Format 1 2-track SMF with running status and interleaved timestamps.
+    let space = workspace("smf-format1-running");
+    let data = space.join("data");
+    let midi_path = space.join("interleaved.mid");
+    let mut smf = Vec::new();
+    smf.extend_from_slice(b"MThd");
+    smf.extend_from_slice(&6u32.to_be_bytes());
+    smf.extend_from_slice(&1u16.to_be_bytes()); // Format 1
+    smf.extend_from_slice(&2u16.to_be_bytes()); // 2 tracks
+    smf.extend_from_slice(&96u16.to_be_bytes());
+    // Track 0: note 36 at tick 48, running-status note 37 at tick 96
+    let t0: Vec<u8> = vec![
+        0x30, 0x90, 36, 100,
+        0x30, 37, 100, // running status!
+        0x00, 0xFF, 0x2F, 0x00,
+    ];
+    // Track 1: CC 74 at tick 24 (earlier than track 0's tick 48!)
+    let t1: Vec<u8> = vec![
+        0x18, 0xB0, 74, 127,
+        0x00, 0xFF, 0x2F, 0x00,
+    ];
+    for track in [&t0, &t1] {
+        smf.extend_from_slice(b"MTrk");
+        smf.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        smf.extend_from_slice(track);
+    }
+    fs::write(&midi_path, &smf).expect("write multi-track SMF");
+
+    control(&data, "profile_save", json!({"name": "Live"}));
+    control(&data, "bind", json!({"profile": "Live", "trigger": "cc:74", "target": "toggle_streaming"}));
+    control(&data, "bind", json!({"profile": "Live", "trigger": "note:36", "target": "toggle_recording"}));
+    control(&data, "bind", json!({"profile": "Live", "trigger": "note:37", "target": "toggle_source_mute"}));
+
+    let replay = control(&data, "run", json!({"path": midi_path.display().to_string()}));
+    let kinds: Vec<&str> = replay["fired"]
+        .as_array()
+        .expect("fired")
+        .iter()
+        .map(|entry| entry["action"]["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        vec!["toggle_streaming", "toggle_recording", "toggle_source_mute"],
+        "Format 1 tracks must replay in chronological tick order (24, 48, 96): {replay}"
+    );
+}
+
+#[test]
+fn windows_device_names_and_mcp_strict_midi_contract_work_end_to_end() {
+    let space = workspace("mcp-strict-midi");
+    let data = space.join("data");
+    let server = Serve::start(&data);
+
+    let devs = server.call("midi_control", json!({"action": "devices"}));
+    assert_eq!(devs["isError"], false, "{devs}");
+    for port in devs["structuredContent"]["outputs"]
+        .as_array()
+        .expect("outputs")
+    {
+        let name = port["name"].as_str().unwrap_or_default();
+        assert!(
+            !name.starts_with("MIDI port ("),
+            "Windows port name must not be corrupted: {name:?}"
+        );
+    }
+
+    // Structured bindings & byte array must be accepted by the strict MCP contract.
+    let saved = server.call(
+        "midi_control",
+        json!({
+            "action": "profile_save",
+            "name": "Live",
+            "bindings": [{"trigger": "note:36", "action": {"kind": "toggle_recording"}}]
+        }),
+    );
+    assert_eq!(saved["isError"], false, "{saved}");
+
+    let ran = server.call(
+        "midi_control",
+        json!({"action": "run", "bytes": [144, 36, 100]}),
+    );
+    assert_eq!(ran["isError"], false, "{ran}");
+    assert_eq!(ran["structuredContent"]["fired"].as_array().unwrap().len(), 1);
+
+    // Unknown key must be rejected by the strict MCP schema.
+    let bad = server.call(
+        "midi_control",
+        json!({"action": "profiles", "bogus_key": true}),
+    );
+    assert_eq!(bad["isError"], true, "{bad}");
+}

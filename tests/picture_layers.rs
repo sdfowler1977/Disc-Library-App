@@ -168,6 +168,174 @@ fn command_writes_timed_layers_and_interchange_atoms() {
 }
 
 #[test]
+fn timecode_forms_match_on_real_mp4_and_incomplete_edit_is_refused() {
+    let dir = work();
+    let movie = dir.join("timecode-source.mp4");
+    call(&dir, "motion_graphics", json!({
+        "source":source(&dir), "output":movie,
+        "layers":[{"title":"Clock","font_size":7,"start_frame":0,"end_frame":4}]
+    }));
+    let object = dir.join("timecode-object.mp4");
+    let flat = dir.join("timecode-flat.mp4");
+    let object_result = call(&dir, "interchange_atoms", json!({
+        "source":movie,"output":object,"timecode":{"rate":"24","hours":1}
+    }));
+    let flat_result = call(&dir, "interchange_atoms", json!({
+        "source":movie,"output":flat,"timecode_rate":"24","timecode_hours":1
+    }));
+    assert_eq!(object_result["atoms"]["timecode"], flat_result["atoms"]["timecode"]);
+    assert_eq!(flat_result["atoms"]["timecode"], json!({
+        "rate":"24","hours":1,"minutes":0,"seconds":0,"frames":0,"drop_frame":false
+    }));
+    assert_eq!(fs::read(&object).unwrap(), fs::read(&flat).unwrap());
+
+    let numeric = dir.join("timecode-numeric.mp4");
+    call(&dir, "interchange_atoms", json!({
+        "source":movie,"output":numeric,"timecode_rate":24.0,"timecode_hours":1
+    }));
+    assert_eq!(fs::read(&object).unwrap(), fs::read(&numeric).unwrap());
+
+    let ratio = dir.join("ratio.mp4");
+    let spacing = dir.join("spacing.mp4");
+    call(&dir, "interchange_atoms", json!({
+        "source_path":movie,"output":ratio,"pixel_aspect_ratio":{"horizontal":4,"vertical":3}
+    }));
+    call(&dir, "interchange_atoms", json!({
+        "source":movie,"output":spacing,"horizontal":4,"vertical":3
+    }));
+    assert_eq!(fs::read(&ratio).unwrap(), fs::read(&spacing).unwrap());
+    assert_ne!(fs::read(&ratio).unwrap(), fs::read(&movie).unwrap());
+
+    for request in [
+        json!({"source":movie,"output":dir.join("missing-flat.mp4"),"timecode_hours":1}),
+        json!({"source":movie,"output":dir.join("missing-object.mp4"),"timecode":{"hours":1}}),
+    ] {
+        let output = PathBuf::from(request["output"].as_str().unwrap());
+        let result = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", &dir)
+            .args(["--interchange-atoms", &request.to_string()])
+            .output().unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("Missing timecode rate"));
+        assert!(!output.exists());
+    }
+
+    for (idx, (flat_key, flat_value)) in [
+        ("timecode_rate", json!("29.97")),
+        ("timecode_hours", json!(2)),
+        ("timecode_minutes", json!(3)),
+        ("timecode_seconds", json!(4)),
+        ("timecode_frames", json!(5)),
+        ("timecode_drop_frame", json!(true)),
+        ("rate", json!("29.97")),
+        ("drop_frame", json!(true)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mixed_out = dir.join(format!("mixed-tc-{idx}.mp4"));
+        let request = json!({
+            "source": movie,
+            "output": mixed_out,
+            "timecode": {"rate": "24", "hours": 1},
+            flat_key: flat_value
+        });
+        let result = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", &dir)
+            .args(["--interchange-atoms", &request.to_string()])
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{flat_key} unexpectedly succeeded");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("Use either timecode or flat timecode fields"),
+            "{flat_key}: {stderr}"
+        );
+        assert!(!mixed_out.exists());
+    }
+
+    let mixed_par_out = dir.join("mixed-par.mp4");
+    let mixed_par = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &dir)
+        .args([
+            "--interchange-atoms",
+            &json!({
+                "source": movie,
+                "output": mixed_par_out,
+                "pixel_aspect_ratio": {"horizontal": 4, "vertical": 3},
+                "horizontal": 16
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!mixed_par.status.success());
+    assert!(String::from_utf8_lossy(&mixed_par.stderr)
+        .contains("Use either pixel_aspect_ratio or flat spacing fields"));
+    assert!(!mixed_par_out.exists());
+
+    // Saved flat timecode settings work when requests omit timecode, and can be
+    // cleanly overridden by a nested timecode request (or vice versa).
+    let set_flat = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &dir)
+        .args([
+            "--settings-set",
+            r#"interchange_atoms={"timecode_rate":"24","timecode_hours":1}"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        set_flat.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set_flat.stderr)
+    );
+    let inherited_flat = dir.join("inherited-flat.mp4");
+    let inherited_res = call(
+        &dir,
+        "interchange_atoms",
+        json!({"source": movie, "output": inherited_flat}),
+    );
+    assert_eq!(inherited_res["atoms"]["timecode"]["rate"], "24");
+    assert_eq!(inherited_res["atoms"]["timecode"]["hours"], 1);
+    assert_eq!(fs::read(&inherited_flat).unwrap(), fs::read(&object).unwrap());
+
+    let override_nested = dir.join("override-nested.mp4");
+    let override_res = call(
+        &dir,
+        "interchange_atoms",
+        json!({"source": movie, "output": override_nested, "timecode": {"rate": "29.97", "hours": 2, "drop_frame": true}}),
+    );
+    assert_eq!(
+        override_res["atoms"]["timecode"],
+        json!({"rate":"29.97","hours":2,"minutes":0,"seconds":0,"frames":0,"drop_frame":true})
+    );
+
+    let set_nested = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &dir)
+        .args([
+            "--settings-set",
+            r#"interchange_atoms={"timecode":{"rate":"24","hours":1}}"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        set_nested.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set_nested.stderr)
+    );
+    let override_flat = dir.join("override-flat.mp4");
+    let override_flat_res = call(
+        &dir,
+        "interchange_atoms",
+        json!({"source": movie, "output": override_flat, "rate": "30", "timecode_hours": 3}),
+    );
+    assert_eq!(
+        override_flat_res["atoms"]["timecode"],
+        json!({"rate":"30","hours":3,"minutes":0,"seconds":0,"frames":0,"drop_frame":false})
+    );
+}
+
+#[test]
 fn command_animates_video_properties() {
     let dir = work();
     let input = source(&dir);

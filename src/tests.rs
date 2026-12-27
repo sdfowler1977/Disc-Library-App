@@ -435,3 +435,47 @@ fn the_window_request_reaches_the_control_surface_operation() {
     );
     assert!(refused.is_err(), "an unknown field is refused");
 }
+
+#[test]
+fn midi_panel_port_formatting_and_profile_save_preserve_bindings() {
+    let _env_lock = crate::overrides::test_env_lock();
+    let _data = crate::overrides::TestDataDir::new("midi-panel-regression");
+    let inputs = vec![("0".to_owned(), "Pad Controller (0)".to_owned())];
+    let outputs = vec![("0".to_owned(), "Synth Output (0)".to_owned())];
+    assert_eq!(
+        crate::ui::midi_port_label(&inputs, "0"),
+        "Pad Controller (0)"
+    );
+    assert_eq!(
+        crate::ui::midi_port_label(&inputs, ""),
+        "Pad Controller (0) (auto)"
+    );
+    assert_eq!(crate::ui::midi_port_label(&[], ""), "None detected");
+    let summary = crate::ui::midi_ports_summary(&inputs, &outputs);
+    assert!(summary.contains("Pad Controller (0)"), "{summary}");
+    assert!(summary.contains("Synth Output (0)"), "{summary}");
+
+    // Exercise GUI profile_save -> bind -> profile_save via the exact request builder
+    // and host operation path: existing bindings must be preserved.
+    let save_req = crate::ui::midi_request_for("midi_profile_save", "Live", "", "", true)
+        .expect("save request");
+    let bind_req = crate::ui::midi_request_for(
+        "midi_bind",
+        "Live",
+        "note:36",
+        "toggle_recording",
+        true,
+    )
+    .expect("bind request");
+    crate::midi_control_operation::operation(&save_req).expect("create profile");
+    crate::midi_control_operation::operation(&bind_req).expect("bind trigger");
+    let resaved = crate::midi_control_operation::operation(&save_req).expect("resave profile");
+    assert_eq!(
+        resaved["profile"]["bindings"]
+            .as_array()
+            .expect("bindings")
+            .len(),
+        1,
+        "GUI profile save must preserve existing bindings: {resaved}"
+    );
+}

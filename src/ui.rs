@@ -40,6 +40,18 @@ type Video = Receiver<Result<(Vec<u32>, (u32, u32), i64), String>>;
 /// cadence keeps the UI thread free while a CLI or `--serve` switch reaches
 /// the Professional Mode dock within a second.
 const STUDIO_SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Cooperative handle for an active GUI MIDI learn listener thread.
+struct MidiListenSession {
+    stop: Arc<AtomicBool>,
+    rx: mpsc::Receiver<R<serde_json::Value>>,
+}
+
+impl Drop for MidiListenSession {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 struct App {
     lib:Librarian,
     win: H,
@@ -201,6 +213,12 @@ struct App {
     midi_profiles: Vec<String>,
     midi_active: String,
     midi_bindings: Vec<(String, String)>,
+    midi_inputs: Vec<(String, String)>,
+    midi_outputs: Vec<(String, String)>,
+    midi_input_device: String,
+    midi_output_device: String,
+    midi_learning: Option<String>,
+    midi_listener: Option<MidiListenSession>,
     midi_trigger_buf: String,
     midi_target_buf: String,
     midi_profile_buf: String,
@@ -435,6 +453,12 @@ impl App {
             midi_profiles: Vec::new(),
             midi_active: String::new(),
             midi_bindings: Vec::new(),
+            midi_inputs: Vec::new(),
+            midi_outputs: Vec::new(),
+            midi_input_device: String::new(),
+            midi_output_device: String::new(),
+            midi_learning: None,
+            midi_listener: None,
             midi_trigger_buf: "note:36".into(),
             midi_target_buf: String::new(),
             midi_profile_buf: String::new(),
@@ -603,9 +627,30 @@ impl App {
         }
         self.sync_platform_hotkeys();
     }
-    /// Reads the saved control-surface mapping so the panel shows the
-    /// profiles, the bindings and the feedback switch the product holds.
+    /// Reads the saved control-surface mapping and enumerates host MIDI ports
+    /// so the panel shows the ports, profiles, bindings, learning state, and
+    /// feedback switch the product holds.
     fn refresh_midi_state(&mut self) {
+        self.midi_inputs = disc_os_ffi::midi::ports(disc_os_ffi::midi::Direction::Input)
+            .into_iter()
+            .map(|port| (port.id, port.name))
+            .collect();
+        self.midi_outputs = disc_os_ffi::midi::ports(disc_os_ffi::midi::Direction::Output)
+            .into_iter()
+            .map(|port| (port.id, port.name))
+            .collect();
+        if let Ok(settings) = crate::engine_cli::runtime_settings() {
+            self.midi_input_device = settings
+                .get_text("midi.input_device")
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            self.midi_output_device = settings
+                .get_text("midi.output_device")
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+        }
         let path = home().join(disc_library::midi_control::STATE_FILE);
         let saved = disc_library::midi_control::MidiControl::load(&path).unwrap_or_default();
         self.midi_profiles = saved
@@ -615,6 +660,10 @@ impl App {
             .collect();
         self.midi_active = saved.active.clone();
         self.midi_feedback = saved.feedback.enabled;
+        self.midi_learning = saved
+            .learning
+            .as_ref()
+            .map(|req| format!("{} -> {}", req.profile, req.action.name()));
         let active = saved
             .profiles
             .iter()
@@ -634,6 +683,49 @@ impl App {
         if self.midi_profile_idx >= self.midi_profiles.len() {
             self.midi_profile_idx = 0;
         }
+    }
+
+    /// Stops any active background MIDI learn listener cleanly.
+    fn stop_midi_listener(&mut self) {
+        self.midi_listener = None;
+    }
+
+    /// Polls a running GUI MIDI learn listener and applies its result.
+    fn poll_midi_listener(&mut self) -> bool {
+        let outcome = match self.midi_listener.as_ref() {
+            Some(session) => match session.rx.try_recv() {
+                Ok(result) => Some(Ok(result)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => return false,
+        };
+        let Some(outcome) = outcome else {
+            return false;
+        };
+        self.midi_listener = None;
+        self.refresh_midi_state();
+        match outcome {
+            Ok(Ok(value)) => {
+                if let Some(first) = value["learned"].as_array().and_then(|arr| arr.first()) {
+                    let trigger = first["trigger"].as_str().unwrap_or_default();
+                    let action = first["action"]["kind"].as_str().unwrap_or_default();
+                    if !trigger.is_empty() {
+                        self.midi_trigger_buf = trigger.to_owned();
+                    }
+                    self.midi_note = format!("Learned {trigger} -> {action}.");
+                    self.status = self.midi_note.clone();
+                } else {
+                    self.midi_note =
+                        "MIDI learn listen window closed with no incoming message.".into();
+                }
+            }
+            Ok(Err(error)) => {
+                self.midi_note = format!("MIDI listen failed: {error}");
+            }
+            Err(()) => {}
+        }
+        true
     }
     fn connect(&mut self) {
         if self.search != self.cfg.watch {
@@ -868,6 +960,7 @@ impl App {
             }
         }
         change |= self.poll_guided();
+        change |= self.poll_midi_listener();
         if self
             .studio_settings_checked
             .is_none_or(|checked| checked.elapsed() >= STUDIO_SETTINGS_CHECK_INTERVAL)
@@ -5344,6 +5437,92 @@ audio_mute track=3 mute=true
             app.mcp.endpoint_mask(),
             crate::net::ENDPOINT_ACP | crate::net::ENDPOINT_A2A
         );
+    }
+
+    #[test]
+    fn midi_panel_lists_ports_preserves_bindings_and_starts_learn_listener() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("midi-panel-gui");
+        let mut app = App::new(0);
+        app.action("cap_midi_open").expect("open midi panel");
+        assert!(app.midi_open);
+
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        for hit in [
+            "midi:input_prev",
+            "midi:input_next",
+            "midi:output_prev",
+            "midi:output_next",
+            "midi:action:midi_bind",
+            "midi:action:midi_learn",
+            "midi:action:midi_unbind",
+            "midi:action:midi_profile_save",
+            "midi:action:midi_profile_activate",
+            "midi:action:midi_feedback_toggle",
+        ] {
+            assert!(
+                app.hits.iter().any(|r| r.action == hit),
+                "MIDI panel missing hit target {hit}"
+            );
+        }
+
+        // Save profile -> bind -> save profile again: bindings must be preserved.
+        app.midi_profile_buf = "Live".into();
+        app.midi_action("action:midi_profile_save").expect("create Live");
+        app.midi_trigger_buf = "note:36".into();
+        app.midi_target_buf = "toggle_recording".into();
+        app.midi_action("action:midi_bind").expect("bind note:36");
+        assert_eq!(app.midi_bindings.len(), 1);
+        app.midi_action("action:midi_profile_save").expect("resave Live");
+        assert_eq!(
+            app.midi_bindings.len(),
+            1,
+            "GUI Save profile must preserve existing bindings"
+        );
+
+        // Learn arms state and starts listening (or reports truthful no-input-port note).
+        app.midi_target_buf = "toggle_streaming".into();
+        app.midi_action("action:midi_learn").expect("start learn");
+        assert!(app.midi_learning.is_some());
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|r| r.action == "midi:learn_cancel"),
+            "Cancel learn button must appear while learning is armed"
+        );
+        if !app.midi_inputs.is_empty() {
+            assert!(
+                app.midi_listener.is_some(),
+                "GUI Learn must spawn background MIDI listener when an input port exists"
+            );
+        } else {
+            assert!(
+                app.midi_note.contains("no MIDI input port"),
+                "Unexpected note with no input ports: {}",
+                app.midi_note
+            );
+        }
+
+        // Cancelling learn clears armed state and listener.
+        app.midi_action("learn_cancel").expect("cancel learn");
+        assert!(app.midi_learning.is_none());
+        assert!(app.midi_listener.is_none());
+
+        // Polling a completed listener updates trigger buffer and status note.
+        let (tx, rx) = mpsc::channel();
+        app.midi_listener = Some(MidiListenSession {
+            stop: Arc::new(AtomicBool::new(false)),
+            rx,
+        });
+        tx.send(Ok(serde_json::json!({
+            "fired": [],
+            "learned": [{"trigger": "note:48@1", "action": {"kind": "toggle_streaming"}}],
+            "feedback": [],
+        })))
+        .unwrap();
+        assert!(app.poll());
+        assert_eq!(app.midi_trigger_buf, "note:48@1");
+        assert!(app.midi_note.contains("note:48@1"), "{}", app.midi_note);
     }
 }
 

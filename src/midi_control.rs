@@ -18,8 +18,10 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::hotkey_macros::Operation;
 
@@ -182,89 +184,152 @@ impl MidiStream {
             }
             let status = self.pending[0];
             if status >= 0xF0 {
+                // System-common messages (0xF0..=0xF7) cancel running status per MIDI 1.0.
+                self.running_status = None;
                 match status {
                     0xF0 => {
-                        // An exclusive block runs to its terminator and
-                        // carries no action of its own.
-                        match self.pending.iter().position(|byte| *byte == 0xF7) {
-                            Some(end) => {
-                                self.pending.drain(..=end);
+                        // Emit any interleaved real-time messages inside the exclusive
+                        // block, then consume through 0xF7 (or up to a new status byte).
+                        let mut index = 1;
+                        let mut terminated = false;
+                        while index < self.pending.len() {
+                            let byte = self.pending[index];
+                            if byte >= 0xF8 {
+                                if let Some(event) = real_time_event(byte) {
+                                    messages.push(MidiMessage::System(event));
+                                }
+                                self.pending.remove(index);
+                                continue;
                             }
-                            None => break,
+                            if byte == 0xF7 {
+                                self.pending.drain(..=index);
+                                terminated = true;
+                                break;
+                            }
+                            if byte >= 0x80 {
+                                // A new non-realtime status terminates an unclosed SysEx.
+                                self.pending.drain(..index);
+                                terminated = true;
+                                break;
+                            }
+                            index += 1;
+                        }
+                        if !terminated {
+                            break;
                         }
                     }
-                    0xF2 => {
-                        let Some(data) = self.take_data(2, &mut messages) else {
-                            break;
-                        };
-                        let position = ((data[1] as u16) << 7) | data[0] as u16;
-                        messages.push(MidiMessage::System(SystemEvent::SongPosition(position)));
-                    }
-                    0xF3 => {
-                        let Some(data) = self.take_data(1, &mut messages) else {
-                            break;
-                        };
-                        messages.push(MidiMessage::System(SystemEvent::SongSelect(data[0])));
-                    }
-                    _ => {
+                    0xF1 | 0xF2 | 0xF3 => {
                         let count = system_common_data(status);
-                        if self.take_data(count, &mut messages).is_none() {
-                            break;
+                        match self.take_data_after(1, count, &mut messages) {
+                            DataTake::Ready(data) => {
+                                self.pending.drain(..=count);
+                                if status == 0xF2 {
+                                    let position = ((data[1] as u16) << 7) | data[0] as u16;
+                                    messages.push(MidiMessage::System(SystemEvent::SongPosition(
+                                        position,
+                                    )));
+                                } else if status == 0xF3 {
+                                    messages.push(MidiMessage::System(SystemEvent::SongSelect(
+                                        data[0],
+                                    )));
+                                }
+                            }
+                            DataTake::Interrupted(next_status_at) => {
+                                self.pending.drain(..next_status_at);
+                            }
+                            DataTake::NeedMore => break,
                         }
+                    }
+                    // Zero-data system-common / undefined status bytes (0xF4, 0xF5,
+                    // 0xF6 Tune Request, stray 0xF7) consume the status byte without
+                    // stalling subsequent parsing.
+                    _ => {
+                        self.pending.remove(0);
                     }
                 }
                 continue;
             }
             if status < 0x80 {
-                // A data byte with no status of its own: the running status
-                // the device established applies.
+                // A data byte with no status of its own: apply the active running status.
                 let Some(running) = self.running_status else {
                     self.pending.remove(0);
                     continue;
                 };
-                let Some(data) = self.take_data(2, &mut messages) else {
-                    break;
-                };
-                decode(running, &data, &mut messages);
+                let count = channel_data_len(running);
+                match self.take_data_after(0, count, &mut messages) {
+                    DataTake::Ready(data) => {
+                        self.pending.drain(..count);
+                        decode(running, &data, &mut messages);
+                    }
+                    DataTake::Interrupted(next_status_at) => {
+                        self.pending.drain(..next_status_at);
+                    }
+                    DataTake::NeedMore => break,
+                }
                 continue;
             }
-            let count = if status == 0xC0 || status == 0xD0 { 1 } else { 2 };
-            self.pending.remove(0);
+            let count = channel_data_len(status);
             self.running_status = Some(status);
-            let Some(data) = self.take_data(count, &mut messages) else {
-                break;
-            };
-            decode(status, &data, &mut messages);
+            match self.take_data_after(1, count, &mut messages) {
+                DataTake::Ready(data) => {
+                    self.pending.drain(..=count);
+                    decode(status, &data, &mut messages);
+                }
+                DataTake::Interrupted(next_status_at) => {
+                    self.pending.drain(..next_status_at);
+                }
+                DataTake::NeedMore => break,
+            }
         }
         messages
     }
 
-    /// Takes the data bytes a message needs, reporting any real-time message
-    /// that travels among them.
-    fn take_data(&mut self, count: usize, messages: &mut Vec<MidiMessage>) -> Option<Vec<u8>> {
+    /// Scans `count` 7-bit data bytes starting at `start`, emitting and removing
+    /// any interleaved real-time bytes (`>= 0xF8`). Leaves the status byte intact
+    /// if more bytes are needed, or reports the index of an interrupting status
+    /// byte (`0x80..=0xF7`).
+    fn take_data_after(
+        &mut self,
+        start: usize,
+        count: usize,
+        messages: &mut Vec<MidiMessage>,
+    ) -> DataTake {
         let mut data = Vec::with_capacity(count);
-        let mut reported: Vec<usize> = Vec::new();
-        for (index, byte) in self.pending.iter().copied().enumerate() {
+        let mut index = start;
+        while index < self.pending.len() {
+            let byte = self.pending[index];
             if byte >= 0xF8 {
                 if let Some(event) = real_time_event(byte) {
                     messages.push(MidiMessage::System(event));
                 }
-                reported.push(index);
+                self.pending.remove(index);
                 continue;
+            }
+            if byte >= 0x80 {
+                return DataTake::Interrupted(index);
             }
             data.push(byte);
             if data.len() == count {
-                for position in reported.iter().rev() {
-                    self.pending.remove(*position);
-                }
-                self.pending.drain(..count);
-                return Some(data);
+                return DataTake::Ready(data);
             }
+            index += 1;
         }
-        for position in reported.iter().rev() {
-            self.pending.remove(*position);
-        }
-        None
+        DataTake::NeedMore
+    }
+}
+
+/// Result of attempting to read the data bytes of a pending MIDI message.
+enum DataTake {
+    Ready(Vec<u8>),
+    Interrupted(usize),
+    NeedMore,
+}
+
+/// The number of data bytes a channel-voice status carries.
+fn channel_data_len(status: u8) -> usize {
+    match status & 0xF0 {
+        0xC0 | 0xD0 => 1,
+        _ => 2,
     }
 }
 
@@ -499,6 +564,12 @@ impl MidiTrigger {
                 }
                 text
             }
+            Self::System(SystemEvent::SongPosition(position)) => {
+                format!("sys:song_position={position}")
+            }
+            Self::System(SystemEvent::SongSelect(song)) => {
+                format!("sys:song_select={song}")
+            }
             Self::System(event) => format!("sys:{}", event.name()),
         }
     }
@@ -542,7 +613,13 @@ impl MidiTrigger {
                     return None;
                 }
                 let velocity = match extra {
-                    Some(extra) => Some(extra.parse::<u8>().ok()?),
+                    Some(extra) => {
+                        let velocity = extra.parse::<u8>().ok()?;
+                        if velocity > 127 {
+                            return None;
+                        }
+                        Some(velocity)
+                    }
                     None => None,
                 };
                 Some(Self::Note { channel, note, velocity })
@@ -553,7 +630,13 @@ impl MidiTrigger {
                     return None;
                 }
                 let value = match extra {
-                    Some(extra) => Some(extra.parse::<u8>().ok()?),
+                    Some(extra) => {
+                        let value = extra.parse::<u8>().ok()?;
+                        if value > 127 {
+                            return None;
+                        }
+                        Some(value)
+                    }
                     None => None,
                 };
                 Some(Self::Control { channel, controller, value })
@@ -594,7 +677,45 @@ impl MidiTrigger {
                 };
                 Some(Self::Pressure { channel, value })
             }
-            "sys" => SystemEvent::from_name(selector).map(Self::System),
+            "sys" => {
+                if channel.is_some() {
+                    return None;
+                }
+                match selector {
+                    "song_position" => {
+                        let position = match extra {
+                            Some(extra) => {
+                                let position = extra.parse::<u16>().ok()?;
+                                if position > 16383 {
+                                    return None;
+                                }
+                                position
+                            }
+                            None => 0,
+                        };
+                        Some(Self::System(SystemEvent::SongPosition(position)))
+                    }
+                    "song_select" => {
+                        let song = match extra {
+                            Some(extra) => {
+                                let song = extra.parse::<u8>().ok()?;
+                                if song > 127 {
+                                    return None;
+                                }
+                                song
+                            }
+                            None => 0,
+                        };
+                        Some(Self::System(SystemEvent::SongSelect(song)))
+                    }
+                    other => {
+                        if extra.is_some() {
+                            return None;
+                        }
+                        SystemEvent::from_name(other).map(Self::System)
+                    }
+                }
+            }
             _ => None,
         }
     }
@@ -1027,6 +1148,17 @@ impl FeedbackEvent {
             }
         }
     }
+
+    /// The Note Off bytes that end a lit pad after `hold_ms`, if this event is a note.
+    pub fn note_off_bytes(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Note { channel, note, .. } => {
+                let channel = (*channel).clamp(1, 16);
+                Some(vec![0x80 | (channel - 1), *note, 0])
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The controller a device reads the red part of its light from.
@@ -1334,6 +1466,11 @@ impl MidiEngine {
     /// The feedback that shows the armed learning state.
     pub fn learning_feedback(&self) -> Vec<FeedbackEvent> {
         self.light_feedback(FeedbackState::Learning)
+    }
+
+    /// The feedback that returns the device's lights to the idle state.
+    pub fn idle_feedback(&self) -> Vec<FeedbackEvent> {
+        self.light_feedback(FeedbackState::Idle)
     }
 }
 
@@ -1643,23 +1780,34 @@ fn engine_for(saved: &MidiControl, preferred: Option<&str>) -> MidiEngine {
     engine
 }
 
-/// Creates or replaces a profile.
+/// Creates or updates a profile.
+///
+/// When called with only a profile `name` (neither a full `profile` document
+/// nor an explicit `bindings` list), an existing profile keeps all of its
+/// saved bindings intact rather than being overwritten with an empty list.
 fn profile_save(request: &Value, context: &mut OperationContext<'_>) -> Result<Value, String> {
     let name = request
         .get("name")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
         .ok_or("The request needs a profile name")?;
     let mut saved = MidiControl::load(context.path)?;
     let profile = match request.get("profile") {
-        Some(document) => MidiProfile::from_json(document)?,
+        Some(document) if document.is_object() => MidiProfile::from_json(document)?,
+        Some(_) => return Err("The profile document must be an object".into()),
         None => {
-            let mut profile = MidiProfile::new(name);
             if let Some(list) = request.get("bindings").and_then(Value::as_array) {
+                let mut profile = MidiProfile::new(name);
                 for entry in list {
                     profile.bindings.push(MidiBinding::from_json(entry)?);
                 }
+                profile
+            } else if let Some(existing) = saved.profiles.iter().find(|held| held.name == name) {
+                existing.clone()
+            } else {
+                MidiProfile::new(name)
             }
-            profile
         }
     };
     let mut engine = engine_for(&saved, context.profile);
@@ -1820,12 +1968,17 @@ fn unbind(request: &Value, context: &mut OperationContext<'_>) -> Result<Value, 
     Ok(json!({ "profile": name, "removed": trigger.text() }))
 }
 
-/// Arms the mapping to learn a binding.
+/// Arms the mapping to learn a binding and emits learning feedback.
 fn learn_start(request: &Value, context: &mut OperationContext<'_>) -> Result<Value, String> {
     let action = target_action(request)?;
     let mut saved = MidiControl::load(context.path)?;
     let name = profile_name(request, &saved, context.profile)?;
     let mut engine = engine_for(&saved, context.profile);
+    if let Some(enabled) = context.feedback {
+        let mut settings = engine.feedback();
+        settings.enabled = settings.enabled && enabled;
+        engine.set_feedback(settings);
+    }
     if engine.profile(&name).is_none() {
         engine.put_profile(MidiProfile::new(&name));
         saved.profiles = engine.profiles().to_vec();
@@ -1837,17 +1990,41 @@ fn learn_start(request: &Value, context: &mut OperationContext<'_>) -> Result<Va
         action: action.clone(),
     });
     saved.save(context.path)?;
-    Ok(json!({ "profile": name, "learning": action.to_json() }))
+    let events = engine.learning_feedback();
+    let mut queue = FeedbackQueue::default();
+    let mut output = open_feedback_output(context.output, !events.is_empty())?;
+    let mut out_ref = output.as_mut().map(|port| port as &mut dyn FeedbackOut);
+    queue.emit(&events, &mut out_ref, Instant::now())?;
+    Ok(json!({
+        "profile": name,
+        "learning": action.to_json(),
+        "feedback": queue.transmitted,
+    }))
 }
 
-/// Gives up the binding that was waiting for a message.
+/// Gives up the binding that was waiting for a message and restores idle lights.
 fn learn_cancel(context: &mut OperationContext<'_>) -> Result<Value, String> {
     let mut saved = MidiControl::load(context.path)?;
     let mut engine = engine_for(&saved, context.profile);
+    if let Some(enabled) = context.feedback {
+        let mut settings = engine.feedback();
+        settings.enabled = settings.enabled && enabled;
+        engine.set_feedback(settings);
+    }
     let cancelled = engine.cancel_learn() || saved.learning.is_some();
     saved.learning = None;
     saved.save(context.path)?;
-    Ok(json!({ "cancelled": cancelled }))
+    let mut queue = FeedbackQueue::default();
+    if cancelled {
+        let events = engine.idle_feedback();
+        let mut output = open_feedback_output(context.output, !events.is_empty())?;
+        let mut out_ref = output.as_mut().map(|port| port as &mut dyn FeedbackOut);
+        queue.emit(&events, &mut out_ref, Instant::now())?;
+    }
+    Ok(json!({
+        "cancelled": cancelled,
+        "feedback": queue.transmitted,
+    }))
 }
 
 /// Sets how the device is told what happened.
@@ -1891,16 +2068,21 @@ fn feedback(request: &Value, context: &mut OperationContext<'_>) -> Result<Value
 /// Reads one message through the mapping and reports what it produced.
 fn run(request: &Value, context: &mut OperationContext<'_>) -> Result<Value, String> {
     let mut saved = MidiControl::load(context.path)?;
-    if let Some(enabled) = context.feedback {
-        saved.feedback.enabled = saved.feedback.enabled && enabled;
-    }
     let mut engine = engine_for(&saved, context.profile);
+    if let Some(enabled) = context.feedback {
+        let mut settings = engine.feedback();
+        settings.enabled = settings.enabled && enabled;
+        engine.set_feedback(settings);
+    }
     let bytes = message_bytes(request)?;
     let mut stream = MidiStream::new();
     let messages = stream.push(&bytes);
     let mut fired = Vec::new();
     let mut learned = Vec::new();
-    let mut feedback_bytes = Vec::new();
+    let mut output = open_feedback_output(context.output, engine.feedback().enabled)?;
+    let has_live_output = output.is_some();
+    let mut out_ref = output.as_mut().map(|port| port as &mut dyn FeedbackOut);
+    let mut queue = FeedbackQueue::default();
     for message in &messages {
         let outcome = engine.handle(message);
         for action in &outcome.fired {
@@ -1915,9 +2097,7 @@ fn run(request: &Value, context: &mut OperationContext<'_>) -> Result<Value, Str
         for binding in &outcome.learned {
             learned.push(binding.to_json());
         }
-        for event in &outcome.feedback {
-            feedback_bytes.extend(event.to_bytes());
-        }
+        queue.emit(&outcome.feedback, &mut out_ref, Instant::now())?;
     }
     if !learned.is_empty() {
         saved.profiles = engine.profiles().to_vec();
@@ -1926,19 +2106,12 @@ fn run(request: &Value, context: &mut OperationContext<'_>) -> Result<Value, Str
         saved.learning = None;
         saved.save(context.path)?;
     }
-    if !feedback_bytes.is_empty() {
-        if let Some(port) = context.output {
-            let mut output = disc_os_ffi::midi::MidiOutput::open(port)?;
-            output
-                .write(&feedback_bytes)
-                .map_err(|error| format!("The MIDI output stopped carrying bytes: {error}"))?;
-        }
-    }
+    queue.flush_all(&mut out_ref, has_live_output)?;
     Ok(json!({
         "messages": messages.len(),
         "fired": fired,
         "learned": learned,
-        "feedback": feedback_bytes,
+        "feedback": queue.transmitted,
     }))
 }
 
@@ -2039,16 +2212,37 @@ fn message_to_bytes(message: &Value) -> Result<Vec<u8>, String> {
                 .get("event")
                 .and_then(Value::as_str)
                 .ok_or("The message needs an event")?;
-            let byte = match name {
-                "start" => 0xFA,
-                "continue" => 0xFB,
-                "stop" => 0xFC,
-                "clock" => 0xF8,
-                "reset" => 0xFF,
-                "active_sensing" => 0xFE,
-                _ => return Err(format!("Unknown system event {name}")),
-            };
-            Ok(vec![byte])
+            match name {
+                "start" => Ok(vec![0xFA]),
+                "continue" => Ok(vec![0xFB]),
+                "stop" => Ok(vec![0xFC]),
+                "clock" => Ok(vec![0xF8]),
+                "reset" => Ok(vec![0xFF]),
+                "active_sensing" => Ok(vec![0xFE]),
+                "tune_request" => Ok(vec![0xF6]),
+                "song_position" => {
+                    let value = message
+                        .get("value")
+                        .and_then(Value::as_u64)
+                        .ok_or("The message needs a value")?;
+                    if value > 16383 {
+                        return Err("The song position value must be between 0 and 16383".into());
+                    }
+                    let value = value as u16;
+                    Ok(vec![0xF2, (value & 0x7F) as u8, ((value >> 7) & 0x7F) as u8])
+                }
+                "song_select" => {
+                    let value = message
+                        .get("value")
+                        .and_then(Value::as_u64)
+                        .ok_or("The message needs a value")?;
+                    if value > 127 {
+                        return Err("The song select value must be between 0 and 127".into());
+                    }
+                    Ok(vec![0xF3, value as u8])
+                }
+                _ => Err(format!("Unknown system event {name}")),
+            }
         }
         other => Err(format!("Unknown message kind {other}")),
     }
@@ -2068,37 +2262,216 @@ fn apply_action(
     context.sink.apply(&action.action)
 }
 
+/// Source of incoming MIDI bytes, implemented by the OS port and test doubles.
+pub trait MidiInputSource {
+    /// Reads arriving MIDI bytes within `window`, returning 0 on timeout.
+    fn read_within(&mut self, buffer: &mut [u8], window: Duration) -> io::Result<usize>;
+}
+
+impl MidiInputSource for disc_os_ffi::midi::MidiInput {
+    fn read_within(&mut self, buffer: &mut [u8], window: Duration) -> io::Result<usize> {
+        disc_os_ffi::midi::MidiInput::read_within(self, buffer, window)
+    }
+}
+
+/// Sink for outgoing MIDI feedback bytes, implemented by the OS port and test doubles.
+pub trait FeedbackOut {
+    /// Writes raw MIDI bytes to the feedback device.
+    fn write_midi(&mut self, bytes: &[u8]) -> io::Result<usize>;
+}
+
+impl FeedbackOut for disc_os_ffi::midi::MidiOutput {
+    fn write_midi(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.write(bytes)
+    }
+}
+
+/// Opens the configured MIDI output port when feedback is enabled.
+fn open_feedback_output(
+    port: Option<&str>,
+    needed: bool,
+) -> Result<Option<disc_os_ffi::midi::MidiOutput>, String> {
+    if !needed {
+        return Ok(None);
+    }
+    match port.map(str::trim).filter(|name| !name.is_empty()) {
+        Some(name) => Ok(Some(disc_os_ffi::midi::MidiOutput::open(name)?)),
+        None => Ok(None),
+    }
+}
+
+/// Dispatches immediate MIDI feedback events and schedules Note Off messages
+/// after each `FeedbackEvent::Note`'s `hold_ms` duration, propagating every
+/// output write error.
+#[derive(Default)]
+struct FeedbackQueue {
+    pending_note_offs: Vec<(Instant, Vec<u8>)>,
+    transmitted: Vec<u8>,
+}
+
+impl FeedbackQueue {
+    fn write_bytes(
+        &mut self,
+        bytes: &[u8],
+        writer: &mut Option<&mut dyn FeedbackOut>,
+    ) -> Result<(), String> {
+        if let Some(out) = writer.as_deref_mut() {
+            out.write_midi(bytes)
+                .map_err(|error| format!("The MIDI output stopped carrying bytes: {error}"))?;
+        }
+        self.transmitted.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn emit(
+        &mut self,
+        events: &[FeedbackEvent],
+        writer: &mut Option<&mut dyn FeedbackOut>,
+        now: Instant,
+    ) -> Result<(), String> {
+        for event in events {
+            let bytes = event.to_bytes();
+            self.write_bytes(&bytes, writer)?;
+            if let FeedbackEvent::Note { hold_ms, .. } = event {
+                if let Some(off) = event.note_off_bytes() {
+                    self.pending_note_offs
+                        .push((now + Duration::from_millis(*hold_ms), off));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.pending_note_offs.iter().map(|(due, _)| *due).min()
+    }
+
+    fn flush_due(
+        &mut self,
+        writer: &mut Option<&mut dyn FeedbackOut>,
+        now: Instant,
+    ) -> Result<(), String> {
+        let mut remaining = Vec::with_capacity(self.pending_note_offs.len());
+        let pending = std::mem::take(&mut self.pending_note_offs);
+        let mut due_now = Vec::new();
+        for item in pending {
+            if item.0 <= now {
+                due_now.push(item);
+            } else {
+                remaining.push(item);
+            }
+        }
+        self.pending_note_offs = remaining;
+        due_now.sort_by_key(|(due, _)| *due);
+        for (_, bytes) in due_now {
+            self.write_bytes(&bytes, writer)?;
+        }
+        Ok(())
+    }
+
+    fn flush_all(
+        &mut self,
+        writer: &mut Option<&mut dyn FeedbackOut>,
+        wait_for_hold: bool,
+    ) -> Result<(), String> {
+        let mut pending = std::mem::take(&mut self.pending_note_offs);
+        pending.sort_by_key(|(due, _)| *due);
+        for (due, bytes) in pending {
+            if wait_for_hold {
+                if let Some(remaining) = due.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(remaining);
+                }
+            }
+            self.write_bytes(&bytes, writer)?;
+        }
+        Ok(())
+    }
+}
+
 /// Reads a port until the window closes and reports what the messages did.
 fn listen(request: &Value, context: &mut OperationContext<'_>) -> Result<Value, String> {
-    let port = context
-        .input
-        .ok_or("No MIDI input port is configured")?
-        .to_owned();
     let window = request
         .get("duration_ms")
         .and_then(Value::as_u64)
         .map(Duration::from_millis)
         .unwrap_or(Duration::from_secs(5));
-    let mut saved = MidiControl::load(context.path)?;
-    if let Some(enabled) = context.feedback {
-        saved.feedback.enabled = saved.feedback.enabled && enabled;
-    }
-    let mut engine = engine_for(&saved, context.profile);
-    let mut input = disc_os_ffi::midi::MidiInput::open(&port)?;
-    let mut output = match context.output {
-        Some(port) => disc_os_ffi::midi::MidiOutput::open(port).ok(),
-        None => None,
+    listen_with_stop(window, context, None, false)
+}
+
+/// Listens on the configured OS MIDI input port until `window` elapses,
+/// `stop` is signalled, or (when `stop_on_learn` is true) a pending learn
+/// captures its trigger.
+pub fn listen_with_stop(
+    window: Duration,
+    context: &mut OperationContext<'_>,
+    stop: Option<&AtomicBool>,
+    stop_on_learn: bool,
+) -> Result<Value, String> {
+    let port = context
+        .input
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .ok_or("No MIDI input port is configured")?
+        .to_owned();
+    let saved = MidiControl::load(context.path)?;
+    let feedback_enabled = match context.feedback {
+        Some(enabled) => saved.feedback.enabled && enabled,
+        None => saved.feedback.enabled,
     };
+    let mut input = disc_os_ffi::midi::MidiInput::open(&port)?;
+    let mut output = open_feedback_output(context.output, feedback_enabled)?;
+    listen_ports(
+        window,
+        context,
+        &mut input,
+        output.as_mut().map(|out| out as &mut dyn FeedbackOut),
+        stop,
+        stop_on_learn,
+    )
+}
+
+/// Core MIDI listening loop shared by hardware ports and deterministic tests.
+pub fn listen_ports(
+    window: Duration,
+    context: &mut OperationContext<'_>,
+    input: &mut dyn MidiInputSource,
+    mut output: Option<&mut dyn FeedbackOut>,
+    stop: Option<&AtomicBool>,
+    stop_on_learn: bool,
+) -> Result<Value, String> {
+    let mut saved = MidiControl::load(context.path)?;
+    let mut engine = engine_for(&saved, context.profile);
+    if let Some(enabled) = context.feedback {
+        let mut settings = engine.feedback();
+        settings.enabled = settings.enabled && enabled;
+        engine.set_feedback(settings);
+    }
+    let mut queue = FeedbackQueue::default();
+    if engine.learning().is_some() {
+        let events = engine.learning_feedback();
+        queue.emit(&events, &mut output, Instant::now())?;
+    }
     let mut stream = MidiStream::new();
     let mut buffer = [0u8; 256];
     let mut fired = Vec::new();
     let mut learned = Vec::new();
     let mut pending = Vec::new();
-    let deadline = std::time::Instant::now() + window;
-    while std::time::Instant::now() < deadline {
+    let deadline = Instant::now() + window;
+    while Instant::now() < deadline {
+        if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            break;
+        }
+        let now = Instant::now();
+        queue.flush_due(&mut output, now)?;
+        let mut wait = deadline.saturating_duration_since(now).min(Duration::from_millis(50));
+        if let Some(next_off) = queue.next_deadline() {
+            wait = wait.min(next_off.saturating_duration_since(now));
+        }
         let count = input
-            .read_within(&mut buffer, Duration::from_millis(100))
+            .read_within(&mut buffer, wait.max(Duration::from_millis(1)))
             .map_err(|error| format!("The MIDI input stopped carrying bytes: {error}"))?;
+        let now = Instant::now();
+        queue.flush_due(&mut output, now)?;
         if count == 0 {
             continue;
         }
@@ -2117,20 +2490,25 @@ fn listen(request: &Value, context: &mut OperationContext<'_>) -> Result<Value, 
                 pending.push(binding.to_json());
                 learned.push(binding.to_json());
             }
-            if let Some(port) = output.as_mut() {
-                for event in &outcome.feedback {
-                    let _ = port.write(&event.to_bytes());
-                }
-            }
+            queue.emit(&outcome.feedback, &mut output, Instant::now())?;
         }
         if !pending.is_empty() {
             saved.profiles = engine.profiles().to_vec();
             saved.learning = None;
             saved.save(context.path)?;
             pending.clear();
+            if stop_on_learn {
+                break;
+            }
         }
     }
-    Ok(json!({ "fired": fired, "learned": learned }))
+    let wait_for_hold = output.is_some();
+    queue.flush_all(&mut output, wait_for_hold)?;
+    Ok(json!({
+        "fired": fired,
+        "learned": learned,
+        "feedback": queue.transmitted,
+    }))
 }
 
 /// The names of the actions the mapping offers, with the arguments each one
@@ -2393,6 +2771,296 @@ mod tests {
         let result = operation(&request, &mut context).expect("the message is read");
         assert_eq!(result["fired"].as_array().expect("the fired actions").len(), 1);
         assert_eq!(recorder.actions, vec![MidiAction::Studio(Operation::ToggleRecording)]);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn profile_save_by_name_preserves_existing_bindings_and_explicit_bindings_replaces_them() {
+        let directory = std::env::temp_dir().join(format!(
+            "disc-library-midi-profile-save-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("scratch dir");
+        let path = directory.join(STATE_FILE);
+        let mut recorder = Recorder { actions: Vec::new() };
+        let mut context = OperationContext {
+            path: &path,
+            input: None,
+            output: None,
+            feedback: None,
+            profile: None,
+            sink: &mut recorder,
+        };
+        operation(&json!({"action": "profile_save", "name": "Live"}), &mut context)
+            .expect("create profile");
+        operation(
+            &json!({
+                "action": "bind",
+                "profile": "Live",
+                "trigger": "note:36",
+                "target": "toggle_recording",
+            }),
+            &mut context,
+        )
+        .expect("bind trigger");
+        // Re-saving by name alone (as the GUI Save profile button sends) must keep bindings.
+        let saved = operation(&json!({"action": "profile_save", "name": "Live"}), &mut context)
+            .expect("re-save profile");
+        assert_eq!(
+            saved["profile"]["bindings"]
+                .as_array()
+                .expect("bindings array")
+                .len(),
+            1
+        );
+        // Explicitly supplying bindings replaces them.
+        let replaced = operation(
+            &json!({"action": "profile_save", "name": "Live", "bindings": []}),
+            &mut context,
+        )
+        .expect("replace bindings");
+        assert!(replaced["profile"]["bindings"]
+            .as_array()
+            .expect("bindings array")
+            .is_empty());
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn zero_data_system_status_and_channel_running_status_do_not_stall_parsing() {
+        let mut stream = MidiStream::new();
+        // 0xF6 (Tune Request, 0 data bytes) followed by Note On, Song Position Pointer,
+        // Song Select, and 1-byte Program Change on channel 2 with running status.
+        let messages = stream.push(&[
+            0xF6,
+            0x90, 36, 100,
+            0xF2, 0x05, 0x02, // (2 << 7) | 5 = 261
+            0xF3, 7,
+            0xF4, 0xF5, 0xF7, // undefined/stray zero-data system bytes
+            0xC1, 5, 6,       // Program Change ch2 + running status
+        ]);
+        assert_eq!(
+            messages,
+            vec![
+                MidiMessage::NoteOn { channel: 1, note: 36, velocity: 100 },
+                MidiMessage::System(SystemEvent::SongPosition(261)),
+                MidiMessage::System(SystemEvent::SongSelect(7)),
+                MidiMessage::ProgramChange { channel: 2, program: 5 },
+                MidiMessage::ProgramChange { channel: 2, program: 6 },
+            ]
+        );
+
+        // Split Song Position across two reads must not lose its status byte.
+        let mut split = MidiStream::new();
+        assert!(split.push(&[0xF2, 0x05]).is_empty());
+        assert_eq!(
+            split.push(&[0x02]),
+            vec![MidiMessage::System(SystemEvent::SongPosition(261))]
+        );
+    }
+
+    #[test]
+    fn song_position_and_song_select_triggers_preserve_values_across_text_parse_and_match() {
+        let sp = MidiTrigger::System(SystemEvent::SongPosition(261));
+        assert_eq!(sp.text(), "sys:song_position=261");
+        assert_eq!(MidiTrigger::parse("sys:song_position=261"), Some(sp));
+        assert!(sp.matches(&MidiMessage::System(SystemEvent::SongPosition(261))));
+        assert!(!sp.matches(&MidiMessage::System(SystemEvent::SongPosition(0))));
+        assert_eq!(MidiTrigger::parse("sys:song_position=16384"), None);
+
+        let ss = MidiTrigger::System(SystemEvent::SongSelect(7));
+        assert_eq!(ss.text(), "sys:song_select=7");
+        assert_eq!(MidiTrigger::parse("sys:song_select=7"), Some(ss));
+        assert!(ss.matches(&MidiMessage::System(SystemEvent::SongSelect(7))));
+        assert!(!ss.matches(&MidiMessage::System(SystemEvent::SongSelect(0))));
+        assert_eq!(MidiTrigger::parse("sys:song_select=128"), None);
+    }
+
+    /// Scripted input source delivering chunks in sequence.
+    struct ScriptedInput {
+        chunks: std::collections::VecDeque<Vec<u8>>,
+    }
+
+    impl MidiInputSource for ScriptedInput {
+        fn read_within(&mut self, buffer: &mut [u8], window: Duration) -> io::Result<usize> {
+            if let Some(chunk) = self.chunks.pop_front() {
+                let n = chunk.len().min(buffer.len());
+                buffer[..n].copy_from_slice(&chunk[..n]);
+                return Ok(n);
+            }
+            std::thread::sleep(window.min(Duration::from_millis(5)));
+            Ok(0)
+        }
+    }
+
+    /// Output sink that records every transmitted MIDI frame with its timestamp.
+    struct RecordingOutput {
+        frames: Vec<(Instant, Vec<u8>)>,
+        fail_after: Option<usize>,
+    }
+
+    impl FeedbackOut for RecordingOutput {
+        fn write_midi(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.fail_after.is_some_and(|limit| self.frames.len() >= limit) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "output disconnected"));
+            }
+            self.frames.push((Instant::now(), bytes.to_vec()));
+            Ok(bytes.len())
+        }
+    }
+
+    #[test]
+    fn feedback_sends_note_off_after_hold_ms_and_wires_learning_feedback() {
+        let directory = std::env::temp_dir().join(format!(
+            "disc-library-midi-feedback-hold-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("scratch dir");
+        let path = directory.join(STATE_FILE);
+        let mut recorder = Recorder { actions: Vec::new() };
+        let mut context = OperationContext {
+            path: &path,
+            input: None,
+            output: None,
+            feedback: Some(true),
+            profile: None,
+            sink: &mut recorder,
+        };
+        operation(
+            &json!({
+                "action": "profile_save",
+                "name": "Live",
+                "bindings": [{
+                    "trigger": "note:36",
+                    "action": { "kind": "toggle_recording" },
+                }],
+            }),
+            &mut context,
+        )
+        .expect("profile saved");
+
+        // 1. Firing a bound Note On during listen must send Note On immediately and
+        //    send Note Off after hold_ms (120ms).
+        let mut input = ScriptedInput {
+            chunks: std::collections::VecDeque::from([vec![0x90, 36, 100]]),
+        };
+        let mut out = RecordingOutput {
+            frames: Vec::new(),
+            fail_after: None,
+        };
+        let result = listen_ports(
+            Duration::from_millis(220),
+            &mut context,
+            &mut input,
+            Some(&mut out),
+            None,
+            false,
+        )
+        .expect("listen succeeds");
+        assert_eq!(result["fired"].as_array().unwrap().len(), 1);
+        let note_on = out
+            .frames
+            .iter()
+            .find(|(_, b)| b.as_slice() == [0x90, 36, 100])
+            .expect("Note On feedback sent");
+        let note_off = out
+            .frames
+            .iter()
+            .find(|(_, b)| b.as_slice() == [0x80, 36, 0])
+            .expect("Note Off feedback sent after hold_ms");
+        assert!(
+            note_off.0 >= note_on.0 + Duration::from_millis(100),
+            "Note Off fired too early: {:?}",
+            note_off.0.saturating_duration_since(note_on.0)
+        );
+
+        // 2. learn_start emits learning_feedback (yellow [127, 127, 0]) and listen_ports
+        //    emits learning_feedback when armed, then captures trigger and stops on learn.
+        let armed = operation(
+            &json!({"action": "learn_start", "profile": "Live", "target": "toggle_streaming"}),
+            &mut context,
+        )
+        .expect("learn_start");
+        assert_eq!(
+            armed["feedback"],
+            json!([0xB0, LIGHT_RED, 127, 0xB0, LIGHT_GREEN, 127, 0xB0, LIGHT_BLUE, 0])
+        );
+
+        let mut learn_in = ScriptedInput {
+            chunks: std::collections::VecDeque::from([vec![0x90, 48, 90]]),
+        };
+        let mut learn_out = RecordingOutput {
+            frames: Vec::new(),
+            fail_after: None,
+        };
+        let learned = listen_ports(
+            Duration::from_millis(500),
+            &mut context,
+            &mut learn_in,
+            Some(&mut learn_out),
+            None,
+            true,
+        )
+        .expect("learn listen succeeds");
+        assert_eq!(learned["learned"].as_array().unwrap().len(), 1);
+        assert_eq!(learned["learned"][0]["trigger"], "note:48@1");
+        // First 3 frames must be learning light RGB [127, 127, 0].
+        assert_eq!(learn_out.frames[0].1, vec![0xB0, LIGHT_RED, 127]);
+        assert_eq!(learn_out.frames[1].1, vec![0xB0, LIGHT_GREEN, 127]);
+        assert_eq!(learn_out.frames[2].1, vec![0xB0, LIGHT_BLUE, 0]);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn listen_ports_propagates_output_write_errors_instead_of_discarding_them() {
+        let directory = std::env::temp_dir().join(format!(
+            "disc-library-midi-feedback-err-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("scratch dir");
+        let path = directory.join(STATE_FILE);
+        let mut recorder = Recorder { actions: Vec::new() };
+        let mut context = OperationContext {
+            path: &path,
+            input: None,
+            output: None,
+            feedback: Some(true),
+            profile: None,
+            sink: &mut recorder,
+        };
+        operation(
+            &json!({
+                "action": "profile_save",
+                "name": "Live",
+                "bindings": [{
+                    "trigger": "note:36",
+                    "action": { "kind": "toggle_recording" },
+                }],
+            }),
+            &mut context,
+        )
+        .expect("profile saved");
+
+        let mut input = ScriptedInput {
+            chunks: std::collections::VecDeque::from([vec![0x90, 36, 100]]),
+        };
+        let mut failing_out = RecordingOutput {
+            frames: Vec::new(),
+            fail_after: Some(0),
+        };
+        let err = listen_ports(
+            Duration::from_millis(100),
+            &mut context,
+            &mut input,
+            Some(&mut failing_out),
+            None,
+            false,
+        )
+        .expect_err("output write errors must be surfaced, not discarded");
+        assert!(err.contains("output disconnected"), "{err}");
         let _ = fs::remove_dir_all(&directory);
     }
 }

@@ -607,6 +607,7 @@ impl App {
             return;
         }
         if self.midi_open {
+            self.stop_midi_listener();
             self.midi_open = false;
             self.midi_editing.clear();
             return;
