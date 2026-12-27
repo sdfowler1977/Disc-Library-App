@@ -597,6 +597,18 @@ pub fn estimate_av1_frame_working_bytes(
     height: u32,
     mono_chrome: bool,
 ) -> Result<u64, String> {
+    estimate_av1_frame_working_bytes_with_subsampling(width, height, mono_chrome, true, true)
+}
+
+/// Estimate the peak CPU decode working-set bytes for one AV1 coded frame
+/// accounting for actual chroma subsampling (`4:0:0`, `4:2:0`, `4:2:2`, `4:4:4`).
+pub fn estimate_av1_frame_working_bytes_with_subsampling(
+    width: u32,
+    height: u32,
+    mono_chrome: bool,
+    subsampling_x: bool,
+    subsampling_y: bool,
+) -> Result<u64, String> {
     let (mi_cols, mi_rows) = checked_av1_mi_grid(width, height)?;
     let mi_cells = (mi_cols as u64)
         .checked_mul(mi_rows as u64)
@@ -610,17 +622,23 @@ pub fn estimate_av1_frame_working_bytes(
     let luma_samples = coded_w
         .checked_mul(coded_h)
         .ok_or_else(|| "AV1 luma sample count overflow".to_string())?;
-    // Y plane (u16) + optional U/V 4:2:0 planes (each 1/4 of luma, u16) = 3 bytes/sample (Y+U+V)
-    // Held simultaneously in tile buffers, assembled frame planes, and CDEF/LR output (~3x).
-    let plane_bytes = if mono_chrome {
-        luma_samples
-            .checked_mul(2)
-            .ok_or_else(|| "AV1 luma plane byte count overflow".to_string())?
+    // Y plane (2 bytes/sample) + optional U/V planes (each 2 bytes/sample at chroma resolution).
+    let chroma_samples = if mono_chrome {
+        0u64
     } else {
-        luma_samples
-            .checked_mul(3)
-            .ok_or_else(|| "AV1 YUV420 plane byte count overflow".to_string())?
+        let cw = if subsampling_x { coded_w >> 1 } else { coded_w };
+        let ch = if subsampling_y { coded_h >> 1 } else { coded_h };
+        cw.checked_mul(ch)
+            .ok_or_else(|| "AV1 chroma sample count overflow".to_string())?
     };
+    let plane_bytes = luma_samples
+        .checked_mul(2)
+        .and_then(|y| {
+            chroma_samples
+                .checked_mul(4)
+                .and_then(|uv| y.checked_add(uv))
+        })
+        .ok_or_else(|| "AV1 plane byte count overflow".to_string())?;
     let total_plane_working = plane_bytes
         .checked_mul(3)
         .ok_or_else(|| "AV1 working plane memory overflow".to_string())?;
@@ -696,7 +714,13 @@ impl Av1DecodeSequence {
     /// Checked estimate of peak CPU decode working-set bytes for one frame of
     /// this sequence.
     pub fn estimated_decode_working_bytes(&self) -> Result<u64, String> {
-        estimate_av1_frame_working_bytes(self.width, self.height, self.mono_chrome)
+        estimate_av1_frame_working_bytes_with_subsampling(
+            self.width,
+            self.height,
+            self.mono_chrome,
+            self.subsampling_x,
+            self.subsampling_y,
+        )
     }
 }
 
@@ -1225,14 +1249,6 @@ impl Av1CodedFrame {
     /// Populate a `StdVideoDecodeAV1PictureInfo` pointing into `&self` and `&std_tile`.
     /// Both `&self` and `std_tile` must outlive the returned struct.
     pub fn std_picture_info(&self, std_tile: &StdVideoAV1TileInfo) -> StdVideoDecodeAV1PictureInfo {
-        let seg_ptr = if self
-            .flags
-            .get(StdVideoDecodeAV1PictureInfoFlags::SEGMENTATION_ENABLED)
-        {
-            &self.segmentation as *const StdVideoAV1Segmentation
-        } else {
-            null()
-        };
         let grain_ptr = if self
             .flags
             .get(StdVideoDecodeAV1PictureInfoFlags::APPLY_GRAIN)
@@ -1260,7 +1276,7 @@ impl Av1CodedFrame {
             expected_frame_id: self.expected_frame_id,
             p_tile_info: std_tile as *const StdVideoAV1TileInfo,
             p_quantization: &self.quantization,
-            p_segmentation: seg_ptr,
+            p_segmentation: &self.segmentation,
             p_loop_filter: &self.loop_filter,
             p_cdef: &self.cdef,
             p_loop_restoration: &self.loop_restoration,
@@ -2307,14 +2323,16 @@ fn set_frame_refs(
         used[r] = true;
     }
     // Order: LAST2 (1), LAST3 (2), BWDREF (4), ALTREF2 (5), ALTREF (6)
+    // AV1 §7.8: find_latest_forward compares against curFrameHint (`cur_oh`), not lastOrderHint.
     for &idx in &[1usize, 2, 4, 5, 6] {
         if out[idx] < 0 {
-            if let Some(r) = find_latest_forward(&used, last_oh) {
+            if let Some(r) = find_latest_forward(&used, cur_oh) {
                 out[idx] = r as i8;
                 used[r] = true;
             }
         }
     }
+    let _ = (last_oh, gold_oh);
     let mut earliest = 0usize;
     for i in 1..8 {
         if shifted[i] < shifted[earliest] {
@@ -2520,7 +2538,7 @@ fn read_quantization_params(
         };
         (y, u, v)
     } else {
-        (15, 15, 15)
+        (0, 0, 0)
     };
     let mut flags = StdVideoAV1QuantizationFlags::default();
     flags.set(StdVideoAV1QuantizationFlags::USING_QMATRIX, using_qmatrix);
@@ -2697,7 +2715,10 @@ fn read_lr_params(
     subsampling_x: bool,
     subsampling_y: bool,
 ) -> Result<(StdVideoAV1LoopRestoration, bool, bool), String> {
-    let mut lr = StdVideoAV1LoopRestoration::default();
+    let mut lr = StdVideoAV1LoopRestoration {
+        frame_restoration_type: [STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_NONE; STD_VIDEO_AV1_MAX_NUM_PLANES],
+        loop_restoration_size: [3; STD_VIDEO_AV1_MAX_NUM_PLANES],
+    };
     if skip_lr {
         return Ok((lr, false, false));
     }

@@ -255,8 +255,26 @@ impl App {
         if key == "memory_budget.mode" {
             crate::overrides::remove_cli_override("memory_budget_mode");
         }
+        match key {
+            "hardware_decode.enabled" => {
+                crate::overrides::remove_cli_override("hardware_decode_enabled");
+            }
+            "hardware_decode.av1_enabled" => {
+                crate::overrides::remove_cli_override("hardware_decode_av1_enabled");
+            }
+            "hardware_decode.av1_verify_window_frames" => {
+                crate::overrides::remove_cli_override("hardware_decode_av1_verify_window_frames");
+            }
+            "hardware_decode.av1_verify_max_plane_mae" => {
+                crate::overrides::remove_cli_override("hardware_decode_av1_verify_max_plane_mae");
+            }
+            _ => {}
+        }
         if key.starts_with("memory_budget.") {
             crate::engine_cli::sync_memory_budget_settings()?;
+        }
+        if key.starts_with("hardware_decode.") {
+            crate::engine_cli::sync_hardware_decode_settings()?;
         }
         if key.starts_with("layout.") || key == "layout_scaling" {
             self.sync_window_scale();
@@ -1401,6 +1419,7 @@ impl App {
                 return Some(self.reload_studio_settings_from_disk().map(|()| {
                     self.load_cap_selection();
                     let _ = crate::engine_cli::sync_memory_budget_settings();
+                    let _ = crate::engine_cli::sync_hardware_decode_settings();
                     self.sync_window_scale();
                     self.refresh_settings_validation();
                     self.status = "Reloaded settings configuration from disk.".into();
@@ -1412,6 +1431,7 @@ impl App {
                 }
                 return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
                     let _ = crate::engine_cli::sync_memory_budget_settings();
+                    let _ = crate::engine_cli::sync_hardware_decode_settings();
                     self.refresh_settings_validation();
                     self.status = format!(
                         "Saved settings configuration ({}).",
@@ -1426,6 +1446,10 @@ impl App {
                 self.settings_editing = None;
                 self.studio_settings.reset_user_overrides();
                 crate::overrides::remove_cli_override("memory_budget_mode");
+                crate::overrides::remove_cli_override("hardware_decode_enabled");
+                crate::overrides::remove_cli_override("hardware_decode_av1_enabled");
+                crate::overrides::remove_cli_override("hardware_decode_av1_verify_window_frames");
+                crate::overrides::remove_cli_override("hardware_decode_av1_verify_max_plane_mae");
                 for cap_key in [
                     crate::capture_select::SOURCE_KEY,
                     crate::capture_select::REGION_KEY,
@@ -1440,6 +1464,7 @@ impl App {
                 return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
                     self.load_cap_selection();
                     let _ = crate::engine_cli::sync_memory_budget_settings();
+                    let _ = crate::engine_cli::sync_hardware_decode_settings();
                     self.sync_window_scale();
                     self.refresh_settings_validation();
                     self.status = "Reset overrides to mode presets and defaults.".into();
@@ -1644,12 +1669,30 @@ impl App {
             if setting_key == "memory_budget.mode" {
                 crate::overrides::remove_cli_override("memory_budget_mode");
             }
+            match setting_key {
+                "hardware_decode.enabled" => {
+                    crate::overrides::remove_cli_override("hardware_decode_enabled");
+                }
+                "hardware_decode.av1_enabled" => {
+                    crate::overrides::remove_cli_override("hardware_decode_av1_enabled");
+                }
+                "hardware_decode.av1_verify_window_frames" => {
+                    crate::overrides::remove_cli_override("hardware_decode_av1_verify_window_frames");
+                }
+                "hardware_decode.av1_verify_max_plane_mae" => {
+                    crate::overrides::remove_cli_override("hardware_decode_av1_verify_max_plane_mae");
+                }
+                _ => {}
+            }
             return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
                 if crate::capture_select::is_capture_setting_key(setting_key) {
                     self.load_cap_selection();
                 }
                 if setting_key.starts_with("memory_budget.") {
                     let _ = crate::engine_cli::sync_memory_budget_settings();
+                }
+                if setting_key.starts_with("hardware_decode.") {
+                    let _ = crate::engine_cli::sync_hardware_decode_settings();
                 }
                 if setting_key.starts_with("layout.") || setting_key == "layout_scaling" {
                     self.sync_window_scale();

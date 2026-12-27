@@ -419,6 +419,7 @@ impl StudioState {
 
     fn load(limits: crate::settings_registry::SettingsRegistry) -> R<Self> {
         crate::engine_cli::sync_memory_budget_settings()?;
+        crate::engine_cli::sync_hardware_decode_settings()?;
         // The replay ring is seeded from the saved replay settings and the
         // active capture mode: these are the product's readers for the window,
         // the memory budget, and the Basic/Professional mode. The shared
@@ -1486,6 +1487,7 @@ impl Studio {
     fn refresh_settings(&self) -> R<()> {
         let limits = crate::engine_cli::runtime_settings()?;
         crate::engine_cli::sync_memory_budget_settings()?;
+        crate::engine_cli::sync_hardware_decode_settings()?;
         let tracks = limits.get_int("studio.audio_tracks").map_err(|e| e.to_string())?;
         if tracks < 0 { return Err("Studio audio track count cannot be negative".into()); }
         let mut guard = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -7163,6 +7165,23 @@ impl App for Desktop {
                     if key == "memory_budget.mode" {
                         self.studio.clear_replay_mode_override();
                     }
+                }
+                if key.starts_with("hardware_decode.") {
+                    let cli_key = match key {
+                        "hardware_decode.enabled" => Some("hardware_decode_enabled"),
+                        "hardware_decode.av1_enabled" => Some("hardware_decode_av1_enabled"),
+                        "hardware_decode.av1_verify_window_frames" => {
+                            Some("hardware_decode_av1_verify_window_frames")
+                        }
+                        "hardware_decode.av1_verify_max_plane_mae" => {
+                            Some("hardware_decode_av1_verify_max_plane_mae")
+                        }
+                        _ => None,
+                    };
+                    if let Some(cli_key) = cli_key {
+                        crate::overrides::remove_cli_override(cli_key);
+                    }
+                    crate::engine_cli::sync_hardware_decode_settings()?;
                 }
                 self.studio.refresh_settings()?;
                 if matches!(key, "replay.retention_ms" | "replay.retention_seconds") {

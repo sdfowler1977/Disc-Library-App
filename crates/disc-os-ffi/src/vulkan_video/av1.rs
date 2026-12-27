@@ -912,17 +912,52 @@ impl Av1SequenceHeader {
     }
 }
 
-/// Build the sequence header of an AV1 live stream.
-///
-/// The header carries the picture size, the picture rate and the colour
-/// description, and is written both as the Khronos Vulkan Video Std structures
-/// the driver reads and as the AV1 §5.5.1 `OBU_SEQUENCE_HEADER` a player reads.
-pub fn av1_sequence_header(
+/// Build the sequence header of an AV1 stream with explicit profile (`0` Main,
+/// `1` High, `2` Professional), bit depth (`8`, `10`, `12`), and chroma
+/// subsampling (`4:0:0`, `4:2:0`, `4:2:2`, `4:4:4`) per AV1 §5.5.2.
+#[allow(clippy::too_many_arguments)]
+pub fn av1_sequence_header_with_profile(
     width: u32,
     height: u32,
     fps: u32,
-    ten_bit: bool,
-) -> Av1SequenceHeader {
+    seq_profile: u32,
+    bit_depth: u8,
+    mono_chrome: bool,
+    subsampling_x: bool,
+    subsampling_y: bool,
+) -> Result<Av1SequenceHeader, String> {
+    if !matches!(bit_depth, 8 | 10 | 12) {
+        return Err(format!("Unsupported AV1 bit depth {bit_depth}"));
+    }
+    match seq_profile {
+        STD_VIDEO_AV1_PROFILE_MAIN => {
+            if bit_depth == 12 || (!mono_chrome && (!subsampling_x || !subsampling_y)) {
+                return Err(
+                    "AV1 Main profile (0) supports 8/10-bit 4:2:0 or monochrome".into(),
+                );
+            }
+        }
+        STD_VIDEO_AV1_PROFILE_HIGH => {
+            if bit_depth == 12 || mono_chrome || subsampling_x || subsampling_y {
+                return Err("AV1 High profile (1) requires 8/10-bit 4:4:4".into());
+            }
+        }
+        STD_VIDEO_AV1_PROFILE_PROFESSIONAL => {
+            if !mono_chrome {
+                if bit_depth != 12 && !(subsampling_x && !subsampling_y) {
+                    return Err(
+                        "AV1 Professional profile (2) at 8/10-bit requires 4:2:2 or monochrome"
+                            .into(),
+                    );
+                }
+                if !subsampling_x && subsampling_y {
+                    return Err("AV1 does not define 4:4:0 chroma subsampling".into());
+                }
+            }
+        }
+        _ => return Err(format!("Unsupported AV1 seq_profile {seq_profile}")),
+    }
+
     let w = width.max(16);
     let h = height.max(16);
     let rate = fps.max(1);
@@ -936,15 +971,16 @@ pub fn av1_sequence_header(
     flags.set(StdVideoAV1SequenceHeaderFlags::TIMING_INFO_PRESENT_FLAG, true);
 
     let mut color_flags = StdVideoAV1ColorConfigFlags::default();
+    color_flags.set(StdVideoAV1ColorConfigFlags::MONO_CHROME, mono_chrome);
     color_flags.set(
         StdVideoAV1ColorConfigFlags::COLOR_DESCRIPTION_PRESENT_FLAG,
         true,
     );
     let color_config = StdVideoAV1ColorConfig {
         flags: color_flags,
-        bit_depth: if ten_bit { 10 } else { 8 },
-        subsampling_x: 1,
-        subsampling_y: 1,
+        bit_depth,
+        subsampling_x: if mono_chrome { 1 } else { u8::from(subsampling_x) },
+        subsampling_y: if mono_chrome { 1 } else { u8::from(subsampling_y) },
         reserved1: 0,
         color_primaries: STD_VIDEO_AV1_COLOR_PRIMARIES_BT_709,
         transfer_characteristics: STD_VIDEO_AV1_TRANSFER_CHARACTERISTICS_BT_709,
@@ -963,7 +999,7 @@ pub fn av1_sequence_header(
 
     let sequence_header = StdVideoAV1SequenceHeader {
         flags,
-        seq_profile: STD_VIDEO_AV1_PROFILE_MAIN,
+        seq_profile,
         frame_width_bits_minus_1: (w_bits - 1) as u8,
         frame_height_bits_minus_1: (h_bits - 1) as u8,
         max_frame_width_minus_1: (w - 1) as u16,
@@ -980,8 +1016,6 @@ pub fn av1_sequence_header(
 
     let operating_point = StdVideoEncodeAV1OperatingPointInfo {
         flags: StdVideoEncodeAV1OperatingPointInfoFlags::default(),
-        // 0 signals a non-scalable single-layer stream (matches
-        // generate_obu_extension_header = 0 per AV1 spec 6.4.1).
         operating_point_idc: 0,
         seq_level_idx: level as u8,
         seq_tier: 0,
@@ -996,13 +1030,37 @@ pub fn av1_sequence_header(
         &timing_info,
         &operating_point,
     );
-    Av1SequenceHeader {
+    Ok(Av1SequenceHeader {
         sequence_header,
         color_config,
         timing_info,
         operating_point,
         obu,
-    }
+    })
+}
+
+/// Build the sequence header of an AV1 live stream.
+///
+/// The header carries the picture size, the picture rate and the colour
+/// description, and is written both as the Khronos Vulkan Video Std structures
+/// the driver reads and as the AV1 §5.5.1 `OBU_SEQUENCE_HEADER` a player reads.
+pub fn av1_sequence_header(
+    width: u32,
+    height: u32,
+    fps: u32,
+    ten_bit: bool,
+) -> Av1SequenceHeader {
+    av1_sequence_header_with_profile(
+        width,
+        height,
+        fps,
+        STD_VIDEO_AV1_PROFILE_MAIN,
+        if ten_bit { 10 } else { 8 },
+        false,
+        true,
+        true,
+    )
+    .expect("Main 4:2:0 8/10-bit sequence header is always valid")
 }
 
 /// Write an AV1 §4.10.3 `uvlc()` value into `w`.

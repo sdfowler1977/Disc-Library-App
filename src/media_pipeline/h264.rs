@@ -10588,14 +10588,227 @@ pub enum H264FieldOrder {
     BottomFieldFirst,
 }
 
+/// Chroma subsampling layout carried by [`DecodedYuvFrame`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum YuvChromaFormat {
+    /// Monochrome (4:0:0, luma only, empty chroma planes).
+    Monochrome400,
+    /// Planar YUV 4:2:0 (half-width, half-height chroma).
+    #[default]
+    Yuv420,
+    /// Planar YUV 4:2:2 (half-width, full-height chroma).
+    Yuv422,
+    /// Planar YUV 4:4:4 (full-width, full-height chroma).
+    Yuv444,
+}
+
+impl YuvChromaFormat {
+    /// Construct from AV1 `mono_chrome`, `subsampling_x`, `subsampling_y` flags.
+    pub const fn from_subsampling(
+        mono_chrome: bool,
+        subsampling_x: bool,
+        subsampling_y: bool,
+    ) -> Self {
+        if mono_chrome {
+            Self::Monochrome400
+        } else if subsampling_x && subsampling_y {
+            Self::Yuv420
+        } else if subsampling_x {
+            Self::Yuv422
+        } else {
+            Self::Yuv444
+        }
+    }
+
+    pub const fn is_monochrome(self) -> bool {
+        matches!(self, Self::Monochrome400)
+    }
+
+    pub const fn subsampling_x(self) -> bool {
+        matches!(self, Self::Yuv420 | Self::Yuv422)
+    }
+
+    pub const fn subsampling_y(self) -> bool {
+        matches!(self, Self::Yuv420)
+    }
+
+    /// Chroma plane `(width, height)` for a luma picture of `width x height`.
+    pub const fn chroma_dimensions(self, width: usize, height: usize) -> (usize, usize) {
+        match self {
+            Self::Monochrome400 => (0, 0),
+            Self::Yuv420 => (width.div_ceil(2), height.div_ceil(2)),
+            Self::Yuv422 => (width.div_ceil(2), height),
+            Self::Yuv444 => (width, height),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DecodedYuvFrame {
     pub width: usize,
     pub height: usize,
+    /// Native sample bit depth (`8`, `10`, `12`, or `16`).
+    pub bit_depth: u8,
+    /// Native chroma subsampling format (`4:0:0`, `4:2:0`, `4:2:2`, `4:4:4`).
+    pub chroma_format: YuvChromaFormat,
+    /// 8-bit luma plane (`width * height` bytes; native for 8-bit or rounded
+    /// preview for >8-bit).
     pub y: Vec<u8>,
+    /// 8-bit Cb chroma plane (empty for monochrome).
     pub u: Vec<u8>,
+    /// 8-bit Cr chroma plane (empty for monochrome).
     pub v: Vec<u8>,
+    /// Native high-bit-depth luma samples (`0..=(1<<bit_depth)-1`) when
+    /// `bit_depth > 8`; empty for 8-bit frames.
+    pub y16: Vec<u16>,
+    /// Native high-bit-depth Cb chroma samples when `bit_depth > 8` and chroma
+    /// is present; empty otherwise.
+    pub u16_plane: Vec<u16>,
+    /// Native high-bit-depth Cr chroma samples when `bit_depth > 8` and chroma
+    /// is present; empty otherwise.
+    pub v16_plane: Vec<u16>,
     pub field_order: H264FieldOrder,
+}
+
+impl DecodedYuvFrame {
+    /// Construct a standard 8-bit YUV 4:2:0 frame.
+    pub fn from_8bit_420(
+        width: usize,
+        height: usize,
+        y: Vec<u8>,
+        u: Vec<u8>,
+        v: Vec<u8>,
+        field_order: H264FieldOrder,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            bit_depth: 8,
+            chroma_format: YuvChromaFormat::Yuv420,
+            y,
+            u,
+            v,
+            y16: Vec::new(),
+            u16_plane: Vec::new(),
+            v16_plane: Vec::new(),
+            field_order,
+        }
+    }
+
+    /// Chroma plane `(width, height)` (`(0, 0)` for monochrome).
+    pub const fn chroma_dimensions(&self) -> (usize, usize) {
+        self.chroma_format.chroma_dimensions(self.width, self.height)
+    }
+
+    /// True when the frame preserves >8-bit native samples in `y16`/`u16_plane`/`v16_plane`.
+    pub fn is_high_bit_depth(&self) -> bool {
+        self.bit_depth > 8 && !self.y16.is_empty()
+    }
+
+    /// Convert to 16-bit planar RGB preserving full native bit depth and chroma format.
+    pub fn to_rgb16(
+        &self,
+        matrix: u16,
+        full_range: bool,
+        _transfer: Option<u16>,
+    ) -> Result<(Vec<u16>, Vec<u16>, Vec<u16>), String> {
+        let width = self.width;
+        let height = self.height;
+        if width == 0 || height == 0 {
+            return Err("picture dimensions must be non-zero".to_owned());
+        }
+        let depth = if self.is_high_bit_depth() {
+            self.bit_depth
+        } else {
+            8
+        };
+        if !(8..=16).contains(&depth) {
+            return Err(format!("unsupported YUV bit depth {depth}"));
+        }
+        let (cw, ch) = self.chroma_dimensions();
+        let mono = self.chroma_format.is_monochrome();
+        let sx = usize::from(self.chroma_format.subsampling_x());
+        let sy = usize::from(self.chroma_format.subsampling_y());
+        let count = width.checked_mul(height).ok_or("picture dimensions overflow")?;
+        let chroma = cw.checked_mul(ch).ok_or("chroma dimensions overflow")?;
+        let (kr, kb) = match matrix {
+            1 => (0.2126, 0.0722),
+            4 => (0.30, 0.11),
+            5 | 6 => (0.299, 0.114),
+            7 => (0.212, 0.087),
+            9 | 10 => (0.2627, 0.0593),
+            0 | 8 => (0.0, 0.0),
+            _ => return Err(format!("unsupported H.273 matrix coefficient {matrix}")),
+        };
+        let max = ((1u32 << depth) - 1) as f64;
+        let scale = (1u32 << (depth - 8)) as f64;
+        let y_min = if full_range { 0.0 } else { 16.0 * scale };
+        let y_span = if full_range { max } else { 219.0 * scale };
+        let c_mid = (1u32 << (depth - 1)) as f64;
+        let c_span = if full_range { max } else { 224.0 * scale };
+        let high = self.is_high_bit_depth();
+        if high {
+            if self.y16.len() < count || (!mono && (self.u16_plane.len() < chroma || self.v16_plane.len() < chroma)) {
+                return Err("native bit-depth YUV planes are smaller than declared frame geometry".to_owned());
+            }
+        } else if self.y.len() < count || (!mono && (self.u.len() < chroma || self.v.len() < chroma)) {
+            return Err("8-bit YUV planes are smaller than declared frame geometry".to_owned());
+        }
+        let kg = 1.0 - kr - kb;
+        let mut r_out = vec![0u16; count];
+        let mut g_out = vec![0u16; count];
+        let mut b_out = vec![0u16; count];
+        for row in 0..height {
+            let cy = row >> sy;
+            for col in 0..width {
+                let yi = row * width + col;
+                let yy = if high { f64::from(self.y16[yi]) } else { f64::from(self.y[yi]) };
+                let (uu, vv) = if mono {
+                    (c_mid, c_mid)
+                } else {
+                    let ci = cy * cw + (col >> sx);
+                    if high {
+                        (f64::from(self.u16_plane[ci]), f64::from(self.v16_plane[ci]))
+                    } else {
+                        (f64::from(self.u[ci]), f64::from(self.v[ci]))
+                    }
+                };
+                let yn = (yy - y_min) / y_span;
+                let cb = (uu - c_mid) / c_span;
+                let cr = (vv - c_mid) / c_span;
+                let (r, g, b) = if mono {
+                    (yn, yn, yn)
+                } else {
+                    match matrix {
+                        0 => ((vv - y_min) / y_span, yn, (uu - y_min) / y_span),
+                        8 => (yn - cb + cr, yn + cb, yn - cb - cr),
+                        _ => {
+                            let r = yn + 2.0 * (1.0 - kr) * cr;
+                            let b = yn + 2.0 * (1.0 - kb) * cb;
+                            let g = yn - (2.0 * kb * (1.0 - kb) * cb + 2.0 * kr * (1.0 - kr) * cr) / kg;
+                            (r, g, b)
+                        }
+                    }
+                };
+                r_out[yi] = (r.clamp(0.0, 1.0) * 65535.0).round() as u16;
+                g_out[yi] = (g.clamp(0.0, 1.0) * 65535.0).round() as u16;
+                b_out[yi] = (b.clamp(0.0, 1.0) * 65535.0).round() as u16;
+            }
+        }
+        Ok((r_out, g_out, b_out))
+    }
+
+    /// Convert to packed RGB24 directly from native bit depth and chroma format.
+    pub fn to_rgb24(&self, matrix: u16, full_range: bool) -> Result<Vec<u8>, String> {
+        let (r16, g16, b16) = self.to_rgb16(matrix, full_range, None)?;
+        let mut rgb = Vec::with_capacity(r16.len() * 3);
+        for i in 0..r16.len() {
+            rgb.push(((u32::from(r16[i]) * 255 + 32768) / 65535) as u8);
+            rgb.push(((u32::from(g16[i]) * 255 + 32768) / 65535) as u8);
+            rgb.push(((u32::from(b16[i]) * 255 + 32768) / 65535) as u8);
+        }
+        Ok(rgb)
+    }
 }
 
 /// The two-reference form uses truncated rather than unsigned Exp-Golomb.
@@ -15736,14 +15949,14 @@ impl BaselineH264Decoder {
         let coded_w = sps.mb_w * 16;
         let coded_h = sps.frame_mb_h * 16;
         if sps.crop_x == 0 && sps.crop_y == 0 && sps.width == coded_w && sps.height == coded_h {
-            return DecodedYuvFrame {
-                width: sps.width,
-                height: sps.height,
-                y: y.to_vec(),
-                u: u.to_vec(),
-                v: v.to_vec(),
-                field_order: H264FieldOrder::Unknown,
-            };
+            return DecodedYuvFrame::from_8bit_420(
+                sps.width,
+                sps.height,
+                y.to_vec(),
+                u.to_vec(),
+                v.to_vec(),
+                H264FieldOrder::Unknown,
+            );
         }
         let w = sps.width;
         let h = sps.height;
@@ -15764,14 +15977,7 @@ impl BaselineH264Decoder {
             out_u[r * cw..(r + 1) * cw].copy_from_slice(&u[src..src + cw]);
             out_v[r * cw..(r + 1) * cw].copy_from_slice(&v[src..src + cw]);
         }
-        DecodedYuvFrame {
-            width: w,
-            height: h,
-            y: out_y,
-            u: out_u,
-            v: out_v,
-            field_order: H264FieldOrder::Unknown,
-        }
+        DecodedYuvFrame::from_8bit_420(w, h, out_y, out_u, out_v, H264FieldOrder::Unknown)
     }
 
     fn decode_nal_list_impl(

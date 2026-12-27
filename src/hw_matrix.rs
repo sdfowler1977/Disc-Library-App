@@ -371,6 +371,7 @@ fn probe_io_and_peripherals() -> Value {
 pub fn run_hw_verify(quick: bool) -> R<Value> {
     let started = Instant::now();
     let _ = crate::engine_cli::sync_memory_budget_settings();
+    let _ = crate::engine_cli::sync_hardware_decode_settings();
     let budget = crate::memory_budget::shared_status();
     let simd = detect_cpu_simd_features();
     let cores = std::thread::available_parallelism()
@@ -596,17 +597,31 @@ fn probe_platform_decoders(quick: bool) -> Value {
                 })
             })
             .collect();
+        let hw_dec_cfg = crate::media_pipeline::hardware_decode::hardware_decode_config();
         json!({
             "platform": "linux_vulkan_video",
             "families": families,
             "driver_advertised_decode_codecs": driver_advertised,
             "live_hw_decoder_probe": live_hw_open,
             "live_av1_hw_decoder_probe": live_av1_open,
+            "native_bit_depth_preserved": true,
+            "av1_profiles_supported": [
+                "Main (8/10-bit 4:2:0, 4:0:0)",
+                "High (8/10-bit 4:4:4)",
+                "Professional (8/10/12-bit 4:2:2, 12-bit 4:2:0/4:4:4/4:0:0)"
+            ],
+            "hardware_decode_config": {
+                "enabled": hw_dec_cfg.enabled,
+                "av1_enabled": hw_dec_cfg.av1_enabled,
+                "av1_verify_window_frames": hw_dec_cfg.av1_verify_window_frames,
+                "av1_verify_max_plane_mae": hw_dec_cfg.av1_verify_max_plane_mae,
+            },
         })
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = quick;
+        let hw_dec_cfg = crate::media_pipeline::hardware_decode::hardware_decode_config();
         json!({
             "platform": "no_hardware_video_decoder",
             "families": [],
@@ -615,6 +630,18 @@ fn probe_platform_decoders(quick: bool) -> Value {
                 "ok": false,
                 "fallback": "pure_rust_h264",
                 "reason": "this platform carries no hardware video decoder",
+            },
+            "native_bit_depth_preserved": true,
+            "av1_profiles_supported": [
+                "Main (8/10-bit 4:2:0, 4:0:0)",
+                "High (8/10-bit 4:4:4)",
+                "Professional (8/10/12-bit 4:2:2, 12-bit 4:2:0/4:4:4/4:0:0)"
+            ],
+            "hardware_decode_config": {
+                "enabled": hw_dec_cfg.enabled,
+                "av1_enabled": hw_dec_cfg.av1_enabled,
+                "av1_verify_window_frames": hw_dec_cfg.av1_verify_window_frames,
+                "av1_verify_max_plane_mae": hw_dec_cfg.av1_verify_max_plane_mae,
             },
         })
     }
@@ -682,5 +709,113 @@ mod tests {
         assert!(report["vsr"]["smoke_benchmark"]["measured_fps"].as_f64().unwrap_or(0.0) > 0.0);
         assert!(report["encoders"]["pure_rust_h264_smoke"]["encoded_bytes"].as_u64().unwrap_or(0) > 0);
         assert!(report["encoders"]["pure_rust_aac_smoke"]["encoded_bytes"].as_u64().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn hardware_decode_settings_wire_cli_rpc_and_hw_verify_end_to_end() {
+        let _lock = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let _data = crate::overrides::TestDataDir::new("hw-decode-settings-e2e");
+
+        // CLI overrides strip cleanly, reject invalid inputs, and sync live config.
+        let args: Vec<String> = [
+            "disc-library",
+            "--no-hw-decode-av1",
+            "--av1-verify-frames",
+            "0",
+            "--av1-verify-max-mae",
+            "0.75",
+            "--hw-verify",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let stripped = crate::engine_cli::configure_and_strip_hardware_decode_cli(&args)
+            .expect("valid hardware decode CLI flags");
+        assert_eq!(stripped, vec!["disc-library", "--hw-verify"]);
+        let cfg = crate::media_pipeline::hardware_decode::hardware_decode_config();
+        assert!(cfg.enabled);
+        assert!(!cfg.av1_enabled);
+        assert_eq!(cfg.av1_verify_window_frames, 0);
+        assert!((cfg.av1_verify_max_plane_mae - 0.75).abs() < 1e-9);
+
+        // Invalid CLI values fail locally without corrupting the active config.
+        let bad_args: Vec<String> = [
+            "disc-library",
+            "--av1-verify-max-mae",
+            "-1.0",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        assert!(crate::engine_cli::configure_and_strip_hardware_decode_cli(&bad_args).is_err());
+        assert_eq!(
+            crate::media_pipeline::hardware_decode::hardware_decode_config().av1_verify_window_frames,
+            0
+        );
+
+        // hw_verify reflects live hardware_decode_config, native bit-depth, and AV1 profiles.
+        let report = run_hw_verify(true).expect("run_hw_verify(true)");
+        let hw = &report["decoders"]["hardware"];
+        assert_eq!(hw["native_bit_depth_preserved"], json!(true));
+        let profiles = hw["av1_profiles_supported"]
+            .as_array()
+            .expect("av1_profiles_supported array");
+        assert!(profiles.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with("Main "))));
+        assert!(profiles.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with("High "))));
+        assert!(profiles.iter().any(|v| v.as_str().is_some_and(|s| s.starts_with("Professional "))));
+        assert_eq!(hw["hardware_decode_config"]["av1_enabled"], json!(false));
+        assert_eq!(hw["hardware_decode_config"]["av1_verify_window_frames"], json!(0));
+
+        // RPC settings.describe / settings.get / settings.set manage all 4 keys and clear CLI override.
+        let described = crate::engine_cli::settings_rpc("settings.describe", &json!({}))
+            .expect("settings.describe");
+        let described_text = described.to_string();
+        for key in [
+            "hardware_decode.enabled",
+            "hardware_decode.av1_enabled",
+            "hardware_decode.av1_verify_window_frames",
+            "hardware_decode.av1_verify_max_plane_mae",
+        ] {
+            assert!(
+                described_text.contains(key),
+                "settings.describe must advertise {key}"
+            );
+        }
+
+        let _ = crate::engine_cli::settings_rpc(
+            "settings.set",
+            &json!({"key": "hardware_decode.av1_enabled", "value": true}),
+        )
+        .expect("settings.set hardware_decode.av1_enabled");
+        let _ = crate::engine_cli::settings_rpc(
+            "settings.set",
+            &json!({"key": "hardware_decode.av1_verify_window_frames", "value": 6}),
+        )
+        .expect("settings.set hardware_decode.av1_verify_window_frames");
+        let _ = crate::engine_cli::settings_rpc(
+            "settings.set",
+            &json!({"key": "hardware_decode.av1_verify_max_plane_mae", "value": 0.5}),
+        )
+        .expect("settings.set hardware_decode.av1_verify_max_plane_mae");
+
+        let got = crate::engine_cli::settings_rpc(
+            "settings.get",
+            &json!({"key": "hardware_decode.av1_verify_window_frames"}),
+        )
+        .expect("settings.get");
+        assert_eq!(got["value"], json!(6));
+
+        let synced = crate::media_pipeline::hardware_decode::hardware_decode_config();
+        assert!(synced.enabled);
+        assert!(synced.av1_enabled);
+        assert_eq!(synced.av1_verify_window_frames, 6);
+        assert!((synced.av1_verify_max_plane_mae - 0.5).abs() < 1e-9);
+
+        // Restore defaults for other tests.
+        crate::overrides::clear_cli_overrides();
+        crate::media_pipeline::hardware_decode::set_hardware_decode_config(
+            crate::media_pipeline::hardware_decode::HardwareDecodeConfig::default(),
+        );
     }
 }

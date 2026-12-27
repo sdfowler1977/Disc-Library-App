@@ -14,24 +14,69 @@
 use super::av1::SoftwareAv1Decoder;
 use super::h264::{BaselineH264Decoder, DecodedYuvFrame};
 #[cfg(target_os = "linux")]
-use super::h264::H264FieldOrder;
+use super::h264::{H264FieldOrder, YuvChromaFormat};
 #[cfg(any(target_os = "linux", test))]
 use disc_os_ffi::vulkan_video::av1::av1_sample_is_keyframe_anchor;
 use disc_os_ffi::vulkan_video::av1::{
     parse_av1_sequence_header_for_decode, parse_av1c_sequence_header, Av1DecodeSequence,
 };
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// Number of displayed AV1 frames verified against `SoftwareAv1Decoder` at the
-/// start of a stream (and after any in-band `OBU_SEQUENCE_HEADER` change) so
-/// driver/bitstream mismatches trigger immediate truthful CPU fallback instead
-/// of publishing corrupted frames.
-#[cfg(any(target_os = "linux", test))]
-const AV1_HW_VERIFY_WINDOW_FRAMES: u64 = 4;
+/// Runtime-configurable operational parameters for hardware video decode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HardwareDecodeConfig {
+    /// Master enable for hardware-accelerated video decoding (H.264 / AV1).
+    pub enabled: bool,
+    /// Enable Vulkan Video AV1 hardware decode (when `enabled` is true).
+    pub av1_enabled: bool,
+    /// Number of displayed AV1 frames verified against `SoftwareAv1Decoder` at
+    /// stream start and after sequence header changes (`0` disables startup verification).
+    pub av1_verify_window_frames: u64,
+    /// Maximum permitted per-plane Mean Absolute Error (in 8-bit equivalent units;
+    /// scaled cleanly for 10/12-bit native verification) between hardware and CPU reference.
+    pub av1_verify_max_plane_mae: f64,
+}
 
-/// Maximum permitted per-plane Mean Absolute Error between Vulkan Video AV1
-/// hardware output and the pure-Rust CPU reference during verification.
-#[cfg(any(target_os = "linux", test))]
-const AV1_HW_VERIFY_MAX_PLANE_MAE: f64 = 0.25;
+impl Default for HardwareDecodeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            av1_enabled: true,
+            av1_verify_window_frames: 4,
+            av1_verify_max_plane_mae: 0.25,
+        }
+    }
+}
+
+static HW_DECODE_ENABLED: AtomicBool = AtomicBool::new(true);
+static HW_DECODE_AV1_ENABLED: AtomicBool = AtomicBool::new(true);
+static HW_DECODE_AV1_VERIFY_WINDOW: AtomicU64 = AtomicU64::new(4);
+static HW_DECODE_AV1_VERIFY_MAX_MAE_BITS: AtomicU64 = AtomicU64::new(0x3FD0_0000_0000_0000); // 0.25f64
+
+/// Read the active runtime hardware decode configuration.
+pub fn hardware_decode_config() -> HardwareDecodeConfig {
+    HardwareDecodeConfig {
+        enabled: HW_DECODE_ENABLED.load(Ordering::Relaxed),
+        av1_enabled: HW_DECODE_AV1_ENABLED.load(Ordering::Relaxed),
+        av1_verify_window_frames: HW_DECODE_AV1_VERIFY_WINDOW.load(Ordering::Relaxed),
+        av1_verify_max_plane_mae: f64::from_bits(
+            HW_DECODE_AV1_VERIFY_MAX_MAE_BITS.load(Ordering::Relaxed),
+        ),
+    }
+}
+
+/// Apply updated runtime hardware decode parameters from settings/CLI/RPC/GUI.
+pub fn set_hardware_decode_config(cfg: HardwareDecodeConfig) {
+    HW_DECODE_ENABLED.store(cfg.enabled, Ordering::Relaxed);
+    HW_DECODE_AV1_ENABLED.store(cfg.av1_enabled, Ordering::Relaxed);
+    HW_DECODE_AV1_VERIFY_WINDOW.store(cfg.av1_verify_window_frames, Ordering::Relaxed);
+    let mae = if cfg.av1_verify_max_plane_mae.is_finite() && cfg.av1_verify_max_plane_mae >= 0.0 {
+        cfg.av1_verify_max_plane_mae
+    } else {
+        0.25
+    };
+    HW_DECODE_AV1_VERIFY_MAX_MAE_BITS.store(mae.to_bits(), Ordering::Relaxed);
+}
 
 /// Fallibly append a compressed access unit / temporal unit to a GOP replay
 /// buffer while respecting the active `MemoryPolicy` budget (uncapped in YOLO
@@ -62,7 +107,7 @@ fn try_push_gop_unit(
     true
 }
 
-/// Mean Absolute Error between two equal-length pixel planes (`255.0` on size mismatch).
+/// Mean Absolute Error between two equal-length 8-bit pixel planes (`255.0` on size mismatch).
 #[cfg(any(target_os = "linux", test))]
 fn plane_mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
     if a.len() != b.len() {
@@ -79,21 +124,45 @@ fn plane_mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
     sum as f64 / a.len() as f64
 }
 
-/// Validate basic decoded YUV 4:2:0 geometry and plane lengths.
+/// Mean Absolute Error between two equal-length high-bit-depth (`u16`) pixel
+/// planes normalized to 8-bit equivalent units so thresholds remain consistent
+/// across 8-bit, 10-bit, and 12-bit streams while verifying every native LSB.
+#[cfg(any(target_os = "linux", test))]
+fn plane_mean_abs_diff_u16_scaled(a: &[u16], b: &[u16], bit_depth: u8) -> f64 {
+    if a.len() != b.len() {
+        return 255.0;
+    }
+    if a.is_empty() {
+        return 0.0;
+    }
+    let scale = f64::from(1u32 << bit_depth.saturating_sub(8));
+    let sum: u64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| u64::from(x.abs_diff(y)))
+        .sum();
+    (sum as f64 / a.len() as f64) / scale
+}
+
+/// Validate decoded frame geometry, chroma layout, and native bit-depth plane lengths.
 #[cfg(any(target_os = "linux", test))]
 fn validate_decoded_frame_geometry(frame: &DecodedYuvFrame) -> Result<(), String> {
-    if frame.width == 0 || frame.height == 0 || frame.width % 2 != 0 || frame.height % 2 != 0 {
+    if frame.width == 0 || frame.height == 0 {
         return Err(format!(
             "invalid decoded frame dimensions {}x{}",
             frame.width, frame.height
         ));
     }
+    if !matches!(frame.bit_depth, 8 | 10 | 12 | 16) {
+        return Err(format!("invalid decoded frame bit depth {}", frame.bit_depth));
+    }
     let expected_y = frame
         .width
         .checked_mul(frame.height)
         .ok_or_else(|| "decoded luma size overflow".to_string())?;
-    let expected_uv = (frame.width / 2)
-        .checked_mul(frame.height / 2)
+    let (cw, ch) = frame.chroma_dimensions();
+    let expected_uv = cw
+        .checked_mul(ch)
         .ok_or_else(|| "decoded chroma size overflow".to_string())?;
     if frame.y.len() != expected_y || frame.u.len() != expected_uv || frame.v.len() != expected_uv {
         return Err(format!(
@@ -102,6 +171,37 @@ fn validate_decoded_frame_geometry(frame: &DecodedYuvFrame) -> Result<(), String
             frame.u.len(),
             frame.v.len()
         ));
+    }
+    if frame.bit_depth > 8 {
+        if frame.y16.len() != expected_y
+            || frame.u16_plane.len() != expected_uv
+            || frame.v16_plane.len() != expected_uv
+        {
+            return Err(format!(
+                "decoded {}-bit native plane length mismatch (got Y16={}, U16={}, V16={}, expected Y={expected_y}, UV={expected_uv})",
+                frame.bit_depth,
+                frame.y16.len(),
+                frame.u16_plane.len(),
+                frame.v16_plane.len()
+            ));
+        }
+        let max_sample = if frame.bit_depth >= 16 {
+            u16::MAX
+        } else {
+            (1u16 << frame.bit_depth) - 1
+        };
+        if frame
+            .y16
+            .iter()
+            .chain(&frame.u16_plane)
+            .chain(&frame.v16_plane)
+            .any(|&s| s > max_sample)
+        {
+            return Err(format!(
+                "decoded {}-bit native sample exceeds maximum value {max_sample}",
+                frame.bit_depth
+            ));
+        }
     }
     Ok(())
 }
@@ -230,38 +330,47 @@ impl VideoDecoder {
                 }
                 None => disc_os_ffi::vulkan_video::h264::H264ParameterSets::default(),
             };
-            let coded = parameter_sets.coded_size();
-            let shown = (software.width() as u32, software.height() as u32);
-            match coded {
-                Some(size) if size == shown => {
-                    match disc_os_ffi::vulkan_video::VulkanVideoDecoder::open(
-                        disc_os_ffi::media_linux::VideoCodec::H264,
-                        size.0,
-                        size.1,
-                        &parameter_sets,
-                    ) {
-                        Ok(hw) => {
-                            let name = hw.device_name().to_owned();
-                            (Some(hw), parameter_sets, Some(name), None)
+            if !hardware_decode_config().enabled {
+                (
+                    None,
+                    parameter_sets,
+                    None,
+                    Some("Hardware video decode disabled by runtime configuration".to_owned()),
+                )
+            } else {
+                let coded = parameter_sets.coded_size();
+                let shown = (software.width() as u32, software.height() as u32);
+                match coded {
+                    Some(size) if size == shown => {
+                        match disc_os_ffi::vulkan_video::VulkanVideoDecoder::open(
+                            disc_os_ffi::media_linux::VideoCodec::H264,
+                            size.0,
+                            size.1,
+                            &parameter_sets,
+                        ) {
+                            Ok(hw) => {
+                                let name = hw.device_name().to_owned();
+                                (Some(hw), parameter_sets, Some(name), None)
+                            }
+                            Err(reason) => (None, parameter_sets, None, Some(reason)),
                         }
-                        Err(reason) => (None, parameter_sets, None, Some(reason)),
                     }
+                    Some(size) => (
+                        None,
+                        parameter_sets,
+                        None,
+                        Some(format!(
+                            "Stream has frame cropping ({}x{} coded vs {}x{} display); using software decoder",
+                            size.0, size.1, shown.0, shown.1
+                        )),
+                    ),
+                    None => (
+                        None,
+                        parameter_sets,
+                        None,
+                        Some("Stream avcC record carries no parseable H.264 SPS".to_owned()),
+                    ),
                 }
-                Some(size) => (
-                    None,
-                    parameter_sets,
-                    None,
-                    Some(format!(
-                        "Stream has frame cropping ({}x{} coded vs {}x{} display); using software decoder",
-                        size.0, size.1, shown.0, shown.1
-                    )),
-                ),
-                None => (
-                    None,
-                    parameter_sets,
-                    None,
-                    Some("Stream avcC record carries no parseable H.264 SPS".to_owned()),
-                ),
             }
         };
         #[cfg(not(target_os = "linux"))]
@@ -399,9 +508,18 @@ impl VideoDecoder {
                     return Ok(DecodedYuvFrame {
                         width: picture.width as usize,
                         height: picture.height as usize,
+                        bit_depth: picture.bit_depth,
+                        chroma_format: YuvChromaFormat::from_subsampling(
+                            picture.mono_chrome,
+                            picture.subsampling_x,
+                            picture.subsampling_y,
+                        ),
                         y: picture.y,
                         u: picture.u,
                         v: picture.v,
+                        y16: picture.y16,
+                        u16_plane: picture.u16_plane,
+                        v16_plane: picture.v16_plane,
                         field_order: H264FieldOrder::Progressive,
                     });
                 }
@@ -481,14 +599,24 @@ impl Av1VideoDecoder {
     pub fn from_sequence(sequence: Av1DecodeSequence) -> Result<Self, String> {
         let software = SoftwareAv1Decoder::from_sequence(sequence.clone())?;
         #[cfg(target_os = "linux")]
-        let (hardware, device_name, fallback_reason) =
-            match disc_os_ffi::vulkan_video::VulkanVideoDecoder::open_av1(&sequence) {
-                Ok(hw) => {
-                    let name = hw.device_name().to_owned();
-                    (Some(hw), Some(name), None)
+        let (hardware, device_name, fallback_reason) = {
+            let cfg = hardware_decode_config();
+            if !cfg.enabled || !cfg.av1_enabled {
+                (
+                    None,
+                    None,
+                    Some("Hardware AV1 video decode disabled by runtime configuration".to_owned()),
+                )
+            } else {
+                match disc_os_ffi::vulkan_video::VulkanVideoDecoder::open_av1(&sequence) {
+                    Ok(hw) => {
+                        let name = hw.device_name().to_owned();
+                        (Some(hw), Some(name), None)
+                    }
+                    Err(reason) => (None, None, Some(reason)),
                 }
-                Err(reason) => (None, None, Some(reason)),
-            };
+            }
+        };
         #[cfg(not(target_os = "linux"))]
         let (device_name, fallback_reason) = (
             None,
@@ -652,7 +780,8 @@ impl Av1VideoDecoder {
             }
         }
 
-        if self.hw_verified_frames < AV1_HW_VERIFY_WINDOW_FRAMES {
+        let cfg = hardware_decode_config();
+        if self.hw_verified_frames < cfg.av1_verify_window_frames {
             if !self.sw_in_sync {
                 if av1_sample_is_keyframe_anchor(temporal_unit, &self.sequence) {
                     if let Ok(fresh) = SoftwareAv1Decoder::from_sequence(self.sequence.clone()) {
@@ -689,25 +818,56 @@ impl Av1VideoDecoder {
                                 sw_frames.len()
                             ));
                         } else {
+                            let max_mae = cfg.av1_verify_max_plane_mae;
                             for (idx, (hw, sw)) in
                                 hw_frames.iter().zip(sw_frames.iter()).enumerate()
                             {
-                                if hw.width != sw.width || hw.height != sw.height {
+                                if hw.width != sw.width
+                                    || hw.height != sw.height
+                                    || hw.bit_depth != sw.bit_depth
+                                    || hw.chroma_format != sw.chroma_format
+                                {
                                     divergence = Some(format!(
-                                        "frame {idx} dimension mismatch (hw={}x{} vs cpu={}x{})",
-                                        hw.width, hw.height, sw.width, sw.height
+                                        "frame {idx} format mismatch (hw={}x{} {}-bit {:?} vs cpu={}x{} {}-bit {:?})",
+                                        hw.width,
+                                        hw.height,
+                                        hw.bit_depth,
+                                        hw.chroma_format,
+                                        sw.width,
+                                        sw.height,
+                                        sw.bit_depth,
+                                        sw.chroma_format
                                     ));
                                     break;
                                 }
-                                let mae_y = plane_mean_abs_diff(&hw.y, &sw.y);
-                                let mae_u = plane_mean_abs_diff(&hw.u, &sw.u);
-                                let mae_v = plane_mean_abs_diff(&hw.v, &sw.v);
-                                if mae_y > AV1_HW_VERIFY_MAX_PLANE_MAE
-                                    || mae_u > AV1_HW_VERIFY_MAX_PLANE_MAE
-                                    || mae_v > AV1_HW_VERIFY_MAX_PLANE_MAE
-                                {
+                                let (mae_y, mae_u, mae_v) = if hw.is_high_bit_depth() {
+                                    (
+                                        plane_mean_abs_diff_u16_scaled(
+                                            &hw.y16,
+                                            &sw.y16,
+                                            hw.bit_depth,
+                                        ),
+                                        plane_mean_abs_diff_u16_scaled(
+                                            &hw.u16_plane,
+                                            &sw.u16_plane,
+                                            hw.bit_depth,
+                                        ),
+                                        plane_mean_abs_diff_u16_scaled(
+                                            &hw.v16_plane,
+                                            &sw.v16_plane,
+                                            hw.bit_depth,
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        plane_mean_abs_diff(&hw.y, &sw.y),
+                                        plane_mean_abs_diff(&hw.u, &sw.u),
+                                        plane_mean_abs_diff(&hw.v, &sw.v),
+                                    )
+                                };
+                                if mae_y > max_mae || mae_u > max_mae || mae_v > max_mae {
                                     divergence = Some(format!(
-                                        "frame {idx} pixel divergence (MAE Y={mae_y:.3}, U={mae_u:.3}, V={mae_v:.3}, limit={AV1_HW_VERIFY_MAX_PLANE_MAE:.2})"
+                                        "frame {idx} pixel divergence (MAE Y={mae_y:.3}, U={mae_u:.3}, V={mae_v:.3}, limit={max_mae:.2})"
                                     ));
                                     break;
                                 }
@@ -764,9 +924,18 @@ impl Av1VideoDecoder {
                         .map(|p| DecodedYuvFrame {
                             width: p.width as usize,
                             height: p.height as usize,
+                            bit_depth: p.bit_depth,
+                            chroma_format: YuvChromaFormat::from_subsampling(
+                                p.mono_chrome,
+                                p.subsampling_x,
+                                p.subsampling_y,
+                            ),
                             y: p.y,
                             u: p.u,
                             v: p.v,
+                            y16: p.y16,
+                            u16_plane: p.u16_plane,
+                            v16_plane: p.v16_plane,
                             field_order: H264FieldOrder::Progressive,
                         })
                         .collect();
@@ -1049,6 +1218,7 @@ pub fn live_av1_decode_probe_with_size(
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = (width, height);
         Err("this platform carries no hardware video decoder".to_owned())
     }
 }
@@ -1551,6 +1721,78 @@ mod tests {
                 mae <= 1.0,
                 "Av1VideoDecoder frame {fi} Y 8x8-block MAE {mae:.4} diverged from libdav1d"
             );
+        }
+    }
+
+    #[test]
+    fn av1_video_decoder_verifies_native_10bit_planes_and_accepts_high_and_pro_profiles() {
+        use disc_os_ffi::vulkan_video::av1::{
+            STD_VIDEO_AV1_PROFILE_HIGH, STD_VIDEO_AV1_PROFILE_MAIN,
+            STD_VIDEO_AV1_PROFILE_PROFESSIONAL,
+        };
+        let (w, h) = (64usize, 64usize);
+
+        // 10-bit Main 4:2:0: hardware verification must check native y16, not just 8-bit preview!
+        let mut enc10 = RealAv1Encoder::new_with_profile(
+            w,
+            h,
+            30,
+            1,
+            0,
+            STD_VIDEO_AV1_PROFILE_MAIN,
+            10,
+            false,
+            true,
+            true,
+        )
+        .unwrap();
+        let y10: Vec<u16> = (0..w * h).map(|i| 500 + (i % 16) as u16).collect();
+        let u10 = vec![512u16; (w / 2) * (h / 2)];
+        let v10 = vec![516u16; (w / 2) * (h / 2)];
+        let tu10 = enc10
+            .encode_yuv_u16(&y10, &u10, &v10, true, true, 0xFF)
+            .unwrap();
+        let mut ref_sw = SoftwareAv1Decoder::from_av1c(&enc10.av1c_record()).unwrap();
+        let ref_f = ref_sw.decode_temporal_unit(&tu10).unwrap();
+
+        let mut dec = Av1VideoDecoder::from_av1c(&enc10.av1c_record()).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            dec.hardware = None;
+        }
+        // Corrupt ONLY the native 10-bit y16 plane while keeping 8-bit preview y identical!
+        let mut bad_native = ref_f[0].clone();
+        for s in &mut bad_native.y16 {
+            *s = s.saturating_add(4); // 1.0 in 8-bit-scaled units > 0.25 limit
+        }
+        let fallback = dec
+            .accept_or_fallback_hw_frames(&tu10, vec![bad_native])
+            .expect("10-bit native divergence must trigger CPU fallback");
+        assert_eq!(fallback[0].y16, ref_f[0].y16);
+        assert_eq!(dec.last_engine(), Some(DecodeEngine::SoftwareAv1));
+
+        // High 10-bit 4:4:4 and Professional 12-bit 4:2:2 decode cleanly through Av1VideoDecoder.
+        for (profile, bd, sx, sy) in [
+            (STD_VIDEO_AV1_PROFILE_HIGH, 10u8, false, false),
+            (STD_VIDEO_AV1_PROFILE_PROFESSIONAL, 12u8, true, false),
+        ] {
+            let mut enc = RealAv1Encoder::new_with_profile(
+                w, h, 30, 4, 0, profile, bd, false, sx, sy,
+            )
+            .unwrap();
+            let cw = if sx { w / 2 } else { w };
+            let ch = if sy { h / 2 } else { h };
+            let mid = 1u16 << (u32::from(bd) - 1);
+            let y = vec![mid + 17; w * h];
+            let u = vec![mid - 9; cw * ch];
+            let v = vec![mid + 13; cw * ch];
+            let tu = enc.encode_yuv_u16(&y, &u, &v, true, true, 0xFF).unwrap();
+            let mut vdec = Av1VideoDecoder::from_av1c(&enc.av1c_record()).unwrap();
+            let out = vdec.decode_temporal_unit(&tu).unwrap();
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].bit_depth, bd);
+            assert_eq!(out[0].chroma_dimensions(), (cw, ch));
+            assert!(out[0].is_high_bit_depth());
         }
     }
 }

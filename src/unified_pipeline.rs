@@ -381,6 +381,7 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
 
     report(follower, Stage::Budget, 0, 0, "Fitting the run into the budget");
     crate::engine_cli::sync_memory_budget_settings()?;
+    crate::engine_cli::sync_hardware_decode_settings()?;
     let policy = memory_budget::policy_for(request.resources);
     let ceiling = policy.system_ceiling();
     let mut ledger = ResidencyLedger::new(policy);

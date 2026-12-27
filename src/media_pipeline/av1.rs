@@ -15,18 +15,20 @@
 use super::av1_cdf::*;
 use super::av1_dsp::*;
 use super::compute::{parallel_map, ComputeTopology};
-use super::h264::{DecodedYuvFrame, H264FieldOrder};
+use super::h264::{DecodedYuvFrame, H264FieldOrder, YuvChromaFormat};
 use disc_os_ffi::h264_annexb::{finish_av1_obu_bits, write_obu_leb128, RbspWriter};
 use disc_os_ffi::vulkan_video::av1::{
-    av1_sequence_header, estimate_av1_frame_working_bytes, parse_av1_sequence_header_for_decode,
-    parse_av1c_sequence_header, Av1CodedFrame, Av1DecodeParser, Av1DecodeSequence, Av1ParsedFrame,
-    StdVideoAV1SequenceHeaderFlags, StdVideoDecodeAV1PictureInfoFlags, OBU_FRAME, OBU_FRAME_HEADER,
+    av1_sequence_header_with_profile, estimate_av1_frame_working_bytes_with_subsampling,
+    parse_av1_sequence_header_for_decode, parse_av1c_sequence_header, Av1CodedFrame,
+    Av1DecodeParser, Av1DecodeSequence, Av1ParsedFrame, StdVideoAV1SequenceHeaderFlags,
+    StdVideoDecodeAV1PictureInfoFlags, OBU_FRAME, OBU_FRAME_HEADER,
     STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_NONE, STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_SGRPROJ,
     STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_WIENER, STD_VIDEO_AV1_FRAME_TYPE_INTER,
     STD_VIDEO_AV1_FRAME_TYPE_INTRA_ONLY, STD_VIDEO_AV1_FRAME_TYPE_KEY,
     STD_VIDEO_AV1_INTERPOLATION_FILTER_BILINEAR, STD_VIDEO_AV1_INTERPOLATION_FILTER_EIGHTTAP,
     STD_VIDEO_AV1_INTERPOLATION_FILTER_SWITCHABLE, STD_VIDEO_AV1_NUM_REF_FRAMES,
-    STD_VIDEO_AV1_PRIMARY_REF_NONE, STD_VIDEO_AV1_PROFILE_MAIN, STD_VIDEO_AV1_TX_MODE_LARGEST,
+    STD_VIDEO_AV1_PRIMARY_REF_NONE, STD_VIDEO_AV1_PROFILE_MAIN,
+    STD_VIDEO_AV1_PROFILE_PROFESSIONAL, STD_VIDEO_AV1_TX_MODE_LARGEST,
     STD_VIDEO_AV1_TX_MODE_ONLY_4X4, STD_VIDEO_AV1_TX_MODE_SELECT,
 };
 use std::sync::Arc;
@@ -1317,11 +1319,14 @@ struct InternalAv1Frame {
     mi_cols: usize,
     mi_rows: usize,
     bit_depth: u8,
+    subsampling_x: bool,
+    subsampling_y: bool,
+    mono_chrome: bool,
     frame_type: u32,
     saved_order_hints: [u8; STD_VIDEO_AV1_NUM_REF_FRAMES],
     saved_ref_frames: Vec<i8>,
     saved_mvs: Vec<[i32; 2]>,
-    planes: [Vec<u16>; 3], // coded size: (mi_cols*4) x (mi_rows*4) for Y, half for UV
+    planes: [Vec<u16>; 3], // coded size: (mi_cols*4) x (mi_rows*4) for Y, subsampled for UV
     segment_ids: Vec<u8>,
 }
 
@@ -1329,11 +1334,25 @@ impl InternalAv1Frame {
     fn to_decoded_yuv(&self) -> Result<DecodedYuvFrame, String> {
         let w = self.width;
         let h = self.height;
-        let cw = (w + 1) >> 1;
-        let ch = (h + 1) >> 1;
+        let chroma_format = YuvChromaFormat::from_subsampling(
+            self.mono_chrome,
+            self.subsampling_x,
+            self.subsampling_y,
+        );
+        let (cw, ch) = chroma_format.chroma_dimensions(w, h);
         let coded_w = self.mi_cols * 4;
-        let coded_cw = self.mi_cols * 2;
+        let sx = usize::from(self.subsampling_x);
+        let coded_cw = if self.mono_chrome {
+            0
+        } else {
+            (self.mi_cols * 4) >> sx
+        };
         let shift = u32::from(self.bit_depth.saturating_sub(8));
+        let max_sample = if self.bit_depth >= 16 {
+            u16::MAX
+        } else {
+            (1u16 << self.bit_depth) - 1
+        };
         let conv = |v: u16| -> u8 {
             if shift == 0 {
                 v.min(255) as u8
@@ -1344,25 +1363,59 @@ impl InternalAv1Frame {
         let luma_len = checked_mul_usize(w, h, "AV1 output luma")?;
         let chroma_len = checked_mul_usize(cw, ch, "AV1 output chroma")?;
         let mut y = try_vec_filled(0u8, luma_len, "AV1 output Y plane")?;
+        let mut y16 = if self.bit_depth > 8 {
+            try_vec_filled(0u16, luma_len, "AV1 output native Y16 plane")?
+        } else {
+            Vec::new()
+        };
         for r in 0..h {
             for c in 0..w {
-                y[r * w + c] = conv(self.planes[0][r * coded_w + c]);
+                let sample = self.planes[0][r * coded_w + c].min(max_sample);
+                y[r * w + c] = conv(sample);
+                if self.bit_depth > 8 {
+                    y16[r * w + c] = sample;
+                }
             }
         }
-        let mut u = try_vec_filled(128u8, chroma_len, "AV1 output U plane")?;
-        let mut v = try_vec_filled(128u8, chroma_len, "AV1 output V plane")?;
-        for r in 0..ch {
-            for c in 0..cw {
-                u[r * cw + c] = conv(self.planes[1][r * coded_cw + c]);
-                v[r * cw + c] = conv(self.planes[2][r * coded_cw + c]);
+        let (u, v, u16_plane, v16_plane) = if self.mono_chrome {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let mut u = try_vec_filled(128u8, chroma_len, "AV1 output U plane")?;
+            let mut v = try_vec_filled(128u8, chroma_len, "AV1 output V plane")?;
+            let (mut u16p, mut v16p) = if self.bit_depth > 8 {
+                let mid = 1u16 << (u32::from(self.bit_depth) - 1);
+                (
+                    try_vec_filled(mid, chroma_len, "AV1 output native U16 plane")?,
+                    try_vec_filled(mid, chroma_len, "AV1 output native V16 plane")?,
+                )
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            for r in 0..ch {
+                for c in 0..cw {
+                    let su = self.planes[1][r * coded_cw + c].min(max_sample);
+                    let sv = self.planes[2][r * coded_cw + c].min(max_sample);
+                    u[r * cw + c] = conv(su);
+                    v[r * cw + c] = conv(sv);
+                    if self.bit_depth > 8 {
+                        u16p[r * cw + c] = su;
+                        v16p[r * cw + c] = sv;
+                    }
+                }
             }
-        }
+            (u, v, u16p, v16p)
+        };
         Ok(DecodedYuvFrame {
             width: w,
             height: h,
+            bit_depth: self.bit_depth,
+            chroma_format,
             y,
             u,
             v,
+            y16,
+            u16_plane,
+            v16_plane,
             field_order: H264FieldOrder::Progressive,
         })
     }
@@ -1399,6 +1452,9 @@ struct DecodedTileRect {
 struct TileContext<'a> {
     frame: &'a Av1CodedFrame,
     bit_depth: u8,
+    subsampling_x: bool,
+    subsampling_y: bool,
+    mono_chrome: bool,
     use_128x128: bool,
     enable_cdef: bool,
     enable_filter_intra: bool,
@@ -1452,10 +1508,11 @@ struct TileContext<'a> {
     left_level: [Vec<u8>; 3],
     above_dc: [Vec<u8>; 3],
     left_dc: [Vec<u8>; 3],
-    // Per-SB BlockDecoded flags (indexed (y+1)*(sb_mi+2) + (x+1))
+    // Per-SB BlockDecoded flags (indexed (y+1)*stride_x + (x+1))
     block_decoded: [Vec<bool>; 3],
     sb_stride_y: usize,
-    sb_stride_uv: usize,
+    sb_stride_uv_x: usize,
+    sb_stride_uv_y: usize,
     // CDEF unit grid (tile-local 64x64 units)
     cdef_idx: Vec<i8>,
     cdef_cols: usize,
@@ -1512,20 +1569,31 @@ impl<'a> TileContext<'a> {
         }
     }
 
+    #[inline]
+    fn plane_sub(&self, plane: usize) -> (usize, usize) {
+        if plane == 0 {
+            (0, 0)
+        } else {
+            (usize::from(self.subsampling_x), usize::from(self.subsampling_y))
+        }
+    }
+
     fn clear_block_decoded_flags(&mut self, sr: usize, sc: usize, sb_mi: usize) {
         let sb_w4_y = self.mi_w.saturating_sub(sc);
         let sb_h4_y = self.mi_h.saturating_sub(sr);
-        for plane in 0..3 {
-            let sub = usize::from(plane > 0);
-            let sz = sb_mi >> sub;
-            let stride = sz + 2;
-            let sb_w4 = sb_w4_y >> sub;
-            let sb_h4 = sb_h4_y >> sub;
+        let num_planes = if self.mono_chrome { 1 } else { 3 };
+        for plane in 0..num_planes {
+            let (sx, sy) = self.plane_sub(plane);
+            let sz_x = sb_mi >> sx;
+            let sz_y = sb_mi >> sy;
+            let stride_x = sz_x + 2;
+            let sb_w4 = sb_w4_y >> sx;
+            let sb_h4 = sb_h4_y >> sy;
             let buf = &mut self.block_decoded[plane];
             buf.fill(false);
-            for y in 0..=sz + 1 {
+            for y in 0..=sz_y + 1 {
                 let ly = y as isize - 1;
-                for x in 0..=sz + 1 {
+                for x in 0..=sz_x + 1 {
                     let lx = x as isize - 1;
                     let v = if ly < 0 && (lx as usize) < sb_w4 {
                         true
@@ -1534,39 +1602,39 @@ impl<'a> TileContext<'a> {
                     } else {
                         false
                     };
-                    buf[y * stride + x] = v;
+                    buf[y * stride_x + x] = v;
                 }
             }
-            buf[(sz + 1) * stride] = false; // [sz][-1] = 0
+            buf[(sz_y + 1) * stride_x] = false; // [sz_y][-1] = 0
         }
     }
 
     #[inline]
     fn get_block_decoded(&self, plane: usize, y: isize, x: isize) -> bool {
-        let stride = if plane == 0 {
-            self.sb_stride_y
+        let (stride_x, stride_y) = if plane == 0 {
+            (self.sb_stride_y, self.sb_stride_y)
         } else {
-            self.sb_stride_uv
+            (self.sb_stride_uv_x, self.sb_stride_uv_y)
         };
         let yi = y + 1;
         let xi = x + 1;
-        if yi < 0 || xi < 0 || (yi as usize) >= stride || (xi as usize) >= stride {
+        if yi < 0 || xi < 0 || (yi as usize) >= stride_y || (xi as usize) >= stride_x {
             return false;
         }
-        self.block_decoded[plane][(yi as usize) * stride + (xi as usize)]
+        self.block_decoded[plane][(yi as usize) * stride_x + (xi as usize)]
     }
 
     #[inline]
     fn set_block_decoded(&mut self, plane: usize, y: usize, x: usize) {
-        let stride = if plane == 0 {
-            self.sb_stride_y
+        let (stride_x, stride_y) = if plane == 0 {
+            (self.sb_stride_y, self.sb_stride_y)
         } else {
-            self.sb_stride_uv
+            (self.sb_stride_uv_x, self.sb_stride_uv_y)
         };
         let yi = y + 1;
         let xi = x + 1;
-        if yi < stride && xi < stride {
-            self.block_decoded[plane][yi * stride + xi] = true;
+        if yi < stride_y && xi < stride_x {
+            self.block_decoded[plane][yi * stride_x + xi] = true;
         }
     }
 
@@ -1584,20 +1652,22 @@ impl<'a> TileContext<'a> {
         }
         let gr = self.mi_r0 + sr;
         let gc = self.mi_c0 + sc;
-        for plane in 0..3 {
+        let num_planes = if self.mono_chrome { 1 } else { 3 };
+        for plane in 0..num_planes {
             let frame_lr_type = self.frame.loop_restoration.frame_restoration_type[plane];
             if frame_lr_type == STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_NONE {
                 continue;
             }
-            let sub = usize::from(plane > 0);
+            let (sx, sy) = self.plane_sub(plane);
             let unit_size = self.lr_unit_size[plane];
             let unit_rows = self.lr_unit_rows[plane];
             let unit_cols = self.lr_unit_cols[plane];
-            let mi_step = 4usize >> sub;
-            let ur_start = (gr * mi_step + unit_size - 1) / unit_size;
-            let ur_end = unit_rows.min(((gr + sb_mi) * mi_step + unit_size - 1) / unit_size);
-            let uc_start = (gc * mi_step + unit_size - 1) / unit_size;
-            let uc_end = unit_cols.min(((gc + sb_mi) * mi_step + unit_size - 1) / unit_size);
+            let mi_step_y = 4usize >> sy;
+            let mi_step_x = 4usize >> sx;
+            let ur_start = (gr * mi_step_y + unit_size - 1) / unit_size;
+            let ur_end = unit_rows.min(((gr + sb_mi) * mi_step_y + unit_size - 1) / unit_size);
+            let uc_start = (gc * mi_step_x + unit_size - 1) / unit_size;
+            let uc_end = unit_cols.min(((gc + sb_mi) * mi_step_x + unit_size - 1) / unit_size);
             for ur in ur_start..ur_end {
                 for uc in uc_start..uc_end {
                     let rtype = if frame_lr_type == STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_WIENER {
@@ -1777,7 +1847,11 @@ impl<'a> TileContext<'a> {
                 .frame
                 .flags
                 .get(StdVideoDecodeAV1PictureInfoFlags::DELTA_LF_MULTI);
-            let count = if multi { 4usize } else { 1usize };
+            let count = if multi {
+                if self.mono_chrome { 2usize } else { 4usize }
+            } else {
+                1usize
+            };
             for i in 0..count {
                 let cdf = if multi {
                     &mut cdfs.delta_lf_multi[i]
@@ -1933,10 +2007,11 @@ impl<'a> TileContext<'a> {
         let h = TX_HEIGHT[tx_sz];
         let w4 = w >> 2;
         let h4 = h >> 2;
+        let (sx, sy) = self.plane_sub(plane);
         let plane_bsize = if plane == 0 {
             bsize
         } else {
-            SUBSAMPLED_SIZE_420[bsize]
+            subsampled_size(bsize, sx, sy)
         };
         let bw = BLOCK_WIDTH[plane_bsize];
         let bh = BLOCK_HEIGHT[plane_bsize];
@@ -1994,15 +2069,15 @@ impl<'a> TileContext<'a> {
     fn reset_block_context(&mut self, mi_r: usize, mi_c: usize, bw4: usize, bh4: usize, has_chroma: bool) {
         let num_planes = if has_chroma { 3 } else { 1 };
         for plane in 0..num_planes {
-            let sub = usize::from(plane > 0);
-            let x_start = mi_c >> sub;
-            let x_end = ((mi_c + bw4) >> sub).min(self.above_level[plane].len());
+            let (sx, sy) = self.plane_sub(plane);
+            let x_start = mi_c >> sx;
+            let x_end = ((mi_c + bw4) >> sx).min(self.above_level[plane].len());
             for i in x_start..x_end {
                 self.above_level[plane][i] = 0;
                 self.above_dc[plane][i] = 0;
             }
-            let y_start = mi_r >> sub;
-            let y_end = ((mi_r + bh4) >> sub).min(self.left_level[plane].len());
+            let y_start = mi_r >> sy;
+            let y_end = ((mi_r + bh4) >> sy).min(self.left_level[plane].len());
             for i in y_start..y_end {
                 self.left_level[plane][i] = 0;
                 self.left_dc[plane][i] = 0;
@@ -2026,10 +2101,10 @@ impl<'a> TileContext<'a> {
             let mut r = mi_r.saturating_sub(1);
             let mut c = mi_c;
             if plane > 0 {
-                if (mi_c & 1) == 0 && c + 1 < self.mi_w {
+                if self.subsampling_x && (mi_c & 1) == 0 && c + 1 < self.mi_w {
                     c += 1;
                 }
-                if (mi_r & 1) != 0 && r > 0 {
+                if self.subsampling_y && (mi_r & 1) != 0 && r > 0 {
                     r -= 1;
                 }
             }
@@ -2041,10 +2116,10 @@ impl<'a> TileContext<'a> {
             let mut r = mi_r;
             let mut c = mi_c.saturating_sub(1);
             if plane > 0 {
-                if (mi_c & 1) != 0 && c > 0 {
+                if self.subsampling_x && (mi_c & 1) != 0 && c > 0 {
                     c -= 1;
                 }
-                if (mi_r & 1) == 0 && r + 1 < self.mi_h {
+                if self.subsampling_y && (mi_r & 1) == 0 && r + 1 < self.mi_h {
                     r += 1;
                 }
             }
@@ -2944,14 +3019,14 @@ impl<'a> TileContext<'a> {
     ) {
         let start_x = base_x + 4 * x_blk;
         let start_y = base_y + 4 * y_blk;
-        let sub = usize::from(plane > 0);
-        let max_x = self.tw >> sub;
-        let max_y = self.th >> sub;
+        let (sx, sy) = self.plane_sub(plane);
+        let max_x = self.tw >> sx;
+        let max_y = self.th >> sy;
         if start_x >= max_x || start_y >= max_y {
             return;
         }
-        let row = (start_y << sub) >> 2;
-        let col = (start_x << sub) >> 2;
+        let row = (start_y << sy) >> 2;
+        let col = (start_x << sx) >> 2;
         let sb_mask = if self.use_128x128 { 31usize } else { 15usize };
         let sb_mi_r = row & sb_mask;
         let sb_mi_c = col & sb_mask;
@@ -2963,11 +3038,11 @@ impl<'a> TileContext<'a> {
                 let plane_bsize = if plane == 0 {
                     bsize
                 } else {
-                    SUBSAMPLED_SIZE_420[bsize]
+                    subsampled_size(bsize, sx, sy)
                 };
                 let pbw = BLOCK_WIDTH[plane_bsize];
-                let stride = self.tw >> sub;
-                let ph = self.th >> sub;
+                let stride = self.tw >> sx;
+                let ph = self.th >> sy;
                 let buf = match plane {
                     0 => &mut self.y_buf,
                     1 => &mut self.u_buf,
@@ -3006,13 +3081,13 @@ impl<'a> TileContext<'a> {
                 let have_above = avail_u_blk || y_blk > 0;
                 let have_above_right = self.get_block_decoded(
                     plane,
-                    (sb_mi_r >> sub) as isize - 1,
-                    ((sb_mi_c >> sub) + step_x) as isize,
+                    (sb_mi_r >> sy) as isize - 1,
+                    ((sb_mi_c >> sx) + step_x) as isize,
                 );
                 let have_below_left = self.get_block_decoded(
                     plane,
-                    ((sb_mi_r >> sub) + step_y) as isize,
-                    (sb_mi_c >> sub) as isize - 1,
+                    ((sb_mi_r >> sy) + step_y) as isize,
+                    (sb_mi_c >> sx) as isize - 1,
                 );
                 let filter_type = self.intra_filter_type(mi_r, mi_c, plane, avail_u_blk, avail_l_blk);
                 let angle_delta = if plane == 0 {
@@ -3020,7 +3095,7 @@ impl<'a> TileContext<'a> {
                 } else {
                     angle_delta_uv
                 };
-                let stride = self.tw >> sub;
+                let stride = self.tw >> sx;
                 let buf = match plane {
                     0 => &mut self.y_buf,
                     1 => &mut self.u_buf,
@@ -3058,13 +3133,15 @@ impl<'a> TileContext<'a> {
                         &self.y_buf,
                         self.tw,
                         c_buf,
-                        self.tw >> 1,
+                        self.tw >> sx,
                         start_x,
                         start_y,
                         tx_sz,
                         *max_luma_w,
                         *max_luma_h,
                         alpha,
+                        sx,
+                        sy,
                         self.bit_depth,
                     );
                 }
@@ -3276,8 +3353,8 @@ impl<'a> TileContext<'a> {
                             self.frame.quantization.delta_qv_ac,
                         ),
                     };
-                    let stride = self.tw >> sub;
-                    let ph = self.th >> sub;
+                    let stride = self.tw >> sx;
+                    let ph = self.th >> sy;
                     let buf = match plane {
                         0 => &mut self.y_buf,
                         1 => &mut self.u_buf,
@@ -3317,16 +3394,16 @@ impl<'a> TileContext<'a> {
         }
 
         // Update LoopfilterTxSizes & BlockDecoded
-        let lf_cols = if plane == 0 { self.mi_w } else { self.mi_w >> 1 };
-        let lf_rows = if plane == 0 { self.mi_h } else { self.mi_h >> 1 };
+        let lf_cols = self.mi_w >> sx;
+        let lf_rows = self.mi_h >> sy;
         for i in 0..step_y {
-            let rr = (row >> sub) + i;
+            let rr = (row >> sy) + i;
             for j in 0..step_x {
-                let cc = (col >> sub) + j;
+                let cc = (col >> sx) + j;
                 if rr < lf_rows && cc < lf_cols {
                     self.lf_tx_sizes[plane][rr * lf_cols + cc] = tx_sz as u8;
                 }
-                self.set_block_decoded(plane, (sb_mi_r >> sub) + i, (sb_mi_c >> sub) + j);
+                self.set_block_decoded(plane, (sb_mi_r >> sy) + i, (sb_mi_c >> sx) + j);
             }
         }
     }
@@ -3430,16 +3507,26 @@ impl<'a> TileContext<'a> {
         let bw = BLOCK_WIDTH[bsize];
         let bh = BLOCK_HEIGHT[bsize];
 
-        let has_chroma = !((bh4 == 1 && (mi_r & 1) == 0) || (bw4 == 1 && (mi_c & 1) == 0));
+        let has_chroma = !self.mono_chrome
+            && !((self.subsampling_y && bh4 == 1 && (mi_r & 1) == 0)
+                || (self.subsampling_x && bw4 == 1 && (mi_c & 1) == 0));
         let avail_u = mi_r > 0;
         let avail_l = mi_c > 0;
         let avail_u_chroma = if has_chroma {
-            if bh4 == 1 { mi_r >= 2 } else { avail_u }
+            if self.subsampling_y && bh4 == 1 {
+                mi_r >= 2
+            } else {
+                avail_u
+            }
         } else {
             false
         };
         let avail_l_chroma = if has_chroma {
-            if bw4 == 1 { mi_c >= 2 } else { avail_l }
+            if self.subsampling_x && bw4 == 1 {
+                mi_c >= 2
+            } else {
+                avail_l
+            }
         } else {
             false
         };
@@ -4400,11 +4487,13 @@ impl<'a> TileContext<'a> {
             Vec::new()
         };
         let pal_map_uv = if pal_size_uv > 0 {
-            let pb = SUBSAMPLED_SIZE_420[bsize];
+            let uv_sx = usize::from(self.subsampling_x);
+            let uv_sy = usize::from(self.subsampling_y);
+            let pb = subsampled_size(bsize, uv_sx, uv_sy);
             let cbw = BLOCK_WIDTH[pb];
             let cbh = BLOCK_HEIGHT[pb];
-            let con_w = (on_w >> 1).max(4);
-            let con_h = (on_h >> 1).max(4);
+            let con_w = (on_w >> uv_sx).max(4);
+            let con_h = (on_h >> uv_sy).max(4);
             Self::read_palette_map(dec, cdfs, true, pal_size_uv, cbw, cbh, con_w, con_h)
         } else {
             Vec::new()
@@ -4527,20 +4616,21 @@ impl<'a> TileContext<'a> {
             };
             let num_planes = if has_chroma { 3 } else { 1 };
             let is_interintra = ref_frame[1] == INTRA_FRAME;
+            let inter_post_round = if self.bit_depth == 12 { 2u32 } else { 4u32 };
             let mut luma_diffwtd_mask: Vec<u8> = Vec::new();
             for plane in 0..num_planes {
-                let sub = usize::from(plane > 0);
+                let (psx, psy) = self.plane_sub(plane);
                 let plane_bsize = if plane == 0 {
                     bsize
                 } else {
-                    SUBSAMPLED_SIZE_420[bsize]
+                    subsampled_size(bsize, psx, psy)
                 };
                 let pw = BLOCK_WIDTH[plane_bsize];
                 let ph = BLOCK_HEIGHT[plane_bsize];
-                let base_x = (mi_c >> sub) * 4;
-                let base_y = (mi_r >> sub) * 4;
-                let stride = self.tw >> sub;
-                let buf_h = self.th >> sub;
+                let base_x = (mi_c >> psx) * 4;
+                let base_y = (mi_r >> psy) * 4;
+                let stride = self.tw >> psx;
+                let buf_h = self.th >> psy;
 
                 let mut intra_pred = Vec::new();
                 if is_interintra {
@@ -4551,8 +4641,8 @@ impl<'a> TileContext<'a> {
                         _ => SMOOTH_PRED,
                     };
                     let sb_mask = if self.use_128x128 { 31usize } else { 15usize };
-                    let sb_r = (mi_r & sb_mask) >> sub;
-                    let sb_c = (mi_c & sb_mask) >> sub;
+                    let sb_r = (mi_r & sb_mask) >> psy;
+                    let sb_c = (mi_c & sb_mask) >> psx;
                     let har = self.get_block_decoded(plane, sb_r as isize - 1, (sb_c + (pw >> 2)) as isize);
                     let hbl = self.get_block_decoded(plane, (sb_r + (ph >> 2)) as isize, sb_c as isize - 1);
                     let ft = self.intra_filter_type(
@@ -4598,14 +4688,14 @@ impl<'a> TileContext<'a> {
                     }
                 }
 
-                // AV1 §5.11.33 compute_prediction (handles sub-8x8 4:2:0 chroma & COMPOUND_DISTANCE)
-                let mut pred_w = (bw >> sub).max(1);
-                let mut pred_h = (bh >> sub).max(1);
-                let mut cand_r0 = (mi_r >> sub) << sub;
-                let mut cand_c0 = (mi_c >> sub) << sub;
-                if plane > 0 && (bw < 8 || bh < 8) {
-                    let n4w_luma = (pw >> 2) << sub;
-                    let n4h_luma = (ph >> 2) << sub;
+                // AV1 §5.11.33 compute_prediction (handles sub-8x8 subsampled chroma & COMPOUND_DISTANCE)
+                let mut pred_w = (bw >> psx).max(1);
+                let mut pred_h = (bh >> psy).max(1);
+                let mut cand_r0 = (mi_r >> psy) << psy;
+                let mut cand_c0 = (mi_c >> psx) << psx;
+                if plane > 0 && ((psx != 0 && bw < 8) || (psy != 0 && bh < 8)) {
+                    let n4w_luma = (pw >> 2) << psx;
+                    let n4h_luma = (ph >> 2) << psy;
                     let mut some_intra = false;
                     for rr in 0..n4h_luma {
                         for cc in 0..n4w_luma {
@@ -4653,8 +4743,8 @@ impl<'a> TileContext<'a> {
                         let mut preds = [vec![0i32; pred_w * pred_h], vec![0i32; pred_w * pred_h]];
                         let num_lists = 1 + usize::from(c_comp);
                         for list in 0..num_lists {
-                            let mv_y_16 = (c_mvs[list][0] * 2) >> sub;
-                            let mv_x_16 = (c_mvs[list][1] * 2) >> sub;
+                            let mv_y_16 = (c_mvs[list][0] * 2) >> psy;
+                            let mv_x_16 = (c_mvs[list][1] * 2) >> psx;
                             if use_intrabc {
                                 let src_buf = match plane {
                                     0 => &self.y_buf,
@@ -4684,23 +4774,11 @@ impl<'a> TileContext<'a> {
                                 let ref_pic = self.refs[ref_slot].as_ref().ok_or_else(|| {
                                     format!("AV1 inter block references uninitialized reference buffer {ref_slot}")
                                 })?;
-                                let ref_stride = if plane == 0 {
-                                    ref_pic.mi_cols * 4
-                                } else {
-                                    ref_pic.mi_cols * 2
-                                };
-                                let ref_w = if plane == 0 {
-                                    ref_pic.width
-                                } else {
-                                    (ref_pic.width + 1) >> 1
-                                };
-                                let ref_h = if plane == 0 {
-                                    ref_pic.height
-                                } else {
-                                    (ref_pic.height + 1) >> 1
-                                };
-                                let gx = ((self.mi_c0 * 4) >> sub) + base_x + sx;
-                                let gy = ((self.mi_r0 * 4) >> sub) + base_y + sy;
+                                let ref_stride = (ref_pic.mi_cols * 4) >> psx;
+                                let ref_w = (ref_pic.width + psx) >> psx;
+                                let ref_h = (ref_pic.height + psy) >> psy;
+                                let gx = ((self.mi_c0 * 4) >> psx) + base_x + sx;
+                                let gy = ((self.mi_r0 * 4) >> psy) + base_y + sy;
                                 inter_predict_block_u16(
                                     &ref_pic.planes[plane],
                                     ref_stride,
@@ -4761,7 +4839,7 @@ impl<'a> TileContext<'a> {
                         // Build luma difference-weighted mask for COMPOUND_DIFFWTD (§7.11.3.14)
                         if plane == 0 && c_comp && compound_type == COMPOUND_DIFFWTD {
                             luma_diffwtd_mask.resize(bw * bh, 32);
-                            let diff_shift = u32::from(self.bit_depth - 8) + 4;
+                            let diff_shift = u32::from(self.bit_depth - 8) + inter_post_round;
                             for r in 0..pred_h {
                                 for c in 0..pred_w {
                                     let diff = (preds[0][r * pred_w + c] - preds[1][r * pred_w + c]).abs();
@@ -4796,34 +4874,55 @@ impl<'a> TileContext<'a> {
                                 let v = if c_comp {
                                     let p1 = preds[1][r * pred_w + c];
                                     if compound_type == COMPOUND_DIFFWTD && !luma_diffwtd_mask.is_empty() {
-                                        let m = if plane == 0 {
-                                            i32::from(luma_diffwtd_mask[(sy + r) * bw + (sx + c)])
-                                        } else {
-                                            let ly = ((sy + r) * 2).min(bh.saturating_sub(2));
-                                            let lx = ((sx + c) * 2).min(bw.saturating_sub(2));
-                                            let m00 = i32::from(luma_diffwtd_mask[ly * bw + lx]);
-                                            let m01 = i32::from(luma_diffwtd_mask[ly * bw + lx + 1]);
-                                            let m10 = i32::from(luma_diffwtd_mask[(ly + 1) * bw + lx]);
-                                            let m11 = i32::from(luma_diffwtd_mask[(ly + 1) * bw + lx + 1]);
-                                            (m00 + m01 + m10 + m11 + 2) >> 2
+                                        let m = match (psx, psy) {
+                                            (0, 0) => i32::from(luma_diffwtd_mask[(sy + r) * bw + (sx + c)]),
+                                            (1, 0) => {
+                                                let ly = (sy + r).min(bh - 1);
+                                                let lx = ((sx + c) * 2).min(bw.saturating_sub(2));
+                                                (i32::from(luma_diffwtd_mask[ly * bw + lx])
+                                                    + i32::from(luma_diffwtd_mask[ly * bw + lx + 1])
+                                                    + 1)
+                                                    >> 1
+                                            }
+                                            _ => {
+                                                let ly = ((sy + r) * 2).min(bh.saturating_sub(2));
+                                                let lx = ((sx + c) * 2).min(bw.saturating_sub(2));
+                                                let m00 = i32::from(luma_diffwtd_mask[ly * bw + lx]);
+                                                let m01 = i32::from(luma_diffwtd_mask[ly * bw + lx + 1]);
+                                                let m10 = i32::from(luma_diffwtd_mask[(ly + 1) * bw + lx]);
+                                                let m11 = i32::from(luma_diffwtd_mask[(ly + 1) * bw + lx + 1]);
+                                                (m00 + m01 + m10 + m11 + 2) >> 2
+                                            }
                                         };
-                                        clip1(round2(m * p0 + (64 - m) * p1, 10), self.bit_depth)
+                                        clip1(
+                                            round2(m * p0 + (64 - m) * p1, 6 + inter_post_round),
+                                            self.bit_depth,
+                                        )
                                     } else if fwd_w == 8 && bck_w == 8 {
-                                        clip1(round2(p0 + p1, 5), self.bit_depth)
+                                        clip1(round2(p0 + p1, 1 + inter_post_round), self.bit_depth)
                                     } else {
-                                        clip1(round2(fwd_w * p0 + bck_w * p1, 8), self.bit_depth)
+                                        clip1(
+                                            round2(fwd_w * p0 + bck_w * p1, 4 + inter_post_round),
+                                            self.bit_depth,
+                                        )
                                     }
                                 } else if is_interintra {
-                                    let m = if plane == 0 {
-                                        ii_smooth_luma(sy + r, sx + c)
-                                    } else {
-                                        let ly = (sy + r) * 2;
-                                        let lx = (sx + c) * 2;
-                                        let m00 = ii_smooth_luma(ly, lx);
-                                        let m01 = ii_smooth_luma(ly, lx + 1);
-                                        let m10 = ii_smooth_luma(ly + 1, lx);
-                                        let m11 = ii_smooth_luma(ly + 1, lx + 1);
-                                        (m00 + m01 + m10 + m11 + 2) >> 2
+                                    let m = match (psx, psy) {
+                                        (0, 0) => ii_smooth_luma(sy + r, sx + c),
+                                        (1, 0) => {
+                                            let ly = sy + r;
+                                            let lx = (sx + c) * 2;
+                                            (ii_smooth_luma(ly, lx) + ii_smooth_luma(ly, lx + 1) + 1) >> 1
+                                        }
+                                        _ => {
+                                            let ly = (sy + r) * 2;
+                                            let lx = (sx + c) * 2;
+                                            let m00 = ii_smooth_luma(ly, lx);
+                                            let m01 = ii_smooth_luma(ly, lx + 1);
+                                            let m10 = ii_smooth_luma(ly + 1, lx);
+                                            let m11 = ii_smooth_luma(ly + 1, lx + 1);
+                                            (m00 + m01 + m10 + m11 + 2) >> 2
+                                        }
                                     };
                                     let intra_v = intra_pred[(sy + r) * pw + (sx + c)];
                                     clip1(((64 - m) * p0 + m * intra_v + 32) >> 6, self.bit_depth)
@@ -4841,7 +4940,7 @@ impl<'a> TileContext<'a> {
                 // AV1 §7.11.3.9 Overlapped Block Motion Compensation (MOTION_OBMC)
                 if motion_mode == MOTION_OBMC && !is_compound && !is_interintra && !use_intrabc {
                     // Above overlap pass
-                    let ov_h = (ph >> 1).min(32 >> sub);
+                    let ov_h = (ph >> 1).min(32 >> psy);
                     if mi_r > 0 && ov_h >= 2 {
                         let mask = obmc_mask(ov_h);
                         let max_nb = (bw4 >> 1).clamp(1, 4);
@@ -4865,32 +4964,20 @@ impl<'a> TileContext<'a> {
                                 let ref_name = (nb_ref - LAST_FRAME) as usize;
                                 let ref_slot = usize::from(self.frame.ref_frame_idx[ref_name.min(6)]);
                                 if let Some(ref_pic) = self.refs[ref_slot].as_ref() {
-                                    let patch_w = ((step.min(lim_c - dx)) * 4) >> sub;
+                                    let patch_w = ((step.min(lim_c - dx)) * 4) >> psx;
                                     if patch_w > 0 {
                                         let nb_mv = [
                                             self.clamp_mv_row(self.mvs[nb_idx][0][0], mi_r, bh4, 128),
                                             self.clamp_mv_col(self.mvs[nb_idx][0][1], mi_c, bw4, 128),
                                         ];
-                                        let mv_y_16 = (nb_mv[0] * 2) >> sub;
-                                        let mv_x_16 = (nb_mv[1] * 2) >> sub;
-                                        let ref_stride = if plane == 0 {
-                                            ref_pic.mi_cols * 4
-                                        } else {
-                                            ref_pic.mi_cols * 2
-                                        };
-                                        let ref_w = if plane == 0 {
-                                            ref_pic.width
-                                        } else {
-                                            (ref_pic.width + 1) >> 1
-                                        };
-                                        let ref_h = if plane == 0 {
-                                            ref_pic.height
-                                        } else {
-                                            (ref_pic.height + 1) >> 1
-                                        };
-                                        let px_off = (dx * 4) >> sub;
-                                        let gx = ((self.mi_c0 * 4) >> sub) + base_x + px_off;
-                                        let gy = ((self.mi_r0 * 4) >> sub) + base_y;
+                                        let mv_y_16 = (nb_mv[0] * 2) >> psy;
+                                        let mv_x_16 = (nb_mv[1] * 2) >> psx;
+                                        let ref_stride = (ref_pic.mi_cols * 4) >> psx;
+                                        let ref_w = (ref_pic.width + psx) >> psx;
+                                        let ref_h = (ref_pic.height + psy) >> psy;
+                                        let px_off = (dx * 4) >> psx;
+                                        let gx = ((self.mi_c0 * 4) >> psx) + base_x + px_off;
+                                        let gy = ((self.mi_r0 * 4) >> psy) + base_y;
                                         let mut ov_pred = vec![0i32; patch_w * ov_h];
                                         inter_predict_block_u16(
                                             &ref_pic.planes[plane],
@@ -4940,7 +5027,7 @@ impl<'a> TileContext<'a> {
                     }
 
                     // Left overlap pass
-                    let ov_w = (pw >> 1).min(32 >> sub);
+                    let ov_w = (pw >> 1).min(32 >> psx);
                     if mi_c > 0 && ov_w >= 2 {
                         let mask = obmc_mask(ov_w);
                         let max_nb = (bh4 >> 1).clamp(1, 4);
@@ -4964,32 +5051,20 @@ impl<'a> TileContext<'a> {
                                 let ref_name = (nb_ref - LAST_FRAME) as usize;
                                 let ref_slot = usize::from(self.frame.ref_frame_idx[ref_name.min(6)]);
                                 if let Some(ref_pic) = self.refs[ref_slot].as_ref() {
-                                    let patch_h = ((step.min(lim_r - dy)) * 4) >> sub;
+                                    let patch_h = ((step.min(lim_r - dy)) * 4) >> psy;
                                     if patch_h > 0 {
                                         let nb_mv = [
                                             self.clamp_mv_row(self.mvs[nb_idx][0][0], mi_r, bh4, 128),
                                             self.clamp_mv_col(self.mvs[nb_idx][0][1], mi_c, bw4, 128),
                                         ];
-                                        let mv_y_16 = (nb_mv[0] * 2) >> sub;
-                                        let mv_x_16 = (nb_mv[1] * 2) >> sub;
-                                        let ref_stride = if plane == 0 {
-                                            ref_pic.mi_cols * 4
-                                        } else {
-                                            ref_pic.mi_cols * 2
-                                        };
-                                        let ref_w = if plane == 0 {
-                                            ref_pic.width
-                                        } else {
-                                            (ref_pic.width + 1) >> 1
-                                        };
-                                        let ref_h = if plane == 0 {
-                                            ref_pic.height
-                                        } else {
-                                            (ref_pic.height + 1) >> 1
-                                        };
-                                        let py_off = (dy * 4) >> sub;
-                                        let gx = ((self.mi_c0 * 4) >> sub) + base_x;
-                                        let gy = ((self.mi_r0 * 4) >> sub) + base_y + py_off;
+                                        let mv_y_16 = (nb_mv[0] * 2) >> psy;
+                                        let mv_x_16 = (nb_mv[1] * 2) >> psx;
+                                        let ref_stride = (ref_pic.mi_cols * 4) >> psx;
+                                        let ref_w = (ref_pic.width + psx) >> psx;
+                                        let ref_h = (ref_pic.height + psy) >> psy;
+                                        let py_off = (dy * 4) >> psy;
+                                        let gx = ((self.mi_c0 * 4) >> psx) + base_x;
+                                        let gy = ((self.mi_r0 * 4) >> psy) + base_y + py_off;
                                         let mut ov_pred = vec![0i32; ov_w * patch_h];
                                         inter_predict_block_u16(
                                             &ref_pic.planes[plane],
@@ -5058,23 +5133,23 @@ impl<'a> TileContext<'a> {
                 let r_chunk = mi_r + (cy << 4);
                 let c_chunk = mi_c + (cx << 4);
                 for plane in 0..num_planes {
+                    let (psx, psy) = self.plane_sub(plane);
                     let tx_sz = if lossless {
                         TX_4X4
                     } else {
-                        get_plane_tx_size(bsize, plane, block_tx_sz)
+                        get_plane_tx_size(bsize, plane, block_tx_sz, psx, psy)
                     };
                     let step_x = TX_WIDTH[tx_sz] >> 2;
                     let step_y = TX_HEIGHT[tx_sz] >> 2;
                     let plane_sz = if plane == 0 {
                         chunk_bsize
                     } else {
-                        SUBSAMPLED_SIZE_420[chunk_bsize]
+                        subsampled_size(chunk_bsize, psx, psy)
                     };
                     let n4w = NUM_4X4_WIDE[plane_sz];
                     let n4h = NUM_4X4_HIGH[plane_sz];
-                    let sub = usize::from(plane > 0);
-                    let base_x_chunk = (c_chunk >> sub) * 4;
-                    let base_y_chunk = (r_chunk >> sub) * 4;
+                    let base_x_chunk = (c_chunk >> psx) * 4;
+                    let base_y_chunk = (r_chunk >> psy) * 4;
                     if is_inter && !lossless && plane == 0 {
                         self.decode_transform_tree(
                             dec,
@@ -5097,8 +5172,8 @@ impl<'a> TileContext<'a> {
                             &mut max_luma_h,
                         );
                     } else {
-                        let base_x_blk = (mi_c >> sub) * 4;
-                        let base_y_blk = (mi_r >> sub) * 4;
+                        let base_x_blk = (mi_c >> psx) * 4;
+                        let base_y_blk = (mi_r >> psy) * 4;
                         let avail_l_p = if plane == 0 { avail_l } else { avail_l_chroma };
                         let avail_u_p = if plane == 0 { avail_u } else { avail_u_chroma };
                         for y in (0..n4h).step_by(step_y) {
@@ -5113,8 +5188,8 @@ impl<'a> TileContext<'a> {
                                     base_x_blk,
                                     base_y_blk,
                                     tx_sz,
-                                    x + ((cx << 4) >> sub),
-                                    y + ((cy << 4) >> sub),
+                                    x + ((cx << 4) >> psx),
+                                    y + ((cy << 4) >> psy),
                                     avail_l_p,
                                     avail_u_p,
                                     is_inter,
@@ -5381,24 +5456,20 @@ impl SoftwareAv1Decoder {
         seq: Av1DecodeSequence,
         topology: ComputeTopology,
     ) -> Result<Self, String> {
-        if seq.header.sequence_header.seq_profile != STD_VIDEO_AV1_PROFILE_MAIN
-            || seq.mono_chrome
-            || !seq.subsampling_x
-            || !seq.subsampling_y
-        {
+        if seq.header.sequence_header.seq_profile > STD_VIDEO_AV1_PROFILE_PROFESSIONAL {
             return Err(format!(
-                "Pure-Rust AV1 decoder requires Main 4:2:0 profile (got profile {}, mono={}, subsampling={}x{})",
-                seq.header.sequence_header.seq_profile,
-                seq.mono_chrome,
-                seq.subsampling_x,
-                seq.subsampling_y
+                "Pure-Rust AV1 decoder does not support AV1 profile {}",
+                seq.header.sequence_header.seq_profile
             ));
         }
-        if seq.bit_depth != 8 && seq.bit_depth != 10 {
+        if !matches!(seq.bit_depth, 8 | 10 | 12) {
             return Err(format!(
-                "Pure-Rust AV1 decoder supports 8-bit and 10-bit streams (got {}-bit)",
+                "Pure-Rust AV1 decoder supports 8/10/12-bit streams (got {}-bit)",
                 seq.bit_depth
             ));
+        }
+        if !seq.mono_chrome && !seq.subsampling_x && seq.subsampling_y {
+            return Err("AV1 does not define 4:4:0 chroma subsampling".into());
         }
         let working_bytes = seq.estimated_decode_working_bytes()?;
         if !topology.memory.allows(working_bytes) {
@@ -5516,8 +5587,13 @@ impl SoftwareAv1Decoder {
         }
 
         let seq = self.parser.sequence();
-        let working_bytes =
-            estimate_av1_frame_working_bytes(coded.frame_width, coded.frame_height, seq.mono_chrome)?;
+        let working_bytes = estimate_av1_frame_working_bytes_with_subsampling(
+            coded.frame_width,
+            coded.frame_height,
+            seq.mono_chrome,
+            seq.subsampling_x,
+            seq.subsampling_y,
+        )?;
         if !self.topology.memory.allows(working_bytes) {
             return Err(format!(
                 "AV1 frame {}x{} requires ~{} MiB working memory, exceeding active {:?} memory budget ({} MiB)",
@@ -5541,6 +5617,11 @@ impl SoftwareAv1Decoder {
         }
 
         let bit_depth = seq.bit_depth;
+        let subsampling_x = seq.subsampling_x;
+        let subsampling_y = seq.subsampling_y;
+        let mono_chrome = seq.mono_chrome;
+        let sx = usize::from(subsampling_x);
+        let sy = usize::from(subsampling_y);
         let use_128x128 = seq.use_128x128_superblock();
         let enable_order_hint = seq.enable_order_hint();
         let order_hint_bits = if enable_order_hint {
@@ -5606,7 +5687,14 @@ impl SoftwareAv1Decoder {
             None
         };
 
-        let mut lr_state = FrameLrState::try_new(&coded.loop_restoration, w, h)?;
+        let mut lr_state = FrameLrState::try_new(
+            &coded.loop_restoration,
+            w,
+            h,
+            subsampling_x,
+            subsampling_y,
+            mono_chrome,
+        )?;
 
         // AV1 §7.9 motion_field_estimation() when use_ref_frame_mvs == 1
         let mf_w8 = mi_cols >> 1;
@@ -5760,12 +5848,16 @@ impl SoftwareAv1Decoder {
                     .ok_or_else(|| format!("AV1 tile {tile_idx} inverted row range"))?;
                 let tw = checked_mul_usize(mi_w, 4, "AV1 tile width")?;
                 let th = checked_mul_usize(mi_h, 4, "AV1 tile height")?;
-                let cmi_w = mi_w >> 1;
-                let cmi_h = mi_h >> 1;
+                let cmi_w = if mono_chrome { 0 } else { mi_w >> sx };
+                let cmi_h = if mono_chrome { 0 } else { mi_h >> sy };
                 let cdef_cols = (mi_w + 15) / 16;
                 let cdef_rows = (mi_h + 15) / 16;
                 let tile_y_len = checked_mul_usize(tw, th, "AV1 tile luma")?;
-                let tile_uv_len = checked_mul_usize(tw >> 1, th >> 1, "AV1 tile chroma")?;
+                let tile_uv_len = if mono_chrome {
+                    0
+                } else {
+                    checked_mul_usize(tw >> sx, th >> sy, "AV1 tile chroma")?
+                };
                 let tile_mi_len = checked_mul_usize(mi_w, mi_h, "AV1 tile MI grid")?;
                 let tile_cmi_len = checked_mul_usize(cmi_w, cmi_h, "AV1 tile chroma MI grid")?;
                 let tile_cdef_len = checked_mul_usize(cdef_cols, cdef_rows, "AV1 tile CDEF grid")?;
@@ -5781,11 +5873,15 @@ impl SoftwareAv1Decoder {
                 let mut cdfs: Box<TileCdfs> = init_cdfs.clone();
                 let mid = 1u16 << (u32::from(bit_depth) - 1);
                 let sb_stride_y = sb_mi + 2;
-                let sb_stride_uv = (sb_mi >> 1) + 2;
+                let sb_stride_uv_x = (sb_mi >> sx) + 2;
+                let sb_stride_uv_y = (sb_mi >> sy) + 2;
 
                 let mut ctx = TileContext {
                     frame: coded,
                     bit_depth,
+                    subsampling_x,
+                    subsampling_y,
+                    mono_chrome,
                     use_128x128,
                     enable_cdef: seq_flags.get(StdVideoAV1SequenceHeaderFlags::ENABLE_CDEF),
                     enable_filter_intra: seq_flags
@@ -5870,11 +5966,20 @@ impl SoftwareAv1Decoder {
                     ],
                     block_decoded: [
                         try_vec_filled(false, sb_stride_y * sb_stride_y, "AV1 tile block_decoded Y")?,
-                        try_vec_filled(false, sb_stride_uv * sb_stride_uv, "AV1 tile block_decoded U")?,
-                        try_vec_filled(false, sb_stride_uv * sb_stride_uv, "AV1 tile block_decoded V")?,
+                        try_vec_filled(
+                            false,
+                            if mono_chrome { 0 } else { sb_stride_uv_x * sb_stride_uv_y },
+                            "AV1 tile block_decoded U",
+                        )?,
+                        try_vec_filled(
+                            false,
+                            if mono_chrome { 0 } else { sb_stride_uv_x * sb_stride_uv_y },
+                            "AV1 tile block_decoded V",
+                        )?,
                     ],
                     sb_stride_y,
-                    sb_stride_uv,
+                    sb_stride_uv_x,
+                    sb_stride_uv_y,
                     cdef_idx: try_vec_filled(-1i8, tile_cdef_len, "AV1 tile cdef_idx")?,
                     cdef_cols,
                     current_q_index: coded.quantization.base_q_idx,
@@ -5962,12 +6067,16 @@ impl SoftwareAv1Decoder {
         // Deterministic assembly of full coded frame (`mi_cols*4 x mi_rows*4`) & filter metadata
         let coded_w = checked_mul_usize(mi_cols, 4, "AV1 frame coded_w")?;
         let coded_h = checked_mul_usize(mi_rows, 4, "AV1 frame coded_h")?;
-        let coded_cw = checked_mul_usize(mi_cols, 2, "AV1 frame coded_cw")?;
-        let coded_ch = checked_mul_usize(mi_rows, 2, "AV1 frame coded_ch")?;
+        let coded_cw = if mono_chrome { 0 } else { coded_w >> sx };
+        let coded_ch = if mono_chrome { 0 } else { coded_h >> sy };
         let frame_y_len = checked_mul_usize(coded_w, coded_h, "AV1 frame Y samples")?;
         let frame_uv_len = checked_mul_usize(coded_cw, coded_ch, "AV1 frame UV samples")?;
         let frame_mi_len = checked_mul_usize(mi_cols, mi_rows, "AV1 frame MI cells")?;
-        let frame_cmi_len = checked_mul_usize(mi_cols >> 1, mi_rows >> 1, "AV1 frame chroma MI cells")?;
+        let frame_cmi_len = if mono_chrome {
+            0
+        } else {
+            checked_mul_usize(mi_cols >> sx, mi_rows >> sy, "AV1 frame chroma MI cells")?
+        };
         let mid = 1u16 << (u32::from(bit_depth) - 1);
         let mut planes = [
             try_vec_filled(mid, frame_y_len, "AV1 assembled Y plane")?,
@@ -6012,12 +6121,14 @@ impl SoftwareAv1Decoder {
                 let dst = (y0 + r) * coded_w + x0;
                 planes[0][dst..dst + tw].copy_from_slice(&t.y[r * tw..(r + 1) * tw]);
             }
-            let tcw = tw >> 1;
-            let tch = th >> 1;
-            for r in 0..tch {
-                let dst = ((y0 >> 1) + r) * coded_cw + (x0 >> 1);
-                planes[1][dst..dst + tcw].copy_from_slice(&t.u[r * tcw..(r + 1) * tcw]);
-                planes[2][dst..dst + tcw].copy_from_slice(&t.v[r * tcw..(r + 1) * tcw]);
+            if !mono_chrome {
+                let tcw = tw >> sx;
+                let tch = th >> sy;
+                for r in 0..tch {
+                    let dst = ((y0 >> sy) + r) * coded_cw + (x0 >> sx);
+                    planes[1][dst..dst + tcw].copy_from_slice(&t.u[r * tcw..(r + 1) * tcw]);
+                    planes[2][dst..dst + tcw].copy_from_slice(&t.v[r * tcw..(r + 1) * tcw]);
+                }
             }
             for r in 0..t.mi_h {
                 let src_row = r * t.mi_w;
@@ -6041,16 +6152,18 @@ impl SoftwareAv1Decoder {
                 meta.lf_tx_sizes[0][dst_row..dst_row + t.mi_w]
                     .copy_from_slice(&t.lf_tx_sizes[0][src_row..src_row + t.mi_w]);
             }
-            let cmi_w = t.mi_w >> 1;
-            let cmi_h = t.mi_h >> 1;
-            let f_cmi_w = mi_cols >> 1;
-            for r in 0..cmi_h {
-                let src_row = r * cmi_w;
-                let dst_row = ((t.mi_r0 >> 1) + r) * f_cmi_w + (t.mi_c0 >> 1);
-                meta.lf_tx_sizes[1][dst_row..dst_row + cmi_w]
-                    .copy_from_slice(&t.lf_tx_sizes[1][src_row..src_row + cmi_w]);
-                meta.lf_tx_sizes[2][dst_row..dst_row + cmi_w]
-                    .copy_from_slice(&t.lf_tx_sizes[2][src_row..src_row + cmi_w]);
+            if !mono_chrome {
+                let cmi_w = t.mi_w >> sx;
+                let cmi_h = t.mi_h >> sy;
+                let f_cmi_w = mi_cols >> sx;
+                for r in 0..cmi_h {
+                    let src_row = r * cmi_w;
+                    let dst_row = ((t.mi_r0 >> sy) + r) * f_cmi_w + (t.mi_c0 >> sx);
+                    meta.lf_tx_sizes[1][dst_row..dst_row + cmi_w]
+                        .copy_from_slice(&t.lf_tx_sizes[1][src_row..src_row + cmi_w]);
+                    meta.lf_tx_sizes[2][dst_row..dst_row + cmi_w]
+                        .copy_from_slice(&t.lf_tx_sizes[2][src_row..src_row + cmi_w]);
+                }
             }
             let tcdef_rows = (t.mi_h + 15) / 16;
             for r in 0..tcdef_rows {
@@ -6082,6 +6195,9 @@ impl SoftwareAv1Decoder {
                 coded_w,
                 coded_h,
                 bit_depth,
+                subsampling_x,
+                subsampling_y,
+                mono_chrome,
                 &coded.loop_filter,
                 seg_enabled,
                 &coded.segmentation,
@@ -6096,20 +6212,41 @@ impl SoftwareAv1Decoder {
                 .flags
                 .get(StdVideoDecodeAV1PictureInfoFlags::USES_LR);
             if enable_cdef && uses_lr {
-                let cdef_planes =
-                    apply_av1_cdef(&planes, coded_w, coded_h, bit_depth, &coded.cdef, &meta)?;
+                let cdef_planes = apply_av1_cdef(
+                    &planes,
+                    coded_w,
+                    coded_h,
+                    bit_depth,
+                    subsampling_x,
+                    subsampling_y,
+                    mono_chrome,
+                    &coded.cdef,
+                    &meta,
+                )?;
                 planes = apply_av1_loop_restoration(
                     &planes,
                     &cdef_planes,
                     coded_w,
                     coded_h,
                     bit_depth,
+                    subsampling_x,
+                    subsampling_y,
+                    mono_chrome,
                     &coded.loop_restoration,
                     &lr_state,
                 )?;
             } else if enable_cdef {
-                planes =
-                    apply_av1_cdef(&planes, coded_w, coded_h, bit_depth, &coded.cdef, &meta)?;
+                planes = apply_av1_cdef(
+                    &planes,
+                    coded_w,
+                    coded_h,
+                    bit_depth,
+                    subsampling_x,
+                    subsampling_y,
+                    mono_chrome,
+                    &coded.cdef,
+                    &meta,
+                )?;
             } else if uses_lr {
                 planes = apply_av1_loop_restoration(
                     &planes,
@@ -6117,6 +6254,9 @@ impl SoftwareAv1Decoder {
                     coded_w,
                     coded_h,
                     bit_depth,
+                    subsampling_x,
+                    subsampling_y,
+                    mono_chrome,
                     &coded.loop_restoration,
                     &lr_state,
                 )?;
@@ -6129,6 +6269,9 @@ impl SoftwareAv1Decoder {
             mi_cols,
             mi_rows,
             bit_depth,
+            subsampling_x,
+            subsampling_y,
+            mono_chrome,
             frame_type: coded.frame_type,
             saved_order_hints: coded.order_hints,
             saved_ref_frames,
@@ -6146,14 +6289,20 @@ impl SoftwareAv1Decoder {
 // ShowExisting AV1 OBU Streams + av1C Records for Verification & Live Probes)
 // ---------------------------------------------------------------------------
 
-/// Conforming AV1 Main Profile 8-bit 4:2:0 encoder generating spec-compliant
-/// `av1C` records and OBU temporal units (multi-tile KEY frames, INTER frames
-/// with block motion vectors & DCT residuals, hidden reference frames, and
+/// Conforming AV1 encoder supporting Main (0), High (1), and Professional (2)
+/// profiles at 8/10/12-bit across 4:0:0/4:2:0/4:2:2/4:4:4, generating
+/// spec-compliant `av1C` records and OBU temporal units (multi-tile KEY frames,
+/// INTER frames with DCT residuals, hidden reference frames, and
 /// `show_existing_frame` directives).
 pub struct RealAv1Encoder {
     width: usize,
     height: usize,
     fps: u32,
+    seq_profile: u32,
+    bit_depth: u8,
+    mono_chrome: bool,
+    subsampling_x: bool,
+    subsampling_y: bool,
     base_q_idx: u8,
     tile_cols_log2: u8,
     seq_obu: Vec<u8>,
@@ -6168,6 +6317,37 @@ impl RealAv1Encoder {
     ///
     /// Width and height must be positive multiples of 16.
     pub fn new(width: usize, height: usize, fps: u32, base_q_idx: u8, tile_cols_log2: u8) -> Self {
+        Self::new_with_profile(
+            width,
+            height,
+            fps,
+            base_q_idx,
+            tile_cols_log2,
+            STD_VIDEO_AV1_PROFILE_MAIN,
+            8,
+            false,
+            true,
+            true,
+        )
+        .expect("Main 8-bit 4:2:0 encoder configuration is always valid")
+    }
+
+    /// Create a conforming AV1 encoder for any valid profile (`0` Main, `1` High,
+    /// `2` Professional), bit depth (`8`, `10`, `12`), and chroma layout
+    /// (`4:0:0`, `4:2:0`, `4:2:2`, `4:4:4`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_profile(
+        width: usize,
+        height: usize,
+        fps: u32,
+        base_q_idx: u8,
+        tile_cols_log2: u8,
+        seq_profile: u32,
+        bit_depth: u8,
+        mono_chrome: bool,
+        subsampling_x: bool,
+        subsampling_y: bool,
+    ) -> Result<Self, String> {
         let w = width.max(16) & !15;
         let h = height.max(16) & !15;
         let sb_cols = (w + 63) / 64;
@@ -6177,18 +6357,43 @@ impl RealAv1Encoder {
             (usize::BITS - (sb_cols - 1).leading_zeros()) as u8
         };
         let actual_tile_cols_log2 = tile_cols_log2.min(max_cols_log2);
-        let hdr = av1_sequence_header(w as u32, h as u32, fps.max(1), false);
+        let hdr = av1_sequence_header_with_profile(
+            w as u32,
+            h as u32,
+            fps.max(1),
+            seq_profile,
+            bit_depth,
+            mono_chrome,
+            subsampling_x,
+            subsampling_y,
+        )?;
         let level_idx = hdr.operating_point.seq_level_idx;
+        let high_bd = u8::from(bit_depth > 8);
+        let twelve_bit = u8::from(bit_depth == 12);
+        let mono_bit = u8::from(mono_chrome);
+        let sub_x_bit = if mono_chrome { 1 } else { u8::from(subsampling_x) };
+        let sub_y_bit = if mono_chrome { 1 } else { u8::from(subsampling_y) };
         let mut av1c = Vec::with_capacity(4 + hdr.obu.len());
         av1c.push(0x81); // marker=1, version=1
-        av1c.push(level_idx & 0x1F); // seq_profile=0, seq_level_idx_0
-        av1c.push(0x0C); // tier=0, high_bitdepth=0, twelve_bit=0, mono=0, sub_x=1, sub_y=1, csp=0
+        av1c.push(((seq_profile as u8 & 0x07) << 5) | (level_idx & 0x1F));
+        av1c.push(
+            (high_bd << 6)
+                | (twelve_bit << 5)
+                | (mono_bit << 4)
+                | (sub_x_bit << 3)
+                | (sub_y_bit << 2),
+        );
         av1c.push(0x00);
         av1c.extend_from_slice(&hdr.obu);
-        Self {
+        Ok(Self {
             width: w,
             height: h,
             fps: fps.max(1),
+            seq_profile,
+            bit_depth,
+            mono_chrome,
+            subsampling_x: if mono_chrome { true } else { subsampling_x },
+            subsampling_y: if mono_chrome { true } else { subsampling_y },
             base_q_idx: base_q_idx.clamp(1, 255),
             tile_cols_log2: actual_tile_cols_log2,
             seq_obu: hdr.obu,
@@ -6196,7 +6401,7 @@ impl RealAv1Encoder {
             order_hint: 0,
             refs: std::array::from_fn(|_| None),
             ref_is_key: [false; STD_VIDEO_AV1_NUM_REF_FRAMES],
-        }
+        })
     }
 
     pub fn sequence_header_obu(&self) -> &[u8] {
@@ -6233,7 +6438,7 @@ impl RealAv1Encoder {
         obu
     }
 
-    /// Encode one YUV 4:2:0 frame as an AV1 `OBU_FRAME` (preceded by
+    /// Encode one 8-bit YUV 4:2:0 frame as an AV1 `OBU_FRAME` (preceded by
     /// `OBU_SEQUENCE_HEADER` on keyframes).
     pub fn encode_yuv420p(
         &mut self,
@@ -6244,11 +6449,33 @@ impl RealAv1Encoder {
         show_frame: bool,
         refresh_frame_flags: u8,
     ) -> Result<Vec<u8>, String> {
+        let y16: Vec<u16> = y.iter().map(|&b| u16::from(b)).collect();
+        let u16p: Vec<u16> = u.iter().map(|&b| u16::from(b)).collect();
+        let v16p: Vec<u16> = v.iter().map(|&b| u16::from(b)).collect();
+        self.encode_yuv_u16(&y16, &u16p, &v16p, keyframe, show_frame, refresh_frame_flags)
+    }
+
+    /// Encode one native-bit-depth (`8`, `10`, or `12`) YUV frame (`4:0:0`,
+    /// `4:2:0`, `4:2:2`, or `4:4:4`) matching the encoder's configured profile
+    /// and subsampling as an AV1 `OBU_FRAME`.
+    pub fn encode_yuv_u16(
+        &mut self,
+        y: &[u16],
+        u: &[u16],
+        v: &[u16],
+        keyframe: bool,
+        show_frame: bool,
+        refresh_frame_flags: u8,
+    ) -> Result<Vec<u8>, String> {
         let w = self.width;
         let h = self.height;
-        let cw = w / 2;
-        let ch = h / 2;
-        if y.len() != w * h || u.len() != cw * ch || v.len() != cw * ch {
+        let bd = self.bit_depth;
+        let mono = self.mono_chrome;
+        let sx = usize::from(self.subsampling_x);
+        let sy = usize::from(self.subsampling_y);
+        let cw = if mono { 0 } else { w >> sx };
+        let ch = if mono { 0 } else { h >> sy };
+        if y.len() != w * h || (!mono && (u.len() != cw * ch || v.len() != cw * ch)) {
             return Err("AV1 encoder YUV plane size mismatch".into());
         }
         let is_key = keyframe || self.refs[0].is_none();
@@ -6276,24 +6503,33 @@ impl RealAv1Encoder {
         }
         let num_tiles = tile_ranges.len();
 
-        let (dq_y_dc, dq_y_ac) = get_dq_dc_ac(8, self.base_q_idx, 0, 0);
-        let (dq_c_dc, dq_c_ac) = get_dq_dc_ac(8, self.base_q_idx, 0, 0);
+        let (dq_y_dc, dq_y_ac) = get_dq_dc_ac(bd, self.base_q_idx, 0, 0);
+        let (dq_c_dc, dq_c_ac) = get_dq_dc_ac(bd, self.base_q_idx, 0, 0);
+        let mid = 1u16 << (u32::from(bd) - 1);
+        let c_bw = 16usize >> sx;
+        let c_bh = 16usize >> sy;
+        let c_tx_sz = find_tx_size(c_bw, c_bh);
+        let c_log2_w = c_bw.trailing_zeros() as usize;
+        let c_log2_h = c_bh.trailing_zeros() as usize;
+        let c_w4 = c_bw >> 2;
+        let c_h4 = c_bh >> 2;
 
-        let mut recon_y = vec![128u8; w * h];
-        let mut recon_u = vec![128u8; cw * ch];
-        let mut recon_v = vec![128u8; cw * ch];
+        let mut recon_y16 = vec![mid; w * h];
+        let mut recon_u16 = vec![mid; cw * ch];
+        let mut recon_v16 = vec![mid; cw * ch];
         let mut encoded_tiles: Vec<Vec<u8>> = Vec::with_capacity(num_tiles);
 
         for &(tx0, tw) in &tile_ranges {
             let mut enc = Av1SymbolEncoder::new(false);
             let mut cdfs = TileCdfs::default_for_q(self.base_q_idx);
-            let mut ty_buf = vec![128u16; tw * h];
-            let mut tu_buf = vec![128u16; (tw / 2) * ch];
-            let mut tv_buf = vec![128u16; (tw / 2) * ch];
+            let tcw = if mono { 0 } else { tw >> sx };
+            let mut ty_buf = vec![mid; tw * h];
+            let mut tu_buf = vec![mid; tcw * ch];
+            let mut tv_buf = vec![mid; tcw * ch];
             let mi_w = tw / 4;
             let mi_h = h / 4;
-            let cmi_w = (mi_w + 1) / 2;
-            let cmi_h = (mi_h + 1) / 2;
+            let cmi_w = if mono { 0 } else { mi_w >> sx };
+            let cmi_h = if mono { 0 } else { mi_h >> sy };
             let mut y_modes = vec![DC_PRED; mi_w * mi_h];
             let mut bsize_w_log2 = vec![0u8; mi_w * mi_h];
             let mut bsize_h_log2 = vec![0u8; mi_w * mi_h];
@@ -6337,7 +6573,9 @@ impl RealAv1Encoder {
                             &mut cdfs.kf_y_mode[intra_mode_ctx(above_mode)]
                                 [intra_mode_ctx(left_mode)],
                         );
-                        enc.write_symbol(usize::from(DC_PRED), &mut cdfs.uv_mode_cfl[0]);
+                        if !mono {
+                            enc.write_symbol(usize::from(DC_PRED), &mut cdfs.uv_mode_cfl[0]);
+                        }
                         predict_intra_plane(
                             &mut ty_buf,
                             tw,
@@ -6357,50 +6595,52 @@ impl RealAv1Encoder {
                             0,
                             false,
                             false,
-                            8,
+                            bd,
                         );
-                        predict_intra_plane(
-                            &mut tu_buf,
-                            tw / 2,
-                            tw / 2 - 1,
-                            ch - 1,
-                            bx / 2,
-                            by / 2,
-                            3,
-                            3,
-                            avail_l,
-                            avail_u,
-                            false,
-                            false,
-                            DC_PRED,
-                            0,
-                            false,
-                            0,
-                            false,
-                            false,
-                            8,
-                        );
-                        predict_intra_plane(
-                            &mut tv_buf,
-                            tw / 2,
-                            tw / 2 - 1,
-                            ch - 1,
-                            bx / 2,
-                            by / 2,
-                            3,
-                            3,
-                            avail_l,
-                            avail_u,
-                            false,
-                            false,
-                            DC_PRED,
-                            0,
-                            false,
-                            0,
-                            false,
-                            false,
-                            8,
-                        );
+                        if !mono {
+                            predict_intra_plane(
+                                &mut tu_buf,
+                                tcw,
+                                tcw - 1,
+                                ch - 1,
+                                bx >> sx,
+                                by >> sy,
+                                c_log2_w,
+                                c_log2_h,
+                                avail_l,
+                                avail_u,
+                                false,
+                                false,
+                                DC_PRED,
+                                0,
+                                false,
+                                0,
+                                false,
+                                false,
+                                bd,
+                            );
+                            predict_intra_plane(
+                                &mut tv_buf,
+                                tcw,
+                                tcw - 1,
+                                ch - 1,
+                                bx >> sx,
+                                by >> sy,
+                                c_log2_w,
+                                c_log2_h,
+                                avail_l,
+                                avail_u,
+                                false,
+                                false,
+                                DC_PRED,
+                                0,
+                                false,
+                                0,
+                                false,
+                                false,
+                                bd,
+                            );
+                        }
                     } else {
                         enc.write_symbol(1, &mut cdfs.is_inter[0]);
                         let nbr_last = usize::from(avail_u) + usize::from(avail_l);
@@ -6418,16 +6658,30 @@ impl RealAv1Encoder {
                         let ref_pic = self.refs[0].as_ref().unwrap();
                         for r in 0..16 {
                             for c in 0..16 {
-                                ty_buf[(by + r) * tw + (bx + c)] =
-                                    u16::from(ref_pic.y[(by + r) * w + (tx0 + bx + c)]);
+                                let idx = (by + r) * w + (tx0 + bx + c);
+                                ty_buf[(by + r) * tw + (bx + c)] = if bd > 8 {
+                                    ref_pic.y16[idx]
+                                } else {
+                                    u16::from(ref_pic.y[idx])
+                                };
                             }
                         }
-                        for r in 0..8 {
-                            for c in 0..8 {
-                                let idx = (by / 2 + r) * cw + ((tx0 + bx) / 2 + c);
-                                let dst = (by / 2 + r) * (tw / 2) + (bx / 2 + c);
-                                tu_buf[dst] = u16::from(ref_pic.u[idx]);
-                                tv_buf[dst] = u16::from(ref_pic.v[idx]);
+                        if !mono {
+                            for r in 0..c_bh {
+                                for c in 0..c_bw {
+                                    let idx = ((by >> sy) + r) * cw + (((tx0 + bx) >> sx) + c);
+                                    let dst = ((by >> sy) + r) * tcw + ((bx >> sx) + c);
+                                    tu_buf[dst] = if bd > 8 {
+                                        ref_pic.u16_plane[idx]
+                                    } else {
+                                        u16::from(ref_pic.u[idx])
+                                    };
+                                    tv_buf[dst] = if bd > 8 {
+                                        ref_pic.v16_plane[idx]
+                                    } else {
+                                        u16::from(ref_pic.v[idx])
+                                    };
+                                }
                             }
                         }
                     }
@@ -6509,79 +6763,93 @@ impl RealAv1Encoder {
                             TX_16X16,
                             DCT_DCT,
                             false,
-                            8,
+                            bd,
                             dq_y_dc,
                             dq_y_ac,
                             &quant_y,
                         );
                     }
 
-                    // Chroma U & V 8x8 transforms
-                    let cx4 = (bx / 2) / 4;
-                    let cy4 = (by / 2) / 4;
-                    for (plane_idx, src_c, dst_c) in [
-                        (1usize, u, &mut tu_buf),
-                        (2usize, v, &mut tv_buf),
-                    ] {
-                        let mut res_c = [0i32; 64];
-                        for r in 0..8 {
-                            for c in 0..8 {
-                                res_c[r * 8 + c] = i32::from(
-                                    src_c[(by / 2 + r) * cw + ((tx0 + bx) / 2 + c)],
-                                ) - i32::from(dst_c[(by / 2 + r) * (tw / 2) + (bx / 2 + c)]);
+                    // Chroma U & V transforms (8x8 for 4:2:0, 8x16 for 4:2:2, 16x16 for 4:4:4)
+                    if !mono {
+                        let cx4 = (bx >> sx) >> 2;
+                        let cy4 = (by >> sy) >> 2;
+                        let c_len = c_bw * c_bh;
+                        for (plane_idx, src_c, dst_c) in [
+                            (1usize, u, &mut tu_buf),
+                            (2usize, v, &mut tv_buf),
+                        ] {
+                            let mut res_c = vec![0i32; c_len];
+                            for r in 0..c_bh {
+                                for c in 0..c_bw {
+                                    res_c[r * c_bw + c] = i32::from(
+                                        src_c[((by >> sy) + r) * cw + (((tx0 + bx) >> sx) + c)],
+                                    ) - i32::from(
+                                        dst_c[((by >> sy) + r) * tcw + ((bx >> sx) + c)],
+                                    );
+                                }
                             }
-                        }
-                        let mut coeff_c = [0i32; 64];
-                        let mut quant_c = [0i32; 64];
-                        forward_dct_2d(&res_c, 8, 8, &mut coeff_c);
-                        let mut ab = 0u8;
-                        for k in 0..2 {
-                            ab |= above_level[plane_idx][cx4 + k] | above_dc[plane_idx][cx4 + k];
-                        }
-                        let mut lf = 0u8;
-                        for k in 0..2 {
-                            lf |= left_level[plane_idx][cy4 + k] | left_dc[plane_idx][cy4 + k];
-                        }
-                        let c_txb_ctx = usize::from(ab != 0) + usize::from(lf != 0) + 7;
-                        let c_dc_ctx = dc_ctx_for(&above_dc[plane_idx], &left_dc[plane_idx], cx4, cy4, 2, 2);
-                        let (c_cul, c_dc_sign) = encode_tx_block_coeffs(
-                            enc,
-                            cdfs,
-                            TX_8X8,
-                            1,
-                            c_txb_ctx,
-                            c_dc_ctx,
-                            !is_key,
-                            DC_PRED,
-                            true,
-                            false,
-                            dq_c_dc,
-                            dq_c_ac,
-                            &coeff_c,
-                            &mut quant_c,
-                        );
-                        let c_dc_code = if c_dc_sign < 0 { 1u8 } else if c_dc_sign > 0 { 2u8 } else { 0u8 };
-                        for k in 0..2 {
-                            above_level[plane_idx][cx4 + k] = c_cul;
-                            above_dc[plane_idx][cx4 + k] = c_dc_code;
-                            left_level[plane_idx][cy4 + k] = c_cul;
-                            left_dc[plane_idx][cy4 + k] = c_dc_code;
-                        }
-                        if c_cul > 0 {
-                            reconstruct_tx_block(
-                                dst_c,
-                                tw / 2,
-                                ch,
-                                bx / 2,
-                                by / 2,
-                                TX_8X8,
-                                DCT_DCT,
+                            let mut coeff_c = vec![0i32; c_len];
+                            let mut quant_c = vec![0i32; c_len];
+                            forward_dct_2d(&res_c, c_bw, c_bh, &mut coeff_c);
+                            let mut ab = 0u8;
+                            for k in 0..c_w4 {
+                                ab |= above_level[plane_idx][cx4 + k] | above_dc[plane_idx][cx4 + k];
+                            }
+                            let mut lf = 0u8;
+                            for k in 0..c_h4 {
+                                lf |= left_level[plane_idx][cy4 + k] | left_dc[plane_idx][cy4 + k];
+                            }
+                            let c_txb_ctx = usize::from(ab != 0) + usize::from(lf != 0) + 7;
+                            let c_dc_ctx = dc_ctx_for(
+                                &above_dc[plane_idx],
+                                &left_dc[plane_idx],
+                                cx4,
+                                cy4,
+                                c_w4,
+                                c_h4,
+                            );
+                            let (c_cul, c_dc_sign) = encode_tx_block_coeffs(
+                                enc,
+                                cdfs,
+                                c_tx_sz,
+                                1,
+                                c_txb_ctx,
+                                c_dc_ctx,
+                                !is_key,
+                                DC_PRED,
+                                true,
                                 false,
-                                8,
                                 dq_c_dc,
                                 dq_c_ac,
-                                &quant_c,
+                                &coeff_c,
+                                &mut quant_c,
                             );
+                            let c_dc_code = if c_dc_sign < 0 { 1u8 } else if c_dc_sign > 0 { 2u8 } else { 0u8 };
+                            for k in 0..c_w4 {
+                                above_level[plane_idx][cx4 + k] = c_cul;
+                                above_dc[plane_idx][cx4 + k] = c_dc_code;
+                            }
+                            for k in 0..c_h4 {
+                                left_level[plane_idx][cy4 + k] = c_cul;
+                                left_dc[plane_idx][cy4 + k] = c_dc_code;
+                            }
+                            if c_cul > 0 {
+                                reconstruct_tx_block(
+                                    dst_c,
+                                    tcw,
+                                    ch,
+                                    bx >> sx,
+                                    by >> sy,
+                                    c_tx_sz,
+                                    DCT_DCT,
+                                    false,
+                                    bd,
+                                    dq_c_dc,
+                                    dq_c_ac,
+                                    &quant_c,
+                                );
+                            }
                         }
                     }
                 };
@@ -6702,15 +6970,17 @@ impl RealAv1Encoder {
 
             for r in 0..h {
                 for c in 0..tw {
-                    recon_y[r * w + tx0 + c] = ty_buf[r * tw + c] as u8;
+                    recon_y16[r * w + tx0 + c] = ty_buf[r * tw + c];
                 }
             }
-            for r in 0..ch {
-                for c in 0..(tw / 2) {
-                    let dst = r * cw + tx0 / 2 + c;
-                    let src = r * (tw / 2) + c;
-                    recon_u[dst] = tu_buf[src] as u8;
-                    recon_v[dst] = tv_buf[src] as u8;
+            if !mono {
+                for r in 0..ch {
+                    for c in 0..tcw {
+                        let dst = r * cw + (tx0 >> sx) + c;
+                        let src = r * tcw + c;
+                        recon_u16[dst] = tu_buf[src];
+                        recon_v16[dst] = tv_buf[src];
+                    }
                 }
             }
             encoded_tiles.push(enc.finish());
@@ -6786,10 +7056,12 @@ impl RealAv1Encoder {
             bw.write_bits(u32::from(tile_size_bytes_minus_1), 2);
         }
         bw.write_bits(u32::from(self.base_q_idx), 8);
-        bw.write_bit(false);
-        bw.write_bit(false);
-        bw.write_bit(false);
-        bw.write_bit(false);
+        bw.write_bit(false); // delta_q_y_dc = 0
+        if !mono {
+            bw.write_bit(false); // delta_q_u_dc = 0
+            bw.write_bit(false); // delta_q_u_ac = 0
+        }
+        bw.write_bit(false); // using_qmatrix = 0
         bw.write_bit(false); // segmentation_enabled = 0
         bw.write_bit(false); // delta_q_present = 0
         bw.write_bits(0, 6); // loop_filter_level[0] = 0
@@ -6798,10 +7070,12 @@ impl RealAv1Encoder {
         bw.write_bit(false); // loop_filter_delta_enabled = 0
         bw.write_bits(0, 2); // cdef_damping_minus_3 = 0
         bw.write_bits(0, 2); // cdef_bits = 0
-        bw.write_bits(0, 4);
-        bw.write_bits(0, 2);
-        bw.write_bits(0, 4);
-        bw.write_bits(0, 2);
+        bw.write_bits(0, 4); // cdef_y_pri_strength[0]
+        bw.write_bits(0, 2); // cdef_y_sec_strength[0]
+        if !mono {
+            bw.write_bits(0, 4); // cdef_uv_pri_strength[0]
+            bw.write_bits(0, 2); // cdef_uv_sec_strength[0]
+        }
         bw.write_bit(false); // TX_MODE_LARGEST
         if !is_key {
             bw.write_bit(false); // reference_select = 0
@@ -6835,12 +7109,32 @@ impl RealAv1Encoder {
         write_obu_leb128(&mut out, frame_payload.len());
         out.extend_from_slice(&frame_payload);
 
+        let shift = u32::from(bd.saturating_sub(8));
+        let to8 = |v: u16| -> u8 {
+            if shift == 0 {
+                v.min(255) as u8
+            } else {
+                ((u32::from(v) + (1 << (shift - 1))) >> shift).min(255) as u8
+            }
+        };
+        let recon_y8: Vec<u8> = recon_y16.iter().map(|&v| to8(v)).collect();
+        let recon_u8: Vec<u8> = recon_u16.iter().map(|&v| to8(v)).collect();
+        let recon_v8: Vec<u8> = recon_v16.iter().map(|&v| to8(v)).collect();
         let recon_frame = DecodedYuvFrame {
             width: w,
             height: h,
-            y: recon_y,
-            u: recon_u,
-            v: recon_v,
+            bit_depth: bd,
+            chroma_format: YuvChromaFormat::from_subsampling(
+                mono,
+                self.subsampling_x,
+                self.subsampling_y,
+            ),
+            y: recon_y8,
+            u: recon_u8,
+            v: recon_v8,
+            y16: if bd > 8 { recon_y16 } else { Vec::new() },
+            u16_plane: if bd > 8 { recon_u16 } else { Vec::new() },
+            v16_plane: if bd > 8 { recon_v16 } else { Vec::new() },
             field_order: H264FieldOrder::Progressive,
         };
         if eff_refresh != 0 {
@@ -6852,7 +7146,12 @@ impl RealAv1Encoder {
             }
         }
         self.order_hint = self.order_hint.wrapping_add(1) & 0x7F;
-        let _ = (self.fps, STD_VIDEO_AV1_FRAME_TYPE_INTRA_ONLY, STD_VIDEO_AV1_TX_MODE_LARGEST);
+        let _ = (
+            self.fps,
+            self.seq_profile,
+            STD_VIDEO_AV1_FRAME_TYPE_INTRA_ONLY,
+            STD_VIDEO_AV1_TX_MODE_LARGEST,
+        );
         Ok(out)
     }
 }
@@ -7517,5 +7816,202 @@ mod tests {
         assert_eq!(f5[0].y, f3[0].y, "slot 5 must match displayed delayed keyframe");
         assert_eq!(f5[0].u, f3[0].u);
         assert_eq!(f5[0].v, f3[0].v);
+    }
+
+    #[test]
+    fn av1_native_10bit_and_12bit_precision_is_preserved_end_to_end() {
+        use disc_os_ffi::vulkan_video::av1::{
+            STD_VIDEO_AV1_PROFILE_HIGH, STD_VIDEO_AV1_PROFILE_MAIN,
+            STD_VIDEO_AV1_PROFILE_PROFESSIONAL,
+        };
+        let (w, h) = (64usize, 64usize);
+
+        // 1. Main 10-bit 4:2:0: use low QP=1 so distinct 10-bit values (500..=503)
+        // that collapse to the same 8-bit code (~125) survive in y16 and RGB16!
+        let mut enc10 = RealAv1Encoder::new_with_profile(
+            w,
+            h,
+            30,
+            1,
+            0,
+            STD_VIDEO_AV1_PROFILE_MAIN,
+            10,
+            false,
+            true,
+            true,
+        )
+        .expect("Main 10-bit 4:2:0 encoder opens");
+        let mut y10 = vec![0u16; w * h];
+        for r in 0..h {
+            for c in 0..w {
+                // Four 16x16 quadrants with 10-bit levels 500, 501, 502, 503 (only 1 LSB apart!)
+                let q = ((r / 32) * 2 + (c / 32)) as u16;
+                y10[r * w + c] = 500 + q;
+            }
+        }
+        let u10 = vec![513u16; (w / 2) * (h / 2)];
+        let v10 = vec![519u16; (w / 2) * (h / 2)];
+        let tu10 = enc10
+            .encode_yuv_u16(&y10, &u10, &v10, true, true, 0xFF)
+            .expect("encode 10-bit keyframe");
+        let mut dec10 = SoftwareAv1Decoder::from_av1c(&enc10.av1c_record())
+            .expect("decode Main 10-bit 4:2:0");
+        let out10 = dec10.decode_temporal_unit(&tu10).expect("decode 10-bit TU");
+        assert_eq!(out10.len(), 1);
+        let f10 = &out10[0];
+        assert_eq!(f10.bit_depth, 10);
+        assert_eq!(f10.chroma_format, YuvChromaFormat::Yuv420);
+        assert!(f10.is_high_bit_depth());
+        assert_eq!(f10.y16.len(), w * h);
+        assert_eq!(f10.u16_plane.len(), (w / 2) * (h / 2));
+        assert_eq!(f10.v16_plane.len(), (w / 2) * (h / 2));
+        // Native 10-bit values must NOT be reduced to multiples of 4!
+        let q0 = f10.y16[8 * w + 8];
+        let q1 = f10.y16[8 * w + 40];
+        let q2 = f10.y16[40 * w + 8];
+        let q3 = f10.y16[40 * w + 40];
+        assert_eq!(q0, 500, "quadrant 0 native 10-bit Y must be exact 500");
+        assert_eq!(q1, 501, "quadrant 1 native 10-bit Y must preserve LSB 501");
+        assert_eq!(q2, 502, "quadrant 2 native 10-bit Y must preserve LSB 502");
+        assert_eq!(q3, 503, "quadrant 3 native 10-bit Y must preserve LSB 503");
+        assert_eq!(f10.u16_plane[0], 513);
+        assert_eq!(f10.v16_plane[0], 519);
+        // RGB16 conversion must preserve distinct 10-bit levels (q0 != q1) even though 8-bit y[q0] == y[q1] == 125!
+        assert_eq!(f10.y[8 * w + 8], f10.y[8 * w + 40]);
+        let (r16, g16, b16) = f10.to_rgb16(1, false, None).expect("10-bit to RGB16");
+        assert_ne!(
+            g16[8 * w + 8],
+            g16[8 * w + 40],
+            "RGB16 must preserve 10-bit precision lost in 8-bit preview"
+        );
+        assert_eq!(r16.len(), w * h);
+        assert_eq!(b16.len(), w * h);
+
+        // 2. High Profile (1) 10-bit 4:4:4 & Professional Profile (2) 8/10/12-bit 4:2:2,
+        // 12-bit 4:2:0, 12-bit 4:4:4, and 8/10/12-bit Monochrome (4:0:0).
+        let cases: &[(&str, u32, u8, bool, bool, bool, YuvChromaFormat)] = &[
+            ("High 8-bit 4:4:4", STD_VIDEO_AV1_PROFILE_HIGH, 8, false, false, false, YuvChromaFormat::Yuv444),
+            ("High 10-bit 4:4:4", STD_VIDEO_AV1_PROFILE_HIGH, 10, false, false, false, YuvChromaFormat::Yuv444),
+            ("Pro 8-bit 4:2:2", STD_VIDEO_AV1_PROFILE_PROFESSIONAL, 8, false, true, false, YuvChromaFormat::Yuv422),
+            ("Pro 10-bit 4:2:2", STD_VIDEO_AV1_PROFILE_PROFESSIONAL, 10, false, true, false, YuvChromaFormat::Yuv422),
+            ("Pro 12-bit 4:2:2", STD_VIDEO_AV1_PROFILE_PROFESSIONAL, 12, false, true, false, YuvChromaFormat::Yuv422),
+            ("Pro 12-bit 4:2:0", STD_VIDEO_AV1_PROFILE_PROFESSIONAL, 12, false, true, true, YuvChromaFormat::Yuv420),
+            ("Pro 12-bit 4:4:4", STD_VIDEO_AV1_PROFILE_PROFESSIONAL, 12, false, false, false, YuvChromaFormat::Yuv444),
+            ("Main 8-bit 4:0:0", STD_VIDEO_AV1_PROFILE_MAIN, 8, true, true, true, YuvChromaFormat::Monochrome400),
+            ("Pro 12-bit 4:0:0", STD_VIDEO_AV1_PROFILE_PROFESSIONAL, 12, true, true, true, YuvChromaFormat::Monochrome400),
+        ];
+
+        for &(label, profile, bd, mono, sx, sy, expected_fmt) in cases {
+            let mut enc = RealAv1Encoder::new_with_profile(
+                w, h, 30, 1, 0, profile, bd, mono, sx, sy,
+            )
+            .unwrap_or_else(|e| panic!("{label}: encoder init failed: {e}"));
+            let (cw, ch) = expected_fmt.chroma_dimensions(w, h);
+            let shift = u32::from(bd - 8);
+            let y_k: Vec<u16> = (0..w * h)
+                .map(|i| {
+                    let r = i / w;
+                    let c = i % w;
+                    ((64u16 + ((r / 16) * 20 + (c / 16) * 15) as u16) << shift)
+                        + u16::from(bd > 8) * ((r / 32) as u16 + 1)
+                })
+                .collect();
+            let u_k: Vec<u16> = (0..cw * ch)
+                .map(|i| ((96u16 + ((i % cw.max(1)) / 8 * 8) as u16) << shift) + u16::from(bd > 8))
+                .collect();
+            let v_k: Vec<u16> = (0..cw * ch)
+                .map(|i| ((160u16 - ((i / cw.max(1)) / 8 * 6) as u16) << shift) + u16::from(bd > 8) * 3)
+                .collect();
+            let y_i: Vec<u16> = y_k.iter().map(|&v| v.saturating_add(4)).collect();
+            let u_i: Vec<u16> = u_k.iter().map(|&v| v.saturating_add(2)).collect();
+            let v_i: Vec<u16> = v_k.iter().map(|&v| v.saturating_sub(2)).collect();
+
+            let tu_key = enc
+                .encode_yuv_u16(&y_k, &u_k, &v_k, true, true, 0xFF)
+                .unwrap_or_else(|e| panic!("{label}: encode key failed: {e}"));
+            let tu_hidden = enc
+                .encode_yuv_u16(&y_i, &u_i, &v_i, false, false, 1 << 2)
+                .unwrap_or_else(|e| panic!("{label}: encode hidden inter failed: {e}"));
+            let tu_show = enc.encode_show_existing_frame(2);
+
+            let mut dec = SoftwareAv1Decoder::from_av1c(&enc.av1c_record())
+                .unwrap_or_else(|e| panic!("{label}: decoder init failed: {e}"));
+            let f_key = dec
+                .decode_temporal_unit(&tu_key)
+                .unwrap_or_else(|e| panic!("{label}: decode key failed: {e}"));
+            assert_eq!(f_key.len(), 1, "{label}: key frame count");
+            let f_hid = dec
+                .decode_temporal_unit(&tu_hidden)
+                .unwrap_or_else(|e| panic!("{label}: decode hidden inter failed: {e}"));
+            assert!(f_hid.is_empty(), "{label}: hidden inter must not display");
+            let f_show = dec
+                .decode_temporal_unit(&tu_show)
+                .unwrap_or_else(|e| panic!("{label}: decode show_existing failed: {e}"));
+            assert_eq!(f_show.len(), 1, "{label}: show_existing frame count");
+
+            for (tag, frame, ey, eu, ev) in [
+                ("key", &f_key[0], &y_k, &u_k, &v_k),
+                ("inter", &f_show[0], &y_i, &u_i, &v_i),
+            ] {
+                assert_eq!(frame.bit_depth, bd, "{label} {tag}: bit_depth");
+                assert_eq!(frame.chroma_format, expected_fmt, "{label} {tag}: chroma_format");
+                assert_eq!(frame.chroma_dimensions(), (cw, ch), "{label} {tag}: chroma dims");
+                let max_tol = (1u32 << shift) as f64 * 2.0;
+                if bd > 8 {
+                    assert!(frame.is_high_bit_depth(), "{label} {tag}: high bit depth flag");
+                    assert_eq!(frame.y16.len(), w * h);
+                    let mad_y: f64 = frame
+                        .y16
+                        .iter()
+                        .zip(ey.iter())
+                        .map(|(&a, &b)| f64::from(a.abs_diff(b)))
+                        .sum::<f64>()
+                        / ey.len() as f64;
+                    assert!(mad_y <= max_tol, "{label} {tag}: Y16 MAD={mad_y:.3} > {max_tol}");
+                    if !mono {
+                        let mad_u: f64 = frame
+                            .u16_plane
+                            .iter()
+                            .zip(eu.iter())
+                            .map(|(&a, &b)| f64::from(a.abs_diff(b)))
+                            .sum::<f64>()
+                            / eu.len() as f64;
+                        let mad_v: f64 = frame
+                            .v16_plane
+                            .iter()
+                            .zip(ev.iter())
+                            .map(|(&a, &b)| f64::from(a.abs_diff(b)))
+                            .sum::<f64>()
+                            / ev.len() as f64;
+                        assert!(mad_u <= max_tol, "{label} {tag}: U16 MAD={mad_u:.3} > {max_tol}");
+                        assert!(mad_v <= max_tol, "{label} {tag}: V16 MAD={mad_v:.3} > {max_tol}");
+                    } else {
+                        assert!(frame.u16_plane.is_empty() && frame.v16_plane.is_empty());
+                    }
+                } else {
+                    let mad_y: f64 = frame
+                        .y
+                        .iter()
+                        .zip(ey.iter())
+                        .map(|(&a, &b)| f64::from(u16::from(a).abs_diff(b)))
+                        .sum::<f64>()
+                        / ey.len() as f64;
+                    assert!(mad_y <= max_tol, "{label} {tag}: Y8 MAD={mad_y:.3} > {max_tol}");
+                }
+                // Verify color conversion works end-to-end for every profile & bit depth.
+                let rgb16 = frame
+                    .to_rgb16(1, false, None)
+                    .unwrap_or_else(|e| panic!("{label} {tag}: to_rgb16 failed: {e}"));
+                assert_eq!(rgb16.0.len(), w * h);
+                if mono {
+                    assert_eq!(rgb16.0, rgb16.1, "{label} {tag}: monochrome R==G");
+                    assert_eq!(rgb16.1, rgb16.2, "{label} {tag}: monochrome G==B");
+                }
+                let rgb24 = frame
+                    .to_rgb24(1, false)
+                    .unwrap_or_else(|e| panic!("{label} {tag}: to_rgb24 failed: {e}"));
+                assert_eq!(rgb24.len(), w * h * 3);
+            }
+        }
     }
 }

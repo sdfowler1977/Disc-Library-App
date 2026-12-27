@@ -118,6 +118,42 @@ pub const SUBSAMPLED_SIZE_420: [usize; 22] = [
     BLOCK_32X8,  // 64x16
 ];
 
+/// AV1 §5.11.35 `Subsampled_Size[bsize][1][0]` (for 4:2:2 subsampling).
+pub const SUBSAMPLED_SIZE_422: [usize; 22] = [
+    BLOCK_4X4,    // 4x4
+    BLOCK_4X8,    // 4x8
+    BLOCK_4X4,    // 8x4
+    BLOCK_4X8,    // 8x8
+    BLOCK_4X16,   // 8x16
+    BLOCK_8X8,    // 16x8
+    BLOCK_8X16,   // 16x16
+    BLOCK_8X32,   // 16x32
+    BLOCK_16X16,  // 32x16
+    BLOCK_16X32,  // 32x32
+    BLOCK_16X64,  // 32x64
+    BLOCK_32X32,  // 64x32
+    BLOCK_32X64,  // 64x64
+    BLOCK_32X64,  // 64x128 (split at 64-luma boundary -> 32x64 chroma)
+    BLOCK_64X64,  // 128x64
+    BLOCK_64X128, // 128x128
+    BLOCK_4X16,   // 4x16
+    BLOCK_8X4,    // 16x4
+    BLOCK_4X16,   // 8x32 (invalid in 4:2:2; bounded fallback)
+    BLOCK_16X8,   // 32x8
+    BLOCK_8X32,   // 16x64 (invalid in 4:2:2; bounded fallback)
+    BLOCK_32X16,  // 64x16
+];
+
+/// AV1 §5.11.35 `Subsampled_Size[bsize][sub_x][sub_y]` for 4:2:0, 4:2:2, and 4:4:4.
+#[inline]
+pub fn subsampled_size(bsize: usize, sub_x: usize, sub_y: usize) -> usize {
+    match (sub_x != 0, sub_y != 0) {
+        (false, false) => bsize,
+        (true, false) => SUBSAMPLED_SIZE_422[bsize],
+        _ => SUBSAMPLED_SIZE_420[bsize],
+    }
+}
+
 // Transform sizes (AV1 §3 / §10.1)
 pub const TX_4X4: usize = 0;
 pub const TX_8X8: usize = 1;
@@ -190,13 +226,19 @@ pub fn find_tx_size(w: usize, h: usize) -> usize {
     TX_4X4
 }
 
-/// AV1 §5.11.35 `get_tx_size(plane, txSz)` for 4:2:0.
+/// AV1 §5.11.35 `get_tx_size(plane, txSz)` generalized for 4:2:0, 4:2:2, and 4:4:4.
 #[inline]
-pub fn get_plane_tx_size(bsize: usize, plane: usize, luma_tx: usize) -> usize {
+pub fn get_plane_tx_size(
+    bsize: usize,
+    plane: usize,
+    luma_tx: usize,
+    sub_x: usize,
+    sub_y: usize,
+) -> usize {
     if plane == 0 {
         return luma_tx;
     }
-    let uv_tx = MAX_TX_SIZE_RECT[SUBSAMPLED_SIZE_420[bsize]];
+    let uv_tx = MAX_TX_SIZE_RECT[subsampled_size(bsize, sub_x, sub_y)];
     if TX_WIDTH[uv_tx] == 64 || TX_HEIGHT[uv_tx] == 64 {
         if TX_WIDTH[uv_tx] == 16 {
             return TX_16X32;
@@ -1623,7 +1665,7 @@ pub fn predict_intra_plane(
     }
 }
 
-/// AV1 §7.11.5 exact Chroma from Luma (CfL) prediction for 4:2:0.
+/// AV1 §7.11.5 exact Chroma from Luma (CfL) prediction for 4:2:0, 4:2:2, and 4:4:4.
 #[allow(clippy::too_many_arguments)]
 pub fn predict_chroma_from_luma(
     y_buf: &[u16],
@@ -1636,6 +1678,8 @@ pub fn predict_chroma_from_luma(
     max_luma_w: usize,
     max_luma_h: usize,
     alpha: i32,
+    sub_x: usize,
+    sub_y: usize,
     bit_depth: u8,
 ) {
     let w = TX_WIDTH[tx_sz];
@@ -1646,21 +1690,23 @@ pub fn predict_chroma_from_luma(
     let c_h = c_buf.len() / c_stride;
     let mut luma_sub = vec![0i32; w * h];
     let mut luma_avg = 0i32;
+    let step_x = 1usize << sub_x;
+    let step_y = 1usize << sub_y;
+    let luma_shift = (3 - sub_x - sub_y) as u32;
 
     for i in 0..h {
-        let ly = ((start_y + i) << 1).min(max_luma_h.saturating_sub(2));
+        let ly = ((start_y + i) << sub_y).min(max_luma_h.saturating_sub(step_y));
         for j in 0..w {
-            let lx = ((start_x + j) << 1).min(max_luma_w.saturating_sub(2));
-            let y0 = ly.min(y_h - 1);
-            let y1 = (ly + 1).min(y_h - 1);
-            let x0 = lx.min(y_stride - 1);
-            let x1 = (lx + 1).min(y_stride - 1);
-            let t = i32::from(y_buf[y0 * y_stride + x0])
-                + i32::from(y_buf[y0 * y_stride + x1])
-                + i32::from(y_buf[y1 * y_stride + x0])
-                + i32::from(y_buf[y1 * y_stride + x1]);
-            // subX = 1, subY = 1 -> 3 - 1 - 1 = 1
-            let v = t << 1;
+            let lx = ((start_x + j) << sub_x).min(max_luma_w.saturating_sub(step_x));
+            let mut t = 0i32;
+            for dy in 0..step_y {
+                let yy = (ly + dy).min(y_h - 1);
+                for dx in 0..step_x {
+                    let xx = (lx + dx).min(y_stride - 1);
+                    t += i32::from(y_buf[yy * y_stride + xx]);
+                }
+            }
+            let v = t << luma_shift;
             luma_sub[i * w + j] = v;
             luma_avg += v;
         }
@@ -1825,8 +1871,16 @@ pub fn inter_predict_block_u16(
     let iy = y0 as i32 + (mv_y_16 >> 4);
     let fx = (mv_x_16 & 15) as usize;
     let fy = (mv_y_16 & 15) as usize;
-    let inter_round0 = 3u32;
-    let inter_round1 = if is_compound { 7u32 } else { 11u32 };
+    // AV1 §7.11.3.4: InterRound0 = 5 for 12-bit, 3 for 8/10-bit;
+    // InterRound1 = 7 for compound, or (14 - InterRound0) = 9 (12-bit) / 11 (8/10-bit) for single.
+    let inter_round0 = if bit_depth == 12 { 5u32 } else { 3u32 };
+    let inter_round1 = if is_compound {
+        7u32
+    } else if bit_depth == 12 {
+        9u32
+    } else {
+        11u32
+    };
     let kx = subpel_kernel(filter_h, bw, fx);
     let ky = subpel_kernel(filter_v, bh, fy);
 
@@ -1887,6 +1941,9 @@ pub fn apply_av1_loop_filter(
     w: usize,
     h: usize,
     bit_depth: u8,
+    subsampling_x: bool,
+    subsampling_y: bool,
+    mono_chrome: bool,
     lf: &StdVideoAV1LoopFilter,
     seg_enabled: bool,
     seg: &StdVideoAV1Segmentation,
@@ -1947,19 +2004,16 @@ pub fn apply_av1_loop_filter(
         (lvl, limit, blimit, thresh)
     };
 
-    for plane in 0..3 {
+    let num_planes = if mono_chrome { 1 } else { 3 };
+    for plane in 0..num_planes {
         if plane > 0 && lf.loop_filter_level[1 + plane] == 0 {
             continue;
         }
-        let sub_x = usize::from(plane > 0);
-        let sub_y = usize::from(plane > 0);
-        let p_w = if plane == 0 { w } else { (w + 1) >> 1 };
-        let p_h = if plane == 0 { h } else { (h + 1) >> 1 };
-        let tx_cols = if plane == 0 {
-            meta.mi_cols
-        } else {
-            meta.mi_cols >> 1
-        };
+        let sub_x = usize::from(plane > 0 && subsampling_x);
+        let sub_y = usize::from(plane > 0 && subsampling_y);
+        let p_w = (w + sub_x) >> sub_x;
+        let p_h = (h + sub_y) >> sub_y;
+        let tx_cols = (meta.mi_cols + sub_x) >> sub_x;
         let row_step = 1usize << sub_y;
         let col_step = 1usize << sub_x;
 
@@ -1986,7 +2040,7 @@ pub fn apply_av1_loop_filter(
                         let plane_size = if plane == 0 {
                             mi_size
                         } else {
-                            SUBSAMPLED_SIZE_420[mi_size]
+                            subsampled_size(mi_size, sub_x, sub_y)
                         };
                         let tx_sz = usize::from(
                             meta.lf_tx_sizes[plane][(row >> sub_y) * tx_cols + (col >> sub_x)],
@@ -2302,19 +2356,28 @@ pub fn try_clone_planes(src: &[Vec<u16>; 3], label: &str) -> Result<[Vec<u16>; 3
     Ok(out)
 }
 
+/// AV1 §7.15 `Cdef_Uv_Dir[1][0]` direction mapping for 4:2:2 chroma.
+const CDEF_UV_DIR_422: [usize; 8] = [7, 0, 2, 4, 5, 6, 6, 6];
+
+#[allow(clippy::too_many_arguments)]
 pub fn apply_av1_cdef(
     src: &[Vec<u16>; 3],
     w: usize,
     h: usize,
     bit_depth: u8,
+    subsampling_x: bool,
+    subsampling_y: bool,
+    mono_chrome: bool,
     cdef: &StdVideoAV1CDEF,
     meta: &FrameFilterMeta,
 ) -> Result<[Vec<u16>; 3], String> {
     let mut out = try_clone_planes(src, "AV1 CDEF output")?;
     let coeff_shift = u32::from(bit_depth) - 8;
     let cdef_damping = i32::from(cdef.cdef_damping_minus_3) + 3;
-    let cw = (w + 1) >> 1;
-    let ch = (h + 1) >> 1;
+    let sx = usize::from(subsampling_x);
+    let sy = usize::from(subsampling_y);
+    let cw = (w + sx) >> sx;
+    let ch = (h + sy) >> sy;
 
     let mut r = 0usize;
     while r < meta.mi_rows {
@@ -2352,8 +2415,14 @@ pub fn apply_av1_cdef(
                         let s = i32::from(cdef.cdef_y_sec_strength[idx]);
                         if s == 3 { 4 } else { s }
                     };
-                    let uv_pri_raw = i32::from(cdef.cdef_uv_pri_strength[idx]);
-                    let uv_sec_raw = {
+                    let uv_pri_raw = if mono_chrome {
+                        0
+                    } else {
+                        i32::from(cdef.cdef_uv_pri_strength[idx])
+                    };
+                    let uv_sec_raw = if mono_chrome {
+                        0
+                    } else {
                         let s = i32::from(cdef.cdef_uv_sec_strength[idx]);
                         if s == 3 { 4 } else { s }
                     };
@@ -2382,6 +2451,7 @@ pub fn apply_av1_cdef(
                                 r,
                                 c,
                                 0,
+                                0,
                                 pri_str,
                                 sec_str,
                                 cdef_damping + coeff_shift as i32,
@@ -2391,10 +2461,16 @@ pub fn apply_av1_cdef(
                                 meta.mi_cols,
                             );
                         }
-                        if uv_pri_raw != 0 || uv_sec_raw != 0 {
+                        if !mono_chrome && (uv_pri_raw != 0 || uv_sec_raw != 0) {
                             let pri_str = uv_pri_raw << coeff_shift;
                             let sec_str = uv_sec_raw << coeff_shift;
-                            let dir = if pri_str == 0 { 0 } else { y_dir }; // 4:2:0 Cdef_Uv_Dir[1][1] is identity
+                            let dir = if pri_str == 0 {
+                                0
+                            } else if subsampling_x && !subsampling_y {
+                                CDEF_UV_DIR_422[y_dir]
+                            } else {
+                                y_dir
+                            };
                             let damp = cdef_damping + coeff_shift as i32 - 1;
                             for p in 1..3 {
                                 cdef_filter_block(
@@ -2404,7 +2480,8 @@ pub fn apply_av1_cdef(
                                     ch,
                                     r,
                                     c,
-                                    1,
+                                    sx,
+                                    sy,
                                     pri_str,
                                     sec_str,
                                     damp,
@@ -2497,7 +2574,8 @@ fn cdef_filter_block(
     ph: usize,
     r: usize,
     c: usize,
-    sub: usize,
+    sub_x: usize,
+    sub_y: usize,
     pri_str: i32,
     sec_str: i32,
     damping: i32,
@@ -2506,10 +2584,10 @@ fn cdef_filter_block(
     mi_rows: usize,
     mi_cols: usize,
 ) {
-    let x0 = (c * 4) >> sub;
-    let y0 = (r * 4) >> sub;
-    let bw = 8 >> sub;
-    let bh = 8 >> sub;
+    let x0 = (c * 4) >> sub_x;
+    let y0 = (r * 4) >> sub_y;
+    let bw = 8 >> sub_x;
+    let bh = 8 >> sub_y;
     let tap_sel = ((pri_str >> coeff_shift) & 1) as usize;
 
     let get_at = |i: usize, j: usize, d: usize, k: usize, sign: isize| -> Option<i32> {
@@ -2518,8 +2596,8 @@ fn cdef_filter_block(
         if yy < 0 || xx < 0 {
             return None;
         }
-        let cand_r = ((yy as usize) << sub) >> 2;
-        let cand_c = ((xx as usize) << sub) >> 2;
+        let cand_r = ((yy as usize) << sub_y) >> 2;
+        let cand_c = ((xx as usize) << sub_x) >> 2;
         if cand_r < mi_rows && cand_c < mi_cols && (yy as usize) < ph && (xx as usize) < pw {
             Some(i32::from(src[(yy as usize) * pw + (xx as usize)]))
         } else {
@@ -2614,16 +2692,26 @@ pub struct FrameLrState {
 }
 
 impl FrameLrState {
-    pub fn try_new(lr: &StdVideoAV1LoopRestoration, w: usize, h: usize) -> Result<Self, String> {
+    pub fn try_new(
+        lr: &StdVideoAV1LoopRestoration,
+        w: usize,
+        h: usize,
+        subsampling_x: bool,
+        subsampling_y: bool,
+        mono_chrome: bool,
+    ) -> Result<Self, String> {
         let mut unit_size = [64usize; 3];
         let mut unit_rows = [1usize; 3];
         let mut unit_cols = [1usize; 3];
         let mut units = [Vec::new(), Vec::new(), Vec::new()];
-        for plane in 0..3 {
+        let num_planes = if mono_chrome { 1 } else { 3 };
+        for plane in 0..num_planes {
             if lr.frame_restoration_type[plane] != STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_NONE {
+                let sx = usize::from(plane > 0 && subsampling_x);
+                let sy = usize::from(plane > 0 && subsampling_y);
                 let sz = 1usize << (usize::from(lr.loop_restoration_size[plane]) + 5);
-                let pw = if plane == 0 { w } else { (w + 1) >> 1 };
-                let ph = if plane == 0 { h } else { (h + 1) >> 1 };
+                let pw = (w + sx) >> sx;
+                let ph = (h + sy) >> sy;
                 let ur = ((ph + (sz >> 1)) / sz).max(1);
                 let uc = ((pw + (sz >> 1)) / sz).max(1);
                 unit_size[plane] = sz;
@@ -2642,48 +2730,51 @@ impl FrameLrState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn apply_av1_loop_restoration(
     deblocked: &[Vec<u16>; 3],
     cdef_frame: &[Vec<u16>; 3],
     w: usize,
     h: usize,
     bit_depth: u8,
+    subsampling_x: bool,
+    subsampling_y: bool,
+    mono_chrome: bool,
     lr: &StdVideoAV1LoopRestoration,
     state: &FrameLrState,
 ) -> Result<[Vec<u16>; 3], String> {
     let mut out = try_clone_planes(cdef_frame, "AV1 loop restoration output")?;
-    for plane in 0..3 {
+    let num_planes = if mono_chrome { 1 } else { 3 };
+    for plane in 0..num_planes {
         if lr.frame_restoration_type[plane] == STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_NONE {
             continue;
         }
-        let sub = usize::from(plane > 0);
-        let pw = if plane == 0 { w } else { (w + 1) >> 1 };
-        let ph = if plane == 0 { h } else { (h + 1) >> 1 };
+        let sx = usize::from(plane > 0 && subsampling_x);
+        let sy = usize::from(plane > 0 && subsampling_y);
+        let pw = (w + sx) >> sx;
+        let ph = (h + sy) >> sy;
         let unit_size = state.unit_size[plane];
         let unit_rows = state.unit_rows[plane];
         let unit_cols = state.unit_cols[plane];
 
-        // Process in stripes (height 64 luma / 32 chroma, offset -8 luma) and unit tiles.
-        let stripe_h = 64usize >> sub;
+        // Process in stripes (height 64 luma / 64>>sy chroma, offset -8 luma) and unit tiles.
+        let stripe_h = 64usize >> sy;
         let num_stripes = (h + 8 + 63) / 64;
         for stripe_num in 0..num_stripes {
-            let stripe_start_y = (-8isize + (stripe_num as isize) * 64) >> sub;
+            let stripe_start_y = (-8isize + (stripe_num as isize) * 64) >> sy;
             let stripe_end_y = stripe_start_y + stripe_h as isize - 1;
             let y_start = stripe_start_y.max(0) as usize;
             let y_end = ((stripe_end_y + 1).max(0) as usize).min(ph);
             if y_start >= y_end {
                 continue;
             }
-            // All rows inside a single stripe share the same unit_row since unit_size >= 64>>sub?
-            // Wait: when sub=1, unit_size could be 32 (half stripe) -> subdivide by unit_row!
             let mut y = y_start;
             while y < y_end {
-                let luma_y = y << sub;
-                let unit_row = (unit_rows - 1).min(((luma_y + 8) >> sub) / unit_size);
-                // Find contiguous rows in this stripe with the same unit_row
+                let luma_y = y << sy;
+                let unit_row = (unit_rows - 1).min(((luma_y + 8) >> sy) / unit_size);
                 let mut y2 = y + 1;
                 while y2 < y_end {
-                    let ur2 = (unit_rows - 1).min((((y2 << sub) + 8) >> sub) / unit_size);
+                    let ur2 = (unit_rows - 1).min((((y2 << sy) + 8) >> sy) / unit_size);
                     if ur2 != unit_row {
                         break;
                     }
@@ -2802,8 +2893,10 @@ fn lr_wiener_block(
 ) {
     let vfilter = wiener_coeffs(&wiener[0]);
     let hfilter = wiener_coeffs(&wiener[1]);
-    let inter_round0 = 3u32;
-    let inter_round1 = 11u32;
+    // AV1 §7.17.3: roundBitsHorizontal = 5 for 12-bit, 3 for 8/10-bit;
+    // roundBitsVertical = 14 - roundBitsHorizontal (9 for 12-bit, 11 for 8/10-bit).
+    let inter_round0 = if bit_depth == 12 { 5u32 } else { 3u32 };
+    let inter_round1 = 14u32 - inter_round0;
     let offset = 1i32 << (u32::from(bit_depth) + 7 - inter_round0 - 1);
     let limit = (1i32 << (u32::from(bit_depth) + 1 + 7 - inter_round0)) - 1;
     let mut inter = vec![0i32; (bh + 6) * bw];
