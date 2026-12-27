@@ -2329,3 +2329,233 @@ fn hidden_files_and_folders_are_excluded_until_unhidden() {
         assert_mp4_delivers(&scratch, &scratch.out().join("HIDDEN_DVD.mp4"), "unhidden dvd");
     }
 }
+
+fn write_multichannel_tone_wav(
+    path: &Path,
+    sample_rate: u32,
+    frames: usize,
+    channel_tones_hz: &[Option<f32>],
+) {
+    let channels = channel_tones_hz.len() as u16;
+    assert!(channels >= 1);
+    let data_bytes = (frames * usize::from(channels) * 2) as u32;
+    let mut file = fs::File::create(path).unwrap();
+    file.write_all(b"RIFF").unwrap();
+    file.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+    file.write_all(b"WAVEfmt ").unwrap();
+    file.write_all(&16u32.to_le_bytes()).unwrap();
+    file.write_all(&1u16.to_le_bytes()).unwrap();
+    file.write_all(&channels.to_le_bytes()).unwrap();
+    file.write_all(&sample_rate.to_le_bytes()).unwrap();
+    file.write_all(&(sample_rate * u32::from(channels) * 2).to_le_bytes())
+        .unwrap();
+    file.write_all(&(channels * 2).to_le_bytes()).unwrap();
+    file.write_all(&16u16.to_le_bytes()).unwrap();
+    file.write_all(b"data").unwrap();
+    file.write_all(&data_bytes.to_le_bytes()).unwrap();
+    for frame in 0..frames {
+        let t = frame as f32 / sample_rate as f32;
+        for tone in channel_tones_hz {
+            let sample = match tone {
+                Some(freq_hz) => {
+                    ((2.0 * std::f32::consts::PI * freq_hz * t).sin() * 0.8 * i16::MAX as f32)
+                        .round() as i16
+                }
+                None => 0i16,
+            };
+            file.write_all(&sample.to_le_bytes()).unwrap();
+        }
+    }
+}
+
+fn decode_delivered_m4a(path: &Path) -> (u16, u32, Vec<f32>) {
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(path).expect("read M4A tracks");
+    let audio = tracks
+        .iter()
+        .find(|t| t.is_audio())
+        .expect("M4A carries an audio track");
+    let mut file = fs::File::open(path).expect("open M4A");
+    let mut packets = Vec::with_capacity(audio.sizes.len());
+    for i in 0..audio.sizes.len() {
+        packets.push(
+            disc_library::media_pipeline::mp4::read_sample(&mut file, audio, i)
+                .expect("read AAC sample"),
+        );
+    }
+    let samples = disc_library::media_pipeline::aac_lc::decode_audio_with_rate(
+        &packets,
+        usize::from(audio.channels),
+        audio.sample_rate,
+    )
+    .expect("decode AAC-LC audio");
+    (audio.channels, audio.sample_rate, samples)
+}
+
+fn channel_rms(interleaved: &[f32], channels: usize, ch: usize) -> f64 {
+    let total_frames = interleaved.len() / channels;
+    assert!(total_frames > 2048, "decoded audio too short: {total_frames}");
+    // Skip encoder/decoder priming at the edges and measure the steady interior.
+    let start = total_frames / 4;
+    let end = (total_frames * 3) / 4;
+    let mut sum_sq = 0.0f64;
+    let count = (end - start) as f64;
+    for frame in start..end {
+        let s = f64::from(interleaved[frame * channels + ch]);
+        sum_sq += s * s;
+    }
+    (sum_sq / count).sqrt()
+}
+
+/// Multichannel WAV sources with 3, 4, or 5 channels (and 7.1 in portable
+/// stereo) must fold every active channel into the delivered stereo M4A rather
+/// than copying only FL/FR and silently dropping center or surround channels.
+#[test]
+fn multichannel_audio_downmixes_every_channel_into_stereo_delivery() {
+    let sample_rate = 48_000u32;
+    let frames = 24_000usize; // 0.5 s of real PCM audio
+
+    struct Case {
+        tag: &'static str,
+        profile: &'static str,
+        tones: Vec<Option<f32>>,
+        expect_left_loud: bool,
+        expect_right_loud: bool,
+        expect_balanced: bool,
+    }
+
+    let cases = [
+        // 3.0 (FL, FR, C): silent fronts, active center -> equal energy in L and R.
+        Case {
+            tag: "ch3-center-only",
+            profile: "archival-master",
+            tones: vec![None, None, Some(440.0)],
+            expect_left_loud: true,
+            expect_right_loud: true,
+            expect_balanced: true,
+        },
+        // 4.0 (FL, FR, SL, SR): silent fronts, tones on channels 3 & 4 -> both L & R active.
+        Case {
+            tag: "ch4-surrounds-both",
+            profile: "archival-master",
+            tones: vec![None, None, Some(440.0), Some(660.0)],
+            expect_left_loud: true,
+            expect_right_loud: true,
+            expect_balanced: false,
+        },
+        // 4.0 (FL, FR, SL, SR): tone only on channel 3 (SL) -> routes to Left.
+        Case {
+            tag: "ch4-sl-only",
+            profile: "portable",
+            tones: vec![None, None, Some(440.0), None],
+            expect_left_loud: true,
+            expect_right_loud: false,
+            expect_balanced: false,
+        },
+        // 4.0 (FL, FR, SL, SR): tone only on channel 4 (SR) -> routes to Right.
+        Case {
+            tag: "ch4-sr-only",
+            profile: "portable",
+            tones: vec![None, None, None, Some(660.0)],
+            expect_left_loud: false,
+            expect_right_loud: true,
+            expect_balanced: false,
+        },
+        // 5.0 (FL, FR, C, SL, SR): silent fronts, center only -> equal energy in L and R.
+        Case {
+            tag: "ch5-center-only",
+            profile: "archival-master",
+            tones: vec![None, None, Some(523.25), None, None],
+            expect_left_loud: true,
+            expect_right_loud: true,
+            expect_balanced: true,
+        },
+        // 5.0 (FL, FR, C, SL, SR): silent fronts & center, SL only -> routes to Left.
+        Case {
+            tag: "ch5-sl-only",
+            profile: "portable",
+            tones: vec![None, None, None, Some(440.0), None],
+            expect_left_loud: true,
+            expect_right_loud: false,
+            expect_balanced: false,
+        },
+        // 5.0 (FL, FR, C, SL, SR): silent fronts & center, SR only -> routes to Right.
+        Case {
+            tag: "ch5-sr-only",
+            profile: "portable",
+            tones: vec![None, None, None, None, Some(660.0)],
+            expect_left_loud: false,
+            expect_right_loud: true,
+            expect_balanced: false,
+        },
+        // 7.1 (FL, FR, C, LFE, SL, SR, SBL, SBR) in portable stereo: back surrounds must fold in.
+        Case {
+            tag: "ch8-back-surrounds",
+            profile: "portable",
+            tones: vec![None, None, None, None, None, None, Some(440.0), Some(660.0)],
+            expect_left_loud: true,
+            expect_right_loud: true,
+            expect_balanced: false,
+        },
+    ];
+
+    for case in &cases {
+        let scratch = Scratch::new(case.tag);
+        let src = scratch.inbox().join(format!("{}.wav", case.tag));
+        write_multichannel_tone_wav(&src, sample_rate, frames, &case.tones);
+
+        let mut body = scratch.body();
+        body["delivery_profile"] = json!(case.profile);
+        assert_eq!(scratch.action("scan", &body)["counts"]["queued"], json!(1));
+        let result = scratch.action("run", &body);
+        assert_eq!(
+            result["counts"]["completed"],
+            json!(1),
+            "{}: {result}",
+            case.tag
+        );
+
+        let out = scratch.out().join(format!("{}.m4a", case.tag));
+        assert!(out.is_file(), "{}: missing {}", case.tag, out.display());
+        assert_eq!(delivered_aac_layout(&out), (2, 48_000), "{}", case.tag);
+
+        let (ch, sr, pcm) = decode_delivered_m4a(&out);
+        assert_eq!((ch, sr), (2, 48_000), "{}", case.tag);
+        let rms_l = channel_rms(&pcm, 2, 0);
+        let rms_r = channel_rms(&pcm, 2, 1);
+
+        if case.expect_left_loud {
+            assert!(
+                rms_l > 0.08,
+                "{}: expected non-silent Left channel after stereo downmix, got rms_l={rms_l:.5} rms_r={rms_r:.5}",
+                case.tag
+            );
+        } else {
+            assert!(
+                rms_l < 0.02,
+                "{}: expected quiet Left channel, got rms_l={rms_l:.5} rms_r={rms_r:.5}",
+                case.tag
+            );
+        }
+        if case.expect_right_loud {
+            assert!(
+                rms_r > 0.08,
+                "{}: expected non-silent Right channel after stereo downmix, got rms_l={rms_l:.5} rms_r={rms_r:.5}",
+                case.tag
+            );
+        } else {
+            assert!(
+                rms_r < 0.02,
+                "{}: expected quiet Right channel, got rms_l={rms_l:.5} rms_r={rms_r:.5}",
+                case.tag
+            );
+        }
+        if case.expect_balanced {
+            let diff = (rms_l - rms_r).abs();
+            assert!(
+                diff < 0.05 * rms_l.max(rms_r),
+                "{}: expected balanced center downmix, got rms_l={rms_l:.5} rms_r={rms_r:.5}",
+                case.tag
+            );
+        }
+    }
+}

@@ -163,6 +163,10 @@ pub fn cli(a: &[String]) -> R<String> {
         } else {
             run()?
         };
+        if name == "per_app_audio" && result["recording"] == true {
+            // A one-shot process must retain the endpoint and writer until interruption.
+            return crate::per_app_audio::wait_for_console(result["label"].as_str().ok_or("Missing track label")?).map(|r| r.to_string());
+        }
         if watch_start {
             println!("{result}");
             std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
