@@ -76,46 +76,65 @@ pub fn mci_send_string(command: &str) -> u32 {
     unsafe { mciSendStringW(w.as_ptr(), 0, 0, 0) }
 }
 
-/// Eject a Linux optical block device natively via kernel `CDROM_LOCKDOOR` and
-/// `CDROMEJECT` ioctl calls without spawning an external `eject` binary.
+/// Eject a Linux optical drive directly via kernel `umount2` + `CDROM_LOCKDOOR`
+/// + `CDROMEJECT` ioctls (zero external `eject` binary invocation).
 #[cfg(target_os = "linux")]
-pub fn eject_optical_device(dev: &std::path::Path) -> Result<(), String> {
-    use std::ffi::CString;
+pub fn eject_optical_device(
+    dev: &std::path::Path,
+    mount_point: Option<&std::path::Path>,
+) -> Result<(), String> {
+    use std::ffi::{c_char, c_int, c_ulong, CString};
     use std::os::unix::ffi::OsStrExt;
-    extern "C" {
-        fn open(path: *const std::ffi::c_char, flags: i32) -> i32;
-        fn ioctl(fd: i32, request: usize, ...) -> i32;
-        fn close(fd: i32) -> i32;
-    }
-    const O_RDONLY: i32 = 0;
-    const O_NONBLOCK: i32 = 0o4000;
-    const CDROMEJECT: usize = 0x5309;
-    const CDROM_LOCKDOOR: usize = 0x5329;
 
-    let path_c = CString::new(dev.as_os_str().as_bytes())
-        .map_err(|_| "Invalid optical device path".to_owned())?;
-    // SAFETY: path_c is a valid NUL-terminated C string; O_RDONLY|O_NONBLOCK opens the optical block device.
-    let fd = unsafe { open(path_c.as_ptr(), O_RDONLY | O_NONBLOCK) };
+    const O_RDONLY: c_int = 0;
+    const O_NONBLOCK: c_int = 0o4000;
+    const CDROMEJECT: c_ulong = 0x5309;
+    const CDROM_LOCKDOOR: c_ulong = 0x5329;
+
+    #[link(name = "c")]
+    extern "C" {
+        fn umount2(target: *const c_char, flags: c_int) -> c_int;
+        fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+
+    if let Some(mp) = mount_point {
+        if let Ok(mp_c) = CString::new(mp.as_os_str().as_bytes()) {
+            // SAFETY: `mp_c` is a NUL-terminated path; best-effort unmount before ejecting tray.
+            let _ = unsafe { umount2(mp_c.as_ptr(), 0) };
+        }
+    }
+
+    let dev_c = CString::new(dev.as_os_str().as_bytes())
+        .map_err(|_| "Optical device path contains interior NUL byte".to_string())?;
+    // SAFETY: `dev_c` is a valid NUL-terminated device path opened non-blocking read-only.
+    let fd = unsafe { open(dev_c.as_ptr(), O_RDONLY | O_NONBLOCK) };
     if fd < 0 {
         return Err(format!(
-            "Cannot open optical device {}: {}",
+            "Please eject manually (could not open {}: {})",
             dev.display(),
             std::io::Error::last_os_error()
         ));
     }
-    // SAFETY: fd is an open block device descriptor; CDROM_LOCKDOOR(0) unlocks the tray and CDROMEJECT opens it.
-    let rc = unsafe {
-        let _ = ioctl(fd, CDROM_LOCKDOOR, 0i32);
-        let res = ioctl(fd, CDROMEJECT, 0i32);
-        close(fd);
-        res
-    };
-    if rc == 0 {
-        Ok(())
+
+    // SAFETY: `fd` is an open Linux optical block device descriptor.
+    unsafe {
+        let _ = ioctl(fd, CDROM_LOCKDOOR, 0 as c_int);
+    }
+    // SAFETY: `CDROMEJECT` takes no pointer argument on Linux cdrom driver.
+    let rc = unsafe { ioctl(fd, CDROMEJECT, 0 as c_int) };
+    let err = if rc != 0 {
+        Some(std::io::Error::last_os_error())
     } else {
-        Err(format!(
-            "Please eject manually ({})",
-            std::io::Error::last_os_error()
-        ))
+        None
+    };
+    // SAFETY: closes the descriptor opened above exactly once.
+    unsafe { close(fd) };
+
+    if let Some(e) = err {
+        Err(format!("Please eject manually ({e})"))
+    } else {
+        Ok(())
     }
 }

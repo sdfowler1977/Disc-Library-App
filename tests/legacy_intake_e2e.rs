@@ -4322,3 +4322,295 @@ fn bar_audit_88_mjpeg_lavc_strip_and_radio_podcast_defaults_e2e() {
         "CLI settings must reject unknown radio_podcast defaults: {err2}"
     );
 }
+
+fn encode_pes_timestamp_90khz(ts: u64, marker: u8) -> [u8; 5] {
+    let t = ts & ((1u64 << 33) - 1);
+    [
+        (marker << 4) | (((t >> 30) as u8 & 0x07) << 1) | 1,
+        ((t >> 22) & 0xFF) as u8,
+        ((((t >> 15) & 0x7F) as u8) << 1) | 1,
+        ((t >> 7) & 0xFF) as u8,
+        (((t & 0x7F) as u8) << 1) | 1,
+    ]
+}
+
+#[test]
+fn legacy_intake_program_stream_dts_and_mpeg_ts_timing_and_fallback_fps_e2e() {
+    use disc_library::media_pipeline::h264::{
+        BaselineH264Decoder, H264EncoderConfig, RateControlMode, RealH264Encoder,
+    };
+    use disc_library::media_pipeline::mp4::read_tracks;
+    use disc_library::media_pipeline::mpeg2::{
+        generate_mpeg2_clip, picture_starts, Mpeg2ClipSpec, VideoAspect,
+    };
+
+    let scratch = Scratch::new("ps-dts-ts-timing-e2e");
+    let data = scratch.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+
+    // 1. Program Stream (.vob) with explicit PES PTS and DTS (B-frame reordering):
+    //    CLI demux exposes dts_ticks/pts_ticks/composition_offset, and CLI remux
+    //    to MP4 writes exact 90 kHz stts DTS durations and ctts offsets.
+    let mpeg2 = generate_mpeg2_clip(&Mpeg2ClipSpec {
+        width: 64,
+        height: 48,
+        aspect: VideoAspect::Ratio4x3,
+        frame_count: 4,
+        telecined: false,
+        letterboxed: false,
+        luma_level: 112,
+    });
+    let starts = picture_starts(&mpeg2);
+    assert_eq!(starts.len(), 4);
+    let pack = || -> Vec<u8> {
+        let mut p = vec![0x00, 0x00, 0x01, 0xBA];
+        p.extend_from_slice(&[0x44, 0x00, 0x04, 0x00, 0x04, 0x01, 0x00, 0x00, 0x03, 0xF8]);
+        p
+    };
+    let ps_timings: [(u64, Option<u64>); 4] = [
+        (96_006, Some(90_000)),
+        (93_003, None),
+        (102_012, Some(96_006)),
+        (99_009, None),
+    ];
+    let mut vob = Vec::new();
+    for (i, &(pts, dts)) in ps_timings.iter().enumerate() {
+        let seg_start = if i == 0 { 0 } else { starts[i].0 };
+        let seg_end = starts.get(i + 1).map_or(mpeg2.len(), |s| s.0);
+        let payload = &mpeg2[seg_start..seg_end];
+        let hdr_extra = if dts.is_some() { 10usize } else { 5usize };
+        vob.extend_from_slice(&pack());
+        vob.extend_from_slice(&[0x00, 0x00, 0x01, 0xE0]);
+        vob.extend_from_slice(&((3 + hdr_extra + payload.len()) as u16).to_be_bytes());
+        vob.push(0x80);
+        vob.push(if dts.is_some() { 0xC0 } else { 0x80 });
+        vob.push(hdr_extra as u8);
+        if let Some(d) = dts {
+            vob.extend_from_slice(&encode_pes_timestamp_90khz(pts, 3));
+            vob.extend_from_slice(&encode_pes_timestamp_90khz(d, 1));
+        } else {
+            vob.extend_from_slice(&encode_pes_timestamp_90khz(pts, 2));
+        }
+        vob.extend_from_slice(payload);
+    }
+    let vob_path = scratch.path().join("reordered_dts.vob");
+    fs::write(&vob_path, &vob).unwrap();
+
+    let vob_demux_dir = scratch.path().join("vob_demux");
+    let vob_demux = intake_cli(
+        &data,
+        json!({
+            "action": "demux",
+            "source": vob_path.display().to_string(),
+            "output_dir": vob_demux_dir.display().to_string(),
+        }),
+    );
+    let manifest: Value = serde_json::from_str(
+        &fs::read_to_string(vob_demux["manifest"].as_str().unwrap()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["packets"][0]["dts_ticks"], json!(90_000));
+    assert_eq!(manifest["packets"][0]["pts_ticks"], json!(96_006));
+    assert_eq!(manifest["packets"][0]["composition_offset"], json!(6_006));
+    assert_eq!(manifest["packets"][1]["dts_ticks"], json!(93_003));
+    assert_eq!(manifest["packets"][1]["pts_ticks"], json!(93_003));
+
+    let vob_mp4 = scratch.path().join("reordered_dts.mp4");
+    let vob_remux = intake_cli(
+        &data,
+        json!({
+            "action": "remux",
+            "source": vob_path.display().to_string(),
+            "output": vob_mp4.display().to_string(),
+        }),
+    );
+    assert_eq!(vob_remux["video_packets"], json!(4));
+    let vob_tracks = read_tracks(&vob_mp4).unwrap();
+    let vt = vob_tracks.iter().find(|t| t.is_video()).expect("VOB video track");
+    assert_eq!(vt.timescale, 90_000);
+    assert_eq!(vt.sample_durations, vec![3003, 3003, 3003, 3003]);
+    assert_eq!(vt.composition_offsets, vec![6006, 0, 6006, 0]);
+
+    // 2. Real 30 fps H.264 MPEG-TS with PES PTS/DTS (including B-frame ordering):
+    //    CLI probe derives 30/1 (never hardcoded 25 fps), CLI remux to MP4 preserves
+    //    avcC + stts + ctts + decodable samples, and CLI convert decodes all 4 frames.
+    let pat = [0u8, 0, 0xb0, 13, 0, 1, 0xc1, 0, 0, 0, 1, 0xe1, 0, 0, 0, 0, 0];
+    let pmt = [
+        0u8, 2, 0xb0, 18, 0, 1, 0xc1, 0, 0, 0xe1, 1, 0xf0, 0, 0x1b, 0xe1, 1, 0xf0, 0, 0, 0, 0, 0,
+    ];
+    let push_ts = |out: &mut Vec<u8>, pid: u16, pusi: bool, cc: &mut u8, payload: &[u8]| {
+        let mut pkt = [0xFFu8; 188];
+        let adapt_len = 184 - payload.len();
+        pkt[0] = 0x47;
+        pkt[1] = (if pusi { 0x40 } else { 0 }) | ((pid >> 8) as u8 & 0x1F);
+        pkt[2] = pid as u8;
+        if adapt_len == 0 {
+            pkt[3] = 0x10 | (*cc & 0x0F);
+            pkt[4..].copy_from_slice(payload);
+        } else {
+            pkt[3] = 0x30 | (*cc & 0x0F);
+            pkt[4] = (adapt_len - 1) as u8;
+            if adapt_len >= 2 {
+                pkt[5] = 0x00;
+            }
+            pkt[4 + adapt_len..].copy_from_slice(payload);
+        }
+        *cc = (*cc + 1) & 0x0F;
+        out.extend_from_slice(&pkt);
+    };
+
+    let (w, h) = (64usize, 48usize);
+    let mut cfg = H264EncoderConfig::new(w, h, 30, 1000);
+    cfg.rate_control = RateControlMode::Cqp { qp: 22 };
+    cfg.keyframe_interval = 1;
+    let mut enc = RealH264Encoder::with_config(cfg);
+    let topo = disc_library::media_pipeline::active_topology(false);
+    let avcc_rec = enc.avcc_record();
+    let sps_len = u16::from_be_bytes([avcc_rec[6], avcc_rec[7]]) as usize;
+    let sps_nal = &avcc_rec[8..8 + sps_len];
+    let pps_off = 8 + sps_len + 1;
+    let pps_len = u16::from_be_bytes([avcc_rec[pps_off], avcc_rec[pps_off + 1]]) as usize;
+    let pps_nal = &avcc_rec[pps_off + 2..pps_off + 2 + pps_len];
+
+    // 30 fps (3000 ticks/frame @ 90 kHz) with B-frame reordering:
+    let ts_timings: [(u64, Option<u64>); 4] = [
+        (6_000, Some(0)),
+        (3_000, None),
+        (12_000, Some(6_000)),
+        (9_000, None),
+    ];
+    let mut ts_bytes = Vec::new();
+    let (mut cc_pat, mut cc_pmt, mut cc_vid) = (0u8, 0u8, 0u8);
+    push_ts(&mut ts_bytes, 0, true, &mut cc_pat, &pat);
+    push_ts(&mut ts_bytes, 256, true, &mut cc_pmt, &pmt);
+    for (i, &(pts, dts)) in ts_timings.iter().enumerate() {
+        let y = vec![32u8 + (i as u8) * 40; w * h];
+        let u = vec![128u8; (w / 2) * (h / 2)];
+        let v = vec![128u8; (w / 2) * (h / 2)];
+        let (cf, _) = enc.encode_yuv420p(&topo, &y, &u, &v, (i as u64) * 33_333, true);
+        let mut au = Vec::new();
+        if i == 0 {
+            au.extend_from_slice(&[0, 0, 0, 1]);
+            au.extend_from_slice(sps_nal);
+            au.extend_from_slice(&[0, 0, 0, 1]);
+            au.extend_from_slice(pps_nal);
+        }
+        let mut p = 0usize;
+        while p + 4 <= cf.avcc_sample.len() {
+            let nlen = u32::from_be_bytes([
+                cf.avcc_sample[p],
+                cf.avcc_sample[p + 1],
+                cf.avcc_sample[p + 2],
+                cf.avcc_sample[p + 3],
+            ]) as usize;
+            p += 4;
+            au.extend_from_slice(&[0, 0, 0, 1]);
+            au.extend_from_slice(&cf.avcc_sample[p..p + nlen]);
+            p += nlen;
+        }
+        let hdr_extra = if dts.is_some() { 10u8 } else { 5u8 };
+        let mut pes = vec![
+            0x00,
+            0x00,
+            0x01,
+            0xE0,
+            0x00,
+            0x00,
+            0x80,
+            if dts.is_some() { 0xC0 } else { 0x80 },
+            hdr_extra,
+        ];
+        if let Some(d) = dts {
+            pes.extend_from_slice(&encode_pes_timestamp_90khz(pts, 3));
+            pes.extend_from_slice(&encode_pes_timestamp_90khz(d, 1));
+        } else {
+            pes.extend_from_slice(&encode_pes_timestamp_90khz(pts, 2));
+        }
+        pes.extend_from_slice(&au);
+        for (cidx, chunk) in pes.chunks(184).enumerate() {
+            push_ts(&mut ts_bytes, 257, cidx == 0, &mut cc_vid, chunk);
+        }
+    }
+    let ts_path = scratch.path().join("timed_30fps.ts");
+    fs::write(&ts_path, &ts_bytes).unwrap();
+
+    let ts_probe = intake_cli(
+        &data,
+        json!({
+            "action": "probe",
+            "source": ts_path.display().to_string(),
+        }),
+    );
+    assert_eq!(ts_probe["video"]["fps"], json!("30/1"));
+    assert_eq!(ts_probe["frames"], json!(4));
+
+    let ts_remux_mp4 = scratch.path().join("timed_30fps_remux.mp4");
+    let ts_remux = intake_cli(
+        &data,
+        json!({
+            "action": "remux",
+            "source": ts_path.display().to_string(),
+            "output": ts_remux_mp4.display().to_string(),
+        }),
+    );
+    assert_eq!(ts_remux["video_packets"], json!(4));
+    let ts_mp4_bytes = fs::read(&ts_remux_mp4).unwrap();
+    let ts_tracks = read_tracks(&ts_remux_mp4).unwrap();
+    let tv = ts_tracks.iter().find(|t| t.is_video()).expect("TS video track");
+    assert_eq!(tv.timescale, 90_000);
+    assert_eq!(tv.sample_durations, vec![3000, 3000, 3000, 3000]);
+    assert_eq!(tv.composition_offsets, vec![6000, 0, 6000, 0]);
+    let mut dec = BaselineH264Decoder::from_avcc(&tv.avcc_record).expect("valid TS avcC");
+    for (&off, &sz) in tv.offsets.iter().zip(tv.sizes.iter()) {
+        dec.decode_avcc_sample(&ts_mp4_bytes[off as usize..(off as usize + sz as usize)])
+            .expect("remuxed TS H.264 sample decodes cleanly");
+    }
+
+    // 3. Untimed H.264 TS (no PES PTS/DTS, no SPS VUI timing) honors runtime-configurable
+    //    `legacy_intake.fallback_fps` setting and per-request `fallback_fps` override.
+    let untimed_sps: [u8; 7] = [0x67, 0x42, 0xC0, 0x14, 0xF4, 0x23, 0x88];
+    let untimed_pps: [u8; 4] = [0x68, 0xCE, 0x38, 0x80];
+    let mut untimed_es = Vec::new();
+    untimed_es.extend_from_slice(&[0, 0, 0, 1]);
+    untimed_es.extend_from_slice(&untimed_sps);
+    untimed_es.extend_from_slice(&[0, 0, 0, 1]);
+    untimed_es.extend_from_slice(&untimed_pps);
+    untimed_es.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x00]);
+    let mut untimed_ts = Vec::new();
+    let (mut cc_p2, mut cc_m2, mut cc_v2) = (0u8, 0u8, 0u8);
+    push_ts(&mut untimed_ts, 0, true, &mut cc_p2, &pat);
+    push_ts(&mut untimed_ts, 256, true, &mut cc_m2, &pmt);
+    let mut untimed_pes = vec![0x00, 0x00, 0x01, 0xE0, 0x00, 0x00, 0x80, 0x00, 0x00];
+    untimed_pes.extend_from_slice(&untimed_es);
+    push_ts(&mut untimed_ts, 257, true, &mut cc_v2, &untimed_pes);
+    let untimed_path = scratch.path().join("untimed_h264.ts");
+    fs::write(&untimed_path, &untimed_ts).unwrap();
+
+    let _set = cli_ok(&data, &["--settings-set", "legacy_intake.fallback_fps=24000/1001"]);
+    let probed_from_setting = intake_cli(
+        &data,
+        json!({
+            "action": "probe",
+            "source": untimed_path.display().to_string(),
+        }),
+    );
+    assert_eq!(probed_from_setting["video"]["fps"], json!("24000/1001"));
+
+    let probed_from_override = intake_cli(
+        &data,
+        json!({
+            "action": "probe",
+            "source": untimed_path.display().to_string(),
+            "fallback_fps": "59.94",
+        }),
+    );
+    assert_eq!(probed_from_override["video"]["fps"], json!("60000/1001"));
+
+    // Invalid fallback_fps must be rejected cleanly by settings CLI.
+    let bad_set = cli_fails(&data, &["--settings-set", "legacy_intake.fallback_fps=0"]);
+    assert!(
+        bad_set.to_ascii_lowercase().contains("frame rate")
+            || bad_set.to_ascii_lowercase().contains("zero"),
+        "unexpected error for zero fallback_fps: {bad_set}"
+    );
+}

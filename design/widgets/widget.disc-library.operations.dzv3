@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:7c4149c29d1ecf7e00a97e5b19a1fc7cb2c65c30077247e0cc5b74405f4eb199",
+  "content_digest": "sha256:e9ea2bd2cd2eda3c798c327b5c285c6ef91826bf45ee90f168552efbca679f53",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -509,6 +509,39 @@
         "subtitle:uint"
       ]
     },
+    "dvd_remote": {
+      "label": "Virtual remote",
+      "actions": [
+        "inspect",
+        "press",
+        "jump",
+        "keymap",
+        "status",
+        "frame",
+        "window",
+        "unload"
+      ],
+      "fields": [
+        "source:path",
+        "button:text",
+        "alias:text",
+        "keymap:choice:load|apply",
+        "title:uint",
+        "chapter:uint",
+        "angle:uint",
+        "audio:uint",
+        "subtitle:uint",
+        "output:path",
+        "window:choice:open|status|close",
+        "hidden:bool",
+        "contract_version:uint",
+        "default_audio_language:text",
+        "default_subtitle_language:text",
+        "auto_skip_warnings:bool",
+        "resume_last_position:bool",
+        "repeat_delay_ms:uint"
+      ]
+    },
     "replay_save": {
       "label": "Replay clip",
       "fields": [
@@ -908,6 +941,7 @@
         "crf:uint",
         "cfr:bool",
         "target_fps:text",
+        "fallback_fps:text",
         "audio_resync_ms:int"
       ],
       "label": "Legacy intake"
