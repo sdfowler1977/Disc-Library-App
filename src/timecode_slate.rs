@@ -1,0 +1,1225 @@
+//! Timecode burn-in, broadcast slate cards and safe-area guides.
+//!
+//! The work is opt-in. A job asks for the burn-in by name before any overlay
+//! is drawn, the shipped defaults keep the burn-in off, and a request that
+//! leaves the gate shut is refused rather than quietly doing nothing.
+//!
+//! The overlays are drawn by the product's own code, so the same request
+//! always gives the same picture: a seven-segment clock for the timecode, a
+//! five-by-seven face for the words, and the title and action safe areas as
+//! measured rectangles.
+
+use serde_json::{json, Map, Value};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[path = "timecode_slate_media.rs"]
+mod media;
+#[path = "timecode_slate_render.rs"]
+mod render;
+
+pub type R<T> = Result<T, String>;
+
+/// The actions the operation runs.
+pub const ACTIONS: &[&str] = &["burn", "slate", "guides"];
+
+/// The most workers a job may ask for outside the uncapped mode.
+pub const MAX_WORKERS: usize = 1024;
+
+/// The positions the timecode may be drawn at.
+pub use disc_library::settings_registry::TIMECODE_SLATE_POSITIONS as POSITIONS;
+
+/// The ways a safe area may be drawn.
+pub use disc_library::settings_registry::TIMECODE_SLATE_GUIDE_STYLES as GUIDE_STYLES;
+
+/// The backgrounds a slate card may carry.
+pub use disc_library::settings_registry::TIMECODE_SLATE_BACKGROUNDS as SLATE_BACKGROUNDS;
+
+/// The fields every action reads.
+const COMMON_FIELDS: &[&str] = &[
+    "action",
+    "output",
+    "report",
+    "burn_in",
+    "width",
+    "height",
+    "timecode_position",
+    "timecode_height_pct",
+    "timecode_box",
+    "timecode_opacity",
+    "timecode_colour",
+    "slate_frames",
+    "slate_title",
+    "slate_subtitle",
+    "slate_reel",
+    "slate_date",
+    "slate_operator",
+    "slate_notes",
+    "slate_background",
+    "slate_title_pct",
+    "slate_text_pct",
+    "safe_areas",
+    "action_safe_width_pct",
+    "action_safe_height_pct",
+    "title_safe_width_pct",
+    "title_safe_height_pct",
+    "guide_style",
+    "guide_width_pct",
+    "guide_opacity",
+    "guide_colour",
+    "workers",
+    "yolo",
+];
+
+/// The fields that name the clock the timecode is counted by.
+const CLOCK_FIELDS: &[&str] = &[
+    "frame_rate_num",
+    "frame_rate_den",
+    "frame_rate_source",
+    "drop_frame",
+    "start_frame",
+    "start_timecode",
+];
+
+/// The fields the burn action reads on top of the common ones.
+const BURN_FIELDS: &[&str] = &["source"];
+
+/// The fields the guides action reads.
+const GUIDE_FIELDS: &[&str] = &[
+    "action",
+    "output",
+    "report",
+    "burn_in",
+    "width",
+    "height",
+    "safe_areas",
+    "action_safe_width_pct",
+    "action_safe_height_pct",
+    "title_safe_width_pct",
+    "title_safe_height_pct",
+    "guide_style",
+    "guide_width_pct",
+    "guide_opacity",
+    "guide_colour",
+    "workers",
+    "yolo",
+];
+
+/// The fields a request may carry for the named action.
+pub fn allowed_fields_for_action(action: &str) -> R<Vec<&'static str>> {
+    let mut fields = match action {
+        "burn" => {
+            let mut all = COMMON_FIELDS.to_vec();
+            all.extend_from_slice(CLOCK_FIELDS);
+            all.extend_from_slice(BURN_FIELDS);
+            all
+        }
+        "slate" => {
+            let mut all = COMMON_FIELDS.to_vec();
+            all.extend_from_slice(CLOCK_FIELDS);
+            all
+        }
+        "guides" => GUIDE_FIELDS.to_vec(),
+        other => {
+            return Err(format!(
+                "The action {other:?} is not one of {}",
+                ACTIONS.join(", ")
+            ))
+        }
+    };
+    fields.sort_unstable();
+    fields.dedup();
+    Ok(fields)
+}
+
+/// The whole number of frames a second a clock counts by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameRate {
+    /// The frames the clock counts in a second, as a fraction.
+    pub numerator: u32,
+    /// The parts of a second the numerator is measured in.
+    pub denominator: u32,
+}
+
+impl FrameRate {
+    /// A frame rate, refusing a rate that cannot be counted.
+    pub fn new(numerator: u32, denominator: u32) -> R<FrameRate> {
+        if numerator == 0 {
+            return Err("A frame rate needs a numerator above zero".into());
+        }
+        if denominator == 0 {
+            return Err("A frame rate needs a denominator above zero".into());
+        }
+        if numerator > 1_000_000 || denominator > 1_000_000 {
+            return Err("A frame rate above a million is refused".into());
+        }
+        Ok(FrameRate {
+            numerator,
+            denominator,
+        })
+    }
+
+    /// The whole number of frames the clock counts in a second.
+    ///
+    /// A clock counts by the whole second, so a rate of 30000/1001 counts by
+    /// thirty frames and not by the fraction it is really measured at.
+    pub fn nominal(&self) -> u32 {
+        let nominal =
+            ((self.numerator as f64) / (self.denominator as f64)).round().max(1.0) as u32;
+        nominal.clamp(1, 1_000_000)
+    }
+
+    /// Whether this rate counts by the drop-frame rule.
+    ///
+    /// Only the two rates that are a little short of a whole number of frames
+    /// a second drop their frame numbers.
+    pub fn is_drop_frame(&self) -> bool {
+        (self.numerator == 30000 && self.denominator == 1001)
+            || (self.numerator == 60000 && self.denominator == 1001)
+    }
+
+    /// The frames a second this rate really runs at.
+    pub fn frames_per_second(&self) -> f64 {
+        (self.numerator as f64) / (self.denominator as f64)
+    }
+}
+
+/// The reading of a clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timecode {
+    /// The hours of the reading.
+    pub hours: u32,
+    /// The minutes of the reading.
+    pub minutes: u32,
+    /// The seconds of the reading.
+    pub seconds: u32,
+    /// The frames of the reading.
+    pub frames: u32,
+}
+
+impl Timecode {
+    /// The reading as it is written: hours, minutes, seconds and frames.
+    pub fn format(&self) -> String {
+        format!(
+            "{:02}:{:02}:{:02}:{:02}",
+            self.hours, self.minutes, self.seconds, self.frames
+        )
+    }
+
+    /// Reads a clock written as hours, minutes, seconds and frames.
+    pub fn parse(text: &str) -> R<Timecode> {
+        let trimmed = text.trim();
+        let parts = trimmed.split(':').collect::<Vec<_>>();
+        if parts.len() != 4 {
+            return Err(format!(
+                "The timecode {text:?} is not written as four groups separated by colons"
+            ));
+        }
+        let mut values = [0u32; 4];
+        for (index, part) in parts.iter().enumerate() {
+            if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(format!(
+                    "The timecode {text:?} carries a group that is not a whole number"
+                ));
+            }
+            values[index] = part
+                .parse::<u32>()
+                .map_err(|_| format!("The timecode {text:?} carries a group that is too large"))?;
+        }
+        if values[0] > 23 {
+            return Err(format!("The timecode {text:?} carries more than twenty-three hours"));
+        }
+        if values[1] > 59 {
+            return Err(format!("The timecode {text:?} carries more than fifty-nine minutes"));
+        }
+        if values[2] > 59 {
+            return Err(format!("The timecode {text:?} carries more than fifty-nine seconds"));
+        }
+        Ok(Timecode {
+            hours: values[0],
+            minutes: values[1],
+            seconds: values[2],
+            frames: values[3],
+        })
+    }
+}
+
+/// The number of frames a drop-frame clock leaves out in every minute it
+/// leaves them out of.
+fn drop_count(nominal: u32) -> u32 {
+    let count = (nominal as f64 * 0.066_666).round();
+    (count.max(0.0) as u32).min(nominal.saturating_sub(1))
+}
+
+/// The clock reading at a frame number.
+///
+/// A clock that drops its frame numbers leaves two numbers out of every
+/// minute except every tenth minute, so the frame number is turned into the
+/// number the clock counts by before it is read.
+pub fn timecode_at(frame: u64, rate: &FrameRate, drop_frame: bool) -> Timecode {
+    let nominal = rate.nominal();
+    let count = if drop_frame && rate.is_drop_frame() {
+        drop_count(nominal)
+    } else {
+        0
+    };
+    let frames_per_minute = nominal as u64 * 60 - count as u64;
+    let frames_per_ten_minutes = nominal as u64 * 60 * 10 - count as u64 * 9;
+    let mut number = frame;
+    if count > 0 && frames_per_minute > 0 && frames_per_ten_minutes > 0 {
+        let tens = frame / frames_per_ten_minutes;
+        let rest = frame % frames_per_ten_minutes;
+        number = frame + count as u64 * 9 * tens;
+        if rest >= count as u64 {
+            number += count as u64 * ((rest - count as u64) / frames_per_minute);
+        }
+    }
+    let nominal = nominal as u64;
+    let frames = (number % nominal) as u32;
+    let seconds = ((number / nominal) % 60) as u32;
+    let minutes = ((number / (nominal * 60)) % 60) as u32;
+    let hours = ((number / (nominal * 3600)) % 24) as u32;
+    Timecode {
+        hours,
+        minutes,
+        seconds,
+        frames,
+    }
+}
+
+/// The frame number a clock reading sits at.
+///
+/// This is the way round of [`timecode_at`], and it leaves out the frames a
+/// drop-frame clock leaves out.
+pub fn frame_at(reading: &Timecode, rate: &FrameRate, drop_frame: bool) -> u64 {
+    let nominal = rate.nominal() as u64;
+    let count = if drop_frame && rate.is_drop_frame() {
+        drop_count(nominal as u32) as u64
+    } else {
+        0
+    };
+    let total_minutes = (reading.hours as u64) * 60 + reading.minutes as u64;
+    let dropped = count * (total_minutes - total_minutes / 10);
+    ((total_minutes * 60 + reading.seconds as u64) * nominal) + reading.frames as u64 - dropped
+}
+
+/// The settings one request carries.
+pub struct Settings {
+    /// The file the request reads.
+    pub source: Option<PathBuf>,
+    /// The file the request writes.
+    pub output: PathBuf,
+    /// The file the request writes its report to.
+    pub report: Option<PathBuf>,
+    /// Whether the job asked for the burn-in.
+    pub burn_in: bool,
+    /// The width of a picture the request makes on its own.
+    pub width: u32,
+    /// The height of a picture the request makes on its own.
+    pub height: u32,
+    /// The rate the clock counts by.
+    pub rate: FrameRate,
+    /// Whether the clock takes its rate from the source.
+    pub follow_source_rate: bool,
+    /// Whether the clock leaves its frame numbers out.
+    pub drop_frame: bool,
+    /// The frame number the first picture carries.
+    pub start_frame: u64,
+    /// The clock reading the first picture carries.
+    pub start_timecode: Option<Timecode>,
+    /// Where the timecode is drawn.
+    pub timecode_position: String,
+    /// The height of the timecode as a share of the picture.
+    pub timecode_height_pct: f64,
+    /// Whether a box is drawn behind the timecode.
+    pub timecode_box: bool,
+    /// How much of the timecode is painted.
+    pub timecode_opacity: f64,
+    /// The colour of the timecode.
+    pub timecode_colour: [u8; 3],
+    /// The pictures of slate the job leads with.
+    pub slate_frames: u32,
+    /// The words the slate carries.
+    pub slate: render::SlateCard,
+    /// The background of the slate.
+    pub slate_background: [u8; 3],
+    /// The height of the slate headline as a share of the picture.
+    pub slate_title_pct: f64,
+    /// The height of the slate detail lines as a share of the picture.
+    pub slate_text_pct: f64,
+    /// Whether the safe areas are drawn.
+    pub safe_areas: bool,
+    /// The width of the action safe area as a share of the picture.
+    pub action_safe_width_pct: f64,
+    /// The height of the action safe area as a share of the picture.
+    pub action_safe_height_pct: f64,
+    /// The width of the title safe area as a share of the picture.
+    pub title_safe_width_pct: f64,
+    /// The height of the title safe area as a share of the picture.
+    pub title_safe_height_pct: f64,
+    /// The way the safe areas are drawn.
+    pub guide_style: render::GuideStyle,
+    /// The thickness of the safe areas as a share of the picture height.
+    pub guide_width_pct: f64,
+    /// How much of the safe areas is painted.
+    pub guide_opacity: f64,
+    /// The colour of the safe areas.
+    pub guide_colour: [u8; 3],
+    /// The workers the job runs at.
+    pub workers: usize,
+    /// Whether the job runs without a ceiling on its resources.
+    pub yolo: bool,
+}
+
+impl Settings {
+    /// Reads the settings a request carries.
+    pub fn read(input: &Value) -> R<Settings> {
+        let source = path_of(input, "source")?;
+        let output = required_write_path(input, "output")?;
+        let report = write_path_of(input, "report")?;
+        let rate = FrameRate::new(
+            int_of(input, "frame_rate_num")?.unwrap_or(25) as u32,
+            int_of(input, "frame_rate_den")?.unwrap_or(1) as u32,
+        )?;
+        let start_timecode = match text_of(input, "start_timecode")? {
+            Some(text) if text.trim().is_empty() => None,
+            Some(text) => Some(Timecode::parse(&text)?),
+            None => None,
+        };
+        let guide_style = match text_of(input, "guide_style")?.as_deref() {
+            None | Some("outline") => render::GuideStyle::Outline,
+            Some("corners") => render::GuideStyle::Corners,
+            Some("crosshair") => render::GuideStyle::Crosshair,
+            Some(other) => {
+                return Err(format!(
+                    "The guide style {other:?} is not one of {}",
+                    GUIDE_STYLES.join(", ")
+                ))
+            }
+        };
+        let slate_background = render::slate_background(
+            text_of(input, "slate_background")?.as_deref().unwrap_or("black"),
+        )?;
+        Ok(Settings {
+            source,
+            output,
+            report,
+            burn_in: bool_of(input, "burn_in")?.unwrap_or(false),
+            width: int_of(input, "width")?.unwrap_or(1920) as u32,
+            height: int_of(input, "height")?.unwrap_or(1080) as u32,
+            rate,
+            follow_source_rate: bool_of(input, "frame_rate_source")?.unwrap_or(true),
+            drop_frame: bool_of(input, "drop_frame")?.unwrap_or(false),
+            start_frame: int_of(input, "start_frame")?.unwrap_or(0) as u64,
+            start_timecode,
+            timecode_position: text_of(input, "timecode_position")?
+                .unwrap_or_else(|| "bottom_left".to_string()),
+            timecode_height_pct: number_of(input, "timecode_height_pct")?.unwrap_or(8.0),
+            timecode_box: bool_of(input, "timecode_box")?.unwrap_or(true),
+            timecode_opacity: number_of(input, "timecode_opacity")?.unwrap_or(1.0),
+            timecode_colour: render::parse_colour(
+                text_of(input, "timecode_colour")?.as_deref().unwrap_or("#FFFFFF"),
+            )?,
+            slate_frames: int_of(input, "slate_frames")?.unwrap_or(0) as u32,
+            slate: render::SlateCard {
+                title: text_of(input, "slate_title")?.unwrap_or_default(),
+                subtitle: text_of(input, "slate_subtitle")?.unwrap_or_default(),
+                reel: text_of(input, "slate_reel")?.unwrap_or_default(),
+                date: text_of(input, "slate_date")?.unwrap_or_default(),
+                operator: text_of(input, "slate_operator")?.unwrap_or_default(),
+                notes: text_of(input, "slate_notes")?.unwrap_or_default(),
+            },
+            slate_background,
+            slate_title_pct: number_of(input, "slate_title_pct")?.unwrap_or(12.0),
+            slate_text_pct: number_of(input, "slate_text_pct")?.unwrap_or(6.0),
+            safe_areas: bool_of(input, "safe_areas")?.unwrap_or(true),
+            action_safe_width_pct: number_of(input, "action_safe_width_pct")?.unwrap_or(93.0),
+            action_safe_height_pct: number_of(input, "action_safe_height_pct")?.unwrap_or(93.0),
+            title_safe_width_pct: number_of(input, "title_safe_width_pct")?.unwrap_or(90.0),
+            title_safe_height_pct: number_of(input, "title_safe_height_pct")?.unwrap_or(80.0),
+            guide_style,
+            guide_width_pct: number_of(input, "guide_width_pct")?.unwrap_or(0.3),
+            guide_opacity: number_of(input, "guide_opacity")?.unwrap_or(0.85),
+            guide_colour: render::parse_colour(
+                text_of(input, "guide_colour")?.as_deref().unwrap_or("#00FF00"),
+            )?,
+            workers: int_of(input, "workers")?.unwrap_or(0) as usize,
+            yolo: bool_of(input, "yolo")?.unwrap_or(false),
+        })
+    }
+
+    /// The clock the job counts by.
+    pub fn clock(&self, source_rate: Option<FrameRate>) -> FrameRate {
+        if self.follow_source_rate {
+            if let Some(rate) = source_rate {
+                return rate;
+            }
+        }
+        self.rate
+    }
+
+    /// The frame number the first picture carries.
+    pub fn first_frame(&self, rate: &FrameRate) -> u64 {
+        match &self.start_timecode {
+            Some(reading) => frame_at(reading, rate, self.drop_frame),
+            None => self.start_frame,
+        }
+    }
+}
+
+/// Refuses a request that does not ask for the burn-in.
+///
+/// The burn-in is off until a job asks for it by name, so a request that
+/// leaves the gate shut is turned away rather than quietly producing a file
+/// with no overlay on it.
+fn require_opt_in(settings: &Settings) -> R<()> {
+    if settings.burn_in {
+        return Ok(());
+    }
+    Err("The timecode burn-in is off by default and this job did not ask for it. Set \"burn_in\" to true to burn the overlays into this job.".into())
+}
+
+/// Validates a request strictly before the defaults are merged or the job
+/// runs, and returns the action it names.
+pub fn validate_request(input: &Value) -> R<String> {
+    let map = match input.as_object() {
+        Some(map) => map,
+        None => return Err("A request must be an object".into()),
+    };
+    let action = match map.get("action") {
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => {
+            return Err(format!(
+                "The action {other} is not text naming the work to do"
+            ))
+        }
+        None => return Err("The request carries no action".into()),
+    };
+    if !ACTIONS.contains(&action.as_str()) {
+        return Err(format!(
+            "The action {action:?} is not one of {}",
+            ACTIONS.join(", ")
+        ));
+    }
+    let allowed = allowed_fields_for_action(&action)?;
+    refuse_unknown_keys(map, &allowed, "The request", "the action")?;
+    require_opt_in(&Settings::read(input)?)?;
+    validate_values(input)?;
+    Ok(action)
+}
+
+/// Validates the saved defaults of the operation before they are written or
+/// loaded.
+///
+/// The gate that turns the burn-in on belongs to each job, so a saved
+/// default may not carry it: a default that turned the burn-in on for every
+/// job would make the feature on by default.
+pub fn validate_defaults(input: &Value) -> R<()> {
+    let map = match input.as_object() {
+        Some(map) => map,
+        None => return Err("The saved defaults must be an object".into()),
+    };
+    refuse_unknown_keys(map, &allowed_fields_for_action("burn")?, "The saved defaults", "the operation")?;
+    if map.contains_key("burn_in") {
+        return Err("The burn-in is asked for by each job and not by a saved default. Remove \"burn_in\" from the saved defaults of the operation.".into());
+    }
+    validate_values(input)?;
+    Ok(())
+}
+
+/// Checks the values a request carries, field by field.
+fn validate_values(input: &Value) -> R<()> {
+    if let Some(position) = text_of(input, "timecode_position")? {
+        if !POSITIONS.contains(&position.as_str()) {
+            return Err(format!(
+                "The timecode position {position:?} is not one of {}",
+                POSITIONS.join(", ")
+            ));
+        }
+    }
+    if let Some(style) = text_of(input, "guide_style")? {
+        if !GUIDE_STYLES.contains(&style.as_str()) {
+            return Err(format!(
+                "The guide style {style:?} is not one of {}",
+                GUIDE_STYLES.join(", ")
+            ));
+        }
+    }
+    if let Some(background) = text_of(input, "slate_background")? {
+        if !SLATE_BACKGROUNDS.contains(&background.as_str()) {
+            return Err(format!(
+                "The slate background {background:?} is not one of {}",
+                SLATE_BACKGROUNDS.join(", ")
+            ));
+        }
+    }
+    for key in ["width", "height"] {
+        if let Some(value) = int_of(input, key)? {
+            if value < 16 || value > 65_536 {
+                return Err(format!("The {key} of {value} is outside the range 16 to 65536"));
+            }
+        }
+    }
+    if let Some(value) = int_of(input, "slate_frames")? {
+        if !(0..=1_000_000).contains(&value) {
+            return Err(format!("The slate frame count of {value} is outside the range 0 to 1000000"));
+        }
+    }
+    if let Some(value) = int_of(input, "start_frame")? {
+        if value < 0 {
+            return Err(format!("The start frame of {value} is negative"));
+        }
+    }
+    if let Some(value) = int_of(input, "workers")? {
+        if value < 0 {
+            return Err(format!("The worker count of {value} is negative"));
+        }
+        if value as usize > MAX_WORKERS && !crate::memory_budget::shared_config().mode.is_yolo() {
+            return Err(format!(
+                "workers carries {value}, which exceeds the maximum of {MAX_WORKERS} workers"
+            ));
+        }
+    }
+    if let Some(value) = int_of(input, "frame_rate_num")? {
+        if !(0..=1_000_000).contains(&value) {
+            return Err(format!(
+                "The frame rate numerator of {value} is outside the range 0 to 1000000"
+            ));
+        }
+    }
+    if let Some(value) = int_of(input, "frame_rate_den")? {
+        if !(1..=1_000_000).contains(&value) {
+            return Err(format!(
+                "The frame rate denominator of {value} is outside the range 1 to 1000000"
+            ));
+        }
+    }
+    for key in [
+        "timecode_height_pct",
+        "timecode_opacity",
+        "slate_title_pct",
+        "slate_text_pct",
+        "action_safe_width_pct",
+        "action_safe_height_pct",
+        "title_safe_width_pct",
+        "title_safe_height_pct",
+        "guide_width_pct",
+        "guide_opacity",
+    ] {
+        if let Some(value) = number_of(input, key)? {
+            if !value.is_finite() {
+                return Err(format!("The {key} of {value} is not a finite number"));
+            }
+            if !(0.0..=100.0).contains(&value) {
+                return Err(format!("The {key} of {value} is outside the range 0 to 100"));
+            }
+        }
+    }
+    for key in ["timecode_opacity", "guide_opacity"] {
+        if let Some(value) = number_of(input, key)? {
+            if !(0.0..=1.0).contains(&value) {
+                return Err(format!("The {key} of {value} is outside the range 0 to 1"));
+            }
+        }
+    }
+    for key in ["timecode_colour", "guide_colour"] {
+        if let Some(text) = text_of(input, key)? {
+            render::parse_colour(&text)?;
+        }
+    }
+    if let Some(text) = text_of(input, "start_timecode")? {
+        Timecode::parse(&text)?;
+    }
+    Ok(())
+}
+
+/// Refuses any key outside `allowed`, naming every offending key in sorted
+/// order.
+fn refuse_unknown_keys(
+    map: &Map<String, Value>,
+    allowed: &[&str],
+    subject: &str,
+    target: &str,
+) -> R<()> {
+    let mut names = map
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !allowed.contains(key))
+        .collect::<Vec<_>>();
+    if names.is_empty() {
+        return Ok(());
+    }
+    names.sort_unstable();
+    Err(format!(
+        "{subject} carries {}, which {target} does not read. It reads {}.",
+        names.join(", "),
+        allowed.join(", ")
+    ))
+}
+
+/// The text a request carries for a field, when it carries one.
+fn text_of(input: &Value, key: &str) -> R<Option<String>> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Err(format!("{key} carries null, which is not text")),
+        Some(Value::String(text)) => {
+            if text.chars().any(char::is_control) {
+                return Err(format!("{key} carries a control character"));
+            }
+            Ok(Some(text.clone()))
+        }
+        Some(value) => Err(format!("{key} carries {value}, which is not text")),
+    }
+}
+
+/// The path a request carries for a field, when it carries one.
+fn path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
+    Ok(text_of(input, key)?.map(PathBuf::from))
+}
+
+/// The switch a request carries for a field, when it carries one.
+fn bool_of(input: &Value, key: &str) -> R<Option<bool>> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Err(format!("{key} carries null, which is not a switch")),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(value) => Err(format!("{key} carries {value}, which is not a switch")),
+    }
+}
+
+/// The whole number a request carries for a field, when it carries one.
+fn int_of(input: &Value, key: &str) -> R<Option<i64>> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Err(format!("{key} carries null, which is not a whole number")),
+        Some(Value::Number(value)) => match value.as_i64() {
+            Some(number) => Ok(Some(number)),
+            None => Err(format!("{key} carries {value}, which is not a whole number")),
+        },
+        Some(value) => Err(format!("{key} carries {value}, which is not a whole number")),
+    }
+}
+
+/// The number a request carries for a field, when it carries one.
+fn number_of(input: &Value, key: &str) -> R<Option<f64>> {
+    match input.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Err(format!("{key} carries null, which is not a number")),
+        Some(Value::Number(value)) => match value.as_f64() {
+            Some(number) if number.is_finite() => Ok(Some(number)),
+            _ => Err(format!("{key} carries {value}, which is not a finite number")),
+        },
+        Some(value) => Err(format!("{key} carries {value}, which is not a number")),
+    }
+}
+
+/// Refuses parent-directory traversal on a destination path.
+fn refuse_parent_traversal(path: &Path, key: &str) -> R<()> {
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+        || path
+            .to_str()
+            .is_some_and(|raw| raw.split(['/', '\\']).any(|segment| segment == ".."))
+    {
+        return Err(format!(
+            "{key} carries parent-directory traversal ('..'), which is refused: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The destination path a request carries for a write field, refusing `..`.
+fn write_path_of(input: &Value, key: &str) -> R<Option<PathBuf>> {
+    let Some(path) = path_of(input, key)? else {
+        return Ok(None);
+    };
+    refuse_parent_traversal(&path, key)?;
+    Ok(Some(path))
+}
+
+/// The destination path a request must carry for a write field, refusing `..`.
+fn required_write_path(input: &Value, key: &str) -> R<PathBuf> {
+    write_path_of(input, key)?.ok_or_else(|| format!("The request carries no {key}"))
+}
+
+/// Enforces one of `allowed` case-insensitive file extensions on a
+/// destination path before any file is created or written.
+fn require_named_extensions<'a>(
+    path: &Path,
+    key: &str,
+    allowed: &[&'a str],
+    description: &str,
+) -> R<&'a str> {
+    let expected = allowed
+        .iter()
+        .map(|ext| format!(".{ext}"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    let raw = path.as_os_str().to_string_lossy();
+    if raw.ends_with(['/', '\\']) {
+        return Err(format!(
+            "{key} at {} names a directory rather than a {expected} file",
+            path.display()
+        ));
+    }
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some(text) => {
+            for &candidate in allowed {
+                if text.eq_ignore_ascii_case(candidate) {
+                    return Ok(candidate);
+                }
+            }
+            Err(format!(
+                "{key} at {} has unsupported extension '.{text}'; {description} require a {expected} {key} path",
+                path.display()
+            ))
+        }
+        None => Err(format!(
+            "{key} at {} has no {expected} file extension; {description} require a {expected} {key} path",
+            path.display()
+        )),
+    }
+}
+
+/// Refuses to overwrite any existing regular file, directory or symlink.
+fn refuse_existing_destination(path: &Path, key: &str) -> R<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(format!(
+            "The {key} at {} already exists; existing files and symlinks are never overwritten",
+            path.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            if !parent.is_dir() {
+                return Err(format!(
+                    "The {key} directory {} does not exist or is inaccessible",
+                    parent.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(error) => Err(format!(
+            "The {key} destination at {} could not be created: {error}",
+            path.display()
+        )),
+    }
+}
+
+/// A file that is written beside its destination and only takes its place
+/// when it is whole.
+struct Staged {
+    temporary: PathBuf,
+    destination: PathBuf,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.temporary);
+    }
+}
+
+impl Staged {
+    fn new(path: &Path, key: &str, write: impl FnOnce(&mut std::fs::File) -> R<()>) -> R<Staged> {
+        refuse_existing_destination(path, key)?;
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|e| format!("Cannot allocate temporary name: {e}"))?;
+        let temporary =
+            path.with_file_name(format!(".timecode-slate-{:032x}.part", u128::from_ne_bytes(nonce)));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|e| format!("Cannot stage {key} at {}: {e}", path.display()))?;
+        let stage = Staged {
+            temporary,
+            destination: path.to_owned(),
+        };
+        write(&mut file).map_err(|e| format!("Cannot write {key} at {}: {e}", path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("Cannot sync {key} at {}: {e}", path.display()))?;
+        drop(file);
+        Ok(stage)
+    }
+
+    fn publish(self) -> R<()> {
+        std::fs::hard_link(&self.temporary, &self.destination).map_err(|e| {
+            format!(
+                "Cannot publish {} without overwriting: {e}",
+                self.destination.display()
+            )
+        })
+    }
+}
+
+/// Writes the report of a finished job beside its output.
+fn write_report(path: &Path, result: &Value) -> R<()> {
+    Staged::new(path, "report", |file| {
+        let mut writer = std::io::BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut writer, result).map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())
+    })?
+    .publish()
+}
+
+/// The unit the seven-segment clock is drawn at for a picture of the given
+/// height.
+fn timecode_unit(height_pct: f64, height: u32) -> u32 {
+    let unit = ((height as f64) * height_pct / 100.0 / 9.0).round();
+    (unit.max(1.0) as u32).max(1)
+}
+
+/// The thickness of the safe-area guides for a picture of the given height.
+fn guide_thickness(width_pct: f64, height: u32) -> u32 {
+    let thickness = ((height as f64) * width_pct / 100.0).round();
+    (thickness.max(1.0) as u32).max(1)
+}
+
+/// Where the timecode is drawn on a picture of the given size.
+fn timecode_origin(
+    position: &str,
+    width: u32,
+    height: u32,
+    box_width: u32,
+    box_height: u32,
+    margin: u32,
+) -> (i64, i64) {
+    let width = width as i64;
+    let height = height as i64;
+    let margin = margin as i64;
+    let box_width = box_width as i64;
+    let box_height = box_height as i64;
+    let left = margin;
+    let right = width - margin - box_width;
+    let top = margin;
+    let bottom = height - margin - box_height;
+    match position {
+        "top_left" => (left, top),
+        "top_right" => (right, top),
+        "top_center" => ((width - box_width) / 2, top),
+        "bottom_left" => (left, bottom),
+        "bottom_right" => (right, bottom),
+        "bottom_center" => ((width - box_width) / 2, bottom),
+        "center" => ((width - box_width) / 2, (height - box_height) / 2),
+        _ => (left, bottom),
+    }
+}
+
+/// Draws the safe areas on a picture.
+fn draw_safe_areas(picture: &mut render::Picture, settings: &Settings) {
+    if !settings.safe_areas {
+        return;
+    }
+    let thickness = guide_thickness(settings.guide_width_pct, picture.height);
+    let action = render::safe_area(
+        picture.width,
+        picture.height,
+        settings.action_safe_width_pct,
+        settings.action_safe_height_pct,
+    );
+    render::draw_safe_area(
+        picture,
+        &action,
+        settings.guide_style,
+        thickness,
+        settings.guide_colour,
+        settings.guide_opacity,
+    );
+    let title = render::safe_area(
+        picture.width,
+        picture.height,
+        settings.title_safe_width_pct,
+        settings.title_safe_height_pct,
+    );
+    render::draw_safe_area(
+        picture,
+        &title,
+        settings.guide_style,
+        thickness,
+        settings.guide_colour,
+        settings.guide_opacity,
+    );
+}
+
+/// Draws the timecode on a picture and returns the reading it carries.
+pub fn draw_timecode(
+    picture: &mut render::Picture,
+    settings: &Settings,
+    reading: &Timecode,
+) {
+    let unit = timecode_unit(settings.timecode_height_pct, picture.height);
+    let text = reading.format();
+    let box_width = picture.timecode_width(unit);
+    let box_height = picture.timecode_height(unit);
+    let margin = ((picture.height as f64) * 0.04).round() as u32;
+    let (x, y) = timecode_origin(
+        &settings.timecode_position,
+        picture.width,
+        picture.height,
+        box_width,
+        box_height,
+        margin,
+    );
+    if settings.timecode_box {
+        let pad = unit as i64;
+        picture.rectangle(
+            x - pad,
+            y - pad,
+            box_width + (2 * pad) as u32,
+            box_height + (2 * pad) as u32,
+            [0, 0, 0],
+            settings.timecode_opacity,
+        );
+    }
+    picture.timecode(
+        x,
+        y,
+        unit,
+        &text,
+        settings.timecode_colour,
+        settings.timecode_opacity,
+    );
+}
+
+/// Draws the safe areas and the timecode on a picture.
+fn apply_overlays(
+    picture: &mut render::Picture,
+    settings: &Settings,
+    reading: &Timecode,
+) {
+    draw_safe_areas(picture, settings);
+    draw_timecode(picture, settings, reading);
+}
+
+/// Draws the slate card on a picture, with the safe areas and the timecode
+/// over it.
+fn apply_slate(
+    picture: &mut render::Picture,
+    settings: &Settings,
+    reading: &Timecode,
+) {
+    let scale = render::SlateScale::for_height(
+        picture.height,
+        settings.slate_title_pct,
+        settings.slate_text_pct,
+    );
+    render::draw_slate(
+        picture,
+        &settings.slate,
+        &scale,
+        settings.slate_background,
+        render::slate_ink(settings.slate_background),
+    );
+    apply_overlays(picture, settings, reading);
+}
+
+/// Runs one timecode burn-in, slate or safe-area request.
+///
+/// The answer carries what the operation actually did: the clock the job
+/// counted by, the readings it drew, the pictures it wrote and the overlay
+/// settings it used.
+pub fn operation(input: &Value) -> R<Value> {
+    let action = validate_request(input)?;
+    let settings = Settings::read(input)?;
+    let result = match action.as_str() {
+        "burn" => burn(&settings),
+        "slate" => slate(&settings),
+        _ => guides(&settings),
+    }?;
+    if let Some(report) = &settings.report {
+        require_named_extensions(report, "report", &["json"], "JSON operation reports")?;
+        refuse_existing_destination(report, "report")?;
+        write_report(report, &result)?;
+    }
+    Ok(result)
+}
+
+/// Burns the overlays into a source video or picture.
+fn burn(settings: &Settings) -> R<Value> {
+    let source = settings
+        .source
+        .as_ref()
+        .ok_or_else(|| "The burn action needs a source".to_string())?;
+    if settings.source.as_deref() == Some(settings.output.as_path()) {
+        return Err("The source and the output are the same file".into());
+    }
+    if settings.report.as_deref() == Some(settings.output.as_path()) {
+        return Err("The report and the output are the same file".into());
+    }
+    refuse_existing_destination(&settings.output, "output")?;
+    if media::is_picture_path(source) {
+        let mut picture = media::read_picture(source)?;
+        let rate = settings.clock(None);
+        let reading = timecode_at(settings.first_frame(&rate), &rate, settings.drop_frame);
+        apply_overlays(&mut picture, settings, &reading);
+        let format = media::write_picture(&settings.output, &picture, false)?;
+        return Ok(json!({
+            "action": "burn",
+            "source": source.to_string_lossy(),
+            "output": settings.output.to_string_lossy(),
+            "output_format": format,
+            "width": picture.width,
+            "height": picture.height,
+            "frames": 1,
+            "frame_rate": format!("{}/{}", rate.numerator, rate.denominator),
+            "frames_per_second": rate.frames_per_second(),
+            "drop_frame": settings.drop_frame,
+            "timecode": reading.format(),
+            "timecode_position": settings.timecode_position,
+            "safe_areas": settings.safe_areas,
+            "workers": settings.workers,
+        }));
+    }
+    let source_rate = media::source_frame_rate(source)?;
+    let rate = settings.clock(Some(source_rate));
+    let outcome = media::burn_video(settings, source, &rate)?;
+    Ok(json!({
+        "action": "burn",
+        "source": source.to_string_lossy(),
+        "output": settings.output.to_string_lossy(),
+        "output_format": outcome.format,
+        "width": outcome.width,
+        "height": outcome.height,
+        "frames": outcome.frames,
+        "slate_frames": settings.slate_frames,
+        "frame_rate": format!("{}/{}", rate.numerator, rate.denominator),
+        "frames_per_second": rate.frames_per_second(),
+        "drop_frame": settings.drop_frame,
+        "first_timecode": outcome.first_timecode,
+        "last_timecode": outcome.last_timecode,
+        "audio_tracks": outcome.audio_tracks,
+        "timecode_position": settings.timecode_position,
+        "safe_areas": settings.safe_areas,
+        "workers": settings.workers,
+    }))
+}
+
+/// Writes the slate card on its own.
+fn slate(settings: &Settings) -> R<Value> {
+    refuse_existing_destination(&settings.output, "output")?;
+    let rate = settings.clock(None);
+    let reading = timecode_at(settings.first_frame(&rate), &rate, settings.drop_frame);
+    let mut picture = render::Picture::new(settings.width, settings.height);
+    apply_slate(&mut picture, settings, &reading);
+    let format = media::write_picture(&settings.output, &picture, false)?;
+    Ok(json!({
+        "action": "slate",
+        "output": settings.output.to_string_lossy(),
+        "output_format": format,
+        "width": picture.width,
+        "height": picture.height,
+        "frame_rate": format!("{}/{}", rate.numerator, rate.denominator),
+        "frames_per_second": rate.frames_per_second(),
+        "drop_frame": settings.drop_frame,
+        "timecode": reading.format(),
+        "timecode_position": settings.timecode_position,
+        "safe_areas": settings.safe_areas,
+        "workers": settings.workers,
+    }))
+}
+
+/// Writes the safe-area guides on their own, over a transparent background.
+fn guides(settings: &Settings) -> R<Value> {
+    refuse_existing_destination(&settings.output, "output")?;
+    let mut picture = render::Picture::transparent(settings.width, settings.height);
+    draw_safe_areas(&mut picture, settings);
+    let format = media::write_picture(&settings.output, &picture, true)?;
+    Ok(json!({
+        "action": "guides",
+        "output": settings.output.to_string_lossy(),
+        "output_format": format,
+        "width": picture.width,
+        "height": picture.height,
+        "guide_style": settings.guide_style.name(),
+        "action_safe_width_pct": settings.action_safe_width_pct,
+        "action_safe_height_pct": settings.action_safe_height_pct,
+        "title_safe_width_pct": settings.title_safe_width_pct,
+        "title_safe_height_pct": settings.title_safe_height_pct,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clock_counts_the_frames_it_is_given() {
+        let rate = FrameRate::new(25, 1).unwrap();
+        assert_eq!(timecode_at(0, &rate, false).format(), "00:00:00:00");
+        assert_eq!(timecode_at(24, &rate, false).format(), "00:00:00:24");
+        assert_eq!(timecode_at(25, &rate, false).format(), "00:00:01:00");
+        assert_eq!(timecode_at(1500, &rate, false).format(), "00:01:00:00");
+        assert_eq!(timecode_at(90000, &rate, false).format(), "01:00:00:00");
+    }
+
+    #[test]
+    fn a_drop_frame_clock_leaves_two_numbers_out_of_every_minute() {
+        let rate = FrameRate::new(30000, 1001).unwrap();
+        assert!(rate.is_drop_frame());
+        assert_eq!(timecode_at(1799, &rate, true).format(), "00:00:59:29");
+        assert_eq!(timecode_at(1800, &rate, true).format(), "00:01:00:02");
+        assert_eq!(timecode_at(17981, &rate, true).format(), "00:09:59:29");
+        assert_eq!(timecode_at(17982, &rate, true).format(), "00:10:00:00");
+    }
+
+    #[test]
+    fn a_drop_frame_clock_reads_the_frame_number_it_was_given() {
+        let rate = FrameRate::new(30000, 1001).unwrap();
+        for frame in [0u64, 1, 1799, 1800, 1801, 17981, 17982, 18000, 107892] {
+            let reading = timecode_at(frame, &rate, true);
+            assert_eq!(frame_at(&reading, &rate, true), frame, "frame {frame}");
+        }
+    }
+
+    #[test]
+    fn a_clock_reads_a_reading_back() {
+        let rate = FrameRate::new(30, 1).unwrap();
+        let reading = Timecode::parse("01:02:03:04").unwrap();
+        assert_eq!(reading.format(), "01:02:03:04");
+        assert_eq!(timecode_at(frame_at(&reading, &rate, false), &rate, false), reading);
+    }
+
+    #[test]
+    fn a_reading_that_is_not_well_formed_is_refused() {
+        assert!(Timecode::parse("01:02:03").is_err());
+        assert!(Timecode::parse("aa:bb:cc:dd").is_err());
+        assert!(Timecode::parse("24:00:00:00").is_err());
+        assert!(Timecode::parse("00:60:00:00").is_err());
+    }
+
+    #[test]
+    fn the_burn_in_is_off_until_a_job_asks_for_it() {
+        let request = json!({
+            "action": "slate",
+            "output": "/tmp/slate.png",
+            "width": 320,
+            "height": 180,
+        });
+        let error = validate_request(&request).unwrap_err();
+        assert!(error.contains("off by default"), "{error}");
+        let asked = json!({
+            "action": "slate",
+            "output": "/tmp/slate.png",
+            "width": 320,
+            "height": 180,
+            "burn_in": true,
+        });
+        assert_eq!(validate_request(&asked).unwrap(), "slate");
+    }
+
+    #[test]
+    fn a_request_that_carries_a_field_the_action_does_not_read_is_refused() {
+        let request = json!({
+            "action": "guides",
+            "output": "/tmp/guides.png",
+            "burn_in": true,
+            "slate_frames": 3,
+        });
+        let error = validate_request(&request).unwrap_err();
+        assert!(error.contains("slate_frames"), "{error}");
+    }
+}

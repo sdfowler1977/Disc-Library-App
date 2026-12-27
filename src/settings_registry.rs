@@ -2275,6 +2275,23 @@ impl Default for SettingsRegistry {
 /// settings, CLI, UI, and RPC.
 pub const SCENE_COLLECTION_EXPORT_FORMATS: [&str; 2] = ["studio_json", "interchange_json"];
 
+/// The positions the timecode burn-in may draw the clock at.
+pub const TIMECODE_SLATE_POSITIONS: [&str; 7] = [
+    "top_left",
+    "top_right",
+    "bottom_left",
+    "bottom_right",
+    "top_center",
+    "bottom_center",
+    "center",
+];
+
+/// The ways the timecode burn-in may draw a safe area.
+pub const TIMECODE_SLATE_GUIDE_STYLES: [&str; 3] = ["outline", "corners", "crosshair"];
+
+/// The backgrounds the timecode burn-in may give a slate card.
+pub const TIMECODE_SLATE_BACKGROUNDS: [&str; 3] = ["black", "white", "grey"];
+
 /// Bounded legacy input aliases for `scene_collections.export_format` and
 /// export requests so existing `studio.json` files and scripts continue to
 /// load without ever advertising or writing the obsolete identifiers.
@@ -3842,6 +3859,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Colour grading, cube look up tables and picture scopes across MP4/MOV/MKV video and PNG/JPEG/BMP/PPM pictures (measure, grade or export_lut; source, output, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, lut, lut_edge, lut_intensity, workers, scopes, vectorscope_cells, histogram_bins, the shadow, midtone and highlight wheels, pivot, curve_points, keys)",
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
     ),
+    (
+        "timecode_slate",
+        "SMPTE timecode burn-in, broadcast slate card and title/action safe-area guides (burn, slate or guides; source, output, report, clock rate and start reading, timecode position and size, slate words and background, safe-area percentages, guide style)",
+        r#"{}"#,
+    ),
 ];
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -4438,6 +4460,263 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    // The timecode burn-in draws its overlays from the settings registry, so
+    // every knob the job draws with is set here and not only in the request.
+    // The gate that turns the burn-in on is not one of them: it belongs to
+    // each job and is never carried by a saved setting.
+    for (key, label, value_type, unit, default, rule) in [
+        (
+            "timecode_slate.timecode_position",
+            "Where the timecode is drawn",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("bottom_left".into()),
+            Rule::Choice(&TIMECODE_SLATE_POSITIONS),
+        ),
+        (
+            "timecode_slate.timecode_height_pct",
+            "Height of the timecode as a share of the picture",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(8.0),
+            Rule::NonNegative,
+        ),
+        (
+            "timecode_slate.timecode_box",
+            "Draw a box behind the timecode",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+        ),
+        (
+            "timecode_slate.timecode_opacity",
+            "How much of the timecode is painted",
+            ValueType::Float,
+            Unit::Fraction,
+            SettingValue::Float(1.0),
+            Rule::Fraction,
+        ),
+        (
+            "timecode_slate.timecode_colour",
+            "Colour of the timecode",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("#FFFFFF".into()),
+            Rule::Text,
+        ),
+        (
+            "timecode_slate.slate_frames",
+            "Pictures of slate the job leads with",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "timecode_slate.slate_title",
+            "Headline of the slate card",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "timecode_slate.slate_subtitle",
+            "Subtitle of the slate card",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "timecode_slate.slate_reel",
+            "Reel of the slate card",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "timecode_slate.slate_date",
+            "Date of the slate card",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "timecode_slate.slate_operator",
+            "Operator of the slate card",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "timecode_slate.slate_notes",
+            "Notes of the slate card",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "timecode_slate.slate_background",
+            "Background of the slate card",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("black".into()),
+            Rule::Choice(&TIMECODE_SLATE_BACKGROUNDS),
+        ),
+        (
+            "timecode_slate.slate_title_pct",
+            "Height of the slate headline as a share of the picture",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(12.0),
+            Rule::NonNegative,
+        ),
+        (
+            "timecode_slate.slate_text_pct",
+            "Height of the slate detail lines as a share of the picture",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(6.0),
+            Rule::NonNegative,
+        ),
+        (
+            "timecode_slate.frame_rate_num",
+            "Numerator of the clock rate",
+            ValueType::Int,
+            Unit::FramesPerSecond,
+            SettingValue::Int(25),
+            Rule::Positive,
+        ),
+        (
+            "timecode_slate.frame_rate_den",
+            "Denominator of the clock rate",
+            ValueType::Int,
+            Unit::FramesPerSecond,
+            SettingValue::Int(1),
+            Rule::Positive,
+        ),
+        (
+            "timecode_slate.frame_rate_source",
+            "Take the clock rate from the source",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+        ),
+        (
+            "timecode_slate.drop_frame",
+            "Count the clock by the drop-frame rule",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+        ),
+        (
+            "timecode_slate.start_frame",
+            "Frame number the first picture carries",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "timecode_slate.start_timecode",
+            "Clock reading the first picture carries",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "timecode_slate.safe_areas",
+            "Draw the title and action safe areas",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+        ),
+        (
+            "timecode_slate.action_safe_width_pct",
+            "Width of the action safe area as a share of the picture",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(93.0),
+            Rule::NonNegative,
+        ),
+        (
+            "timecode_slate.action_safe_height_pct",
+            "Height of the action safe area as a share of the picture",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(93.0),
+            Rule::NonNegative,
+        ),
+        (
+            "timecode_slate.title_safe_width_pct",
+            "Width of the title safe area as a share of the picture",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(90.0),
+            Rule::NonNegative,
+        ),
+        (
+            "timecode_slate.title_safe_height_pct",
+            "Height of the title safe area as a share of the picture",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(80.0),
+            Rule::NonNegative,
+        ),
+        (
+            "timecode_slate.guide_style",
+            "Way the safe areas are drawn",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("outline".into()),
+            Rule::Choice(&TIMECODE_SLATE_GUIDE_STYLES),
+        ),
+        (
+            "timecode_slate.guide_width_pct",
+            "Thickness of the safe areas as a share of the picture height",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(0.3),
+            Rule::NonNegative,
+        ),
+        (
+            "timecode_slate.guide_opacity",
+            "How much of the safe areas is painted",
+            ValueType::Float,
+            Unit::Fraction,
+            SettingValue::Float(0.85),
+            Rule::Fraction,
+        ),
+        (
+            "timecode_slate.guide_colour",
+            "Colour of the safe areas",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("#00FF00".into()),
+            Rule::Text,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            value_type,
+            unit,
+            default,
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
     for &(key, label, defaults) in OPERATIONS {
         entries.push(descriptor(
             key,
@@ -5293,6 +5572,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "time_remap"
         || key == "keyframe_motion"
         || key == "motion_graphics"
+        || key.starts_with("timecode_slate.")
     {
         "nle_color"
     } else if key.starts_with("disc.")

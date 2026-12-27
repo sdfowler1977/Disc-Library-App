@@ -55,6 +55,7 @@ mod smart_crop;
 mod series;
 mod subtitles_chapters;
 mod series_planner;
+mod timecode_slate;
 #[allow(dead_code)] mod sr_engine;
 #[allow(dead_code)] mod temporal_vsr;
 #[allow(dead_code)] mod vsr_engine;

@@ -4974,6 +4974,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "recording_pause"
             | "color_scopes"
             | "captions"
+            | "timecode_slate"
             | "streaming_outputs"
             | "live_chapter_markers"
             | "scene_collections"
@@ -5488,6 +5489,9 @@ fn operation_defaults_inner(
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "timecode_slate" {
+        crate::timecode_slate::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "scene_collections" {
         crate::scene_collections::validate_saved_defaults(&values)?;
     }
@@ -5690,6 +5694,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "recording_pause"
             | "color_scopes"
             | "captions"
+            | "timecode_slate"
             | "streaming_outputs"
             | "live_chapter_markers"
             | "scene_collections"
@@ -5711,6 +5716,20 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             .and_then(Value::as_str)
             .ok_or("The request carries no action")?;
         let allowed = crate::color_scopes::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
+    // The timecode burn-in reads a different set of fields for each action,
+    // so the fields the action does not read are dropped before the defaults
+    // and the saved settings are merged in.
+    let timecode_slate_allowed = if name == "timecode_slate" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or("The request carries no action")?;
+        let allowed = crate::timecode_slate::allowed_fields_for_action(action)?;
         fields.retain(|key, _| allowed.contains(&key.as_str()));
         Some(allowed)
     } else {
@@ -5836,6 +5855,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         if let Some(allowed) = color_scopes_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
+        if let Some(ref allowed) = timecode_slate_allowed {
+            saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+        }
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, saved_map);
         } else if gui && name == "restore_presets" {
@@ -5868,6 +5890,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
+        "timecode_slate" => Some("timecode_slate."),
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
         // The sound settings carry the output format, bitrate, delivery
@@ -5926,6 +5949,14 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             }
             if let Some(sc_action) = scene_collections_action {
                 if !crate::scene_collections::allowed_fields_for_action(sc_action).contains(&field) {
+                    continue;
+                }
+            }
+            // Each timecode action reads its own fields, so a saved overlay
+            // setting that the action does not read is left out rather than
+            // carried into a request the action would refuse.
+            if let Some(allowed) = &timecode_slate_allowed {
+                if !allowed.contains(&field) {
                     continue;
                 }
             }
@@ -6385,6 +6416,7 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
             color_scopes::operation(&x)
         }
         "captions" => crate::captions_operation::operation(&x),
+        "timecode_slate" => crate::timecode_slate::operation(&x),
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.
         "live_chapter_markers" => {

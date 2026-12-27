@@ -345,9 +345,10 @@ fn stream_deck_rpc_harness() {
     assert_eq!(status, 200);
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
     // Shared, product, studio, picture and monitor-capture tools plus
-    // registered file operations.
+    // registered file operations. The product group carries the guided
+    // workflow tool, so it holds sixteen entries.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 15 + 30 + 4 + 7 + operations.len(), "the catalog carries every tool");
+    assert_eq!(tools.len(), 13 + 16 + 30 + 4 + 7 + operations.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
