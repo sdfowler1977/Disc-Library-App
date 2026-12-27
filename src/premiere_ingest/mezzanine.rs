@@ -6,14 +6,16 @@
 
 use serde_json::{json, Value};
 use std::borrow::Cow;
-use std::path::Path;
+use std::fs::File;
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
 
-use crate::disc_mastering::aac_dec::{
-    open_mp4_video_stream, DecodedMp4VideoFrame, Mp4MediaStream,
-};
+use crate::disc_mastering::aac_dec::{video_stream, DecodedMp4VideoFrame, Mp4MediaStream};
 use crate::media_pipeline::compute::ComputeTopology;
 use crate::media_pipeline::h264::{self, H264EncoderConfig, RealH264Encoder};
-use crate::media_pipeline::mp4::{AudioTrackSpec, Mp4Brand, Mp4Writer, PcmDepth};
+use crate::media_pipeline::mp4::{
+    open_unique_scratch_file, read_tracks, Mp4Brand, Mp4Track, Mp4Writer,
+};
 use crate::media_pipeline::prores::{ProResEncoder, ProResProfile};
 use crate::media_pipeline::types::MediaTags;
 
@@ -66,71 +68,112 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
     let mode = super::resolve_resource_mode(request.resource_mode.as_deref())?;
     let workers = super::worker_count(mode);
 
-    let timing = cfr::analyze_source(&input)?;
-    if timing.container != "quicktime/mp4" {
-        return Err(format!(
-            "premiere_ingest: the mezzanine is written from a QuickTime or MP4 source; {} holds Matroska",
-            input.display()
-        ));
-    }
+    let mut tracks = read_tracks(&input)?;
+    let (timing, timeline) = cfr::analyze_mp4(&input, &tracks)?;
     let rate = match request.frame_rate.as_deref() {
         Some(raw) => cfr::resolve_rate(raw)?,
         None => timing.nominal_rate,
     };
     let plan = cfr::plan_constant_rate(&timing, rate)?;
-
-    let divisor = options.scale_divisor.max(1);
-    let width = (timing.width / divisor) & !1u32;
-    let height = (timing.height / divisor) & !1u32;
-    if width < 16 || height < 16 {
-        return Err(format!(
-            "premiere_ingest: {} is too small to hold a mezzanine picture",
-            input.display()
-        ));
-    }
-
-    let mut writer = Mp4Writer::create(&output, width, height, rate.num, &MediaTags::default(), &[])?;
-    writer.set_brand(Mp4Brand::QuickTime);
-    writer.set_picture_rate(rate.num, rate.den)?;
-
-    let mut stream = open_mp4_video_stream(&input)?;
-    let durations = match codec {
-        MezzanineCodec::H264 => write_h264_pictures(
-            &input,
-            &mut stream,
-            &mut writer,
-            &plan,
-            rate,
-            width,
-            height,
-            timing.width as usize,
-            timing.height as usize,
-            divisor,
-            rate_control,
-        )?,
-        _ => {
-            writer.set_video_codec(codec.fourcc(), codec.fourcc(), Vec::new());
-            write_intra_pictures(
-                &mut stream,
-                &mut writer,
-                &plan,
-                rate,
-                width,
-                height,
-                timing.width as usize,
-                timing.height as usize,
-                divisor,
-                codec,
-                workers,
-            )?
-        }
+    let stems = if request.output_dir.is_some() {
+        Some((
+            super::stems::output_directory(request, &input)?,
+            super::stems::resolve_layout(request.stem_layout.as_deref())?
+                .unwrap_or(super::stems::StemLayout::Track),
+        ))
+    } else {
+        None
     };
-    writer.set_video_durations(&durations)?;
+    distinct_paths(&input, &output)?;
+    let mut primary = Rendition::new(&output, &timing, rate, codec, options.scale_divisor)?;
+    let (width, height) = (primary.width, primary.height);
+    let mut linked = if let Some(path) = request.proxy_output.as_deref() {
+        let path = Path::new(path);
+        distinct_paths(&input, path)?;
+        distinct_paths(&output, path)?;
+        let scale = super::proxy::resolve_scale(request.proxy_scale.as_deref())?.unwrap_or(4);
+        Some(Rendition::new(
+            path,
+            &timing,
+            rate,
+            MezzanineCodec::ProRes(ProResProfile::Proxy),
+            scale,
+        )?)
+    } else {
+        None
+    };
 
-    let sound = write_sound(&mut writer, &input, &timing, plan.output_duration_ms)?;
-    writer.finish()?;
+    let index = tracks
+        .iter()
+        .position(Mp4Track::is_video)
+        .ok_or("Missing picture track")?;
+    let file = File::open(&input).map_err(|e| format!("Cannot open {}: {e}", input.display()))?;
+    let mut stream = video_stream(&input, file, tracks.remove(index), timeline, None)?;
+    let mut avc = if codec == MezzanineCodec::H264 {
+        Some(Avc::new(&mut primary, &output, rate, rate_control)?)
+    } else {
+        None
+    };
+    let source_size = (timing.width as usize, timing.height as usize);
+    for_each_batch(&mut stream, &plan, workers, |frames, runs| {
+        if let Some(proxy) = &mut linked {
+            proxy.write_intra(source_size, frames, runs, workers)?;
+        }
+        if let Some(avc) = &mut avc {
+            for (frame, &(_, count)) in frames.iter().zip(runs) {
+                let planes = Planes::of(frame, source_size.0, source_size.1, primary.divisor);
+                avc.push(&mut primary.writer, &planes, count)?;
+            }
+        } else {
+            primary.write_intra(source_size, frames, runs, workers)?;
+        }
+        Ok(())
+    })?;
+    if let Some(avc) = avc {
+        avc.finish(&mut primary.writer, &plan)?;
+    }
+    let mut movies = vec![&mut primary.writer];
+    if let Some(proxy) = &mut linked {
+        movies.push(&mut proxy.writer);
+    }
+    let (sound, stem_report) = super::stems::write_tracks(
+        stream.into_file(),
+        &input,
+        &tracks,
+        &timing,
+        rate,
+        &plan,
+        &mut movies,
+        stems
+            .as_ref()
+            .map(|(path, layout)| (path.as_path(), *layout)),
+    )?;
+    let durations = vec![rate.den; plan.output_frames];
+    primary.writer.set_video_durations(&durations)?;
+    let proxy_report = if let Some(mut proxy) = linked {
+        proxy.writer.set_video_durations(&durations)?;
+        proxy.writer.finish()?;
+        json!({
+            "action": "proxy",
+            "output": request.proxy_output,
+            "codec": proxy.codec.key(),
+            "proxy_scale": super::proxy::scale_name(proxy.divisor),
+            "width": proxy.width,
+            "height": proxy.height,
+            "frame_rate": rate.key(),
+            "output_frames": plan.output_frames,
+            "duration_ms": plan.output_duration_ms,
+            "sound": sound,
+            "relink": { "master": output, "matches_master_timecode": true },
+        })
+    } else {
+        Value::Null
+    };
+    primary.writer.finish()?;
 
-    let bytes = std::fs::metadata(&output).map(|meta| meta.len()).unwrap_or(0);
+    let bytes = std::fs::metadata(&output)
+        .map(|meta| meta.len())
+        .unwrap_or(0);
     let duration_ms = plan.output_duration_ms;
     let bitrate_kbps = if duration_ms > 0 {
         (bytes * 8) / duration_ms
@@ -174,32 +217,107 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
         "resource_mode": mode.key(),
         "workers": workers,
         "sound": sound,
+        "proxy": proxy_report,
+        "stems": stem_report,
         "bytes": bytes,
         "bitrate_kbps": bitrate_kbps,
         "note": plan.note,
     }))
 }
 
-/// The pictures of an intra-frame codec, coded side by side.
-///
-/// Every picture of these codecs stands on its own, so the pictures are
-/// coded in batches of as many as the resource mode allows and the result
-/// is the same however many run at once.
-#[allow(clippy::too_many_arguments)]
-fn write_intra_pictures(
-    stream: &mut Mp4MediaStream,
-    writer: &mut Mp4Writer,
-    plan: &cfr::RatePlan,
-    rate: FrameRate,
+fn distinct_paths(first: &Path, second: &Path) -> R<()> {
+    let resolve = |path: &Path| -> R<PathBuf> {
+        if path.as_os_str().is_empty() || path.is_dir() {
+            return Err("premiere_ingest: expected a file path".into());
+        }
+        path.canonicalize()
+            .or_else(|_| std::path::absolute(path))
+            .map_err(|e| e.to_string())
+    };
+    let a = resolve(first)?;
+    let b = resolve(second)?;
+    if a == b
+        || (cfg!(windows)
+            && a.to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy()))
+    {
+        return Err("premiere_ingest: source and rendition paths must be distinct".into());
+    }
+    Ok(())
+}
+
+struct Rendition {
+    writer: Mp4Writer,
+    codec: MezzanineCodec,
     width: u32,
     height: u32,
-    source_width: usize,
-    source_height: usize,
     divisor: u32,
-    codec: MezzanineCodec,
+}
+
+impl Rendition {
+    fn new(
+        path: &Path,
+        timing: &cfr::SourceTiming,
+        rate: FrameRate,
+        codec: MezzanineCodec,
+        divisor: u32,
+    ) -> R<Self> {
+        let divisor = divisor.max(1);
+        let width = (timing.width / divisor) & !1;
+        let height = (timing.height / divisor) & !1;
+        if width < 16 || height < 16 {
+            return Err("premiere_ingest: the picture is too small for this scale".into());
+        }
+        let mut writer =
+            Mp4Writer::create(path, width, height, rate.num, &MediaTags::default(), &[])?;
+        writer.set_brand(Mp4Brand::QuickTime);
+        writer.set_picture_rate(rate.num, rate.den)?;
+        if codec.is_intra() {
+            writer.set_video_codec(codec.fourcc(), codec.fourcc(), Vec::new());
+        }
+        Ok(Self {
+            writer,
+            codec,
+            width,
+            height,
+            divisor,
+        })
+    }
+
+    fn write_intra(
+        &mut self,
+        source: (usize, usize),
+        frames: &[DecodedMp4VideoFrame],
+        runs: &[(usize, usize)],
+        workers: usize,
+    ) -> R<()> {
+        let coded = code_intra_batch(
+            self.codec,
+            self.width,
+            self.height,
+            source.0,
+            source.1,
+            frames,
+            self.divisor,
+            workers,
+        )?;
+        for ((_, count), bytes) in runs.iter().zip(&coded) {
+            for _ in 0..*count {
+                self.writer.write_video_sample(bytes, true)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Decode each source picture once, including when several locked output
+/// frames share it. Only one worker batch of decoded frames is retained.
+fn for_each_batch(
+    stream: &mut Mp4MediaStream,
+    plan: &cfr::RatePlan,
     workers: usize,
-) -> R<Vec<u32>> {
-    let mut durations = Vec::with_capacity(plan.output_frames);
+    mut emit: impl FnMut(&[DecodedMp4VideoFrame], &[(usize, usize)]) -> R<()>,
+) -> R<()> {
     let mut cursor = 0usize;
     let mut next_rank = 0usize;
 
@@ -229,24 +347,9 @@ fn write_intra_pictures(
             }
         }
 
-        let coded = code_intra_batch(
-            codec,
-            width,
-            height,
-            source_width,
-            source_height,
-            &frames,
-            divisor,
-            workers,
-        )?;
-        for ((_, count), bytes) in runs.iter().zip(coded.iter()) {
-            for _ in 0..*count {
-                writer.write_video_sample(bytes, true)?;
-                durations.push(rate.den);
-            }
-        }
+        emit(&frames, &runs)?;
     }
-    Ok(durations)
+    Ok(())
 }
 
 /// Code a batch of pictures with an intra-frame codec.
@@ -335,13 +438,11 @@ impl IntraEncoder {
     /// Build the coder for one picture size and codec.
     fn new(codec: MezzanineCodec, width: u32, height: u32) -> R<Self> {
         match codec {
-            MezzanineCodec::ProRes(profile) => {
-                Ok(Self::ProRes(ProResEncoder::new(
-                    width as usize,
-                    height as usize,
-                    profile,
-                )))
-            }
+            MezzanineCodec::ProRes(profile) => Ok(Self::ProRes(ProResEncoder::new(
+                width as usize,
+                height as usize,
+                profile,
+            ))),
             MezzanineCodec::Dnxhr(profile) => Ok(Self::Dnxhr {
                 encoder: DnxhrEncoder::new(width as usize, height as usize, profile)?,
                 ten_bit: profile.bit_depth() > 8,
@@ -532,228 +633,175 @@ fn downscale(
                     count += 1;
                 }
             }
-            out[row * width + column] = if count == 0 {
-                0
-            } else {
-                (sum / count) as u8
-            };
+            out[row * width + column] = if count == 0 { 0 } else { (sum / count) as u8 };
         }
     }
     out
 }
 
-/// The pictures of the H.264 codec, coded in order.
-///
-/// The two-pass rate control measures every picture in a first pass and
-/// spends the bitrate where the picture needs it in the second.
-#[allow(clippy::too_many_arguments)]
-fn write_h264_pictures(
-    input: &Path,
-    stream: &mut Mp4MediaStream,
-    writer: &mut Mp4Writer,
-    plan: &cfr::RatePlan,
-    rate: FrameRate,
-    width: u32,
-    height: u32,
-    source_width: usize,
-    source_height: usize,
-    divisor: u32,
-    rate_control: Option<RateControl>,
-) -> R<Vec<u32>> {
-    let target_kbps = rate_control
-        .and_then(|mode| mode.target_bitrate())
-        .unwrap_or(DEFAULT_BITRATE_KBPS);
-    let max_kbps = rate_control.and_then(|mode| mode.max_bitrate());
+/// Only two-pass AVC needs replay. Keep one copy per selected source
+/// picture on disk, so the second pass never reopens the source decoder.
+struct Replay {
+    file: File,
+    path: PathBuf,
+    stats: Vec<h264::Pass1FrameStat>,
+    previous: Option<Vec<u8>>,
+    target: u32,
+    maximum: Option<u32>,
+    qp: (u8, u8),
+}
 
-    let mut config = H264EncoderConfig::new(width as usize, height as usize, rate.num, target_kbps);
-    config.max_bitrate_kbps = max_kbps;
-    config.keyframe_interval = rate.num;
-    config.b_frames = 0;
-    if let Some(mode) = rate_control {
-        config.rate_control = mode.to_encoder_mode();
+impl Drop for Replay {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
-    let qp_min = config.qp_min;
-    let qp_max = config.qp_max;
-    let mut encoder = RealH264Encoder::with_config(config);
+}
 
-    if let Some(RateControl::Vbr2Pass { .. }) = rate_control {
-        // The measurement pass reads the source on its own stream, so the
-        // pictures the encoding pass codes are still there to be coded.
-        let mut measure_stream = open_mp4_video_stream(input)?;
-        let stats = measure_pass(
-            &mut measure_stream,
-            plan,
+struct Avc {
+    encoder: RealH264Encoder,
+    topology: ComputeTopology,
+    rate: FrameRate,
+    width: usize,
+    height: usize,
+    encoded: u64,
+    replay: Option<Replay>,
+}
+
+impl Avc {
+    fn new(
+        output: &mut Rendition,
+        path: &Path,
+        rate: FrameRate,
+        mode: Option<RateControl>,
+    ) -> R<Self> {
+        let target = mode
+            .and_then(|rc| rc.target_bitrate())
+            .unwrap_or(DEFAULT_BITRATE_KBPS);
+        let maximum = mode.and_then(|rc| rc.max_bitrate());
+        let (width, height) = (output.width as usize, output.height as usize);
+        let mut config = H264EncoderConfig::new(width, height, rate.num, target);
+        config.max_bitrate_kbps = maximum;
+        config.keyframe_interval = rate.num;
+        config.b_frames = 0;
+        if let Some(rc) = mode {
+            config.rate_control = rc.to_encoder_mode();
+        }
+        let replay = if matches!(mode, Some(RateControl::Vbr2Pass { .. })) {
+            let (path, file) = open_unique_scratch_file(path, "yuv")?;
+            Some(Replay {
+                path,
+                file,
+                stats: Vec::new(),
+                previous: None,
+                target,
+                maximum,
+                qp: (config.qp_min, config.qp_max),
+            })
+        } else {
+            None
+        };
+        let encoder = RealH264Encoder::with_config(config);
+        output
+            .writer
+            .set_video_codec(*b"avc1", *b"avcC", encoder.avcc_record());
+        Ok(Self {
+            encoder,
             width,
             height,
-            source_width,
-            source_height,
-            divisor,
             rate,
-        )?;
-        let frame_plan = h264::solve_two_pass_plan(
-            &stats,
-            rate.as_f64(),
-            target_kbps,
-            max_kbps,
+            replay,
+            encoded: 0,
+            topology: ComputeTopology::discover(
+                crate::media_pipeline::types::MemoryPolicy::Standard,
+                false,
+            ),
+        })
+    }
+
+    fn pts(rate: FrameRate, index: u64) -> u64 {
+        (u128::from(index) * 1_000_000 * u128::from(rate.den) / u128::from(rate.num)) as u64
+    }
+
+    fn push(&mut self, writer: &mut Mp4Writer, planes: &Planes<'_>, count: usize) -> R<()> {
+        if let Some(replay) = &mut self.replay {
+            for plane in [&planes.y, &planes.u, &planes.v] {
+                replay
+                    .file
+                    .write_all(plane)
+                    .map_err(|e| format!("Cannot cache AVC frame: {e}"))?;
+            }
+            for repeat in 0..count {
+                let index = replay.stats.len() as u64;
+                let interval = self.rate.num;
+                let since_idr = (index % u64::from(interval)) as u32;
+                let previous = if repeat == 0 {
+                    replay.previous.as_deref()
+                } else {
+                    Some(planes.y.as_ref())
+                };
+                replay.stats.push(h264::analyze_frame_pass1(
+                    &planes.y,
+                    previous,
+                    self.width,
+                    self.height,
+                    index,
+                    Self::pts(self.rate, index),
+                    since_idr == 0,
+                    since_idr,
+                    interval,
+                    true,
+                ));
+            }
+            replay.previous = Some(planes.y.to_vec());
+        } else {
+            for _ in 0..count {
+                let (coded, _) = self.encoder.encode_yuv420p(
+                    &self.topology,
+                    &planes.y,
+                    &planes.u,
+                    &planes.v,
+                    Self::pts(self.rate, self.encoded),
+                    false,
+                );
+                writer.write_video_sample(&coded.avcc_sample, coded.keyframe)?;
+                self.encoded += 1;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, writer: &mut Mp4Writer, plan: &cfr::RatePlan) -> R<()> {
+        let Some(mut replay) = self.replay.take() else {
+            return Ok(());
+        };
+        self.encoder.set_two_pass_plan(h264::solve_two_pass_plan(
+            &replay.stats,
+            self.rate.as_f64(),
+            replay.target,
+            replay.maximum,
             None,
-            qp_min,
-            qp_max,
-        );
-        encoder.set_two_pass_plan(frame_plan);
-    }
-    writer.set_video_codec(*b"avc1", *b"avcC", encoder.avcc_record());
-
-    let topology = ComputeTopology::discover(
-        crate::media_pipeline::types::MemoryPolicy::Standard,
-        false,
-    );
-    let mut durations = Vec::with_capacity(plan.output_frames);
-    let mut cursor = 0usize;
-    let mut next_rank = 0usize;
-    let mut held: Option<DecodedMp4VideoFrame> = None;
-    let mut pts_us = 0u64;
-
-    while cursor < plan.mapping.len() {
-        let rank = plan.mapping[cursor];
-        let mut count = 1usize;
-        while cursor + count < plan.mapping.len() && plan.mapping[cursor + count] == rank {
-            count += 1;
+            replay.qp.0,
+            replay.qp.1,
+        ));
+        replay.file.flush().map_err(|e| e.to_string())?;
+        let mut reader = BufReader::new(File::open(&replay.path).map_err(|e| e.to_string())?);
+        let pixels = self.width * self.height;
+        let mut buf = vec![0; pixels + pixels / 2];
+        for run in plan.mapping.chunk_by(|a, b| a == b) {
+            reader
+                .read_exact(&mut buf)
+                .map_err(|e| format!("Cannot replay AVC frame: {e}"))?;
+            let (y, uv) = buf.split_at(pixels);
+            let (u, v) = uv.split_at(pixels / 4);
+            let planes = Planes {
+                y: Cow::Borrowed(y),
+                u: Cow::Borrowed(u),
+                v: Cow::Borrowed(v),
+                width: self.width,
+                height: self.height,
+            };
+            self.push(writer, &planes, run.len())?;
         }
-        cursor += count;
-
-        while next_rank <= rank {
-            let frame = stream.next_frame()?.ok_or_else(|| {
-                "premiere_ingest: the source holds fewer pictures than its timing table says".to_owned()
-            })?;
-            held = Some(frame);
-            next_rank += 1;
-        }
-        let frame = held
-            .as_ref()
-            .ok_or_else(|| "premiere_ingest: the source ran out of pictures".to_owned())?;
-        let planes = Planes::of(frame, source_width, source_height, divisor);
-        // The lock holds one source picture for several output pictures. Each
-        // output picture is coded on its own, so the file carries the locked
-        // picture count and the rate control spends its bitrate over the
-        // locked duration.
-        for _ in 0..count {
-            let (coded, _receipt) =
-                encoder.encode_yuv420p(&topology, &planes.y, &planes.u, &planes.v, pts_us, false);
-            writer.write_video_sample(&coded.avcc_sample, coded.keyframe)?;
-            durations.push(rate.den);
-            pts_us += 1_000_000 * u64::from(rate.den) / u64::from(rate.num);
-        }
+        Ok(())
     }
-    Ok(durations)
-}
-
-/// Measure every picture of the locked file for the two-pass rate control.
-#[allow(clippy::too_many_arguments)]
-fn measure_pass(
-    stream: &mut Mp4MediaStream,
-    plan: &cfr::RatePlan,
-    width: u32,
-    height: u32,
-    source_width: usize,
-    source_height: usize,
-    divisor: u32,
-    rate: FrameRate,
-) -> R<Vec<h264::Pass1FrameStat>> {
-    let mut stats = Vec::with_capacity(plan.output_frames);
-    let mut next_rank = 0usize;
-    let mut previous: Option<Vec<u8>> = None;
-    let mut current: Option<Vec<u8>> = None;
-    let mut pts_us = 0u64;
-    let keyframe_interval = rate.num;
-
-    for (index, &rank) in plan.mapping.iter().enumerate() {
-        while next_rank <= rank {
-            let frame = stream.next_frame()?.ok_or_else(|| {
-                "premiere_ingest: the source holds fewer pictures than its timing table says".to_owned()
-            })?;
-            current = Some(Planes::of(&frame, source_width, source_height, divisor).y.to_vec());
-            next_rank += 1;
-        }
-        let luma = current
-            .as_ref()
-            .ok_or_else(|| "premiere_ingest: the source ran out of pictures".to_owned())?;
-        // The reference is the picture the encoder held before this one, so a
-        // picture the lock repeats is measured against itself and carries no
-        // new detail.
-        let stat = h264::analyze_frame_pass1(
-            luma,
-            previous.as_deref(),
-            width as usize,
-            height as usize,
-            index as u64,
-            pts_us,
-            index as u32 % keyframe_interval == 0,
-            index as u32 % keyframe_interval,
-            keyframe_interval,
-            true,
-        );
-        previous = Some(luma.clone());
-        stats.push(stat);
-        pts_us += 1_000_000 * u64::from(rate.den) / u64::from(rate.num);
-    }
-    Ok(stats)
-}
-
-/// Write the sound of the mezzanine, lined up with the picture.
-///
-/// The sound starts where the first picture starts and runs for as long as
-/// the picture does.
-fn write_sound(
-    writer: &mut Mp4Writer,
-    input: &Path,
-    timing: &cfr::SourceTiming,
-    duration_ms: u64,
-) -> R<Value> {
-    let tracks = super::stems::decode_tracks(input)?;
-    let Some(track) = tracks.into_iter().find(|track| track.channels > 0) else {
-        return Ok(json!({ "tracks": 0, "note": "The source holds no sound." }));
-    };
-    let sample_rate = track.sample_rate.max(1);
-    let channels = track.channels.max(1) as usize;
-    let samples_per_channel = (duration_ms * u64::from(sample_rate) / 1_000) as usize;
-    let offset_ms = track.start_delay_ms as i64 - timing.start_delay_ms as i64;
-
-    let aligned = track.on_picture_timeline(offset_ms, samples_per_channel);
-    let spec = AudioTrackSpec::pcm(
-        &track.name,
-        track.language_code(),
-        sample_rate,
-        channels as u16,
-        PcmDepth::Bits16,
-    );
-    let index = writer.add_audio(spec);
-    writer.set_audio_frame_samples(index, 1);
-
-    let mut written = 0usize;
-    let mut chunk: Vec<u8> = Vec::with_capacity(4096 * channels * 2);
-    for sample in aligned {
-        let value = (sample.clamp(-1.0, 1.0) * 32_767.0) as i16;
-        chunk.extend_from_slice(&value.to_be_bytes());
-        if chunk.len() >= 4096 * channels * 2 {
-            writer.write_audio_sample_with_duration(index, &chunk, 4096)?;
-            written += 4096;
-            chunk.clear();
-        }
-    }
-    if !chunk.is_empty() {
-        let samples = chunk.len() / (channels * 2);
-        writer.write_audio_sample_with_duration(index, &chunk, samples as u32)?;
-        written += samples;
-    }
-
-    Ok(json!({
-        "tracks": 1,
-        "name": track.name,
-        "codec": track.codec,
-        "sample_rate": sample_rate,
-        "channels": channels,
-        "samples": written,
-        "start_delay_ms": timing.start_delay_ms,
-        "note": "The sound starts with the first picture and runs for as long as the picture does.",
-    }))
 }

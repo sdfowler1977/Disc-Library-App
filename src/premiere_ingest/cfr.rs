@@ -6,7 +6,7 @@
 //! last different times is a variable frame rate file, whatever the nominal
 //! rate in its header claims.
 
-use crate::media_pipeline::mp4::read_tracks;
+use crate::media_pipeline::mp4::{read_tracks, Mp4Track, PresentationTimeline};
 use crate::media_pipeline::source::{detect, SourceKind};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -226,7 +226,7 @@ pub fn frame_rate_catalog() -> Value {
 pub fn analyze_source(path: &Path) -> R<SourceTiming> {
     let kind = detect(path)?;
     match kind {
-        SourceKind::Mp4 => analyze_mp4(path),
+        SourceKind::Mp4 => analyze_mp4(path, &read_tracks(path)?).map(|(timing, _)| timing),
         SourceKind::Matroska => analyze_matroska(path),
         other => Err(format!(
             "premiere_ingest: {} is a {:?} source; the ingest pre-work reads QuickTime, MP4 and Matroska sources",
@@ -237,64 +237,34 @@ pub fn analyze_source(path: &Path) -> R<SourceTiming> {
 }
 
 /// Read the timing of a QuickTime or MP4 source.
-fn analyze_mp4(path: &Path) -> R<SourceTiming> {
-    let tracks = read_tracks(path)?;
+pub(super) fn analyze_mp4(
+    path: &Path,
+    tracks: &[Mp4Track],
+) -> R<(SourceTiming, PresentationTimeline)> {
     let video = tracks
         .iter()
         .find(|track| track.is_video())
-        .ok_or_else(|| {
-            format!(
-                "premiere_ingest: {} holds no picture track",
-                path.display()
-            )
-        })?;
+        .ok_or_else(|| format!("premiere_ingest: {} holds no picture track", path.display()))?;
 
-    let timescale = video.timescale.max(1);
-    let mut decode_tick: u64 = 0;
-    let mut ordered: Vec<(u64, u64, usize)> = Vec::with_capacity(video.sizes.len());
-    for index in 0..video.sizes.len() {
-        let duration = video
-            .sample_durations
-            .get(index)
-            .copied()
-            .unwrap_or(video.sample_delta.max(1))
-            .max(1) as u64;
-        let composition = i64::from(video.composition_offsets.get(index).copied().unwrap_or(0));
-        let composition_ticks = composition
-            .saturating_mul(i64::from(video.sample_delta.max(1))) as i64;
-        let pts = (decode_tick as i64 + composition_ticks).max(0) as u64;
-        ordered.push((pts, duration, index));
-        decode_tick += duration;
+    let timescale = video.timescale;
+    if timescale == 0 {
+        return Err("premiere_ingest: the picture track has no clock".into());
     }
-    ordered.sort_by_key(|entry| (entry.0, entry.2));
-
-    let first = ordered.first().map(|entry| entry.0).unwrap_or(0);
-    let mut tick_pts = Vec::with_capacity(ordered.len());
-    let mut tick_durations = Vec::with_capacity(ordered.len());
-    for (pts, duration, _) in &ordered {
-        tick_pts.push(pts.saturating_sub(first));
-        tick_durations.push(*duration);
-    }
-
-    let durations_ms: Vec<u64> = tick_durations
+    let timeline = video.presentation_timeline()?;
+    let total_ticks = timeline.duration_ticks;
+    let tick_pts: Vec<_> = timeline.samples.iter().map(|sample| sample.pts).collect();
+    let tick_durations: Vec<_> = timeline
+        .samples
         .iter()
-        .map(|ticks| (ticks * 1_000 + u64::from(timescale) / 2) / u64::from(timescale))
+        .map(|sample| sample.duration)
         .collect();
-    let distinct: BTreeSet<u64> = durations_ms.iter().copied().collect();
-    let total_ticks = if video.duration_ticks > 0 {
-        video.duration_ticks
-    } else {
-        decode_tick
+    let distinct: BTreeSet<_> = tick_durations.iter().copied().collect();
+    let milliseconds = |ticks: u64| {
+        let scale = u128::from(timescale);
+        ((u128::from(ticks) * 1000 + scale / 2) / scale) as u64
     };
-    let duration_ms = ((total_ticks * 1_000 + u64::from(timescale) / 2) / u64::from(timescale)).max(1);
-    let last_end = tick_pts
-        .last()
-        .zip(tick_durations.last())
-        .map(|(pts, dur)| pts + dur)
-        .unwrap_or(0);
-    let duration_ms = duration_ms.max(
-        (last_end * 1_000 + u64::from(timescale) / 2) / u64::from(timescale),
-    );
+    let durations_ms: Vec<_> = tick_durations.iter().copied().map(milliseconds).collect();
+    let duration_ms = milliseconds(total_ticks).max(1);
 
     let frames = tick_pts.len();
     let nominal_rate = FrameRate::new(timescale, video.sample_delta.max(1));
@@ -316,7 +286,7 @@ fn analyze_mp4(path: &Path) -> R<SourceTiming> {
         });
     }
 
-    Ok(SourceTiming {
+    let timing = SourceTiming {
         container: "quicktime/mp4".to_owned(),
         width: video.width,
         height: video.height,
@@ -334,7 +304,8 @@ fn analyze_mp4(path: &Path) -> R<SourceTiming> {
         tick_timescale: timescale,
         tick_pts,
         tick_durations,
-    })
+    };
+    Ok((timing, timeline))
 }
 
 /// Read the timing of a Matroska source.
@@ -387,10 +358,7 @@ fn analyze_matroska(path: &Path) -> R<SourceTiming> {
 
     let frames = tick_pts.len();
     let nominal_rate = if video.default_duration_ns > 0 {
-        FrameRate::new(
-            1_000_000_000,
-            video.default_duration_ns as u32,
-        )
+        FrameRate::new(1_000_000_000, video.default_duration_ns as u32)
     } else {
         FrameRate::whole(24)
     };

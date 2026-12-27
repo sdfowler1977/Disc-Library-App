@@ -155,58 +155,16 @@ fn build_source(path: &Path) {
         .set_video_durations(&SOURCE_DURATIONS)
         .expect("the picture lengths are set");
 
-    let stereo_samples = tone(SAMPLE_RATE, total_ms, 440.0, 0.0);
+    let stereo_samples: Vec<_> = tone(SAMPLE_RATE, total_ms, 440.0, 0.0)
+        .into_iter().flat_map(|sample| [sample, -sample]).collect();
     let mono_samples = tone(SAMPLE_RATE, total_ms - LATE_LEAD_MS, 220.0, 0.25);
-    write_pcm16(&mut writer, stereo, &stereo_samples, 2);
-    write_pcm24(&mut writer, mono, &mono_samples, 1);
+    writer.write_pcm_samples(stereo, &stereo_samples).unwrap();
+    writer.write_pcm_samples(mono, &mono_samples).unwrap();
 
     writer.finish().expect("the source file is finished");
 }
 
-/// Write sixteen bit sound into the source.
-fn write_pcm16(writer: &mut Mp4Writer, track: usize, samples: &[f32], channels: u16) {
-    let mut chunk: Vec<u8> = Vec::with_capacity(4_096 * channels as usize * 2);
-    for sample in samples {
-        let value = (sample.clamp(-1.0, 1.0) * 32_767.0) as i16;
-        chunk.extend_from_slice(&value.to_be_bytes());
-        if chunk.len() >= 4_096 * channels as usize * 2 {
-            writer
-                .write_audio_sample_with_duration(track, &chunk, 1_024)
-                .expect("the sound is written");
-            chunk.clear();
-        }
-    }
-    if !chunk.is_empty() {
-        let count = chunk.len() / (channels as usize * 2);
-        writer
-            .write_audio_sample_with_duration(track, &chunk, count as u32)
-            .expect("the sound is written");
-    }
-}
-
-/// Write twenty four bit sound into the source.
-fn write_pcm24(writer: &mut Mp4Writer, track: usize, samples: &[f32], channels: u16) {
-    let mut chunk: Vec<u8> = Vec::with_capacity(4_096 * channels as usize * 3);
-    for sample in samples {
-        let value = (sample.clamp(-1.0, 1.0) * 8_388_607.0) as i32;
-        let bytes = value.to_be_bytes();
-        chunk.extend_from_slice(&bytes[1..4]);
-        if chunk.len() >= 4_096 * channels as usize * 3 {
-            writer
-                .write_audio_sample_with_duration(track, &chunk, 1_024)
-                .expect("the sound is written");
-            chunk.clear();
-        }
-    }
-    if !chunk.is_empty() {
-        let count = chunk.len() / (channels as usize * 3);
-        writer
-            .write_audio_sample_with_duration(track, &chunk, count as u32)
-            .expect("the sound is written");
-    }
-}
-
-/// The video track of a written file.
+/// The picture track of a written file.
 fn video_track(path: &Path) -> disc_library::media_pipeline::mp4::Mp4Track {
     let tracks = read_tracks(path).unwrap_or_else(|e| panic!("{} reads: {e}", path.display()));
     tracks
@@ -240,6 +198,174 @@ fn read_wav(path: &Path) -> (u16, u16, u32, u16, Vec<u8>) {
     assert_eq!(&bytes[36..40], b"data", "{} has no data chunk", path.display());
     let data = bytes[44..].to_vec();
     (format, channels, rate, bits, data)
+}
+
+#[test]
+fn linked_render_preserves_sowt_in24_and_wav_sample_bytes() {
+    use disc_library::disc_mastering::aac_dec::{open_mp4_media_stream, DecodedMp4Audio};
+    let dir = scratch("linked");
+    let source = dir.join("source.mov");
+    let master = dir.join("master.mov");
+    let proxy = dir.join("proxy.mov");
+    build_source(&source);
+    let mut bytes = fs::read(&source).unwrap();
+    let audio = audio_tracks(&source);
+    let first = audio[0].offsets[0] as usize;
+    let second = audio[1].offsets[0] as usize;
+    // Independently authored bytes, so matching reader and writer mistakes
+    // cannot cancel. Make the second track little-endian via enda.
+    let sowt = [0x34, 0x12, 0xcc, 0xed, 0x00, 0x80, 0xff, 0x7f];
+    let in24_le = [
+        0x56, 0x34, 0x12, 0xaa, 0xcb, 0xed, 0, 0, 0x80, 0xff, 0xff, 0x7f,
+    ];
+    let in24_be = [
+        0x12, 0x34, 0x56, 0xed, 0xcb, 0xaa, 0x80, 0, 0, 0x7f, 0xff, 0xff,
+    ];
+    bytes[first..first + sowt.len()].copy_from_slice(&sowt);
+    let flag = bytes.windows(4).position(|w| w == b"enda").unwrap() + 4;
+    bytes[flag..flag + 2].copy_from_slice(&[0, 1]);
+    for (offset, size) in audio[1].offsets.iter().zip(&audio[1].sizes) {
+        let at = *offset as usize;
+        for sample in bytes[at..at + *size as usize].chunks_exact_mut(3) {
+            sample.reverse();
+        }
+    }
+    bytes[second..second + in24_le.len()].copy_from_slice(&in24_le);
+    fs::write(&source, &bytes).unwrap();
+
+    let mut stream = open_mp4_media_stream(&source).unwrap();
+    let Some(DecodedMp4Audio::Pcm(decoded)) = stream.take_audio() else {
+        panic!("expected PCM")
+    };
+    assert_eq!(
+        &decoded.samples[..4],
+        &[0x1234, -0x1234, -32768, 32767].map(|n| n as f32 / 32768.0)
+    );
+
+    let report = run(json!({
+        "action": "render", "input": source, "output": master, "proxy_output": proxy,
+        "output_dir": dir.join("stems"), "proxy_scale": "half", "frame_rate": "24",
+        "preset": "h264_vbr_2pass_1080p"
+    }));
+    assert_eq!(report["proxy"]["relink"]["master"], json!(master));
+    assert_eq!(report["proxy"]["output_frames"], report["output_frames"]);
+    assert_eq!(report["stems"]["duration_ms"], report["duration_ms"]);
+    assert_eq!(
+        video_track(&master).sample_durations,
+        video_track(&proxy).sample_durations
+    );
+    assert_eq!(video_track(&proxy).width, WIDTH as u32 / 2);
+    let delay = (LATE_LEAD_MS * u64::from(SAMPLE_RATE) / 1000) as usize * 3;
+    for path in [&master, &proxy] {
+        let tracks = audio_tracks(path);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].codec, "sowt");
+        assert_eq!(tracks[1].codec, "in24");
+        assert_eq!(tracks[0].duration_ticks, 17 * 2000); // exact 17/24 second
+        assert_eq!(tracks[1].duration_ticks, tracks[0].duration_ticks);
+        assert_eq!(&first_sample(path, &tracks[0])[..8], &sowt);
+        let wide = first_sample(path, &tracks[1]);
+        assert!(wide[..delay].iter().all(|&b| b == 0));
+        assert_eq!(&wide[delay..delay + 12], &in24_be);
+        assert!(fs::read(path).unwrap().windows(6).any(|b| b == b"enda\0\0"));
+    }
+    let files = &report["stems"]["files"];
+    let (_, _, _, bits, wav16) = read_wav(Path::new(files[0]["file"].as_str().unwrap()));
+    assert_eq!(bits, 24);
+    assert_eq!(
+        &wav16[..12],
+        &[0, 0x34, 0x12, 0, 0xcc, 0xed, 0, 0, 0x80, 0, 0xff, 0x7f]
+    );
+    let (_, _, _, bits, wav24) = read_wav(Path::new(files[1]["file"].as_str().unwrap()));
+    assert_eq!(bits, 24);
+    assert_eq!(&wav24[delay..delay + 12], &in24_le);
+    assert_eq!(wav24.len(), 17 * 2000 * 3);
+    assert!(!fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .any(|entry| entry.path().extension().is_some_and(|e| e == "yuv")));
+}
+
+#[test]
+fn b_frame_ctts_ticks_drive_the_decoder_and_cfr_plan() {
+    use disc_library::disc_mastering::aac_dec::open_mp4_video_stream;
+    use disc_library::media_pipeline::quality::{busy_scene, encode_scene_to_mp4};
+    use premiere_ingest::cfr::{analyze_source, plan_constant_rate, FrameRate};
+    let path = scratch("bframes").join("reordered.mp4");
+    let mut config = H264EncoderConfig::new(160, 128, 25, 600);
+    config.b_frames = 1;
+    encode_scene_to_mp4(&busy_scene, 12, 160, 128, config, &path).unwrap();
+    let track = video_track(&path);
+    assert_eq!(track.sample_delta, 1000);
+    assert!(track.composition_offsets.iter().any(|&n| n >= 1000));
+    let timing = analyze_source(&path).unwrap();
+    assert_eq!(
+        timing.tick_pts,
+        (0..12).map(|n| n * 1000).collect::<Vec<_>>()
+    );
+    assert_eq!(timing.tick_durations, vec![1000; 12]);
+    assert!(!timing.variable_frame_rate);
+    let plan = plan_constant_rate(&timing, FrameRate::whole(25)).unwrap();
+    assert_eq!(plan.mapping, (0..12).collect::<Vec<_>>());
+    let mut stream = open_mp4_video_stream(&path).unwrap();
+    for i in 0..12 {
+        let frame = stream.next_frame().unwrap().unwrap();
+        assert_eq!((frame.pts_ms, frame.duration_ms), (i * 40, 40));
+    }
+    assert!(stream.next_frame().unwrap().is_none());
+}
+
+#[test]
+fn signed_ctts_preserves_negative_pts_and_uses_the_track_end() {
+    use disc_library::disc_mastering::aac_dec::open_mp4_video_stream;
+    use premiere_ingest::cfr::{analyze_source, plan_constant_rate, FrameRate};
+    let path = scratch("signed").join("signed.mp4");
+    let mut writer = Mp4Writer::create(
+        &path,
+        WIDTH as u32,
+        HEIGHT as u32,
+        25,
+        &MediaTags::default(),
+        &[],
+    )
+    .unwrap();
+    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(WIDTH, HEIGHT, 25, 800));
+    writer.set_video_config(encoder.avcc_record());
+    for (index, offset) in [0, 2, 0, -2].into_iter().enumerate() {
+        let (y, u, v) = picture(index);
+        let (sample, _) =
+            encoder.encode_yuv420p(&topo, &y, &u, &v, index as u64 * 40000, index == 0);
+        writer
+            .write_video_sample_at(&sample.avcc_sample, sample.keyframe, offset)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    // Author v1 offsets directly in media ticks. Absolute PTS in decode
+    // order are -700, 2400, -200, 800. Two distinct points precede zero.
+    let mut bytes = fs::read(&path).unwrap();
+    let at = bytes.windows(4).position(|b| b == b"ctts").unwrap() + 4;
+    bytes[at] = 1;
+    for (i, offset) in [-700i32, 1400, -2200, -2200].into_iter().enumerate() {
+        let pos = at + 12 + 8 * i;
+        bytes[pos..pos + 4].copy_from_slice(&offset.to_be_bytes());
+    }
+    fs::write(&path, bytes).unwrap();
+    let timing = analyze_source(&path).unwrap();
+    assert_eq!(timing.tick_pts, [0, 500, 1500, 3100]);
+    assert_eq!(timing.tick_durations, [500, 1000, 1600, 900]);
+    assert_eq!(timing.duration_ms, 160);
+    assert_eq!(
+        plan_constant_rate(&timing, FrameRate::whole(25))
+            .unwrap()
+            .mapping,
+        [0, 1, 2, 2]
+    );
+    let stream = open_mp4_video_stream(&path).unwrap();
+    assert_eq!(
+        stream.display_timings(),
+        &[(0, 20), (20, 40), (60, 64), (124, 36)]
+    );
 }
 
 #[test]
@@ -726,12 +852,7 @@ fn the_saved_defaults_accept_only_the_fields_the_operation_reads() {
 
 /// The binary the test drives.
 fn binary() -> PathBuf {
-    let mut path = std::env::current_exe().expect("the test binary has a path");
-    path.pop();
-    if path.ends_with("deps") {
-        path.pop();
-    }
-    path.join("disc-library")
+    PathBuf::from(env!("CARGO_BIN_EXE_disc-library"))
 }
 
 /// The digest of a written file, so two files are compared by their
@@ -764,11 +885,11 @@ fn a_named_preset_reaches_the_encoder_through_the_command_line() {
             .args([
                 "--premiere-ingest",
                 "render",
-                &format!(
-                    r#"{{"input":"{}","output":"{}","preset":"{preset}"}}"#,
-                    source.display(),
-                    dir.join(format!("{preset}.out")).display()
-                ),
+                &json!({
+                    "input": source,
+                    "output": dir.join(format!("{preset}.out")),
+                    "preset": preset,
+                }).to_string(),
             ])
             .output()
             .expect("the command line runs");
@@ -797,11 +918,12 @@ fn a_named_preset_reaches_the_encoder_through_the_command_line() {
         .args([
             "--premiere-ingest",
             "render",
-            &format!(
-                r#"{{"input":"{}","output":"{}","rate_control":"vbr_1pass","target_bitrate":2000}}"#,
-                source.display(),
-                dir.join("rate.mov").display()
-            ),
+            &json!({
+                "input": source,
+                "output": dir.join("rate.mov"),
+                "rate_control": "vbr_1pass",
+                "target_bitrate": 2000,
+            }).to_string(),
         ])
         .output()
         .expect("the command line runs");
@@ -818,12 +940,16 @@ fn a_named_preset_reaches_the_encoder_through_the_command_line() {
 }
 
 #[test]
-fn the_command_line_and_the_served_operation_answer_the_same() {
+fn flat_mcp_ingest_and_cli_use_the_same_request() {
     let dir = scratch("cli");
     let data = dir.join("data");
     fs::create_dir_all(&data).expect("the data directory is created");
     let exe = binary();
-    assert!(exe.is_file(), "the product binary is built at {}", exe.display());
+    assert!(
+        exe.is_file(),
+        "the product binary is built at {}",
+        exe.display()
+    );
 
     let output = Command::new(&exe)
         .env("DISC_LIBRARY_DATA", &data)
@@ -860,15 +986,28 @@ fn the_command_line_and_the_served_operation_answer_the_same() {
         "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\nnormal\noff\n",
     )
     .expect("the settings are written");
-    let mut server = Command::new(&exe)
+    let server = Command::new(&exe)
         .env("DISC_LIBRARY_DATA", &data)
         .args(["--serve", &port.to_string()])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("the server starts");
-    let key = wait_for_key(&data, &mut server);
-    let reply = call(port, &key, "premiere_ingest", json!({"action": "status", "resource_mode": "standard"}));
+    struct Server(Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut server = Server(server);
+    let key = wait_for_key(&data, &mut server.0);
+    let reply = call(
+        port,
+        &key,
+        "premiere_ingest",
+        json!({"action": "status", "resource_mode": "standard"}),
+    );
     let served = reply
         .pointer("/result/content/0/text")
         .and_then(Value::as_str)
@@ -884,8 +1023,73 @@ fn the_command_line_and_the_served_operation_answer_the_same() {
     assert_eq!(served["codecs"], from_operation["codecs"]);
     assert_eq!(served["presets"], from_operation["presets"]);
 
-    let _ = server.kill();
-    let _ = server.wait();
+    let source = dir.join("flat request.mov");
+    build_source(&source);
+    let tools = rpc(port, &key, "tools/list", json!({}));
+    let schema = &tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "premiere_ingest")
+        .unwrap()["inputSchema"];
+    assert_eq!(schema["properties"]["input"]["type"], "string");
+    assert_eq!(
+        schema["properties"]["action"]["enum"],
+        json!(premiere_ingest::ACTIONS)
+    );
+    for (field, definition) in premiere_ingest::IngestRequest::properties()
+        .as_object()
+        .unwrap()
+    {
+        assert_eq!(&schema["properties"][field], definition);
+    }
+    let analyze = json!({"action": "analyze", "input": source});
+    for args in [
+        analyze.clone(),
+        json!({"input":source}),
+        json!({"input":analyze}),
+        json!({"request":analyze}),
+        json!({"request":analyze.to_string()}),
+    ] {
+        let reply = call(port, &key, "premiere_ingest", args);
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        let result = &reply["result"]["structuredContent"];
+        assert_eq!(result["action"], "analyze");
+        assert_eq!(result["input"], json!(source));
+        assert_eq!(result["frames"], FRAMES);
+    }
+    let plan = call(
+        port,
+        &key,
+        "premiere_ingest",
+        json!({"input":source, "action":"plan", "frame_rate":"24"}),
+    );
+    assert_eq!(
+        plan["result"]["structuredContent"]["output_frames"], 17,
+        "{plan}"
+    );
+    let dest = dir.join("served.mov");
+    let render = call(
+        port,
+        &key,
+        "premiere_ingest",
+        json!({
+            "input":source, "action":"render", "output":dest, "codec":"prores_422"
+        }),
+    );
+    assert_eq!(render["result"]["isError"], false, "{render}");
+    assert_eq!(video_track(&dest).sizes.len(), 17);
+    for args in [
+        json!({"input":analyze,"action":"status"}),
+        json!({"input":source,"request":analyze}),
+        json!({"request":{"request":analyze}}),
+        json!({"input":source, "action":"analyze", "unexpected":true}),
+        json!({"input":source, "action":"analyze", "output":dest}),
+        json!({"input":"{\"action\":\"status\"}"}),
+    ] {
+        let rejected = call(port, &key, "premiere_ingest", args);
+        assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+    }
 }
 
 /// The server's pairing key, once it has written it.
@@ -907,13 +1111,11 @@ fn wait_for_key(data: &Path, server: &mut Child) -> String {
 
 /// One JSON-RPC call to the served product.
 fn call(port: u16, key: &str, tool: &str, input: Value) -> Value {
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {"name": tool, "arguments": {"input": input}},
-    })
-    .to_string();
+    rpc(port, key, "tools/call", json!({"name": tool, "arguments": input}))
+}
+
+fn rpc(port: u16, key: &str, method: &str, params: Value) -> Value {
+    let body = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}).to_string();
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the server connects");
     stream
         .set_read_timeout(Some(Duration::from_secs(60)))
@@ -984,6 +1186,7 @@ fn the_operations_widget_declares_the_operation_with_the_fields_it_reads() {
     for expected in [
         "input",
         "output",
+        "proxy_output",
         "output_dir",
         "frame_rate",
         "codec",

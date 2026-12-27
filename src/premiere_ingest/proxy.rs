@@ -93,7 +93,7 @@ pub fn render(request: &IngestRequest) -> R<Value> {
 }
 
 /// The catalog name of a scale.
-fn scale_name(divisor: u32) -> &'static str {
+pub(super) fn scale_name(divisor: u32) -> &'static str {
     SCALES
         .iter()
         .find(|(_, scale)| *scale == divisor)

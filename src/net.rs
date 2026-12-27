@@ -76,7 +76,24 @@ pub fn random() -> String {
     getrandom::fill(&mut v).expect("OS randomness");
     v.iter().map(|x| format!("{x:02x}")).collect()
 }
+/// Renamed product state files: a bounded map from each current neutral name
+/// to the legacy name kept only so existing user state migrates on first use.
+const RENAMED_STATE_FILES: &[(&str, &str)] = &[("harness.key", "harness-v2.key")];
+/// Migrate a renamed state file once: when `p` does not exist but a legacy
+/// name in the same directory does, rename the legacy file onto `p`.
+fn migrate_state_file(p: &Path) {
+    for &(name, legacy) in RENAMED_STATE_FILES {
+        if p.file_name().and_then(|n| n.to_str()) != Some(name) || p.exists() {
+            continue;
+        }
+        let legacy_path = p.with_file_name(legacy);
+        if legacy_path.exists() {
+            let _ = fs::rename(&legacy_path, p);
+        }
+    }
+}
 pub fn secret(p: &Path) -> R<String> {
+    migrate_state_file(p);
     if !p.exists() {
         let mut o = File::options();
         o.create_new(true).write(true);
@@ -239,6 +256,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "layout_scaling"
                 | "restore_presets"
                 | "recording_pause"
+                | "color_scopes"
                 | "streaming_outputs"
                 | "live_chapter_markers"
                 | "scene_collections"
@@ -263,6 +281,14 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
             let key = parts.next().unwrap_or_default();
             let kind = parts.next().unwrap_or_default();
             match key {
+                "controls" if name == "photo_slideshow" => continue,
+                "images" if name == "photo_slideshow" => {
+                    props[key] = json!({"type":"array","minItems":1,"items":{"oneOf":[
+                        {"type":"string","minLength":1},
+                        {"type":"object","required":["path"],"additionalProperties":false,
+                         "properties":{"path":{"type":"string","minLength":1},"duration_ms":{"type":"integer","minimum":1}}}
+                    ]}})
+                }
                 "text_file" => props["text"] = json!({"type":"string"}),
                 "template_file" => props["template"] = json!({"type":"object"}),
                 "bindings_file" => props["bindings"] = json!({"type":"object"}),
@@ -724,6 +750,64 @@ fn command(a: &dyn App, k: &str, x: &V) -> R<V> {
     command_checked(a, k, x).map_err(|(_, message)| message)
 }
 
+/// The operation registry also identifies which commands own a file field
+/// named input. Both tool publication and dispatch use this convention.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OperationRequest {
+    Ingest,
+    Splitter,
+    Fields,
+}
+
+impl OperationRequest {
+    pub(crate) fn registered(name: &str) -> Option<Self> {
+        disc_library::settings_registry::OPERATIONS
+            .iter()
+            .find(|op| op.0 == name)?;
+        Some(match name {
+            "premiere_ingest" => Self::Ingest,
+            "audio_track_splitter" => Self::Splitter,
+            _ => Self::Fields,
+        })
+    }
+
+    /// Accept exactly one layer. The old single-key object is unambiguous.
+    /// Only the splitter historically used JSON text in place of a file path.
+    pub(crate) fn envelope<'a>(self, args: &'a V) -> R<Option<&'a V>> {
+        let obj = args.as_object().ok_or("Expected an argument object")?;
+        let wrapper = if self != Self::Fields && obj.contains_key("request") {
+            obj.get("request")
+        } else {
+            obj.get("input").filter(|value| {
+                self == Self::Fields
+                    || !value.is_string()
+                    || (self == Self::Splitter
+                        && obj.len() == 1
+                        && value
+                            .as_str()
+                            .is_some_and(|s| s.trim_start().starts_with('{')))
+            })
+        };
+        if let Some(value) = wrapper {
+            if obj.len() != 1 {
+                return Err("Use either input or direct operation arguments".into());
+            }
+            if !value.is_object() && !value.is_string() {
+                return Err("Operation input must be a JSON object or JSON text".into());
+            }
+        }
+        Ok(wrapper)
+    }
+
+    pub(crate) fn input(self, args: &V) -> R<String> {
+        Ok(match self.envelope(args)? {
+            Some(V::String(text)) => text.clone(),
+            Some(object) => object.to_string(),
+            None => args.to_string(),
+        })
+    }
+}
+
 fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
     let schema_name = match k {
         "settings.get" => "settings_get",
@@ -736,14 +820,36 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
         .find(|t| t["name"] == schema_name)
         .ok_or((-32602, "Unknown tool".to_owned()))?;
     let schema = &t["inputSchema"];
+    let operation = OperationRequest::registered(k);
+    let mut envelope = operation
+        .map(|kind| kind.envelope(x))
+        .transpose()
+        .map_err(|e| (-32602, e))?
+        .flatten();
+    // Normalize compatibility requests once. The inner ingest fields pass
+    // through the same closed schema as flat arguments before dispatch.
+    let parsed;
+    let x = if operation == Some(OperationRequest::Ingest) && envelope.is_some() {
+        let inner = match envelope.take() {
+            Some(V::String(text)) => {
+                check_no_duplicate_keys(text.as_bytes()).map_err(|e| (-32602, e))?;
+                parsed = serde_json::from_str::<V>(text).map_err(|e| (-32602, e.to_string()))?;
+                &parsed
+            }
+            Some(object) => object,
+            None => unreachable!(),
+        };
+        if inner.get("request").is_some() {
+            return Err((-32602, "Nested request wrappers are not supported".into()));
+        }
+        inner
+    } else {
+        x
+    };
     let args = x
         .as_object()
         .ok_or((-32602, "Expected an argument object".to_owned()))?;
-    let is_operation = disc_library::settings_registry::OPERATIONS
-        .iter()
-        .any(|(name, _, _)| *name == k);
-    let wrapped_strict_op = is_operation && args.contains_key("input");
-    if !wrapped_strict_op {
+    if envelope.is_none() {
         for r in schema["required"].as_array().unwrap() {
             if x[r.as_str().unwrap()].is_null() {
                 return Err((-32602, format!("Missing {}", r.as_str().unwrap())));
@@ -752,39 +858,13 @@ fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
     }
     for (key, v) in args {
         let d = &schema["properties"][key];
-        // File operations accept either their native argument object or a
-        // single wrapped input. Their engines validate the operation fields.
-        if schema["additionalProperties"] == true {
-            // The audio track splitter carries its own `input` field - the
-            // audio file it reads - so the envelope rule would refuse the
-            // direct form this operation is named by. Every other operation
-            // has no `input` field of its own, so `input` there is always
-            // the envelope and must stand alone.
-            if key == "input"
-                && k != "audio_track_splitter"
-                && (args.len() != 1 || !(v.is_string() || v.is_object()))
-            {
-                return Err((-32602, "Use either input or direct operation arguments".into()));
-            }
+        if envelope.is_some() || schema["additionalProperties"] == true {
             continue;
         }
         let strict_vhs_op = matches!(
             k,
             "vhs_calibration" | "vhs_restore" | "legacy_intake"
         );
-        if k == "audio_track_splitter" && key == "input" {
-            let is_envelope = v.is_object()
-                || v.as_str()
-                    .is_some_and(|s| s.trim_start().starts_with('{'));
-            if !(v.is_string() || v.is_object()) || (is_envelope && args.len() != 1) {
-                return Err((-32602, "Use either input or direct operation arguments".into()));
-            }
-        } else if is_operation && key == "input" {
-            if args.len() != 1 || !(v.is_string() || v.is_object()) {
-                return Err((-32602, "Use either input or direct operation arguments".into()));
-            }
-            continue;
-        }
         if strict_vhs_op && key != "input" {
             if d.is_null() {
                 return Err((-32602, format!("Unknown {k} field {key:?}")));
@@ -3239,6 +3319,22 @@ impl Client {
 #[cfg(test)]
 mod checks {
     use super::*;
+    #[test]
+    fn secret_migrates_a_legacy_renamed_state_file_once() {
+        let root = std::env::temp_dir().join(format!("net-migrate-{}", random()));
+        fs::create_dir(&root).unwrap();
+        let legacy = root.join("harness-v2.key");
+        let current = root.join("harness.key");
+        let key = random();
+        fs::write(&legacy, &key).unwrap();
+        assert_eq!(secret(&current).unwrap(), key);
+        assert!(current.exists());
+        assert!(!legacy.exists());
+        // Second use keeps the migrated file and never recreates the legacy name.
+        assert_eq!(secret(&current).unwrap(), key);
+        assert!(!legacy.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn paired_devices_resolve_against_peer_inventory() {
         let peer = json!({"devices":[

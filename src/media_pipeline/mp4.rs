@@ -54,6 +54,112 @@ impl PcmDepth {
     }
 }
 
+/// The byte order belongs to the sound sample entry, not to the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcmOrder {
+    Little,
+    Big,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PcmFormat {
+    pub entry: &'static [u8; 4],
+    pub depth: PcmDepth,
+    pub order: PcmOrder,
+}
+
+// First entry of each depth is the canonical MOV output format.
+const PCM_FORMATS: &[PcmFormat] = &[
+    PcmFormat {
+        entry: b"sowt",
+        depth: PcmDepth::Bits16,
+        order: PcmOrder::Little,
+    },
+    PcmFormat {
+        entry: b"twos",
+        depth: PcmDepth::Bits16,
+        order: PcmOrder::Big,
+    },
+    PcmFormat {
+        entry: b"in24",
+        depth: PcmDepth::Bits24,
+        order: PcmOrder::Big,
+    },
+];
+
+impl PcmFormat {
+    fn output(depth: PcmDepth) -> Self {
+        *PCM_FORMATS
+            .iter()
+            .find(|fmt| fmt.depth == depth)
+            .expect("PCM depth")
+    }
+
+    fn from_entry(code: &[u8; 4], children: &[u8]) -> Option<Self> {
+        let mut fmt = *PCM_FORMATS.iter().find(|fmt| fmt.entry == code)?;
+        if fmt.depth == PcmDepth::Bits24 {
+            // QuickTime stores enda either directly or under wave.
+            let enda = find_box(children, b"enda")
+                .or_else(|| find_box(children, b"wave").and_then(|wave| find_box(wave, b"enda")));
+            if let Some(flag) = enda {
+                fmt.order = match flag {
+                    [0, 0] => PcmOrder::Big,
+                    [0, 1] => PcmOrder::Little,
+                    _ => return None,
+                };
+            }
+        }
+        Some(fmt)
+    }
+
+    fn decode(self, raw: &[u8], channels: usize, samples: &mut Vec<f32>) -> R<()> {
+        let width = usize::from(self.depth.bits() / 8);
+        if channels == 0 || raw.len() % (channels * width) != 0 {
+            return Err("PCM data ends in a partial sample frame".into());
+        }
+        samples.extend(raw.chunks_exact(width).map(|b| {
+            match (self.depth, self.order) {
+                (PcmDepth::Bits16, PcmOrder::Little) => {
+                    f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0
+                }
+                (PcmDepth::Bits16, PcmOrder::Big) => {
+                    f32::from(i16::from_be_bytes([b[0], b[1]])) / 32768.0
+                }
+                // Left-align before the arithmetic shift to extend the sign.
+                (PcmDepth::Bits24, PcmOrder::Little) => {
+                    (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8388608.0
+                }
+                (PcmDepth::Bits24, PcmOrder::Big) => {
+                    (i32::from_be_bytes([b[0], b[1], b[2], 0]) >> 8) as f32 / 8388608.0
+                }
+            }
+        }));
+        Ok(())
+    }
+
+    fn encode(self, samples: &[f32], bytes: &mut Vec<u8>) {
+        for &sample in samples {
+            let n = self.depth.quantize(sample);
+            match (self.depth, self.order) {
+                (PcmDepth::Bits16, PcmOrder::Little) => bytes.extend((n as i16).to_le_bytes()),
+                (PcmDepth::Bits16, PcmOrder::Big) => bytes.extend((n as i16).to_be_bytes()),
+                (PcmDepth::Bits24, PcmOrder::Little) => {
+                    bytes.extend_from_slice(&n.to_le_bytes()[..3])
+                }
+                (PcmDepth::Bits24, PcmOrder::Big) => bytes.extend_from_slice(&n.to_be_bytes()[1..]),
+            }
+        }
+    }
+}
+
+impl PcmDepth {
+    /// Full-scale powers of two make every signed 16/24-bit sample round-trip.
+    pub fn quantize(self, sample: f32) -> i32 {
+        let scale = 1i32 << (self.bits() - 1);
+        ((sample * scale as f32).round() as i32).clamp(-scale, scale - 1)
+    }
+}
+
 /// The audio codec carried by one output track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AudioCodec {
@@ -411,6 +517,7 @@ impl Mp4Writer {
 
     /// Supply the `avcC` decoder configuration record for the H.264 track.
     pub fn set_video_config(&mut self, avcc_record: Vec<u8>) {
+        self.video_has_config = true;
         self.video_fourcc = *b"avc1";
         self.video_config_fourcc = *b"avcC";
         self.avcc_record = avcc_record;
@@ -557,6 +664,26 @@ impl Mp4Writer {
             return Err("Audio start exceeds the media clock".into());
         }
         state.media_start = ticks;
+        Ok(())
+    }
+
+    /// Write numeric interleaved PCM with the same descriptor used by stsd.
+    pub fn write_pcm_samples(&mut self, track: usize, samples: &[f32]) -> R<()> {
+        let spec = &self.audio.get(track).ok_or("Unknown audio track")?.spec;
+        let AudioCodec::Pcm { depth } = spec.codec else {
+            return Err("Expected a PCM track".into());
+        };
+        let channels = usize::from(spec.channels);
+        if channels == 0 || samples.len() % channels != 0 {
+            return Err("PCM data ends in a partial sample frame".into());
+        }
+        let format = PcmFormat::output(depth);
+        let mut bytes = Vec::new();
+        for chunk in samples.chunks(4096 * channels) {
+            bytes.clear();
+            format.encode(chunk, &mut bytes);
+            self.write_audio_sample_with_duration(track, &bytes, (chunk.len() / channels) as u32)?;
+        }
         Ok(())
     }
 
@@ -1095,7 +1222,11 @@ impl Mp4Writer {
         let vmhd = full_box(b"vmhd", 0, 1, &[0u8; 8]);
         let dinf = write_dinf();
 
-        let cfg_box = if self.video_has_config {
+        // ProRes frames carry their own headers. Other mezzanine codecs
+        // also omit the configuration atom when no record was supplied.
+        let cfg_box = if self.video_has_config
+            && !matches!(&self.video_fourcc, b"apch" | b"apcn" | b"apcs" | b"apco")
+        {
             box_wrap(&self.video_config_fourcc, &self.avcc_record)
         } else {
             Vec::new()
@@ -1261,10 +1392,16 @@ impl Mp4Writer {
                 let bits = magic_cookie.get(5).copied().map(u16::from).unwrap_or(24);
                 (b"alac", bits, full_box(b"alac", 0, 0, magic_cookie))
             }
-            AudioCodec::Pcm { depth } => match depth {
-                PcmDepth::Bits16 => (b"sowt", 16u16, Vec::new()),
-                PcmDepth::Bits24 => (b"in24", 24u16, Vec::new()),
-            },
+            AudioCodec::Pcm { depth } => {
+                let fmt = PcmFormat::output(*depth);
+                let cfg = if fmt.depth == PcmDepth::Bits24 {
+                    let flag = u16::from(fmt.order == PcmOrder::Little);
+                    box_wrap(b"enda", &flag.to_be_bytes())
+                } else {
+                    Vec::new()
+                };
+                (fmt.entry, fmt.depth.bits(), cfg)
+            }
         };
 
         let mut entry_body = Vec::with_capacity(28 + codec_cfg.len());
@@ -1581,7 +1718,7 @@ impl Drop for Mp4Writer {
     }
 }
 
-fn open_unique_scratch_file(target: &Path, part: &str) -> R<(PathBuf, File)> {
+pub fn open_unique_scratch_file(target: &Path, part: &str) -> R<(PathBuf, File)> {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1915,9 +2052,13 @@ pub struct Mp4Track {
     pub channels: u16,
     pub avcc_record: Vec<u8>,
     pub field_order: Option<(u8, u8)>,
+    /// Container colour description from a `colr` (`nclx`/`nclc`) box:
+    /// `(primaries, transfer, matrix_coefficients, full_range)`.
+    pub color_description: Option<(u16, u16, u16, Option<bool>)>,
     pub audio_specific_config: [u8; 2],
     pub audio_specific_config_raw: Vec<u8>,
     pub alac_cookie: Vec<u8>,
+    pub pcm: Option<PcmFormat>,
     pub is_ac3: bool,
     pub timescale: u32,
     pub sample_delta: u32,
@@ -1934,14 +2075,77 @@ pub struct Mp4Track {
     pub sizes: Vec<u32>,
     pub offsets: Vec<u64>,
     pub sync_samples: Vec<u32>,
-    /// The composition offset of every sample, in frames, in decode order.
-    ///
-    /// The list is empty when the track shows its samples in the order they
-    /// are decoded.
-    pub composition_offsets: Vec<i32>,
+    /// Media ticks in decode order (unsigned ctts v0 or signed v1).
+    pub composition_offsets: Vec<i64>,
+}
+
+/// One display interval on the track's clock, relative to the first PTS.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PresentedSample {
+    pub decode_index: usize,
+    pub pts: u64,
+    pub duration: u64,
+}
+
+pub struct PresentationTimeline {
+    pub samples: Vec<PresentedSample>,
+    pub duration_ticks: u64,
 }
 
 impl Mp4Track {
+    /// Resolve signed composition times before normalizing the origin.
+    /// A ctts offset already uses the same media ticks as stts.
+    pub fn presentation_timeline(&self) -> R<PresentationTimeline> {
+        let mut ordered = Vec::with_capacity(self.sizes.len());
+        let mut dts = 0u64;
+        for index in 0..self.sizes.len() {
+            let offset = self.composition_offsets.get(index).copied().unwrap_or(0);
+            ordered.push((i128::from(dts) + i128::from(offset), index));
+            let delta = self
+                .sample_durations
+                .get(index)
+                .copied()
+                .unwrap_or(self.sample_delta);
+            dts = dts
+                .checked_add(u64::from(delta))
+                .ok_or("MP4 decode time overflow")?;
+        }
+        ordered.sort_unstable(); // Break equal PTS ties in decode order.
+        let origin = ordered.first().map_or(0, |pair| pair.0);
+        let duration_ticks = if self.duration_ticks == 0 {
+            dts
+        } else {
+            self.duration_ticks
+        };
+        let end = origin + i128::from(duration_ticks);
+        let mut samples = Vec::with_capacity(ordered.len());
+        for (rank, &(pts, decode_index)) in ordered.iter().enumerate() {
+            let until = ordered.get(rank + 1).map_or(end, |next| next.0);
+            samples.push(PresentedSample {
+                decode_index,
+                pts: u64::try_from(pts - origin).map_err(|_| "MP4 presentation time overflow")?,
+                duration: u64::try_from(until - pts)
+                    .map_err(|_| "MP4 presentation time exceeds the track end")?,
+            });
+        }
+        Ok(PresentationTimeline {
+            samples,
+            duration_ticks,
+        })
+    }
+
+    /// Decode complete PCM frames directly from their packets.
+    pub fn read_pcm_samples(&self, file: &mut File) -> R<Vec<f32>> {
+        let format = self.pcm.ok_or("Missing or invalid PCM descriptor")?;
+        let mut samples = Vec::new();
+        let mut packet = Vec::new();
+        for index in 0..self.sizes.len() {
+            read_sample_into(file, self, index, &mut packet)?;
+            format.decode(&packet, usize::from(self.channels), &mut samples)?;
+        }
+        Ok(samples)
+    }
+
     /// True when the track holds an H.264 video stream.
     pub fn is_video(&self) -> bool {
         &self.handler == b"vide"
@@ -1954,7 +2158,10 @@ impl Mp4Track {
 
     /// True when the track holds a subtitle / subpicture stream.
     pub fn is_subtitle(&self) -> bool {
-        matches!(&self.handler, b"subp" | b"subt" | b"sbtl" | b"text" | b"clcp")
+        matches!(
+            &self.handler,
+            b"subp" | b"subt" | b"sbtl" | b"text" | b"clcp"
+        )
     }
 
     /// Raw AudioSpecificConfig bytes from `esds` (preserving any trailing
@@ -1973,8 +2180,9 @@ impl Mp4Track {
     /// unit as the length of a sample, so the offset in frames is the offset
     /// in ticks over the length of one sample.
     pub fn composition_offset_frames(&self, index: usize) -> i32 {
-        let delta = self.sample_delta.max(1) as i32;
-        self.composition_offsets.get(index).copied().unwrap_or(0) / delta
+        let delta = i64::from(self.sample_delta.max(1));
+        let frames = self.composition_offsets.get(index).copied().unwrap_or(0) / delta;
+        frames.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     }
 }
 
@@ -2788,10 +2996,12 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         height,
         avcc_record,
         field_order,
+        color_description,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
         pcm_frame_bytes,
+        pcm,
         is_ac3,
         channels,
         sample_rate,
@@ -2917,37 +3127,25 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
     }
     let mut composition_offsets = Vec::new();
     if let Some(ctts) = find_box(stbl, b"ctts") {
-        let version = ctts[0];
-        let count = u32::from_be_bytes([ctts[4], ctts[5], ctts[6], ctts[7]]) as usize;
+        let version = *ctts.first()?;
+        let count = u32::from_be_bytes(ctts.get(4..8)?.try_into().ok()?) as usize;
         for i in 0..count {
             let at = 8 + i * 8;
-            if at + 8 > ctts.len() {
-                break;
-            }
-            let samples = u32::from_be_bytes([
-                ctts[at],
-                ctts[at + 1],
-                ctts[at + 2],
-                ctts[at + 3],
-            ]);
-            let offset = if version == 1 {
-                i32::from_be_bytes([
-                    ctts[at + 4],
-                    ctts[at + 5],
-                    ctts[at + 6],
-                    ctts[at + 7],
-                ])
-            } else {
-                u32::from_be_bytes([
-                    ctts[at + 4],
-                    ctts[at + 5],
-                    ctts[at + 6],
-                    ctts[at + 7],
-                ]) as i32
+            let run = u32::from_be_bytes(ctts.get(at..at + 4)?.try_into().ok()?) as usize;
+            let bytes = ctts.get(at + 4..at + 8)?.try_into().ok()?;
+            let offset = match version {
+                0 => i64::from(u32::from_be_bytes(bytes)),
+                1 => i64::from(i32::from_be_bytes(bytes)),
+                _ => return None,
             };
-            for _ in 0..samples {
-                composition_offsets.push(offset);
+            let end = composition_offsets.len().checked_add(run)?;
+            if end > sizes.len() {
+                return None;
             }
+            composition_offsets.resize(end, offset);
+        }
+        if composition_offsets.len() != sizes.len() {
+            return None;
         }
     }
     Some(Mp4Track {
@@ -2963,9 +3161,11 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         channels,
         avcc_record,
         field_order,
+        color_description,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
+        pcm,
         is_ac3,
         timescale,
         sample_delta,
@@ -3020,10 +3220,12 @@ type StsdInfo = (
     u32,
     Vec<u8>,
     Option<(u8, u8)>,
+    Option<(u16, u16, u16, Option<bool>)>,
     [u8; 2],
     Vec<u8>,
     Vec<u8>,
     u32,
+    Option<PcmFormat>,
     bool,
     u16,
     u32,
@@ -3040,19 +3242,46 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
     let mut height = 0u32;
     let mut avcc_record = Vec::new();
     let mut field_order = None;
+    let mut color_description = None;
     let mut audio_specific_config = [0u8; 2];
     let mut audio_specific_config_raw = Vec::new();
     let mut alac_cookie = Vec::new();
+    let mut pcm = None;
     let mut pcm_frame_bytes = 0u32;
     let mut is_ac3 = false;
     let mut channels = 0u16;
     let mut sample_rate = 0u32;
-    if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"mp4v" | b"m2v1" | b"mp2v") {
+    if matches!(
+        &code,
+        b"avc1"
+            | b"avc3"
+            | b"hvc1"
+            | b"hev1"
+            | b"av01"
+            | b"apcn"
+            | b"apch"
+            | b"apcs"
+            | b"apco"
+            | b"ap4h"
+            | b"jpeg"
+            | b"mjpa"
+            | b"mjpg"
+            | b"png "
+            | b"mp4v"
+            | b"m2v1"
+            | b"mp2v"
+    ) {
         body.get(..28)?;
         width = u32::from(u16::from_be_bytes([body[24], body[25]]));
         height = u32::from(u16::from_be_bytes([body[26], body[27]]));
-        if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1") {
-            let config_box = if matches!(&code, b"hvc1" | b"hev1") { b"hvcC" } else { b"avcC" };
+        if matches!(&code, b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01") {
+            let config_box = if matches!(&code, b"hvc1" | b"hev1") {
+                b"hvcC"
+            } else if &code == b"av01" {
+                b"av1C"
+            } else {
+                b"avcC"
+            };
             if let Some(config) = find_child_box(body, 78, config_box) {
                 avcc_record = config.to_vec();
             }
@@ -3060,6 +3289,19 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
         if let Some(fiel) = find_child_box(body, 78, b"fiel") {
             if fiel.len() >= 2 {
                 field_order = Some((fiel[0], fiel[1]));
+            }
+        }
+        if let Some(colr) = find_child_box(body, 78, b"colr") {
+            if colr.len() >= 10 && matches!(&colr[0..4], b"nclx" | b"nclc") {
+                let primaries = u16::from_be_bytes([colr[4], colr[5]]);
+                let transfer = u16::from_be_bytes([colr[6], colr[7]]);
+                let matrix = u16::from_be_bytes([colr[8], colr[9]]);
+                let full_range = if &colr[0..4] == b"nclx" && colr.len() >= 11 {
+                    Some((colr[10] & 0x80) != 0)
+                } else {
+                    None
+                };
+                color_description = Some((primaries, transfer, matrix, full_range));
             }
         }
     } else if matches!(
@@ -3103,15 +3345,13 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
             }
             _ => 28,
         };
-        if matches!(
-            &code,
-            b"lpcm" | b"sowt" | b"twos" | b"fl32" | b"in24" | b"in32"
-        ) && pcm_frame_bytes == 0
-        {
-            let bps: u32 = match &code {
-                b"in24" => 3,
+        pcm = PcmFormat::from_entry(&code, &body[child_offset..]);
+        if let Some(fmt) = pcm {
+            pcm_frame_bytes = u32::from(fmt.depth.bits() / 8) * u32::from(channels);
+        } else if matches!(&code, b"lpcm" | b"fl32" | b"in32") && pcm_frame_bytes == 0 {
+            let bps = match &code {
                 b"in32" | b"fl32" => 4,
-                _ => u32::from((sample_bits.max(16) / 8).max(2)),
+                _ => u32::from(sample_bits.max(16) / 8),
             };
             pcm_frame_bytes = bps.saturating_mul(u32::from(channels.max(1)));
         }
@@ -3181,10 +3421,12 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
         height,
         avcc_record,
         field_order,
+        color_description,
         audio_specific_config,
         audio_specific_config_raw,
         alac_cookie,
         pcm_frame_bytes,
+        pcm,
         is_ac3,
         channels,
         sample_rate,
@@ -3394,6 +3636,57 @@ mod tests {
     use crate::media_pipeline::compute::ComputeTopology;
     use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
     use crate::media_pipeline::types::MemoryPolicy;
+
+    #[test]
+    fn pcm_descriptors_preserve_signed_samples_and_honor_enda() {
+        let cases = [
+            (
+                b"sowt",
+                vec![0x34, 0x12, 0xcc, 0xed, 0x00, 0x80, 0xff, 0x7f],
+            ),
+            (
+                b"twos",
+                vec![0x12, 0x34, 0xed, 0xcc, 0x80, 0x00, 0x7f, 0xff],
+            ),
+        ];
+        for (entry, bytes) in cases {
+            let format = PcmFormat::from_entry(entry, &[]).unwrap();
+            let mut samples = Vec::new();
+            format.decode(&bytes, 2, &mut samples).unwrap();
+            assert_eq!(
+                samples,
+                [0x1234, -0x1234, -32768, 32767].map(|n| n as f32 / 32768.0)
+            );
+            let mut encoded = vec![];
+            format.encode(&samples, &mut encoded);
+            assert_eq!(encoded, bytes);
+            assert!(format.decode(&bytes[..6], 2, &mut samples).is_err());
+        }
+
+        let be = [
+            0x12, 0x34, 0x56, 0xed, 0xcb, 0xaa, 0x80, 0, 0, 0x7f, 0xff, 0xff,
+        ];
+        let le = [
+            0x56, 0x34, 0x12, 0xaa, 0xcb, 0xed, 0, 0, 0x80, 0xff, 0xff, 0x7f,
+        ];
+        for (children, bytes) in [
+            (Vec::new(), be),
+            (box_wrap(b"enda", &[0, 0]), be),
+            (box_wrap(b"enda", &[0, 1]), le),
+            (box_wrap(b"wave", &box_wrap(b"enda", &[0, 1])), le),
+        ] {
+            let format = PcmFormat::from_entry(b"in24", &children).unwrap();
+            let mut samples = Vec::new();
+            format.decode(&bytes, 1, &mut samples).unwrap();
+            assert_eq!(
+                samples,
+                [0x123456, -0x123456, -8388608, 8388607].map(|n| n as f32 / 8388608.0)
+            );
+            let mut encoded = vec![];
+            format.encode(&samples, &mut encoded);
+            assert_eq!(encoded, bytes);
+        }
+    }
 
     #[test]
     fn a_partial_frame_start_retains_both_clocks() {

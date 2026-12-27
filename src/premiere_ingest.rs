@@ -61,61 +61,78 @@ pub const PROXY_SCALE_CHOICES: &[&str] = &["half", "quarter", "eighth"];
 /// The resource modes a run can work in.
 pub const RESOURCE_MODE_CHOICES: &[&str] = &["standard", "performance", "yolo"];
 
-/// The merged request one operation run works from.
-///
-/// The built-in defaults, the persisted operation settings and the explicit
-/// request fields arrive already combined, so the request is read as it
-/// comes and every field is validated here.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IngestRequest {
-    /// Which action to run: `status`, `analyze`, `plan`, `render`, `split` or
-    /// `proxy`.
-    #[serde(default)]
-    pub action: Option<String>,
-    /// The file the work is done on.
-    #[serde(default)]
-    pub input: Option<String>,
-    /// The file the mezzanine or the proxy is written to.
-    #[serde(default)]
-    pub output: Option<String>,
-    /// The directory the stems are written to; the input's own directory when
-    /// it is absent.
-    #[serde(default)]
-    pub output_dir: Option<String>,
-    /// The constant frame rate the picture is locked to, such as `24` or
-    /// `23.976`.
-    #[serde(default)]
-    pub frame_rate: Option<String>,
-    /// The mezzanine codec: a ProRes profile, a DNxHR profile or `h264`.
-    #[serde(default)]
-    pub codec: Option<String>,
-    /// The rate control: `vbr_1pass`, `vbr_2pass`, `crf` or `cqp`.
-    #[serde(default)]
-    pub rate_control: Option<String>,
-    /// The target bitrate in kilobits per second.
-    #[serde(default)]
-    pub target_bitrate: Option<u32>,
-    /// The peak bitrate ceiling in kilobits per second.
-    #[serde(default)]
-    pub max_bitrate: Option<u32>,
-    /// The rate factor of the `crf` rate control.
-    #[serde(default)]
-    pub crf: Option<u8>,
-    /// A named preset that fills the unset codec and rate control fields.
-    #[serde(default)]
-    pub preset: Option<String>,
-    /// How the stems are cut: `track` keeps one file per track, `channel`
-    /// writes one file per channel.
-    #[serde(default)]
-    pub stem_layout: Option<String>,
-    /// How much smaller the proxy picture is: `half`, `quarter` or `eighth`.
-    #[serde(default)]
-    pub proxy_scale: Option<String>,
-    /// The resource mode the run works in: `standard`, `performance` or
-    /// `yolo`. The product's own mode is used when it is absent.
-    #[serde(default)]
-    pub resource_mode: Option<String>,
+// One declaration drives deserialization, flat MCP properties and the
+// per-action field filter used by the desktop and command line.
+macro_rules! ingest_request {
+    ($($field:ident: $ty:ty, $schema:expr, $actions:pat,)+) => {
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct IngestRequest {
+            $(pub $field: Option<$ty>,)+
+        }
+
+        impl IngestRequest {
+            pub fn properties() -> Value {
+                let mut properties = Map::new();
+                $(properties.insert(stringify!($field).to_owned(), $schema);)+
+                Value::Object(properties)
+            }
+
+            pub fn accepts(action: &str, field: &str) -> bool {
+                match field {
+                    $(stringify!($field) => matches!(action, $actions),)+
+                    _ => false,
+                }
+            }
+        }
+    }
+}
+
+ingest_request! {
+    action: String, json!({"type":"string", "enum":ACTIONS}), _,
+    input: String, json!({"type":"string", "minLength":1}), "analyze" | "plan" | "render" | "split" | "proxy",
+    output: String, json!({"type":"string", "minLength":1}), "render" | "proxy",
+    proxy_output: String, json!({"type":"string", "minLength":1}), "render",
+    output_dir: String, json!({"type":"string", "minLength":1}), "render" | "split",
+    frame_rate: String, json!({"type":"string", "enum":FRAME_RATE_CHOICES}), "plan" | "render" | "split" | "proxy",
+    codec: String, json!({"type":"string", "enum":CODEC_CHOICES}), "render" | "proxy",
+    rate_control: String, json!({"type":"string", "enum":RATE_CONTROL_CHOICES}), "render",
+    target_bitrate: u32, json!({"type":"integer", "minimum":1, "maximum":u32::MAX}), "render",
+    max_bitrate: u32, json!({"type":"integer", "minimum":1, "maximum":u32::MAX}), "render",
+    crf: u8, json!({"type":"integer", "minimum":0, "maximum":51}), "render",
+    preset: String, json!({"type":"string", "enum":PRESET_CHOICES}), "render",
+    stem_layout: String, json!({"type":"string", "enum":STEM_LAYOUT_CHOICES}), "render" | "split",
+    proxy_scale: String, json!({"type":"string", "enum":PROXY_SCALE_CHOICES}), "render" | "proxy",
+    resource_mode: String, json!({"type":"string", "enum":RESOURCE_MODE_CHOICES}), "render" | "proxy" | "status",
+}
+
+impl IngestRequest {
+    fn action(&self) -> &str {
+        self.action.as_deref().unwrap_or(if self.input.is_some() {
+            "analyze"
+        } else {
+            "status"
+        })
+    }
+
+    /// Check explicit arguments before saved defaults are applied.
+    pub fn validate_fields(fields: &Map<String, Value>) -> R<()> {
+        let request: Self = serde_json::from_value(Value::Object(fields.clone()))
+            .map_err(|e| format!("premiere_ingest: {e}"))?;
+        let action = request.action();
+        if !ACTIONS.contains(&action) {
+            return Err(format!("Unknown premiere ingest action {action}"));
+        }
+        for (key, value) in fields {
+            if !Self::accepts(action, key) {
+                return Err(format!("Unknown premiere_ingest field {key:?}"));
+            }
+            if value.is_null() || value.as_str().is_some_and(|s| s.trim().is_empty()) {
+                return Err(format!("premiere_ingest: {key} must have a value"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Run one ingest pre-work operation.
@@ -123,9 +140,9 @@ pub struct IngestRequest {
 /// The action decides what happens; invalid input is refused with the reason
 /// and writes nothing.
 pub fn operation(input: &Value) -> R<Value> {
-    let request: IngestRequest = serde_json::from_value(input.clone())
-        .map_err(|e| format!("premiere_ingest: {e}"))?;
-    match request.action.as_deref().unwrap_or("status") {
+    let request: IngestRequest =
+        serde_json::from_value(input.clone()).map_err(|e| format!("premiere_ingest: {e}"))?;
+    match request.action() {
         "status" => status(&request),
         "analyze" => analyze(&request),
         "plan" => plan(&request),
@@ -141,7 +158,7 @@ pub fn operation(input: &Value) -> R<Value> {
 
 /// The fields that may be persisted as saved defaults for `premiere_ingest`.
 ///
-/// The request-specific fields (`action`, `input`, `output`, `output_dir`)
+/// The request-specific fields (`action`, `input`, `output`, `proxy_output`, `output_dir`)
 /// belong to single runs and are rejected by both persistence validation and
 /// runtime default loading through this shared allowlist.
 pub const SAVED_DEFAULT_FIELDS: &[&str] = &[

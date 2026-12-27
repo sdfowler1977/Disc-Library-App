@@ -10,7 +10,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::disc_mastering::aac_dec::decode_aac_lc_track;
-use crate::media_pipeline::mp4::{read_sample, read_tracks, Mp4Track};
+use crate::media_pipeline::mp4::{
+    read_sample, read_tracks, AudioTrackSpec, Mp4Track, Mp4Writer, PcmDepth,
+};
 
 use super::cfr;
 use super::{IngestRequest, R};
@@ -81,6 +83,8 @@ pub struct DecodedTrack {
     pub language: String,
     /// The sound codec the track was coded in.
     pub codec: String,
+    /// Preserve integer precision when writing a MOV rendition.
+    pub depth: PcmDepth,
     /// The rate the sound was recorded at.
     pub sample_rate: u32,
     /// The number of channels.
@@ -96,7 +100,11 @@ impl DecodedTrack {
     pub fn language_code(&self) -> [u8; 3] {
         let bytes = self.language.as_bytes();
         if bytes.len() >= 3 && bytes.iter().all(|byte| byte.is_ascii_alphabetic()) {
-            [bytes[0].to_ascii_lowercase(), bytes[1].to_ascii_lowercase(), bytes[2].to_ascii_lowercase()]
+            [
+                bytes[0].to_ascii_lowercase(),
+                bytes[1].to_ascii_lowercase(),
+                bytes[2].to_ascii_lowercase(),
+            ]
         } else {
             *b"und"
         }
@@ -145,8 +153,7 @@ impl DecodedTrack {
 /// re-encoded on the way in.
 pub fn decode_tracks(path: &Path) -> R<Vec<DecodedTrack>> {
     let tracks = read_tracks(path)?;
-    let mut file = File::open(path)
-        .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let mut file = File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
     let mut decoded = Vec::new();
     for track in tracks.iter().filter(|track| track.is_audio()) {
         decoded.push(decode_track(&mut file, track, path)?);
@@ -155,7 +162,7 @@ pub fn decode_tracks(path: &Path) -> R<Vec<DecodedTrack>> {
 }
 
 /// Decode one sound track.
-fn decode_track(file: &mut File, track: &Mp4Track, path: &Path) -> R<DecodedTrack> {
+pub(super) fn decode_track(file: &mut File, track: &Mp4Track, path: &Path) -> R<DecodedTrack> {
     let name = if track.name.trim().is_empty() {
         format!("Sound track {}", String::from_utf8_lossy(&track.language))
     } else {
@@ -183,6 +190,7 @@ fn decode_track(file: &mut File, track: &Mp4Track, path: &Path) -> R<DecodedTrac
             name,
             language,
             codec: "ac-3".to_owned(),
+            depth: PcmDepth::Bits16,
             sample_rate: decoded.sample_rate.max(track.sample_rate).max(1),
             channels: decoded.channels.max(1),
             start_delay_ms: track.start_delay_ms,
@@ -190,33 +198,22 @@ fn decode_track(file: &mut File, track: &Mp4Track, path: &Path) -> R<DecodedTrac
         });
     }
 
+    if let Some(format) = track.pcm {
+        let channels = usize::from(track.channels);
+        let samples = track.read_pcm_samples(file)?;
+        return Ok(DecodedTrack {
+            name,
+            language,
+            codec: "pcm".to_owned(),
+            depth: format.depth,
+            sample_rate: track.sample_rate.max(1),
+            channels,
+            start_delay_ms: track.start_delay_ms,
+            planes: split_channels(&samples, channels),
+        });
+    }
+
     match track.codec.as_str() {
-        "sowt" | "twos" => {
-            let samples = read_pcm_samples(file, track, 2, track.codec == "twos")?;
-            let planes = split_channels(&samples, usize::from(track.channels.max(1)));
-            Ok(DecodedTrack {
-                name,
-                language,
-                codec: "pcm".to_owned(),
-                sample_rate: track.sample_rate.max(1),
-                channels: usize::from(track.channels.max(1)),
-                start_delay_ms: track.start_delay_ms,
-                planes,
-            })
-        }
-        "in24" => {
-            let samples = read_pcm_samples(file, track, 3, false)?;
-            let planes = split_channels(&samples, usize::from(track.channels.max(1)));
-            Ok(DecodedTrack {
-                name,
-                language,
-                codec: "pcm".to_owned(),
-                sample_rate: track.sample_rate.max(1),
-                channels: usize::from(track.channels.max(1)),
-                start_delay_ms: track.start_delay_ms,
-                planes,
-            })
-        }
         "mp4a" => {
             let asc = track.aac_config();
             let (sample_rate, channels) = if asc == [0, 0] {
@@ -239,6 +236,7 @@ fn decode_track(file: &mut File, track: &Mp4Track, path: &Path) -> R<DecodedTrac
                 name,
                 language,
                 codec: "aac".to_owned(),
+                depth: PcmDepth::Bits16,
                 sample_rate,
                 channels: usize::from(channels),
                 start_delay_ms: track.start_delay_ms,
@@ -256,6 +254,7 @@ fn decode_track(file: &mut File, track: &Mp4Track, path: &Path) -> R<DecodedTrac
                 name,
                 language,
                 codec: track.codec.clone(),
+                depth: PcmDepth::Bits16,
                 sample_rate: decoded.sample_rate.max(1),
                 channels: decoded.channels.max(1),
                 start_delay_ms: track.start_delay_ms,
@@ -279,80 +278,64 @@ fn split_channels(samples: &[f32], channels: usize) -> Vec<Vec<f32>> {
     planes
 }
 
-/// The samples of an uncompressed sound track.
-///
-/// The samples are read as they are stored, so a stem of an uncompressed
-/// source holds the source's own samples.
-fn read_pcm_samples(
-    file: &mut File,
-    track: &Mp4Track,
-    bytes_per_sample: usize,
-    little_endian: bool,
-) -> R<Vec<f32>> {
-    let channels = usize::from(track.channels.max(1));
-    let mut raw = Vec::new();
-    for index in 0..track.sizes.len() {
-        raw.extend_from_slice(&read_sample(file, track, index)?);
-    }
-    let frame = bytes_per_sample * channels;
-    if frame == 0 {
-        return Err("premiere_ingest: the uncompressed sound track has no frame".to_owned());
-    }
-    let mut samples = Vec::with_capacity(raw.len() / bytes_per_sample);
-    let mut offset = 0usize;
-    while offset + bytes_per_sample <= raw.len() {
-        let value = match bytes_per_sample {
-            2 => {
-                let pair = [raw[offset], raw[offset + 1]];
-                let bits = if little_endian {
-                    u16::from_le_bytes(pair)
-                } else {
-                    u16::from_be_bytes(pair)
-                };
-                f32::from(i16::from_le_bytes(bits.to_le_bytes())) / 32_768.0
-            }
-            3 => {
-                let raw_value =
-                    i32::from_be_bytes([0, raw[offset], raw[offset + 1], raw[offset + 2]]);
-                (raw_value as f32) / 8_388_608.0
-            }
-            _ => {
-                return Err(
-                    "premiere_ingest: the uncompressed sound track holds an unsupported width"
-                        .to_owned(),
-                )
-            }
-        };
-        samples.push(value);
-        offset += bytes_per_sample;
-    }
-    Ok(samples)
-}
-
 /// Write the stems of a source file.
 pub fn split(request: &IngestRequest) -> R<Value> {
     let input = super::input_path(request)?;
     let layout = resolve_layout(request.stem_layout.as_deref())?.unwrap_or(StemLayout::Track);
-    let timing = cfr::analyze_source(&input)?;
+    let tracks = read_tracks(&input)?;
+    let (timing, _) = cfr::analyze_mp4(&input, &tracks)?;
     let rate = match request.frame_rate.as_deref() {
         Some(raw) => cfr::resolve_rate(raw)?,
         None => timing.nominal_rate,
     };
     let plan = cfr::plan_constant_rate(&timing, rate)?;
     let directory = output_directory(request, &input)?;
-    std::fs::create_dir_all(&directory).map_err(|e| {
-        format!(
-            "premiere_ingest: cannot create the stem directory {}: {e}",
-            directory.display()
-        )
-    })?;
+    let file = File::open(&input).map_err(|e| format!("Cannot open {}: {e}", input.display()))?;
+    let (_, stems) = write_tracks(
+        file,
+        &input,
+        &tracks,
+        &timing,
+        rate,
+        &plan,
+        &mut [],
+        Some((&directory, layout)),
+    )?;
+    Ok(stems)
+}
 
-    let tracks = decode_tracks(&input)?;
-    if tracks.is_empty() {
-        return Err(format!(
-            "premiere_ingest: {} holds no sound to cut into stems",
-            input.display()
+/// Decode and align one track at a time. All MOV and WAV outputs share
+/// exactly the same interleaved sample frames and rational picture end.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn write_tracks(
+    mut file: File,
+    input: &Path,
+    tracks: &[Mp4Track],
+    timing: &cfr::SourceTiming,
+    rate: cfr::FrameRate,
+    plan: &cfr::RatePlan,
+    movies: &mut [&mut Mp4Writer],
+    stems: Option<(&Path, StemLayout)>,
+) -> R<(Value, Value)> {
+    if !tracks.iter().any(Mp4Track::is_audio) {
+        if stems.is_some() && movies.is_empty() {
+            return Err(format!(
+                "premiere_ingest: {} holds no sound to cut into stems",
+                input.display()
+            ));
+        }
+        return Ok((
+            json!({"tracks": 0, "note": "The source holds no sound."}),
+            Value::Null,
         ));
+    }
+    if let Some((directory, _)) = stems {
+        std::fs::create_dir_all(directory).map_err(|e| {
+            format!(
+                "premiere_ingest: cannot create the stem directory {}: {e}",
+                directory.display()
+            )
+        })?;
     }
     let stem_name = input
         .file_stem()
@@ -360,13 +343,45 @@ pub fn split(request: &IngestRequest) -> R<Value> {
         .unwrap_or_else(|| "output".to_owned());
 
     let mut written: Vec<Value> = Vec::new();
-    for (index, track) in tracks.iter().enumerate() {
+    let mut sound = Value::Null;
+    for (index, source) in tracks.iter().filter(|t| t.is_audio()).enumerate() {
+        let track = decode_track(&mut file, source, input)?;
         let sample_rate = track.sample_rate.max(1);
         let channels = track.channels.max(1);
-        let samples_per_channel = (plan.output_duration_ms * u64::from(sample_rate) / 1_000) as usize;
+        let frames = plan.output_frames as u128 * u128::from(rate.den) * u128::from(sample_rate);
+        let samples_per_channel =
+            usize::try_from((frames + u128::from(rate.num / 2)) / u128::from(rate.num))
+                .map_err(|_| "premiere_ingest: audio duration overflow")?;
         let offset_ms = track.start_delay_ms as i64 - timing.start_delay_ms as i64;
         let aligned = track.on_picture_timeline(offset_ms, samples_per_channel);
 
+        for movie in movies.iter_mut() {
+            let spec = AudioTrackSpec::pcm(
+                &track.name,
+                track.language_code(),
+                sample_rate,
+                channels as u16,
+                track.depth,
+            );
+            let audio_index = movie.add_audio(spec);
+            movie.write_pcm_samples(audio_index, &aligned)?;
+        }
+        if index == 0 {
+            sound = json!({
+                "tracks": timing.audio_tracks.len(),
+                "name": track.name,
+                "codec": track.codec,
+                "sample_rate": sample_rate,
+                "channels": channels,
+                "samples": samples_per_channel,
+                "bits": track.depth.bits(),
+                "start_delay_ms": timing.start_delay_ms,
+                "note": "The sound starts with the first picture and runs for as long as the picture does.",
+            });
+        }
+        let Some((directory, layout)) = stems else {
+            continue;
+        };
         match layout {
             StemLayout::Track => {
                 let path = directory.join(format!("{stem_name}_track{}.wav", index + 1));
@@ -390,8 +405,11 @@ pub fn split(request: &IngestRequest) -> R<Value> {
                     for sample in 0..samples_per_channel {
                         single.push(aligned[sample * channels + channel]);
                     }
-                    let path =
-                        directory.join(format!("{stem_name}_track{}_ch{}.wav", index + 1, channel + 1));
+                    let path = directory.join(format!(
+                        "{stem_name}_track{}_ch{}.wav",
+                        index + 1,
+                        channel + 1
+                    ));
                     let bytes = write_wav(&path, sample_rate, 1, &single)?;
                     written.push(json!({
                         "file": path.display().to_string(),
@@ -411,23 +429,29 @@ pub fn split(request: &IngestRequest) -> R<Value> {
         }
     }
 
-    Ok(json!({
-        "action": "split",
-        "input": input.display().to_string(),
-        "output_dir": directory.display().to_string(),
-        "layout": layout.key(),
-        "layout_label": layout.label(),
-        "frame_rate": rate.key(),
-        "duration_ms": plan.output_duration_ms,
-        "picture_start_ms": timing.start_delay_ms,
-        "tracks": tracks.len(),
-        "files": written,
-        "note": "Every stem starts with the first picture of the mezzanine and runs for as long as the picture does.",
-    }))
+    let Some((directory, layout)) = stems else {
+        return Ok((sound, Value::Null));
+    };
+    Ok((
+        sound,
+        json!({
+            "action": "split",
+            "input": input.display().to_string(),
+            "output_dir": directory.display().to_string(),
+            "layout": layout.key(),
+            "layout_label": layout.label(),
+            "frame_rate": rate.key(),
+            "duration_ms": plan.output_duration_ms,
+            "picture_start_ms": timing.start_delay_ms,
+            "tracks": timing.audio_tracks.len(),
+            "files": written,
+            "note": "Every stem starts with the first picture of the mezzanine and runs for as long as the picture does.",
+        }),
+    ))
 }
 
 /// The directory the stems are written to.
-fn output_directory(request: &IngestRequest, input: &Path) -> R<PathBuf> {
+pub(super) fn output_directory(request: &IngestRequest, input: &Path) -> R<PathBuf> {
     match request.output_dir.as_deref() {
         Some(raw) => {
             let path = PathBuf::from(raw);
@@ -450,7 +474,12 @@ fn output_directory(request: &IngestRequest, input: &Path) -> R<PathBuf> {
 fn write_wav(path: &Path, sample_rate: u32, channels: usize, samples: &[f32]) -> R<u64> {
     let channels = channels.max(1);
     let bytes_per_sample = 3usize;
-    let data_bytes = samples.len() * bytes_per_sample;
+    let data_bytes = samples
+        .len()
+        .checked_mul(bytes_per_sample)
+        .filter(|&n| n <= u32::MAX as usize - 37)
+        .ok_or("premiere_ingest: stem exceeds the RIFF size limit")?;
+    let pad = data_bytes % 2;
     let byte_rate = sample_rate.max(1) as usize * channels * bytes_per_sample;
     let block_align = channels * bytes_per_sample;
 
@@ -458,7 +487,7 @@ fn write_wav(path: &Path, sample_rate: u32, channels: usize, samples: &[f32]) ->
         .map_err(|e| format!("premiere_ingest: cannot write {}: {e}", path.display()))?;
     let mut header: Vec<u8> = Vec::with_capacity(44);
     header.extend_from_slice(b"RIFF");
-    header.extend_from_slice(&((36 + data_bytes) as u32).to_le_bytes());
+    header.extend_from_slice(&((36 + data_bytes + pad) as u32).to_le_bytes());
     header.extend_from_slice(b"WAVE");
     header.extend_from_slice(b"fmt ");
     header.extend_from_slice(&16u32.to_le_bytes());
@@ -475,11 +504,8 @@ fn write_wav(path: &Path, sample_rate: u32, channels: usize, samples: &[f32]) ->
 
     let mut payload: Vec<u8> = Vec::with_capacity(bytes_per_sample * 4096);
     for sample in samples {
-        let value = (sample.clamp(-1.0, 1.0) * 8_388_607.0) as i32;
-        let bytes = value.to_be_bytes();
-        payload.push(bytes[1]);
-        payload.push(bytes[2]);
-        payload.push(bytes[3]);
+        let value = PcmDepth::Bits24.quantize(*sample);
+        payload.extend_from_slice(&value.to_le_bytes()[..3]);
         if payload.len() >= bytes_per_sample * 4096 {
             file.write_all(&payload)
                 .map_err(|e| format!("premiere_ingest: cannot write {}: {e}", path.display()))?;
@@ -490,7 +516,11 @@ fn write_wav(path: &Path, sample_rate: u32, channels: usize, samples: &[f32]) ->
         file.write_all(&payload)
             .map_err(|e| format!("premiere_ingest: cannot write {}: {e}", path.display()))?;
     }
+    if pad != 0 {
+        file.write_all(&[0])
+            .map_err(|e| format!("Cannot pad WAV: {e}"))?;
+    }
     file.flush()
         .map_err(|e| format!("premiere_ingest: cannot write {}: {e}", path.display()))?;
-    Ok((44 + data_bytes) as u64)
+    Ok((44 + data_bytes + pad) as u64)
 }
