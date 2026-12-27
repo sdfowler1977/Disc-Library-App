@@ -403,7 +403,11 @@ pub fn apply_studio(
         let (value, origin) = registry.get_with_origin(key).map_err(|e| e.to_string())?;
         let always_sync = matches!(
             key,
-            "capture.region" | "capture.region_mode" | "capture.dpi_framing"
+            "capture.region"
+                | "capture.region_mode"
+                | "capture.dpi_framing"
+                | "capture.window_method"
+                | "capture.capture_cursor"
         );
         if !always_sync
             && !matches!(
@@ -437,6 +441,14 @@ pub fn apply_studio(
             }
             ("capture.dpi_framing", SettingValue::Bool(v)) => {
                 engine.basic.dpi_framing = v;
+            }
+            ("capture.window_method", SettingValue::Text(v)) => {
+                let parsed = disc_os_ffi::capture_devices::WindowCaptureMethod::parse(&v)
+                    .map_err(|e| format!("studio.json: {key}: {e}"))?;
+                engine.basic.window_method = parsed.as_str().to_owned();
+            }
+            ("capture.capture_cursor", SettingValue::Bool(v)) => {
+                engine.basic.capture_cursor = v;
             }
             ("cap.basic.fps", SettingValue::Int(v)) => engine.basic.fps = pixels_or_rate(key, v)?,
             ("cap.pro.fps", SettingValue::Int(v)) => studio.fps = pixels_or_rate(key, v)?,
@@ -558,6 +570,22 @@ pub fn apply_overrides(engine: &mut EngineSettings) {
         match v.trim().to_ascii_lowercase().as_str() {
             "true" | "on" | "yes" | "1" => b.dpi_framing = true,
             "false" | "off" | "no" | "0" => b.dpi_framing = false,
+            _ => {}
+        }
+    }
+    if let Some(v) = top_layer("capture_window_method", "DISC_CAPTURE_WINDOW_METHOD")
+        .or_else(|| top_layer("capture_window_method", "DISC_LIBRARY_CAPTURE_WINDOW_METHOD"))
+    {
+        if let Ok(parsed) = disc_os_ffi::capture_devices::WindowCaptureMethod::parse(&v) {
+            b.window_method = parsed.as_str().to_owned();
+        }
+    }
+    if let Some(v) = top_layer("capture_cursor", "DISC_CAPTURE_CURSOR")
+        .or_else(|| top_layer("capture_cursor", "DISC_LIBRARY_CAPTURE_CURSOR"))
+    {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "on" | "yes" | "1" => b.capture_cursor = true,
+            "false" | "off" | "no" | "0" => b.capture_cursor = false,
             _ => {}
         }
     }

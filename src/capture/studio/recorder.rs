@@ -416,9 +416,13 @@ type Clock = Arc<AtomicU64>;
 /// region, so the compositor works on the pixels the user sees.
 pub struct DisplaySource {
     rect: CaptureRect,
-    #[cfg(windows)]
-    window: Option<isize>,
+    options: devices::WindowCaptureOptions,
+    window: Option<u64>,
     pts_ms: Clock,
+    #[cfg(windows)]
+    wgc: Option<disc_os_ffi::capture_win::WgcSession>,
+    #[cfg(windows)]
+    wgc_primed: bool,
     #[cfg(target_os = "linux")]
     session: Option<devices::LinuxDisplaySession>,
 }
@@ -427,24 +431,33 @@ impl DisplaySource {
     pub fn new(rect: CaptureRect, pts_ms: Clock) -> Self {
         Self {
             rect,
+            options: devices::WindowCaptureOptions::default(),
+            window: None,
             pts_ms,
             #[cfg(windows)]
-            window: None,
+            wgc: None,
+            #[cfg(windows)]
+            wgc_primed: false,
             #[cfg(target_os = "linux")]
             session: None,
         }
     }
 
     fn for_session(rect: CaptureRect, clock: Clock, settings: &EngineSettings) -> Self {
-        let source = Self::new(rect, clock);
-        #[cfg(windows)]
-        if settings.automation.grab || matches!(settings.guided, Some(GuidedInput::Tape)) {
-            if let super::super::config::MonitorFocus::Window(id) = settings.basic.focus {
-                return Self { window: Some(id as isize), ..source };
+        let mut source = Self::new(rect, clock);
+        source.options = devices::WindowCaptureOptions {
+            method: devices::WindowCaptureMethod::parse(&settings.basic.window_method)
+                .unwrap_or_default(),
+            capture_cursor: settings.basic.capture_cursor,
+        };
+        if let super::super::config::MonitorFocus::Window(id) = settings.basic.focus {
+            if settings.basic.capture_region.is_none()
+                || settings.automation.grab
+                || matches!(settings.guided, Some(GuidedInput::Tape))
+            {
+                source.window = Some(id);
             }
         }
-        #[cfg(not(windows))]
-        let _ = settings;
         source
     }
 
@@ -543,28 +556,80 @@ impl FrameSource for DisplaySource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
         #[cfg(target_os = "linux")]
         let (w, h, mut bgra) = {
-            if self.session.is_none() {
-                self.session = devices::LinuxDisplaySession::open().ok();
-            }
-            if let Some(ref mut sess) = self.session {
-                sess.capture_region_bgra(self.rect)?
+            if let Some(win_id) = self.window {
+                match devices::capture_window_bgra_with_options(win_id, Some(self.rect), self.options) {
+                    Ok(frame) => (frame.width, frame.height, frame.bgra),
+                    Err(_) => {
+                        if self.session.is_none() {
+                            self.session = devices::LinuxDisplaySession::open_with_options(self.options).ok();
+                        }
+                        if let Some(ref mut sess) = self.session {
+                            sess.capture_region_bgra(self.rect)?
+                        } else {
+                            devices::capture_region_bgra(self.rect)?
+                        }
+                    }
+                }
             } else {
-                devices::capture_region_bgra(self.rect)?
+                if self.session.is_none() {
+                    self.session = devices::LinuxDisplaySession::open_with_options(self.options).ok();
+                }
+                if let Some(ref mut sess) = self.session {
+                    sess.capture_region_bgra(self.rect)?
+                } else {
+                    devices::capture_region_bgra(self.rect)?
+                }
             }
         };
         #[cfg(windows)]
-        let (w, h, mut bgra) = if let Some(hwnd) = self.window {
-            // Bind the selected app instead of capturing whatever happens
-            // to cover its original desktop rectangle.
+        let (w, h, mut bgra) = if let Some(win_id) = self.window {
+            // Bind the selected app using the configured capture method & cursor setting.
+            let hwnd = win_id as isize;
             let (w, h) = (self.rect.width as i32, self.rect.height as i32);
             if hwnd <= 0 || w <= 0 || h <= 0 {
                 return Err("The selected window is unavailable.".into());
             }
             let mut pixels = vec![0; w as usize * h as usize * 4];
-            disc_os_ffi::capture_win::capture_window_bgra(hwnd, w, h, &mut pixels)?;
+            let allow_wgc = matches!(
+                self.options.method,
+                devices::WindowCaptureMethod::Auto | devices::WindowCaptureMethod::Wgc
+            );
+            let mut got_wgc = false;
+            if allow_wgc {
+                if self.wgc.is_none() {
+                    self.wgc = disc_os_ffi::capture_win::WgcSession::open_with_cursor(
+                        hwnd,
+                        self.options.capture_cursor,
+                    )
+                    .ok();
+                }
+                if let Some(ref mut wgc) = self.wgc {
+                    let wait_ms = if self.wgc_primed { 16 } else { 400 };
+                    match wgc.next_bgra_wait(wait_ms, w as usize, h as usize, &mut pixels) {
+                        Ok(true) => {
+                            self.wgc_primed = true;
+                            got_wgc = true;
+                        }
+                        Ok(false) => {}
+                        Err(_) => {
+                            self.wgc = None;
+                        }
+                    }
+                }
+            }
+            if !got_wgc {
+                disc_os_ffi::capture_win::capture_window_bgra_with_options(
+                    hwnd,
+                    w,
+                    h,
+                    &mut pixels,
+                    self.options,
+                )?;
+            }
             (w as usize, h as usize, pixels)
         } else {
-            devices::capture_region_bgra(self.rect)?
+            let frame = devices::capture_region_bgra_with_options(self.rect, self.options)?;
+            (frame.width, frame.height, frame.bgra)
         };
         #[cfg(not(any(windows, target_os = "linux")))]
         let (w, h, mut bgra) = devices::capture_region_bgra(self.rect)?;

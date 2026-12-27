@@ -116,6 +116,10 @@ struct App {
     cap_dpi_framing: bool,
     /// Capture region mode (`Manual` or `Ai`) in the Capture tab.
     cap_region_mode: crate::capture_select::RegionMode,
+    /// Selected window/display capture method in the Capture tab.
+    cap_window_method: disc_os_ffi::capture_devices::WindowCaptureMethod,
+    /// Whether mouse cursor capture is enabled in the Capture tab.
+    cap_capture_cursor: bool,
     /// Current display list page index so >= 6 displays paginate cleanly without overlap.
     cap_display_page: usize,
     /// Current capture source list page index for `cap_src:i` pagination.
@@ -361,6 +365,8 @@ impl App {
             cap_picker: crate::monitor_picker::PickerState::default(),
             cap_dpi_framing: true,
             cap_region_mode: crate::capture_select::RegionMode::Manual,
+            cap_window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
+            cap_capture_cursor: true,
             cap_display_page: 0,
             cap_src_page: 0,
             accelerator_editing: None,
@@ -3615,6 +3621,8 @@ mod ui_tests {
                     "cap_dpi_framing",
                     "cap_region_mode:manual",
                     "cap_region_mode:ai",
+                    "cap_window_method:auto",
+                    "cap_capture_cursor",
                     "cap_assist_toggle",
                     "cap_assist_share_dec",
                     "cap_assist_share_inc",
@@ -3655,6 +3663,35 @@ mod ui_tests {
         assert!(a.cap_crop_line().contains("1280x720"), "{}", a.cap_crop_line());
         a.action("cap_dpi_framing").unwrap();
         assert!(a.cap_dpi_framing);
+
+        // Window capture method segmented buttons and cursor capture switch persist to studio.json.
+        assert_eq!(
+            a.cap_window_method,
+            disc_os_ffi::capture_devices::WindowCaptureMethod::Auto
+        );
+        assert!(a.cap_capture_cursor);
+        let chosen_method = disc_os_ffi::capture_devices::WindowCaptureMethod::available_for_platform()
+            .iter()
+            .copied()
+            .find(|&m| m != disc_os_ffi::capture_devices::WindowCaptureMethod::Auto)
+            .unwrap_or(disc_os_ffi::capture_devices::WindowCaptureMethod::Auto);
+        a.action(&format!("cap_window_method:{}", chosen_method.as_str())).unwrap();
+        assert_eq!(a.cap_window_method, chosen_method);
+        a.action("cap_capture_cursor").unwrap();
+        assert!(!a.cap_capture_cursor);
+        {
+            let reg = crate::capture_select::load_registry().unwrap();
+            let saved = crate::capture_select::load_capture_settings(&reg).unwrap();
+            assert_eq!(saved.window_method, chosen_method);
+            assert!(!saved.capture_cursor);
+        }
+        a.action("cap_window_method:auto").unwrap();
+        a.action("cap_capture_cursor").unwrap();
+        assert_eq!(
+            a.cap_window_method,
+            disc_os_ffi::capture_devices::WindowCaptureMethod::Auto
+        );
+        assert!(a.cap_capture_cursor);
 
         // Live region mode switch and declared assist-toggle / assist-share controls
         // drive PickerState::{assist, max_shrink_percent} via monitor_picker::set_assist

@@ -10,6 +10,194 @@ use std::path::Path;
 
 pub type R<T> = Result<T, String>;
 
+/// Runtime-selectable window and display capture backend.
+///
+/// `Auto` selects the best native method for the active operating system and
+/// falls back automatically if unavailable. Explicit choices run the requested
+/// backend first and report truthfully if a fallback was required.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowCaptureMethod {
+    #[default]
+    Auto,
+    /// Windows Graphics Capture (`Windows.Graphics.Capture`).
+    Wgc,
+    /// Windows DXGI Desktop Duplication / DWM composited surface.
+    DxgiDwm,
+    /// Windows GDI `BitBlt` (with `CAPTUREBLT` + cursor overlay when enabled).
+    BitBlt,
+    /// Windows GDI `PrintWindow` (`PW_RENDERFULLCONTENT` + cursor overlay when enabled).
+    PrintWindow,
+    /// Linux X11 root `XGetImage` (with XFixes cursor overlay when enabled).
+    X11XImage,
+    /// Linux X11 window/composite drawable capture (with XFixes cursor overlay when enabled).
+    X11Composite,
+    /// Linux Wayland `xdg-desktop-portal` ScreenCast + PipeWire (`cursor_mode` Embedded/Hidden).
+    WaylandPipeWire,
+}
+
+impl WindowCaptureMethod {
+    pub const ALL: [WindowCaptureMethod; 8] = [
+        WindowCaptureMethod::Auto,
+        WindowCaptureMethod::Wgc,
+        WindowCaptureMethod::DxgiDwm,
+        WindowCaptureMethod::BitBlt,
+        WindowCaptureMethod::PrintWindow,
+        WindowCaptureMethod::X11XImage,
+        WindowCaptureMethod::X11Composite,
+        WindowCaptureMethod::WaylandPipeWire,
+    ];
+
+    pub const ALL_NAMES: &'static [&'static str] = &[
+        "auto",
+        "wgc",
+        "dxgi_dwm",
+        "bitblt",
+        "print_window",
+        "x11_ximage",
+        "x11_composite",
+        "wayland_pipewire",
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Wgc => "wgc",
+            Self::DxgiDwm => "dxgi_dwm",
+            Self::BitBlt => "bitblt",
+            Self::PrintWindow => "print_window",
+            Self::X11XImage => "x11_ximage",
+            Self::X11Composite => "x11_composite",
+            Self::WaylandPipeWire => "wayland_pipewire",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Wgc => "WGC",
+            Self::DxgiDwm => "DXGI",
+            Self::BitBlt => "BitBlt",
+            Self::PrintWindow => "PrintWin",
+            Self::X11XImage => "X11",
+            Self::X11Composite => "X11 Comp",
+            Self::WaylandPipeWire => "PipeWire",
+        }
+    }
+
+    pub fn parse(text: &str) -> R<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "automatic" => Ok(Self::Auto),
+            "wgc" | "windows_graphics_capture" => Ok(Self::Wgc),
+            "dxgi_dwm" | "dxgi" | "dwm" | "dwm_thumbnail" => Ok(Self::DxgiDwm),
+            "bitblt" | "gdi" | "gdi_bitblt" => Ok(Self::BitBlt),
+            "print_window" | "printwindow" | "gdi_print_window" => Ok(Self::PrintWindow),
+            "x11_ximage" | "x11" | "ximage" | "xgetimage" => Ok(Self::X11XImage),
+            "x11_composite" | "xcomposite" | "composite" => Ok(Self::X11Composite),
+            "wayland_pipewire" | "wayland" | "pipewire" => Ok(Self::WaylandPipeWire),
+            other => Err(format!(
+                "'{other}' is not a capture method; expected one of {}",
+                Self::ALL_NAMES.join(", ")
+            )),
+        }
+    }
+
+    /// Native methods selectable on the active OS (always beginning with `Auto`).
+    pub fn available_for_platform() -> &'static [Self] {
+        #[cfg(windows)]
+        {
+            &[Self::Auto, Self::Wgc, Self::DxgiDwm, Self::BitBlt, Self::PrintWindow]
+        }
+        #[cfg(target_os = "linux")]
+        {
+            &[Self::Auto, Self::WaylandPipeWire, Self::X11Composite, Self::X11XImage]
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            &[Self::Auto]
+        }
+    }
+
+    pub fn is_supported_on_platform(self) -> bool {
+        Self::available_for_platform().contains(&self)
+    }
+}
+
+/// Runtime options governing window/display capture method and cursor inclusion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowCaptureOptions {
+    pub method: WindowCaptureMethod,
+    pub capture_cursor: bool,
+}
+
+impl Default for WindowCaptureOptions {
+    fn default() -> Self {
+        Self {
+            method: WindowCaptureMethod::Auto,
+            capture_cursor: true,
+        }
+    }
+}
+
+/// One captured BGRA frame together with the actual method that produced it.
+#[derive(Clone, Debug)]
+pub struct WindowCaptureFrame {
+    pub width: usize,
+    pub height: usize,
+    pub bgra: Vec<u8>,
+    pub method_used: WindowCaptureMethod,
+    pub fallback_reason: Option<String>,
+}
+
+/// Alpha-blend a premultiplied ARGB cursor image (such as Linux `XFixesCursorImage`)
+/// onto a top-down opaque BGRA frame at `(dst_x, dst_y)` relative to the frame origin.
+/// Returns `true` if at least one non-transparent cursor pixel modified the frame.
+pub fn alpha_blend_argb_cursor_onto_bgra(
+    bgra: &mut [u8],
+    frame_w: usize,
+    frame_h: usize,
+    cursor_argb: &[u32],
+    cursor_w: usize,
+    cursor_h: usize,
+    dst_x: i32,
+    dst_y: i32,
+) -> bool {
+    if frame_w == 0 || frame_h == 0 || cursor_w == 0 || cursor_h == 0 {
+        return false;
+    }
+    if bgra.len() < frame_w * frame_h * 4 || cursor_argb.len() < cursor_w * cursor_h {
+        return false;
+    }
+    let mut modified = false;
+    for cy in 0..cursor_h {
+        let fy = dst_y + cy as i32;
+        if fy < 0 || fy >= frame_h as i32 {
+            continue;
+        }
+        for cx in 0..cursor_w {
+            let fx = dst_x + cx as i32;
+            if fx < 0 || fx >= frame_w as i32 {
+                continue;
+            }
+            let px = cursor_argb[cy * cursor_w + cx];
+            let a = (px >> 24) & 0xFF;
+            if a == 0 {
+                continue;
+            }
+            let r = (px >> 16) & 0xFF;
+            let g = (px >> 8) & 0xFF;
+            let b = px & 0xFF;
+            let off = (fy as usize * frame_w + fx as usize) * 4;
+            let inv = 255 - a;
+            bgra[off] = (b + ((u32::from(bgra[off]) * inv) / 255)).min(255) as u8;
+            bgra[off + 1] = (g + ((u32::from(bgra[off + 1]) * inv) / 255)).min(255) as u8;
+            bgra[off + 2] = (r + ((u32::from(bgra[off + 2]) * inv) / 255)).min(255) as u8;
+            bgra[off + 3] = 0xFF;
+            modified = true;
+        }
+    }
+    modified
+}
+
 /// A rectangle in virtual-screen coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CaptureRect {
@@ -1558,6 +1746,87 @@ mod platform {
         display: P,
         root: usize,
         bounds: CaptureRect,
+        options: super::WindowCaptureOptions,
+    }
+
+    #[repr(C)]
+    struct XFixesCursorImage {
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+        xhot: u16,
+        yhot: u16,
+        cursor_serial: std::os::raw::c_ulong,
+        pixels: *mut std::os::raw::c_ulong,
+    }
+
+    struct XFixesLib {
+        get_cursor_image: unsafe extern "C" fn(P) -> *mut XFixesCursorImage,
+    }
+
+    struct XCompositeLib {
+        redirect_window: unsafe extern "C" fn(P, u64, i32),
+        name_window_pixmap: unsafe extern "C" fn(P, u64) -> u64,
+    }
+
+    fn xfixes() -> Option<&'static XFixesLib> {
+        static LIB: OnceLock<Option<XFixesLib>> = OnceLock::new();
+        LIB.get_or_init(|| {
+            let handle = unsafe { crate::platform_linux::library("libXfixes.so.3") };
+            if handle.is_null() {
+                return None;
+            }
+            Some(XFixesLib {
+                get_cursor_image: symbol(handle, "XFixesGetCursorImage")?,
+            })
+        })
+        .as_ref()
+    }
+
+    fn xcomposite() -> Option<&'static XCompositeLib> {
+        static LIB: OnceLock<Option<XCompositeLib>> = OnceLock::new();
+        LIB.get_or_init(|| {
+            let handle = unsafe { crate::platform_linux::library("libXcomposite.so.1") };
+            if handle.is_null() {
+                return None;
+            }
+            Some(XCompositeLib {
+                redirect_window: symbol(handle, "XCompositeRedirectWindow")?,
+                name_window_pixmap: symbol(handle, "XCompositeNameWindowPixmap")?,
+            })
+        })
+        .as_ref()
+    }
+
+    unsafe fn composite_xfixes_cursor_onto_bgra(
+        x: &XLib,
+        display: P,
+        bgra: &mut [u8],
+        w: usize,
+        h: usize,
+        origin_x: i32,
+        origin_y: i32,
+    ) {
+        let Some(xf) = xfixes() else {
+            return;
+        };
+        let img = (xf.get_cursor_image)(display);
+        if img.is_null() {
+            return;
+        }
+        let cw = (*img).width as usize;
+        let ch = (*img).height as usize;
+        if cw > 0 && ch > 0 && !(*img).pixels.is_null() {
+            let raw = std::slice::from_raw_parts((*img).pixels, cw * ch);
+            let argb: Vec<u32> = raw.iter().map(|&p| (p & 0xFFFF_FFFF) as u32).collect();
+            let dst_x = i32::from((*img).x) - i32::from((*img).xhot) - origin_x;
+            let dst_y = i32::from((*img).y) - i32::from((*img).yhot) - origin_y;
+            let _ = super::alpha_blend_argb_cursor_onto_bgra(
+                bgra, w, h, &argb, cw, ch, dst_x, dst_y,
+            );
+        }
+        (x.free)(img as *mut c_void);
     }
 
     // SAFETY: Each `X11CaptureSession` exclusively owns its `Display*` and is
@@ -1566,6 +1835,10 @@ mod platform {
 
     impl X11CaptureSession {
         pub fn open() -> super::R<Self> {
+            Self::open_with_options(super::WindowCaptureOptions::default())
+        }
+
+        pub fn open_with_options(options: super::WindowCaptureOptions) -> super::R<Self> {
             let x = xlib().ok_or_else(|| "X11 library not available".to_string())?;
             // SAFETY: open_display_resilient connects to $DISPLAY and null-checks the handle.
             unsafe {
@@ -1585,6 +1858,7 @@ mod platform {
                     display,
                     root,
                     bounds,
+                    options,
                 })
             }
         }
@@ -1595,7 +1869,147 @@ mod platform {
 
         pub fn capture_region_bgra(&mut self, rect: CaptureRect) -> super::R<(usize, usize, Vec<u8>)> {
             // SAFETY: self.display and self.root are live and exclusively owned by `&mut self`.
-            unsafe { capture_region_on_display(self.x, self.display, self.root, rect) }
+            let (w, h, mut bgra) = unsafe { capture_region_on_display(self.x, self.display, self.root, rect)? };
+            if self.options.capture_cursor {
+                unsafe {
+                    composite_xfixes_cursor_onto_bgra(
+                        self.x,
+                        self.display,
+                        &mut bgra,
+                        w,
+                        h,
+                        rect.x,
+                        rect.y,
+                    );
+                }
+            }
+            Ok((w, h, bgra))
+        }
+
+        pub fn capture_window_bgra(
+            &mut self,
+            window_id: u64,
+            rect_override: Option<CaptureRect>,
+        ) -> super::R<super::WindowCaptureFrame> {
+            use super::{WindowCaptureFrame, WindowCaptureMethod as M};
+            // SAFETY: self.display and self.root are live and exclusively owned by `&mut self`.
+            unsafe {
+                let mut attr = XWindowAttributes::default();
+                if (self.x.get_window_attributes)(self.display, window_id, &mut attr) == 0
+                    || attr.width < 2
+                    || attr.height < 2
+                {
+                    return Err(format!("X11 window {window_id} is unavailable"));
+                }
+                let mut wx = 0i32;
+                let mut wy = 0i32;
+                let mut child = 0u64;
+                let _ = (self.x.translate_coordinates)(
+                    self.display,
+                    window_id,
+                    self.root as u64,
+                    0,
+                    0,
+                    &mut wx,
+                    &mut wy,
+                    &mut child,
+                );
+                let win_rect = rect_override.unwrap_or_else(|| {
+                    CaptureRect::new(wx, wy, attr.width as u32, attr.height as u32).even()
+                });
+                let try_composite = || -> super::R<(usize, usize, Vec<u8>)> {
+                    let drawable = if let Some(xc) = xcomposite() {
+                        (xc.redirect_window)(self.display, window_id, 0);
+                        let pix = (xc.name_window_pixmap)(self.display, window_id);
+                        if pix != 0 { pix as usize } else { window_id as usize }
+                    } else {
+                        window_id as usize
+                    };
+                    let sub_x = (win_rect.x - wx).max(0);
+                    let sub_y = (win_rect.y - wy).max(0);
+                    let max_w = (attr.width - sub_x).max(0) as u32;
+                    let max_h = (attr.height - sub_y).max(0) as u32;
+                    let w = win_rect.width.min(max_w) & !1;
+                    let h = win_rect.height.min(max_h) & !1;
+                    if w < 2 || h < 2 {
+                        return Err("X11 window capture rectangle collapsed below 2x2".into());
+                    }
+                    let img = (self.x.get_image)(
+                        self.display,
+                        drawable,
+                        sub_x,
+                        sub_y,
+                        w,
+                        h,
+                        !0u64,
+                        2,
+                    );
+                    if img.is_null() {
+                        return Err("XGetImage on window drawable returned null".into());
+                    }
+                    let mut bgra = vec![0u8; w as usize * h as usize * 4];
+                    let ok = copy_ximage_into(img, w as usize, h as usize, 0, 0, w as usize, &mut bgra);
+                    (self.x.destroy_image)(img);
+                    if !ok {
+                        return Err("Unsupported X11 window pixel layout".into());
+                    }
+                    Ok((w as usize, h as usize, bgra))
+                };
+
+                let prefer_composite = matches!(self.options.method, M::Auto | M::X11Composite);
+                let (w, h, mut bgra, method_used, fallback_reason) = if prefer_composite {
+                    match try_composite() {
+                        Ok((w, h, bgra)) => (w, h, bgra, M::X11Composite, None),
+                        Err(err) => {
+                            let (w, h, bgra) = capture_region_on_display(
+                                self.x,
+                                self.display,
+                                self.root,
+                                win_rect,
+                            )?;
+                            let reason = if self.options.method == M::X11Composite {
+                                Some(format!(
+                                    "requested 'x11_composite' unavailable ({err}); fell back to 'x11_ximage'"
+                                ))
+                            } else {
+                                None
+                            };
+                            (w, h, bgra, M::X11XImage, reason)
+                        }
+                    }
+                } else {
+                    let (w, h, bgra) =
+                        capture_region_on_display(self.x, self.display, self.root, win_rect)?;
+                    let reason = if self.options.method != M::X11XImage {
+                        Some(format!(
+                            "requested '{}' unavailable on X11; fell back to 'x11_ximage'",
+                            self.options.method.as_str()
+                        ))
+                    } else {
+                        None
+                    };
+                    (w, h, bgra, M::X11XImage, reason)
+                };
+
+                if self.options.capture_cursor {
+                    composite_xfixes_cursor_onto_bgra(
+                        self.x,
+                        self.display,
+                        &mut bgra,
+                        w,
+                        h,
+                        win_rect.x,
+                        win_rect.y,
+                    );
+                }
+                Ok(WindowCaptureFrame {
+                    width: w,
+                    height: h,
+                    bgra,
+                    method_used,
+                    fallback_reason,
+                })
+            }
         }
     }
 
@@ -2471,6 +2885,112 @@ pub fn capture_region_bgra(rect: CaptureRect) -> R<(usize, usize, Vec<u8>)> {
     }
 }
 
+/// Grab one virtual-screen region using the chosen `WindowCaptureMethod` and
+/// `capture_cursor` option, returning the captured BGRA frame and actual method used.
+pub fn capture_region_bgra_with_options(
+    rect: CaptureRect,
+    options: WindowCaptureOptions,
+) -> R<WindowCaptureFrame> {
+    #[cfg(windows)]
+    {
+        crate::capture_win::capture_region_bgra_with_options(rect, options)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut session = LinuxDisplaySession::open_with_options(options)?;
+        let (width, height, bgra) = session.capture_region_bgra(rect)?;
+        let method_used = session.method_used();
+        let fallback_reason = session.fallback_reason().map(str::to_owned);
+        Ok(WindowCaptureFrame {
+            width,
+            height,
+            bgra,
+            method_used,
+            fallback_reason,
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (rect, options);
+        Err("no screen capture path on this platform".to_string())
+    }
+}
+
+/// Grab one top-level window (by OS window identifier / HWND) using the chosen
+/// `WindowCaptureMethod` and `capture_cursor` option, returning the captured BGRA
+/// frame and actual method used.
+pub fn capture_window_bgra_with_options(
+    window_id: u64,
+    rect_override: Option<CaptureRect>,
+    options: WindowCaptureOptions,
+) -> R<WindowCaptureFrame> {
+    #[cfg(windows)]
+    {
+        let hwnd = window_id as crate::capture_win::H;
+        if hwnd <= 0 {
+            return Err("Window capture requires a positive HWND".into());
+        }
+        let target = rect_override
+            .or_else(|| crate::capture_win::window_bounds(hwnd))
+            .ok_or_else(|| format!("Window {window_id} has no readable bounds"))?
+            .even();
+        if target.width < 2 || target.height < 2 {
+            return Err(format!(
+                "Window {window_id} bounds {}x{} are too small to capture",
+                target.width, target.height
+            ));
+        }
+        let w = target.width as usize;
+        let h = target.height as usize;
+        let mut bgra = vec![0u8; w * h * 4];
+        let (method_used, fallback_reason) = crate::capture_win::capture_window_bgra_with_options(
+            hwnd,
+            w as i32,
+            h as i32,
+            &mut bgra,
+            options,
+        )?;
+        Ok(WindowCaptureFrame {
+            width: w,
+            height: h,
+            bgra,
+            method_used,
+            fallback_reason,
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if matches!(
+            options.method,
+            WindowCaptureMethod::WaylandPipeWire | WindowCaptureMethod::Auto
+        ) && crate::wayland_pipewire::is_wayland_session()
+        {
+            if let Ok(mut pw) =
+                crate::wayland_pipewire::WaylandPipeWireSession::open_with_cursor(
+                    options.capture_cursor,
+                )
+            {
+                let rect = rect_override.unwrap_or_else(|| pw.bounds()).even();
+                let (width, height, bgra) = pw.capture_region_bgra(rect)?;
+                return Ok(WindowCaptureFrame {
+                    width,
+                    height,
+                    bgra,
+                    method_used: WindowCaptureMethod::WaylandPipeWire,
+                    fallback_reason: None,
+                });
+            }
+        }
+        let mut session = platform::X11CaptureSession::open_with_options(options)?;
+        session.capture_window_bgra(window_id, rect_override)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (window_id, rect_override, options);
+        Err("no window capture path on this platform".to_string())
+    }
+}
+
 #[cfg(windows)]
 pub use platform::open_capture_device;
 
@@ -2480,42 +3000,111 @@ pub use platform::X11CaptureSession;
 
 /// Unified Linux persistent display capture session: prefers native Wayland
 /// PipeWire ScreenCast (`xdg-desktop-portal` + `libpipewire-0.3.so.0`) when
-/// running under Wayland, and falls back seamlessly to `X11CaptureSession`.
+/// running under Wayland, and falls back seamlessly to `X11CaptureSession`,
+/// honoring `WindowCaptureMethod` and `capture_cursor`.
 #[cfg(target_os = "linux")]
 pub enum LinuxDisplaySession {
-    WaylandPipeWire(crate::wayland_pipewire::WaylandPipeWireSession),
-    X11(platform::X11CaptureSession),
+    WaylandPipeWire {
+        session: crate::wayland_pipewire::WaylandPipeWireSession,
+        fallback_reason: Option<String>,
+    },
+    X11 {
+        session: platform::X11CaptureSession,
+        method_used: WindowCaptureMethod,
+        fallback_reason: Option<String>,
+    },
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxDisplaySession {
     pub fn open() -> R<Self> {
-        if crate::wayland_pipewire::is_wayland_session() {
-            if let Ok(pw) = crate::wayland_pipewire::WaylandPipeWireSession::open() {
-                return Ok(Self::WaylandPipeWire(pw));
+        Self::open_with_options(WindowCaptureOptions::default())
+    }
+
+    pub fn open_with_options(options: WindowCaptureOptions) -> R<Self> {
+        let want_wayland = match options.method {
+            WindowCaptureMethod::WaylandPipeWire => true,
+            WindowCaptureMethod::Auto => crate::wayland_pipewire::is_wayland_session(),
+            _ => false,
+        };
+        let mut fallback_reason = None;
+        if want_wayland {
+            match crate::wayland_pipewire::WaylandPipeWireSession::open_with_cursor(
+                options.capture_cursor,
+            ) {
+                Ok(session) => {
+                    return Ok(Self::WaylandPipeWire {
+                        session,
+                        fallback_reason: None,
+                    });
+                }
+                Err(err) => {
+                    if options.method == WindowCaptureMethod::WaylandPipeWire {
+                        fallback_reason = Some(format!(
+                            "requested 'wayland_pipewire' unavailable ({err}); fell back to 'x11_ximage'"
+                        ));
+                    }
+                }
             }
+        } else if !matches!(
+            options.method,
+            WindowCaptureMethod::Auto
+                | WindowCaptureMethod::X11XImage
+                | WindowCaptureMethod::X11Composite
+        ) {
+            fallback_reason = Some(format!(
+                "requested '{}' is not native on Linux; fell back to 'x11_ximage'",
+                options.method.as_str()
+            ));
         }
-        Ok(Self::X11(platform::X11CaptureSession::open()?))
+        let session = platform::X11CaptureSession::open_with_options(options)?;
+        let method_used = if options.method == WindowCaptureMethod::X11Composite {
+            WindowCaptureMethod::X11Composite
+        } else {
+            WindowCaptureMethod::X11XImage
+        };
+        Ok(Self::X11 {
+            session,
+            method_used,
+            fallback_reason,
+        })
+    }
+
+    pub fn method_used(&self) -> WindowCaptureMethod {
+        match self {
+            Self::WaylandPipeWire { .. } => WindowCaptureMethod::WaylandPipeWire,
+            Self::X11 { method_used, .. } => *method_used,
+        }
+    }
+
+    pub fn fallback_reason(&self) -> Option<&str> {
+        match self {
+            Self::WaylandPipeWire { fallback_reason, .. } => fallback_reason.as_deref(),
+            Self::X11 { fallback_reason, .. } => fallback_reason.as_deref(),
+        }
     }
 
     pub fn backend_label(&self) -> &'static str {
         match self {
-            Self::WaylandPipeWire(_) => "Wayland PipeWire ScreenCast",
-            Self::X11(_) => "X11",
+            Self::WaylandPipeWire { .. } => "Wayland PipeWire ScreenCast",
+            Self::X11 { method_used, .. } => match method_used {
+                WindowCaptureMethod::X11Composite => "X11 Composite",
+                _ => "X11",
+            },
         }
     }
 
     pub fn capture_region_bgra(&mut self, rect: CaptureRect) -> R<(usize, usize, Vec<u8>)> {
         match self {
-            Self::WaylandPipeWire(pw) => pw.capture_region_bgra(rect),
-            Self::X11(x11) => x11.capture_region_bgra(rect),
+            Self::WaylandPipeWire { session, .. } => session.capture_region_bgra(rect),
+            Self::X11 { session, .. } => session.capture_region_bgra(rect),
         }
     }
 
     pub fn bounds(&self) -> CaptureRect {
         match self {
-            Self::WaylandPipeWire(pw) => pw.bounds(),
-            Self::X11(x11) => x11.bounds(),
+            Self::WaylandPipeWire { session, .. } => session.bounds(),
+            Self::X11 { session, .. } => session.bounds(),
         }
     }
 }

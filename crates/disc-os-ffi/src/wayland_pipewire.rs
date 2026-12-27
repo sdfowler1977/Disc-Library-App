@@ -35,6 +35,20 @@ pub fn file_uri_from_path(path: &std::path::Path) -> String {
     out
 }
 
+/// `org.freedesktop.portal.ScreenCast` `cursor_mode` bitflag:
+/// `1` = Hidden (cursor omitted), `2` = Embedded (cursor composited in video).
+pub const PORTAL_CURSOR_MODE_HIDDEN: u32 = 1;
+pub const PORTAL_CURSOR_MODE_EMBEDDED: u32 = 2;
+
+/// Map runtime cursor capture boolean to the portal `cursor_mode` u32 value.
+pub fn portal_cursor_mode(capture_cursor: bool) -> u32 {
+    if capture_cursor {
+        PORTAL_CURSOR_MODE_EMBEDDED
+    } else {
+        PORTAL_CURSOR_MODE_HIDDEN
+    }
+}
+
 /// Returns `true` when the active desktop environment advertises Wayland.
 pub fn is_wayland_session() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
@@ -1405,7 +1419,7 @@ mod linux_impl {
         }
     }
 
-    fn request_portal_screencast() -> R<PortalGrant> {
+    fn request_portal_screencast(capture_cursor: bool) -> R<PortalGrant> {
         let mut dbus = DbusClient::connect_session()?;
         let pid = std::process::id();
         // Subscribe to org.freedesktop.portal.Request.Response signals.
@@ -1441,7 +1455,7 @@ mod linux_impl {
             .session_handle
             .ok_or("ScreenCast CreateSession returned no session_handle")?;
 
-        // 2. SelectSources (MONITOR | WINDOW = 3, cursor EMBEDDED = 2)
+        // 2. SelectSources (MONITOR | WINDOW = 3, cursor_mode = Embedded(2) or Hidden(1))
         let ss_tok = format!("disc_ss_{pid}");
         let ss_req_path = dbus::portal_request_path(&dbus.unique_name, &ss_tok);
         let mut ss_body = Writer::new();
@@ -1450,7 +1464,7 @@ mod linux_impl {
             ("handle_token", VarVal::Str(&ss_tok)),
             ("types", VarVal::U32(3)),
             ("multiple", VarVal::Bool(false)),
-            ("cursor_mode", VarVal::U32(2)),
+            ("cursor_mode", VarVal::U32(super::portal_cursor_mode(capture_cursor))),
         ]);
         let _ = dbus.call(PORTAL_DEST, PORTAL_PATH, SC_IFACE, "SelectSources", "oa{sv}", &ss_body.buf)?;
         let _ = dbus.wait_portal_response(&ss_req_path)?;
@@ -1822,13 +1836,20 @@ mod linux_impl {
     unsafe impl Send for WaylandPipeWireSession {}
 
     impl WaylandPipeWireSession {
-        /// Open a Wayland ScreenCast session via `xdg-desktop-portal` + PipeWire.
+        /// Open a Wayland ScreenCast session via `xdg-desktop-portal` + PipeWire
+        /// with cursor embedded by default.
         pub fn open() -> R<Self> {
+            Self::open_with_cursor(true)
+        }
+
+        /// Open a Wayland ScreenCast session via `xdg-desktop-portal` + PipeWire
+        /// honoring runtime cursor capture (`cursor_mode = Embedded` vs `Hidden`).
+        pub fn open_with_cursor(capture_cursor: bool) -> R<Self> {
             if !super::is_wayland_session() {
                 return Err("Not running inside a Wayland session".into());
             }
             let api = load_pipewire()?;
-            let grant = request_portal_screencast()?;
+            let grant = request_portal_screencast(capture_cursor)?;
 
             // SAFETY: initialize PipeWire library once (idempotent in libpipewire).
             unsafe { (api.init)(null_mut(), null_mut()) };

@@ -716,11 +716,24 @@ impl App {
             &registry,
             crate::capture_select::DPI_FRAMING_KEY,
         );
+        let (window_method, _) = crate::capture_select::capture_setting(
+            &registry,
+            crate::capture_select::WINDOW_METHOD_KEY,
+        );
+        let (capture_cursor, _) = crate::capture_select::capture_setting(
+            &registry,
+            crate::capture_select::CAPTURE_CURSOR_KEY,
+        );
         self.cap_dpi_framing = framing.as_bool().unwrap_or(true);
         self.cap_region_mode = crate::capture_select::RegionMode::parse(
             mode.as_text().unwrap_or("manual"),
         )
         .unwrap_or(crate::capture_select::RegionMode::Manual);
+        self.cap_window_method = disc_os_ffi::capture_devices::WindowCaptureMethod::parse(
+            window_method.as_text().unwrap_or("auto"),
+        )
+        .unwrap_or_default();
+        self.cap_capture_cursor = capture_cursor.as_bool().unwrap_or(true);
         self.cap_picks = vec![false; self.cap_displays.len()];
         self.cap_win_idx = None;
         if let Ok(selection) =
@@ -821,11 +834,15 @@ impl App {
         let source_serialized = stable_selection.serialize();
         let mode_str = self.cap_region_mode.as_str().to_owned();
         let dpi_str = if self.cap_dpi_framing { "true" } else { "false" };
-        let updates: [(&str, &str); 4] = [
+        let method_str = self.cap_window_method.as_str();
+        let cursor_str = if self.cap_capture_cursor { "true" } else { "false" };
+        let updates: [(&str, &str); 6] = [
             (crate::capture_select::SOURCE_KEY, source_serialized.as_str()),
             (crate::capture_select::REGION_KEY, region.as_str()),
             (crate::capture_select::REGION_MODE_KEY, mode_str.as_str()),
             (crate::capture_select::DPI_FRAMING_KEY, dpi_str),
+            (crate::capture_select::WINDOW_METHOD_KEY, method_str),
+            (crate::capture_select::CAPTURE_CURSOR_KEY, cursor_str),
         ];
         let updated = crate::capture_select::apply_capture_updates_with_desktop(
             &self.studio_settings,
@@ -2398,6 +2415,66 @@ impl App {
                     self.cap_dpi_framing = prev;
                     self.sync_cap_picker_state();
                     self.status = e;
+                }
+            }
+            "cap_capture_cursor" => {
+                let prev = self.cap_capture_cursor;
+                self.cap_capture_cursor = !self.cap_capture_cursor;
+                match self.try_apply_cap_selection() {
+                    Ok(()) => {
+                        self.status = if self.cap_capture_cursor {
+                            "Cursor capture on.".into()
+                        } else {
+                            "Cursor capture off.".into()
+                        };
+                    }
+                    Err(e) => {
+                        self.cap_capture_cursor = prev;
+                        self.sync_cap_picker_state();
+                        self.status = e;
+                    }
+                }
+            }
+            "cap_window_method" => {
+                let avail = disc_os_ffi::capture_devices::WindowCaptureMethod::available_for_platform();
+                let prev = self.cap_window_method;
+                let pos = avail.iter().position(|&m| m == prev).unwrap_or(0);
+                self.cap_window_method = avail[(pos + 1) % avail.len()];
+                match self.try_apply_cap_selection() {
+                    Ok(()) => {
+                        self.status = format!(
+                            "Window capture method: {}.",
+                            self.cap_window_method.label()
+                        );
+                    }
+                    Err(e) => {
+                        self.cap_window_method = prev;
+                        self.sync_cap_picker_state();
+                        self.status = e;
+                    }
+                }
+            }
+            _ if key.starts_with("cap_window_method:") => {
+                let raw = &key["cap_window_method:".len()..];
+                match disc_os_ffi::capture_devices::WindowCaptureMethod::parse(raw) {
+                    Ok(method) => {
+                        let prev = self.cap_window_method;
+                        self.cap_window_method = method;
+                        match self.try_apply_cap_selection() {
+                            Ok(()) => {
+                                self.status = format!(
+                                    "Window capture method: {}.",
+                                    self.cap_window_method.label()
+                                );
+                            }
+                            Err(e) => {
+                                self.cap_window_method = prev;
+                                self.sync_cap_picker_state();
+                                self.status = e;
+                            }
+                        }
+                    }
+                    Err(e) => self.status = e,
                 }
             }
             "cap_region_mode:manual" => {

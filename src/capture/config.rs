@@ -296,6 +296,13 @@ pub struct BasicSettings {
     /// Whether DPI-aware physical-pixel framing is enabled, carried from
     /// `capture.dpi_framing`.
     pub dpi_framing: bool,
+    /// Runtime-selectable window/display capture backend (`"auto"`, `"wgc"`,
+    /// `"dxgi_dwm"`, `"bitblt"`, `"print_window"`, `"x11_ximage"`,
+    /// `"x11_composite"`, `"wayland_pipewire"`), carried from `capture.window_method`.
+    pub window_method: String,
+    /// Whether the mouse cursor is included in captured frames, carried from
+    /// `capture.capture_cursor`.
+    pub capture_cursor: bool,
     /// The audio tracks the recording carries. An empty list means the
     /// engine's own default track.
     pub audio_tracks: Vec<AudioTrackChoice>,
@@ -329,6 +336,8 @@ impl Default for BasicSettings {
             capture_region: None,
             region_mode: "manual".to_owned(),
             dpi_framing: true,
+            window_method: "auto".to_owned(),
+            capture_cursor: true,
             audio_tracks: Vec::new(),
         }
     }
@@ -522,6 +531,12 @@ impl EngineSettings {
         if !b.dpi_framing {
             out.push_str("cap.basic.dpi_framing=false\n");
         }
+        if b.window_method != "auto" {
+            out.push_str(&format!("cap.basic.window_method={}\n", b.window_method));
+        }
+        if !b.capture_cursor {
+            out.push_str("cap.basic.capture_cursor=false\n");
+        }
         if !b.audio_tracks.is_empty() {
             let tracks: Vec<String> = b.audio_tracks.iter().map(|t| t.serialize()).collect();
             out.push_str(&format!("cap.basic.audio_tracks={}\n", tracks.join(";")));
@@ -621,6 +636,12 @@ impl EngineSettings {
                     }
                 }
                 "cap.basic.dpi_framing" => self.basic.dpi_framing = parse_truthy(v),
+                "cap.basic.window_method" => {
+                    if let Ok(m) = disc_os_ffi::capture_devices::WindowCaptureMethod::parse(v) {
+                        self.basic.window_method = m.as_str().to_owned();
+                    }
+                }
+                "cap.basic.capture_cursor" => self.basic.capture_cursor = parse_truthy(v),
                 "cap.basic.audio_tracks" => {
                     self.basic.audio_tracks = parse_audio_tracks(v)
                 }
