@@ -4421,6 +4421,86 @@ fn format_timecode_slate_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_render_delay_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    let capture_running = response["capture_running"].as_bool().unwrap_or(false);
+    let default = &response["default"];
+    let delay_ms = default["effective_delay_ms"].as_u64().unwrap_or(0);
+    let unit = default["unit"].as_str().unwrap_or("milliseconds");
+    let enabled = default["enabled"].as_bool().unwrap_or(false);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Render delay  ·  Action: {action}  ·  Default: {}  ·  Unit: {unit}",
+            if enabled {
+                format!("{delay_ms} ms")
+            } else {
+                "off".to_owned()
+            }
+        ),
+    );
+    if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    if let Some(delay) = response.get("delay") {
+        let held = delay["effective_delay_ms"].as_u64().unwrap_or(0);
+        let delay_unit = delay["unit"].as_str().unwrap_or("milliseconds");
+        let delay_enabled = delay["enabled"].as_bool().unwrap_or(false);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Delay: {}  ·  Unit: {delay_unit}",
+                if delay_enabled {
+                    format!("{held} ms")
+                } else {
+                    "off".to_owned()
+                }
+            ),
+        );
+    }
+    if let Some(removed) = response["removed"].as_bool() {
+        push_wrapped(
+            &mut lines,
+            if removed {
+                "The source's delay was removed".to_owned()
+            } else {
+                "The source carried no delay".to_owned()
+            },
+        );
+    }
+    let listed = response["sources"].as_array().map(|a| a.len()).unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!("Sources with their own delay: {listed}"),
+    );
+    if let Some(live) = response["capture_sources"].as_array() {
+        if !live.is_empty() {
+            for report in live {
+                let source = report["source"].as_str().unwrap_or("");
+                let held = report["effective_delay_ms"].as_u64().unwrap_or(0);
+                let queued = report["queued_frames"].as_u64().unwrap_or(0);
+                let released = report["released_frames"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{source}: {held} ms held back  ·  Waiting: {queued}  ·  Released: {released}"
+                    ),
+                );
+            }
+        }
+    }
+    push_wrapped(
+        &mut lines,
+        if capture_running {
+            "A capture is running: the delay reaches it on the next frame".to_owned()
+        } else {
+            "No capture is running: the delay is saved and applies to the next capture".to_owned()
+        },
+    );
+    lines
+}
+
 fn format_captions_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("report");
@@ -5539,6 +5619,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "render_delay" {
+            let lines = format_render_delay_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -5599,6 +5685,7 @@ fn operation_result_lines(
                 | "restore_presets"
                 | "color_scopes"
                 | "timecode_slate"
+                | "render_delay"
                 | "streaming_outputs"
                 | "stream_health"
                 | "recording_pause"
@@ -6059,6 +6146,19 @@ impl OperationPanel {
                     _ => matches!(key, "source"),
                 }
             });
+        } else if self.kind == "render_delay" {
+            // Each action reads its own fields, and the engine refuses a
+            // field the action does not accept. The panel shows and sends
+            // exactly the set the chosen action reads.
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "set" => true,
+                    "clear" => matches!(key, "source"),
+                    "status" | "list" => false,
+                    _ => false,
+                }
+            });
         } else if self.kind == "streaming_outputs" {
             let allowed = crate::streaming_outputs::allowed_fields(self.action);
             fields.retain(|field| {
@@ -6332,6 +6432,7 @@ impl OperationPanel {
                 | "color_scopes"
                 | "captions"
                 | "timecode_slate"
+                | "render_delay"
                 | "streaming_outputs"
                 | "stream_health"
                 | "live_chapter_markers"
@@ -7279,6 +7380,8 @@ impl App {
                 "burn"
             } else if value == "captions" {
                 "report"
+            } else if value == "render_delay" {
+                "set"
             } else if value == "legacy_intake" {
                 "probe"
             } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections" {
@@ -9039,6 +9142,9 @@ impl App {
                 ("timecode_slate", "burn") => "Burn in",
                 ("timecode_slate", "slate") => "Slate card",
                 ("timecode_slate", "guides") => "Safe areas",
+                ("render_delay", "set") => "Set delay",
+                ("render_delay", "clear") => "Clear delay",
+                ("render_delay", "list") => "List sources",
                 ("restore_presets", "list") => "List",
                 ("restore_presets", "show") => "Show",
                 ("restore_presets", "plan") => "Plan",
@@ -9897,6 +10003,7 @@ impl App {
                                     | "restore_presets"
                                     | "color_scopes"
                                     | "timecode_slate"
+                                    | "render_delay"
                                     | "streaming_outputs"
                                     | "disc_mastering"
                                     | "live_chapter_markers"

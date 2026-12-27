@@ -11,6 +11,9 @@ mod settings_registry;
 mod projector_limits;
 #[path = "../src/disc_filesystem.rs"]
 mod disc_filesystem;
+#[path = "../src/render_delay_filter.rs"]
+#[allow(dead_code)]
+mod render_delay_filter;
 
 use serde_json::{json, Value};
 use settings_registry::{
@@ -23,6 +26,57 @@ use settings_registry::{
 /// A key that only the basic mode shows and that no preset holds, so every
 /// layer of it can be walked one after another.
 const LAYER_KEY: &str = "cap.basic.motion_threshold";
+
+#[test]
+fn the_render_delay_settings_are_read_back() {
+    let mut registry = SettingsRegistry::new();
+
+    // The built-in default holds nothing back.
+    let spec = settings_registry::render_delay_spec(&registry).expect("the delay reads");
+    assert!(!spec.enabled);
+    assert_eq!(spec.effective_delay_ms(), 0);
+
+    // The saved values are read back as the delay they name.
+    registry
+        .set_user("render_delay.enabled", SettingValue::Bool(true))
+        .unwrap();
+    registry
+        .set_user("render_delay.delay_ms", SettingValue::Int(120))
+        .unwrap();
+    registry
+        .set_user(
+            "render_delay.unit",
+            SettingValue::Text("milliseconds".into()),
+        )
+        .unwrap();
+    let spec = settings_registry::render_delay_spec(&registry).expect("the delay reads");
+    assert!(spec.enabled);
+    assert_eq!(spec.effective_delay_ms(), 120);
+
+    // A source may carry a delay of its own.
+    registry
+        .set_user(
+            "render_delay.sources",
+            SettingValue::Text(r#"{"camera:0":{"delay_ms":60}}"#.into()),
+        )
+        .unwrap();
+    let sources = settings_registry::render_delay_sources(&registry).expect("the sources read");
+    assert_eq!(sources.len(), 1);
+    assert_eq!(
+        sources
+            .get("camera:0")
+            .map(|spec| spec.effective_delay_ms()),
+        Some(60)
+    );
+
+    // A saved document the filter cannot read is refused.
+    assert!(registry
+        .set_user(
+            "render_delay.sources",
+            SettingValue::Text(r#"{"camera:0":{"nonsense":1}}"#.into()),
+        )
+        .is_err());
+}
 
 #[test]
 fn the_layers_are_walked_from_the_highest_to_the_lowest() {

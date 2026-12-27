@@ -1202,14 +1202,195 @@ fn delivery_options(input: &Value) -> R<crate::network_delivery::DeliveryOptions
     Ok(options)
 }
 
+/// Hold a studio source's pictures back so it lines up with the other sources
+/// in the mix.
+///
+/// The delay is kept in the settings registry, so it is there again after a
+/// restart, and it is applied to the capture running in this process, so a
+/// change reaches the compositor while that capture runs.
+fn render_delay_operation(x: &Value) -> R<Value> {
+    use crate::settings_registry::SettingValue;
+    use disc_library::render_delay_filter::{
+        self, RenderDelayAction, RenderDelayRequest, RenderDelaySpec,
+    };
+
+    let action = match x.get("action") {
+        None | Some(Value::Null) => RenderDelayAction::Status,
+        Some(Value::String(text)) => RenderDelayAction::parse(text)?,
+        Some(_) => return Err("The render delay action must be text".into()),
+    };
+    let request = RenderDelayRequest::from_value(x)?;
+    let mut settings = runtime_settings()?;
+    let default = crate::settings_registry::render_delay_spec(&settings)?;
+    let mut sources = crate::settings_registry::render_delay_sources(&settings)?;
+    let live = render_delay_filter::active_control();
+
+    match action {
+        RenderDelayAction::Set => {
+            let mut spec = request.spec(default)?;
+            // Setting a delay turns it on unless the request says otherwise.
+            spec.enabled = request.enabled.unwrap_or(true);
+            match request.source.clone() {
+                Some(source) => {
+                    sources.insert(source.clone(), spec);
+                    let document = render_delay_filter::sources_to_json(&sources).to_string();
+                    settings
+                        .set_user("render_delay.sources", SettingValue::Text(document))
+                        .map_err(|e| e.to_string())?;
+                    save_studio_settings(&settings)?;
+                    render_delay_filter::apply_to_active(Some(&source), spec);
+                    render_delay_result(action, Some(&source), Some(&spec), &default, &sources, live.is_some())
+                }
+                None => {
+                    settings
+                        .set_user("render_delay.enabled", SettingValue::Bool(spec.enabled))
+                        .map_err(|e| e.to_string())?;
+                    settings
+                        .set_user("render_delay.delay_ms", SettingValue::Int(spec.delay_ms as i64))
+                        .map_err(|e| e.to_string())?;
+                    settings
+                        .set_user(
+                            "render_delay.delay_frames",
+                            SettingValue::Int(spec.delay_frames as i64),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    settings
+                        .set_user(
+                            "render_delay.unit",
+                            SettingValue::Text(spec.unit.as_str().into()),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    settings
+                        .set_user(
+                            "render_delay.frame_rate_num",
+                            SettingValue::Int(i64::from(spec.frame_rate_num)),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    settings
+                        .set_user(
+                            "render_delay.frame_rate_den",
+                            SettingValue::Int(i64::from(spec.frame_rate_den)),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    save_studio_settings(&settings)?;
+                    render_delay_filter::apply_to_active(None, spec);
+                    render_delay_result(action, None, Some(&spec), &spec, &sources, live.is_some())
+                }
+            }
+        }
+        RenderDelayAction::Clear => {
+            match request.source.clone() {
+                Some(source) => {
+                    let removed = sources.remove(&source).is_some();
+                    let document = render_delay_filter::sources_to_json(&sources).to_string();
+                    settings
+                        .set_user("render_delay.sources", SettingValue::Text(document))
+                        .map_err(|e| e.to_string())?;
+                    save_studio_settings(&settings)?;
+                    render_delay_filter::clear_in_active(Some(&source));
+                    render_delay_result(action, Some(&source), None, &default, &sources, live.is_some())
+                        .map(|mut result| {
+                            if let Some(map) = result.as_object_mut() {
+                                map.insert("removed".into(), json!(removed));
+                            }
+                            result
+                        })
+                }
+                None => {
+                    // Clearing without a source clears the default delay and
+                    // every source's own delay with it.
+                    sources.clear();
+                    let document = render_delay_filter::sources_to_json(&sources).to_string();
+                    settings
+                        .set_user("render_delay.sources", SettingValue::Text(document))
+                        .map_err(|e| e.to_string())?;
+                    settings
+                        .set_user("render_delay.enabled", SettingValue::Bool(false))
+                        .map_err(|e| e.to_string())?;
+                    save_studio_settings(&settings)?;
+                    render_delay_filter::clear_in_active(None);
+                    let cleared = RenderDelaySpec::disabled();
+                    render_delay_result(action, None, Some(&cleared), &cleared, &sources, live.is_some())
+                }
+            }
+        }
+        RenderDelayAction::Status => render_delay_result(action, request.source.as_deref(), None, &default, &sources, live.is_some()),
+        RenderDelayAction::List => render_delay_result(action, request.source.as_deref(), None, &default, &sources, live.is_some()),
+    }
+}
+
+/// The result the render delay operation answers with.
+fn render_delay_result(
+    action: disc_library::render_delay_filter::RenderDelayAction,
+    source: Option<&str>,
+    delay: Option<&disc_library::render_delay_filter::RenderDelaySpec>,
+    default: &disc_library::render_delay_filter::RenderDelaySpec,
+    sources: &std::collections::BTreeMap<String, disc_library::render_delay_filter::RenderDelaySpec>,
+    capture_running: bool,
+) -> R<Value> {
+    let mut out = serde_json::Map::new();
+    out.insert("action".into(), json!(action.as_str()));
+    out.insert("ok".into(), json!(true));
+    out.insert("capture_running".into(), json!(capture_running));
+    out.insert("default".into(), default.to_json());
+    if let Some(source) = source {
+        out.insert("source".into(), json!(source));
+    }
+    if let Some(delay) = delay {
+        out.insert("delay".into(), delay.to_json());
+    }
+    let listed: Vec<Value> = sources
+        .iter()
+        .map(|(id, spec)| {
+            let mut entry = spec.to_json();
+            if let Some(map) = entry.as_object_mut() {
+                map.insert("source".into(), json!(id));
+            }
+            entry
+        })
+        .collect();
+    out.insert("sources".into(), Value::Array(listed));
+    // The running capture's own view of the delays, when a capture runs.
+    let live_reports: Vec<Value> = disc_library::render_delay_filter::active_control()
+        .and_then(|control| control.lock().ok().map(|held| held.reports().to_vec()))
+        .unwrap_or_default()
+        .iter()
+        .map(|report| report.to_json())
+        .collect();
+    out.insert("capture_sources".into(), Value::Array(live_reports));
+    Ok(Value::Object(out))
+}
 /// Validate that every key in an explicit `network_delivery`, `memory_budget`,
-/// `live_chapter_markers`, `audio_loudness`, `audio_mastering`, or `audio_route`
-/// request belongs to the chosen operation and action.
+/// `live_chapter_markers`, `audio_loudness`, `audio_mastering`, `audio_route`,
+/// or `render_delay` request belongs to the chosen operation and action.
 fn validate_strict_operation_fields(
     name: &str,
     fields: &serde_json::Map<String, Value>,
 ) -> R<()> {
     match name {
+        "render_delay" => {
+            use disc_library::render_delay_filter::RenderDelayAction;
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => RenderDelayAction::Status,
+                Some(v) => RenderDelayAction::parse(
+                    v.as_str().ok_or("The render delay action must be text")?,
+                )?,
+            };
+            // The list below is the module's own per-action field set: a field
+            // the operation reads but this list refuses would be unreachable
+            // from the command line, and one listed here but not read would
+            // pass the gate and then be refused deeper in.
+            let allowed =
+                disc_library::render_delay_filter::allowed_fields_for_action(action);
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!(
+                        "Field {key:?} is not valid for render_delay action {}",
+                        action.as_str()
+                    ));
+                }
+            }
+        }
         "live_chapter_markers" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -6151,6 +6332,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "color_scopes"
             | "captions"
             | "timecode_slate"
+            | "render_delay"
             | "streaming_outputs"
             | "stream_health"
             | "live_chapter_markers"
@@ -7028,6 +7210,7 @@ pub(crate) fn run_operation(
             color_scopes::operation(&x)
         }
         "captions" => crate::captions_operation::operation(&x),
+        "render_delay" => render_delay_operation(&x),
         "timecode_slate" => crate::timecode_slate::operation(&x),
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.

@@ -15,6 +15,7 @@ use std::sync::{
 };
 use std::thread;
 
+use disc_library::render_delay_filter::{RenderDelayBuffer, RenderDelayReport, RenderDelaySpec};
 use disc_os_ffi::capture_devices::{list_cameras, probe_sdi_devices, DeviceKind, SdiDevice};
 
 use super::super::frame::{Frame, R};
@@ -235,6 +236,102 @@ pub trait FrameSource {
     }
 
     fn take_audio(&mut self, _pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> { Ok(None) }
+
+    /// The picture this source shows at the given presentation time.
+    ///
+    /// A source that holds its pictures back answers with the picture that is
+    /// due at that time; every other source answers with its newest picture.
+    fn read_frame_at(&mut self, pts_ms: u64) -> R<Option<Frame>> {
+        let _ = pts_ms;
+        self.read_frame()
+    }
+
+    /// Hold this source's pictures back by the given delay.
+    ///
+    /// A source that cannot hold pictures back answers false and keeps the
+    /// behaviour it had.
+    fn set_render_delay(&mut self, _spec: &RenderDelaySpec) -> bool {
+        false
+    }
+
+    /// What this source's delay is doing right now.
+    ///
+    /// A source that carries no delay answers nothing.
+    fn render_delay_report(&self, _source: &str) -> Option<RenderDelayReport> {
+        None
+    }
+}
+/// A source whose pictures are held back so it lines up with the other
+/// sources in the mix.
+///
+/// The holdback is a queue of the pictures that are not due yet. A picture
+/// becomes due once the clock has reached its own timestamp plus the delay,
+/// and it is presented then. The queue holds only the pictures inside the
+/// delay window, so the memory the delay costs grows with the delay and the
+/// frame rate rather than with an arbitrary ceiling.
+pub struct DelayedFrameSource {
+    inner: Box<dyn FrameSource>,
+    buffer: RenderDelayBuffer<Frame>,
+}
+
+impl DelayedFrameSource {
+    /// Wrap a source so its pictures can be held back.
+    pub fn new(inner: Box<dyn FrameSource>) -> Self {
+        Self {
+            inner,
+            buffer: RenderDelayBuffer::new(RenderDelaySpec::disabled()),
+        }
+    }
+}
+
+impl FrameSource for DelayedFrameSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        self.inner.read_frame()
+    }
+
+    fn read_frame_at(&mut self, pts_ms: u64) -> R<Option<Frame>> {
+        if !self.buffer.spec().is_effective() {
+            // Nothing is held back, so the source answers with its newest
+            // picture and the queue stays empty.
+            self.buffer.clear();
+            return self.inner.read_frame_at(pts_ms);
+        }
+        // Take the source's newest picture and hold it back until it is due.
+        if let Some(frame) = self.inner.read_frame()? {
+            let bytes = frame.bgra.len() as u64;
+            self.buffer.push(frame.pts_ms, bytes, frame);
+        }
+        Ok(self.buffer.take_due(pts_ms).map(|held| held.payload))
+    }
+
+    fn set_render_delay(&mut self, spec: &RenderDelaySpec) -> bool {
+        self.buffer.set_spec(*spec);
+        true
+    }
+
+    fn render_delay_report(&self, source: &str) -> Option<RenderDelayReport> {
+        // A source that carries no delay is not listed: the report names the
+        // sources that hold pictures back.
+        if !self.buffer.spec().is_effective() {
+            return None;
+        }
+        Some(RenderDelayReport {
+            source: source.to_owned(),
+            spec: *self.buffer.spec(),
+            queued_frames: self.buffer.queued(),
+            buffered_bytes: self.buffer.buffered_bytes(),
+            released_frames: self.buffer.released_frames(),
+            dropped_frames: self.buffer.dropped_frames(),
+        })
+    }
+
+    fn take_audio_since(&mut self, start_ms: u64, end_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+        self.inner.take_audio_since(start_ms, end_ms)
+    }
+
+    fn take_audio(&mut self, pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+        self.inner.take_audio(pts_ms)
+    }
 }
 
 /// Decoder-backed source for an encoded live feed. Configuration packets
@@ -480,7 +577,10 @@ impl SourceRegistry {
     }
 
     pub fn register(&mut self, id: &str, source: Box<dyn FrameSource>) {
-        self.sources.insert(id.into(), source);
+        // Every source is wrapped so it can carry a delay: the wrapper holds
+        // nothing back until a delay is set on it.
+        self.sources
+            .insert(id.into(), Box::new(DelayedFrameSource::new(source)));
     }
 
     pub fn register_srt(&mut self, id: &str, source: SrtStreamSource) {
@@ -564,12 +664,45 @@ impl SourceRegistry {
         }
     }
 
+    /// Hold a source's pictures back by the given delay.
+    ///
+    /// The delay takes effect on the source's next picture, so a capture
+    /// that is running picks the change up without being restarted.
+    pub fn set_render_delay(&mut self, id: &str, spec: &RenderDelaySpec) -> bool {
+        match self.sources.get_mut(id) {
+            Some(source) => source.set_render_delay(spec),
+            None => false,
+        }
+    }
+
+    /// What every source's delay is doing right now.
+    pub fn render_delay_reports(&self) -> Vec<RenderDelayReport> {
+        let mut reports = Vec::new();
+        for (id, source) in &self.sources {
+            if let Some(report) = source.render_delay_report(id) {
+                reports.push(report);
+            }
+        }
+        reports.sort_by(|left, right| left.source.cmp(&right.source));
+        reports
+    }
+
     pub fn contains(&self, id: &str) -> bool {
         self.sources.contains_key(id)
     }
 
     pub fn ids(&self) -> Vec<String> {
         self.sources.keys().cloned().collect()
+    }
+
+    /// How many sources are registered.
+    pub fn len(&self) -> usize {
+        self.sources.len()
+    }
+
+    /// Whether no source is registered.
+    pub fn is_empty(&self) -> bool {
+        self.sources.is_empty()
     }
 }
 
@@ -650,9 +783,96 @@ pub fn sdi_inventory() -> Vec<SdiDevice> {
 mod tests {
     use super::*;
 
+    /// Three pictures, each with its own colour and timestamp.
+    fn timed_frames() -> Vec<Frame> {
+        vec![
+            Frame::solid([255, 0, 0, 255], 4, 4, 0),
+            Frame::solid([0, 255, 0, 255], 4, 4, 40),
+            Frame::solid([0, 0, 255, 255], 4, 4, 80),
+        ]
+    }
+
     #[test]
-    fn source_kind_names_round_trip() {
-        for kind in [
+    fn a_source_without_a_delay_hands_over_its_newest_picture() {
+        let mut registry = SourceRegistry::new();
+        registry.register(
+            "camera:0",
+            Box::new(MockFrameSource::new("camera", timed_frames())),
+        );
+        let source = registry.get_mut("camera:0").expect("the source is registered");
+        assert_eq!(
+            source.read_frame_at(0).unwrap().unwrap().pixel(0, 0),
+            [255, 0, 0, 255]
+        );
+        assert_eq!(
+            source.read_frame_at(40).unwrap().unwrap().pixel(0, 0),
+            [0, 255, 0, 255]
+        );
+        assert!(registry.render_delay_reports().is_empty());
+    }
+
+    #[test]
+    fn a_source_with_a_delay_holds_its_pictures_back() {
+        let mut registry = SourceRegistry::new();
+        registry.register(
+            "camera:0",
+            Box::new(MockFrameSource::new("camera", timed_frames())),
+        );
+        assert!(
+            registry.set_render_delay("camera:0", &RenderDelaySpec::milliseconds(100)),
+            "the source must take the delay"
+        );
+        // The first picture is not due before the clock has passed the delay.
+        let source = registry.get_mut("camera:0").expect("the source is registered");
+        assert!(source.read_frame_at(40).unwrap().is_none());
+        // It is due once the clock reaches it.
+        let source = registry.get_mut("camera:0").expect("the source is registered");
+        assert_eq!(
+            source.read_frame_at(100).unwrap().unwrap().pixel(0, 0),
+            [255, 0, 0, 255]
+        );
+        // The next picture follows one delay behind.
+        let source = registry.get_mut("camera:0").expect("the source is registered");
+        assert_eq!(
+            source.read_frame_at(140).unwrap().unwrap().pixel(0, 0),
+            [0, 255, 0, 255]
+        );
+        // The report says what the delay is doing.
+        let reports = registry.render_delay_reports();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].source, "camera:0");
+        assert_eq!(reports[0].spec.effective_delay_ms(), 100);
+        assert_eq!(reports[0].released_frames, 2);
+        assert_eq!(reports[0].queued_frames, 1);
+    }
+
+    #[test]
+    fn the_delay_is_one_source_s_own() {
+        let mut registry = SourceRegistry::new();
+        registry.register(
+            "camera:0",
+            Box::new(MockFrameSource::new("camera", timed_frames())),
+        );
+        registry.register(
+            "screen:0",
+            Box::new(MockFrameSource::new("screen", timed_frames())),
+        );
+        assert!(registry.set_render_delay("camera:0", &RenderDelaySpec::milliseconds(100)));
+        // The other source is untouched.
+        let source = registry.get_mut("screen:0").expect("the source is registered");
+        assert_eq!(
+            source.read_frame_at(0).unwrap().unwrap().pixel(0, 0),
+            [255, 0, 0, 255]
+        );
+        // The delayed source holds its picture back.
+        let source = registry.get_mut("camera:0").expect("the source is registered");
+        assert!(source.read_frame_at(40).unwrap().is_none());
+        assert_eq!(registry.render_delay_reports().len(), 1);
+        assert!(!registry.set_render_delay("camera:9", &RenderDelaySpec::milliseconds(10)));
+    }
+
+    #[test]
+    fn source_kind_names_round_trip() {        for kind in [
             SourceKind::Screen,
             SourceKind::Window,
             SourceKind::GameCapture,

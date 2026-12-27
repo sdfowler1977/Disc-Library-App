@@ -36,7 +36,7 @@ use disc_os_ffi::encode_settings::{
     EncodeVideoCodec, VideoEncodeSettings,
 };
 use super::scene::{Layer, SourceSpec};
-use super::sources::{FrameSource, SourceKind, ColorSource};
+use super::sources::{FrameSource, SourceKind, SourceRegistry, ColorSource};
 use super::sources::application_audio::{self, ApplicationFrame, ApplicationSources};
 use disc_library::studio_audio_mixer::application_inputs;
 use super::stream::{
@@ -47,6 +47,7 @@ use super::StudioSession;
 use crate::live_chapter_markers;
 use crate::recording_pause::{PauseController, PauseState, PauseStatus};
 use crate::replay_buffer::{ReplayBuffer, ReplayPacket, PacketKind as ReplayKind};
+use disc_library::render_delay_filter::RenderDelayControl;
 
 /// Independent streaming encoder configuration resolved from the `stream.*`
 /// keys in `SettingsRegistry`, completely decoupled from local recording
@@ -986,6 +987,21 @@ fn run(
     }
     register_scene_sources(&mut session, settings, &clock, pre_resolved_display, &stop)?;
     let runtime_reg = Some(registry);
+    // The delay each source carries. The control is published so a command
+    // that runs in this process changes the delay while the capture runs;
+    // the capture applies the change on its next frame.
+    let delay_control = Arc::new(Mutex::new(RenderDelayControl::new()));
+    if let Some(reg) = runtime_reg.as_ref() {
+        let default = disc_library::settings_registry::render_delay_spec(reg)?;
+        let sources = disc_library::settings_registry::render_delay_sources(reg)?;
+        if let Ok(mut held) = delay_control.lock() {
+            held.set_default(default);
+            for (id, spec) in sources {
+                held.set(&id, spec);
+            }
+        }
+    }
+    disc_library::render_delay_filter::register_active(&delay_control);
     let mut audio_dsp = AudioMixDspConfig::try_from_registry(runtime_reg.as_ref())?;
     if settings.guided.as_ref().is_some_and(GuidedInput::is_tape) {
         audio_dsp.mic_1_disabled = !embedded_sound;
@@ -1499,6 +1515,7 @@ fn run(
     let mut chapter_markers: Vec<CaptureChapterMarker> = Vec::new();
     let mut last_visual_kind: Option<VisualKind> = None;
     let mut step_iters = 0u64;
+    let mut delay_applied: Option<(u64, usize)> = None;
     while !stop.load(Ordering::Relaxed) || (count == 0 && step_iters < 4) {
         step_iters += 1;
         let tick = Instant::now();
@@ -1545,6 +1562,9 @@ fn run(
                 session.active_transition = None;
             }
         }
+        // A delay set while the capture runs reaches the compositor here, on
+        // the next frame.
+        apply_render_delay(session.registry_mut(), &delay_control, &mut delay_applied);
         let (loopback_chunk, mut mic_chunk) =
             audio.as_mut().map(AudioSource::read_inputs).unwrap_or_default();
         let app_frame = if let Some(app) = &mut applications {
@@ -2125,6 +2145,8 @@ fn run(
         .lock()
         .map(|controller| controller.recorded_duration().as_millis() as u64)
         .unwrap_or_else(|_| start.elapsed().as_millis() as u64);
+    // The capture is over, so the delays it carried are no longer live.
+    disc_library::render_delay_filter::clear_active(&delay_control);
     Ok(StudioSummary {
         output,
         frames: count,
@@ -4528,6 +4550,43 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
         }
     }
     session.render_scene_frame(scene_index, 0).ok()
+}
+
+/// Give every registered source the delay it carries.
+///
+/// The delays come from the control the operation writes to, so a delay set
+/// while the capture runs reaches the compositor on the next frame. The work
+/// is skipped when neither the delays nor the set of sources has changed
+/// since the last frame.
+fn apply_render_delay(
+    registry: &mut SourceRegistry,
+    control: &Arc<Mutex<RenderDelayControl>>,
+    applied: &mut Option<(u64, usize)>,
+) {
+    let (generation, count) = {
+        let Ok(held) = control.lock() else {
+            return;
+        };
+        (held.generation(), registry.len())
+    };
+    if !applied.is_some_and(|(seen, seen_count)| seen == generation && seen_count == count) {
+        let (default, sources) = {
+            let Ok(held) = control.lock() else {
+                return;
+            };
+            (*held.default_spec(), held.specs().clone())
+        };
+        for id in registry.ids() {
+            let spec = sources.get(&id).copied().unwrap_or(default);
+            registry.set_render_delay(&id, &spec);
+        }
+        *applied = Some((generation, count));
+    }
+    // The state of the delays is what the surfaces report.
+    let reports = registry.render_delay_reports();
+    if let Ok(mut held) = control.lock() {
+        held.set_reports(reports);
+    }
 }
 
 fn register_scene_sources(

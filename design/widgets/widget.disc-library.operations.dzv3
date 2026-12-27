@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:22e4f4db0b4e3a77b9580f599cef24d9bb3cd950a0cbdea8130c8e225cbb2e91",
+  "content_digest": "sha256:5374856fb655692e257cd3e25ee814a819d6993307fefb959d6e6ed171053505",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1197,6 +1197,24 @@
         "max_lines:uint",
         "cea_channel:choice:cc1|cc2|cc3|cc4|708",
         "overwrite:bool"
+      ]
+    },
+    "render_delay": {
+      "label": "Render delay",
+      "actions": [
+        "set",
+        "clear",
+        "status",
+        "list"
+      ],
+      "fields": [
+        "source:text",
+        "delay_ms:uint",
+        "delay_frames:uint",
+        "unit:choice:milliseconds|frames",
+        "enabled:bool",
+        "frame_rate_num:uint",
+        "frame_rate_den:uint"
       ]
     },
     "live_chapter_markers": {

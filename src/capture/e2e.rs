@@ -1523,6 +1523,60 @@ mod tests {
         (y, u, v)
     }
 
+    /// The planes of one picture that carries its own number in a wide band,
+    /// so every picture of the file differs from every other one and a test
+    /// can tell which picture it is looking at.
+    fn marked_planes(width: usize, height: usize, index: usize) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let mut y = vec![0u8; width * height];
+        for row in 0..height {
+            for column in 0..width {
+                y[row * width + column] = if column < width / 2 {
+                    (16 + index * 8).min(235) as u8
+                } else {
+                    let block = ((column + index * 4) / 8 + row / 8) % 2;
+                    if block == 0 { 220 } else { 40 }
+                };
+            }
+        }
+        let u = vec![128u8; (width / 2) * (height / 2)];
+        let v = vec![128u8; (width / 2) * (height / 2)];
+        (y, u, v)
+    }
+
+    /// Write a saved video file whose pictures are each different from every
+    /// other one. The file is written by the product's own writer and
+    /// encoder, so it is a real file the product reads back.
+    fn write_marked_source(path: &Path, frames: usize, width: usize, height: usize) {
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut encoder =
+            RealH264Encoder::with_config(H264EncoderConfig::new(width, height, 25, 4_000));
+        let mut writer = Mp4Writer::create(
+            path,
+            width as u32,
+            height as u32,
+            25,
+            &MediaTags::default(),
+            &[],
+        )
+        .expect("writer");
+        writer.set_video_config(encoder.avcc_record());
+        for index in 0..frames {
+            let (y, u, v) = marked_planes(width, height, index);
+            let (sample, _) = encoder.encode_yuv420p(
+                &topology,
+                &y,
+                &u,
+                &v,
+                index as u64 * 40_000,
+                index % 25 == 0,
+            );
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .expect("video");
+        }
+        writer.finish().expect("finish");
+    }
+
     #[test]
     fn the_proof_runs_over_a_saved_file() {
         let dir = scratch_dir("proof");
@@ -1700,6 +1754,131 @@ mod tests {
         let frame = first.to_frame(0).expect("frame");
         assert_eq!((frame.width, frame.height), (64, 48));
         assert_eq!(frame.bgra.len(), 64 * 48 * 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The pictures of a saved file, decoded and taken as the capture
+    /// pipeline takes them.
+    fn decoded_pictures(path: &Path) -> Vec<Frame> {
+        let mut decoder = Decoder::open(path, &SourceFileKind::Mp4).expect("open");
+        let mut out = Vec::new();
+        while let Some(picture) = decoder.next_picture().expect("read") {
+            out.push(picture.to_frame(0).expect("frame"));
+        }
+        out
+    }
+
+    /// How far apart two pictures are, as the sum of their pixel
+    /// differences. Pictures of different sizes cannot be compared.
+    fn picture_cost(left: &Frame, right: &Frame) -> u64 {
+        if left.width != right.width || left.height != right.height {
+            return u64::MAX;
+        }
+        let mut cost = 0u64;
+        for (a, b) in left.bgra.iter().zip(right.bgra.iter()) {
+            cost += u64::from((*a).abs_diff(*b));
+        }
+        cost
+    }
+
+    /// The picture a shown picture came from.
+    fn closest_picture(pictures: &[Frame], shown: &Frame) -> usize {
+        let mut best = 0usize;
+        let mut best_cost = u64::MAX;
+        for (index, picture) in pictures.iter().enumerate() {
+            let cost = picture_cost(picture, shown);
+            if cost < best_cost {
+                best_cost = cost;
+                best = index;
+            }
+        }
+        best
+    }
+
+    /// Whether a picture carries nothing but black.
+    fn picture_is_black(picture: &Frame) -> bool {
+        picture
+            .bgra
+            .chunks_exact(4)
+            .all(|pixel| pixel[0] == 0 && pixel[1] == 0 && pixel[2] == 0)
+    }
+
+    /// The render delay holds a source's pictures back, so the picture the
+    /// compositor shows at time T is the picture the source had at T minus
+    /// the delay.
+    ///
+    /// The pictures come from a real saved file, decoded through the
+    /// product's own decoder, so the run is the same one a capture device
+    /// sees.
+    #[test]
+    fn the_render_delay_holds_a_sources_pictures_back() {
+        use disc_library::render_delay_filter::RenderDelaySpec;
+        let dir = scratch_dir("render-delay");
+        let source = dir.join("source.mp4");
+        let count = 24usize;
+        let step_ms = 40u64;
+        write_marked_source(&source, count, 64, 48);
+        let pictures = decoded_pictures(&source);
+        assert_eq!(pictures.len(), count, "the file must hold every picture");
+
+        for (delay_frames, shift) in [(0u64, 0usize), (3u64, 3usize)] {
+            let mut settings = EngineSettings::default();
+            settings.studio.fps = 25;
+            let mut scene = Scene::new("Delay", 64, 48);
+            scene.layers.push(Layer::full_canvas(
+                "Source",
+                SourceSpec {
+                    kind: StudioSourceKind::MediaFile,
+                    id: PROOF_SOURCE_ID.to_string(),
+                },
+                64,
+                48,
+            ));
+            let scenes = SceneSet {
+                scenes: vec![scene],
+                active: 0,
+            };
+            let mut session = StudioSession::new(&settings, scenes).expect("session");
+            let decoder = Decoder::open(&source, &SourceFileKind::Mp4).expect("open");
+            session.registry_mut().register(
+                PROOF_SOURCE_ID,
+                Box::new(DecodedSource {
+                    decoder,
+                    pts_ms: 0,
+                    step_ms,
+                    drained: Rc::new(Cell::new(false)),
+                    read: Rc::new(Cell::new(0)),
+                }),
+            );
+            if delay_frames > 0 {
+                assert!(
+                    session.registry_mut().set_render_delay(
+                        PROOF_SOURCE_ID,
+                        &RenderDelaySpec::frames(delay_frames, 25, 1),
+                    ),
+                    "the source must take the delay"
+                );
+            }
+            for index in 0..count as u64 {
+                let result = session
+                    .step(index * step_ms, None)
+                    .expect("step");
+                if index < shift as u64 {
+                    // Nothing is due yet, so the layer has no picture yet.
+                    assert!(
+                        picture_is_black(&result.canvas),
+                        "no picture may be due at step {index}"
+                    );
+                    continue;
+                }
+                let shown = closest_picture(&pictures, &result.canvas);
+                assert_eq!(
+                    shown,
+                    index as usize - shift,
+                    "the picture on screen at step {index} must be the one the source had {shift} pictures earlier"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
