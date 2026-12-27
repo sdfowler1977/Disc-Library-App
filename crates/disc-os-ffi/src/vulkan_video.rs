@@ -766,6 +766,32 @@ mod linux_impl {
             if codec == VideoCodec::Av1 {
                 return Err("Vulkan Video live encoder targets H.264 and HEVC".into());
             }
+            for key in ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"] {
+                if let Ok(raw) = std::env::var(key) {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty()
+                        || !trimmed
+                            .split(':')
+                            .filter(|part| !part.is_empty())
+                            .any(|entry| std::path::Path::new(entry).exists())
+                    {
+                        return Err(format!("Vulkan Video disabled by {key}"));
+                    }
+                }
+            }
+            let cuda_disabled = std::env::var("CUDA_VISIBLE_DEVICES")
+                .is_ok_and(|v| v.trim().is_empty() || v.trim() == "-1");
+            let vaapi_disabled = std::env::var("LIBVA_DRIVERS_PATH").is_ok_and(|raw| {
+                let trimmed = raw.trim();
+                !trimmed.is_empty()
+                    && !trimmed
+                        .split(':')
+                        .filter(|part| !part.is_empty())
+                        .any(|dir| std::path::Path::new(dir).is_dir())
+            });
+            if cuda_disabled && vaapi_disabled {
+                return Err("Vulkan Video disabled in CPU-only environment".into());
+            }
             let lib = vk_open().ok_or("libvulkan.so.1 not present")?;
             let get_inst_sym =
                 vk_sym(lib, "vkGetInstanceProcAddr").ok_or("Missing vkGetInstanceProcAddr")?;

@@ -116,6 +116,36 @@ fn lookup(handle: P, name: &str) -> Option<P> {
     }
 }
 
+fn vaapi_disabled_by_env() -> bool {
+    std::env::var("LIBVA_DRIVERS_PATH").is_ok_and(|raw| {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && !trimmed
+                .split(':')
+                .filter(|part| !part.is_empty())
+                .any(|dir| std::path::Path::new(dir).is_dir())
+    })
+}
+
+fn vulkan_disabled_by_env() -> bool {
+    for key in ["VK_ICD_FILENAMES", "VK_DRIVER_FILES"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || !trimmed
+                    .split(':')
+                    .filter(|part| !part.is_empty())
+                    .any(|entry| std::path::Path::new(entry).exists())
+            {
+                return true;
+            }
+        }
+    }
+    let cuda_disabled = std::env::var("CUDA_VISIBLE_DEVICES")
+        .is_ok_and(|v| v.trim().is_empty() || v.trim() == "-1");
+    cuda_disabled && vaapi_disabled_by_env()
+}
+
 /// The render node the driver library is asked about.
 ///
 /// The first render node the machine publishes is the one that is asked
@@ -194,6 +224,9 @@ fn open_va_libs() -> Option<(P, P)> {
 /// it was asked about. A machine with no driver library or no render node
 /// has no hardware encoder to find, and the answer is empty.
 fn driver_library_families() -> Vec<EncoderFamily> {
+    if vaapi_disabled_by_env() {
+        return Vec::new();
+    }
     let Some((handle, get_display)) = open_va_libs() else {
         return Vec::new();
     };
@@ -396,6 +429,9 @@ type VkGetPhysicalDeviceVideoCapabilities = unsafe extern "C" fn(
 /// Every physical device is asked about every codec at every depth, and the
 /// interface decides which pairs it takes.
 fn graphics_interface_families() -> Vec<EncoderFamily> {
+    if vulkan_disabled_by_env() {
+        return Vec::new();
+    }
     let Some(handle) = open("libvulkan.so.1") else {
         return Vec::new();
     };
@@ -2101,6 +2137,9 @@ impl VaapiLiveVideoEncoder {
     ) -> Result<Self, String> {
         if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
             return Err(format!("Invalid VA-API video dimensions: {width}x{height}"));
+        }
+        if vaapi_disabled_by_env() {
+            return Err("VA-API disabled by LIBVA_DRIVERS_PATH".into());
         }
         let (va_lib, get_display_sym) =
             open_va_libs().ok_or("libva.so.2 / libva-drm.so.2 not present")?;

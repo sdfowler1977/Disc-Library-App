@@ -534,7 +534,7 @@ impl Settings {
     pub fn read(input: &Value) -> R<Settings> {
         let source = path_of(input, "source")?;
         let output = required_write_path(input, "output")?;
-        let report = write_path_of(input, "report")?;
+        let report = path_of(input, "report")?;
         let frame_rate_num = match int_of(input, "frame_rate_num")? {
             Some(v) => u32::try_from(v).map_err(|_| {
                 format!(
@@ -1323,21 +1323,41 @@ fn apply_slate(
 ///
 /// The answer carries what the operation actually did: the clock the job
 /// counted by, the readings it drew, the pictures it wrote and the overlay
-/// settings it used.
+/// settings it used. An optional descriptive `report` path never blocks or
+/// invalidates media execution: the primary media output is produced first,
+/// and any report-write failure is recorded separately in `report_error`.
 pub fn operation(input: &Value) -> R<Value> {
     let action = validate_request(input)?;
     let settings = Settings::read(input)?;
-    if let Some(report) = &settings.report {
-        require_named_extensions(report, "report", &["json"], "JSON operation reports")?;
-        refuse_existing_destination(report, "report")?;
-    }
-    let result = match action.as_str() {
+    let mut result = match action.as_str() {
         "burn" => burn(&settings),
         "slate" => slate(&settings),
         _ => guides(&settings),
     }?;
     if let Some(report) = &settings.report {
-        write_report(report, &result)?;
+        let report_result = refuse_parent_traversal(report, "report")
+            .and_then(|_| {
+                if report == &settings.output {
+                    Err("The report and the output are the same file".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .and_then(|_| {
+                require_named_extensions(report, "report", &["json"], "JSON operation reports")
+                    .map(|_| ())
+            })
+            .and_then(|_| write_report(report, &result));
+        result["report"] = json!(report.to_string_lossy());
+        match report_result {
+            Ok(()) => {
+                result["report_written"] = json!(true);
+            }
+            Err(error) => {
+                result["report_written"] = json!(false);
+                result["report_error"] = json!(error);
+            }
+        }
     }
     Ok(result)
 }
@@ -1350,9 +1370,6 @@ fn burn(settings: &Settings) -> R<Value> {
         .ok_or_else(|| "The burn action needs a source".to_string())?;
     if settings.source.as_deref() == Some(settings.output.as_path()) {
         return Err("The source and the output are the same file".into());
-    }
-    if settings.report.as_deref() == Some(settings.output.as_path()) {
-        return Err("The report and the output are the same file".into());
     }
     refuse_existing_destination(&settings.output, "output")?;
     if media::is_picture_path(source) {
@@ -1405,6 +1422,12 @@ fn burn(settings: &Settings) -> R<Value> {
         "safe_areas": settings.safe_areas,
         "workers": settings.effective_workers(),
         "accelerators_enabled": outcome.accelerators_enabled,
+        "accelerators_policy_enabled": outcome.accelerators_policy_enabled,
+        "hardware_accelerated": outcome.hardware_accelerated,
+        "execution_device": outcome.execution_device,
+        "execution_engine": outcome.execution_engine,
+        "fallback_used": outcome.fallback_used,
+        "fallback_reason": outcome.fallback_reason,
     }))
 }
 
@@ -1672,8 +1695,11 @@ mod tests {
             "durations reservation must be released when durations drops"
         );
 
-        // 2. Mp4Writer::set_video_durations accounts for the writer copy's actual live capacity
-        //    and releases the reservation when the writer drops.
+        // 2. Mp4Writer accounts for ALL writer per-sample vectors (video sizes,
+        //    keyframes, composition_offsets, durations, audio sizes, audio durations)
+        //    and releases every reservation on finish/drop; read_tracks_budgeted
+        //    accounts for all parsed per-sample metadata; inspect_tracks_streaming
+        //    uses O(1) memory with zero per-sample ledger entries.
         let tmp = std::env::temp_dir().join(format!(
             "disc-library-writer-dur-acct-{}.mp4",
             std::process::id()
@@ -1688,25 +1714,100 @@ mod tests {
                 &[],
             )
             .unwrap();
+            writer.set_picture_rate(1000, 40).unwrap();
+            let a_idx = writer.add_audio(crate::media_pipeline::mp4::AudioTrackSpec::aac(
+                "Main",
+                *b"eng",
+                48_000,
+                2,
+                [0x11, 0x90],
+            ));
             let dummy = [0u8, 0, 0, 1, 0x65];
             for _ in 0..count {
                 writer.write_video_sample(&dummy, true).unwrap();
             }
-            let durs = vec![100u32; count];
+            for _ in 0..count {
+                writer
+                    .write_audio_sample_with_duration(a_idx, &[0x21, 0x00, 0x49, 0x90], 1024)
+                    .unwrap();
+            }
+            let durs = vec![40u32; count];
             writer.set_video_durations(&durs).unwrap();
-            let writer_entries = find_scope("mp4_writer:video_durations:");
+            for prefix in [
+                "mp4_writer:video_sizes:",
+                "mp4_writer:video_keyframes:",
+                "mp4_writer:video_composition_offsets:",
+                "mp4_writer:video_durations:",
+                "mp4_writer:audio_sizes:",
+                "mp4_writer:audio_durations:",
+            ] {
+                let entries = find_scope(prefix);
+                assert!(
+                    entries
+                        .iter()
+                        .any(|(_, bytes)| *bytes >= (count * std::mem::size_of::<u32>()) as u64),
+                    "Mp4Writer must account for {prefix}: {entries:?}"
+                );
+            }
+            writer.finish().unwrap();
+        }
+        assert!(
+            find_scope("mp4_writer:").is_empty(),
+            "All Mp4Writer sample-table and moov reservations must release after finish: {:?}",
+            find_scope("mp4_writer:")
+        );
+
+        // Source parsing with read_tracks_budgeted accounts for all live per-sample tables
+        // and releases them on drop.
+        {
+            let budgeted =
+                crate::media_pipeline::mp4::read_tracks_budgeted(&tmp, false).unwrap();
+            assert_eq!(budgeted.len(), 2);
             assert!(
-                writer_entries
-                    .iter()
-                    .any(|(_, bytes)| *bytes >= (count * std::mem::size_of::<u32>()) as u64),
-                "Mp4Writer::set_video_durations must account for its live copy: {writer_entries:?}"
+                budgeted.reserved_bytes()
+                    >= (count * (4 + 4 + 8 + 4) + count * (4 + 4 + 8)) as u64,
+                "read_tracks_budgeted must account for all video+audio per-sample metadata, got {}",
+                budgeted.reserved_bytes()
+            );
+            assert!(
+                find_scope("mp4_reader:moov:").is_empty(),
+                "raw moov buffer lease must release once track parsing finishes"
+            );
+            assert!(
+                !find_scope("mp4_reader:sample_sizes:").is_empty()
+                    && !find_scope("mp4_reader:sample_offsets:").is_empty()
+                    && !find_scope("mp4_reader:sample_durations:").is_empty(),
+                "parsed per-sample leases must stay live while BudgetedMp4Tracks lives"
             );
         }
-        let _ = std::fs::remove_file(&tmp);
         assert!(
-            find_scope("mp4_writer:video_durations:").is_empty(),
-            "Mp4Writer duration reservation must be released when writer drops"
+            find_scope("mp4_reader:").is_empty(),
+            "All mp4_reader reservations must release when BudgetedMp4Tracks drops: {:?}",
+            find_scope("mp4_reader:")
         );
+
+        // Streaming inspection verifies video + audio track summaries in O(1) memory
+        // without creating any mp4_reader ledger reservations.
+        let summaries = crate::media_pipeline::mp4::inspect_tracks_streaming(&tmp).unwrap();
+        assert_eq!(summaries.len(), 2);
+        let sv = summaries.iter().find(|t| t.is_video()).unwrap();
+        let sa = summaries.iter().find(|t| t.is_audio()).unwrap();
+        assert_eq!(sv.sample_count, count as u64);
+        assert_eq!(sv.duration_ticks, (count as u64) * 40);
+        assert!(!sv.has_zero_sample_size);
+        assert_eq!(sa.sample_count, count as u64);
+        assert!(!sa.has_zero_sample_size);
+        assert!(
+            find_scope("mp4_reader:").is_empty(),
+            "inspect_tracks_streaming must not allocate per-sample budgeted tables"
+        );
+
+        // YOLO mode keeps read_tracks_budgeted uncapped with zero software ledger reservation.
+        let yolo_tracks =
+            crate::media_pipeline::mp4::read_tracks_budgeted(&tmp, true).unwrap();
+        assert_eq!(yolo_tracks.reserved_bytes(), 0);
+        drop(yolo_tracks);
+        let _ = std::fs::remove_file(&tmp);
 
         // 3. YOLO mode leaves software budget caps uncapped while fallible allocation stays active.
         let yolo_vec: render::AccountedVec<u32> =

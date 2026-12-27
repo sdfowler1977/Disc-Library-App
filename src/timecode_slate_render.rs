@@ -116,7 +116,7 @@ const DIGIT_SEGMENTS: [u8; 10] = [
 pub const PEAK: u16 = u16::MAX;
 
 /// A memory-budget reservation released automatically on drop.
-pub use crate::memory_budget::BudgetLease as MemoryLease;
+pub use crate::memory_budget::{AccountedVec, BudgetLease as MemoryLease};
 
 /// Reserves `bytes` against the active R16 memory budget when not in YOLO mode.
 ///
@@ -126,111 +126,6 @@ pub use crate::memory_budget::BudgetLease as MemoryLease;
 /// `try_reserve_exact`.
 pub fn reserve_memory(bytes: u64, yolo: bool) -> R<MemoryLease> {
     MemoryLease::reserve("timecode_slate", bytes, yolo)
-}
-
-/// A heap vector paired with an R16 memory-budget reservation tracking its
-/// actual live capacity (`vec.capacity() * size_of::<T>()`).
-///
-/// `vec` is declared before `lease` so the heap allocation is always freed
-/// before its ledger reservation is released. In YOLO mode software budget
-/// caps remain uncapped while fallible allocation still guards against OOM.
-pub struct AccountedVec<T> {
-    vec: Vec<T>,
-    lease: MemoryLease,
-    scope: &'static str,
-    yolo: bool,
-}
-
-impl<T> AccountedVec<T> {
-    /// Allocates an empty vector with exact initial capacity `cap`, reserving
-    /// estimated bytes up front and syncing the lease to the allocator's
-    /// actual live capacity immediately afterward.
-    pub fn try_with_exact_capacity(
-        cap: usize,
-        scope: &'static str,
-        what: &str,
-        yolo: bool,
-    ) -> R<Self> {
-        let elem_bytes = std::mem::size_of::<T>() as u64;
-        let requested_bytes = (cap as u64)
-            .checked_mul(elem_bytes)
-            .ok_or_else(|| format!("Byte count for {what} overflows memory accounting"))?;
-        let mut lease = MemoryLease::reserve(scope, requested_bytes, yolo)?;
-        let mut vec = Vec::new();
-        vec.try_reserve_exact(cap)
-            .map_err(|error| format!("Could not allocate {what}: {error}"))?;
-        let live_bytes = (vec.capacity() as u64)
-            .checked_mul(elem_bytes)
-            .ok_or_else(|| format!("Live capacity for {what} overflows memory accounting"))?;
-        lease.resize(scope, live_bytes, yolo)?;
-        Ok(Self {
-            vec,
-            lease,
-            scope,
-            yolo,
-        })
-    }
-
-    /// Pushes one element, reserving and syncing live capacity whenever the
-    /// underlying buffer has to grow.
-    pub fn push(&mut self, value: T) -> R<()> {
-        if self.vec.len() == self.vec.capacity() {
-            let elem_bytes = std::mem::size_of::<T>() as u64;
-            let next_cap = self
-                .vec
-                .capacity()
-                .checked_mul(2)
-                .unwrap_or_else(|| self.vec.len().saturating_add(1))
-                .max(self.vec.len().saturating_add(1));
-            let est_bytes = (next_cap as u64)
-                .checked_mul(elem_bytes)
-                .ok_or("Vector growth overflows memory accounting")?;
-            let prev_live_bytes = (self.vec.capacity() as u64)
-                .checked_mul(elem_bytes)
-                .ok_or("Vector capacity overflows memory accounting")?;
-            self.lease.resize(self.scope, est_bytes, self.yolo)?;
-            if let Err(error) = self.vec.try_reserve(1) {
-                let _ = self.lease.resize(self.scope, prev_live_bytes, self.yolo);
-                return Err(format!("Could not grow accounted buffer: {error}"));
-            }
-            self.vec.push(value);
-            let live_bytes = (self.vec.capacity() as u64)
-                .checked_mul(elem_bytes)
-                .ok_or("Vector live capacity overflows memory accounting")?;
-            self.lease.resize(self.scope, live_bytes, self.yolo)?;
-        } else {
-            self.vec.push(value);
-        }
-        Ok(())
-    }
-
-    /// Number of initialized elements.
-    pub fn len(&self) -> usize {
-        self.vec.len()
-    }
-
-    /// Live allocated element capacity.
-    #[allow(dead_code)]
-    pub fn capacity(&self) -> usize {
-        self.vec.capacity()
-    }
-
-    /// Shared slice view of the elements.
-    pub fn as_slice(&self) -> &[T] {
-        &self.vec
-    }
-
-    /// Transfers ownership of the backing `Vec` and its active `MemoryLease`.
-    pub fn into_parts(self) -> (Vec<T>, MemoryLease) {
-        (self.vec, self.lease)
-    }
-}
-
-impl<T: Ord> AccountedVec<T> {
-    /// Sorts elements in place without extra heap allocation.
-    pub fn sort_unstable(&mut self) {
-        self.vec.sort_unstable();
-    }
 }
 
 /// Allocates a vector of `len` copies of `zero` using fallible reservation.

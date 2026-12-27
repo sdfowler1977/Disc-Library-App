@@ -76,7 +76,9 @@ fn scratch(name: &str) -> ScratchDir {
 
 fn process(dir: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
-    command.env("DISC_LIBRARY_DATA", dir);
+    command
+        .env("DISC_LIBRARY_DATA", dir)
+        .env("XDG_DATA_HOME", dir);
     command
 }
 
@@ -1738,29 +1740,93 @@ fn video_burn_honors_user_configured_accelerator_scheduling_and_yolo_memory_mode
     }
     writer.finish().unwrap();
 
-    // 1. Default scheduling enables accelerators per R20 (not hardcoded false).
-    let out_default = dir.join("accel_default.mp4");
-    let default_receipt = operation(
-        dir.path(),
-        json!({
-            "action": "burn",
-            "burn_in": true,
-            "source": src_mp4.to_string_lossy(),
-            "output": out_default.to_string_lossy(),
-            "safe_areas": false,
-        }),
-    );
-    assert_eq!(
-        default_receipt["accelerators_enabled"], true,
-        "video burn must use configured accelerator scheduling (enabled by default)"
-    );
+    // 1. Default scheduling enables accelerators per policy (R20), attempts a
+    //    compatible in-house hardware encoder when eligible, and ALWAYS reports
+    //    the actual execution device from the encoder receipt (never reporting
+    //    accelerators_enabled=true when encoding ran on CPU).
+    //    Also test a >= 128x128 limited-range source that is eligible for HW probing.
+    let src_hw_eligible = dir.join("hw_eligible_160x128.mp4");
+    {
+        let mut cfg = H264EncoderConfig::new(160, 128, 25, 1200);
+        cfg.rate_control = RateControlMode::Crf { crf: 18 };
+        cfg.full_range = false;
+        let mut enc2 = RealH264Encoder::with_config(cfg);
+        let mut writer2 =
+            Mp4Writer::create(&src_hw_eligible, 160, 128, 25, &MediaTags::default(), &[]).unwrap();
+        writer2.set_picture_rate(25, 1).unwrap();
+        writer2.set_video_config(enc2.avcc_record());
+        let y2 = vec![80u8; 160 * 128];
+        let u2 = vec![128u8; 160 * 128 / 4];
+        let v2 = vec![128u8; 160 * 128 / 4];
+        for i in 0..3u64 {
+            let (sample, _) = enc2.encode_yuv420p(&topology, &y2, &u2, &v2, i * 40_000, i == 0);
+            writer2
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .unwrap();
+        }
+        writer2.finish().unwrap();
+    }
 
-    // 2. CLI `--accelerator cpu` explicitly disables accelerators.
+    for (label, source_path) in [
+        ("small_64x64", &src_mp4),
+        ("hw_eligible_160x128", &src_hw_eligible),
+    ] {
+        let out_default = dir.join(format!("accel_default_{label}.mp4"));
+        let default_receipt = operation(
+            dir.path(),
+            json!({
+                "action": "burn",
+                "burn_in": true,
+                "source": source_path.to_string_lossy(),
+                "output": out_default.to_string_lossy(),
+                "safe_areas": false,
+            }),
+        );
+        assert_eq!(
+            default_receipt["accelerators_policy_enabled"], true,
+            "{label}: default scheduling policy must permit accelerators per R20"
+        );
+        let hw_used = default_receipt["hardware_accelerated"]
+            .as_bool()
+            .expect("hardware_accelerated bool");
+        assert_eq!(
+            default_receipt["accelerators_enabled"], hw_used,
+            "{label}: accelerators_enabled must equal actual hardware_accelerated execution, never policy flag alone"
+        );
+        let dev = default_receipt["execution_device"]
+            .as_str()
+            .expect("execution_device string");
+        let eng = default_receipt["execution_engine"]
+            .as_str()
+            .expect("execution_engine string");
+        if hw_used {
+            assert!(
+                dev.starts_with("gpu:"),
+                "{label}: hardware receipt must name GPU device, got {dev}"
+            );
+            assert_eq!(default_receipt["fallback_used"], false);
+        } else {
+            assert_eq!(
+                dev, "cpu:0",
+                "{label}: CPU fallback must report actual cpu:0 device from encoder receipt"
+            );
+            assert_eq!(eng, "owned-h264-dct-cavlc");
+            assert_eq!(default_receipt["fallback_used"], true);
+            assert!(
+                default_receipt["fallback_reason"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+                "{label}: CPU fallback must carry a truthful fallback_reason: {default_receipt}"
+            );
+        }
+    }
+
+    // 2. CLI `--accelerator cpu` explicitly disables accelerators (no fallback).
     let out_cpu_cli = dir.join("accel_cpu_cli.mp4");
     let cpu_req = json!({
         "action": "burn",
         "burn_in": true,
-        "source": src_mp4.to_string_lossy(),
+        "source": src_hw_eligible.to_string_lossy(),
         "output": out_cpu_cli.to_string_lossy(),
         "safe_areas": false,
     })
@@ -1769,10 +1835,13 @@ fn video_burn_honors_user_configured_accelerator_scheduling_and_yolo_memory_mode
         dir.path(),
         &["--accelerator", "cpu", "--timecode-slate", &cpu_req],
     );
-    assert_eq!(
-        cpu_receipt["accelerators_enabled"], false,
-        "`--accelerator cpu` must disable accelerators in timecode_slate video burn"
-    );
+    assert_eq!(cpu_receipt["accelerators_policy_enabled"], false);
+    assert_eq!(cpu_receipt["accelerators_enabled"], false);
+    assert_eq!(cpu_receipt["hardware_accelerated"], false);
+    assert_eq!(cpu_receipt["execution_device"], "cpu:0");
+    assert_eq!(cpu_receipt["execution_engine"], "owned-h264-dct-cavlc");
+    assert_eq!(cpu_receipt["fallback_used"], false);
+    assert!(cpu_receipt["fallback_reason"].is_null());
 
     // 3. Persisted `enc.device=cpu` disables accelerators without CLI flag.
     cli(dir.path(), &["--settings-set", "enc.device=cpu"]);
@@ -1782,17 +1851,19 @@ fn video_burn_honors_user_configured_accelerator_scheduling_and_yolo_memory_mode
         json!({
             "action": "burn",
             "burn_in": true,
-            "source": src_mp4.to_string_lossy(),
+            "source": src_hw_eligible.to_string_lossy(),
             "output": out_cpu_cfg.to_string_lossy(),
             "safe_areas": false,
         }),
     );
-    assert_eq!(
-        cfg_receipt["accelerators_enabled"], false,
-        "persisted `enc.device=cpu` must disable accelerators in timecode_slate video burn"
-    );
+    assert_eq!(cfg_receipt["accelerators_policy_enabled"], false);
+    assert_eq!(cfg_receipt["accelerators_enabled"], false);
+    assert_eq!(cfg_receipt["hardware_accelerated"], false);
+    assert_eq!(cfg_receipt["execution_device"], "cpu:0");
+    assert_eq!(cfg_receipt["fallback_used"], false);
 
-    // 4. Tight memory ceiling refuses Standard burn cleanly while YOLO remains uncapped.
+    // 4. Tight memory ceiling refuses Standard burn cleanly (including MP4
+    //    per-sample metadata parsing/writing) while YOLO remains uncapped.
     let mem_dir = scratch("timecode-slate-tight-budget");
     cli(
         mem_dir.path(),
@@ -1847,6 +1918,266 @@ fn video_burn_honors_user_configured_accelerator_scheduling_and_yolo_memory_mode
     );
     assert_eq!(yolo_cli_receipt["frames"], 3);
     assert!(out_yolo_cli.is_file());
+
+    // 5. Real multi-frame MP4 whose single-frame working set fits inside the
+    //    configured Standard ceiling (16x16 * 48 = 12,288 bytes < 16,384 bytes)
+    //    MUST still be refused when its per-sample MP4 metadata tables exceed
+    //    the ceiling, and MUST succeed uncapped in YOLO mode.
+    let meta_mp4 = dir.join("many_samples_16x16.mp4");
+    {
+        let mut cfg = H264EncoderConfig::new(16, 16, 25, 800);
+        cfg.rate_control = RateControlMode::Crf { crf: 24 };
+        let mut enc_small = RealH264Encoder::with_config(cfg);
+        let mut writer_small =
+            Mp4Writer::create(&meta_mp4, 16, 16, 25, &MediaTags::default(), &[]).unwrap();
+        writer_small.set_picture_rate(25, 1).unwrap();
+        writer_small.set_video_config(enc_small.avcc_record());
+        let y_s = vec![64u8; 16 * 16];
+        let u_s = vec![128u8; 8 * 8];
+        let v_s = vec![128u8; 8 * 8];
+        let (idr, _) = enc_small.encode_yuv420p(&topology, &y_s, &u_s, &v_s, 0, true);
+        for _ in 0..500usize {
+            writer_small
+                .write_video_sample(&idr.avcc_sample, true)
+                .unwrap();
+        }
+        writer_small.finish().unwrap();
+    }
+    let meta_budget_dir = scratch("timecode-slate-mp4-metadata-budget");
+    cli(
+        meta_budget_dir.path(),
+        &["--settings-set", "memory_budget.ceiling_bytes=16384"],
+    );
+    let out_meta_refused = meta_budget_dir.join("meta_std_refused.mp4");
+    let meta_err = refused(
+        meta_budget_dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": meta_mp4.to_string_lossy(),
+            "output": out_meta_refused.to_string_lossy(),
+            "safe_areas": false,
+        }),
+    );
+    assert!(
+        meta_err.contains("memory") || meta_err.contains("budget"),
+        "MP4 per-sample metadata exceeding ceiling must refuse in Standard mode: {meta_err}"
+    );
+    assert!(!out_meta_refused.exists());
+
+    let out_meta_yolo = meta_budget_dir.join("meta_yolo_ok.mp4");
+    let meta_yolo_receipt = operation(
+        meta_budget_dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": meta_mp4.to_string_lossy(),
+            "output": out_meta_yolo.to_string_lossy(),
+            "safe_areas": false,
+            "yolo": true,
+        }),
+    );
+    assert_eq!(meta_yolo_receipt["frames"], 500);
+    assert!(out_meta_yolo.is_file());
+}
+
+#[test]
+fn missing_or_unwritable_descriptive_report_never_blocks_media_execution() {
+    use disc_library::media_pipeline::{
+        compute::ComputeTopology,
+        h264::{H264EncoderConfig, RateControlMode, RealH264Encoder},
+        mp4::{self, Mp4Writer},
+        types::{MediaTags, MemoryPolicy},
+    };
+
+    let dir = scratch("timecode-slate-report-decoupled");
+    let src_ppm = write_fixture(dir.path(), "source.ppm");
+    let src_mp4 = dir.join("clip.mp4");
+    {
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut cfg = H264EncoderConfig::new(160, 96, 25, 1000);
+        cfg.rate_control = RateControlMode::Crf { crf: 18 };
+        let mut enc = RealH264Encoder::with_config(cfg);
+        let mut writer =
+            Mp4Writer::create(&src_mp4, 160, 96, 25, &MediaTags::default(), &[]).unwrap();
+        writer.set_picture_rate(1000, 40).unwrap();
+        writer.set_video_config(enc.avcc_record());
+        let y = vec![70u8; 160 * 96];
+        let u = vec![128u8; 160 * 96 / 4];
+        let v = vec![128u8; 160 * 96 / 4];
+        for i in 0..3u64 {
+            let (sample, _) = enc.encode_yuv420p(&topology, &y, &u, &v, i * 40_000, i == 0);
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .unwrap();
+        }
+        writer.set_video_durations(&[40, 80, 40]).unwrap();
+        writer.finish().unwrap();
+    }
+
+    // 1. Missing parent directory for optional `report` MUST NOT block video burn.
+    let missing_dir = dir.join("does-not-exist-parent");
+    let missing_report = missing_dir.join("report.json");
+    let out_video = dir.join("burned_despite_missing_report_parent.mp4");
+    let video_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_mp4.to_string_lossy(),
+            "output": out_video.to_string_lossy(),
+            "report": missing_report.to_string_lossy(),
+            "safe_areas": false,
+        }),
+    );
+    assert!(
+        out_video.is_file(),
+        "missing descriptive report parent must never block MP4 output creation"
+    );
+    let out_tracks = mp4::read_tracks(&out_video).unwrap();
+    let out_vid = out_tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(out_vid.sample_durations, vec![40, 80, 40]);
+    assert_eq!(out_vid.duration_ticks, 160);
+    assert_eq!(video_receipt["report_written"], false);
+    assert!(
+        video_receipt["report_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("does not exist") || e.contains("inaccessible")),
+        "descriptive report failure must be reported separately: {video_receipt}"
+    );
+    assert!(!missing_dir.exists(), "missing report parent must not be created implicitly");
+    assert!(!missing_report.exists());
+
+    // 2. Missing report parent on still burn, slate, and guides also produces media cleanly.
+    let out_still = dir.join("still_despite_missing_report.ppm");
+    let still_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_ppm.to_string_lossy(),
+            "output": out_still.to_string_lossy(),
+            "report": missing_report.to_string_lossy(),
+            "safe_areas": false,
+        }),
+    );
+    assert!(out_still.is_file());
+    assert_eq!(still_receipt["report_written"], false);
+    assert!(still_receipt["report_error"].is_string());
+
+    let out_slate = dir.join("slate_despite_missing_report.ppm");
+    let slate_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "slate",
+            "burn_in": true,
+            "output": out_slate.to_string_lossy(),
+            "report": missing_report.to_string_lossy(),
+            "width": WIDTH,
+            "height": HEIGHT,
+        }),
+    );
+    assert!(out_slate.is_file());
+    assert_eq!(slate_receipt["report_written"], false);
+    assert!(slate_receipt["report_error"].is_string());
+
+    let out_guides = dir.join("guides_despite_missing_report.png");
+    let guides_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "guides",
+            "burn_in": true,
+            "output": out_guides.to_string_lossy(),
+            "report": missing_report.to_string_lossy(),
+            "width": WIDTH,
+            "height": HEIGHT,
+        }),
+    );
+    assert!(out_guides.is_file());
+    assert_eq!(guides_receipt["report_written"], false);
+    assert!(guides_receipt["report_error"].is_string());
+
+    // 3. Pre-existing report file is never overwritten, yet media output still succeeds.
+    let existing_report = dir.join("existing_report.json");
+    fs::write(&existing_report, b"{\"prior\":true}").unwrap();
+    let out_with_existing_report = dir.join("burned_with_existing_report.ppm");
+    let existing_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_ppm.to_string_lossy(),
+            "output": out_with_existing_report.to_string_lossy(),
+            "report": existing_report.to_string_lossy(),
+            "safe_areas": false,
+        }),
+    );
+    assert!(out_with_existing_report.is_file());
+    assert_eq!(fs::read(&existing_report).unwrap(), b"{\"prior\":true}");
+    assert_eq!(existing_receipt["report_written"], false);
+    assert!(
+        existing_receipt["report_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("already exists")),
+        "existing report refusal must appear in report_error: {existing_receipt}"
+    );
+
+    // 4. Report path equal to output path produces intact media and records report_error
+    //    without clobbering the media file.
+    let same_path = dir.join("same_out.ppm");
+    let same_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_ppm.to_string_lossy(),
+            "output": same_path.to_string_lossy(),
+            "report": same_path.to_string_lossy(),
+            "safe_areas": false,
+        }),
+    );
+    let (w, h, _) = read_picture(&same_path);
+    assert_eq!((w, h), (WIDTH, HEIGHT));
+    assert_eq!(same_receipt["report_written"], false);
+    assert!(same_receipt["report_error"].is_string());
+
+    // 5. MCP served surface exhibits the exact same decoupled behavior and remains
+    //    healthy for subsequent valid requests (scoped-failure isolation).
+    let serve_data = scratch("timecode-slate-mcp-report-isolation");
+    let serve = Serve::start_in(serve_data.path());
+    let mcp_out = dir.join("mcp_burned_missing_report.ppm");
+    let mcp_res = serve.structured(
+        "timecode_slate",
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_ppm.to_string_lossy(),
+            "output": mcp_out.to_string_lossy(),
+            "report": missing_report.to_string_lossy(),
+            "safe_areas": false,
+        }),
+    );
+    assert!(mcp_out.is_file());
+    assert_eq!(mcp_res["report_written"], false);
+    assert!(mcp_res["report_error"].is_string());
+
+    let mcp_ok_out = dir.join("mcp_followup_ok.ppm");
+    let mcp_ok_report = dir.join("mcp_followup_ok.json");
+    let mcp_ok = serve.structured(
+        "timecode_slate",
+        json!({
+            "action": "burn",
+            "burn_in": true,
+            "source": src_ppm.to_string_lossy(),
+            "output": mcp_ok_out.to_string_lossy(),
+            "report": mcp_ok_report.to_string_lossy(),
+            "safe_areas": false,
+        }),
+    );
+    assert!(mcp_ok_out.is_file());
+    assert!(mcp_ok_report.is_file());
+    assert_eq!(mcp_ok["report_written"], true);
+    assert!(mcp_ok.get("report_error").is_none());
 }
 
 #[test]
@@ -1924,6 +2255,7 @@ impl Serve {
             .arg("--serve")
             .arg(port.to_string())
             .env("DISC_LIBRARY_DATA", data)
+            .env("XDG_DATA_HOME", data)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = command.spawn().unwrap();

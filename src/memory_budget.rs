@@ -959,6 +959,283 @@ impl Drop for BudgetLease {
     }
 }
 
+/// A heap vector paired with an R16 [`BudgetLease`] tracking its actual live
+/// capacity (`vec.capacity() * size_of::<T>()`).
+///
+/// `vec` is declared before `lease` so the heap allocation is always freed
+/// before its ledger reservation is released. In YOLO mode software budget
+/// caps remain uncapped while fallible reservation still guards against OOM.
+#[derive(Debug)]
+pub struct AccountedVec<T> {
+    vec: Vec<T>,
+    lease: BudgetLease,
+    scope: &'static str,
+    yolo: bool,
+}
+
+impl<T> AccountedVec<T> {
+    /// Creates an empty vector with zero reserved bytes.
+    pub fn new(scope: &'static str, yolo: bool) -> Self {
+        Self {
+            vec: Vec::new(),
+            lease: BudgetLease::empty(),
+            scope,
+            yolo,
+        }
+    }
+
+    /// Allocates an empty vector with exact initial capacity `cap`, reserving
+    /// estimated bytes up front and syncing the lease to the allocator's
+    /// actual live capacity immediately afterward.
+    pub fn try_with_exact_capacity(
+        cap: usize,
+        scope: &'static str,
+        what: &str,
+        yolo: bool,
+    ) -> Result<Self, String> {
+        let elem_bytes = std::mem::size_of::<T>() as u64;
+        let requested_bytes = (cap as u64)
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Byte count for {what} overflows memory accounting"))?;
+        let mut lease = BudgetLease::reserve(scope, requested_bytes, yolo)?;
+        let mut vec = Vec::new();
+        vec.try_reserve_exact(cap)
+            .map_err(|error| format!("Could not allocate {what}: {error}"))?;
+        let live_bytes = (vec.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Live capacity for {what} overflows memory accounting"))?;
+        lease.resize(scope, live_bytes, yolo)?;
+        Ok(Self {
+            vec,
+            lease,
+            scope,
+            yolo,
+        })
+    }
+
+    /// Wraps an already-allocated vector and reservation, syncing the lease to
+    /// the vector's exact live capacity.
+    pub fn from_parts(
+        vec: Vec<T>,
+        mut lease: BudgetLease,
+        scope: &'static str,
+        yolo: bool,
+    ) -> Result<Self, String> {
+        let elem_bytes = std::mem::size_of::<T>() as u64;
+        let live_bytes = (vec.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or("Vector live capacity overflows memory accounting")?;
+        lease.resize(scope, live_bytes, yolo)?;
+        Ok(Self {
+            vec,
+            lease,
+            scope,
+            yolo,
+        })
+    }
+
+    /// Updates the YOLO policy for this vector, immediately releasing or
+    /// syncing its reservation to match current live capacity.
+    pub fn set_yolo(&mut self, yolo: bool) -> Result<(), String> {
+        self.yolo = yolo;
+        let elem_bytes = std::mem::size_of::<T>() as u64;
+        let live_bytes = (self.vec.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or("Vector live capacity overflows memory accounting")?;
+        self.lease.resize(self.scope, live_bytes, self.yolo)
+    }
+
+    /// Ensures capacity for at least `additional` more elements, accounting
+    /// for the resulting live allocation before committing it.
+    pub fn try_reserve_exact(&mut self, additional: usize, what: &str) -> Result<(), String> {
+        let needed = self
+            .vec
+            .len()
+            .checked_add(additional)
+            .ok_or_else(|| format!("Capacity for {what} overflows address space"))?;
+        if needed <= self.vec.capacity() {
+            return Ok(());
+        }
+        let elem_bytes = std::mem::size_of::<T>() as u64;
+        let prev_live_bytes = (self.vec.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Capacity for {what} overflows memory accounting"))?;
+        let est_bytes = (needed as u64)
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Byte count for {what} overflows memory accounting"))?;
+        self.lease.resize(self.scope, est_bytes, self.yolo)?;
+        if let Err(error) = self.vec.try_reserve_exact(additional) {
+            let _ = self.lease.resize(self.scope, prev_live_bytes, self.yolo);
+            return Err(format!("Could not allocate {what}: {error}"));
+        }
+        let live_bytes = (self.vec.capacity() as u64)
+            .checked_mul(elem_bytes)
+            .ok_or_else(|| format!("Live capacity for {what} overflows memory accounting"))?;
+        self.lease.resize(self.scope, live_bytes, self.yolo)
+    }
+
+    /// Pushes one element, reserving and syncing live capacity whenever the
+    /// underlying buffer has to grow.
+    pub fn push(&mut self, value: T) -> Result<(), String> {
+        if self.vec.len() == self.vec.capacity() {
+            let elem_bytes = std::mem::size_of::<T>() as u64;
+            let next_cap = self
+                .vec
+                .capacity()
+                .checked_mul(2)
+                .unwrap_or_else(|| self.vec.len().saturating_add(1))
+                .max(self.vec.len().saturating_add(1));
+            let est_bytes = (next_cap as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector growth overflows memory accounting")?;
+            let prev_live_bytes = (self.vec.capacity() as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector capacity overflows memory accounting")?;
+            self.lease.resize(self.scope, est_bytes, self.yolo)?;
+            if let Err(error) = self.vec.try_reserve(1) {
+                let _ = self.lease.resize(self.scope, prev_live_bytes, self.yolo);
+                return Err(format!("Could not grow accounted buffer: {error}"));
+            }
+            self.vec.push(value);
+            let live_bytes = (self.vec.capacity() as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector live capacity overflows memory accounting")?;
+            self.lease.resize(self.scope, live_bytes, self.yolo)?;
+        } else {
+            self.vec.push(value);
+        }
+        Ok(())
+    }
+
+    /// Pops the last element without shrinking capacity.
+    pub fn pop(&mut self) -> Option<T> {
+        self.vec.pop()
+    }
+
+    /// Frees the backing buffer and releases its memory-budget reservation.
+    pub fn clear_and_release(&mut self) {
+        self.vec = Vec::new();
+        self.lease.release();
+    }
+
+    /// Number of initialized elements.
+    pub fn len(&self) -> usize {
+        self.vec.len()
+    }
+
+    /// True when the vector has no elements.
+    pub fn is_empty(&self) -> bool {
+        self.vec.is_empty()
+    }
+
+    /// Live allocated element capacity.
+    pub fn capacity(&self) -> usize {
+        self.vec.capacity()
+    }
+
+    /// Bytes currently reserved in the shared ledger for this vector.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.lease.reserved_bytes()
+    }
+
+    /// Shared slice view of the elements.
+    pub fn as_slice(&self) -> &[T] {
+        &self.vec
+    }
+
+    /// Mutable slice view of the elements.
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.vec
+    }
+
+    /// Transfers ownership of the backing `Vec` and its active `BudgetLease`.
+    pub fn into_parts(self) -> (Vec<T>, BudgetLease) {
+        (self.vec, self.lease)
+    }
+}
+
+impl<T: Copy> AccountedVec<T> {
+    /// Appends every element of `slice`, reserving growth capacity up front.
+    pub fn extend_from_slice(&mut self, slice: &[T]) -> Result<(), String> {
+        if slice.is_empty() {
+            return Ok(());
+        }
+        let needed = self
+            .vec
+            .len()
+            .checked_add(slice.len())
+            .ok_or("Accounted buffer append overflows address space")?;
+        if needed > self.vec.capacity() {
+            let elem_bytes = std::mem::size_of::<T>() as u64;
+            let next_cap = self
+                .vec
+                .capacity()
+                .checked_mul(2)
+                .unwrap_or(needed)
+                .max(needed);
+            let prev_live_bytes = (self.vec.capacity() as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector capacity overflows memory accounting")?;
+            let est_bytes = (next_cap as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector growth overflows memory accounting")?;
+            self.lease.resize(self.scope, est_bytes, self.yolo)?;
+            if let Err(error) = self.vec.try_reserve(slice.len()) {
+                let _ = self.lease.resize(self.scope, prev_live_bytes, self.yolo);
+                return Err(format!("Could not grow accounted buffer: {error}"));
+            }
+            self.vec.extend_from_slice(slice);
+            let live_bytes = (self.vec.capacity() as u64)
+                .checked_mul(elem_bytes)
+                .ok_or("Vector live capacity overflows memory accounting")?;
+            self.lease.resize(self.scope, live_bytes, self.yolo)?;
+        } else {
+            self.vec.extend_from_slice(slice);
+        }
+        Ok(())
+    }
+
+    /// Appends `count` copies of `value` with upfront capacity reservation.
+    pub fn extend_repeat_n(&mut self, value: T, count: usize, what: &str) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.try_reserve_exact(count, what)?;
+        self.vec.extend(std::iter::repeat_n(value, count));
+        Ok(())
+    }
+
+    /// Resizes the vector to `len` elements filled with `value`.
+    pub fn resize_filled(&mut self, len: usize, value: T, what: &str) -> Result<(), String> {
+        if len > self.vec.len() {
+            self.try_reserve_exact(len - self.vec.len(), what)?;
+        }
+        self.vec.resize(len, value);
+        Ok(())
+    }
+}
+
+impl<T: Ord> AccountedVec<T> {
+    /// Sorts elements in place without extra heap allocation.
+    pub fn sort_unstable(&mut self) {
+        self.vec.sort_unstable();
+    }
+}
+
+impl<T> std::ops::Deref for AccountedVec<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.vec
+    }
+}
+
+impl<T> std::ops::DerefMut for AccountedVec<T> {
+    fn deref_mut(&mut self) -> &mut [T] {
+        &mut self.vec
+    }
+}
+
 /// Load a module on demand against the running program's budget.
 pub fn load_shared(
     name: &str,

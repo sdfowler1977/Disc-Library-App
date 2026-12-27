@@ -19,9 +19,10 @@ use crate::media_pipeline::{
     self,
     compute::ComputeTopology,
     h264::{BaselineH264Decoder, H264EncoderConfig, RateControlMode, RealH264Encoder},
-    mp4::{self, AudioTrackSpec, Mp4Brand, Mp4Track, Mp4Writer},
+    mp4::{self, AudioTrackSpec, Mp4Brand, Mp4Track, Mp4TrackSummary, Mp4Writer},
     prores, MediaTags,
 };
+use crate::screen_capture::studio::recorder::LiveVideoEncoder;
 
 use super::render::{reserve_memory, try_zeroed_vec, AccountedVec, MemoryLease, Picture};
 use super::{FrameRate, R, Settings};
@@ -46,8 +47,21 @@ pub struct BurnOutcome {
     pub last_timecode: String,
     /// The sound tracks the export carries.
     pub audio_tracks: usize,
-    /// Whether hardware accelerators were enabled by the active scheduling policy.
+    /// Whether hardware acceleration actually executed video encoding.
     pub accelerators_enabled: bool,
+    /// Whether the active user scheduling policy permitted hardware accelerators.
+    pub accelerators_policy_enabled: bool,
+    /// Whether a hardware encoder actually produced the output stream.
+    pub hardware_accelerated: bool,
+    /// Actual execution device reported by the encoder receipt (e.g. `"cpu:0"`,
+    /// `"gpu:nvenc"`, `"gpu:vaapi"`, `"gpu:vulkan_video"`, `"gpu:media_foundation"`).
+    pub execution_device: String,
+    /// Actual encoder engine reported by the encoder receipt.
+    pub execution_engine: String,
+    /// True when policy enabled accelerators and encoding fell back to CPU.
+    pub fallback_used: bool,
+    /// Truthful reason why CPU fallback was used when `fallback_used` is true.
+    pub fallback_reason: Option<String>,
 }
 
 /// The file extension of a path, in lower case.
@@ -65,26 +79,25 @@ pub fn is_picture_path(path: &Path) -> bool {
     )
 }
 
-/// The rate a video track runs at.
+/// The rate a video track runs at, inspected in O(1) memory directly from disk.
 pub fn source_frame_rate(path: &Path) -> R<FrameRate> {
-    let tracks = mp4::read_tracks(path)?;
+    let tracks = mp4::inspect_tracks_streaming(path)?;
     let video = tracks
         .iter()
         .find(|track| track.is_video())
         .ok_or_else(|| format!("The source at {} carries no video track", path.display()))?;
-    track_frame_rate(video)
+    summary_frame_rate(video)
 }
 
 /// The rate a video track runs at, taken from the clock of the track and
 /// reduced to lowest terms (e.g. `90000/3003` -> `30000/1001`, `1000/40` -> `25/1`).
-fn track_frame_rate(video: &Mp4Track) -> R<FrameRate> {
+fn summary_frame_rate(video: &Mp4TrackSummary) -> R<FrameRate> {
     let timescale = video.timescale.max(1);
-    let delta = video
-        .sample_durations
-        .iter()
-        .copied()
-        .find(|&duration| duration > 0)
-        .unwrap_or(video.sample_delta);
+    let delta = if video.first_nonzero_delta > 0 {
+        video.first_nonzero_delta
+    } else {
+        video.sample_delta
+    };
     if delta == 0 {
         return Err("The video track of the source has no frame length".into());
     }
@@ -355,10 +368,45 @@ enum Source {
 
 /// The output video encoder.
 enum VideoEncoder {
-    /// 8-bit H.264 / AVC encoder.
+    /// Hardware H.264 / AVC encoder (Media Foundation, NVENC, Vulkan Video, or VA-API).
+    HardwareAvc {
+        encoder: Box<LiveVideoEncoder>,
+        pixel_buf: Vec<u8>,
+        pixel_lease: MemoryLease,
+        fps: u32,
+        written_samples: u64,
+        got_config: bool,
+        device_id: &'static str,
+        engine_label: String,
+    },
+    /// 8-bit pure-Rust multicore CPU H.264 / AVC encoder.
     Avc(Box<RealH264Encoder>),
-    /// Lossless 16-bit QuickTime PNG (`png `) encoder preserving 10/12/16-bit depth.
+    /// Lossless 16-bit QuickTime PNG (`png `) CPU encoder preserving 10/12/16-bit depth.
     LosslessPng,
+}
+
+/// Measured execution receipt captured from the actual encoder run.
+struct ActualEncoderReceipt {
+    device_id: String,
+    engine: String,
+    hardware_accelerated: bool,
+}
+
+enum BurnAttemptError {
+    HardwareFallback(String),
+    Fatal(String),
+}
+
+impl From<String> for BurnAttemptError {
+    fn from(message: String) -> Self {
+        Self::Fatal(message)
+    }
+}
+
+impl From<&str> for BurnAttemptError {
+    fn from(message: &str) -> Self {
+        Self::Fatal(message.to_string())
+    }
 }
 
 /// Resolves whether hardware accelerators are enabled under the user's active
@@ -430,6 +478,43 @@ pub fn burn_video(
     source_rate: &FrameRate,
     rate: &FrameRate,
 ) -> R<BurnOutcome> {
+    let policy_allows_accel = accelerators_enabled_by_policy();
+    match burn_video_attempt(
+        settings,
+        source,
+        source_rate,
+        rate,
+        policy_allows_accel,
+        policy_allows_accel,
+        None,
+    ) {
+        Ok(outcome) => Ok(outcome),
+        Err(BurnAttemptError::HardwareFallback(reason)) => burn_video_attempt(
+            settings,
+            source,
+            source_rate,
+            rate,
+            policy_allows_accel,
+            false,
+            Some(reason),
+        )
+        .map_err(|err| match err {
+            BurnAttemptError::Fatal(msg) | BurnAttemptError::HardwareFallback(msg) => msg,
+        }),
+        Err(BurnAttemptError::Fatal(msg)) => Err(msg),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn burn_video_attempt(
+    settings: &Settings,
+    source: &Path,
+    source_rate: &FrameRate,
+    rate: &FrameRate,
+    policy_allows_accel: bool,
+    try_hardware: bool,
+    prior_fallback_reason: Option<String>,
+) -> Result<BurnOutcome, BurnAttemptError> {
     let container = match extension(&settings.output).as_deref() {
         Some("mp4") => "mp4",
         Some("mov") => "mov",
@@ -437,19 +522,23 @@ pub fn burn_video(
             return Err(format!(
                 "The output at {} has unsupported extension '.{other}'; a video export needs a .mp4 or .mov output path",
                 settings.output.display()
-            ))
+            )
+            .into())
         }
         None => {
             return Err(format!(
                 "The output at {} has no file extension; a video export needs a .mp4 or .mov output path",
                 settings.output.display()
-            ))
+            )
+            .into())
         }
     };
 
     let first_frame = settings.first_frame(rate)?;
 
-    let tracks = mp4::read_tracks(source)?;
+    // Account for all source per-sample metadata against the active R16 memory
+    // budget (uncapped in YOLO mode) while the parsed track tables stay live.
+    let tracks = mp4::read_tracks_budgeted(source, settings.yolo)?;
     let video = tracks
         .iter()
         .find(|track| track.is_video())
@@ -463,7 +552,8 @@ pub fn burn_video(
         return Err(format!(
             "The video track dimensions {}x{} exceed MP4/MOV container limits",
             width, height
-        ));
+        )
+        .into());
     }
     let frame_count = video.sample_durations.len();
     if frame_count == 0 {
@@ -474,7 +564,8 @@ pub fn burn_video(
             "The video track sample table is inconsistent ({} sample sizes for {} sample durations)",
             video.sizes.len(),
             frame_count
-        ));
+        )
+        .into());
     }
     let media_timescale = video.timescale;
     if media_timescale == 0 {
@@ -511,7 +602,8 @@ pub fn burn_video(
         other => {
             return Err(format!(
                 "The source video is coded as {other:?}, which the burn-in cannot read; it reads H.264, H.265, ProRes and QuickTime PNG video"
-            ))
+            )
+            .into())
         }
     };
 
@@ -521,12 +613,14 @@ pub fn burn_video(
         return Err(format!(
             "The video track of the source is {} by {}, which is not an even size for H.264 4:2:0 encoding",
             width, height
-        ));
+        )
+        .into());
     }
     if high_depth && container != "mov" {
         return Err(format!(
             "Preserving {output_depth}-bit video precision requires a .mov output path (H.264 .mp4 output supports 8-bit only); choose a .mov output path or set output_depth to 8"
-        ));
+        )
+        .into());
     }
 
     // Validate audio tracks up front without decoding whole audio streams into RAM.
@@ -549,12 +643,13 @@ pub fn burn_video(
             other => {
                 return Err(format!(
                     "The source sound is coded as {other:?}, which the burn-in cannot carry; it carries AAC, AC-3 and ALAC sound"
-                ));
+                )
+                .into());
             }
         }
     }
 
-    let mut topology = media_pipeline::active_topology(accelerators_enabled_by_policy());
+    let mut topology = media_pipeline::active_topology(policy_allows_accel);
     topology.default_workers = settings.effective_workers();
     if settings.yolo {
         topology.memory.policy = media_pipeline::types::MemoryPolicy::Yolo;
@@ -618,8 +713,10 @@ pub fn burn_video(
         &MediaTags::default(),
         &[],
     )?;
+    writer.set_yolo(settings.yolo)?;
     writer.set_picture_rate(media_timescale, default_delta)?;
 
+    let mut fallback_reason = prior_fallback_reason;
     let (mut encoder, expected_fourcc, codec_name) = if high_depth {
         writer.set_brand(Mp4Brand::QuickTime);
         writer.set_video_codec(*b"png ", [0; 4], Vec::new());
@@ -632,24 +729,85 @@ pub fn burn_video(
                 true,
             );
         }
+        if policy_allows_accel && fallback_reason.is_none() {
+            fallback_reason = Some(
+                "16-bit lossless QuickTime PNG output uses pure-Rust CPU encoder".to_string(),
+            );
+        }
         (VideoEncoder::LosslessPng, "png ", "png")
     } else {
         let bitrate = (pixels * u64::from(rounded) / 4000).clamp(800, u32::MAX as u64) as u32;
-        let mut config = H264EncoderConfig::new(width as usize, height as usize, rounded, bitrate);
-        config.rate_control = RateControlMode::Crf { crf: 18 };
-        config.color_primaries = base_primaries.and_then(|v| u8::try_from(v).ok());
-        config.transfer_characteristics = base_transfer.and_then(|v| u8::try_from(v).ok());
-        config.matrix_coefficients = u8::try_from(base_matrix).ok();
-        config.full_range = base_full_range;
-        let enc = RealH264Encoder::with_config(config);
-        writer.set_video_config(enc.avcc_record());
         writer.set_color_info(
             base_primaries.unwrap_or(if base_matrix == 1 { 1 } else { 6 }),
             base_transfer.unwrap_or(if base_matrix == 1 { 1 } else { 6 }),
             base_matrix,
             base_full_range,
         );
-        (VideoEncoder::Avc(Box::new(enc)), "avc1", "h264")
+        let hw_encoder = if try_hardware {
+            if base_full_range || width < 128 || height < 128 {
+                if fallback_reason.is_none() {
+                    fallback_reason = Some(if base_full_range {
+                        "hardware H.264 NV12 encoder requires limited-range video; fell back to pure-Rust CPU encoder".to_string()
+                    } else {
+                        format!(
+                            "hardware H.264 encoder requires dimensions >= 128x128 (got {width}x{height}); fell back to pure-Rust CPU encoder"
+                        )
+                    });
+                }
+                None
+            } else {
+                let gop = rounded.max(1);
+                match LiveVideoEncoder::open_hardware_h264(
+                    width as usize,
+                    height as usize,
+                    rounded,
+                    bitrate,
+                    gop,
+                ) {
+                    Ok(hw) => Some(hw),
+                    Err(reason) => {
+                        if fallback_reason.is_none() {
+                            fallback_reason = Some(reason);
+                        }
+                        None
+                    }
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(hw) = hw_encoder {
+            let device_id = hw.execution_device_id();
+            let engine_label = hw.label();
+            let nv12_bytes = pixels.saturating_mul(3) / 2;
+            let pixel_lease = reserve_memory(nv12_bytes, settings.yolo)?;
+            (
+                VideoEncoder::HardwareAvc {
+                    encoder: Box::new(hw),
+                    pixel_buf: Vec::new(),
+                    pixel_lease,
+                    fps: rounded,
+                    written_samples: 0,
+                    got_config: false,
+                    device_id,
+                    engine_label,
+                },
+                "avc1",
+                "h264",
+            )
+        } else {
+            let mut config =
+                H264EncoderConfig::new(width as usize, height as usize, rounded, bitrate);
+            config.rate_control = RateControlMode::Crf { crf: 18 };
+            config.color_primaries = base_primaries.and_then(|v| u8::try_from(v).ok());
+            config.transfer_characteristics = base_transfer.and_then(|v| u8::try_from(v).ok());
+            config.matrix_coefficients = u8::try_from(base_matrix).ok();
+            config.full_range = base_full_range;
+            let enc = RealH264Encoder::with_config(config);
+            writer.set_video_config(enc.avcc_record());
+            (VideoEncoder::Avc(Box::new(enc)), "avc1", "h264")
+        }
     };
 
     // Declare every passthrough audio track before writing the first video sample.
@@ -700,7 +858,8 @@ pub fn burn_video(
             other => {
                 return Err(format!(
                     "The source sound is coded as {other:?}, which the burn-in cannot carry"
-                ))
+                )
+                .into())
             }
         };
         let index = writer.add_audio(spec);
@@ -722,6 +881,7 @@ pub fn burn_video(
     )?;
     let mut written = 0u64;
     let mut elapsed_ticks = 0u64;
+    let mut last_receipt: Option<ActualEncoderReceipt> = None;
 
     // Stream slate frames reusing a single Picture allocation.
     if settings.slate_frames > 0 {
@@ -734,7 +894,7 @@ pub fn burn_video(
             let reading =
                 super::timecode_at(first_frame + u64::from(index), rate, settings.drop_frame);
             super::apply_slate(&mut slate_picture, settings, &reading, rate);
-            write_video_frame(
+            let receipt = write_video_frame(
                 &mut writer,
                 &mut encoder,
                 &topology,
@@ -748,6 +908,7 @@ pub fn burn_video(
                 slate_frame_delta,
                 true,
             )?;
+            last_receipt = Some(receipt);
             elapsed_ticks = elapsed_ticks.saturating_add(u64::from(slate_frame_delta));
             written += 1;
         }
@@ -785,9 +946,11 @@ pub fn burn_video(
     // Stream source pictures one presentation frame at a time; only the codec's
     // bounded reorder window is ever resident.
     let mut sample_buf = Vec::new();
+    let mut sample_buf_lease = MemoryLease::empty();
     let mut pending_avc: HashMap<usize, (media_pipeline::h264::DecodedYuvFrame, MemoryLease)> =
         HashMap::new();
-    let mut ready_hevc: VecDeque<crate::legacy_footage::hevc::SignalPicture> = VecDeque::new();
+    let mut ready_hevc: VecDeque<(crate::legacy_footage::hevc::SignalPicture, MemoryLease)> =
+        VecDeque::new();
     let mut next = 0usize;
 
     for display_index in 0..order.len() {
@@ -811,6 +974,11 @@ pub fn burn_video(
             Source::Avc(avc) => {
                 while next <= target {
                     mp4::read_sample_into(&mut input, video, next, &mut sample_buf)?;
+                    sample_buf_lease.resize(
+                        "timecode_slate:sample_buf",
+                        sample_buf.capacity() as u64,
+                        settings.yolo,
+                    )?;
                     let decoded = avc.decode_avcc_sample(&sample_buf)?;
                     let yuv_bytes = (decoded.y.capacity()
                         + decoded.u.capacity()
@@ -852,20 +1020,40 @@ pub fn burn_video(
             Source::Hevc(hevc) => {
                 while ready_hevc.is_empty() && next < frame_count {
                     mp4::read_sample_into(&mut input, video, next, &mut sample_buf)?;
-                    ready_hevc.extend(hevc.push_signal(&sample_buf)?);
+                    sample_buf_lease.resize(
+                        "timecode_slate:sample_buf",
+                        sample_buf.capacity() as u64,
+                        settings.yolo,
+                    )?;
+                    for signal in hevc.push_signal(&sample_buf)? {
+                        let bytes = ((signal.y.capacity()
+                            + signal.u.capacity()
+                            + signal.v.capacity())
+                            * std::mem::size_of::<u16>()) as u64;
+                        let lease = reserve_memory(bytes, settings.yolo)?;
+                        ready_hevc.push_back((signal, lease));
+                    }
                     next += 1;
                 }
                 if ready_hevc.is_empty() {
-                    ready_hevc.extend(hevc.flush_signal());
+                    for signal in hevc.flush_signal() {
+                        let bytes = ((signal.y.capacity()
+                            + signal.u.capacity()
+                            + signal.v.capacity())
+                            * std::mem::size_of::<u16>()) as u64;
+                        let lease = reserve_memory(bytes, settings.yolo)?;
+                        ready_hevc.push_back((signal, lease));
+                    }
                 }
-                let signal = ready_hevc
+                let (signal, _signal_lease) = ready_hevc
                     .pop_front()
                     .ok_or_else(|| "The source video is missing a picture".to_string())?;
                 if signal.depth > 8 && output_depth <= 8 && settings.output_depth.is_none() {
                     return Err(format!(
                         "Decoded HEVC picture carries {}-bit samples, which exceeds the 8-bit encoder",
                         signal.depth
-                    ));
+                    )
+                    .into());
                 }
                 let (primaries, transfer, matrix, full_range) = resolve_colour(
                     signal.width as u32,
@@ -890,6 +1078,11 @@ pub fn burn_video(
             }
             Source::ProRes => {
                 mp4::read_sample_into(&mut input, video, target, &mut sample_buf)?;
+                sample_buf_lease.resize(
+                    "timecode_slate:sample_buf",
+                    sample_buf.capacity() as u64,
+                    settings.yolo,
+                )?;
                 let decoded = prores::decode_prores_frame(&sample_buf)?;
                 let vui = (
                     Some(u16::from(decoded.color.primaries)),
@@ -920,6 +1113,11 @@ pub fn burn_video(
             }
             Source::Png => {
                 mp4::read_sample_into(&mut input, video, target, &mut sample_buf)?;
+                sample_buf_lease.resize(
+                    "timecode_slate:sample_buf",
+                    sample_buf.capacity() as u64,
+                    settings.yolo,
+                )?;
                 let (frame, _) = crate::color_scopes::decode_still_picture(source, &sample_buf, false)?;
                 let w = u32::try_from(frame.width).map_err(|_| "PNG frame width overflows")?;
                 let h = u32::try_from(frame.height).map_err(|_| "PNG frame height overflows")?;
@@ -941,7 +1139,8 @@ pub fn burn_video(
             return Err(format!(
                 "Decoded source frame {} has dimensions {}x{}, which differs from track geometry {}x{}",
                 display_index, picture.width, picture.height, width, height
-            ));
+            )
+            .into());
         }
 
         let reading = super::timecode_at(
@@ -952,7 +1151,7 @@ pub fn burn_video(
         super::apply_overlays(&mut picture, settings, &reading, rate);
         // Encode AVC output frames using the output stream's declared matrix
         // and range so coded YUV levels always match the H.264 VUI and colr box.
-        write_video_frame(
+        let receipt = write_video_frame(
             &mut writer,
             &mut encoder,
             &topology,
@@ -966,13 +1165,50 @@ pub fn burn_video(
             frame_duration,
             display_index == 0,
         )?;
+        last_receipt = Some(receipt);
         elapsed_ticks = elapsed_ticks.saturating_add(u64::from(frame_duration));
         written += 1;
     }
 
-    // Release presentation-order table and its memory reservation immediately
-    // after the video loop completes.
+    // Flush any buffered hardware frames and verify hardware sample completeness.
+    if let VideoEncoder::HardwareAvc {
+        encoder: hw,
+        written_samples,
+        got_config,
+        engine_label,
+        ..
+    } = &mut encoder
+    {
+        for frame in hw.flush_frames() {
+            if let Some(avcc) = frame.config_record {
+                if !*got_config {
+                    writer.set_video_config(avcc);
+                    *got_config = true;
+                }
+            }
+            if let Err(err) = writer.write_video_sample(&frame.sample, frame.keyframe) {
+                return Err(BurnAttemptError::HardwareFallback(format!(
+                    "{engine_label} emitted sample rejected during flush: {err}"
+                )));
+            }
+            *written_samples += 1;
+        }
+        if !*got_config || *written_samples != written {
+            return Err(BurnAttemptError::HardwareFallback(format!(
+                "{engine_label} produced {} samples (expected {written}, config={got_config}); fell back to pure-Rust CPU encoder",
+                *written_samples
+            )));
+        }
+    }
+
+    // Release presentation-order table, decode buffers, and encoder buffers
+    // immediately after the video loop completes.
     drop(order);
+    drop(pending_avc);
+    drop(ready_hevc);
+    drop(sample_buf);
+    drop(sample_buf_lease);
+    drop(encoder);
 
     // Transfer ownership of the duration vector and its live-capacity memory
     // reservation directly into the writer (zero copy; released when writer drops).
@@ -981,8 +1217,11 @@ pub fn burn_video(
 
     // Stream compressed audio packets directly from source into output one
     // sample at a time (O(1) memory, zero generational re-encode loss).
+    let mut expected_audio: Vec<(String, usize)> = Vec::with_capacity(audio_tracks.len());
     let mut audio_buf = Vec::new();
+    let mut audio_buf_lease = MemoryLease::empty();
     for (track, &out_index) in audio_tracks.iter().zip(&out_audio_indices) {
+        expected_audio.push((track.codec.clone(), track.sizes.len()));
         let default_spf = match track.codec.as_str() {
             "ac-3" => 1536,
             "alac" => 4096,
@@ -991,6 +1230,11 @@ pub fn burn_video(
         let fallback_dur = track.sample_delta.max(default_spf);
         for sample_idx in 0..track.sizes.len() {
             mp4::read_sample_into(&mut input, track, sample_idx, &mut audio_buf)?;
+            audio_buf_lease.resize(
+                "timecode_slate:audio_buf",
+                audio_buf.capacity() as u64,
+                settings.yolo,
+            )?;
             if track.codec == "mp4a" {
                 mp4::clean_aac_sample(&mut audio_buf)?;
             }
@@ -1003,11 +1247,19 @@ pub fn burn_video(
             writer.write_audio_sample_with_duration(out_index, &audio_buf, duration)?;
         }
     }
+    drop(audio_buf);
+    drop(audio_buf_lease);
+    drop(input);
+    // Release source track sample tables and their R16 leases BEFORE finalizing
+    // `moov` so source and final output tables are never held simultaneously.
+    drop(audio_tracks);
+    drop(tracks);
 
     writer.finish()?;
 
-    // Verify the finalized container (video and audio tracks) before publishing.
-    let out_tracks = mp4::read_tracks(&staged)?;
+    // Verify the finalized container in O(1) memory without loading `moov` or
+    // expanding per-sample vectors into RAM.
+    let out_tracks = mp4::inspect_tracks_streaming(&staged)?;
     let out_video = out_tracks
         .iter()
         .find(|track| track.is_video())
@@ -1015,8 +1267,8 @@ pub fn burn_video(
     if out_video.codec != expected_fourcc
         || out_video.width != width
         || out_video.height != height
-        || out_video.sizes.len() as u64 != written
-        || out_video.sizes.contains(&0)
+        || out_video.sample_count != written
+        || out_video.has_zero_sample_size
         || out_video.timescale != media_timescale
         || out_video.duration_ticks != elapsed_ticks
     {
@@ -1025,34 +1277,39 @@ pub fn burn_video(
             out_video.codec,
             out_video.width,
             out_video.height,
-            out_video.sizes.len(),
+            out_video.sample_count,
             written,
             out_video.timescale,
             media_timescale,
             out_video.duration_ticks,
             elapsed_ticks
-        ));
+        )
+        .into());
     }
-    let out_audio: Vec<&Mp4Track> = out_tracks.iter().filter(|t| t.is_audio()).collect();
-    if out_audio.len() != audio_tracks.len() {
+    let out_audio: Vec<&Mp4TrackSummary> = out_tracks.iter().filter(|t| t.is_audio()).collect();
+    if out_audio.len() != expected_audio.len() {
         return Err(format!(
             "Finalized export audio track count mismatch (got {}, expected {})",
             out_audio.len(),
-            audio_tracks.len()
-        ));
+            expected_audio.len()
+        )
+        .into());
     }
-    for (idx, (src_a, dst_a)) in audio_tracks.iter().zip(&out_audio).enumerate() {
-        if dst_a.codec != src_a.codec
-            || dst_a.sizes.len() != src_a.sizes.len()
-            || dst_a.sizes.contains(&0)
+    for (idx, ((src_codec, src_samples), dst_a)) in
+        expected_audio.iter().zip(&out_audio).enumerate()
+    {
+        if dst_a.codec != *src_codec
+            || dst_a.sample_count != *src_samples as u64
+            || dst_a.has_zero_sample_size
         {
             return Err(format!(
                 "Finalized export audio track {} failed integrity verification (codec={}, {} of {} samples)",
                 idx,
                 dst_a.codec,
-                dst_a.sizes.len(),
-                src_a.sizes.len()
-            ));
+                dst_a.sample_count,
+                src_samples
+            )
+            .into());
         }
     }
 
@@ -1065,6 +1322,16 @@ pub fn burn_video(
     })?;
     drop(guard);
     verify_published_file(&settings.output)?;
+
+    let receipt = last_receipt.ok_or("No video frames were encoded")?;
+    let fallback_used = policy_allows_accel && !receipt.hardware_accelerated;
+    let effective_fallback_reason = if fallback_used {
+        fallback_reason.or_else(|| {
+            Some("no compatible hardware video encoder available; executed on CPU".to_string())
+        })
+    } else {
+        None
+    };
 
     let first = super::timecode_at(first_frame, rate, settings.drop_frame);
     let last = super::timecode_at(
@@ -1081,8 +1348,14 @@ pub fn burn_video(
         frames: written,
         first_timecode: first.format_for(rate, settings.drop_frame),
         last_timecode: last.format_for(rate, settings.drop_frame),
-        audio_tracks: audio_tracks.len(),
-        accelerators_enabled: topology.accelerators_enabled,
+        audio_tracks: expected_audio.len(),
+        accelerators_enabled: receipt.hardware_accelerated,
+        accelerators_policy_enabled: policy_allows_accel,
+        hardware_accelerated: receipt.hardware_accelerated,
+        execution_device: receipt.device_id,
+        execution_engine: receipt.engine,
+        fallback_used,
+        fallback_reason: effective_fallback_reason,
     })
 }
 
@@ -1304,7 +1577,8 @@ fn rgb16_to_yuv420p_8bit(
 }
 
 /// Encodes one picture and writes it into the export, recording its exact
-/// duration on the source media clock.
+/// duration on the source media clock and returning the actual encoder
+/// execution receipt.
 #[allow(clippy::too_many_arguments)]
 fn write_video_frame(
     writer: &mut Mp4Writer,
@@ -1319,8 +1593,61 @@ fn write_video_frame(
     elapsed_ticks: u64,
     frame_duration: u32,
     keyframe: bool,
-) -> R<()> {
-    match encoder {
+) -> Result<ActualEncoderReceipt, BurnAttemptError> {
+    let receipt = match encoder {
+        VideoEncoder::HardwareAvc {
+            encoder: hw,
+            pixel_buf,
+            pixel_lease,
+            fps,
+            written_samples,
+            got_config,
+            device_id,
+            engine_label,
+        } => {
+            let (y, u, v) = rgb16_to_yuv420p_8bit(
+                &picture.rgb,
+                picture.width as usize,
+                picture.height as usize,
+                matrix,
+                full_range,
+                topology.default_workers,
+            )?;
+            let pts_ms = ticks_to_milliseconds(u128::from(elapsed_ticks), media_timescale);
+            let emitted = hw
+                .encode_i420(topology, &y, &u, &v, pixel_buf, *fps, pts_ms, keyframe)
+                .map_err(|err| {
+                    BurnAttemptError::HardwareFallback(format!(
+                        "{engine_label} failed encoding frame: {err}"
+                    ))
+                })?;
+            pixel_lease.resize(
+                "timecode_slate:hw_pixel_buf",
+                pixel_buf.capacity() as u64,
+                yolo,
+            )?;
+            for frame in emitted {
+                if let Some(avcc) = frame.config_record {
+                    if !*got_config {
+                        writer.set_video_config(avcc);
+                        *got_config = true;
+                    }
+                }
+                writer
+                    .write_video_sample(&frame.sample, frame.keyframe)
+                    .map_err(|err| {
+                        BurnAttemptError::HardwareFallback(format!(
+                            "{engine_label} emitted sample rejected by container writer: {err}"
+                        ))
+                    })?;
+                *written_samples += 1;
+            }
+            ActualEncoderReceipt {
+                device_id: (*device_id).to_string(),
+                engine: engine_label.clone(),
+                hardware_accelerated: true,
+            }
+        }
         VideoEncoder::Avc(enc) => {
             let (y, u, v) = rgb16_to_yuv420p_8bit(
                 &picture.rgb,
@@ -1333,15 +1660,26 @@ fn write_video_frame(
             let scale = u128::from(media_timescale.max(1));
             let pts_us = ((u128::from(elapsed_ticks) * 1_000_000) / scale)
                 .min(u128::from(u64::MAX)) as u64;
-            let (sample, _) = enc.encode_yuv420p(topology, &y, &u, &v, pts_us, keyframe);
+            let (sample, exec_receipt) =
+                enc.try_encode_yuv420p(topology, &y, &u, &v, pts_us, keyframe)?;
             writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+            ActualEncoderReceipt {
+                device_id: exec_receipt.device_id,
+                engine: exec_receipt.engine,
+                hardware_accelerated: false,
+            }
         }
         VideoEncoder::LosslessPng => {
             let (frame, _lease) = picture_to_frame(picture, false, yolo)?;
             let png = crate::color_scopes::media::encode_png(&frame)?;
             writer.write_video_sample(&png, true)?;
+            ActualEncoderReceipt {
+                device_id: "cpu:0".to_string(),
+                engine: "owned-png-cpu".to_string(),
+                hardware_accelerated: false,
+            }
         }
-    }
+    };
     durations.push(frame_duration)?;
-    Ok(())
+    Ok(receipt)
 }
