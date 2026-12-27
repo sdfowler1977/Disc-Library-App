@@ -223,17 +223,55 @@ fn has_partial_suffix(path: &Path) -> bool {
         || name.ends_with(".!qB")
 }
 
-/// True when a writer is still producing this file: a partial suffix or a
-/// hidden (dot) name. Such files are never queued until released.
-pub fn is_partial(path: &Path) -> bool {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if name.starts_with('.') {
+/// Windows `FILE_ATTRIBUTE_HIDDEN` flag from `MetadataExt::file_attributes`.
+#[cfg(windows)]
+const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+
+/// True when `metadata` carries the Windows hidden attribute.
+#[cfg(windows)]
+fn has_hidden_attribute(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
+}
+
+/// True when `metadata` carries a platform hidden attribute (none on non-Windows).
+#[cfg(not(windows))]
+fn has_hidden_attribute(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+/// True when a path's final component starts with `.`.
+fn has_dot_hidden_name(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+}
+
+/// True when an already-stat'd entry is hidden by name (leading `.`) or, on
+/// Windows, by `FILE_ATTRIBUTE_HIDDEN`.
+fn is_hidden_entry(path: &Path, metadata: &fs::Metadata) -> bool {
+    has_dot_hidden_name(path) || has_hidden_attribute(metadata)
+}
+
+/// True when `path` is hidden: either its file name starts with `.` or, on
+/// Windows, the filesystem entry carries `FILE_ATTRIBUTE_HIDDEN`.
+pub fn is_hidden(path: &Path) -> bool {
+    if has_dot_hidden_name(path) {
         return true;
     }
-    has_partial_suffix(path)
+    #[cfg(windows)]
+    {
+        if let Ok(metadata) = fs::symlink_metadata(path) {
+            return has_hidden_attribute(&metadata);
+        }
+    }
+    false
+}
+
+/// True when a writer is still producing this file: a partial suffix or a
+/// hidden file (leading `.` or, on Windows, the hidden attribute). Such files
+/// are never queued until released.
+pub fn is_partial(path: &Path) -> bool {
+    is_hidden(path) || has_partial_suffix(path)
 }
 
 /// True when `path` is a VIDEO_TS folder, or a folder that carries one as a
@@ -1735,7 +1773,9 @@ impl WatchScanner {
                     Ok(meta) if meta.is_file() => out.push(path),
                     Ok(meta) if meta.is_dir() => {
                         if is_video_ts_dir(&path) || self.settings.include_subfolders {
-                            if self.settings.scan_depth != 0 && depth >= self.settings.scan_depth {
+                            if is_hidden_entry(&path, &meta) {
+                                out.push(path);
+                            } else if self.settings.scan_depth != 0 && depth >= self.settings.scan_depth {
                                 report.unreadable.push((path, format!("scan_depth limit at {depth}")));
                             } else {
                                 pending.push((path, depth + 1));
@@ -2277,6 +2317,115 @@ mod tests {
         assert!(
             !cache_path.exists(),
             "cancelled scan must not write partial cache state"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dot_hidden_files_and_subfolders_are_skipped_consistently() {
+        let dir = std::env::temp_dir().join(format!(
+            "watch_folder_convert_dot_hidden_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let watched = dir.join("incoming");
+        let output_dir = dir.join("converted");
+        fs::create_dir_all(&watched).unwrap();
+        fs::create_dir_all(&output_dir).unwrap();
+
+        let visible = watched.join("visible.mkv");
+        let dot_file = watched.join(".hidden.mkv");
+        let dot_dir = watched.join(".staging");
+        let inside_dot_dir = dot_dir.join("nested.mkv");
+        let dot_dvd = watched.join(".HIDDEN_DVD");
+        fs::create_dir_all(&dot_dir).unwrap();
+        fs::create_dir_all(dot_dvd.join("VIDEO_TS")).unwrap();
+        fs::write(&visible, b"visible bytes").unwrap();
+        fs::write(&dot_file, b"dot file bytes").unwrap();
+        fs::write(&inside_dot_dir, b"inside dot dir bytes").unwrap();
+        fs::write(dot_dvd.join("VIDEO_TS/VIDEO_TS.IFO"), b"ifo bytes").unwrap();
+        fs::write(dot_dvd.join("VIDEO_TS/VTS_01_1.VOB"), b"vob bytes").unwrap();
+
+        let scanner = WatchScanner::new(test_settings(watched, output_dir));
+        let mut queue = ConvertQueue::open(dir.join("queue.json"), DEFAULT_MAX_ATTEMPTS).unwrap();
+
+        let report = scanner.scan(&mut queue).unwrap();
+        let dot_file_c = fs::canonicalize(&dot_file).unwrap_or(dot_file);
+        let dot_dir_c = fs::canonicalize(&dot_dir).unwrap_or(dot_dir);
+        let dot_dvd_c = fs::canonicalize(&dot_dvd).unwrap_or(dot_dvd);
+        assert_eq!(report.enqueued.len(), 1, "only visible.mkv should enqueue: {report:?}");
+        assert_eq!(report.finished, 1, "{report:?}");
+        assert_eq!(report.partial.len(), 3, "dot-hidden entries must be skipped: {report:?}");
+        assert!(report.partial.contains(&dot_file_c), "{report:?}");
+        assert!(report.partial.contains(&dot_dir_c), "{report:?}");
+        assert!(report.partial.contains(&dot_dvd_c), "{report:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_hidden_attribute_excludes_files_and_folders_consistently() {
+        let dir = std::env::temp_dir().join(format!(
+            "watch_folder_convert_win_hidden_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let watched = dir.join("incoming");
+        let output_dir = dir.join("converted");
+        fs::create_dir_all(&watched).unwrap();
+        fs::create_dir_all(&output_dir).unwrap();
+
+        let visible = watched.join("visible.mkv");
+        let hidden_file = watched.join("secret.mkv");
+        let hidden_subdir = watched.join("staging");
+        let nested_in_hidden = hidden_subdir.join("nested.mkv");
+        let hidden_dvd = watched.join("HIDDEN_MOVIE");
+        fs::create_dir_all(&hidden_subdir).unwrap();
+        fs::create_dir_all(hidden_dvd.join("VIDEO_TS")).unwrap();
+        fs::write(&visible, b"visible bytes").unwrap();
+        fs::write(&hidden_file, b"hidden file bytes").unwrap();
+        fs::write(&nested_in_hidden, b"nested inside hidden dir").unwrap();
+        fs::write(hidden_dvd.join("VIDEO_TS/VIDEO_TS.IFO"), b"ifo bytes").unwrap();
+        fs::write(hidden_dvd.join("VIDEO_TS/VTS_01_1.VOB"), b"vob bytes").unwrap();
+
+        disc_os_ffi::fs::set_hidden_attribute(&hidden_file, true).unwrap();
+        disc_os_ffi::fs::set_hidden_attribute(&hidden_subdir, true).unwrap();
+        disc_os_ffi::fs::set_hidden_attribute(&hidden_dvd, true).unwrap();
+
+        assert!(is_partial(&hidden_file), "Windows-hidden file must be excluded");
+        assert!(is_partial(&hidden_subdir), "Windows-hidden folder must be excluded");
+        assert!(is_partial(&hidden_dvd), "Windows-hidden DVD folder must be excluded");
+        assert!(!is_partial(&visible), "visible file must not be excluded");
+
+        let scanner = WatchScanner::new(test_settings(watched, output_dir));
+        let mut queue = ConvertQueue::open(dir.join("queue.json"), DEFAULT_MAX_ATTEMPTS).unwrap();
+
+        let first = scanner.scan(&mut queue).unwrap();
+        let hidden_file_c = fs::canonicalize(&hidden_file).unwrap_or_else(|_| hidden_file.clone());
+        let hidden_subdir_c =
+            fs::canonicalize(&hidden_subdir).unwrap_or_else(|_| hidden_subdir.clone());
+        let hidden_dvd_c = fs::canonicalize(&hidden_dvd).unwrap_or_else(|_| hidden_dvd.clone());
+        assert_eq!(first.enqueued.len(), 1, "only visible.mkv should enqueue: {first:?}");
+        assert_eq!(first.finished, 1, "{first:?}");
+        assert_eq!(first.partial.len(), 3, "hidden entries must be skipped: {first:?}");
+        assert!(first.partial.contains(&hidden_file_c), "{first:?}");
+        assert!(first.partial.contains(&hidden_subdir_c), "{first:?}");
+        assert!(first.partial.contains(&hidden_dvd_c), "{first:?}");
+
+        // Clearing the Windows hidden attribute releases the files and folders.
+        disc_os_ffi::fs::set_hidden_attribute(&hidden_file, false).unwrap();
+        disc_os_ffi::fs::set_hidden_attribute(&hidden_subdir, false).unwrap();
+        disc_os_ffi::fs::set_hidden_attribute(&hidden_dvd, false).unwrap();
+
+        assert!(!is_partial(&hidden_file));
+        let second = scanner.scan(&mut queue).unwrap();
+        assert!(second.partial.is_empty(), "unhidden entries must scan clean: {second:?}");
+        assert_eq!(
+            second.enqueued.len(),
+            3,
+            "unhidden file, nested file, and DVD folder should enqueue: {second:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);

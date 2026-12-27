@@ -1853,13 +1853,26 @@ fn configured_whip_audio_track_ids() -> R<Vec<u64>> {
 }
 
 fn configured_whip_audio_bitrate_kbps() -> u32 {
+    use disc_library::settings_registry::Origin;
     let channels = configured_whip_audio_channels();
     let max_kbps = opus_max_bitrate_kbps(channels);
-    crate::engine_cli::runtime_settings()
+    let Ok(reg) = crate::engine_cli::runtime_settings() else {
+        return 192;
+    };
+    for key in ["stream.audio_bitrate_kbps", "audio.track1_bitrate_kbps"] {
+        if reg.get_with_origin(key).is_ok_and(|(_, origin)| matches!(
+            origin,
+            Origin::Profile | Origin::UserOverride | Origin::CliOrServeSession
+        )) {
+            if let Ok(value) = reg.get_int(key) {
+                return (value as u32).clamp(32, max_kbps);
+            }
+        }
+    }
+    reg.get_int("audio.bitrate_kbps")
         .ok()
-        .and_then(|reg| reg.get_int("audio.bitrate_kbps").ok())
         .map(|v| (v as u32).clamp(32, max_kbps))
-        .unwrap_or(128)
+        .unwrap_or(192)
 }
 
 fn downmix_pcm_i16_le_to_stereo(bytes: &[u8], in_channels: usize) -> Vec<u8> {

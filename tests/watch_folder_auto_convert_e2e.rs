@@ -2202,3 +2202,130 @@ fn watch_scan_caches_stable_fingerprints_supports_reconciliation_and_cancels_dur
     assert_eq!(structured["stopped"], json!(true), "{structured}");
     assert_eq!(structured["cancelled"], json!(true), "{structured}");
 }
+
+/// Hidden files and folders (leading `.` on all platforms, plus the Windows
+/// `FILE_ATTRIBUTE_HIDDEN` attribute on Windows) are excluded from scanning,
+/// conversion, and moving originals until unhidden, consistently across CLI
+/// and MCP/RPC on real media material.
+#[test]
+fn hidden_files_and_folders_are_excluded_until_unhidden() {
+    let scratch = Scratch::new("hidden-exclusion");
+    let server = LiveServer::start(scratch.data_dir().to_path_buf());
+
+    // Real visible media file alongside hidden media files and folders.
+    let visible_wav = scratch.inbox().join("visible.wav");
+    write_tone_wav(&visible_wav);
+
+    let dot_clip = scratch.inbox().join(".dot_clip.m2v");
+    write_video_clip(&dot_clip);
+    let dot_dir = scratch.inbox().join(".dot_staging");
+    fs::create_dir_all(&dot_dir).unwrap();
+    write_tone_wav(&dot_dir.join("inside_dot.wav"));
+
+    #[cfg(windows)]
+    let (win_hidden_clip, win_hidden_dir, win_hidden_dvd) = {
+        let hidden_clip = scratch.inbox().join("hidden_clip.m2v");
+        write_video_clip(&hidden_clip);
+        let hidden_dir = scratch.inbox().join("hidden_staging");
+        fs::create_dir_all(&hidden_dir).unwrap();
+        write_surround_wav(&hidden_dir.join("inside_hidden_dir.wav"));
+        let hidden_dvd = scratch.inbox().join("HIDDEN_DVD");
+        write_video_ts(&hidden_dvd);
+
+        disc_os_ffi::fs::set_hidden_attribute(&hidden_clip, true).unwrap();
+        disc_os_ffi::fs::set_hidden_attribute(&hidden_dir, true).unwrap();
+        disc_os_ffi::fs::set_hidden_attribute(&hidden_dvd, true).unwrap();
+        (hidden_clip, hidden_dir, hidden_dvd)
+    };
+
+    #[cfg(windows)]
+    let expected_hidden_count = 5;
+    #[cfg(not(windows))]
+    let expected_hidden_count = 2;
+
+    let mut body = scratch.body();
+    body["include_subfolders"] = json!(true);
+    body["move_originals"] = json!(true);
+
+    // 1. CLI scan excludes every hidden file/folder and enqueues only visible.wav.
+    let scan_cli = scratch.action("scan", &body);
+    let partial_cli = scan_cli["scan"]["partial"].as_array().expect("partial");
+    assert_eq!(
+        partial_cli.len(),
+        expected_hidden_count,
+        "CLI scan must skip all hidden entries: {scan_cli}"
+    );
+    assert_eq!(
+        scan_cli["scan"]["enqueued"].as_array().expect("enqueued").len(),
+        1,
+        "only visible.wav should enqueue: {scan_cli}"
+    );
+    assert_eq!(scan_cli["scan"]["finished"], json!(1), "{scan_cli}");
+
+    // 2. MCP/RPC scan agrees with CLI scan and skips the exact same hidden entries.
+    let mut mcp_req = body.as_object().unwrap().clone();
+    mcp_req.insert(
+        "folders".into(),
+        json!(scratch.inbox().display().to_string()),
+    );
+    mcp_req.insert("action".into(), json!("scan"));
+    let scan_mcp = server.ok("watch_folder_auto_convert", Value::Object(mcp_req));
+    assert_eq!(
+        scan_mcp["scan"]["partial"].as_array().expect("partial").len(),
+        expected_hidden_count,
+        "MCP scan must skip all hidden entries: {scan_mcp}"
+    );
+    assert_eq!(
+        scan_mcp["scan"]["enqueued"].as_array().expect("enqueued").len(),
+        0,
+        "visible.wav is already queued and hidden entries stay excluded: {scan_mcp}"
+    );
+
+    // 3. Running conversion converts and moves ONLY visible.wav; hidden files stay untouched.
+    let run_first = scratch.action("run", &body);
+    assert_eq!(run_first["counts"]["completed"], json!(1), "{run_first}");
+    assert_audio_delivers(&scratch.out().join("visible.m4a"));
+    assert!(!visible_wav.exists(), "visible original should move aside");
+    assert!(dot_clip.exists(), "dot-hidden clip must remain untouched");
+    assert!(
+        dot_dir.join("inside_dot.wav").exists(),
+        "file inside dot-hidden dir must remain untouched"
+    );
+    #[cfg(windows)]
+    {
+        assert!(win_hidden_clip.exists(), "Windows-hidden clip must remain untouched");
+        assert!(
+            win_hidden_dir.join("inside_hidden_dir.wav").exists(),
+            "file inside Windows-hidden dir must remain untouched"
+        );
+        assert!(win_hidden_dvd.exists(), "Windows-hidden DVD folder must remain untouched");
+        assert!(
+            !scratch.out().join("hidden_clip.mp4").exists(),
+            "Windows-hidden clip must not be converted"
+        );
+        assert!(
+            !scratch.out().join("inside_hidden_dir.m4a").exists(),
+            "file inside Windows-hidden dir must not be converted"
+        );
+        assert!(
+            !scratch.out().join("HIDDEN_DVD.mp4").exists(),
+            "Windows-hidden DVD folder must not be converted"
+        );
+
+        // 4. Clearing the Windows hidden attribute releases the real media for conversion.
+        disc_os_ffi::fs::set_hidden_attribute(&win_hidden_clip, false).unwrap();
+        disc_os_ffi::fs::set_hidden_attribute(&win_hidden_dir, false).unwrap();
+        disc_os_ffi::fs::set_hidden_attribute(&win_hidden_dvd, false).unwrap();
+
+        let run_second = scratch.action("run", &body);
+        assert_eq!(run_second["counts"]["completed"], json!(4), "{run_second}");
+        assert_eq!(
+            run_second["scan"]["partial"].as_array().expect("partial").len(),
+            2,
+            "only the two dot-hidden entries should remain skipped: {run_second}"
+        );
+        assert_mp4_delivers(&scratch, &scratch.out().join("hidden_clip.mp4"), "unhidden clip");
+        assert_audio_delivers(&scratch.out().join("inside_hidden_dir.m4a"));
+        assert_mp4_delivers(&scratch, &scratch.out().join("HIDDEN_DVD.mp4"), "unhidden dvd");
+    }
+}

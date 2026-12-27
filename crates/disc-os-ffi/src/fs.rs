@@ -22,6 +22,40 @@ pub fn publish_no_replace(part: &Path, end: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Set or clear the Windows hidden attribute (`FILE_ATTRIBUTE_HIDDEN`) on a file or directory.
+#[cfg(windows)]
+pub fn set_hidden_attribute(path: &Path, hidden: bool) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileAttributesW(name: *const u16) -> u32;
+        fn SetFileAttributesW(name: *const u16, attrs: u32) -> i32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: wide is a NUL-terminated UTF-16 buffer valid for the duration of both calls.
+    let current = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if current == INVALID_FILE_ATTRIBUTES {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let updated = if hidden {
+        current | FILE_ATTRIBUTE_HIDDEN
+    } else {
+        let cleared = current & !FILE_ATTRIBUTE_HIDDEN;
+        if cleared == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            cleared
+        }
+    };
+    if unsafe { SetFileAttributesW(wide.as_ptr(), updated) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
 /// Atomically publish part to end without replacing an existing file (Linux).
 #[cfg(target_os = "linux")]
 pub fn rename_noreplace(part: &Path, end: &Path) -> Result<bool, String> {
@@ -843,6 +877,339 @@ pub fn terminate_stale_worker_pid(pid: u32) {
 #[cfg(not(windows))]
 pub fn terminate_stale_worker_pid(_pid: u32) {}
 
+/// Measure live OS process memory residency `(working_set_bytes, peak_working_set_bytes)`.
+/// Uses `K32GetProcessMemoryInfo` on Windows and `/proc/self/status` on Linux.
+#[cfg(windows)]
+pub fn process_memory_usage() -> Option<(u64, u64)> {
+    use core::ffi::c_void;
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(core::mem::size_of::<ProcessMemoryCounters>() == 72);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    let mut pmc = ProcessMemoryCounters {
+        cb: core::mem::size_of::<ProcessMemoryCounters>() as u32,
+        ..ProcessMemoryCounters::default()
+    };
+    // SAFETY: GetCurrentProcess returns the valid pseudo-handle for this
+    // process and `pmc` matches PROCESS_MEMORY_COUNTERS with exact `cb`.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+    if ok != 0 {
+        Some((
+            pmc.working_set_size as u64,
+            pmc.peak_working_set_size as u64,
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_memory_usage() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    let mut rss = None;
+    let mut hwm = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss = rest
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .map(|kb| kb.saturating_mul(1024));
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            hwm = rest
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .map(|kb| kb.saturating_mul(1024));
+        }
+    }
+    rss.map(|cur| (cur, hwm.unwrap_or(cur).max(cur)))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn process_memory_usage() -> Option<(u64, u64)> {
+    None
+}
+
+/// Measured CPU cache domain descriptor reported by the operating system.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CpuCacheDomain {
+    pub level: u8,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub line_size_bytes: u32,
+    pub count: u32,
+}
+
+/// Measured host CPU, NUMA, cache-coherency, memory, and fabric topology.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostComputeTopology {
+    pub numa_node_count: u32,
+    pub logical_processors: u32,
+    pub fabric: String,
+    pub cache_domains: Vec<CpuCacheDomain>,
+    pub total_system_memory_bytes: Option<u64>,
+    pub available_system_memory_bytes: Option<u64>,
+}
+
+/// Query measured host NUMA node count, CPU cache hierarchy, and system memory
+/// backing directly through OS interfaces without external SDKs.
+pub fn host_compute_topology() -> HostComputeTopology {
+    let logical_processors = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1)
+        .max(1);
+    let numa_node_count = query_numa_node_count().max(1);
+    let fabric = if numa_node_count > 1 {
+        "multi-node-numa".to_owned()
+    } else {
+        "single-node-numa".to_owned()
+    };
+    let cache_domains = query_cpu_cache_domains();
+    let (total_system_memory_bytes, available_system_memory_bytes) =
+        query_host_memory_bytes().map_or((None, None), |(t, a)| (Some(t), Some(a)));
+    HostComputeTopology {
+        numa_node_count,
+        logical_processors,
+        fabric,
+        cache_domains,
+        total_system_memory_bytes,
+        available_system_memory_bytes,
+    }
+}
+
+fn query_host_memory_bytes() -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        system_memory_bytes()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let mut total = None;
+        let mut avail = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                total = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(|kb| kb.saturating_mul(1024));
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                avail = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(|kb| kb.saturating_mul(1024));
+            }
+        }
+        let t = total?;
+        Some((t, avail.unwrap_or(0)))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn query_numa_node_count() -> u32 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetNumaHighestNodeNumber(highest: *mut u32) -> i32;
+    }
+    let mut highest = 0u32;
+    // SAFETY: `highest` is a valid writable u32 out-parameter.
+    if unsafe { GetNumaHighestNodeNumber(&mut highest) } != 0 {
+        highest.saturating_add(1)
+    } else {
+        1
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_numa_node_count() -> u32 {
+    let Ok(entries) = std::fs::read_dir("/sys/devices/system/node") else {
+        return 1;
+    };
+    let count = entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            s.strip_prefix("node")
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .count();
+    (count as u32).max(1)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn query_numa_node_count() -> u32 {
+    1
+}
+
+#[cfg(windows)]
+fn query_cpu_cache_domains() -> Vec<CpuCacheDomain> {
+    use core::ffi::c_void;
+    use std::collections::BTreeMap;
+
+    const RELATION_CACHE: u32 = 2;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalProcessorInformationEx(
+            relationship: u32,
+            buffer: *mut c_void,
+            returned_length: *mut u32,
+        ) -> i32;
+    }
+
+    let mut needed = 0u32;
+    // SAFETY: passing null buffer with zero length queries the required byte length.
+    unsafe {
+        let _ = GetLogicalProcessorInformationEx(RELATION_CACHE, core::ptr::null_mut(), &mut needed);
+    }
+    if needed == 0 || needed > 4 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; needed as usize];
+    // SAFETY: `buf` has capacity `needed` bytes and `needed` is updated with bytes written.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(RELATION_CACHE, buf.as_mut_ptr().cast(), &mut needed)
+    };
+    if ok == 0 {
+        return Vec::new();
+    }
+    let limit = (needed as usize).min(buf.len());
+    let mut grouped: BTreeMap<(u8, &'static str, u64, u32), u32> = BTreeMap::new();
+    let mut off = 0usize;
+    while off + 24 <= limit {
+        let rel = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        let size = u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]) as usize;
+        if size < 24 || off + size > limit {
+            break;
+        }
+        if rel == RELATION_CACHE {
+            let level = buf[off + 8];
+            let line_size = u16::from_le_bytes([buf[off + 10], buf[off + 11]]) as u32;
+            let cache_size = u32::from_le_bytes([
+                buf[off + 12],
+                buf[off + 13],
+                buf[off + 14],
+                buf[off + 15],
+            ]) as u64;
+            let kind_code = u32::from_le_bytes([
+                buf[off + 16],
+                buf[off + 17],
+                buf[off + 18],
+                buf[off + 19],
+            ]);
+            let kind = match kind_code {
+                0 => "unified",
+                1 => "instruction",
+                2 => "data",
+                3 => "trace",
+                _ => "other",
+            };
+            if level > 0 && cache_size > 0 {
+                *grouped.entry((level, kind, cache_size, line_size)).or_insert(0) += 1;
+            }
+        }
+        off += size;
+    }
+    grouped
+        .into_iter()
+        .map(|((level, kind, size_bytes, line_size_bytes), count)| CpuCacheDomain {
+            level,
+            kind: kind.to_owned(),
+            size_bytes,
+            line_size_bytes,
+            count,
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn query_cpu_cache_domains() -> Vec<CpuCacheDomain> {
+    use std::collections::BTreeMap;
+    let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu/cpu0/cache") else {
+        return Vec::new();
+    };
+    let mut out: BTreeMap<(u8, String, u64, u32), u32> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(level_s) = std::fs::read_to_string(p.join("level")) else {
+            continue;
+        };
+        let Ok(level) = level_s.trim().parse::<u8>() else {
+            continue;
+        };
+        let kind = std::fs::read_to_string(p.join("type"))
+            .unwrap_or_else(|_| "unified".into())
+            .trim()
+            .to_ascii_lowercase();
+        let size_s = std::fs::read_to_string(p.join("size")).unwrap_or_default();
+        let size_bytes = parse_sysfs_cache_size(size_s.trim()).unwrap_or(0);
+        let line_size_bytes = std::fs::read_to_string(p.join("coherency_line_size"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(64);
+        if level > 0 && size_bytes > 0 {
+            *out.entry((level, kind, size_bytes, line_size_bytes)).or_insert(0) += 1;
+        }
+    }
+    out.into_iter()
+        .map(|((level, kind, size_bytes, line_size_bytes), count)| CpuCacheDomain {
+            level,
+            kind,
+            size_bytes,
+            line_size_bytes,
+            count,
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn parse_sysfs_cache_size(raw: &str) -> Option<u64> {
+    if let Some(num) = raw.strip_suffix('K').or_else(|| raw.strip_suffix('k')) {
+        num.trim().parse::<u64>().ok().map(|v| v.saturating_mul(1024))
+    } else if let Some(num) = raw.strip_suffix('M').or_else(|| raw.strip_suffix('m')) {
+        num.trim()
+            .parse::<u64>()
+            .ok()
+            .map(|v| v.saturating_mul(1024 * 1024))
+    } else {
+        raw.trim().parse::<u64>().ok()
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn query_cpu_cache_domains() -> Vec<CpuCacheDomain> {
+    Vec::new()
+}
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
