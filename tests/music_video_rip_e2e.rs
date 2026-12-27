@@ -9,17 +9,22 @@
 //! sound, the cover art and the words are all made in this file.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
+use std::time::Duration;
 
 /// Coordinates process-wide `memory_budget` mutation tests with parallel E2E
 /// tests: ordinary tests hold a shared read lock while budget-policy tests
 /// hold an exclusive write lock.
 static BUDGET_LOCK: RwLock<()> = RwLock::new(());
 
-use serde_json::json;
+use serde_json::{json, Value};
 
+use disc_library::audio_track_splitter::audio_codecs::{ogg, opus, PcmTrack};
 use disc_library::audio_track_splitter::mkv_audio;
 use disc_library::audio_track_splitter::mp4_audio::{patch_mp4_tags, read_mp4_tags};
 use disc_library::audio_track_splitter::stream::{detect_format, decode_input};
@@ -1438,5 +1443,753 @@ fn a_clip_is_never_written_through_a_link() {
         fs::read(&elsewhere).expect("the file is read"),
         b"the file behind the link",
         "the file behind the link is left as it was"
+    );
+}
+
+#[test]
+fn a_lyric_sidecar_is_never_written_over_or_through_a_link() {
+    let _guard = BUDGET_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let scratch = Scratch::new("sidecar_protect");
+    let capture = capture_for(&scratch);
+    company_for(&capture);
+
+    // 1. Existing .lrc sidecar with overwrite=false must be refused BEFORE any
+    // media clip is written, leaving the existing .lrc intact.
+    let output = scratch.path().join("clips");
+    fs::create_dir_all(&output).expect("output dir created");
+    let existing_lrc = output.join("01 - capture.lrc");
+    fs::write(&existing_lrc, "[00:00.00]Sentinel sidecar\n").expect("sentinel lrc written");
+
+    let refused = music_video_rip::operation(&json!({
+        "action": "rip",
+        "input": capture.to_string_lossy(),
+        "output_dir": output.to_string_lossy(),
+        "min_clip_ms": MIN_CLIP_MS,
+    }))
+    .expect_err("existing .lrc sidecar must block rip when overwrite=false");
+    assert!(
+        refused.contains("already there"),
+        "sidecar refusal should report existing file: {refused}"
+    );
+    assert_eq!(
+        fs::read_to_string(&existing_lrc).unwrap(),
+        "[00:00.00]Sentinel sidecar\n",
+        "existing .lrc sidecar must remain untouched"
+    );
+    assert!(
+        !output.join("01 - capture.mp4").exists(),
+        "pre-validation must abort before writing any media clip"
+    );
+
+    // 2. Explicit overwrite=true replaces the regular .lrc sidecar cleanly.
+    let allowed = music_video_rip::operation(&json!({
+        "action": "rip",
+        "input": capture.to_string_lossy(),
+        "output_dir": output.to_string_lossy(),
+        "overwrite": true,
+        "min_clip_ms": MIN_CLIP_MS,
+    }))
+    .expect("overwrite=true allows replacing regular sidecar");
+    assert_eq!(allowed["clips"].as_array().unwrap().len(), 3);
+    let updated_lrc = fs::read_to_string(&existing_lrc).unwrap();
+    assert!(
+        updated_lrc.contains("The first line of the first song"),
+        "overwritten sidecar carries ripped clip lyrics: {updated_lrc}"
+    );
+
+    // 3. `lyrics` action with explicit `output` enforces overwrite protection.
+    let direct_lrc = scratch.path().join("exported.lrc");
+    fs::write(&direct_lrc, "[00:00.00]Do not clobber\n").unwrap();
+    let lyrics_refused = music_video_rip::operation(&json!({
+        "action": "lyrics",
+        "input": capture.to_string_lossy(),
+        "output": direct_lrc.to_string_lossy(),
+    }))
+    .expect_err("lyrics action must not overwrite existing output without overwrite=true");
+    assert!(lyrics_refused.contains("already there"), "{lyrics_refused}");
+    assert_eq!(
+        fs::read_to_string(&direct_lrc).unwrap(),
+        "[00:00.00]Do not clobber\n"
+    );
+    music_video_rip::operation(&json!({
+        "action": "lyrics",
+        "input": capture.to_string_lossy(),
+        "output": direct_lrc.to_string_lossy(),
+        "overwrite": true,
+    }))
+    .expect("lyrics action with overwrite=true replaces regular output");
+    assert!(fs::read_to_string(&direct_lrc)
+        .unwrap()
+        .contains("The first line of the first song"));
+
+    // 4. Symlink .lrc sidecar must be refused even when overwrite=true, with
+    // zero media clips written and symlink target untouched.
+    let link_out = scratch.path().join("clips_link");
+    fs::create_dir_all(&link_out).unwrap();
+    let elsewhere = scratch.path().join("elsewhere.lrc");
+    fs::write(&elsewhere, "[00:00.00]Behind the link\n").unwrap();
+    if make_symlink(&elsewhere, &link_out.join("01 - capture.lrc")).is_ok() {
+        for overwrite_flag in [false, true] {
+            let link_err = music_video_rip::operation(&json!({
+                "action": "rip",
+                "input": capture.to_string_lossy(),
+                "output_dir": link_out.to_string_lossy(),
+                "overwrite": overwrite_flag,
+                "min_clip_ms": MIN_CLIP_MS,
+            }))
+            .expect_err("symlink .lrc sidecar must always be refused");
+            assert!(
+                link_err.contains("because it is a link"),
+                "refusal must name symlink (overwrite={overwrite_flag}): {link_err}"
+            );
+            assert_eq!(
+                fs::read_to_string(&elsewhere).unwrap(),
+                "[00:00.00]Behind the link\n",
+                "symlink target must never be modified"
+            );
+            assert!(
+                !link_out.join("01 - capture.mp4").exists(),
+                "no media clip may be written when sidecar symlink check fails"
+            );
+        }
+    }
+}
+
+/// Write a real Matroska capture whose audio track is encoded in Opus (`A_OPUS`)
+/// and optionally carries a subtitle track (`S_TEXT/UTF8` or any custom codec).
+fn write_opus_mkv_capture(
+    path: &Path,
+    scratch: &Scratch,
+    subtitle_codec: Option<&str>,
+    extra_audio_codec: Option<&str>,
+) {
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
+        WIDTH as usize,
+        HEIGHT as usize,
+        FPS,
+        600,
+    ));
+
+    // Encode real Opus audio via the product's own Opus encoder, then extract
+    // OpusHead and raw 20ms Opus packets by streaming the Ogg container.
+    let pcm_f32: Vec<f32> = sound().into_iter().map(|s| f32::from(s) / 32768.0).collect();
+    let pcm_track = PcmTrack::new(RATE, usize::from(CHANNELS), pcm_f32);
+    let ogg_opus = opus::encode_ogg_opus(&[pcm_track], 64, &[]).expect("Opus encodes capture");
+    let ogg_tmp = scratch.path().join("capture_audio.opus");
+    fs::write(&ogg_tmp, &ogg_opus).expect("temp Ogg Opus written");
+    let mut ogg_packets: Vec<Vec<u8>> = Vec::new();
+    ogg::stream_ogg_first_audio_packets(&ogg_tmp, |pkt| {
+        ogg_packets.push(pkt.to_vec());
+        Ok(())
+    })
+    .expect("Ogg Opus packets streamed");
+    assert!(ogg_packets.len() > 4, "Opus stream carries headers and audio packets");
+    let opus_head = ogg_packets[0].clone();
+    let opus_audio_packets = &ogg_packets[2..];
+
+    let mut specs = vec![
+        MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_MPEG4/ISO/AVC".into(),
+            codec_private: encoder.avcc_record(),
+            language: *b"und",
+            name: "Video".into(),
+            default_track: true,
+            kind: MkvTrackKind::Video {
+                width: WIDTH,
+                height: HEIGHT,
+                default_duration_ns: 1_000_000_000 / u64::from(FPS),
+                colour: Colour {
+                    space: Some("bt709".into()),
+                    ..Colour::default()
+                },
+                bits_per_channel: 8,
+            },
+        },
+        MkvTrackSpec {
+            track_number: 2,
+            codec_id: "A_OPUS".into(),
+            codec_private: opus_head,
+            language: *b"eng",
+            name: "Opus Sound".into(),
+            default_track: true,
+            kind: MkvTrackKind::Audio {
+                sample_rate: RATE,
+                channels: CHANNELS,
+            },
+        },
+    ];
+    let mut next_track = 3u64;
+    let extra_audio_num = extra_audio_codec.map(|codec| {
+        let num = next_track;
+        next_track += 1;
+        specs.push(MkvTrackSpec {
+            track_number: num,
+            codec_id: codec.to_owned(),
+            codec_private: Vec::new(),
+            language: *b"spa",
+            name: "Extra Audio".into(),
+            default_track: false,
+            kind: MkvTrackKind::Audio {
+                sample_rate: RATE,
+                channels: 2,
+            },
+        });
+        num
+    });
+    let subtitle_num = subtitle_codec.map(|codec| {
+        let num = next_track;
+        specs.push(MkvTrackSpec {
+            track_number: num,
+            codec_id: codec.to_owned(),
+            codec_private: Vec::new(),
+            language: *b"eng",
+            name: "English Subtitles".into(),
+            default_track: true,
+            kind: MkvTrackKind::Subtitle,
+        });
+        num
+    });
+
+    let mut writer =
+        MkvWriter::create_with_tags_and_attachments(path, "Opus MKV Channel", &specs, &[], &[])
+            .expect("Opus MKV writer opens");
+    let mut events: Vec<(u64, u64, bool, Vec<u8>)> = Vec::new();
+    let frames = CAPTURE_MS * u64::from(FPS) / 1000;
+    for index in 0..frames {
+        let time_ms = index * 1000 / u64::from(FPS);
+        let luma = LUMAS[video_at(time_ms)];
+        let y = vec![luma; WIDTH as usize * HEIGHT as usize];
+        let u = vec![128u8; (WIDTH as usize / 2) * (HEIGHT as usize / 2)];
+        let v = vec![128u8; (WIDTH as usize / 2) * (HEIGHT as usize / 2)];
+        let keyframe = VIDEO_STARTS.contains(&time_ms);
+        let (sample, _) =
+            encoder.encode_yuv420p(&topology, &y, &u, &v, time_ms * 1000, keyframe);
+        events.push((time_ms, 1, sample.keyframe, sample.avcc_sample));
+    }
+    for (idx, pkt) in opus_audio_packets.iter().enumerate() {
+        let pts_ms = (idx as u64) * 20;
+        if pts_ms < CAPTURE_MS {
+            events.push((pts_ms, 2, true, pkt.clone()));
+        }
+    }
+    if let Some(num) = extra_audio_num {
+        events.push((0, num, true, vec![0x7F, 0xFE, 0x80, 0x01, 0x00, 0x00]));
+    }
+    if let Some(num) = subtitle_num {
+        if subtitle_codec == Some("S_TEXT/UTF8") {
+            events.push((1_000, num, true, b"Clip one subtitle".to_vec()));
+            events.push((6_500, num, true, b"Clip two subtitle".to_vec()));
+            events.push((11_500, num, true, b"Clip three subtitle".to_vec()));
+        } else {
+            events.push((1_000, num, true, vec![0x16, 0x00, 0x01, 0x00]));
+        }
+    }
+    events.sort_by_key(|(pts, track, _, _)| (*pts, *track));
+    for (pts_ms, track_num, keyframe, data) in events {
+        writer
+            .write_block(track_num, pts_ms, keyframe, &data)
+            .expect("MKV block written");
+    }
+    writer.finish(Some(CAPTURE_MS)).expect("Opus MKV finished");
+}
+
+#[test]
+fn streaming_mkv_opus_audio_detection_and_budget_enforcement() {
+    let _guard = BUDGET_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    let saved = memory_budget::shared_config();
+    struct Restore(BudgetConfig);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            memory_budget::apply_shared_config(self.0);
+        }
+    }
+    let _restore = Restore(saved);
+
+    let scratch = Scratch::new("streaming_opus");
+    let source = scratch.path().join("opus_channel.mkv");
+    write_opus_mkv_capture(&source, &scratch, None, None);
+
+    // 1. Streaming Opus MKV detection finds all 3 music videos using the
+    // streaming Opus decoder and O(window + FFT) analyzer.
+    let det = music_video_rip::operation(&json!({
+        "action": "detect",
+        "input": source.to_string_lossy(),
+        "min_clip_ms": MIN_CLIP_MS,
+    }))
+    .expect("streaming Opus MKV detection succeeds");
+    let segments = det["segments"].as_array().expect("segments list");
+    assert_eq!(segments.len(), 3, "Opus MKV detects 3 videos: {det}");
+    for seg in segments.iter().take(2) {
+        assert_eq!(seg["audio"]["available"].as_bool(), Some(true));
+        assert_eq!(seg["audio"]["silence"].as_bool(), Some(true));
+        assert_eq!(seg["video"]["available"].as_bool(), Some(true));
+    }
+
+    // 2. Tight Standard ceiling refuses BEFORE allocating analyzer/stream
+    // buffers on the Opus MKV path.
+    memory_budget::apply_shared_config(BudgetConfig {
+        mode: ResourceMode::Standard,
+        ceiling: Ceiling::Bytes(4_096),
+        ..saved
+    });
+    let refused = music_video_rip::operation(&json!({
+        "action": "detect",
+        "input": source.to_string_lossy(),
+        "min_clip_ms": MIN_CLIP_MS,
+    }))
+    .expect_err("tight Standard ceiling refuses over-budget Opus stream detection");
+    assert!(refused.contains("memory budget ceiling"), "{refused}");
+
+    // 3. YOLO lifts software caps and releases all leases after completion.
+    memory_budget::apply_shared_config(BudgetConfig {
+        mode: ResourceMode::Yolo,
+        ceiling: Ceiling::Bytes(4_096),
+        ..saved
+    });
+    let yolo_det = music_video_rip::operation(&json!({
+        "action": "detect",
+        "input": source.to_string_lossy(),
+        "min_clip_ms": MIN_CLIP_MS,
+    }))
+    .expect("YOLO completes streaming Opus detection");
+    assert_eq!(yolo_det["segments"].as_array().unwrap().len(), 3);
+    let status = memory_budget::shared_status();
+    assert!(
+        !status
+            .modules
+            .iter()
+            .any(|m| m.name.starts_with("music_video_rip.")),
+        "all music_video_rip leases unload after streaming detection"
+    );
+}
+
+#[test]
+fn mkv_to_mp4_preserves_converted_audio_and_subtitles_and_refuses_loss() {
+    let _guard = BUDGET_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let scratch = Scratch::new("mkv_to_mp4_tracks");
+
+    // 1. MKV with Opus audio + UTF-8 text subtitles ripped to MP4 preserves
+    // every track by converting Opus -> AAC-LC and S_TEXT/UTF8 -> tx3g.
+    let source = scratch.path().join("opus_sub.mkv");
+    write_opus_mkv_capture(&source, &scratch, Some("S_TEXT/UTF8"), None);
+    let out_mp4 = scratch.path().join("out_mp4");
+    let report = music_video_rip::operation(&json!({
+        "action": "rip",
+        "input": source.to_string_lossy(),
+        "output_dir": out_mp4.to_string_lossy(),
+        "container": "mp4",
+        "min_clip_ms": MIN_CLIP_MS,
+    }))
+    .expect("MKV with Opus + UTF-8 subtitles converts cleanly into MP4");
+    let clips = report["clips"].as_array().unwrap();
+    assert_eq!(clips.len(), 3, "3 clips ripped: {report}");
+
+    let expected_subs = ["Clip one subtitle", "Clip two subtitle", "Clip three subtitle"];
+    for (index, clip) in clips.iter().enumerate() {
+        assert_eq!(clip["audio_tracks"].as_u64(), Some(1), "audio preserved: {clip}");
+        assert_eq!(
+            clip["subtitle_tracks"].as_u64(),
+            Some(1),
+            "subtitle preserved: {clip}"
+        );
+        let notes: Vec<&str> = clip["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            notes.iter().any(|n| n.contains("A_OPUS") && n.contains("AAC-LC")),
+            "conversion note should report Opus -> AAC-LC: {notes:?}"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("S_TEXT/UTF8") && n.contains("tx3g")),
+            "conversion note should report subtitle conversion: {notes:?}"
+        );
+
+        let path = PathBuf::from(clip["path"].as_str().unwrap());
+        let tracks = mp4::read_tracks(&path).expect("output MP4 parses");
+        assert!(tracks.iter().any(|t| t.is_video()));
+        assert_eq!(tracks.iter().filter(|t| t.is_audio()).count(), 1);
+        let sub_track = tracks
+            .iter()
+            .find(|t| t.is_subtitle())
+            .expect("output MP4 carries converted subtitle track");
+        assert_eq!(sub_track.codec, "tx3g");
+        let mut f = fs::File::open(&path).unwrap();
+        let mut texts = Vec::new();
+        for sidx in 0..sub_track.sizes.len() {
+            let raw = mp4::read_sample(&mut f, sub_track, sidx).unwrap();
+            if raw.len() >= 2 {
+                let len = usize::from(u16::from_be_bytes([raw[0], raw[1]]));
+                if len > 0 && 2 + len <= raw.len() {
+                    texts.push(String::from_utf8_lossy(&raw[2..2 + len]).into_owned());
+                }
+            }
+        }
+        assert!(
+            texts.iter().any(|t| t == expected_subs[index]),
+            "clip {} MP4 subtitle track should carry {:?}, got {:?}",
+            index + 1,
+            expected_subs[index],
+            texts
+        );
+
+        // Verify decoded video luma and converted AAC audio frequency.
+        let luma = mean_mp4_luma(&path);
+        assert!(
+            (luma - f64::from(LUMAS[index])).abs() < 12.0,
+            "clip {} luma {:.1} matches {}",
+            index + 1,
+            luma,
+            LUMAS[index]
+        );
+        let bytes = fs::read(&path).unwrap();
+        let fmt = detect_format(&bytes).unwrap();
+        let pcm = decode_input(fmt, &bytes, &path).expect("converted MP4 audio decodes");
+        let freq = dominant_frequency_hz(&pcm.samples, pcm.channels, pcm.sample_rate, &FREQS);
+        assert_eq!(
+            freq, FREQS[index],
+            "clip {} converted AAC audio preserves tone {} Hz",
+            index + 1,
+            FREQS[index]
+        );
+    }
+
+    // 2. MKV with unsupported audio codec (A_DTS) -> MP4 must return a truthful
+    // scoped error instead of silently dropping the track, writing zero files.
+    let dts_source = scratch.path().join("with_dts.mkv");
+    write_opus_mkv_capture(&dts_source, &scratch, None, Some("A_DTS"));
+    let dts_out = scratch.path().join("dts_mp4");
+    let dts_err = music_video_rip::operation(&json!({
+        "action": "rip",
+        "input": dts_source.to_string_lossy(),
+        "output_dir": dts_out.to_string_lossy(),
+        "container": "mp4",
+        "min_clip_ms": MIN_CLIP_MS,
+    }))
+    .expect_err("MKV with A_DTS into MP4 must not silently drop the audio track");
+    assert!(
+        dts_err.contains("A_DTS") && dts_err.contains("mkv"),
+        "error must name A_DTS and suggest container mkv: {dts_err}"
+    );
+    assert!(
+        fs::read_dir(&dts_out).map(|d| d.count()).unwrap_or(0) == 0,
+        "no partial MP4 files may be written on unsupported track refusal"
+    );
+
+    // 3. MKV with unsupported bitmap subtitle codec (S_HDMV/PGS) -> MP4 must
+    // return a truthful scoped error instead of silently dropping subtitles,
+    // while container="mkv" preserves every track cleanly.
+    let pgs_source = scratch.path().join("with_pgs.mkv");
+    write_opus_mkv_capture(&pgs_source, &scratch, Some("S_HDMV/PGS"), None);
+    let pgs_mp4_out = scratch.path().join("pgs_mp4");
+    let pgs_err = music_video_rip::operation(&json!({
+        "action": "rip",
+        "input": pgs_source.to_string_lossy(),
+        "output_dir": pgs_mp4_out.to_string_lossy(),
+        "container": "mp4",
+        "min_clip_ms": MIN_CLIP_MS,
+    }))
+    .expect_err("MKV with S_HDMV/PGS into MP4 must not silently drop subtitles");
+    assert!(
+        pgs_err.contains("S_HDMV/PGS") && pgs_err.contains("mkv"),
+        "error must name S_HDMV/PGS and suggest container mkv: {pgs_err}"
+    );
+    assert!(
+        fs::read_dir(&pgs_mp4_out).map(|d| d.count()).unwrap_or(0) == 0,
+        "no partial MP4 files may be written on unsupported subtitle refusal"
+    );
+
+    let pgs_mkv_out = scratch.path().join("pgs_mkv");
+    let pgs_mkv_report = music_video_rip::operation(&json!({
+        "action": "rip",
+        "input": pgs_source.to_string_lossy(),
+        "output_dir": pgs_mkv_out.to_string_lossy(),
+        "container": "mkv",
+        "min_clip_ms": MIN_CLIP_MS,
+    }))
+    .expect("container=mkv preserves S_HDMV/PGS subtitles cleanly");
+    for clip in pgs_mkv_report["clips"].as_array().unwrap() {
+        assert_eq!(clip["subtitle_tracks"].as_u64(), Some(1));
+    }
+}
+
+/// Real served MCP server child process backed by the shipped `disc-library`
+/// binary (`--serve 0`).
+struct ServedMcp {
+    child: Child,
+    stdout_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
+    stderr_drain: Option<std::thread::JoinHandle<Vec<u8>>>,
+    port: u16,
+    key: String,
+}
+
+impl Drop for ServedMcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(drain) = self.stdout_drain.take() {
+            let _ = drain.join();
+        }
+        if let Some(drain) = self.stderr_drain.take() {
+            let _ = drain.join();
+        }
+    }
+}
+
+impl ServedMcp {
+    fn drain_pipe<R: Read + Send + 'static>(mut reader: R) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = reader.read_to_end(&mut buf);
+            buf
+        })
+    }
+
+    fn start(data: &Path) -> Self {
+        fs::create_dir_all(data).expect("MCP data dir created");
+        if !data.join("settings").exists() {
+            fs::write(
+                data.join("settings"),
+                "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+            )
+            .expect("default settings written");
+        }
+        let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .args(["--serve", "0"])
+            .env("DISC_LIBRARY_DATA", data)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("disc-library --serve 0 launches");
+        let stderr_drain = child.stderr.take().map(Self::drain_pipe);
+        let mut stdout_reader = BufReader::new(child.stdout.take().expect("stdout piped"));
+        let mut line = String::new();
+        stdout_reader
+            .read_line(&mut line)
+            .expect("server prints loopback MCP URL");
+        let port = line
+            .trim()
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|rest| rest.strip_suffix("/mcp"))
+            .and_then(|raw| raw.parse::<u16>().ok())
+            .filter(|&p| p != 0);
+        let Some(port) = port else {
+            let _ = child.kill();
+            let _ = child.wait();
+            let err = stderr_drain
+                .and_then(|h| h.join().ok())
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default();
+            panic!("--serve 0 failed to advertise loopback URL: line={line:?} stderr={err:?}");
+        };
+        let stdout_drain = Some(Self::drain_pipe(stdout_reader));
+        let key = fs::read_to_string(data.join("server.key"))
+            .expect("server.key written")
+            .trim()
+            .to_owned();
+        Self {
+            child,
+            stdout_drain,
+            stderr_drain,
+            port,
+            key,
+        }
+    }
+
+    fn request(&self, message: Value) -> Value {
+        let body = message.to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("connect to MCP");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .expect("set read timeout");
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            self.port,
+            self.key,
+            body.len(),
+            body
+        )
+        .expect("write HTTP MCP request");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("read HTTP MCP response");
+        assert!(
+            raw.starts_with(b"HTTP/1.1 200"),
+            "expected HTTP 200 from served MCP: {}",
+            String::from_utf8_lossy(&raw)
+        );
+        let at = raw
+            .windows(4)
+            .position(|s| s == b"\r\n\r\n")
+            .expect("HTTP header delimiter")
+            + 4;
+        serde_json::from_slice(&raw[at..]).expect("valid JSON-RPC response body")
+    }
+
+    fn call_tool(&self, name: &str, arguments: Value) -> Value {
+        self.request(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": arguments }
+        }))["result"]
+            .clone()
+    }
+}
+
+#[test]
+fn music_video_rip_executes_end_to_end_through_served_mcp_server() {
+    let _guard = BUDGET_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    let scratch = Scratch::new("mcp_e2e");
+    let data = scratch.path().join("data");
+    let capture = capture_for(&scratch);
+    company_for(&capture);
+    name_capture(
+        &capture,
+        &TrackTags {
+            title: Some("Served Song".to_owned()),
+            artist: Some("Served Artist".to_owned()),
+            album: Some("Served Album".to_owned()),
+            ..TrackTags::default()
+        },
+    );
+    let output = scratch.path().join("mcp_clips");
+
+    let server = ServedMcp::start(&data);
+
+    // 1. Verify the real served MCP tool catalog advertises `music_video_rip`
+    // with the string-or-object `input` schema.
+    let list = server.request(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+    let tools = list["result"]["tools"]
+        .as_array()
+        .expect("tools/list returns tools array");
+    let rip_tool = tools
+        .iter()
+        .find(|t| t["name"] == "music_video_rip")
+        .expect("music_video_rip is advertised by the real MCP server");
+    assert_eq!(
+        rip_tool["inputSchema"]["properties"]["input"]["type"],
+        json!(["string", "object"])
+    );
+
+    // 2. Execute a real flat direct rip request through HTTP -> MCP ->
+    // Desktop::dispatch -> engine_cli::operation -> music_video_rip::operation.
+    let rip_call = server.call_tool(
+        "music_video_rip",
+        json!({
+            "action": "rip",
+            "input": capture.to_string_lossy(),
+            "output_dir": output.to_string_lossy(),
+            "cover_path": capture.with_file_name("cover.png").to_string_lossy(),
+            "min_clip_ms": MIN_CLIP_MS,
+        }),
+    );
+    assert_eq!(
+        rip_call["isError"],
+        json!(false),
+        "flat MCP rip must succeed: {rip_call}"
+    );
+    let report = &rip_call["structuredContent"];
+    assert_eq!(report["action"].as_str(), Some("rip"));
+    let clips = report["clips"]
+        .as_array()
+        .expect("MCP rip returns clips array");
+    assert_eq!(clips.len(), 3, "MCP rip produces 3 real clips: {report}");
+
+    for (index, clip) in clips.iter().enumerate() {
+        let path = PathBuf::from(clip["path"].as_str().expect("clip path"));
+        assert!(path.is_file(), "ripped clip exists on disk: {}", path.display());
+        let luma = mean_mp4_luma(&path);
+        assert!(
+            (luma - f64::from(LUMAS[index])).abs() < 12.0,
+            "MCP-ripped clip {} luma {:.1} matches {}",
+            index + 1,
+            luma,
+            LUMAS[index]
+        );
+        let raw = fs::read(&path).unwrap();
+        let tags = read_mp4_tags(&raw).expect("MCP-ripped clip carries tags");
+        assert_eq!(tags.title.as_deref(), Some("Served Song"));
+        assert_eq!(tags.artist.as_deref(), Some("Served Artist"));
+        assert_eq!(tags.cover.expect("cover written").data, picture(16, 16));
+        assert!(
+            path.with_extension("lrc").is_file(),
+            "MCP-ripped clip carries timed .lrc sidecar"
+        );
+    }
+
+    // 3. Wrapped JSON object and JSON string envelopes also execute the real
+    // engine through the served MCP endpoint.
+    let wrapped_status = server.call_tool(
+        "music_video_rip",
+        json!({"input": {"action": "status"}}),
+    );
+    assert_eq!(wrapped_status["isError"], json!(false), "{wrapped_status}");
+    assert_eq!(
+        wrapped_status["structuredContent"]["action"].as_str(),
+        Some("status")
+    );
+
+    let wrapped_detect_payload = json!({
+        "action": "detect",
+        "input": capture.to_string_lossy(),
+        "min_clip_ms": MIN_CLIP_MS,
+    })
+    .to_string();
+    let wrapped_detect = server.call_tool(
+        "music_video_rip",
+        json!({"input": wrapped_detect_payload}),
+    );
+    assert_eq!(wrapped_detect["isError"], json!(false), "{wrapped_detect}");
+    assert_eq!(
+        wrapped_detect["structuredContent"]["segments"]
+            .as_array()
+            .map(Vec::len),
+        Some(3)
+    );
+
+    // 4. Scoped-failure isolation: repeating the rip into the populated output
+    // dir without overwrite=true returns a truthful scoped error without
+    // modifying existing files or degrading subsequent MCP calls.
+    let first_clip_path = PathBuf::from(clips[0]["path"].as_str().unwrap());
+    let before = fs::read(&first_clip_path).unwrap();
+    let refused = server.call_tool(
+        "music_video_rip",
+        json!({
+            "action": "rip",
+            "input": capture.to_string_lossy(),
+            "output_dir": output.to_string_lossy(),
+            "min_clip_ms": MIN_CLIP_MS,
+        }),
+    );
+    assert_eq!(
+        refused["isError"],
+        json!(true),
+        "duplicate rip without overwrite must return scoped MCP error: {refused}"
+    );
+    let err_text = refused["content"][0]["text"].as_str().unwrap_or_default();
+    assert!(
+        err_text.contains("already there"),
+        "scoped MCP error must explain existing target: {err_text}"
+    );
+    assert_eq!(
+        fs::read(&first_clip_path).unwrap(),
+        before,
+        "existing clip must be untouched after scoped refusal"
+    );
+
+    let healthy_after = server.call_tool("music_video_rip", json!({"action": "status"}));
+    assert_eq!(
+        healthy_after["isError"],
+        json!(false),
+        "served MCP server must remain healthy after scoped failure: {healthy_after}"
+    );
+    assert_eq!(
+        healthy_after["structuredContent"]["action"].as_str(),
+        Some("status")
     );
 }

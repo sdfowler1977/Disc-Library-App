@@ -2044,6 +2044,241 @@ fn imdct_and_synth(
     out
 }
 
+/// Streaming MPEG Audio Layer II / Layer III decoder that decodes frames
+/// incrementally in bounded memory (keeping at most the 511-byte MP3 bit
+/// reservoir plus one pending frame buffer).
+pub struct MpegAudioStreamDecoder {
+    sample_rate: Option<u32>,
+    channels: Option<usize>,
+    pqmf: Vec<PqmfSynthesis>,
+    overlap: Vec<[[f64; 18]; 32]>,
+    reservoir: Vec<u8>,
+    sf_state: Vec<ScaleFactors>,
+    staging: Vec<u8>,
+    id3_skip_remaining: Option<usize>,
+    done: bool,
+}
+
+impl Default for MpegAudioStreamDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MpegAudioStreamDecoder {
+    pub fn new() -> Self {
+        Self {
+            sample_rate: None,
+            channels: None,
+            pqmf: Vec::new(),
+            overlap: Vec::new(),
+            reservoir: Vec::with_capacity(4096),
+            sf_state: Vec::new(),
+            staging: Vec::new(),
+            id3_skip_remaining: None,
+            done: false,
+        }
+    }
+
+    pub fn sample_rate(&self) -> Option<u32> {
+        self.sample_rate
+    }
+
+    pub fn channels(&self) -> Option<usize> {
+        self.channels
+    }
+
+    /// Push a chunk of raw MPEG audio bytes (or one complete frame from MKV)
+    /// and append any decoded interleaved `f32` PCM samples to `out`.
+    pub fn push_bytes(&mut self, chunk: &[u8], out: &mut Vec<f32>) -> Result<(), String> {
+        if self.done || chunk.is_empty() {
+            return Ok(());
+        }
+        let mut slice = chunk;
+        if let Some(rem) = self.id3_skip_remaining {
+            if rem > 0 {
+                if slice.len() <= rem {
+                    self.id3_skip_remaining = Some(rem - slice.len());
+                    return Ok(());
+                }
+                slice = &slice[rem..];
+                self.id3_skip_remaining = Some(0);
+            }
+        }
+        self.staging.extend_from_slice(slice);
+        if self.id3_skip_remaining.is_none() {
+            if self.staging.len() < 10 {
+                return Ok(());
+            }
+            if &self.staging[..3] == b"ID3" {
+                let tag_len = skip_id3v2(&self.staging);
+                if tag_len <= self.staging.len() {
+                    self.staging.drain(..tag_len);
+                    self.id3_skip_remaining = Some(0);
+                } else {
+                    let rem = tag_len - self.staging.len();
+                    self.staging.clear();
+                    self.id3_skip_remaining = Some(rem);
+                    return Ok(());
+                }
+            } else {
+                self.id3_skip_remaining = Some(0);
+            }
+        }
+
+        let mut pos = 0usize;
+        while pos + 4 <= self.staging.len() {
+            if self.staging.len() - pos >= 128 && &self.staging[pos..pos + 3] == b"TAG" {
+                self.done = true;
+                pos = self.staging.len();
+                break;
+            }
+            let Some(h) = parse_header(&self.staging, pos) else {
+                pos += 1;
+                continue;
+            };
+            if pos + h.frame_bytes > self.staging.len() {
+                break;
+            }
+            if self.sample_rate.is_none() {
+                self.sample_rate = Some(h.sample_rate);
+                self.channels = Some(h.channels);
+                self.pqmf = (0..h.channels).map(|_| PqmfSynthesis::new()).collect();
+                self.overlap = vec![[[0.0f64; 18]; 32]; h.channels];
+                self.sf_state = vec![ScaleFactors::default(); h.channels];
+            }
+            let channels = self.channels.unwrap_or(h.channels);
+            let sample_rate = self.sample_rate.unwrap_or(h.sample_rate);
+            if h.channels != channels || h.sample_rate != sample_rate {
+                pos += h.frame_bytes;
+                continue;
+            }
+            let frame_end = pos + h.frame_bytes;
+            let frame = self.staging[pos..frame_end].to_vec();
+            pos = frame_end;
+            self.decode_parsed_frame(&frame, &h, out)?;
+        }
+        if pos > 0 {
+            self.staging.drain(..pos);
+        }
+        Ok(())
+    }
+
+    fn decode_parsed_frame(
+        &mut self,
+        frame: &[u8],
+        h: &FrameHeader,
+        samples: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        let channels = self.channels.unwrap_or(h.channels);
+        if h.layer == 2 {
+            decode_mp2_frame(frame, h, &mut self.pqmf, samples)?;
+            return Ok(());
+        }
+        let side_offset = if h.crc { 6 } else { 4 };
+        let side_len = match (h.mpeg_version, channels) {
+            (1, 1) => 17,
+            (1, _) => 32,
+            (_, 1) => 9,
+            (_, _) => 17,
+        };
+        if side_offset + side_len > frame.len() {
+            return Ok(());
+        }
+        let mut sbr = BitReader::new(frame, side_offset * 8);
+        let (main_data_begin, scfsi, mut grs) = if h.mpeg_version == 1 {
+            read_side_info_mpeg1(&mut sbr, channels)?
+        } else {
+            let (mdb, grs) = read_side_info_mpeg2(&mut sbr, channels)?;
+            (mdb, [[0u8; 4]; 2], grs)
+        };
+        let main_chunk = &frame[side_offset + side_len..];
+        let reservoir_len = self.reservoir.len();
+        self.reservoir.extend_from_slice(main_chunk);
+        if main_data_begin > reservoir_len {
+            if self.reservoir.len() > 2048 {
+                let drop_n = self.reservoir.len() - 2048;
+                self.reservoir.drain(..drop_n);
+            }
+            return Ok(());
+        }
+        let data_start_byte = reservoir_len - main_data_begin;
+        let mut mbr = BitReader::new(&self.reservoir, data_start_byte * 8);
+        let sfb_long = if h.mpeg_version == 1 {
+            &SFB_LONG_MPEG1[h.rate_idx]
+        } else {
+            &SFB_LONG_MPEG2[h.rate_idx]
+        };
+        let sfb_short = if h.mpeg_version == 1 {
+            &SFB_SHORT_MPEG1[h.rate_idx]
+        } else {
+            &SFB_SHORT_MPEG2[h.rate_idx]
+        };
+        for (gr_idx, gr_chs) in grs.iter_mut().enumerate() {
+            let mut xr_ch = [[0.0f64; 576]; 2];
+            for ch in 0..channels {
+                let part2_start = mbr.bit_pos;
+                let part2_3_end =
+                    (part2_start + gr_chs[ch].part2_3_length).min(self.reservoir.len() * 8);
+                if h.mpeg_version == 1 {
+                    read_scalefactors_mpeg1(
+                        &mut mbr,
+                        gr_idx,
+                        &scfsi[ch],
+                        &gr_chs[ch],
+                        &mut self.sf_state[ch],
+                    )?;
+                } else {
+                    let is_int =
+                        channels == 2 && ch == 1 && h.mode == 1 && (h.mode_ext & 1) != 0;
+                    read_scalefactors_mpeg2(
+                        &mut mbr,
+                        &mut gr_chs[ch],
+                        &mut self.sf_state[ch],
+                        is_int,
+                    )?;
+                }
+                let is = decode_huffman_granule(&mut mbr, part2_3_end, &gr_chs[ch], sfb_long)?;
+                xr_ch[ch] = requantize_and_reorder(
+                    &is,
+                    &gr_chs[ch],
+                    &self.sf_state[ch],
+                    sfb_long,
+                    sfb_short,
+                );
+            }
+            if channels == 2 && h.mode == 1 && (h.mode_ext & 2) != 0 {
+                let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+                for i in 0..576 {
+                    let m = xr_ch[0][i];
+                    let s = xr_ch[1][i];
+                    xr_ch[0][i] = (m + s) * inv_sqrt2;
+                    xr_ch[1][i] = (m - s) * inv_sqrt2;
+                }
+            }
+            let mut pcm_ch = [[0.0f64; 576]; 2];
+            for ch in 0..channels {
+                pcm_ch[ch] = imdct_and_synth(
+                    &mut xr_ch[ch],
+                    &gr_chs[ch],
+                    &mut self.overlap[ch],
+                    &mut self.pqmf[ch],
+                );
+            }
+            for i in 0..576 {
+                for ch in 0..channels {
+                    samples.push(pcm_ch[ch][i] as f32);
+                }
+            }
+        }
+        if self.reservoir.len() > 511 {
+            let drop_n = self.reservoir.len() - 511;
+            self.reservoir.drain(..drop_n);
+        }
+        Ok(())
+    }
+}
+
 /// Decode an MPEG Audio Layer II or Layer III bitstream (`.mp2` or `.mp3`) into a `PcmTrack`.
 pub fn decode_mpeg_audio(bytes: &[u8]) -> Result<PcmTrack, String> {
     let mut pos = skip_id3v2(bytes);

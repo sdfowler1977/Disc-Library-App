@@ -19,8 +19,13 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use super::R;
+use crate::audio_track_splitter::audio_codecs::{
+    flac, mpeg_audio, ogg, opus, resample_f32,
+};
+use crate::audio_track_splitter::mkv_audio;
 use crate::audio_track_splitter::stream::InputFormat;
 use crate::audio_track_splitter::tags::TrackTags;
+use crate::media_pipeline::aac::AacEncoder;
 use crate::media_pipeline::mkv::{self, MkvAttachment};
 use crate::media_pipeline::mp4::{self, Mp4Track};
 use crate::media_pipeline::profile::Colour;
@@ -104,12 +109,21 @@ pub fn cut(
 ) -> R<CutOutcome> {
     let policy = crate::memory_budget::shared_system_policy();
     cut_with_options(
-        source, target, start_ms, end_ms, container, media_tags, track_tags, false, &policy,
+        source,
+        target,
+        start_ms,
+        end_ms,
+        container,
+        super::DEFAULT_AUDIO_BITRATE_KBPS,
+        media_tags,
+        track_tags,
+        false,
+        &policy,
     )
 }
 
-/// Cut one clip out of a recording with explicit overwrite policy and R16
-/// memory-budget accounting.
+/// Cut one clip out of a recording with explicit overwrite policy, fallback
+/// audio conversion bitrate, and R16 memory-budget accounting.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn cut_with_options(
     source: &Path,
@@ -117,6 +131,7 @@ pub(crate) fn cut_with_options(
     start_ms: u64,
     end_ms: u64,
     container: Container,
+    audio_bitrate_kbps: u32,
     media_tags: &MediaTags,
     track_tags: &TrackTags,
     overwrite: bool,
@@ -124,7 +139,16 @@ pub(crate) fn cut_with_options(
 ) -> R<CutOutcome> {
     match super::detect_file_format(source) {
         Some(InputFormat::Mkv) => cut_mkv(
-            source, target, start_ms, end_ms, container, media_tags, track_tags, overwrite, policy,
+            source,
+            target,
+            start_ms,
+            end_ms,
+            container,
+            audio_bitrate_kbps,
+            media_tags,
+            track_tags,
+            overwrite,
+            policy,
         ),
         _ => cut_mp4(
             source, target, start_ms, end_ms, container, media_tags, track_tags, overwrite, policy,
@@ -625,6 +649,7 @@ fn cut_mp4_into_mkv(
     };
     let mut specs = Vec::new();
     let mut map: Vec<(usize, u64)> = Vec::new();
+    let mut subtitle_map: Vec<(usize, u64, bool)> = Vec::new();
     for (index, track) in tracks.iter().enumerate() {
         let number = (specs.len() + 1) as u64;
         if track.is_video() {
@@ -650,8 +675,16 @@ fn cut_mp4_into_mkv(
         } else if track.is_audio() {
             let (codec_id, private) = if track.is_ac3 {
                 ("A_AC3".into(), Vec::new())
-            } else {
+            } else if track.codec == "alac" && !track.alac_cookie.is_empty() {
+                ("A_ALAC".into(), track.alac_cookie.clone())
+            } else if track.codec == "mp4a" {
                 ("A_AAC".into(), track.aac_config().to_vec())
+            } else {
+                return Err(format!(
+                    "music_video_rip: cannot copy MP4 audio track {} ({:?}) into Matroska without dropping it; use container \"mp4\" to keep every source track",
+                    index + 1,
+                    track.codec
+                ));
             };
             specs.push(mkv::MkvTrackSpec {
                 track_number: number,
@@ -670,6 +703,31 @@ fn cut_mp4_into_mkv(
                 },
             });
             map.push((index, number));
+        } else if track.is_subtitle() {
+            let (codec_id, is_tx3g) = match track.codec.as_str() {
+                "tx3g" | "text" => ("S_TEXT/UTF8".into(), true),
+                "mp4s" => ("S_VOBSUB".into(), false),
+                other => {
+                    return Err(format!(
+                        "music_video_rip: cannot copy MP4 subtitle track {} ({other:?}) into Matroska without dropping it; use container \"mp4\" to keep every source track",
+                        index + 1
+                    ));
+                }
+            };
+            specs.push(mkv::MkvTrackSpec {
+                track_number: number,
+                codec_id,
+                codec_private: Vec::new(),
+                language: track.language,
+                name: if track.name.trim().is_empty() {
+                    "Subtitles".into()
+                } else {
+                    track.name.clone()
+                },
+                default_track: false,
+                kind: mkv::MkvTrackKind::Subtitle,
+            });
+            subtitle_map.push((index, number, is_tx3g));
         }
     }
 
@@ -692,7 +750,11 @@ fn cut_mp4_into_mkv(
     let mut writer =
         mkv::MkvWriter::create_with_tags_and_attachments(target, &title, &specs, &tags, &attachments)?;
     let mut file = File::open(source).map_err(|e| format!("Cannot open {}: {e}", source.display()))?;
-    let mut events: Vec<(u64, u64, usize, bool)> = Vec::new();
+    enum MkvEvent {
+        MediaSample { track_index: usize, sample: usize, keyframe: bool },
+        SubtitleData { data: Vec<u8> },
+    }
+    let mut events: Vec<(u64, u64, MkvEvent)> = Vec::new();
     for (index, number) in &map {
         let track = &tracks[*index];
         let times = sample_times_ms(track.timescale, &track.sample_durations, track.sample_delta);
@@ -703,20 +765,49 @@ fn cut_mp4_into_mkv(
         };
         for sample in from..to {
             let pts_ms = times[sample].saturating_sub(start_ms);
-            events.push((pts_ms, *number, sample, is_key_frame(&track.sync_samples, sample)));
+            events.push((
+                pts_ms,
+                *number,
+                MkvEvent::MediaSample {
+                    track_index: *index,
+                    sample,
+                    keyframe: is_key_frame(&track.sync_samples, sample),
+                },
+            ));
         }
     }
-    events.sort_by_key(|(pts, number, _, _)| (*pts, *number));
+    for &(index, number, is_tx3g) in &subtitle_map {
+        let cues = read_subtitle_cues(&mut file, &tracks[index], cut_start_ms, cut_end_ms)?;
+        for cue in cues {
+            let data = if is_tx3g {
+                decode_tx3g_text(&cue.data)
+            } else {
+                cue.data
+            };
+            if !data.is_empty() {
+                events.push((cue.pts_ms, number, MkvEvent::SubtitleData { data }));
+            }
+        }
+    }
+    events.sort_by_key(|(pts, number, _)| (*pts, *number));
     let mut video_samples = 0usize;
     let mut sample_buf = Vec::new();
-    for (pts_ms, number, sample, keyframe) in events {
-        let Some((track_index, _)) = map.iter().find(|(_, n)| *n == number) else {
-            continue;
-        };
-        mp4::read_sample_into(&mut file, &tracks[*track_index], sample, &mut sample_buf)?;
-        writer.write_block(number, pts_ms, keyframe, &sample_buf)?;
-        if tracks[*track_index].is_video() {
-            video_samples += 1;
+    for (pts_ms, number, event) in events {
+        match event {
+            MkvEvent::MediaSample {
+                track_index,
+                sample,
+                keyframe,
+            } => {
+                mp4::read_sample_into(&mut file, &tracks[track_index], sample, &mut sample_buf)?;
+                writer.write_block(number, pts_ms, keyframe, &sample_buf)?;
+                if tracks[track_index].is_video() {
+                    video_samples += 1;
+                }
+            }
+            MkvEvent::SubtitleData { data } => {
+                writer.write_block(number, pts_ms, true, &data)?;
+            }
         }
     }
     let duration_ms = cut_end_ms.saturating_sub(cut_start_ms);
@@ -733,7 +824,7 @@ fn cut_mp4_into_mkv(
             .iter()
             .filter(|(index, _)| tracks[*index].is_audio())
             .count(),
-        subtitle_tracks: 0,
+        subtitle_tracks: subtitle_map.len(),
         container: Container::Mkv,
         cover_written,
         notes,
@@ -749,6 +840,7 @@ fn cut_mkv(
     start_ms: u64,
     end_ms: u64,
     container: Container,
+    audio_bitrate_kbps: u32,
     media_tags: &MediaTags,
     track_tags: &TrackTags,
     overwrite: bool,
@@ -789,6 +881,7 @@ fn cut_mkv(
             &video,
             cut_start_ms,
             cut_end_ms,
+            audio_bitrate_kbps,
             &chapters,
             media_tags,
             track_tags,
@@ -929,7 +1022,137 @@ fn cut_mkv(
     })
 }
 
-/// Stream-cut one clip from a Matroska source and remux it into MP4.
+/// Standard ISO/IEC 14496-3 AAC-LC sampling rates.
+const AAC_STANDARD_RATES: [u32; 13] = [
+    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+    8_000, 7_350,
+];
+
+fn nearest_aac_rate(rate: u32) -> u32 {
+    if AAC_STANDARD_RATES.contains(&rate) {
+        return rate;
+    }
+    AAC_STANDARD_RATES
+        .iter()
+        .copied()
+        .min_by_key(|&r| r.abs_diff(rate))
+        .unwrap_or(48_000)
+}
+
+fn is_supported_aac_channels(ch: usize) -> bool {
+    matches!(ch, 1 | 2 | 3 | 4 | 5 | 6 | 8)
+}
+
+/// Encode UTF-8 text into a 3GPP / QuickTime `tx3g` timed-text sample
+/// (`[u16 big-endian length][UTF-8 bytes]`).
+fn encode_tx3g_text(text: &str) -> Vec<u8> {
+    let trimmed = text.trim_matches(|c| c == '\0' || c == '\r' || c == '\n');
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut end = trimmed.len().min(usize::from(u16::MAX));
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let bytes = &trimmed.as_bytes()[..end];
+    let mut out = Vec::with_capacity(2 + bytes.len());
+    out.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    out.extend_from_slice(bytes);
+    out
+}
+
+/// Extract plain UTF-8 bytes from a `tx3g` timed-text sample.
+fn decode_tx3g_text(sample: &[u8]) -> Vec<u8> {
+    if sample.len() < 2 {
+        return Vec::new();
+    }
+    let len = usize::from(u16::from_be_bytes([sample[0], sample[1]]));
+    let end = (2 + len).min(sample.len());
+    sample[2..end].to_vec()
+}
+
+/// Convert one Matroska `S_TEXT/ASS` or `S_TEXT/SSA` dialogue block payload
+/// into plain UTF-8 text suitable for MP4 `tx3g`.
+fn ass_block_to_plain_text(raw: &str) -> String {
+    // Matroska ASS block format:
+    // ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text
+    let mut body = raw;
+    let mut commas = 0usize;
+    for (idx, ch) in raw.char_indices() {
+        if ch == ',' {
+            commas += 1;
+            if commas == 8 {
+                body = &raw[idx + 1..];
+                break;
+            }
+        }
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut in_brace = false;
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => in_brace = true,
+            '}' if in_brace => in_brace = false,
+            _ if in_brace => {}
+            '\\' => match chars.peek().copied() {
+                Some('N') | Some('n') => {
+                    chars.next();
+                    out.push('\n');
+                }
+                Some('h') => {
+                    chars.next();
+                    out.push(' ');
+                }
+                _ => out.push('\\'),
+            },
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Parse an optional VobSub 16-entry RGB hex palette from Matroska `S_VOBSUB`
+/// CodecPrivate (`palette: RRGGBB, ...`) into the 64-byte YUV palette `Mp4Writer`
+/// expects.
+fn parse_vobsub_palette_yuv(codec_private: &[u8]) -> [u8; 64] {
+    let mut yuv = [0u8; 64];
+    let text = String::from_utf8_lossy(codec_private);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("palette:")
+            .or_else(|| trimmed.strip_prefix("PALETTE:"))
+        {
+            for (idx, entry) in rest.split(',').take(16).enumerate() {
+                let hex = entry.trim();
+                if let Ok(rgb) = u32::from_str_radix(hex, 16) {
+                    let r = ((rgb >> 16) & 0xFF) as f64;
+                    let g = ((rgb >> 8) & 0xFF) as f64;
+                    let b = (rgb & 0xFF) as f64;
+                    let y = (0.299 * r + 0.587 * g + 0.114 * b).round().clamp(0.0, 255.0) as u8;
+                    let u = (128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    let v = (128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    yuv[idx * 4] = 0;
+                    yuv[idx * 4 + 1] = y;
+                    yuv[idx * 4 + 2] = u;
+                    yuv[idx * 4 + 3] = v;
+                }
+            }
+            break;
+        }
+    }
+    yuv
+}
+
+/// Stream-cut one clip from a Matroska source and remux it into MP4 while
+/// preserving every source track (copying compatible streams, converting
+/// decodable audio and text subtitle tracks where needed, and refusing
+/// truthfully before writing output if any source track cannot be preserved).
 #[allow(clippy::too_many_arguments)]
 fn cut_mkv_into_mp4(
     source: &Path,
@@ -938,11 +1161,12 @@ fn cut_mkv_into_mp4(
     video: &mkv::MkvDemuxTrack,
     cut_start_ms: u64,
     cut_end_ms: u64,
+    audio_bitrate_kbps: u32,
     chapters: &[MarkerSpan],
     media_tags: &MediaTags,
     track_tags: &TrackTags,
     overwrite: bool,
-    notes: Vec<String>,
+    mut notes: Vec<String>,
     policy: &BudgetPolicy,
 ) -> R<CutOutcome> {
     if video.codec_id != "V_MPEG4/ISO/AVC" {
@@ -951,16 +1175,327 @@ fn cut_mkv_into_mp4(
             video.codec_id
         ));
     }
+    let video_track_count = meta.tracks.iter().filter(|t| t.track_type == 1).count();
+    if video_track_count > 1 {
+        return Err(format!(
+            "music_video_rip: Matroska source carries {video_track_count} video tracks and MP4 output carries one; use container \"mkv\" to preserve every video track"
+        ));
+    }
+    for tr in &meta.tracks {
+        if !matches!(tr.track_type, 1 | 2 | 17) {
+            return Err(format!(
+                "music_video_rip: cannot preserve Matroska track {} (type {}, codec {:?}) in MP4 output; use container \"mkv\" to keep every source track",
+                tr.track_number, tr.track_type, tr.codec_id
+            ));
+        }
+    }
+
+    enum MkvAudioDecoder {
+        Opus(Option<opus::OpusStreamDecoder>),
+        Vorbis {
+            decoder: Option<ogg::VorbisStreamDecoder>,
+            headers: Vec<Vec<u8>>,
+        },
+        Flac(flac::FlacPacketDecoder),
+        Mpeg(mpeg_audio::MpegAudioStreamDecoder),
+        Pcm {
+            is_float: bool,
+            big_endian: bool,
+        },
+    }
+
+    struct MkvTranscodeAudio {
+        mp4_index: usize,
+        src_rate: u32,
+        dst_rate: u32,
+        channels: usize,
+        encoder: AacEncoder,
+        decoder: MkvAudioDecoder,
+        pcm_buf: Vec<f32>,
+        pts_us: u64,
+    }
+
+    enum MkvAudioHandler {
+        Copy(usize),
+        Transcode(Box<MkvTranscodeAudio>),
+    }
+
+    enum MkvSubMode {
+        Utf8,
+        Ass,
+        VobSub,
+    }
+
+    struct MkvSubHandler {
+        mp4_index: usize,
+        mode: MkvSubMode,
+        wrote_any: bool,
+    }
+
+    // Plan and validate EVERY audio and subtitle track BEFORE opening the
+    // output MP4 writer so unsupported codecs return a clean error without
+    // creating partial output files.
+    enum AudioPlan {
+        CopySpec {
+            track_number: u64,
+            spec: mp4::AudioTrackSpec,
+        },
+        TranscodeSpec {
+            track_number: u64,
+            codec_id: String,
+            name: String,
+            language: [u8; 3],
+            src_rate: u32,
+            dst_rate: u32,
+            channels: usize,
+            decoder: MkvAudioDecoder,
+        },
+    }
+
+    let mut audio_plans: Vec<AudioPlan> = Vec::new();
+    for tr in meta.tracks.iter().filter(|t| t.track_type == 2) {
+        let name = if tr.name.trim().is_empty() {
+            "Audio".to_owned()
+        } else {
+            tr.name.clone()
+        };
+        let rate = tr.sample_rate.max(1);
+        let ch = tr.channels.max(1);
+        match tr.codec_id.as_str() {
+            "A_AC3" => {
+                audio_plans.push(AudioPlan::CopySpec {
+                    track_number: tr.track_number,
+                    spec: mp4::AudioTrackSpec::ac3(name, tr.language, rate, ch),
+                });
+            }
+            "A_AAC" => {
+                let asc = [
+                    tr.codec_private.first().copied().unwrap_or(0x11),
+                    tr.codec_private.get(1).copied().unwrap_or(0x90),
+                ];
+                audio_plans.push(AudioPlan::CopySpec {
+                    track_number: tr.track_number,
+                    spec: mp4::AudioTrackSpec::aac(name, tr.language, rate, ch, asc),
+                });
+            }
+            "A_ALAC" => {
+                let cookie = if tr.codec_private.len() == 24 {
+                    tr.codec_private.clone()
+                } else if tr.codec_private.len() >= 28 {
+                    tr.codec_private[tr.codec_private.len() - 24..].to_vec()
+                } else {
+                    return Err(format!(
+                        "music_video_rip: Matroska ALAC audio track {} is missing its 24-byte ALAC magic cookie",
+                        tr.track_number
+                    ));
+                };
+                audio_plans.push(AudioPlan::CopySpec {
+                    track_number: tr.track_number,
+                    spec: mp4::AudioTrackSpec::alac(name, tr.language, rate, ch, cookie),
+                });
+            }
+            "A_OPUS" => {
+                let (decoder, dec_ch) = if tr.codec_private.starts_with(b"OpusHead") {
+                    let dec = opus::OpusStreamDecoder::new(&tr.codec_private).map_err(|e| {
+                        format!(
+                            "music_video_rip: cannot initialize Opus decoder for track {}: {e}",
+                            tr.track_number
+                        )
+                    })?;
+                    let c = dec.channels();
+                    (Some(dec), c)
+                } else {
+                    (None, usize::from(ch))
+                };
+                if !is_supported_aac_channels(dec_ch) {
+                    return Err(format!(
+                        "music_video_rip: cannot convert {dec_ch}-channel Matroska Opus track {} to MP4 AAC-LC; use container \"mkv\" to preserve every source stream",
+                        tr.track_number
+                    ));
+                }
+                audio_plans.push(AudioPlan::TranscodeSpec {
+                    track_number: tr.track_number,
+                    codec_id: tr.codec_id.clone(),
+                    name,
+                    language: tr.language,
+                    src_rate: 48_000,
+                    dst_rate: 48_000,
+                    channels: dec_ch,
+                    decoder: MkvAudioDecoder::Opus(decoder),
+                });
+            }
+            "A_VORBIS" => {
+                let (decoder, dec_rate, dec_ch) =
+                    if let Some(hdrs) = mkv_audio::xiph_lace_packets(&tr.codec_private)
+                        .filter(|h| h.len() >= 3)
+                    {
+                        let dec =
+                            ogg::VorbisStreamDecoder::from_headers(hdrs[0], hdrs[1], hdrs[2])
+                                .map_err(|e| {
+                                    format!(
+                                        "music_video_rip: cannot initialize Vorbis decoder for track {}: {e}",
+                                        tr.track_number
+                                    )
+                                })?;
+                        let r = dec.sample_rate();
+                        let c = dec.channels();
+                        (Some(dec), r, c)
+                    } else {
+                        (None, rate, usize::from(ch))
+                    };
+                if !is_supported_aac_channels(dec_ch) {
+                    return Err(format!(
+                        "music_video_rip: cannot convert {dec_ch}-channel Matroska Vorbis track {} to MP4 AAC-LC; use container \"mkv\" to preserve every source stream",
+                        tr.track_number
+                    ));
+                }
+                let dst_rate = nearest_aac_rate(dec_rate);
+                audio_plans.push(AudioPlan::TranscodeSpec {
+                    track_number: tr.track_number,
+                    codec_id: tr.codec_id.clone(),
+                    name,
+                    language: tr.language,
+                    src_rate: dec_rate,
+                    dst_rate,
+                    channels: dec_ch,
+                    decoder: MkvAudioDecoder::Vorbis {
+                        decoder,
+                        headers: Vec::with_capacity(3),
+                    },
+                });
+            }
+            "A_FLAC" => {
+                let dec = flac::FlacPacketDecoder::from_header(&tr.codec_private).map_err(|e| {
+                    format!(
+                        "music_video_rip: cannot initialize FLAC decoder for track {}: {e}",
+                        tr.track_number
+                    )
+                })?;
+                let dec_rate = dec.sample_rate();
+                let dec_ch = dec.channels();
+                if !is_supported_aac_channels(dec_ch) {
+                    return Err(format!(
+                        "music_video_rip: cannot convert {dec_ch}-channel Matroska FLAC track {} to MP4 AAC-LC; use container \"mkv\" to preserve every source stream",
+                        tr.track_number
+                    ));
+                }
+                let dst_rate = nearest_aac_rate(dec_rate);
+                audio_plans.push(AudioPlan::TranscodeSpec {
+                    track_number: tr.track_number,
+                    codec_id: tr.codec_id.clone(),
+                    name,
+                    language: tr.language,
+                    src_rate: dec_rate,
+                    dst_rate,
+                    channels: dec_ch,
+                    decoder: MkvAudioDecoder::Flac(dec),
+                });
+            }
+            "A_MPEG/L3" | "A_MPEG/L2" => {
+                let dec_ch = usize::from(ch);
+                if !is_supported_aac_channels(dec_ch) {
+                    return Err(format!(
+                        "music_video_rip: cannot convert {dec_ch}-channel Matroska MPEG audio track {} to MP4 AAC-LC; use container \"mkv\" to preserve every source stream",
+                        tr.track_number
+                    ));
+                }
+                let dst_rate = nearest_aac_rate(rate);
+                audio_plans.push(AudioPlan::TranscodeSpec {
+                    track_number: tr.track_number,
+                    codec_id: tr.codec_id.clone(),
+                    name,
+                    language: tr.language,
+                    src_rate: rate,
+                    dst_rate,
+                    channels: dec_ch,
+                    decoder: MkvAudioDecoder::Mpeg(mpeg_audio::MpegAudioStreamDecoder::new()),
+                });
+            }
+            "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => {
+                let dec_ch = usize::from(ch);
+                if !is_supported_aac_channels(dec_ch) {
+                    return Err(format!(
+                        "music_video_rip: cannot convert {dec_ch}-channel Matroska PCM track {} to MP4 AAC-LC; use container \"mkv\" to preserve every source stream",
+                        tr.track_number
+                    ));
+                }
+                let dst_rate = nearest_aac_rate(rate);
+                audio_plans.push(AudioPlan::TranscodeSpec {
+                    track_number: tr.track_number,
+                    codec_id: tr.codec_id.clone(),
+                    name,
+                    language: tr.language,
+                    src_rate: rate,
+                    dst_rate,
+                    channels: dec_ch,
+                    decoder: MkvAudioDecoder::Pcm {
+                        is_float: tr.codec_id == "A_PCM/FLOAT/IEEE",
+                        big_endian: tr.codec_id == "A_PCM/INT/BIG",
+                    },
+                });
+            }
+            other => {
+                return Err(format!(
+                    "music_video_rip: cannot copy or convert Matroska audio track {} ({other:?}) into MP4 without dropping it; use container \"mkv\" to preserve every source stream",
+                    tr.track_number
+                ));
+            }
+        }
+    }
+
+    struct SubPlan {
+        track_number: u64,
+        codec_id: String,
+        spec: mp4::SubtitleTrackSpec,
+        mode: MkvSubMode,
+    }
+
+    let mut sub_plans: Vec<SubPlan> = Vec::new();
+    for tr in meta.tracks.iter().filter(|t| t.track_type == 17) {
+        let name = if tr.name.trim().is_empty() {
+            "Subtitles".to_owned()
+        } else {
+            tr.name.clone()
+        };
+        let (mode, palette_yuv) = match tr.codec_id.as_str() {
+            "S_TEXT/UTF8" | "S_TEXT/WEBVTT" | "D_WEBVTT/SUBTITLES" => (MkvSubMode::Utf8, [0u8; 64]),
+            "S_TEXT/ASS" | "S_TEXT/SSA" => (MkvSubMode::Ass, [0u8; 64]),
+            "S_VOBSUB" => (MkvSubMode::VobSub, parse_vobsub_palette_yuv(&tr.codec_private)),
+            other => {
+                return Err(format!(
+                    "music_video_rip: cannot copy or convert Matroska subtitle track {} ({other:?}) into MP4 without dropping it; use container \"mkv\" to preserve every source stream",
+                    tr.track_number
+                ));
+            }
+        };
+        sub_plans.push(SubPlan {
+            track_number: tr.track_number,
+            codec_id: tr.codec_id.clone(),
+            spec: mp4::SubtitleTrackSpec {
+                name,
+                language_iso639_2: tr.language,
+                width: video.width.max(16),
+                height: video.height.max(16),
+                palette_yuv,
+                enabled: true,
+            },
+            mode,
+        });
+    }
+
     let ilst_body = if track_tags.is_empty() {
         Vec::new()
     } else {
         crate::audio_track_splitter::mp4_audio::build_ilst_body(track_tags)
     };
-    let _lease = super::acquire_budget(
-        policy,
-        "cut_mkv_into_mp4",
-        (ilst_body.len() as u64).saturating_add(256 * 1024),
-    )?;
+    let transcode_count = audio_plans
+        .iter()
+        .filter(|p| matches!(p, AudioPlan::TranscodeSpec { .. }))
+        .count() as u64;
+    let work_bytes = (ilst_body.len() as u64)
+        .saturating_add(256 * 1024)
+        .saturating_add(transcode_count.saturating_mul(256 * 1024));
+    let _lease = super::acquire_budget(policy, "cut_mkv_into_mp4", work_bytes)?;
 
     let fps = if video.default_duration_ns > 0 {
         ((1_000_000_000u64 + video.default_duration_ns / 2) / video.default_duration_ns)
@@ -1000,51 +1535,271 @@ fn cut_mkv_into_mp4(
         writer.set_custom_ilst_body(ilst_body);
     }
 
-    let mut audio_map: BTreeMap<u64, usize> = BTreeMap::new();
-    for tr in meta.tracks.iter().filter(|t| t.track_type == 2) {
-        let name = if tr.name.trim().is_empty() {
-            "Audio".to_owned()
-        } else {
-            tr.name.clone()
-        };
-        let rate = tr.sample_rate.max(1);
-        let ch = tr.channels.max(1);
-        let idx = if tr.codec_id == "A_AC3" {
-            writer.add_audio(mp4::AudioTrackSpec::ac3(name, tr.language, rate, ch))
-        } else if tr.codec_id == "A_AAC" {
-            let asc = [
-                tr.codec_private.first().copied().unwrap_or(0x11),
-                tr.codec_private.get(1).copied().unwrap_or(0x90),
-            ];
-            writer.add_audio(mp4::AudioTrackSpec::aac(name, tr.language, rate, ch, asc))
-        } else {
-            continue;
-        };
-        audio_map.insert(tr.track_number, idx);
+    let mut audio_handlers: BTreeMap<u64, MkvAudioHandler> = BTreeMap::new();
+    for plan in audio_plans {
+        match plan {
+            AudioPlan::CopySpec { track_number, spec } => {
+                let idx = writer.add_audio(spec);
+                audio_handlers.insert(track_number, MkvAudioHandler::Copy(idx));
+            }
+            AudioPlan::TranscodeSpec {
+                track_number,
+                codec_id,
+                name,
+                language,
+                src_rate,
+                dst_rate,
+                channels,
+                decoder,
+            } => {
+                let encoder = AacEncoder::new(dst_rate, channels as u16, audio_bitrate_kbps);
+                let idx = writer.add_audio(mp4::AudioTrackSpec::aac(
+                    name,
+                    language,
+                    dst_rate,
+                    channels as u16,
+                    encoder.audio_specific_config(),
+                ));
+                notes.push(format!(
+                    "Converted Matroska audio track {track_number} ({codec_id}) to AAC-LC for MP4 output."
+                ));
+                audio_handlers.insert(
+                    track_number,
+                    MkvAudioHandler::Transcode(Box::new(MkvTranscodeAudio {
+                        mp4_index: idx,
+                        src_rate,
+                        dst_rate,
+                        channels,
+                        encoder,
+                        decoder,
+                        pcm_buf: Vec::with_capacity(16 * 1024 * channels),
+                        pts_us: 0,
+                    })),
+                );
+            }
+        }
     }
 
+    let mut sub_handlers: BTreeMap<u64, MkvSubHandler> = BTreeMap::new();
+    for plan in sub_plans {
+        let idx = match plan.mode {
+            MkvSubMode::VobSub => writer.add_subtitle(plan.spec),
+            MkvSubMode::Utf8 | MkvSubMode::Ass => {
+                notes.push(format!(
+                    "Converted Matroska subtitle track {} ({}) to MP4 timed text (tx3g).",
+                    plan.track_number, plan.codec_id
+                ));
+                writer.add_text_subtitle(plan.spec)
+            }
+        };
+        sub_handlers.insert(
+            plan.track_number,
+            MkvSubHandler {
+                mp4_index: idx,
+                mode: plan.mode,
+                wrote_any: false,
+            },
+        );
+    }
+
+    let flush_aac = |writer: &mut mp4::Mp4Writer,
+                     state: &mut MkvTranscodeAudio,
+                     final_flush: bool|
+     -> R<()> {
+        let frame_samples = 1024 * state.channels;
+        if state.pcm_buf.is_empty() {
+            return Ok(());
+        }
+        let emit_len = if final_flush {
+            let rem = state.pcm_buf.len() % frame_samples;
+            if rem != 0 {
+                state.pcm_buf.resize(state.pcm_buf.len() + (frame_samples - rem), 0.0);
+            }
+            state.pcm_buf.len()
+        } else {
+            (state.pcm_buf.len() / frame_samples) * frame_samples
+        };
+        if emit_len == 0 {
+            return Ok(());
+        }
+        let frames = state.encoder.encode_pcm_f32(&state.pcm_buf[..emit_len], state.pts_us);
+        for frame in &frames {
+            writer.write_audio_sample_with_duration(
+                state.mp4_index,
+                &frame.data,
+                frame.samples_per_channel.max(1),
+            )?;
+            state.pts_us = state.pts_us.saturating_add(
+                u64::from(frame.samples_per_channel) * 1_000_000 / u64::from(state.dst_rate.max(1)),
+            );
+        }
+        state.pcm_buf.drain(..emit_len);
+        Ok(())
+    };
+
     let mut video_samples = 0usize;
+    let mut pcm_chunk = Vec::new();
     let stop_after_ms = cut_end_ms.saturating_add(2_000);
     mkv::stream_mkv_blocks(source, |_meta, blk| {
         if blk.pts_ms > stop_after_ms {
             return Ok(false);
         }
-        if blk.pts_ms < cut_start_ms || blk.pts_ms >= cut_end_ms {
-            return Ok(true);
-        }
         if blk.track_number == video.track_number {
+            if blk.pts_ms < cut_start_ms || blk.pts_ms >= cut_end_ms {
+                return Ok(true);
+            }
             for (idx, frame) in blk.frames.iter().enumerate() {
                 let norm = mkv::normalize_video_nal_lengths(frame, nal_len_size);
                 writer.write_video_sample(&norm, blk.keyframe && idx == 0)?;
                 video_samples += 1;
             }
-        } else if let Some(&audio_idx) = audio_map.get(&blk.track_number) {
+            return Ok(true);
+        }
+        if let Some(handler) = audio_handlers.get_mut(&blk.track_number) {
+            match handler {
+                MkvAudioHandler::Copy(audio_idx) => {
+                    if blk.pts_ms < cut_start_ms || blk.pts_ms >= cut_end_ms {
+                        return Ok(true);
+                    }
+                    for frame in &blk.frames {
+                        writer.write_audio_sample(*audio_idx, frame)?;
+                    }
+                }
+                MkvAudioHandler::Transcode(state) => {
+                    let in_window = blk.pts_ms >= cut_start_ms && blk.pts_ms < cut_end_ms;
+                    for frame in &blk.frames {
+                        pcm_chunk.clear();
+                        match &mut state.decoder {
+                            MkvAudioDecoder::Opus(dec_opt) => {
+                                if dec_opt.is_none() {
+                                    *dec_opt = Some(opus::OpusStreamDecoder::new(frame)?);
+                                    continue;
+                                }
+                                if in_window {
+                                    if let Some(dec) = dec_opt.as_mut() {
+                                        dec.decode_packet(frame, &mut pcm_chunk)?;
+                                    }
+                                }
+                            }
+                            MkvAudioDecoder::Vorbis { decoder, headers } => {
+                                if decoder.is_none() {
+                                    headers.push(frame.to_vec());
+                                    if headers.len() == 3 {
+                                        let dec = ogg::VorbisStreamDecoder::from_headers(
+                                            &headers[0],
+                                            &headers[1],
+                                            &headers[2],
+                                        )?;
+                                        state.src_rate = dec.sample_rate();
+                                        *decoder = Some(dec);
+                                        headers.clear();
+                                    }
+                                    continue;
+                                }
+                                if in_window {
+                                    if let Some(dec) = decoder.as_mut() {
+                                        dec.decode_packet(frame, &mut pcm_chunk)?;
+                                    }
+                                }
+                            }
+                            MkvAudioDecoder::Flac(dec) => {
+                                if in_window {
+                                    dec.decode_packet(frame, &mut pcm_chunk)?;
+                                }
+                            }
+                            MkvAudioDecoder::Mpeg(dec) => {
+                                if in_window {
+                                    dec.push_bytes(frame, &mut pcm_chunk)?;
+                                    if let Some(r) = dec.sample_rate() {
+                                        state.src_rate = r;
+                                    }
+                                }
+                            }
+                            MkvAudioDecoder::Pcm {
+                                is_float,
+                                big_endian,
+                            } => {
+                                if in_window {
+                                    if *is_float {
+                                        for raw in frame.chunks_exact(4) {
+                                            pcm_chunk.push(f32::from_le_bytes([
+                                                raw[0], raw[1], raw[2], raw[3],
+                                            ]));
+                                        }
+                                    } else {
+                                        for raw in frame.chunks_exact(2) {
+                                            let v = if *big_endian {
+                                                i16::from_be_bytes([raw[0], raw[1]])
+                                            } else {
+                                                i16::from_le_bytes([raw[0], raw[1]])
+                                            };
+                                            pcm_chunk.push(f32::from(v) / 32768.0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if in_window && !pcm_chunk.is_empty() {
+                            if state.src_rate != state.dst_rate {
+                                let resampled = resample_f32(
+                                    &pcm_chunk,
+                                    state.channels,
+                                    state.src_rate,
+                                    state.dst_rate,
+                                );
+                                state.pcm_buf.extend_from_slice(&resampled);
+                            } else {
+                                state.pcm_buf.extend_from_slice(&pcm_chunk);
+                            }
+                            if state.pcm_buf.len() >= 16 * 1024 * state.channels {
+                                flush_aac(&mut writer, state, false)?;
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        if let Some(sub) = sub_handlers.get_mut(&blk.track_number) {
+            let cue_dur = blk.duration_ms.unwrap_or(2_000).max(1);
+            let cue_end = blk.pts_ms.saturating_add(cue_dur);
+            if cue_end <= cut_start_ms || blk.pts_ms >= cut_end_ms {
+                return Ok(true);
+            }
+            let rel_start = blk.pts_ms.saturating_sub(cut_start_ms);
+            let rel_end = cue_end.min(cut_end_ms).saturating_sub(cut_start_ms);
+            let rel_dur = rel_end.saturating_sub(rel_start).max(1);
             for frame in &blk.frames {
-                writer.write_audio_sample(audio_idx, frame)?;
+                let sample = match sub.mode {
+                    MkvSubMode::Utf8 => encode_tx3g_text(&String::from_utf8_lossy(frame)),
+                    MkvSubMode::Ass => {
+                        let plain = ass_block_to_plain_text(&String::from_utf8_lossy(frame));
+                        encode_tx3g_text(&plain)
+                    }
+                    MkvSubMode::VobSub => frame.to_vec(),
+                };
+                if !sample.is_empty() {
+                    writer.write_subtitle_sample(sub.mp4_index, rel_start, rel_dur, &sample)?;
+                    sub.wrote_any = true;
+                }
             }
         }
         Ok(true)
     })?;
+
+    for handler in audio_handlers.values_mut() {
+        if let MkvAudioHandler::Transcode(state) = handler {
+            flush_aac(&mut writer, state, true)?;
+        }
+    }
+    let clip_dur_ms = cut_end_ms.saturating_sub(cut_start_ms).max(1);
+    for sub in sub_handlers.values() {
+        if !sub.wrote_any {
+            // Write a single valid empty clear sample so the preserved subtitle
+            // track remains structurally valid in MP4 even on clips with no cues.
+            writer.write_subtitle_sample(sub.mp4_index, 0, clip_dur_ms, &[0x00, 0x00])?;
+        }
+    }
 
     writer.finish()?;
     let cover_written = track_tags
@@ -1058,8 +1813,8 @@ fn cut_mkv_into_mp4(
         end_ms: cut_end_ms,
         bytes: bytes_written,
         video_samples,
-        audio_tracks: audio_map.len(),
-        subtitle_tracks: 0,
+        audio_tracks: audio_handlers.len(),
+        subtitle_tracks: sub_handlers.len(),
         container: Container::Mp4,
         cover_written,
         notes,

@@ -1366,6 +1366,165 @@ pub fn decode_flac(bytes: &[u8]) -> Result<PcmTrack, String> {
     Ok(track)
 }
 
+/// Streaming FLAC packet decoder for Matroska `A_FLAC` and Ogg FLAC frames.
+pub struct FlacPacketDecoder {
+    info: StreamInfo,
+}
+
+impl FlacPacketDecoder {
+    pub fn from_header(header: &[u8]) -> Result<Self, String> {
+        let mut language = *b"und";
+        let mut name = "Sound".to_owned();
+        let info = if header.len() >= 42 && &header[..4] == b"fLaC" {
+            let mut pos = 4usize;
+            let mut found = None;
+            while pos + 4 <= header.len() {
+                let h = header[pos];
+                let last = (h & 0x80) != 0;
+                let btype = h & 0x7F;
+                let len = (usize::from(header[pos + 1]) << 16)
+                    | (usize::from(header[pos + 2]) << 8)
+                    | usize::from(header[pos + 3]);
+                pos += 4;
+                if pos + len > header.len() {
+                    break;
+                }
+                if btype == 0 {
+                    found = Some(parse_streaminfo(&header[pos..pos + len])?);
+                } else if btype == 4 {
+                    parse_vorbis_comments(&header[pos..pos + len], &mut language, &mut name);
+                }
+                pos += len;
+                if last {
+                    break;
+                }
+            }
+            found.ok_or("FLAC codec header missing STREAMINFO")?
+        } else if header.len() >= 34 {
+            parse_streaminfo(&header[..34])?
+        } else {
+            return Err("FLAC codec private data is truncated".into());
+        };
+        Ok(Self { info })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.info.sample_rate
+    }
+
+    pub fn channels(&self) -> usize {
+        self.info.channels
+    }
+
+    pub fn decode_packet(&self, packet: &[u8], out: &mut Vec<f32>) -> Result<(), String> {
+        if packet.is_empty() {
+            return Ok(());
+        }
+        let (_, ch_data, bps) = decode_one_frame(packet, 0, self.info)?;
+        push_decoded_block(out, &ch_data, bps);
+        Ok(())
+    }
+}
+
+/// Stream a native `.flac` file frame-by-frame in bounded buffer reads without
+/// materializing the full file or full PCM track in memory.
+pub fn stream_flac_file(
+    path: &std::path::Path,
+    mut on_pcm: impl FnMut(u32, usize, &[f32]) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)
+        .map_err(|e| format!("Read FLAC magic: {e}"))?;
+    if &magic != b"fLaC" {
+        return Err("File is not a native FLAC stream".into());
+    }
+    let mut info: Option<StreamInfo> = None;
+    loop {
+        let mut hdr = [0u8; 4];
+        file.read_exact(&mut hdr)
+            .map_err(|e| format!("Read FLAC metadata header: {e}"))?;
+        let is_last = (hdr[0] & 0x80) != 0;
+        let block_type = hdr[0] & 0x7F;
+        let length =
+            (usize::from(hdr[1]) << 16) | (usize::from(hdr[2]) << 8) | usize::from(hdr[3]);
+        if block_type == 0 {
+            let mut body = vec![0u8; length];
+            file.read_exact(&mut body)
+                .map_err(|e| format!("Read FLAC STREAMINFO: {e}"))?;
+            info = Some(parse_streaminfo(&body)?);
+        } else {
+            file.seek(SeekFrom::Current(length as i64))
+                .map_err(|e| format!("Seek FLAC metadata block: {e}"))?;
+        }
+        if is_last {
+            break;
+        }
+    }
+    let info = info.ok_or("FLAC stream has no STREAMINFO block")?;
+    let max_frame = 65_536usize;
+    let read_chunk = 128 * 1024usize;
+    let mut buf = Vec::with_capacity(read_chunk * 2);
+    let mut tmp = vec![0u8; read_chunk];
+    let mut pcm = Vec::new();
+    let mut eof = false;
+    let mut emitted_frames = 0u64;
+
+    loop {
+        if !eof && buf.len() < max_frame {
+            let n = file
+                .read(&mut tmp)
+                .map_err(|e| format!("Read FLAC stream: {e}"))?;
+            if n == 0 {
+                eof = true;
+            } else {
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        }
+        if buf.is_empty() {
+            break;
+        }
+        match decode_one_frame(&buf, 0, info) {
+            Ok((next, ch_data, bps)) => {
+                pcm.clear();
+                push_decoded_block(&mut pcm, &ch_data, bps);
+                let frame_count = (pcm.len() / info.channels.max(1)) as u64;
+                if info.total_samples > 0 && emitted_frames < info.total_samples {
+                    let allowed = (info.total_samples - emitted_frames).min(frame_count) as usize;
+                    pcm.truncate(allowed * info.channels);
+                } else if info.total_samples > 0 && emitted_frames >= info.total_samples {
+                    pcm.clear();
+                }
+                emitted_frames = emitted_frames.saturating_add(frame_count);
+                if !pcm.is_empty() {
+                    on_pcm(info.sample_rate, info.channels, &pcm)?;
+                }
+                buf.drain(..next);
+            }
+            Err(_) if !eof => {
+                let n = file
+                    .read(&mut tmp)
+                    .map_err(|e| format!("Read FLAC stream: {e}"))?;
+                if n == 0 {
+                    eof = true;
+                } else {
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+            }
+            Err(e) => {
+                if emitted_frames > 0 {
+                    break;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Decode standalone FLAC frames given a `fLaC` + `STREAMINFO` (or raw 34-byte
 /// `STREAMINFO`) codec-private block, as stored in Matroska `A_FLAC` or Ogg FLAC.
 pub fn decode_flac_packets(header: &[u8], packets: &[Vec<u8>]) -> Result<PcmTrack, String> {

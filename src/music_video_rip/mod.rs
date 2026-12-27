@@ -21,7 +21,8 @@ pub mod lyrics;
 pub mod reencode;
 
 use std::collections::HashSet;
-use std::io::Read;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -754,14 +755,14 @@ fn identify_action(request: &RipRequest) -> R<Value> {
 fn lyrics_action(request: &RipRequest) -> R<Value> {
     let input = input_path(request)?;
     let source = request.lyrics_source.as_deref().unwrap_or(DEFAULT_LYRICS_SOURCE);
+    let overwrite = request.overwrite.unwrap_or(DEFAULT_OVERWRITE);
     let found = lyrics::read_for(&input, source)?;
     let mut written = None;
     if let Some(output) = request.output.as_deref() {
         if found.lyrics.is_timed() {
             let path = PathBuf::from(output);
             let text = lyrics::format_lrc(&found.lyrics);
-            std::fs::write(&path, text)
-                .map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
+            write_protected_file(&path, text.as_bytes(), overwrite)?;
             written = Some(path.display().to_string());
         }
     }
@@ -821,19 +822,22 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
     struct ClipPlan {
         segment: detect::Segment,
         target: PathBuf,
+        sidecar_target: Option<PathBuf>,
         clip_words: lyrics::Lyrics,
         track_tags: TrackTags,
         media_tags: MediaTags,
     }
 
-    // Pre-validate every output path before cutting so overwrite, symlink, or
-    // template collision failures abort cleanly without partial writes.
+    // Pre-validate every media and sidecar output path before cutting so
+    // overwrite, symlink, or template collision failures abort cleanly without
+    // partial writes.
     let mut seen_targets: HashSet<PathBuf> = HashSet::new();
     let mut plans: Vec<ClipPlan> = Vec::with_capacity(detection.segments.len());
     for segment in &detection.segments {
         let title = default_title.clone();
         let name = render_name(&template, segment.index, &title, &artist, &album)?;
-        let file_name = format!("{}.{}", sanitize_name(&name), container.extension());
+        let stem = sanitize_name(&name);
+        let file_name = format!("{stem}.{}", container.extension());
         let target = safe_output_path(&output_dir, &file_name, overwrite)?;
         if !seen_targets.insert(target.clone()) {
             return Err(format!(
@@ -855,6 +859,19 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
             clip_end as i64,
             &detection.silence_runs,
         );
+        let sidecar_target = if write_sidecar && clip_words.is_timed() {
+            let sidecar_name = format!("{stem}.lrc");
+            let sidecar_path = safe_output_path(&output_dir, &sidecar_name, overwrite)?;
+            if !seen_targets.insert(sidecar_path.clone()) {
+                return Err(format!(
+                    "music_video_rip: multiple clips map to the same lyrics sidecar {}; include {{index}} in name_template",
+                    sidecar_path.display()
+                ));
+            }
+            Some(sidecar_path)
+        } else {
+            None
+        };
         let mut track_tags = if write_tags {
             TrackTags {
                 title: Some(title.clone()),
@@ -876,6 +893,7 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
         plans.push(ClipPlan {
             segment: segment.clone(),
             target,
+            sidecar_target,
             clip_words,
             track_tags,
             media_tags,
@@ -904,6 +922,7 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
                 plan.segment.start_ms,
                 plan.segment.end_ms,
                 container,
+                audio_bitrate,
                 &plan.media_tags,
                 &plan.track_tags,
                 overwrite,
@@ -911,10 +930,9 @@ fn rip(request: &RipRequest, settings: &DetectSettings) -> R<Value> {
             )?,
         };
         let mut sidecar = None;
-        if write_sidecar && plan.clip_words.is_timed() {
-            let sidecar_path = plan.target.with_extension("lrc");
-            std::fs::write(&sidecar_path, lyrics::format_lrc(&plan.clip_words))
-                .map_err(|e| format!("Cannot write {}: {e}", sidecar_path.display()))?;
+        if let Some(sidecar_path) = plan.sidecar_target.as_deref() {
+            let text = lyrics::format_lrc(&plan.clip_words);
+            write_protected_file(sidecar_path, text.as_bytes(), overwrite)?;
             sidecar = Some(sidecar_path.display().to_string());
         }
         Ok(json!({
@@ -1247,6 +1265,67 @@ fn reject_parent_dir(path: &Path) -> R<()> {
     Ok(())
 }
 
+/// Validate that `target` can be written without traversing `..`, following a
+/// symlink, or clobbering an existing file when `overwrite` is false.
+fn check_output_target(target: &Path, overwrite: bool) -> R<()> {
+    reject_parent_dir(target)?;
+    if let Ok(metadata) = std::fs::symlink_metadata(target) {
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "music_video_rip: refusing to write {} because it is a link",
+                target.display()
+            ));
+        }
+        if !overwrite {
+            return Err(format!(
+                "music_video_rip: {} is already there; choose another name or allow writing over it",
+                target.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Write `contents` to `target` with overwrite and symlink protection enforced
+/// immediately prior to opening the file (using `create_new` when `overwrite`
+/// is false so an existing file or symlink cannot be clobbered).
+fn write_protected_file(target: &Path, contents: &[u8], overwrite: bool) -> R<()> {
+    check_output_target(target, overwrite)?;
+    let mut file = if overwrite {
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(target)
+            .map_err(|e| format!("Cannot write {}: {e}", target.display()))?
+    } else {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(target)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    if std::fs::symlink_metadata(target)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false)
+                    {
+                        return format!(
+                            "music_video_rip: refusing to write {} because it is a link",
+                            target.display()
+                        );
+                    }
+                    return format!(
+                        "music_video_rip: {} is already there; choose another name or allow writing over it",
+                        target.display()
+                    );
+                }
+                format!("Cannot write {}: {e}", target.display())
+            })?
+    };
+    file.write_all(contents)
+        .map_err(|e| format!("Cannot write {}: {e}", target.display()))
+}
+
 /// The path one clip is written to, refused when it cannot be written.
 ///
 /// A clip never overwrites a file that is already there unless the caller
@@ -1268,21 +1347,7 @@ fn safe_output_path(directory: &Path, file_name: &str, overwrite: bool) -> R<Pat
         ));
     }
     let target = directory.join(file_name);
-    reject_parent_dir(&target)?;
-    if let Ok(metadata) = std::fs::symlink_metadata(&target) {
-        if metadata.file_type().is_symlink() {
-            return Err(format!(
-                "music_video_rip: refusing to write {} because it is a link",
-                target.display()
-            ));
-        }
-        if !overwrite {
-            return Err(format!(
-                "music_video_rip: {} is already there; choose another name or allow writing over it",
-                target.display()
-            ));
-        }
-    }
+    check_output_target(&target, overwrite)?;
     Ok(target)
 }
 
@@ -1363,6 +1428,30 @@ mod tests {
         values.insert("cut_mode".to_owned(), json!("handbrake"));
         let error = validate_defaults(&values).expect_err("the choice is unknown");
         assert!(error.contains("unknown cut_mode"));
+    }
+
+    #[test]
+    fn a_protected_file_write_refuses_overwrite_without_flag() {
+        let directory = std::env::temp_dir().join("music_video_rip_protected_write");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("the directory is made");
+        let sidecar = directory.join("clip.lrc");
+        write_protected_file(&sidecar, b"[00:01.00]Original\n", false)
+            .expect("initial sidecar write succeeds");
+        let err = write_protected_file(&sidecar, b"[00:01.00]Clobbered\n", false)
+            .expect_err("existing sidecar must not be overwritten");
+        assert!(err.contains("already there"));
+        assert_eq!(
+            std::fs::read_to_string(&sidecar).unwrap(),
+            "[00:01.00]Original\n"
+        );
+        write_protected_file(&sidecar, b"[00:01.00]Updated\n", true)
+            .expect("explicit overwrite replaces regular file");
+        assert_eq!(
+            std::fs::read_to_string(&sidecar).unwrap(),
+            "[00:01.00]Updated\n"
+        );
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]
