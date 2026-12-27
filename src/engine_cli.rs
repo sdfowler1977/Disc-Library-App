@@ -1515,8 +1515,9 @@ fn validate_strict_operation_fields(
             // the operation reads but this list refuses would be unreachable
             // from the command line, and one listed here but not read would
             // pass the gate and then be refused deeper in.
-            let allowed =
-                disc_library::render_delay_filter::allowed_fields_for_action(action);
+            let allowed = disc_library::render_delay_filter::allowed_fields_for_action(
+                action.as_str(),
+            );
             for key in fields.keys() {
                 if !allowed.contains(&key.as_str()) {
                     return Err(format!(
@@ -5688,6 +5689,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "color_scopes"
             | "captions"
             | "timecode_slate"
+            | "render_delay"
             | "streaming_outputs"
             | "stream_health"
             | "jpeg2000"

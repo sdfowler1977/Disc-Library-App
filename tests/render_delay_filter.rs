@@ -297,6 +297,55 @@ fn the_delay_is_kept_in_the_settings_registry() {
 }
 
 #[test]
+fn the_command_line_takes_the_action_on_its_own() {
+    let data = scratch("render-delay-action-form");
+
+    // The action may stand alone, the way every other action-bearing
+    // operation on the command line takes it.
+    let output = command(&data, &["--render-delay", "status"])
+        .output()
+        .expect("the binary spawns");
+    assert!(
+        output.status.success(),
+        "--render-delay status failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let answer: Value =
+        serde_json::from_slice(&output.stdout).expect("the answer is JSON");
+    assert_eq!(answer["ok"], json!(true));
+    assert_eq!(answer["action"], json!("status"));
+
+    // The action and a body of fields are taken together as well.
+    let output = command(&data, &["--render-delay", "set", r#"{"delay_ms":90}"#])
+        .output()
+        .expect("the binary spawns");
+    assert!(
+        output.status.success(),
+        "--render-delay set failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let answer: Value =
+        serde_json::from_slice(&output.stdout).expect("the answer is JSON");
+    assert_eq!(answer["delay"]["effective_delay_ms"], json!(90));
+
+    // The action may also stand in the body, but the two must agree.
+    let output = command(&data, &["--render-delay", "status", r#"{"action":"list"}"#])
+        .output()
+        .expect("the binary spawns");
+    assert!(
+        !output.status.success(),
+        "--render-delay status with an action of list unexpectedly succeeded"
+    );
+    let fault = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        fault.contains("twice"),
+        "the fault must say the action was given twice: {fault}"
+    );
+
+    let _ = fs::remove_dir_all(&data);
+}
+
+#[test]
 fn the_command_line_refuses_a_field_the_operation_does_not_read() {
     let data = scratch("render-delay-strict");
     let fault = cli_failure(&data, json!({"action":"set","delay_ms":120,"nonsense":1}));

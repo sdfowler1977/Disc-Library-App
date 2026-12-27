@@ -6378,16 +6378,14 @@ impl OperationPanel {
             });
         } else if self.kind == "render_delay" {
             // Each action reads its own fields, and the engine refuses a
-            // field the action does not accept. The panel shows and sends
-            // exactly the set the chosen action reads.
+            // field the action does not accept. The panel asks the module
+            // for the set, so it shows and sends exactly what the engine
+            // reads.
+            let allowed =
+                disc_library::render_delay_filter::allowed_fields_for_action(&self.action);
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
-                match self.action {
-                    "set" => true,
-                    "clear" => matches!(key, "source"),
-                    "status" | "list" => false,
-                    _ => false,
-                }
+                allowed.contains(&key)
             });
         } else if self.kind == "streaming_outputs" {
             let allowed = crate::streaming_outputs::allowed_fields(self.action);
@@ -16892,6 +16890,190 @@ mod operation_tests {
                 "kbps": 400
             })),
             "reset",
+        );
+    }
+
+    #[test]
+    fn render_delay_operations_panel_payloads_and_formatter_match_backend() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("render-delay-op-panel");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+
+        assert!(
+            operation_names().contains(&"render_delay"),
+            "render_delay must be listed in Operations"
+        );
+        app.action("op:kind:render_delay").unwrap();
+        assert_eq!(app.operation.kind, "render_delay");
+        assert_eq!(app.operation.action, "set");
+
+        // Every action the .dzv3 declaration names must be reachable from the
+        // panel, and the panel must not offer an action the declaration does
+        // not name. The two surfaces are the same list.
+        let declared: Vec<String> = operation_widget()["controls"]["render_delay"]["actions"]
+            .as_array()
+            .expect("render_delay actions")
+            .iter()
+            .filter_map(OperationValue::as_str)
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(declared, vec!["set", "clear", "status", "list"]);
+        for action in &declared {
+            app.action(&format!("op:action:{action}")).unwrap();
+            assert_eq!(app.operation.action, action.as_str());
+            let payload: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(payload["action"], action.as_str());
+        }
+
+        // Each action reads its own fields. The panel shows and sends exactly
+        // the set the engine accepts for that action, and nothing another
+        // action's fields leak across the switch.
+        let expect_fields = |app: &App, action: &str, expected: &[&str]| {
+            let shown: Vec<&str> = app
+                .operation
+                .visible_fields()
+                .iter()
+                .filter_map(|spec| spec.split(':').next())
+                .collect();
+            assert_eq!(shown, expected, "render_delay/{action} shows the wrong fields");
+        };
+        app.action("op:action:set").unwrap();
+        expect_fields(
+            &app,
+            "set",
+            &[
+                "source",
+                "delay_ms",
+                "delay_frames",
+                "unit",
+                "enabled",
+                "frame_rate_num",
+                "frame_rate_den",
+            ],
+        );
+        app.action("op:action:clear").unwrap();
+        expect_fields(&app, "clear", &["source"]);
+        app.action("op:action:status").unwrap();
+        expect_fields(&app, "status", &[]);
+        app.action("op:action:list").unwrap();
+        expect_fields(&app, "list", &[]);
+
+        // A set payload carries the fields the panel filled in and nothing else.
+        app.action("op:action:set").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input("studio-1");
+        app.action("op:field:delay_ms").unwrap();
+        app.input("120");
+        app.action("op:choice:unit:frames").unwrap();
+        app.action("op:field:delay_frames").unwrap();
+        app.input("3");
+        let set_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            set_payload,
+            serde_json::json!({
+                "action": "set",
+                "source": "studio-1",
+                "delay_ms": 120,
+                "unit": "frames",
+                "delay_frames": 3
+            })
+        );
+
+        // A clear payload names only the source it clears. The panel keeps the
+        // value the field already carries, and the fields the clear action
+        // does not read do not travel with it.
+        app.action("op:action:clear").unwrap();
+        let clear_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            clear_payload,
+            serde_json::json!({"action": "clear", "source": "studio-1"})
+        );
+
+        // The formatter must read the real backend response shapes and never
+        // leak raw JSON or an unwrapped line into the panel.
+        let assert_clean = |lines: Vec<String>, label: &str| {
+            assert!(!lines.is_empty(), "{label}: the formatter produced no lines");
+            for line in &lines {
+                assert!(
+                    !line.trim_start().starts_with('{'),
+                    "{label}: raw JSON line {line:?}"
+                );
+                assert!(line.chars().count() <= 108, "{label}: unwrapped line {line:?}");
+            }
+        };
+        assert_clean(
+            format_render_delay_lines(&serde_json::json!({
+                "action": "status",
+                "capture_running": false,
+                "default": {
+                    "enabled": true,
+                    "delay_ms": 120,
+                    "delay_frames": 3,
+                    "unit": "milliseconds",
+                    "frame_rate_num": 25,
+                    "frame_rate_den": 1,
+                    "effective_delay_ms": 120
+                },
+                "source": "studio-1",
+                "delay": {
+                    "enabled": true,
+                    "delay_ms": 120,
+                    "delay_frames": 3,
+                    "unit": "milliseconds",
+                    "frame_rate_num": 25,
+                    "frame_rate_den": 1,
+                    "effective_delay_ms": 120
+                },
+                "sources": [{
+                    "enabled": true,
+                    "delay_ms": 120,
+                    "delay_frames": 3,
+                    "unit": "milliseconds",
+                    "frame_rate_num": 25,
+                    "frame_rate_den": 1,
+                    "effective_delay_ms": 120,
+                    "source": "studio-1"
+                }],
+                "capture_sources": []
+            })),
+            "status",
+        );
+        assert_clean(
+            format_render_delay_lines(&serde_json::json!({
+                "action": "clear",
+                "capture_running": true,
+                "default": {
+                    "enabled": false,
+                    "delay_ms": 0,
+                    "delay_frames": 0,
+                    "unit": "milliseconds",
+                    "frame_rate_num": 25,
+                    "frame_rate_den": 1,
+                    "effective_delay_ms": 0
+                },
+                "source": "studio-1",
+                "removed": true,
+                "sources": [],
+                "capture_sources": [{
+                    "enabled": true,
+                    "delay_ms": 120,
+                    "delay_frames": 3,
+                    "unit": "milliseconds",
+                    "frame_rate_num": 25,
+                    "frame_rate_den": 1,
+                    "effective_delay_ms": 120,
+                    "source": "studio-1",
+                    "queued_frames": 3,
+                    "buffered_bytes": 12288,
+                    "released_frames": 2,
+                    "dropped_frames": 0
+                }]
+            })),
+            "clear",
         );
     }
 

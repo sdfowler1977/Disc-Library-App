@@ -790,9 +790,13 @@ impl RenderDelayRequest {
 }
 
 /// The fields one render delay request names, per action.
-pub fn allowed_fields_for_action(action: RenderDelayAction) -> &'static [&'static str] {
-    match action {
-        RenderDelayAction::Set => &[
+///
+/// The command line, the served surface and the operations panel all read
+/// this one list, so the panel can never offer a field the engine refuses.
+/// An action nobody knows reads no field at all.
+pub fn allowed_fields_for_action(action: &str) -> &'static [&'static str] {
+    match RenderDelayAction::parse(action) {
+        Ok(RenderDelayAction::Set) => &[
             "action",
             "source",
             "delay_ms",
@@ -802,9 +806,10 @@ pub fn allowed_fields_for_action(action: RenderDelayAction) -> &'static [&'stati
             "frame_rate_num",
             "frame_rate_den",
         ],
-        RenderDelayAction::Clear => &["action", "source"],
-        RenderDelayAction::Status => &["action"],
-        RenderDelayAction::List => &["action"],
+        Ok(RenderDelayAction::Clear) => &["action", "source"],
+        Ok(RenderDelayAction::Status) => &["action"],
+        Ok(RenderDelayAction::List) => &["action"],
+        Err(_) => &[],
     }
 }
 
