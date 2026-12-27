@@ -395,6 +395,24 @@ impl App {
             false,
             if self.title.is_empty() { MUTED } else { WHITE },
         );
+        if can {
+            let title_text = self.title.clone();
+            self.record_text_caret(
+                c,
+                x,
+                t + 119,
+                s,
+                44,
+                x + 14,
+                t + 128,
+                (s - 28).max(20),
+                24,
+                &title_text,
+                16,
+                false,
+                false,
+            );
+        }
         let sel = j.options.get(j.pick);
         c.txt(
             x,
@@ -1256,6 +1274,10 @@ impl App {
         }
     }
     fn input(&mut self, s: &str) {
+        if self.is_cursor_mid_string() && !s.chars().any(|c| matches!(c, '\r' | '\n' | '\u{1b}')) {
+            self.input_at_mid_cursor(s);
+            return;
+        }
         if self.pb_open {
             let field = match self.pb_editing.as_str() {
                 "name" => Some(&mut self.pb_name),
@@ -1374,7 +1396,10 @@ impl App {
             }
             return;
         }
-        if self.page == Page::Library && self.lib.library_view && !self.lib.field.is_empty() {
+        if self.page == Page::Library
+            && (self.lib.library_view || self.lib.resync_view)
+            && !self.lib.field.is_empty()
+        {
             self.batch_text(s);
             return;
         }
@@ -1673,7 +1698,7 @@ impl App {
             crate::settings_registry::SettingValue::Int(i64::from(effective_port)),
         );
         crate::engine_cli::save_runtime_settings(&self.studio_settings)?;
-        crate::accelerator::configure(
+        crate::accelerator::configure_from_settings(
             &accelerator.accelerator,
             accelerator.accelerator_tile,
             accelerator.accelerator_halo,
@@ -1698,18 +1723,12 @@ impl App {
         .into();
         Ok(())
     }
-    #[cfg(target_os="linux")]
-    fn open(&self,p:PathBuf)->R<()>{
-        if !p.is_dir(){return Err("Choose a connected movie folder first".into());}
-        let mut child=std::process::Command::new("xdg-open").arg(p.canonicalize().msg()?).spawn().msg()?;
-        std::thread::spawn(move || {let _=child.wait();});
-        Ok(())
-    }
-    #[cfg(windows)]
     fn open(&self, p: PathBuf) -> R<()> {
         if !p.is_dir() {
             return Err("Choose a connected movie folder first".into());
         }
+        #[cfg(target_os="linux")]
+        let p = p.canonicalize().msg()?;
         disc_os_ffi::fs::shell_open_folder(self.win, &p)
     }
     fn action(&mut self, key: &str) -> R<()> {
@@ -1725,6 +1744,9 @@ impl App {
         self.focus = usize::MAX;
         if self.locked(key) {
             return Err("Settings unlock when all jobs finish or stop.".into());
+        }
+        if let Some(action) = key.strip_prefix("guided:") {
+            return self.guided_action(action);
         }
         if let Some(res) = self.handle_settings_studio_json_action(key) {
             return res;
@@ -2060,6 +2082,7 @@ impl App {
                 );
             }
             "capmode:basic" => {
+                self.capture_details = false;
                 self.edit.extra.capture_mode = "basic".into();
                 self.studio_settings.set_mode(crate::settings_registry::Mode::Basic);
                 self.capture_studio
@@ -2090,7 +2113,9 @@ impl App {
                 self.status = "Professional Mode active — full multi-pane studio workspace (Hybrid MP4 default).".into();
             }
             "capautorec" => {
-                self.edit.extra.capture_auto_record = !self.edit.extra.capture_auto_record;
+                let next = !self.studio_settings.get_bool("studio.auto_record_when_streaming").unwrap_or(false);
+                self.apply_studio_json_setting("studio.auto_record_when_streaming", if next { "true" } else { "false" })?;
+                self.edit.extra.capture_auto_record = next;
             }
             "aifx" => self.edit.extra.ai_assist = !self.edit.extra.ai_assist,
             "cap_camfx" => {
@@ -2527,6 +2552,13 @@ impl App {
                     }
                 } else {
                     self.pro_confirm_stop_record = false;
+                    if self.is_professional() && self.automation_selected() {
+                        if !self.studio_settings.get_bool("capture.auto_grab").unwrap_or(false) {
+                            self.try_apply_cap_selection()?;
+                        }
+                        return self.start_real_engine_capture(
+                            crate::screen_capture::engine::EngineMode::Studio, "Studio");
+                    }
                     // Validate and persist the picker's selection and region
                     // upfront so an out-of-bounds crop is refused before any
                     // output path or settings store is touched.
@@ -2768,6 +2800,9 @@ impl App {
                     }
                 } else {
                     self.pro_confirm_stop_record = false;
+                    if !self.is_professional() && !self.capture_details {
+                        return self.guided_action("record");
+                    }
                     if let Err(e) = self.start_real_studio_capture() {
                         self.status = format!("Capture error: {e}");
                     }
@@ -3592,10 +3627,11 @@ impl App {
             &self.capture_studio,
             &mut self.stream_deck,
         );
-        self.status = format!(
-            "{mode_label} capture running ({} at {} fps, {} kbps).",
-            settings.studio.video_codec, settings.studio.fps, settings.studio.video_bitrate_kbps
-        );
+        self.status = if settings.automation.start {
+            "Waiting for playback or sound.".into()
+        } else {
+            format!("{mode_label} capture starting.")
+        };
         Ok(())
     }
 
@@ -3620,10 +3656,12 @@ impl App {
         if let Some(handle) = self.capture.take() {
             let finished = match handle {
                 crate::capture::ActiveCapture::Window(handle) => {
-                    handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend))
+                    handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend, Vec::new()))
                 }
                 crate::capture::ActiveCapture::Engine(handle) => {
-                    handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend))
+                    handle
+                        .stop()
+                        .map(|s| (s.output, s.frames, s.duration_ms, s.backend, s.warnings))
                 }
             };
             if let Ok((packets, bytes)) = self.mcp.replay_stats() {
@@ -3638,7 +3676,7 @@ impl App {
                 &mut self.stream_deck,
             );
             match finished {
-                Ok((output, frames, duration_ms, backend)) => {
+                Ok((output, frames, duration_ms, backend, warnings)) => {
                     let title = {
                         let t = self.cap_title.trim();
                         if t.is_empty() {
@@ -3647,28 +3685,35 @@ impl App {
                             t.to_string()
                         }
                     };
+                    let warning_note = if warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {}", warnings.join("; "))
+                    };
                     let mut j = Job::new(output.clone(), None);
                     j.name = title;
                     j.phase = "Saved".into();
                     j.pct = 1.0;
                     j.saved = output.clone();
                     j.note = format!(
-                        "Stream capture ({} frames, {:.1}s, {})",
+                        "Stream capture ({} frames, {:.1}s, {}){}",
                         frames,
                         duration_ms as f64 / 1000.0,
-                        backend
+                        backend,
+                        warning_note
                     );
                     let _ = j.persist();
                     self.jobs.insert(0, j);
                     self.status = format!(
-                        "Saved capture {} ({} frames, {:.1}s)",
+                        "Saved capture {} ({} frames, {:.1}s){}",
                         output.display(),
                         frames,
-                        duration_ms as f64 / 1000.0
+                        duration_ms as f64 / 1000.0,
+                        warning_note
                     );
                 }
                 Err(e) => {
-                    self.status = format!("Capture error: {e}");
+                    self.status = self.recording_error(&e);
                 }
             }
         } else if self.capture_studio.recording() {
@@ -3713,6 +3758,23 @@ impl App {
         }
     }
 
+    fn stream_stop_status(receipt: &serde_json::Value) -> String {
+        let frames = receipt["frames"].as_u64().unwrap_or(0);
+        let mut status = format!("Stream stopped ({frames} frames).");
+        for result in [receipt, &receipt["recording_stopped"]] {
+            if let Some(warnings) = result["warnings"].as_array() {
+                for warning in warnings.iter().filter_map(serde_json::Value::as_str) {
+                    status.push(' ');
+                    status.push_str(warning);
+                }
+            }
+            if let Some(path) = result["chapters_sidecar"].as_str() {
+                status.push_str(&format!(" Chapters saved to {path}."));
+            }
+        }
+        status
+    }
+
     fn stop_real_stream(&mut self) {
         match self.mcp.studio_stream_stop() {
             Ok(val) => {
@@ -3723,8 +3785,7 @@ impl App {
                     &self.capture_studio,
                     &mut self.stream_deck,
                 );
-                let frames = val["frames"].as_u64().unwrap_or(0);
-                self.status = format!("Stream stopped ({frames} frames).");
+                self.status = Self::stream_stop_status(&val);
             }
             Err(e) => {
                 if self.capture_studio.streaming() {

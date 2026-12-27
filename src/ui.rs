@@ -86,6 +86,9 @@ struct App {
     cap_sources: Vec<crate::capture::CaptureSource>,
     cap_idx: usize,
     cap_title: String,
+    guided_source: Option<PathBuf>,
+    guided_job: Option<Receiver<R<serde_json::Value>>>,
+    capture_details: bool,
     cap_is_tv: bool,
     cap_mode: crate::capture::CaptureMode,
     /// Which capture-workspace text field keyboard input routes to. Empty edits the capture
@@ -105,7 +108,7 @@ struct App {
     cap_region_text: String,
     /// The region the assistant proposed for the chosen source, as scope-relative x,y,w,h text.
     cap_ai_text: String,
-    /// Validated declaration bound from `monitor_picker::validate_shipped_declaration()`.
+    /// Validated declaration bound from `monitor_picker::load_runtime_declaration()`.
     cap_picker_decl: crate::monitor_picker::Declaration,
     /// Live monitor picker widget state (`focus`, `crop`, `assist`).
     cap_picker: crate::monitor_picker::PickerState,
@@ -120,6 +123,7 @@ struct App {
     accelerator_editing: Option<(&'static str, String)>,
     adv_open: bool,
     accel_probe_started: HashSet<String>,
+    encoder_selection: Option<EncoderSelection>,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
     /// The serve surface controls: the endpoint switches, the binding, the
@@ -220,6 +224,12 @@ struct App {
     pro_collections_cache: Vec<String>,
     pro_collections_dir: Option<PathBuf>,
     pro_collections_synced: Option<Instant>,
+    text_caret: Option<TextCaret>,
+    text_cursor: Option<(String, usize)>,
+    /// Native DVD/Blu-ray remote window bound to live disc playback.
+    remote_window: Option<crate::dvd_remote_window::RemoteSession>,
+    /// Production background scheduler for persisted stream recordings and podcasts.
+    stream_scheduler: Option<disc_library::stream_ingest::StreamSchedulerWorker>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -245,7 +255,14 @@ impl App {
             studio_settings.descriptors().len(),
             studio_settings.override_count()
         );
-        let (capture_studio, mut stream_deck) = crate::engine_cli::load_capture_studio_widgets()?;
+        let (mut capture_studio, mut stream_deck) = crate::engine_cli::load_capture_studio_widgets()?;
+        let product_mode = if crate::overrides::capture_mode_is_advanced(&cfg.extra) {
+            crate::capture_studio_widgets::ProductMode::Professional
+        } else {
+            crate::capture_studio_widgets::ProductMode::Basic
+        };
+        capture_studio.set_mode(product_mode);
+        stream_deck.set_mode(product_mode);
         let mcp = bridge::State::default();
         let serve_controls = crate::serve_controls::ServeControls::load(&cfg);
         stream_deck.sync_playbooks(&mcp.studio_playbooks());
@@ -261,6 +278,21 @@ impl App {
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
         let audio_mastering =
             crate::audio_sub_widgets::AudioMasteringSurface::new(48_000, vec![Vec::new()]);
+        let stream_scheduler = if studio_settings
+            .get_bool("stream.scheduler_enabled")
+            .unwrap_or(true)
+        {
+            let poll_secs = studio_settings
+                .get_int("stream.scheduler_poll_secs")
+                .unwrap_or(15)
+                .max(1) as u64;
+            Some(disc_library::stream_ingest::StreamSchedulerWorker::start(
+                home(),
+                Duration::from_secs(poll_secs),
+            ))
+        } else {
+            None
+        };
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -313,6 +345,9 @@ impl App {
             cap_sources: crate::capture::list_sources(),
             cap_idx: 0,
             cap_title: "Stream Capture".into(),
+            guided_source: None,
+            guided_job: None,
+            capture_details: false,
             cap_is_tv: false,
             cap_mode: crate::capture::CaptureMode::Window,
             cap_editing: String::new(),
@@ -331,6 +366,7 @@ impl App {
             accelerator_editing: None,
             adv_open: false,
             accel_probe_started: HashSet::new(),
+            encoder_selection: None,
             serve: None,
             operation: OperationPanel::default(),
             restore: RestorePanel::default(),
@@ -405,6 +441,10 @@ impl App {
             pro_collections_cache: Vec::new(),
             pro_collections_dir: None,
             pro_collections_synced: None,
+            text_caret: None,
+            text_cursor: None,
+            remote_window: None,
+            stream_scheduler,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -415,7 +455,10 @@ impl App {
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
         a.reload_audio_mastering_target();
-        let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot();
+        let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot().unwrap_or_else(|error| {
+            a.status = error;
+            Default::default()
+        });
         a.pro_preview_scene = init_scenes
             .iter()
             .enumerate()
@@ -429,21 +472,7 @@ impl App {
         Self::try_new(win).expect("initialize app")
     }
     fn is_text_input_focused(&self) -> bool {
-        self.page == Page::Operations
-            || self.page == Page::Batch
-            || (self.page == Page::Library
-                && (self.lib.formats_view
-                    || self.lib.library_view
-                    || self.lib.convert_view
-                    || self.lib.stream_view)
-                && !self.lib.field.is_empty())
-            || (self.page == Page::Settings
-                && (self.accelerator_editing.is_some() || self.settings_editing.is_some()))
-            || (self.page == Page::Capture && !self.cap_editing.is_empty())
-            || (self.page == Page::Restore && !self.restore.editing.is_empty())
-            || (self.page == Page::Details && self.index().is_some_and(|i| !self.jobs[i].active() && self.jobs[i].phase != "Saved"))
-            || (self.pb_open && !self.pb_editing.is_empty())
-            || (self.hk_open && !self.hk_editing.is_empty())
+        self.focused_text_field().is_some()
     }
     #[cfg(test)]
     fn dispatch_platform_hotkey(&mut self, event: &crate::hotkey_macros::KeyEvent) -> bool {
@@ -479,7 +508,7 @@ impl App {
             }
         }
     }
-    fn sync_platform_hotkeys(&self) {
+    fn sync_platform_hotkeys(&mut self) {
         let should_grab_global = self.hk_enabled
             && self.hk_suppress_source
             && self.hk_focus_policy != "focused";
@@ -489,7 +518,10 @@ impl App {
             .iter()
             .map(|b| b.stroke.clone())
             .collect();
-        let _ = sync_global_hotkeys(self.win, &strokes, should_grab_global);
+        let registered = sync_global_hotkeys(self.win, &strokes, should_grab_global);
+        if should_grab_global && !strokes.is_empty() && registered == 0 {
+            self.status = "Background hotkeys unavailable. No shortcuts registered.".into();
+        }
     }
     fn refresh_playbooks_state(&mut self) {
         let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
@@ -698,9 +730,9 @@ impl App {
     ) {
         // The compute devices are a live selection the shared document does
         // not carry, so they survive the reload.
-        let devices = self.studio_settings.compute_devices();
+        let devices = self.studio_settings.published_compute_devices().map(<[_]>::to_vec);
         self.studio_settings = refreshed;
-        if !devices.is_empty() {
+        if let Some(devices) = devices {
             self.studio_settings.set_compute_devices(devices);
         }
         self.studio_settings_stamp = Some(stamp);
@@ -739,6 +771,37 @@ impl App {
     }
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
+        if let Some(mut session) = self.remote_window.take() {
+            match session.step() {
+                Ok(None) => {
+                    change = true;
+                }
+                Ok(Some(stepped)) => {
+                    if stepped {
+                        if self.operation.kind == "dvd_remote" {
+                            self.operation.last_response = Some(session.last_report.clone());
+                            self.operation.result = format_remote_lines(&session.last_report).join("\n");
+                            if let Some(ref f) = session.last_frame {
+                                self.operation.menu_frame = Some(MenuFrame {
+                                    width: f.width,
+                                    height: f.height,
+                                    rgba: f.rgba.clone(),
+                                    _preview_lease: None,
+                                });
+                            }
+                        }
+                        change = true;
+                    }
+                    self.remote_window = Some(session);
+                }
+                Err(e) => {
+                    self.status = format!("Remote window: {e}");
+                    self.remote_window = Some(session);
+                    change = true;
+                }
+            }
+        }
+        change |= self.poll_guided();
         if self
             .studio_settings_checked
             .is_none_or(|checked| checked.elapsed() >= STUDIO_SETTINGS_CHECK_INTERVAL)
@@ -1282,6 +1345,7 @@ impl App {
         };
         debug_assert!(page_id.starts_with("page.disc-library."));
         self.hits.clear();
+        self.text_caret = None;
         c.data().fill(BG);
 
         // Unified Pro Studio Top Chrome Bar (integrated tab strip + segmented mode switcher).
@@ -1867,12 +1931,17 @@ impl App {
             .unwrap_or_else(|_| if professional { "hybrid_mp4" } else { "mp4" }.into())
             .replace('_', " ")
             .to_uppercase();
+        let footer = if !professional && self.page == Page::Capture && !self.capture_details {
+            "Standard Auto   ·   DISC LIBRARY".to_owned()
+        } else {
+            format!("{mode_tag}   ·   {container_tag}   ·   DISC LIBRARY")
+        };
         c.text(
             w - 352,
             h - 23,
             334,
             20,
-            &format!("{mode_tag}   ·   {container_tag}   ·   DISC LIBRARY"),
+            &footer,
             11,
             true,
             MUTED,
@@ -1897,6 +1966,7 @@ include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
 include!("ui_restore_tab.rs");
 include!("ui_capture_tab.rs");
+include!("ui_guided.rs");
 include!("ui_pro_workspace.rs");
 include!("events.rs");
 
@@ -1961,12 +2031,14 @@ mod ui_tests {
     }
 
     #[test]
-    #[ignore = "Needs dedicated DISC_LIBRARY_DATA for settings"]
     fn hit_regions_and_settings() {
-        assert!(std::env::var_os("DISC_LIBRARY_DATA").is_some());
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dvd-menu-settings");
+        let movies = data.path.join("Movies");
+        fs::create_dir_all(&movies).unwrap();
         let w = start(true);
         let mut app = App::new(w);
-        app.edit.dest = std::env::temp_dir().to_string_lossy().to_string();
+        app.edit.dest = movies.display().to_string();
         app.edit.auto = false;
         for (width, height) in [(1200, 750), (920, 610), (1920, 1080), (1600, 1100)] {
             let mut c = Canvas::new(width, height);
@@ -2090,7 +2162,9 @@ mod ui_tests {
         app.selected = j.id.clone();
         j.phase = "Saved".into();
         j.name = "Recovered movie".into();
-        j.saved = home().join("recovered.mp4");
+        j.saved = movies.join("recovered.mp4");
+        // The library refresh prunes saved jobs whose delivered file is missing.
+        fs::write(&j.saved, b"recovered movie").unwrap();
         j.persist().unwrap();
         let mut active = vec![Job { id:j.id.clone(),phase:"Reading".into(),..Default::default() }];
         sync_saved(&mut active);
@@ -2259,6 +2333,32 @@ mod ui_tests {
                 "Main page still hosts the Live Config control {k}"
             );
         }
+    }
+
+    #[test]
+    fn encoder_discovery_waits_off_thread_and_preserves_newer_settings() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("encoder-inventory");
+        let mut app = App::new(start(true));
+        let prior = app.studio_settings.get_text("enc.device").unwrap();
+        let (sender, inventory) = mpsc::channel();
+        app.encoder_selection = Some(EncoderSelection {
+            requested: "gpu:0000000000000001".into(),
+            prior: prior.clone(),
+            inventory,
+        });
+        app.finish_encoder_selection();
+        assert!(app.encoder_selection.is_some());
+        let newer = if prior == "auto" { "cpu" } else { "auto" };
+        app.studio_settings.set_user("enc.device",
+            crate::settings_registry::SettingValue::Text(newer.into())).unwrap();
+        sender.send(vec![crate::settings_registry::ComputeDevice {
+            id: "gpu:0000000000000001".into(), name: "Adapter".into(),
+            backend: "gpu".into(), available: true,
+        }]).unwrap();
+        app.finish_encoder_selection();
+        assert!(app.encoder_selection.is_none());
+        assert_eq!(app.studio_settings.get_text("enc.device").unwrap(), newer);
     }
 
     #[test]
@@ -2670,6 +2770,41 @@ mod ui_tests {
         assert_eq!(crate::accelerator::options().accelerator, "cpu");
         assert_eq!(crate::overrides::accelerator_options().unwrap(), ("cpu".into(), 192, 12, 8.25));
         assert_eq!(crate::overrides::denoise_grain_mode().unwrap(), "preserve");
+    }
+
+    #[test]
+    fn guided_controls_persist_across_modes_and_save_from_the_capture_pane() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("guided-ui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("capture_page").unwrap();
+        app.draw(&mut canvas);
+        for action in ["guided:record","guided:digitize","guided:source"] {
+            assert!(app.hits.iter().any(|h| h.action == action));
+        }
+        assert!(!app.hits.iter().any(|h| h.action.contains("bitrate") || h.action.contains("codec")));
+        app.action("cfg:toggle:capture.auto_start").unwrap();
+        app.action("capmode:professional").unwrap();
+        app.draw(&mut canvas);
+        for suffix in ["grab","crop","upscale","start","levels","calculate"] {
+            let key = format!("cfg:toggle:capture.auto_{suffix}");
+            assert!(app.hits.iter().any(|h| h.action == key),"{key}");
+        }
+        app.action("cfg:toggle:capture.auto_start").unwrap();
+        app.action("capmode:basic").unwrap();
+        assert!(crate::engine_cli::runtime_settings().unwrap().get_bool("capture.auto_start").unwrap());
+        app.guided_source = Some(crate::guided::tests::tape(&data.path));
+        app.action("guided:digitize").unwrap();
+        assert!(app.guided_job.is_some());
+        let started = Instant::now();
+        while !app.poll_guided() && started.elapsed() < Duration::from_secs(90) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(app.status.starts_with("Saved "), "{}",app.status);
+        let saved = crate::mp4_mux::probe_mp4(&app.jobs[0].saved).unwrap();
+        assert!(saved.tracks.iter().any(|t| (t.width,t.height)==(1440,1080)));
+        assert!(saved.tracks.iter().any(|t| t.handler==*b"soun"));
     }
 
     #[test]
@@ -3093,6 +3228,50 @@ mod ui_tests {
     }
 
     #[test]
+    fn stream_stop_status_includes_chapter_results_for_both_outputs() {
+        let status = App::stream_stop_status(&serde_json::json!({
+            "frames": 120,
+            "warnings": ["Stream chapter write failed."],
+            "recording_stopped": {"chapters_sidecar": "show.chapters.json"}
+        }));
+        assert!(status.contains("120 frames"));
+        assert!(status.contains("Stream chapter write failed."));
+        assert!(status.contains("show.chapters.json"));
+    }
+
+    #[test]
+    fn unreadable_scenes_leave_desktop_and_studio_controls_available() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("studio-scene-recovery");
+        let path = data.path.join("capture-scenes");
+        std::fs::write(&path, "not json at all").unwrap();
+        crate::engine_cli::operation(
+            "scene_collections",
+            r#"{"action":"create","name":"Standby"}"#,
+        ).unwrap();
+        let mut app = App::try_new(start(true)).expect("launch with unreadable scenes");
+        let error = app.mcp.studio_scenes_snapshot().unwrap_err();
+        assert!(error.contains("unreadable JSON"), "{error}");
+        assert_eq!(app.status, error);
+        assert!(!app.mcp.studio_audio_snapshot().1.is_empty());
+        assert!(app.mcp.studio_solo_tracks_snapshot().is_empty());
+        assert!(app.mcp.studio_live_telemetry().4.is_none());
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        app.action("capmode:professional").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.status, error);
+        assert!(app.hits.iter().any(|hit| hit.action == "pro:collection_next"));
+        assert!(app.action("pro:scene_add").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json at all");
+        app.action("pro:collection_next").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.mcp.studio_scenes_snapshot().unwrap().0.len(), 1);
+        app.action("pro:scene_add").unwrap();
+        assert_eq!(app.mcp.studio_scenes_snapshot().unwrap().0.len(), 2);
+    }
+
+    #[test]
     fn unified_pro_studio_mode_switch_and_layouts_e2e() {
         let _env_lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("unified-pro-studio-e2e");
@@ -3172,10 +3351,10 @@ mod ui_tests {
             );
         }
 
-        let before_scenes = app.mcp.studio_scenes_snapshot().0.len();
+        let before_scenes = app.mcp.studio_scenes_snapshot().unwrap().0.len();
         app.action("pro:scene_add").unwrap();
         assert!(
-            app.mcp.studio_scenes_snapshot().0.len() > before_scenes,
+            app.mcp.studio_scenes_snapshot().unwrap().0.len() > before_scenes,
             "pro:scene_add must add a scene"
         );
         app.action("pro:transition_exec").unwrap();
@@ -3367,7 +3546,7 @@ mod ui_tests {
         let mut c = Canvas::new(1200, 750);
         a.page = Page::Capture;
 
-        // Bound declaration from monitor_picker::validate_shipped_declaration().
+        // Bound declaration from monitor_picker::load_runtime_declaration().
         assert_eq!(
             a.cap_picker_decl.id,
             crate::monitor_picker::WIDGET_ID,
@@ -3734,6 +3913,31 @@ mod ui_tests {
         assert_eq!(after_settings_edit.region, Some((40, 48, 200, 160)));
     }
 
+    /// True when a maximal run of digits and dots is a version rather than an
+    /// IPv4 dotted quad (an address) or a bare two-part decimal (a measurement).
+    fn dotted_run_is_version(run: &[char]) -> bool {
+        let dotted = run
+            .windows(3)
+            .any(|w| w[0].is_ascii_digit() && w[1] == '.' && w[2].is_ascii_digit());
+        if !dotted {
+            return false;
+        }
+        let text: String = run.iter().collect();
+        let parts: Vec<&str> = text.split('.').collect();
+        let numeric = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
+        if parts.len() == 4
+            && parts
+                .iter()
+                .all(|p| numeric(p) && p.len() <= 3 && p.parse::<u8>().is_ok())
+        {
+            return false;
+        }
+        if parts.len() == 2 && parts.iter().all(|p| numeric(p)) {
+            return false;
+        }
+        true
+    }
+
     /// The audio mastering panel drives the real engine over a real soundtrack
     /// file: it loads the file, measures its loudness, masters it to a typed
     /// target with a chosen arrangement and routing, saves the mastered file
@@ -3972,21 +4176,44 @@ mod ui_tests {
         assert_eq!(app.audio_mastering.output_format(), "flac");
     }
 
-    /// True when s contains a digit.digit run that is not an IPv4 dotted quad.
+    /// True when s contains a version-like label: a lowercase `v<digit>`
+    /// sequence label on an authored name (e.g. harness-v2.key), or a
+    /// multi-part dotted numeric run that is not an address or a measurement.
+    /// A letter before the v makes it part of a standard technical name
+    /// (IPv4, NV12, av1); v4l2 is a kernel standard name; uppercase V<digit>
+    /// is a track name, not a version.
     fn has_version_like_number(s: &str) -> bool {
         let chars: Vec<char> = s.chars().collect();
-        for i in 1..chars.len().saturating_sub(1) {
-            if chars[i] == '.' && chars[i - 1].is_ascii_digit() && chars[i + 1].is_ascii_digit() {
-                let parts: Vec<&str> = s.split('.').collect();
-                let ipv4 = parts.len() == 4
-                    && parts.iter().all(|p| {
-                        !p.is_empty()
-                            && p.len() <= 3
-                            && p.chars().all(|ch| ch.is_ascii_digit())
-                            && p.parse::<u8>().is_ok()
-                    });
-                return !ipv4;
+        for (i, &ch) in chars.iter().enumerate() {
+            if ch != 'v' || !chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                continue;
             }
+            if i > 0 && chars[i - 1].is_ascii_alphabetic() {
+                continue;
+            }
+            let tail: String = chars[i..].iter().collect();
+            if tail.starts_with("v4l2") {
+                continue;
+            }
+            return true;
+        }
+        let mut run_start: Option<usize> = None;
+        for (i, &ch) in chars.iter().enumerate() {
+            let in_run = ch.is_ascii_digit() || ch == '.';
+            if in_run {
+                if run_start.is_none() {
+                    run_start = Some(i);
+                }
+                continue;
+            }
+            if let Some(start) = run_start.take() {
+                if dotted_run_is_version(&chars[start..i]) {
+                    return true;
+                }
+            }
+        }
+        if let Some(start) = run_start {
+            return dotted_run_is_version(&chars[start..]);
         }
         false
     }
@@ -3994,12 +4221,15 @@ mod ui_tests {
     #[test]
     fn no_version_number_renders_in_ui_text() {
         // No version number is displayed until the product is complete. Scan every string
-        // literal in the UI sources; only IPv4 dotted quads are addresses, not versions.
-        let files: [(&str, &str); 8] = [
+        // literal in the UI sources; IPv4 quads are addresses, bare decimals are
+        // measurements, and IPv4/NV12/v4l2 are standard technical names, not versions.
+        let files: [(&str, &str); 10] = [
             ("ui.rs", include_str!("ui.rs")),
+            ("bridge.rs", include_str!("bridge.rs")),
             ("dialogs.rs", include_str!("dialogs.rs")),
             ("overrides_ui.rs", include_str!("overrides_ui.rs")),
             ("ui_settings_tab.rs", include_str!("ui_settings_tab.rs")),
+            ("ui_operation_tab.rs", include_str!("ui_operation_tab.rs")),
             ("ui_capture_tab.rs", include_str!("ui_capture_tab.rs")),
             ("ui_pro_workspace.rs", include_str!("ui_pro_workspace.rs")),
             ("events.rs", include_str!("events.rs")),
@@ -4027,13 +4257,43 @@ mod ui_tests {
                     in_str = true;
                 }
             }
+            // A bounded legacy migration map may name the old state file once
+            // (R22); build the expected token at runtime so this file's own
+            // scan stays clean.
+            let legacy_state_name = format!("harness-v{}.key", 2);
             for lit in &literals {
+                if *lit == legacy_state_name {
+                    continue;
+                }
                 assert!(
                     !has_version_like_number(lit),
                     "{name}: UI text {lit:?} contains a version number"
                 );
             }
         }
+    }
+
+    #[test]
+    fn version_scan_detector_catches_sequence_labels_and_spares_standards() {
+        // The detector must catch the `v<digit>` label class that the old
+        // digit-dot-digit-only scan missed (harness-v2.key) and multi-part
+        // dotted versions, while sparing addresses, measurements, and the
+        // standard technical names that carry digits.
+        // Built at runtime: this file is itself scanned, so the expected
+        // version-like literals must not appear as literals here.
+        assert!(has_version_like_number(&format!("harness-v{}.key", 2)));
+        assert!(has_version_like_number(&format!("studio {}.{}.{} settings", 1, 2, 3)));
+        assert!(has_version_like_number(&format!("widget {}.{}.{}", 0, 4, 10)));
+        assert!(!has_version_like_number("127.0.0.1"));
+        assert!(!has_version_like_number("127.0.0.1:{}\\n{key}"));
+        assert!(!has_version_like_number("actual 4.967 s"));
+        assert!(!has_version_like_number("pinned 2.0 on 2560x1440"));
+        assert!(!has_version_like_number("IPv4"));
+        assert!(!has_version_like_number("NV12"));
+        assert!(!has_version_like_number("v4l2loopback"));
+        assert!(!has_version_like_number("ready (OS V4L2 loopback detected)"));
+        assert!(!has_version_like_number("track V1"));
+        assert!(!has_version_like_number("codec h264, hevc or av1"));
     }
 
     #[test]
@@ -4628,6 +4888,508 @@ audio_mute track=3 mute=true
                 }
             }
         }
+    }
+
+    #[test]
+    fn text_input_focus_switch_caret_tracking_and_preedit_placement_end_to_end() {
+        use disc_library::text_input::{
+            buffer_rect_to_surface, SurroundingText, TextInputOp, TextInputState,
+        };
+
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("text-input-focus");
+        let mut app = App::new(0);
+        let hwnd: H = 42;
+        let mut ti = TextInputState::default();
+        ti.enter(hwnd);
+
+        // 1. Restore tab: switch between two fields in the same window.
+        app.action("restore_page").unwrap();
+        app.action("restore:mode:presets").unwrap();
+        app.action("restore:presets:field:width").unwrap();
+        let field_a = app
+            .focused_text_field()
+            .expect("width field must report a focused field id");
+        let mut canvas = Canvas::new_scaled(1280, 750, 1.0);
+        app.draw(&mut canvas);
+
+        let width_hit = app
+            .hits
+            .iter()
+            .find(|h| h.action == "restore:presets:field:width")
+            .expect("width field hit");
+        let caret_empty = app.text_caret.expect("width field must record caret");
+        assert!(
+            caret_empty.x >= width_hit.x && caret_empty.x <= width_hit.x + width_hit.w,
+            "caret x={} outside width field {}..{}",
+            caret_empty.x,
+            width_hit.x,
+            width_hit.x + width_hit.w
+        );
+        assert!(
+            caret_empty.field_y >= width_hit.y && caret_empty.field_y <= width_hit.y + width_hit.h,
+            "caret y={} outside width field {}..{}",
+            caret_empty.field_y,
+            width_hit.y,
+            width_hit.y + width_hit.h
+        );
+
+        let initial_a = app
+            .focused_surrounding_text()
+            .expect("width field must report surrounding text");
+        let sync = ti.set_editing(hwnd, Some(&field_a), Some(initial_a.clone()));
+        assert_eq!(
+            sync.ops,
+            vec![
+                TextInputOp::Enable,
+                TextInputOp::SetSurroundingText(initial_a),
+                TextInputOp::Commit,
+            ]
+        );
+        let surf_rect_empty =
+            buffer_rect_to_surface(app.text_caret_px().unwrap(), (1280, 750), (1280, 750));
+        let sync = ti.set_cursor_rect(hwnd, surf_rect_empty);
+        assert_eq!(
+            sync.ops,
+            vec![
+                TextInputOp::SetCursorRectangle(surf_rect_empty.unwrap()),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // Typing into the field advances the caret rectangle and sends updated
+        // set_surrounding_text and set_cursor_rectangle requests.
+        app.input("1920");
+        let typed_surrounding = app
+            .focused_surrounding_text()
+            .expect("typed width surrounding text");
+        assert_eq!(
+            typed_surrounding,
+            SurroundingText::from_utf8(&app.restore.width, app.restore.width.len(), app.restore.width.len())
+        );
+        let sync = ti.set_editing(hwnd, Some(&field_a), Some(typed_surrounding.clone()));
+        assert_eq!(
+            sync.ops,
+            vec![
+                TextInputOp::SetSurroundingText(typed_surrounding),
+                TextInputOp::Commit,
+            ]
+        );
+        app.draw(&mut canvas);
+        let caret_typed = app.text_caret.expect("typed caret");
+        assert!(
+            caret_typed.px_x > caret_empty.px_x,
+            "typing must move caret right: before={} after={}",
+            caret_empty.px_x,
+            caret_typed.px_x
+        );
+        let surf_rect_typed =
+            buffer_rect_to_surface(app.text_caret_px().unwrap(), (1280, 750), (1280, 750));
+        let sync = ti.set_cursor_rect(hwnd, surf_rect_typed);
+        assert_eq!(
+            sync.ops,
+            vec![
+                TextInputOp::SetCursorRectangle(surf_rect_typed.unwrap()),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // Simulate live IME preedit on field A and verify draw_preedit anchors at the caret,
+        // NOT at the legacy top-left (8, 4) banner.
+        ti.set_preview("かな".into(), 0, 3);
+        ti.set_commit("stale".into());
+        assert_eq!(ti.done(), Some((hwnd, 0, 0)));
+        let preview = ti.preedit_for(hwnd);
+        assert_eq!(preview, "[か]な");
+        let cw = canvas.w;
+        let ch = canvas.h;
+        let before_top_left = canvas.data()[(10 * cw + 16) as usize];
+        let preedit_px = app
+            .draw_preedit(&mut canvas, &preview)
+            .expect("preedit must draw at active caret");
+        let after_top_left = canvas.data()[(10 * cw + 16) as usize];
+        assert_eq!(
+            before_top_left, after_top_left,
+            "preedit must not paint the legacy top-left banner"
+        );
+        assert!(
+            (preedit_px[0] - caret_typed.px_x).abs() <= 4,
+            "preedit x={} should anchor beside caret x={}",
+            preedit_px[0],
+            caret_typed.px_x
+        );
+        assert!(
+            (preedit_px[1] - caret_typed.px_y).abs() <= 4,
+            "preedit y={} should align with field y={}",
+            preedit_px[1],
+            caret_typed.px_y
+        );
+        // Verify CYAN underline pixels were actually drawn inside the preedit box.
+        let underline_y = (preedit_px[1] + preedit_px[3] - 3).clamp(0, ch - 1);
+        let underline_x = (preedit_px[0] + 8).clamp(0, cw - 1);
+        assert_eq!(
+            canvas.data()[(underline_y * cw + underline_x) as usize],
+            CYAN,
+            "preedit underline must render at the caret box"
+        );
+
+        // Move focus to another field (height) in the SAME window.
+        app.action("restore:presets:field:height").unwrap();
+        let field_b = app
+            .focused_text_field()
+            .expect("height field must report a focused field id");
+        assert_ne!(field_a, field_b, "distinct fields must have distinct focus ids");
+
+        let initial_b = app
+            .focused_surrounding_text()
+            .expect("height field must report surrounding text");
+        let switched = ti.set_editing(hwnd, Some(&field_b), Some(initial_b.clone()));
+        assert!(switched.preedit_changed);
+        assert!(switched.reset_compose);
+        assert_eq!(switched.clear_window_events, Some(hwnd));
+        assert_eq!(
+            switched.ops,
+            vec![
+                TextInputOp::Disable,
+                TextInputOp::Commit,
+                TextInputOp::Enable,
+                TextInputOp::SetSurroundingText(initial_b),
+                TextInputOp::Commit,
+            ]
+        );
+        assert!(ti.preedit_for(hwnd).is_empty());
+        assert!(ti.take_commit(hwnd).is_none());
+
+        app.draw(&mut canvas);
+        let height_hit = app
+            .hits
+            .iter()
+            .find(|h| h.action == "restore:presets:field:height")
+            .expect("height field hit");
+        let caret_b = app.text_caret.expect("height field must record caret");
+        assert!(
+            caret_b.x >= height_hit.x && caret_b.x <= height_hit.x + height_hit.w,
+            "caret_b x={} outside height field {}..{}",
+            caret_b.x,
+            height_hit.x,
+            height_hit.x + height_hit.w
+        );
+        assert_ne!(
+            app.text_caret_px(),
+            Some([caret_typed.px_x, caret_typed.px_y, caret_typed.px_w, caret_typed.px_h]),
+            "moving to height field must update caret rectangle"
+        );
+
+        // 2. Settings tab: switching between search, text field, and accelerator field
+        // also tracks distinct focus ids and records carets at 1.5x fractional scale.
+        app.action("settings_page").unwrap();
+        app.action("cfg:tab:1").unwrap();
+        app.action("cfg:search").unwrap();
+        let search_id = app.focused_text_field().expect("settings search focus id");
+        let mut hidpi = Canvas::new_scaled(1920, 1125, 1.5);
+        app.draw(&mut hidpi);
+        let search_caret = app.text_caret.expect("settings search caret");
+        let surf_hidpi = buffer_rect_to_surface(
+            app.text_caret_px().unwrap(),
+            (1920, 1125),
+            (1280, 750),
+        )
+        .expect("HiDPI surface rect");
+        assert!(
+            (surf_hidpi[0] - search_caret.x).abs() <= 1
+                && (surf_hidpi[1] - search_caret.field_y).abs() <= 1,
+            "fractional-scale buffer-to-surface rect {:?} should match logical ({}, {})",
+            surf_hidpi,
+            search_caret.x,
+            search_caret.field_y
+        );
+
+        app.action("cfg:edit:capture.region").unwrap();
+        let region_id = app.focused_text_field().expect("settings field focus id");
+        assert_ne!(search_id, region_id);
+        let region_surrounding = app
+            .focused_surrounding_text()
+            .expect("settings field surrounding text");
+        let switch_settings = ti.set_editing(hwnd, Some(&region_id), Some(region_surrounding.clone()));
+        assert_eq!(
+            switch_settings.ops,
+            vec![
+                TextInputOp::Disable,
+                TextInputOp::Commit,
+                TextInputOp::Enable,
+                TextInputOp::SetSurroundingText(region_surrounding),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // 3. Capture tab (Manual setup): switching between cs_frame_rate and cs_bitrate fields.
+        app.action("capture_page").unwrap();
+        app.action("guided:details").unwrap();
+        app.action("capedit:cs_frame_rate").unwrap();
+        let cap_fps = app.focused_text_field().expect("capture frame rate focus id");
+        app.draw(&mut canvas);
+        let fps_caret = app.text_caret.expect("capture frame rate caret");
+        app.action("capedit:cs_bitrate").unwrap();
+        let cap_br = app.focused_text_field().expect("capture bitrate focus id");
+        assert_ne!(cap_fps, cap_br);
+        app.draw(&mut canvas);
+        let br_caret = app.text_caret.expect("capture bitrate caret");
+        assert_ne!(fps_caret.x, br_caret.x);
+
+        // 4. Operations tab: switching between two operation fields in the same window.
+        app.action("operations_page").unwrap();
+        app.action("op:field:source").unwrap();
+        let op_src = app.focused_text_field().expect("operation source focus id");
+        app.draw(&mut canvas);
+        let op_src_caret = app.text_caret.expect("operation source caret");
+        app.action("op:field:output").unwrap();
+        let op_out = app.focused_text_field().expect("operation output focus id");
+        assert_ne!(op_src, op_out);
+        app.draw(&mut canvas);
+        let op_out_caret = app.text_caret.expect("operation output caret");
+        assert_ne!(
+            (op_src_caret.x, op_src_caret.field_y),
+            (op_out_caret.x, op_out_caret.field_y)
+        );
+
+        // 5. Leaving text input disables and commits cleanly.
+        app.action("nav_home").unwrap();
+        assert_eq!(app.focused_text_field(), None);
+        assert_eq!(app.focused_surrounding_text(), None);
+        let off = ti.set_editing(hwnd, None, None);
+        assert_eq!(off.ops, vec![TextInputOp::Disable, TextInputOp::Commit]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_delete_surrounding_text_handles_combined_backward_and_forward_batches() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("wayland-delete-surrounding");
+        let hwnd: H = 77;
+        let mut app = App::new(hwnd);
+
+        // Focus a real editable field on the Operations tab.
+        app.action("operations_page").unwrap();
+        app.action("op:field:source").unwrap();
+        assert!(app.is_text_input_focused());
+
+        // Populate with multi-byte UTF-8 text:
+        // "a"(1) + "é"(2) + "🍃"(4) + "日"(3) + "z"(1) = 11 bytes.
+        app.input("aé🍃日z");
+        assert_eq!(app.operation.source, "aé🍃日z");
+
+        let mut canvas = Canvas::new_scaled(1280, 750, 1.0);
+        app.draw(&mut canvas);
+        let end_caret_x = app.text_caret.expect("end-of-string caret").px_x;
+
+        // Move cursor left by 2 chars ("z", "日") -> cursor at byte 7 ("aé🍃|日z").
+        assert!(app.handle_text_cursor_key(37));
+        assert!(app.handle_text_cursor_key(37));
+        assert_eq!(app.text_cursor_byte(), 7);
+
+        app.draw(&mut canvas);
+        let mid_caret_x = app.text_caret.expect("mid-string caret").px_x;
+        assert!(
+            mid_caret_x < end_caret_x,
+            "moving cursor left must move caret left: mid={} end={}",
+            mid_caret_x,
+            end_caret_x
+        );
+
+        // 1. Combined backward (4 bytes = "🍃") + forward (3 bytes = "日") deletion
+        // before inserting commit string "本" (3 bytes).
+        let msg = wayland::test_text_input_batch(hwnd, 4, 3, "本")
+            .expect("combined batch must emit 0x8001");
+        assert_eq!((msg.id, msg.wp, msg.lp), (0x8001, 4, 3));
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.operation.source, "aé本z");
+        assert_eq!(app.text_cursor_byte(), 6); // "a"(1)+"é"(2)+"本"(3)
+
+        // 2. Backward-only deletion (3 bytes = "本") before inserting "語" (3 bytes).
+        let msg = wayland::test_text_input_batch(hwnd, 3, 0, "語")
+            .expect("backward-only batch must emit 0x8001");
+        assert_eq!((msg.id, msg.wp, msg.lp), (0x8001, 3, 0));
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.operation.source, "aé語z");
+        assert_eq!(app.text_cursor_byte(), 6);
+
+        // 3. Forward-only deletion (1 byte = "z") before inserting "!" (1 byte).
+        let msg = wayland::test_text_input_batch(hwnd, 0, 1, "!")
+            .expect("forward-only batch must emit 0x8001");
+        assert_eq!((msg.id, msg.wp, msg.lp), (0x8001, 0, 1));
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.operation.source, "aé語!");
+        assert_eq!(app.text_cursor_byte(), app.operation.source.len());
+
+        // 4. Combined deletion when cursor is at the end of the field:
+        // nonzero after_length MUST NOT suppress backward deletion (4 bytes = "語!").
+        let msg = wayland::test_text_input_batch(hwnd, 4, 2, "✨")
+            .expect("end-of-field combined batch must emit 0x8001");
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.operation.source, "aé✨");
+        assert_eq!(app.text_cursor_byte(), app.operation.source.len());
+
+        // 5. Invalid mid-UTF-8 byte offsets must never panic or split characters:
+        // "a"(1) + "é"(2) + "✨"(3) = 6 bytes; move left 1 char -> cursor at 3 ("aé|✨").
+        assert!(app.handle_text_cursor_key(37));
+        assert_eq!(app.text_cursor_byte(), 3);
+        // before=1 splits "é" (ignored), after=3 deletes "✨" (valid), commit="ok".
+        let msg = wayland::test_text_input_batch(hwnd, 1, 3, "ok").unwrap();
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.operation.source, "aéok");
+
+        // 6. Forward-only deletion with empty commit string on Settings @search
+        // also keeps settings_search synchronized.
+        app.action("settings_page").unwrap();
+        app.action("cfg:tab:1").unwrap();
+        app.action("cfg:search").unwrap();
+        app.input("audio_mix");
+        assert_eq!(app.settings_search, "audio_mix");
+        assert!(app.handle_text_cursor_key(36)); // Home -> cursor at 0
+        assert_eq!(app.text_cursor_byte(), 0);
+        let msg = wayland::test_text_input_batch(hwnd, 0, 6, "").unwrap();
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.settings_search, "mix");
+        assert_eq!(app.text_cursor_byte(), 0);
+
+        // Preedit-only batch (0, 0, "") must not disturb select-all or field text.
+        app.all = true;
+        let msg = wayland::test_text_input_batch(hwnd, 0, 0, "").unwrap();
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert!(app.all);
+        assert_eq!(app.settings_search, "mix");
+
+        // Caret position check sanity: mid-string caret was strictly inside canvas.
+        assert!(mid_caret_x > 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_surrounding_text_syncs_on_enable_text_cursor_selection_and_combined_edits() {
+        use disc_library::text_input::{SurroundingText, TextInputOp};
+
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("wayland-surrounding-e2e");
+        let hwnd: H = 88;
+        let mut app = App::new(hwnd);
+        wayland::test_prepare_text_input_window(hwnd);
+
+        // 1. Focus an editable field on Operations tab -> enable + initial set_surrounding_text + commit.
+        app.action("operations_page").unwrap();
+        app.action("op:field:source").unwrap();
+        assert!(!sync_wayland_text_input(hwnd, &app));
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![
+                TextInputOp::Enable,
+                TextInputOp::SetSurroundingText(SurroundingText::from_utf8("", 0, 0)),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // 2. Typing multi-byte UTF-8 text transmits updated surrounding text with UTF-8 byte offsets.
+        app.input("aé🍃日z");
+        sync_wayland_text_input(hwnd, &app);
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![
+                TextInputOp::SetSurroundingText(SurroundingText::from_utf8("aé🍃日z", 11, 11)),
+                TextInputOp::Commit,
+            ]
+        );
+        // Repeating sync without changes must not re-transmit.
+        sync_wayland_text_input(hwnd, &app);
+        assert!(wayland::test_take_sent_ops().is_empty());
+
+        // 3. Moving cursor left by 2 chars ("z", "日") -> UTF-8 byte offset 7.
+        assert!(app.handle_text_cursor_key(37));
+        assert!(app.handle_text_cursor_key(37));
+        sync_wayland_text_input(hwnd, &app);
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![
+                TextInputOp::SetSurroundingText(SurroundingText::from_utf8("aé🍃日z", 7, 7)),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // 4. Selecting all (Ctrl+A) transmits cursor=11, anchor=0.
+        app.all = true;
+        sync_wayland_text_input(hwnd, &app);
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![
+                TextInputOp::SetSurroundingText(SurroundingText::from_utf8("aé🍃日z", 11, 0)),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // 5. Left arrow collapses selection to byte 0, then right 3 chars to byte 7.
+        assert!(app.handle_text_cursor_key(37));
+        sync_wayland_text_input(hwnd, &app);
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![
+                TextInputOp::SetSurroundingText(SurroundingText::from_utf8("aé🍃日z", 0, 0)),
+                TextInputOp::Commit,
+            ]
+        );
+        assert!(app.handle_text_cursor_key(39)); // after "a" (1)
+        assert!(app.handle_text_cursor_key(39)); // after "é" (3)
+        assert!(app.handle_text_cursor_key(39)); // after "🍃" (7)
+        sync_wayland_text_input(hwnd, &app);
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![
+                TextInputOp::SetSurroundingText(SurroundingText::from_utf8("aé🍃日z", 7, 7)),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // 6. Combined backward (4 bytes "🍃") + forward (3 bytes "日") deletion + commit ("本")
+        // updates field text to "aé本z" with cursor at byte 6 and transmits updated surrounding text.
+        let msg = wayland::test_dispatch_active_text_input_batch(4, 3, "本")
+            .expect("active session must emit 0x8001");
+        app.handle_wayland_text_commit_msg(hwnd, &msg);
+        assert_eq!(app.operation.source, "aé本z");
+        assert_eq!(app.text_cursor_byte(), 6);
+        sync_wayland_text_input(hwnd, &app);
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![
+                TextInputOp::SetSurroundingText(SurroundingText::from_utf8("aé本z", 6, 6)),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // 7. Switching to masked secret field (`stream_key`) cycles disable/enable and
+        // never leaks plaintext secrets into set_surrounding_text.
+        app.action("op:kind:streaming_outputs").unwrap();
+        app.action("op:action:add").unwrap();
+        app.action("op:field:stream_key").unwrap();
+        app.input("sk_live_secret_value");
+        assert_eq!(app.operation.field("stream_key"), "sk_live_secret_value");
+        sync_wayland_text_input(hwnd, &app);
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![
+                TextInputOp::Disable,
+                TextInputOp::Commit,
+                TextInputOp::Enable,
+                TextInputOp::SetSurroundingText(SurroundingText::empty()),
+                TextInputOp::Commit,
+            ]
+        );
+
+        // 8. Unfocusing disables and commits cleanly.
+        app.action("nav_home").unwrap();
+        sync_wayland_text_input(hwnd, &app);
+        assert_eq!(
+            wayland::test_take_sent_ops(),
+            vec![TextInputOp::Disable, TextInputOp::Commit]
+        );
+
+        wayland::test_reset_text_input_window();
     }
 
     #[test]

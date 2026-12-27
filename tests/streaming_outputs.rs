@@ -1274,3 +1274,111 @@ fn persisted_state_never_serializes_plaintext_stream_key_and_rejects_raw_key_inp
     assert!(!sanitized.contains("sk_leaked"));
     assert!(sanitized.contains("\"has_stream_key\":true"));
 }
+
+#[test]
+fn fan_out_manager_publish_fails_over_mid_stream_when_established_primary_errors() {
+    use disc_library::simulcast_failover::{
+        FailoverEndpoint, FailoverPolicy, FailoverRecord,
+    };
+
+    /// Sink that accepts `ok_before_error` frames and then fails every further submit.
+    struct FailAfterSink {
+        ok_before_error: usize,
+        received: Arc<Mutex<Vec<u64>>>,
+    }
+
+    impl FrameSink for FailAfterSink {
+        fn submit(&mut self, frame: &Frame) -> Result<(), String> {
+            let mut list = self.received.lock().unwrap();
+            if list.len() >= self.ok_before_error {
+                return Err("RTMP primary connection reset mid-stream".into());
+            }
+            list.push(frame.sequence);
+            Ok(())
+        }
+    }
+
+    let primary_received = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let backup_received = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let backup_connects = Arc::new(Mutex::new(0usize));
+
+    let mut manager = build_manager(Some(10));
+    let primary_target = target("main", 4000);
+    let backup_target = StreamTarget::new(
+        "main",
+        StreamProtocol::Rtmps,
+        "backup.example.invalid",
+        1935,
+        "live",
+        "main-backup-key",
+        TargetSettings::new(4000, 1920, 1080, 2, 2).unwrap(),
+    )
+    .unwrap();
+
+    manager
+        .add_target(
+            primary_target,
+            Box::new(FailAfterSink {
+                ok_before_error: 1,
+                received: Arc::clone(&primary_received),
+            }),
+        )
+        .unwrap();
+
+    let backup_received_cb = Arc::clone(&backup_received);
+    let backup_connects_cb = Arc::clone(&backup_connects);
+    manager
+        .set_failover(
+            "main",
+            true,
+            FailoverPolicy::default(),
+            FailoverRecord::default(),
+            FailoverEndpoint::Primary,
+            Some(Box::new(move |endpoint| {
+                assert_eq!(endpoint, FailoverEndpoint::Backup);
+                *backup_connects_cb.lock().unwrap() += 1;
+                let received = Arc::clone(&backup_received_cb);
+                Ok((
+                    backup_target.clone(),
+                    Box::new(FailAfterSink {
+                        ok_before_error: 100,
+                        received,
+                    }),
+                ))
+            })),
+        )
+        .unwrap();
+
+    manager.start("main").unwrap();
+    manager.connected("main").unwrap();
+
+    // Frame 0 succeeds on primary.
+    let r0 = manager.publish(&frame(0, 64, 48, PixelFormat::I420));
+    assert_eq!(r0.delivered, 1);
+    assert!(r0.refused.is_empty());
+    assert_eq!(
+        manager.target("main").unwrap().active_endpoint,
+        FailoverEndpoint::Primary
+    );
+
+    // Frame 1 hits send error on established primary -> FanOutManager::publish
+    // automatically fails over to backup and delivers frame 1 on backup!
+    let r1 = manager.publish(&frame(1, 64, 48, PixelFormat::I420));
+    assert_eq!(r1.delivered, 1, "mid-stream failover must deliver frame 1: {r1:?}");
+    assert!(r1.refused.is_empty(), "mid-stream failover recovered cleanly: {r1:?}");
+
+    // Frame 2 continues on backup.
+    let r2 = manager.publish(&frame(2, 64, 48, PixelFormat::I420));
+    assert_eq!(r2.delivered, 1);
+    assert!(r2.refused.is_empty());
+
+    let slot = manager.target("main").unwrap();
+    assert_eq!(slot.state, ConnectionState::Live);
+    assert_eq!(slot.active_endpoint, FailoverEndpoint::Backup);
+    assert_eq!(slot.failover.active, FailoverEndpoint::Backup);
+    assert_eq!(slot.failover.failovers, 1);
+    assert_eq!(slot.failover_events.len(), 1);
+    assert_eq!(*backup_connects.lock().unwrap(), 1);
+    assert_eq!(*primary_received.lock().unwrap(), vec![0]);
+    assert_eq!(*backup_received.lock().unwrap(), vec![1, 2]);
+}

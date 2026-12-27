@@ -30,13 +30,16 @@
 //!   GUI, plus persisted studio control state updates when invoked standalone.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use disc_library::simulcast_failover::{FailbackPolicy, FailoverPolicy};
 use disc_library::streaming_outputs::{
     CameraConfig, Dispatch, DispatchPhase, Frame, FrameSink, HotkeyAction, HotkeyDispatchReport,
-    OperationState, PixelFormat, SinkNegotiation, StreamProtocol, StreamingRuntime, TargetRecord,
-    VcamPublishReport, R,
+    MediaSourceSelection, OperationState, PixelFormat, SinkNegotiation, StreamProtocol,
+    StreamingRuntime, TargetRecord, VcamPublishReport, R,
 };
 use disc_os_ffi::h264_annexb::{EncodedVideoFrame, LiveVideoCodec};
 use serde_json::{json, Value};
@@ -45,88 +48,29 @@ use crate::media_pipeline::aac::{AacEncoder, AacPcmStream};
 use crate::media_pipeline::compute::ComputeTopology;
 use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
 use crate::media_pipeline::scale::{rescale_yuv420p, Resampler};
-use crate::media_pipeline::types::MemoryPolicy;
 use crate::replay_buffer::ReplayBuffer;
 use crate::screen_capture::config::EncoderPreference;
 use crate::screen_capture::frame::Frame as StudioBgraFrame;
 use crate::screen_capture::studio::encoder::{Packet, PacketKind, PacketSink};
-use crate::screen_capture::studio::recorder::{LiveCaptureControl, LiveVideoEncoder};
+use crate::screen_capture::studio::recorder::{
+    LiveCaptureControl, LiveVideoEncoder, StreamEncoderSettings,
+};
 use crate::screen_capture::studio::stream::{
     Endpoint, RtmpAudioMode, RtmpStreamMetadata, RtmpStreamSink, RtmpVideoCodec, SrtStreamSink,
     StreamTracks,
 };
 use crate::screen_capture::studio::whip::{WhipEncoderFeedback, WhipStreamSink};
 
-const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(15);
 
-// ---------------------------------------------------------------------------
-// Persistent process-wide virtual camera sink (shared with capture recorder)
-// ---------------------------------------------------------------------------
-
-struct LiveVcamState {
-    camera: disc_library::streaming_outputs::VirtualCamera,
-    config: CameraConfig,
-    #[cfg(windows)]
-    win_vcam: Option<disc_os_ffi::vcam_win::WindowsVirtualCamera>,
-}
-
-static LIVE_VCAM_RING: OnceLock<Mutex<Option<LiveVcamState>>> = OnceLock::new();
-
-fn live_vcam_slot() -> &'static Mutex<Option<LiveVcamState>> {
-    LIVE_VCAM_RING.get_or_init(|| Mutex::new(None))
-}
+mod camera;
+pub(crate) use camera::publish_live_recorder_vcam_frame;
 
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|since| since.as_millis() as u64)
         .unwrap_or(0)
-}
-
-/// Publish a live compositor BGRA frame from `capture::studio::recorder` into
-/// the shared persistent virtual camera ring so both recorder and
-/// `streaming_outputs` share one live ring.
-pub(crate) fn publish_live_recorder_vcam_frame(
-    sequence: u64,
-    width: u32,
-    height: u32,
-    fps: u32,
-    pts_ms: u64,
-    bgra: &[u8],
-) {
-    let Ok(config) = CameraConfig::new(
-        width,
-        height,
-        fps.max(1),
-        4,
-        PixelFormat::Rgba,
-        vec![PixelFormat::Rgba, PixelFormat::Nv12, PixelFormat::I420],
-    ) else {
-        return;
-    };
-    let mut rgba = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
-        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-    }
-    let frame = Frame::new(sequence, width, height, PixelFormat::Rgba, rgba);
-    let mut guard = live_vcam_slot().lock().unwrap_or_else(|e| e.into_inner());
-    let needs_reinit = guard
-        .as_ref()
-        .is_none_or(|st| st.config.width != width || st.config.height != height);
-    if needs_reinit {
-        if let Ok(mut cam) = disc_library::streaming_outputs::VirtualCamera::new(config.clone()) {
-            let _ = cam.start();
-            *guard = Some(LiveVcamState {
-                camera: cam,
-                config,
-                #[cfg(windows)]
-                win_vcam: disc_os_ffi::vcam_win::WindowsVirtualCamera::open(width, height).ok(),
-            });
-        }
-    }
-    if let Some(st) = guard.as_mut() {
-        let _ = st.camera.publish(&frame, pts_ms);
-    }
 }
 
 /// Shared handles to the live studio audio mixer ring and replay buffer so
@@ -150,12 +94,523 @@ pub(crate) trait LiveStudioBridge: Sync {
     ) -> R<Option<(String, Value)>>;
 }
 
+/// Decoded real media file cached for the duration of a streaming fan-out or
+/// virtual-camera publish so multi-frame streaming decodes the file once.
+struct LoadedMediaSource {
+    width: u32,
+    height: u32,
+    frames_i420: Vec<Vec<u8>>,
+    /// Per-track 48 kHz interleaved stereo `i16` PCM tracks decoded from the
+    /// real media file.
+    audio_tracks_48k_stereo: Vec<Vec<i16>>,
+}
+
+impl LoadedMediaSource {
+    fn load(path: &str) -> R<Self> {
+        let clip = crate::footage::read(Path::new(path))
+            .map_err(|e| format!("could not decode streaming media source '{path}': {e}"))?;
+        if clip.frames.is_empty() {
+            return Err(format!(
+                "streaming media source '{path}' contains no decodable video frames"
+            ));
+        }
+        if clip.width < 2 || clip.height < 2 {
+            return Err(format!(
+                "streaming media source '{path}' has invalid dimensions {}x{}",
+                clip.width, clip.height
+            ));
+        }
+        // Align odd source dimensions down to even 4:2:0 grid if needed.
+        let src_w = clip.width;
+        let src_h = clip.height;
+        let even_w = (src_w & !1).max(2);
+        let even_h = (src_h & !1).max(2);
+        let mut frames_i420 = Vec::with_capacity(clip.frames.len());
+        for rgb in &clip.frames {
+            frames_i420.push(rgb24_to_i420(rgb, src_w, src_h, even_w, even_h));
+        }
+        let mut audio_tracks_48k_stereo = Vec::with_capacity(clip.audio.len());
+        for track in &clip.audio {
+            let pcm = soundtrack_to_48k_stereo_i16(track);
+            if !pcm.is_empty() {
+                audio_tracks_48k_stereo.push(pcm);
+            }
+        }
+        Ok(Self {
+            width: even_w as u32,
+            height: even_h as u32,
+            frames_i420,
+            audio_tracks_48k_stereo,
+        })
+    }
+
+    fn frame_i420(&self, sequence: u64, width: u32, height: u32) -> Frame {
+        let idx = (sequence as usize) % self.frames_i420.len();
+        let src = &self.frames_i420[idx];
+        let pixels = if self.width == width && self.height == height {
+            src.clone()
+        } else {
+            rescale_i420_bytes(
+                src,
+                self.width as usize,
+                self.height as usize,
+                width as usize,
+                height as usize,
+            )
+        };
+        Frame::new(sequence, width, height, PixelFormat::I420, pixels)
+    }
+
+    fn audio_slice_le_bytes(
+        &self,
+        track_idx: usize,
+        sequence: u64,
+        samples_per_frame: usize,
+    ) -> Option<Vec<u8>> {
+        let track = self.audio_tracks_48k_stereo.get(track_idx)?;
+        if track.is_empty() {
+            return None;
+        }
+        let total_frames = track.len() / 2;
+        if total_frames == 0 {
+            return None;
+        }
+        let start_frame = ((sequence as usize).saturating_mul(samples_per_frame)) % total_frames;
+        let mut out = Vec::with_capacity(samples_per_frame * 4);
+        for offset in 0..samples_per_frame {
+            let frame_idx = (start_frame + offset) % total_frames;
+            let l = track[frame_idx * 2];
+            let r = track[frame_idx * 2 + 1];
+            out.extend_from_slice(&l.to_le_bytes());
+            out.extend_from_slice(&r.to_le_bytes());
+        }
+        Some(out)
+    }
+}
+
+fn rgb24_to_i420(rgb: &[u8], src_w: usize, src_h: usize, dst_w: usize, dst_h: usize) -> Vec<u8> {
+    let uv_w = dst_w / 2;
+    let uv_h = dst_h / 2;
+    let mut out = vec![0u8; dst_w * dst_h + 2 * uv_w * uv_h];
+    let (y_plane, uv_rest) = out.split_at_mut(dst_w * dst_h);
+    let (u_plane, v_plane) = uv_rest.split_at_mut(uv_w * uv_h);
+    let stride = src_w * 3;
+    for row in 0..dst_h {
+        let row_src = row.min(src_h.saturating_sub(1)) * stride;
+        for col in 0..dst_w {
+            let idx = row_src + col.min(src_w.saturating_sub(1)) * 3;
+            let r = i32::from(*rgb.get(idx).unwrap_or(&0));
+            let g = i32::from(*rgb.get(idx + 1).unwrap_or(&0));
+            let b = i32::from(*rgb.get(idx + 2).unwrap_or(&0));
+            let y = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
+            y_plane[row * dst_w + col] = y.clamp(0, 255) as u8;
+        }
+    }
+    for row in 0..uv_h {
+        for col in 0..uv_w {
+            let mut r_sum = 0i32;
+            let mut g_sum = 0i32;
+            let mut b_sum = 0i32;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let sy = (row * 2 + dy).min(src_h.saturating_sub(1));
+                    let sx = (col * 2 + dx).min(src_w.saturating_sub(1));
+                    let idx = sy * stride + sx * 3;
+                    r_sum += i32::from(*rgb.get(idx).unwrap_or(&0));
+                    g_sum += i32::from(*rgb.get(idx + 1).unwrap_or(&0));
+                    b_sum += i32::from(*rgb.get(idx + 2).unwrap_or(&0));
+                }
+            }
+            let r = r_sum / 4;
+            let g = g_sum / 4;
+            let b = b_sum / 4;
+            let u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
+            let v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
+            u_plane[row * uv_w + col] = u.clamp(0, 255) as u8;
+            v_plane[row * uv_w + col] = v.clamp(0, 255) as u8;
+        }
+    }
+    out
+}
+
+fn soundtrack_to_48k_stereo_i16(track: &crate::audio_mastering::Soundtrack) -> Vec<i16> {
+    let ch = track.channels.max(1);
+    let src_rate = track.sample_rate.max(1) as f64;
+    let src_frames = track.samples.len() / ch;
+    if src_frames == 0 {
+        return Vec::new();
+    }
+    let dst_frames = ((src_frames as f64 * 48_000.0) / src_rate).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(dst_frames * 2);
+    let sample_at = |frame: usize, chan: usize| -> f32 {
+        let f = frame.min(src_frames - 1);
+        let c = chan.min(ch - 1);
+        track.samples[f * ch + c]
+    };
+    for i in 0..dst_frames {
+        let pos = (i as f64) * (src_rate / 48_000.0);
+        let idx = (pos.floor() as usize).min(src_frames - 1);
+        let next = (idx + 1).min(src_frames - 1);
+        let frac = (pos - idx as f64) as f32;
+        let l = sample_at(idx, 0) * (1.0 - frac) + sample_at(next, 0) * frac;
+        let r = if ch >= 2 {
+            sample_at(idx, 1) * (1.0 - frac) + sample_at(next, 1) * frac
+        } else {
+            l
+        };
+        out.push((l.clamp(-1.0, 1.0) * 32_767.0).round() as i16);
+        out.push((r.clamp(-1.0, 1.0) * 32_767.0).round() as i16);
+    }
+    out
+}
+
+/// Pool of live encoders shared across destinations whose resolved picture
+/// signature (width, height, fps, codec, bitrate, peak bitrate, rate control,
+/// and keyframe interval) matches.
+struct SharedEncoderPool {
+    encoders: Mutex<BTreeMap<String, Arc<SharedVideoEncoder>>>,
+    opened_count: AtomicUsize,
+    total_encode_calls: Arc<AtomicU64>,
+}
+
+impl SharedEncoderPool {
+    fn new() -> Self {
+        Self {
+            encoders: Mutex::new(BTreeMap::new()),
+            opened_count: AtomicUsize::new(0),
+            total_encode_calls: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire(
+        &self,
+        share_key: &str,
+        width: usize,
+        height: usize,
+        fps: u32,
+        bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        rate_control: &str,
+        gop: u32,
+        preference: EncoderPreference,
+        requested: LiveVideoCodec,
+        cpu_mv_threads: usize,
+    ) -> R<Arc<SharedVideoEncoder>> {
+        let mut map = self.encoders.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(share_key) {
+            existing.attach_consumer();
+            return Ok(Arc::clone(existing));
+        }
+        let encoder = SendLiveEncoder::open_strict_codec(
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            max_bitrate_kbps,
+            rate_control,
+            gop,
+            preference,
+            requested,
+            cpu_mv_threads,
+        )?;
+        let encoder_id = self.opened_count.fetch_add(1, Ordering::SeqCst) + 1;
+        let shared = Arc::new(SharedVideoEncoder::new(
+            encoder_id,
+            encoder,
+            requested,
+            rate_control.to_string(),
+            width as u32,
+            height as u32,
+            fps,
+            bitrate_kbps,
+            max_bitrate_kbps,
+            gop,
+            cpu_mv_threads,
+        ));
+        map.insert(share_key.to_string(), Arc::clone(&shared));
+        Ok(shared)
+    }
+
+    fn release(&self, share_key: &str, encoder: &Arc<SharedVideoEncoder>) {
+        let mut map = self.encoders.lock().unwrap_or_else(|e| e.into_inner());
+        if encoder.detach_consumer() == 0 {
+            if map.get(share_key).is_some_and(|e| Arc::ptr_eq(e, encoder)) {
+                map.remove(share_key);
+                self.opened_count.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn opened_count(&self) -> usize {
+        self.opened_count.load(Ordering::SeqCst)
+    }
+
+    fn total_encode_calls(&self) -> u64 {
+        self.total_encode_calls.load(Ordering::SeqCst)
+    }
+}
+
+struct SharedEncoderState {
+    encoder: SendLiveEncoder,
+    rate_control: String,
+    target_width: u32,
+    target_height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    max_bitrate_kbps: Option<u32>,
+    gop: u32,
+    cpu_mv_threads: usize,
+    last_sequence: Option<u64>,
+    last_frames: Vec<EncodedVideoFrame>,
+    cached_config_record: Option<Vec<u8>>,
+    flushed_frames: Option<Vec<EncodedVideoFrame>>,
+}
+
+struct SharedVideoEncoder {
+    encoder_id: usize,
+    consumers: AtomicUsize,
+    state: Mutex<SharedEncoderState>,
+}
+
+impl SharedVideoEncoder {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        encoder_id: usize,
+        encoder: SendLiveEncoder,
+        _requested_codec: LiveVideoCodec,
+        rate_control: String,
+        target_width: u32,
+        target_height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        gop: u32,
+        cpu_mv_threads: usize,
+    ) -> Self {
+        Self {
+            encoder_id,
+            consumers: AtomicUsize::new(1),
+            state: Mutex::new(SharedEncoderState {
+                encoder,
+                rate_control,
+                target_width,
+                target_height,
+                fps,
+                bitrate_kbps,
+                max_bitrate_kbps,
+                gop,
+                cpu_mv_threads,
+                last_sequence: None,
+                last_frames: Vec::new(),
+                cached_config_record: None,
+                flushed_frames: None,
+            }),
+        }
+    }
+
+    fn attach_consumer(&self) {
+        self.consumers.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn detach_consumer(&self) -> usize {
+        self.consumers
+            .fetch_sub(1, Ordering::SeqCst)
+            .saturating_sub(1)
+    }
+
+    fn encoder_id(&self) -> usize {
+        self.encoder_id
+    }
+
+    fn is_shared(&self) -> bool {
+        self.consumers.load(Ordering::SeqCst) > 1
+    }
+
+    fn codec(&self) -> LiveVideoCodec {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .encoder
+            .codec()
+    }
+
+    fn label(&self) -> String {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .encoder
+            .label()
+    }
+
+    fn is_hardware(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .encoder
+            .is_hardware()
+    }
+
+    fn software_sps_pps(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .encoder
+            .software_sps_pps()
+            .map(|(sps, pps)| (sps.to_vec(), pps.to_vec()))
+    }
+
+    /// Encode `frame` once per `(sequence, encoder_signature)` and reuse the
+    /// compressed access units across all destinations sharing this encoder.
+    fn encode_or_reuse(
+        &self,
+        frame: &Frame,
+        topo: &ComputeTopology,
+        pts_ms: u64,
+        need_keyframe: bool,
+        encode_counter: &AtomicU64,
+    ) -> R<(Vec<EncodedVideoFrame>, Option<Vec<u8>>)> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.last_sequence == Some(frame.sequence)
+            && !st.last_frames.is_empty()
+            && (!need_keyframe || st.last_frames.iter().any(|f| f.keyframe))
+        {
+            return Ok((st.last_frames.clone(), st.cached_config_record.clone()));
+        }
+
+        let src_w = frame.width as usize;
+        let src_h = frame.height as usize;
+        let dst_w = st.target_width as usize;
+        let dst_h = st.target_height as usize;
+
+        let i420_owned: Vec<u8>;
+        let i420_slice: &[u8] = match frame.format {
+            PixelFormat::I420 if src_w == dst_w && src_h == dst_h => frame.as_slice(),
+            PixelFormat::I420 => {
+                i420_owned = rescale_i420_bytes(frame.as_slice(), src_w, src_h, dst_w, dst_h);
+                &i420_owned
+            }
+            PixelFormat::Nv12 => {
+                let raw_i420 = nv12_to_i420(frame.as_slice(), frame.width, frame.height);
+                i420_owned = if src_w == dst_w && src_h == dst_h {
+                    raw_i420
+                } else {
+                    rescale_i420_bytes(&raw_i420, src_w, src_h, dst_w, dst_h)
+                };
+                &i420_owned
+            }
+            PixelFormat::Rgba => {
+                let mut bgra = Vec::with_capacity(frame.as_slice().len());
+                for px in frame.as_slice().chunks_exact(4) {
+                    bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                }
+                let raw_i420 = bgra_to_i420(&bgra, frame.width, frame.height);
+                i420_owned = if src_w == dst_w && src_h == dst_h {
+                    raw_i420
+                } else {
+                    rescale_i420_bytes(&raw_i420, src_w, src_h, dst_w, dst_h)
+                };
+                &i420_owned
+            }
+        };
+
+        let y_len = dst_w * dst_h;
+        let uv_len = (dst_w / 2) * (dst_h / 2);
+        if i420_slice.len() < y_len + 2 * uv_len {
+            return Err("destination I420 frame buffer truncated".into());
+        }
+        let y = &i420_slice[..y_len];
+        let u = &i420_slice[y_len..y_len + uv_len];
+        let v = &i420_slice[y_len + uv_len..y_len + 2 * uv_len];
+
+        let active_codec = st.encoder.codec();
+        let fps = st.fps;
+        let encoded_frames = match st.encoder.encode_i420(topo, y, u, v, fps, pts_ms, need_keyframe)
+        {
+            Ok(frames) => frames,
+            Err(hw_err) => {
+                if !st.encoder.is_hardware() || active_codec != LiveVideoCodec::H264 {
+                    return Err(format!(
+                        "{} live encoder failed: {hw_err}",
+                        active_codec.label()
+                    ));
+                }
+                let bitrate = st.bitrate_kbps;
+                let max_br = st.max_bitrate_kbps;
+                let rc = st.rate_control.clone();
+                let gop = st.gop;
+                let mv_threads = st.cpu_mv_threads;
+                st.encoder.fallback_to_software_h264(
+                    dst_w, dst_h, fps, bitrate, max_br, &rc, gop, mv_threads,
+                );
+                st.cached_config_record = None;
+                st.encoder.encode_i420(topo, y, u, v, fps, pts_ms, true)?
+            }
+        };
+        encode_counter.fetch_add(1, Ordering::SeqCst);
+        for encoded in &encoded_frames {
+            if let Some(ref cfg) = encoded.config_record {
+                st.cached_config_record = Some(cfg.clone());
+            }
+        }
+        st.last_sequence = Some(frame.sequence);
+        st.last_frames = encoded_frames.clone();
+        Ok((encoded_frames, st.cached_config_record.clone()))
+    }
+
+    fn set_bitrate_in_place(&self, safe_bitrate: u32) -> R<()> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let width = st.target_width as usize;
+        let height = st.target_height as usize;
+        let fps = st.fps;
+        let max_br = st.max_bitrate_kbps;
+        let rc = st.rate_control.clone();
+        let gop = st.gop;
+        let mv_threads = st.cpu_mv_threads;
+        st.encoder.set_bitrate_kbps(
+            safe_bitrate,
+            max_br,
+            &rc,
+            width,
+            height,
+            fps,
+            gop,
+            mv_threads,
+        )?;
+        st.bitrate_kbps = safe_bitrate;
+        st.last_sequence = None;
+        st.last_frames.clear();
+        if !st.encoder.is_hardware() {
+            st.cached_config_record = None;
+        }
+        Ok(())
+    }
+
+    fn flush_once(&self) -> (Vec<EncodedVideoFrame>, Option<Vec<u8>>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.flushed_frames.is_none() {
+            let trailing = st.encoder.flush_frames();
+            for encoded in &trailing {
+                if let Some(ref cfg) = encoded.config_record {
+                    st.cached_config_record = Some(cfg.clone());
+                }
+            }
+            st.flushed_frames = Some(trailing);
+        }
+        (
+            st.flushed_frames.clone().unwrap_or_default(),
+            st.cached_config_record.clone(),
+        )
+    }
+}
+
 /// Product streaming runtime wired to the real encoders, real network
 /// transports, persistent virtual camera sink, live studio audio/video, and
 /// optional live studio hotkey dispatcher.
 pub(crate) struct ProductStreamingRuntime<'a> {
     live_studio: Option<&'a dyn LiveStudioBridge>,
     parallel_targets: usize,
+    encoder_pool: SharedEncoderPool,
+    media_cache: Mutex<Option<(String, Arc<LoadedMediaSource>)>>,
 }
 
 impl<'a> ProductStreamingRuntime<'a> {
@@ -166,7 +621,21 @@ impl<'a> ProductStreamingRuntime<'a> {
         Self {
             live_studio,
             parallel_targets: parallel_targets.max(1),
+            encoder_pool: SharedEncoderPool::new(),
+            media_cache: Mutex::new(None),
         }
+    }
+
+    fn load_media_file(&self, path: &str) -> R<Arc<LoadedMediaSource>> {
+        let mut guard = self.media_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((ref cached_path, ref media)) = *guard {
+            if cached_path == path {
+                return Ok(Arc::clone(media));
+            }
+        }
+        let loaded = Arc::new(LoadedMediaSource::load(path)?);
+        *guard = Some((path.to_string(), Arc::clone(&loaded)));
+        Ok(loaded)
     }
 }
 
@@ -177,87 +646,139 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         bitrate_kbps: u32,
         fps: u32,
     ) -> R<Box<dyn FrameSink>> {
+        self.connect_target_for_source(target, bitrate_kbps, fps, &MediaSourceSelection::LiveStudio)
+    }
+
+    fn connect_target_for_source(
+        &self,
+        target: &TargetRecord,
+        bitrate_kbps: u32,
+        fps: u32,
+        source: &MediaSourceSelection,
+    ) -> R<Box<dyn FrameSink>> {
         let audio_feed = self.live_studio.and_then(|s| s.live_audio_feed());
-        let sink = ProductDestinationSink::connect(
+        let media_source = match source {
+            MediaSourceSelection::MediaFile(path) => Some(self.load_media_file(path)?),
+            _ => None,
+        };
+        let sink = ProductDestinationSink::connect_shared(
             target,
             bitrate_kbps,
             fps,
             self.parallel_targets,
             DEFAULT_TRANSPORT_TIMEOUT,
             audio_feed,
+            media_source,
+            &self.encoder_pool,
         )?;
         Ok(Box::new(sink))
     }
 
     fn capture_program_frame(&self, sequence: u64, width: u32, height: u32) -> R<Frame> {
-        if let Some(studio) = self.live_studio {
-            if let Some(bgra_frame) = studio.latest_program_frame() {
-                if bgra_frame.width >= 2 && bgra_frame.height >= 2 {
-                    let i420 = bgra_to_i420(&bgra_frame.bgra, bgra_frame.width, bgra_frame.height);
-                    let pixels = if bgra_frame.width == width && bgra_frame.height == height {
-                        i420
-                    } else {
-                        rescale_i420_bytes(
-                            &i420,
-                            bgra_frame.width as usize,
-                            bgra_frame.height as usize,
-                            width as usize,
-                            height as usize,
-                        )
-                    };
-                    return Ok(Frame::new(sequence, width, height, PixelFormat::I420, pixels));
+        self.capture_program_frame_with_source(
+            sequence,
+            width,
+            height,
+            &MediaSourceSelection::LiveStudio,
+        )
+        .map(|(frame, _)| frame)
+    }
+
+    fn capture_program_frame_with_source(
+        &self,
+        sequence: u64,
+        width: u32,
+        height: u32,
+        source: &MediaSourceSelection,
+    ) -> R<(Frame, String)> {
+        match source {
+            MediaSourceSelection::LiveStudio => {
+                if let Some(studio) = self.live_studio {
+                    if let Some(bgra_frame) = studio.latest_program_frame() {
+                        if bgra_frame.width >= 2 && bgra_frame.height >= 2 {
+                            let i420 =
+                                bgra_to_i420(&bgra_frame.bgra, bgra_frame.width, bgra_frame.height);
+                            let pixels =
+                                if bgra_frame.width == width && bgra_frame.height == height {
+                                    i420
+                                } else {
+                                    rescale_i420_bytes(
+                                        &i420,
+                                        bgra_frame.width as usize,
+                                        bgra_frame.height as usize,
+                                        width as usize,
+                                        height as usize,
+                                    )
+                                };
+                            return Ok((
+                                Frame::new(sequence, width, height, PixelFormat::I420, pixels),
+                                "live_studio_program".to_string(),
+                            ));
+                        }
+                    }
                 }
+                Err("no live studio program frame is active; start a studio program source, pass a real media 'source' path, or explicitly set 'test_pattern': true to send a test pattern".into())
             }
+            MediaSourceSelection::MediaFile(path) => {
+                let media = self.load_media_file(path)?;
+                Ok((
+                    media.frame_i420(sequence, width, height),
+                    "media_file".to_string(),
+                ))
+            }
+            MediaSourceSelection::TestPattern => Ok((
+                generate_structured_i420_frame(sequence, width, height),
+                "test_pattern".to_string(),
+            )),
         }
-        Ok(generate_structured_i420_frame(sequence, width, height))
     }
 
     fn publish_vcam(&self, config: &CameraConfig) -> R<VcamPublishReport> {
-        let live_bgra = self.live_studio.and_then(|s| s.latest_program_frame());
-        let source = if live_bgra.is_some() {
-            "live_studio_program"
-        } else {
-            "test_pattern"
-        };
-        let mut guard = live_vcam_slot().lock().unwrap_or_else(|e| e.into_inner());
-        let needs_reinit = guard.as_ref().is_none_or(|st| &st.config != config);
-        if needs_reinit {
-            let mut cam = disc_library::streaming_outputs::VirtualCamera::new(config.clone())?;
-            cam.start()?;
-            *guard = Some(LiveVcamState {
-                camera: cam,
-                config: config.clone(),
-                #[cfg(windows)]
-                win_vcam: disc_os_ffi::vcam_win::WindowsVirtualCamera::open(
-                    config.width,
-                    config.height,
-                )
-                .ok(),
-            });
-        }
-        let st = guard
-            .as_mut()
-            .ok_or("virtual camera ring failed to initialize")?;
-        let seq = st.camera.published_frames();
+        self.publish_vcam_with_source(config, &MediaSourceSelection::LiveStudio)
+    }
+
+    fn publish_vcam_with_source(
+        &self,
+        config: &CameraConfig,
+        media_source: &MediaSourceSelection,
+    ) -> R<VcamPublishReport> {
+        let seq = disc_library::streaming_outputs::live_recorder_vcam_last_receipt()
+            .map_or(0, |r| r.frames_published);
         let format = config.preferred_format;
-        let bgra_bytes = match live_bgra {
-            Some(frame) if frame.width == config.width && frame.height == config.height => {
-                frame.bgra
+        let (bgra_bytes, source) = match media_source {
+            MediaSourceSelection::LiveStudio => {
+                let Some(frame) = self.live_studio.and_then(|s| s.latest_program_frame()) else {
+                    return Err("no live studio program frame is active for virtual camera publish; start a studio program source, pass a real media 'source' path, or explicitly set 'test_pattern': true to send a test pattern".into());
+                };
+                let bgra = if frame.width == config.width && frame.height == config.height {
+                    frame.bgra
+                } else {
+                    let i420 = bgra_to_i420(&frame.bgra, frame.width, frame.height);
+                    let scaled = rescale_i420_bytes(
+                        &i420,
+                        frame.width as usize,
+                        frame.height as usize,
+                        config.width as usize,
+                        config.height as usize,
+                    );
+                    i420_to_bgra(&scaled, config.width, config.height)
+                };
+                (bgra, "live_studio_program")
             }
-            Some(frame) => {
-                let i420 = bgra_to_i420(&frame.bgra, frame.width, frame.height);
-                let scaled = rescale_i420_bytes(
-                    &i420,
-                    frame.width as usize,
-                    frame.height as usize,
-                    config.width as usize,
-                    config.height as usize,
-                );
-                i420_to_bgra(&scaled, config.width, config.height)
+            MediaSourceSelection::MediaFile(path) => {
+                let media = self.load_media_file(path)?;
+                let i420 = media.frame_i420(seq, config.width, config.height);
+                (
+                    i420_to_bgra(i420.as_slice(), config.width, config.height),
+                    "media_file",
+                )
             }
-            None => {
+            MediaSourceSelection::TestPattern => {
                 let i420 = generate_structured_i420_frame(seq, config.width, config.height);
-                i420_to_bgra(i420.as_slice(), config.width, config.height)
+                (
+                    i420_to_bgra(i420.as_slice(), config.width, config.height),
+                    "test_pattern",
+                )
             }
         };
         let frame_pixels = match format {
@@ -274,94 +795,41 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                 i420_to_nv12(&i420, config.width, config.height)
             }
         };
-        let frame = Frame::new(seq, config.width, config.height, format, frame_pixels);
         let at_ms = now_ms();
-        let outcome = st.camera.publish(&frame, at_ms)?;
-        let frames_published = st.camera.published_frames();
-        let ring_depth = st.camera.queued_frames();
-
-        #[cfg(windows)]
-        let (sink_kind, os_device, os_sink_active, sink_status) = match st.win_vcam.as_mut() {
-            Some(wvc) => match wvc.publish_bgra(
-                config.width,
-                config.height,
-                config.fps,
-                at_ms,
-                &bgra_bytes,
-            ) {
-                Ok(()) => (
-                    "windows_virtual_camera".to_string(),
-                    Some("Windows Virtual Camera".to_string()),
-                    true,
-                    wvc.status_label(),
-                ),
-                Err(err) => (
-                    "studio_ring".to_string(),
-                    None,
-                    false,
-                    format!("Internal virtual camera ring active (Windows IPC: {err})"),
-                ),
-            },
-            None => (
-                "studio_ring".to_string(),
-                None,
-                false,
-                "Internal virtual camera ring active (Windows Virtual Camera IPC unavailable)"
-                    .to_string(),
-            ),
-        };
-
-        #[cfg(not(windows))]
-        let (sink_kind, os_device, os_sink_active, sink_status) =
-            match crate::screen_capture::studio::recorder::detect_linux_v4l2_loopback() {
-                Some(dev_path) => {
-                    match std::fs::OpenOptions::new()
-                        .write(true)
-                        .open(&dev_path)
-                        .and_then(|mut f| std::io::Write::write_all(&mut f, &bgra_bytes))
-                    {
-                        Ok(()) => (
-                            "v4l2loopback".to_string(),
-                            Some(dev_path.display().to_string()),
-                            true,
-                            format!("Streaming to OS V4L2 loopback {}", dev_path.display()),
-                        ),
-                        Err(err) => (
-                            "studio_ring".to_string(),
-                            Some(dev_path.display().to_string()),
-                            false,
-                            format!(
-                                "Internal virtual camera ring active (OS device {} write refused: {err})",
-                                dev_path.display()
-                            ),
-                        ),
-                    }
-                }
-                None => (
-                    "studio_ring".to_string(),
-                    None,
-                    false,
-                    "Internal virtual camera ring active (no OS v4l2loopback kernel device present)"
-                        .to_string(),
-                ),
-            };
+        let receipt = disc_library::streaming_outputs::publish_live_vcam_frame_with_config(
+            config,
+            at_ms,
+            frame_pixels,
+            &bgra_bytes,
+        )?;
 
         if let Some(studio) = self.live_studio {
-            studio.record_vcam_publish(sink_status.clone());
+            studio.record_vcam_publish(receipt.sink_status.clone());
         }
 
         Ok(VcamPublishReport {
-            accepted: outcome.accepted,
-            overwrote: outcome.overwrote,
-            dropped_frames: outcome.dropped_frames,
-            frames_published,
-            ring_depth,
-            sink_kind,
-            os_device,
-            os_sink_active,
-            sink_status,
+            accepted: receipt.accepted,
+            overwrote: receipt.overwrote,
+            dropped_frames: receipt.dropped_frames,
+            frames_published: receipt.frames_published,
+            ring_depth: receipt.ring_depth,
+            sink_kind: receipt.sink_kind,
+            os_device: receipt.os_device,
+            os_sink_active: receipt.os_sink_active,
+            sink_status: receipt.sink_status,
             source: source.to_string(),
         })
+    }
+
+    fn default_failover_policy(&self) -> FailoverPolicy {
+        failover_policy_from_runtime_settings()
+    }
+
+    fn actual_encoder_stats(&self) -> Option<(usize, u64)> {
+        Some((
+            self.encoder_pool.opened_count(),
+            self.encoder_pool.total_encode_calls(),
+        ))
     }
 
     fn dispatch_hotkey(
@@ -568,6 +1036,17 @@ impl ProductTransport {
         }
     }
 
+    fn telemetry_counters(
+        &self,
+        local_tx_bitrate_kbps: Option<f64>,
+    ) -> disc_library::stream_health::ProtocolCounters {
+        match self {
+            Self::Rtmp(rtmp) => rtmp.telemetry_counters(local_tx_bitrate_kbps),
+            Self::Srt { sink, .. } => sink.telemetry_counters(local_tx_bitrate_kbps),
+            Self::Whip(whip) => whip.telemetry_counters(local_tx_bitrate_kbps),
+        }
+    }
+
     fn finish(&mut self) {
         match self {
             Self::Rtmp(rtmp) => {
@@ -593,6 +1072,10 @@ enum HwEncoderMsg {
         pts_ms: u64,
         force_key: bool,
         reply: std::sync::mpsc::SyncSender<R<Vec<EncodedVideoFrame>>>,
+    },
+    SetBitrate {
+        bitrate_kbps: u32,
+        reply: std::sync::mpsc::SyncSender<bool>,
     },
     Flush {
         reply: std::sync::mpsc::SyncSender<Vec<EncodedVideoFrame>>,
@@ -629,17 +1112,21 @@ impl SendLiveEncoder {
         height: usize,
         fps: u32,
         bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        rate_control: &str,
         gop: u32,
         preference: EncoderPreference,
         requested: LiveVideoCodec,
         cpu_mv_threads: usize,
     ) -> R<Self> {
         if preference == EncoderPreference::Software {
-            return match LiveVideoEncoder::open_strict_codec(
+            return match LiveVideoEncoder::open_strict_codec_with_rc(
                 width,
                 height,
                 fps,
                 bitrate_kbps,
+                max_bitrate_kbps,
+                rate_control,
                 gop,
                 preference,
                 requested,
@@ -650,15 +1137,18 @@ impl SendLiveEncoder {
             };
         }
 
+        let rate_control_owned = rate_control.to_owned();
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<R<HwInitOutcome>>(1);
         let join = std::thread::Builder::new()
             .name("stream-hw-enc".to_string())
             .spawn(move || {
-                match LiveVideoEncoder::open_strict_codec(
+                match LiveVideoEncoder::open_strict_codec_with_rc(
                     width,
                     height,
                     fps,
                     bitrate_kbps,
+                    max_bitrate_kbps,
+                    &rate_control_owned,
                     gop,
                     preference,
                     requested,
@@ -708,6 +1198,12 @@ impl SendLiveEncoder {
                                         force_key,
                                     );
                                     let _ = reply.send(res);
+                                }
+                                HwEncoderMsg::SetBitrate {
+                                    bitrate_kbps,
+                                    reply,
+                                } => {
+                                    let _ = reply.send(hw.set_hardware_bitrate_kbps(bitrate_kbps));
                                 }
                                 HwEncoderMsg::Flush { reply } => {
                                     let _ = reply.send(hw.flush_frames());
@@ -780,7 +1276,17 @@ impl SendLiveEncoder {
         match self {
             Self::Software(sw) => {
                 let pts_us = pts_ms.saturating_mul(1_000);
-                let (compressed, _receipt) = sw.encode_yuv420p(topo, y, u, v, pts_us, force_key);
+                let (compressed, _receipt) =
+                    if sw.config.max_bitrate_kbps.is_some()
+                        || matches!(
+                            sw.config.rate_control,
+                            crate::media_pipeline::h264::RateControlMode::Cbr
+                        )
+                    {
+                        sw.encode_yuv420p_checked(topo, y, u, v, pts_us, force_key)?
+                    } else {
+                        sw.encode_yuv420p(topo, y, u, v, pts_us, force_key)
+                    };
                 let config_record = compressed.keyframe.then(|| sw.avcc_record());
                 Ok(vec![EncodedVideoFrame {
                     codec: LiveVideoCodec::H264,
@@ -835,21 +1341,78 @@ impl SendLiveEncoder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fallback_to_software_h264(
         &mut self,
         width: usize,
         height: usize,
         fps: u32,
         bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        rate_control: &str,
         gop: u32,
         cpu_mv_threads: usize,
     ) {
         let mut h264_cfg = H264EncoderConfig::new(width, height, fps.max(1), bitrate_kbps.max(1));
+        h264_cfg.rate_control = StreamEncoderSettings::h264_rate_control_mode(rate_control);
+        h264_cfg.max_bitrate_kbps = match h264_cfg.rate_control {
+            crate::media_pipeline::h264::RateControlMode::Cbr => Some(
+                max_bitrate_kbps
+                    .unwrap_or(bitrate_kbps.max(1))
+                    .max(bitrate_kbps.max(1)),
+            ),
+            _ => max_bitrate_kbps.map(|m| m.max(bitrate_kbps.max(1))),
+        };
         h264_cfg.keyframe_interval = gop.max(1);
         h264_cfg.b_frames = 0;
         let mut sw = RealH264Encoder::with_config(h264_cfg);
+        sw.set_frame_rate(fps.max(1), 1);
         sw.mv_track_threads = cpu_mv_threads.max(1);
         *self = Self::Software(Box::new(sw));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_bitrate_kbps(
+        &mut self,
+        bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        rate_control: &str,
+        width: usize,
+        height: usize,
+        fps: u32,
+        gop: u32,
+        cpu_mv_threads: usize,
+    ) -> R<()> {
+        let safe_bitrate = bitrate_kbps.max(1);
+        match self {
+            Self::Software(_) => {
+                self.fallback_to_software_h264(
+                    width,
+                    height,
+                    fps,
+                    safe_bitrate,
+                    max_bitrate_kbps,
+                    rate_control,
+                    gop,
+                    cpu_mv_threads,
+                );
+                Ok(())
+            }
+            Self::Hardware { tx, .. } => {
+                let sender = tx
+                    .as_ref()
+                    .ok_or_else(|| "hardware live encoder worker stopped".to_string())?;
+                let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                sender
+                    .send(HwEncoderMsg::SetBitrate {
+                        bitrate_kbps: safe_bitrate,
+                        reply: reply_tx,
+                    })
+                    .map_err(|_| "hardware live encoder channel closed".to_string())?;
+                let _ = reply_rx.recv();
+                Ok(())
+            }
+        }
     }
 }
 
@@ -864,22 +1427,54 @@ impl Drop for SendLiveEncoder {
     }
 }
 
+fn failover_policy_from_runtime_settings() -> FailoverPolicy {
+    let mut policy = FailoverPolicy::default();
+    if let Ok(settings) = crate::engine_cli::runtime_settings() {
+        if let Ok(promote) = settings.get_int("stream.failover_promote_after_failures") {
+            if let Ok(val) = u32::try_from(promote) {
+                if val >= 1 {
+                    policy.promote_after_failures = val;
+                }
+            }
+        }
+        if let Ok(hold) = settings.get_int("stream.failover_hold_ms") {
+            if let Ok(val) = u64::try_from(hold) {
+                policy.hold_ms = val;
+            }
+        }
+        if let Ok(fb) = settings.get_text("stream.failover_failback") {
+            if let Some(parsed) = FailbackPolicy::parse(&fb.trim().to_ascii_lowercase()) {
+                policy.failback = parsed;
+            }
+        }
+    }
+    policy
+}
+
 struct ProductDestinationSink {
     transport: ProductTransport,
-    encoder: SendLiveEncoder,
+    encoder: Arc<SharedVideoEncoder>,
+    total_encode_calls: Arc<AtomicU64>,
     requested_codec: LiveVideoCodec,
+    rate_control: String,
     topo: ComputeTopology,
     target_width: u32,
     target_height: u32,
     fps: u32,
     bitrate_kbps: u32,
+    max_bitrate_kbps: Option<u32>,
+    audio_bitrate_kbps: u32,
+    keyframe_interval_seconds: u32,
     gop: u32,
     cpu_mv_threads: usize,
     audio_tracks: u32,
     audio_feed: Option<LiveStudioAudioFeed>,
+    media_source: Option<Arc<LoadedMediaSource>>,
     audio_source: String,
     cached_config_record: Option<Vec<u8>>,
     config_sent: bool,
+    force_next_keyframe: bool,
+    frames_submitted: u64,
     last_pts_ms: u64,
     last_wire_bytes: usize,
 }
@@ -916,12 +1511,7 @@ fn accelerators_enabled_by_policy() -> bool {
             }
         }
     }
-    if crate::queue::home().join("settings").is_file()
-        && crate::queue::Config::load()
-            .device
-            .trim()
-            .eq_ignore_ascii_case("cpu")
-    {
+    if crate::queue_device::saved_device_is_cpu(&crate::queue::home()) {
         return false;
     }
     true
@@ -936,6 +1526,7 @@ fn encoder_preference_from_settings() -> EncoderPreference {
 }
 
 impl ProductDestinationSink {
+    #[cfg(test)]
     fn connect(
         target: &TargetRecord,
         bitrate_kbps: u32,
@@ -944,25 +1535,89 @@ impl ProductDestinationSink {
         timeout: Duration,
         audio_feed: Option<LiveStudioAudioFeed>,
     ) -> R<Self> {
+        let pool = SharedEncoderPool::new();
+        Self::connect_shared(
+            target,
+            bitrate_kbps,
+            fps,
+            parallel_targets,
+            timeout,
+            audio_feed,
+            None,
+            &pool,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_shared(
+        target: &TargetRecord,
+        bitrate_kbps: u32,
+        fps: u32,
+        parallel_targets: usize,
+        timeout: Duration,
+        audio_feed: Option<LiveStudioAudioFeed>,
+        media_source: Option<Arc<LoadedMediaSource>>,
+        encoder_pool: &SharedEncoderPool,
+    ) -> R<Self> {
+        let stream_cfg = StreamEncoderSettings::from_runtime_settings();
         let target_width = target.effective_width();
         let target_height = target.effective_height();
         let fps = fps.max(1);
-        let safe_bitrate = bitrate_kbps.max(1);
-        let gop = fps.saturating_mul(target.keyframe_interval_seconds.max(1));
+        // Apply independent `stream.*` encoder settings as the authoritative
+        // streaming defaults while preserving explicit per-target overrides.
+        let safe_bitrate = if target.bitrate_kbps > 0 {
+            target.bitrate_kbps
+        } else if stream_cfg.video_bitrate_explicit {
+            stream_cfg.video_bitrate_kbps.max(1)
+        } else {
+            bitrate_kbps.max(1)
+        };
+        let max_bitrate_kbps = stream_cfg.effective_max_bitrate_kbps(safe_bitrate);
+        let audio_bitrate_kbps = stream_cfg.audio_bitrate_kbps.clamp(32, 512);
+        let keyframe_interval_seconds = if stream_cfg.keyframe_interval_explicit
+            && stream_cfg.keyframe_interval_sec > 0
+            && target.keyframe_interval_seconds == 2
+        {
+            stream_cfg.keyframe_interval_sec
+        } else {
+            target.keyframe_interval_seconds.max(1)
+        };
+        let gop = fps.saturating_mul(keyframe_interval_seconds);
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let cpu_mv_threads = (cores / parallel_targets.max(1)).max(1);
-        let requested_codec = parse_target_codec(&target.codec)?;
+        let effective_codec_str = if target.codec.trim().is_empty()
+            || target.codec.eq_ignore_ascii_case("auto")
+            || (target.codec.eq_ignore_ascii_case("h264")
+                && stream_cfg.video_encoder_explicit
+                && !stream_cfg.video_encoder.eq_ignore_ascii_case("auto"))
+        {
+            if stream_cfg.video_encoder.eq_ignore_ascii_case("auto") {
+                "h264"
+            } else {
+                stream_cfg.video_encoder.as_str()
+            }
+        } else {
+            target.codec.as_str()
+        };
+        let requested_codec = parse_target_codec(effective_codec_str)?;
         let preference = encoder_preference_from_settings();
 
-        // Open the exact configured codec using R20 hardware encoders first
-        // (Media Foundation / NVENC / Vulkan Video / VA-API), with pure-Rust
-        // multicore CPU CABAC fallback ONLY for H.264 and truthful refusal for
-        // HEVC / AV1 when no compatible hardware encoder is available.
-        let encoder = SendLiveEncoder::open_strict_codec(
+        // Acquire a shared encoder for this resolved picture signature so
+        // destinations asking for the same picture share ONE real encoder
+        // instance rather than opening one per destination.
+        let share_key = format!(
+            "{target_width}x{target_height}@{fps} {} {safe_bitrate}k max{max_bitrate_kbps:?} rc:{} gop{gop}",
+            codec_id_str(requested_codec),
+            stream_cfg.rate_control
+        );
+        let encoder = encoder_pool.acquire(
+            &share_key,
             target_width as usize,
             target_height as usize,
             fps,
             safe_bitrate,
+            max_bitrate_kbps,
+            &stream_cfg.rate_control,
             gop,
             preference,
             requested_codec,
@@ -973,46 +1628,56 @@ impl ProductDestinationSink {
             video: true,
             audio: target.audio_tracks > 0,
         };
-        let endpoint = build_endpoint(target, safe_bitrate)?;
+        let endpoint = match build_endpoint(target, safe_bitrate) {
+            Ok(ep) => ep,
+            Err(err) => {
+                encoder_pool.release(&share_key, &encoder);
+                return Err(err);
+            }
+        };
 
-        let transport = match target.protocol {
+        let transport_res: R<ProductTransport> = match target.protocol {
             StreamProtocol::Rtmp | StreamProtocol::Rtmps => {
                 let meta = RtmpStreamMetadata {
                     width: target_width,
                     height: target_height,
                     fps,
                     video_bitrate_kbps: safe_bitrate,
-                    audio_bitrate_kbps: 128,
+                    audio_bitrate_kbps,
                     video_codec: RtmpVideoCodec::from_live_codec(active_codec),
                 };
-                let sink = RtmpStreamSink::connect_with_metadata_and_audio_tracks(
+                RtmpStreamSink::connect_with_metadata_and_audio_tracks(
                     &endpoint,
                     tracks,
                     meta,
                     RtmpAudioMode::AacLc,
                     target.audio_tracks,
                     timeout,
-                )?;
-                ProductTransport::Rtmp(sink)
+                )
+                .map(ProductTransport::Rtmp)
             }
-            StreamProtocol::Srt => {
-                let sink = SrtStreamSink::connect_with_passphrase(
-                    &endpoint,
-                    tracks,
-                    &target.stream_key,
-                    timeout,
-                )?;
+            StreamProtocol::Srt => SrtStreamSink::connect_with_passphrase(
+                &endpoint,
+                tracks,
+                &target.stream_key,
+                timeout,
+            )
+            .map(|sink| {
                 let mut aac_tracks = Vec::with_capacity(target.audio_tracks as usize);
                 for _ in 0..target.audio_tracks {
-                    aac_tracks.push(AacPcmStream::new(AacEncoder::new(48_000, 2, 128)));
+                    aac_tracks.push(AacPcmStream::new(AacEncoder::new(
+                        48_000,
+                        2,
+                        audio_bitrate_kbps,
+                    )));
                 }
                 ProductTransport::Srt { sink, aac_tracks }
-            }
+            }),
             StreamProtocol::Whip => {
                 let feedback = Arc::new(Mutex::new(WhipEncoderFeedback::default()));
                 let fallback_bearer =
                     (!target.stream_key.is_empty()).then_some(target.stream_key.as_str());
-                let mut sink = WhipStreamSink::connect_with_codec(
+                WhipStreamSink::connect_with_codec(
                     &endpoint,
                     tracks,
                     active_codec,
@@ -1020,42 +1685,59 @@ impl ProductDestinationSink {
                     fallback_bearer,
                     feedback,
                     timeout,
-                )?;
-                let negotiated = sink.negotiated_video_codec();
-                if negotiated != active_codec {
-                    let _ = sink.finish();
-                    return Err(format!(
-                        "WHIP server negotiated {} instead of configured codec {}",
-                        negotiated.label(),
-                        active_codec.label()
-                    ));
-                }
-                ProductTransport::Whip(sink)
+                )
+                .and_then(|mut sink| {
+                    let negotiated = sink.negotiated_video_codec();
+                    if negotiated != active_codec {
+                        let _ = sink.finish();
+                        return Err(format!(
+                            "WHIP server negotiated {} instead of configured codec {}",
+                            negotiated.label(),
+                            active_codec.label()
+                        ));
+                    }
+                    Ok(ProductTransport::Whip(sink))
+                })
+            }
+        };
+        let transport = match transport_res {
+            Ok(t) => t,
+            Err(err) => {
+                encoder_pool.release(&share_key, &encoder);
+                return Err(err);
             }
         };
 
         let initial_audio_source = if target.audio_tracks == 0 {
             "disabled".to_string()
         } else {
-            probe_audio_source_kind(audio_feed.as_ref()).to_string()
+            probe_audio_source_kind(audio_feed.as_ref(), media_source.as_deref()).to_string()
         };
 
         Ok(Self {
             transport,
             encoder,
+            total_encode_calls: Arc::clone(&encoder_pool.total_encode_calls),
             requested_codec,
+            rate_control: stream_cfg.rate_control,
             topo: active_compute_topology(),
             target_width,
             target_height,
             fps,
             bitrate_kbps: safe_bitrate,
+            max_bitrate_kbps,
+            audio_bitrate_kbps,
+            keyframe_interval_seconds,
             gop,
             cpu_mv_threads,
             audio_tracks: target.audio_tracks,
             audio_feed,
+            media_source,
             audio_source: initial_audio_source,
             cached_config_record: None,
             config_sent: false,
+            force_next_keyframe: false,
+            frames_submitted: 0,
             last_pts_ms: 0,
             last_wire_bytes: 0,
         })
@@ -1064,8 +1746,32 @@ impl ProductDestinationSink {
     fn emit_encoded_video_frames(
         &mut self,
         frames: Vec<EncodedVideoFrame>,
+        shared_config_record: Option<Vec<u8>>,
         pts_ms: u64,
     ) -> R<()> {
+        // When a destination shares an encoder or just failed over to a backup
+        // endpoint, ensure it emits the decoder configuration record first even
+        // if another consumer already received it on an earlier frame.
+        if !self.config_sent {
+            if let Some(cfg) = shared_config_record.clone().or_else(|| {
+                frames
+                    .iter()
+                    .find_map(|f| f.config_record.clone())
+            }) {
+                self.cached_config_record = Some(cfg.clone());
+                let cfg_pkt = Packet {
+                    kind: PacketKind::Config,
+                    pts_ms: 0,
+                    bytes: cfg,
+                };
+                match &mut self.transport {
+                    ProductTransport::Rtmp(rtmp) => rtmp.write_packet(&cfg_pkt)?,
+                    ProductTransport::Srt { sink, .. } => sink.write_packet(&cfg_pkt)?,
+                    ProductTransport::Whip(whip) => whip.write_packet(&cfg_pkt)?,
+                }
+                self.config_sent = true;
+            }
+        }
         for encoded in frames {
             if let Some(cfg) = encoded.config_record {
                 let changed = self.cached_config_record.as_deref() != Some(cfg.as_slice());
@@ -1110,7 +1816,7 @@ impl ProductDestinationSink {
                         LiveVideoCodec::H264 => {
                             let param_sets = if encoded.keyframe {
                                 if let Some((sps, pps)) = self.encoder.software_sps_pps() {
-                                    vec![sps.to_vec(), pps.to_vec()]
+                                    vec![sps, pps]
                                 } else {
                                     self.cached_config_record
                                         .as_deref()
@@ -1212,26 +1918,46 @@ impl ProductDestinationSink {
             }
         }
 
-        // 3. No live studio audio source active: emit truthful digital silence
-        //    (PCM zeros), never a fabricated 440 Hz tone.
+        // 3. Real audio tracks decoded from an explicit media file source.
+        if let Some(ref media) = self.media_source {
+            if !media.audio_tracks_48k_stereo.is_empty() {
+                self.audio_source = "media_file".to_string();
+                let mut out = Vec::with_capacity(track_count);
+                for track_idx in 0..track_count {
+                    let buf = media
+                        .audio_slice_le_bytes(track_idx, sequence, samples_per_frame)
+                        .unwrap_or_else(|| vec![0u8; pcm_byte_len]);
+                    out.push(buf);
+                }
+                return out;
+            }
+        }
+
+        // 4. No live studio or media-file audio track present: emit truthful
+        //    digital silence (PCM zeros), never a fabricated 440 Hz tone.
         self.audio_source = "digital_silence".to_string();
         (0..track_count).map(|_| vec![0u8; pcm_byte_len]).collect()
     }
 }
 
-fn probe_audio_source_kind(feed: Option<&LiveStudioAudioFeed>) -> &'static str {
-    let Some(feed) = feed else {
-        return "digital_silence";
-    };
-    if let Ok(ctrl) = feed.control.lock() {
-        if !ctrl.latest_program_audio.is_empty() {
-            return "live_studio_mixer";
+fn probe_audio_source_kind(
+    feed: Option<&LiveStudioAudioFeed>,
+    media: Option<&LoadedMediaSource>,
+) -> &'static str {
+    if let Some(feed) = feed {
+        if let Ok(ctrl) = feed.control.lock() {
+            if !ctrl.latest_program_audio.is_empty() {
+                return "live_studio_mixer";
+            }
+        }
+        if let Ok(replay) = feed.replay.lock() {
+            if !replay.retained_audio_packets(1).is_empty() {
+                return "studio_replay_buffer";
+            }
         }
     }
-    if let Ok(replay) = feed.replay.lock() {
-        if !replay.retained_audio_packets(1).is_empty() {
-            return "studio_replay_buffer";
-        }
+    if media.is_some_and(|m| !m.audio_tracks_48k_stereo.is_empty()) {
+        return "media_file";
     }
     "digital_silence"
 }
@@ -1263,98 +1989,19 @@ fn fit_pcm_le_bytes(raw: &[u8], target_bytes: usize) -> Vec<u8> {
 impl FrameSink for ProductDestinationSink {
     fn submit(&mut self, frame: &Frame) -> Result<(), String> {
         let before_wire = self.transport.wire_bytes_total();
-        let src_w = frame.width as usize;
-        let src_h = frame.height as usize;
-        let dst_w = self.target_width as usize;
-        let dst_h = self.target_height as usize;
-
-        // Convert incoming picture to I420 and rescale to THIS destination's
-        // independent geometry when dimensions differ from the master frame.
-        let i420_owned: Vec<u8>;
-        let i420_slice: &[u8] = match frame.format {
-            PixelFormat::I420 if src_w == dst_w && src_h == dst_h => frame.as_slice(),
-            PixelFormat::I420 => {
-                i420_owned = rescale_i420_bytes(frame.as_slice(), src_w, src_h, dst_w, dst_h);
-                &i420_owned
-            }
-            PixelFormat::Nv12 => {
-                let raw_i420 = nv12_to_i420(frame.as_slice(), frame.width, frame.height);
-                i420_owned = if src_w == dst_w && src_h == dst_h {
-                    raw_i420
-                } else {
-                    rescale_i420_bytes(&raw_i420, src_w, src_h, dst_w, dst_h)
-                };
-                &i420_owned
-            }
-            PixelFormat::Rgba => {
-                let mut bgra = Vec::with_capacity(frame.as_slice().len());
-                for px in frame.as_slice().chunks_exact(4) {
-                    bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-                }
-                let raw_i420 = bgra_to_i420(&bgra, frame.width, frame.height);
-                i420_owned = if src_w == dst_w && src_h == dst_h {
-                    raw_i420
-                } else {
-                    rescale_i420_bytes(&raw_i420, src_w, src_h, dst_w, dst_h)
-                };
-                &i420_owned
-            }
-        };
-
-        let y_len = dst_w * dst_h;
-        let uv_len = (dst_w / 2) * (dst_h / 2);
-        if i420_slice.len() < y_len + 2 * uv_len {
-            return Err("destination I420 frame buffer truncated".into());
-        }
-        let y = &i420_slice[..y_len];
-        let u = &i420_slice[y_len..y_len + uv_len];
-        let v = &i420_slice[y_len + uv_len..y_len + 2 * uv_len];
-
         let pts_ms = frame.sequence.saturating_mul(1_000) / u64::from(self.fps.max(1));
         self.last_pts_ms = pts_ms;
-        let force_key = frame.sequence == 0;
-        let active_codec = self.encoder.codec();
-        let encoded_frames = match self.encoder.encode_i420(
+        let need_key = frame.sequence == 0 || self.frames_submitted == 0 || self.force_next_keyframe;
+        self.force_next_keyframe = false;
+
+        let (encoded_frames, shared_cfg) = self.encoder.encode_or_reuse(
+            frame,
             &self.topo,
-            y,
-            u,
-            v,
-            self.fps,
             pts_ms,
-            force_key,
-        ) {
-            Ok(frames) => frames,
-            Err(hw_err) => {
-                if !self.encoder.is_hardware() || active_codec != LiveVideoCodec::H264 {
-                    // Never silently inject H.264 bytes into an HEVC/AV1 stream.
-                    return Err(format!(
-                        "{} live encoder failed: {hw_err}",
-                        active_codec.label()
-                    ));
-                }
-                // Deterministic multicore CPU fallback for H.264 (R4 / R20).
-                self.encoder.fallback_to_software_h264(
-                    dst_w,
-                    dst_h,
-                    self.fps,
-                    self.bitrate_kbps,
-                    self.gop,
-                    self.cpu_mv_threads,
-                );
-                self.config_sent = false;
-                self.cached_config_record = None;
-                self.encoder.encode_i420(
-                    &self.topo,
-                    y,
-                    u,
-                    v,
-                    self.fps,
-                    pts_ms,
-                    true,
-                )?
-            }
-        };
-        self.emit_encoded_video_frames(encoded_frames, pts_ms)?;
+            need_key,
+            &self.total_encode_calls,
+        )?;
+        self.emit_encoded_video_frames(encoded_frames, shared_cfg, pts_ms)?;
 
         // Encode and send audio tracks from the real studio audio mixer /
         // replay buffer (or digital silence when idle), honoring `audio_tracks`.
@@ -1413,8 +2060,12 @@ impl FrameSink for ProductDestinationSink {
             }
         }
 
+        if let ProductTransport::Whip(whip) = &mut self.transport {
+            whip.poll_rtcp_feedback();
+        }
         let after_wire = self.transport.wire_bytes_total();
         self.last_wire_bytes = after_wire.saturating_sub(before_wire) as usize;
+        self.frames_submitted = self.frames_submitted.saturating_add(1);
         Ok(())
     }
 
@@ -1437,19 +2088,103 @@ impl FrameSink for ProductDestinationSink {
             requested_codec: codec_id_str(self.requested_codec).to_string(),
             codec: codec_id_str(self.encoder.codec()).to_string(),
             encoder: self.encoder.label(),
+            rate_control: self.rate_control.clone(),
+            video_bitrate_kbps: self.bitrate_kbps,
+            video_max_bitrate_kbps: self.max_bitrate_kbps,
+            audio_bitrate_kbps: self.audio_bitrate_kbps,
+            keyframe_interval_seconds: self.keyframe_interval_seconds,
             hardware_accelerated: self.encoder.is_hardware(),
             audio_source: self.audio_source.clone(),
             audio_tracks_configured: self.audio_tracks,
             audio_tracks_transmitted: self.transport.audio_tracks_transmitted(self.audio_tracks),
+            encoder_instance_id: self.encoder.encoder_id(),
+            shared_encoder: self.encoder.is_shared(),
         })
+    }
+
+    fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
+        let fps = f64::from(self.fps.max(1));
+        let total_wire = self.transport.wire_bytes_total();
+        // Local wire transmit-rate estimate from locally written wire bytes
+        // over submitted-frame media duration (not confirmed receiver
+        // throughput; tagged `LocalEstimate` inside `ProtocolCounters`).
+        let local_tx_kbps = if self.frames_submitted > 0 && total_wire > 0 {
+            let media_secs = self.frames_submitted as f64 / fps;
+            let rate = (total_wire as f64 * 8.0) / (media_secs * 1_000.0);
+            (rate.is_finite() && rate >= 0.0).then_some(rate)
+        } else {
+            None
+        };
+        Some(self.transport.telemetry_counters(local_tx_kbps))
+    }
+
+    fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<(), String> {
+        let safe_bitrate = bitrate_kbps.max(1);
+        if safe_bitrate == self.bitrate_kbps {
+            return Ok(());
+        }
+        if self.encoder.is_shared() {
+            // Detach this diverging destination into its own encoder at the
+            // adapted bitrate so sibling destinations sharing the previous
+            // encoder keep their configured bitrate untouched.
+            let preference = encoder_preference_from_settings();
+            let fresh = SendLiveEncoder::open_strict_codec(
+                self.target_width as usize,
+                self.target_height as usize,
+                self.fps,
+                safe_bitrate,
+                self.max_bitrate_kbps,
+                &self.rate_control,
+                self.gop,
+                preference,
+                self.requested_codec,
+                self.cpu_mv_threads,
+            )?;
+            let next_id = self.encoder.encoder_id().saturating_add(1_000);
+            self.encoder = Arc::new(SharedVideoEncoder::new(
+                next_id,
+                fresh,
+                self.requested_codec,
+                self.rate_control.clone(),
+                self.target_width,
+                self.target_height,
+                self.fps,
+                safe_bitrate,
+                self.max_bitrate_kbps,
+                self.gop,
+                self.cpu_mv_threads,
+            ));
+        } else {
+            self.encoder.set_bitrate_in_place(safe_bitrate)?;
+        }
+        self.bitrate_kbps = safe_bitrate;
+        self.force_next_keyframe = true;
+        if !self.encoder.is_hardware() {
+            self.config_sent = false;
+            self.cached_config_record = None;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) {
+        let (trailing, shared_cfg) = self.encoder.flush_once();
+        if !trailing.is_empty() {
+            let _ = self.emit_encoded_video_frames(trailing, shared_cfg, self.last_pts_ms);
+        }
+        self.transport.finish();
     }
 }
 
 impl Drop for ProductDestinationSink {
     fn drop(&mut self) {
-        let trailing = self.encoder.flush_frames();
-        if !trailing.is_empty() {
-            let _ = self.emit_encoded_video_frames(trailing, self.last_pts_ms);
+        // Close transport on drop without flushing a shared encoder that may
+        // still be in use by sibling destinations or a failover backup sink;
+        // normal end-of-stream flushing runs in `FrameSink::finish()`.
+        if !self.encoder.is_shared() {
+            let (trailing, shared_cfg) = self.encoder.flush_once();
+            if !trailing.is_empty() {
+                let _ = self.emit_encoded_video_frames(trailing, shared_cfg, self.last_pts_ms);
+            }
         }
         self.transport.finish();
     }
@@ -1667,12 +2402,7 @@ fn generate_structured_i420_frame(sequence: u64, width: u32, height: u32) -> Fra
 }
 
 fn active_compute_topology() -> ComputeTopology {
-    let policy = match crate::memory_budget::shared_config().mode {
-        disc_library::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
-        disc_library::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
-        disc_library::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
-    };
-    ComputeTopology::discover(policy, accelerators_enabled_by_policy())
+    crate::media_pipeline::active_topology(accelerators_enabled_by_policy())
 }
 
 fn rescale_i420_bytes(
@@ -1948,7 +2678,7 @@ mod tests {
             control: control.clone(),
             replay: replay.clone(),
         };
-        assert_eq!(probe_audio_source_kind(Some(&feed)), "digital_silence");
+        assert_eq!(probe_audio_source_kind(Some(&feed), None), "digital_silence");
 
         // Populate replay buffer with real multi-track PCM (Track 0 & Track 1).
         let mut t0_bytes = Vec::new();
@@ -1976,7 +2706,7 @@ mod tests {
             })
             .unwrap();
         }
-        assert_eq!(probe_audio_source_kind(Some(&feed)), "studio_replay_buffer");
+        assert_eq!(probe_audio_source_kind(Some(&feed), None), "studio_replay_buffer");
 
         // Populate live studio mixer control: takes priority over replay buffer.
         {
@@ -1988,7 +2718,7 @@ mod tests {
                 tracks: vec![vec![1234i16; 3200], vec![-5678i16; 3200]],
             });
         }
-        assert_eq!(probe_audio_source_kind(Some(&feed)), "live_studio_mixer");
+        assert_eq!(probe_audio_source_kind(Some(&feed), None), "live_studio_mixer");
     }
 
     #[test]

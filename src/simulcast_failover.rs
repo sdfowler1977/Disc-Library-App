@@ -42,12 +42,6 @@ pub const DEFAULT_PROMOTE_AFTER_FAILURES: u32 = 1;
 /// is allowed, in milliseconds.
 pub const DEFAULT_FAILOVER_HOLD_MS: u64 = 5_000;
 
-/// The largest consecutive-failure count a policy may ask for.
-pub const MAX_PROMOTE_AFTER_FAILURES: u32 = 64;
-
-/// The largest hold an automatic failback may wait out, in milliseconds.
-pub const MAX_FAILOVER_HOLD_MS: u64 = 3_600_000;
-
 /// The endpoint a destination publishes through right now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailoverEndpoint {
@@ -139,16 +133,8 @@ impl Default for FailoverPolicy {
 impl FailoverPolicy {
     /// Refuse a policy the engine cannot hold.
     pub fn validate(&self) -> R<()> {
-        if self.promote_after_failures == 0 || self.promote_after_failures > MAX_PROMOTE_AFTER_FAILURES
-        {
-            return Err(format!(
-                "the failover policy needs promote_after_failures between 1 and {MAX_PROMOTE_AFTER_FAILURES}"
-            ));
-        }
-        if self.hold_ms > MAX_FAILOVER_HOLD_MS {
-            return Err(format!(
-                "the failover policy hold_ms must not exceed {MAX_FAILOVER_HOLD_MS}"
-            ));
+        if self.promote_after_failures == 0 {
+            return Err("the failover policy needs promote_after_failures of at least 1".into());
         }
         Ok(())
     }
@@ -183,10 +169,8 @@ impl FailoverPolicy {
                 .as_u64()
                 .and_then(|value| u32::try_from(value).ok())
                 .ok_or("promote_after_failures must be a non-negative 32-bit whole number")?;
-            if number == 0 || number > MAX_PROMOTE_AFTER_FAILURES {
-                return Err(format!(
-                    "promote_after_failures must be between 1 and {MAX_PROMOTE_AFTER_FAILURES}"
-                ));
+            if number == 0 {
+                return Err("promote_after_failures must be at least 1".into());
             }
             policy.promote_after_failures = number;
         }
@@ -201,9 +185,6 @@ impl FailoverPolicy {
             let number = hold
                 .as_u64()
                 .ok_or("hold_ms must be a non-negative whole number")?;
-            if number > MAX_FAILOVER_HOLD_MS {
-                return Err(format!("hold_ms must not exceed {MAX_FAILOVER_HOLD_MS}"));
-            }
             policy.hold_ms = number;
         }
         policy.validate()?;
@@ -1044,14 +1025,25 @@ mod tests {
             ..FailoverPolicy::default()
         };
         assert!(zero.validate().is_err());
-        let huge = FailoverPolicy {
-            hold_ms: MAX_FAILOVER_HOLD_MS + 1,
-            ..FailoverPolicy::default()
-        };
-        assert!(huge.validate().is_err());
         assert!(
             FailoverPolicy::from_value(&serde_json::json!({"promote_after_failures": 0}))
                 .is_err()
+        );
+        // Large runtime-configured values above old caps (64 refusals / 1 hour)
+        // must be accepted without artificial ceilings.
+        let large = FailoverPolicy {
+            promote_after_failures: 1_000,
+            failback: FailbackPolicy::Auto,
+            hold_ms: 86_400_000,
+        };
+        assert!(large.validate().is_ok());
+        assert_eq!(
+            FailoverPolicy::from_value(&serde_json::json!({
+                "promote_after_failures": 1_000,
+                "hold_ms": 86_400_000,
+            }))
+            .unwrap(),
+            large
         );
         let mut object = Map::new();
         object.insert("promote_after_failures".into(), serde_json::json!("many"));

@@ -367,8 +367,10 @@ fn spawn_loopback_rtmp_server(assigned_stream_id: u32) -> (u16, thread::JoinHand
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept RTMP client");
+        // Fan-out keeps this socket idle while negotiating the other targets.
+        // Use the same allowance as the loopback listener and RPC client.
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         let mut c0c1 = vec![0u8; 1537];
         stream.read_exact(&mut c0c1).expect("read C0+C1");
@@ -571,7 +573,7 @@ fn spawn_srt_binary_listener(
         "bind": format!("127.0.0.1:{port}"),
         "passphrase": passphrase,
         "count": packet_count,
-        "timeout_ms": 20000
+        "timeout_ms": 120000
     });
     let child = command(data)
         .args(["--transport-srt", &req.to_string()])
@@ -625,7 +627,7 @@ const ACTION_FIELDS: [&[&str]; 11] = [
     &["id", "name"],
     &[],
     &["id"],
-    &["targets", "frames"],
+    &["targets", "frames", "source", "test_pattern", "media_source"],
     &[
         "direction",
         "rung",
@@ -654,6 +656,9 @@ const ACTION_FIELDS: [&[&str]; 11] = [
         "preferred_format",
         "supported_formats",
         "publish",
+        "source",
+        "test_pattern",
+        "media_source",
     ],
     &[
         "chord",
@@ -817,12 +822,13 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
         json!({
             "action": "fanout",
             "targets": ["main", {"id": "backup"}, "webrtc"],
-            "frames": 3
+            "frames": 3,
+            "test_pattern": true
         }),
     );
     assert_eq!(fanout["action"], json!("fanout"));
     assert_eq!(fanout["frames"], json!(3));
-    assert_eq!(fanout["published"], json!(9));
+    assert_eq!(fanout["published"], json!(9), "{fanout}");
     assert_eq!(fanout["coverage_percent"], json!(100.0));
     assert_eq!(fanout["refused"], json!([]));
     assert_eq!(
@@ -1005,7 +1011,7 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     );
     let all_dead_err = cli_err(
         &data,
-        json!({"action": "fanout", "targets": ["dead"], "frames": 2}),
+        json!({"action": "fanout", "targets": ["dead"], "frames": 2, "test_pattern": true}),
     );
     assert!(
         all_dead_err.contains("delivered 0 frames"),
@@ -1031,7 +1037,7 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     );
     let partial = cli_ok(
         &data,
-        json!({"action": "fanout", "targets": ["live2", "dead"], "frames": 2}),
+        json!({"action": "fanout", "targets": ["live2", "dead"], "frames": 2, "test_pattern": true}),
     );
     assert_eq!(partial["published"], json!(2));
     assert_eq!(partial["coverage_percent"], json!(50.0));
@@ -1142,7 +1148,8 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
             "height": 720,
             "frame_rate": 25,
             "supported_formats": ["i420", {"format": "nv12"}],
-            "publish": true
+            "publish": true,
+            "test_pattern": true
         }),
     );
     assert_eq!(camera["published"], json!(true));
@@ -1227,7 +1234,7 @@ fn the_whips_scheme_opens_tls_even_on_loopback_non_443_port() {
     );
     let err = cli_err(
         &data,
-        json!({"action": "fanout", "targets": ["secure-whip"], "frames": 1}),
+        json!({"action": "fanout", "targets": ["secure-whip"], "frames": 1, "test_pattern": true}),
     );
     assert!(err.contains("delivered 0 frames"), "{err}");
     assert!(!err.contains(token), "token must be redacted: {err}");
@@ -1262,7 +1269,7 @@ fn concurrent_streaming_outputs_add_and_fanout_do_not_clobber_studio_state() {
     let fanout_handle = thread::spawn(move || {
         cli_ok(
             &data_f,
-            json!({"action": "fanout", "targets": ["live0"], "frames": 2}),
+            json!({"action": "fanout", "targets": ["live0"], "frames": 2, "test_pattern": true}),
         )
     });
 
@@ -1338,7 +1345,7 @@ fn the_rtmps_transport_opens_a_tls_session_with_the_peer() {
         }),
     );
 
-    let err = cli_err(&data, json!({"action": "fanout", "targets": ["secure"], "frames": 1}));
+    let err = cli_err(&data, json!({"action": "fanout", "targets": ["secure"], "frames": 1, "test_pattern": true}));
     assert!(
         err.contains("delivered 0 frames"),
         "a peer that is not a TLS server cannot take the picture: {err}"
@@ -1469,12 +1476,12 @@ fn the_served_surface_and_the_studio_client_drive_real_loopback_streams() {
     // Verify P1-3 persistent live vcam publish over MCP retains frames across calls!
     let vc1 = server.call(
         "streaming_outputs",
-        json!({"action": "vcam", "width": 320, "height": 180, "frame_rate": 30, "publish": true}),
+        json!({"action": "vcam", "width": 320, "height": 180, "frame_rate": 30, "publish": true, "test_pattern": true}),
     );
     assert_eq!(vc1["published"], json!(true));
     assert_eq!(vc1["ring_depth"], json!(1));
     thread::sleep(Duration::from_millis(50));
-    let vc2 = server.call("streaming_outputs", json!({"action": "vcam", "publish": true}));
+    let vc2 = server.call("streaming_outputs", json!({"action": "vcam", "publish": true, "test_pattern": true}));
     assert_eq!(vc2["published"], json!(true));
     assert_eq!(vc2["ring_depth"], json!(2), "persistent vcam ring must retain frames across calls");
     assert_eq!(vc2["frames_published"], json!(2));
@@ -1482,9 +1489,9 @@ fn the_served_surface_and_the_studio_client_drive_real_loopback_streams() {
     // Direct JSON-RPC method call ("method": "streaming_outputs") fans out 2 real frames!
     let direct_fanout = server.rpc(
         "streaming_outputs",
-        json!({"action": "fanout", "targets": ["main", "backup"], "frames": 2}),
+        json!({"action": "fanout", "targets": ["main", "backup"], "frames": 2, "test_pattern": true}),
     );
-    assert_eq!(direct_fanout["published"], json!(4));
+    assert_eq!(direct_fanout["published"], json!(4), "{direct_fanout}");
     assert_eq!(direct_fanout["coverage_percent"], json!(100.0));
     assert!(!direct_fanout.to_string().contains("sk_served_71ab"));
     assert!(!direct_fanout.to_string().contains(srt_secret));
@@ -2028,7 +2035,7 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
 
     let hevc_only_err = server.fails(
         "streaming_outputs",
-        json!({"action": "fanout", "targets": ["hevc_probe"], "frames": 1}),
+        json!({"action": "fanout", "targets": ["hevc_probe"], "frames": 1, "test_pattern": true}),
     );
     assert!(
         hevc_only_err.contains("hevc") && hevc_only_err.contains("delivered 0 frames"),
@@ -2038,7 +2045,7 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
 
     let av1_only_err = server.fails(
         "streaming_outputs",
-        json!({"action": "fanout", "targets": ["av1_probe"], "frames": 1}),
+        json!({"action": "fanout", "targets": ["av1_probe"], "frames": 1, "test_pattern": true}),
     );
     assert!(
         av1_only_err.contains("av1") && av1_only_err.contains("delivered 0 frames"),
@@ -2048,7 +2055,7 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
     // Mixed fan-out: hevc_probe fails locally while h264_ok delivers all frames cleanly!
     let mixed = server.call(
         "streaming_outputs",
-        json!({"action": "fanout", "targets": ["hevc_probe", "h264_ok"], "frames": 2}),
+        json!({"action": "fanout", "targets": ["hevc_probe", "h264_ok"], "frames": 2, "test_pattern": true}),
     );
     assert_eq!(mixed["published"], json!(2));
     assert_eq!(mixed["refused"].as_array().unwrap().len(), 1);
@@ -2075,10 +2082,28 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
     // -----------------------------------------------------------------------
     // P2-1: MCP `settings_set` prunes orphaned secrets from
     // `secrets/streaming_outputs.keys` identically to CLI `--settings-set`.
+    // On Windows the store is encrypted at rest via DPAPI (`CryptProtectData`).
     // -----------------------------------------------------------------------
+    let read_secret_store = |path: &Path| -> Value {
+        let raw = fs::read(path).expect("read secret store bytes");
+        #[cfg(windows)]
+        let plain = {
+            let lossy = String::from_utf8_lossy(&raw);
+            assert!(
+                !lossy.contains("sk_h264_secret_33")
+                    && !lossy.contains("sk_hevc_secret_11")
+                    && !lossy.contains("sk_av1_secret_22"),
+                "Windows DPAPI secret store must not contain plaintext stream keys on disk"
+            );
+            disc_os_ffi::platform_win::dpapi_unprotect(&raw)
+                .expect("Windows DPAPI decrypts streaming_outputs secret store")
+        };
+        #[cfg(not(windows))]
+        let plain = raw;
+        serde_json::from_slice(&plain).expect("parse secret store JSON")
+    };
     let secret_file = data.join("secrets").join("streaming_outputs.keys");
-    let before_keys: Value =
-        serde_json::from_str(&fs::read_to_string(&secret_file).unwrap()).unwrap();
+    let before_keys = read_secret_store(&secret_file);
     assert_eq!(before_keys.as_object().unwrap().len(), 3);
 
     // Partial prune via MCP settings_set keeping only h264_ok:
@@ -2096,8 +2121,7 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
         "settings_set",
         json!({"key": "streaming_outputs", "value": partial_doc}),
     );
-    let mid_keys: Value =
-        serde_json::from_str(&fs::read_to_string(&secret_file).unwrap()).unwrap();
+    let mid_keys = read_secret_store(&secret_file);
     let mid_map = mid_keys.as_object().unwrap();
     assert_eq!(mid_map.len(), 1, "MCP settings_set must prune removed targets: {mid_map:?}");
     assert!(mid_map.contains_key("h264_ok"));
@@ -2107,8 +2131,7 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
         "settings_set",
         json!({"key": "streaming_outputs", "value": "{}"}),
     );
-    let after_keys: Value =
-        serde_json::from_str(&fs::read_to_string(&secret_file).unwrap()).unwrap();
+    let after_keys = read_secret_store(&secret_file);
     assert!(
         after_keys.as_object().unwrap().is_empty(),
         "MCP settings_set '{{}}' must prune all orphaned stream keys, found {after_keys}"

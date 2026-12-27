@@ -1901,6 +1901,13 @@ fn verified_owned_read_rejects_skipped_or_scrambled_sectors() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+pub(crate) const MEDIA_OPERATIONS: &[&str] = &[
+    "timeline_edl", "capture_playbooks", "hotkey_macros", "proxy_smartrender",
+    "studio_audio_mixer", "scene_transitions", "time_remap", "multicam_sync",
+    "video_filters", "keyframe_motion", "motion_graphics", "interchange_atoms",
+    "audio_restoration", "mixer_widgets", "media_organizer",
+];
+
 /// A media chain owns its input and output paths. Validate the entire list
 /// before starting work so later stages cannot redirect files or recurse into
 /// the queue, start a capture, or open a transport.
@@ -1909,20 +1916,22 @@ pub(crate) fn media_steps(value: &V) -> R<Vec<(&str, serde_json::Map<String, V>)
     let mut plan = Vec::with_capacity(steps.len());
     for (i, step) in steps.iter().enumerate() {
         let name = step["operation"].as_str().ok_or_else(|| format!("Missing operation in step {}", i+1))?;
-        match name {
-            "timeline_edl" | "capture_playbooks" | "hotkey_macros" | "proxy_smartrender"
-            | "studio_audio_mixer" | "scene_transitions" | "time_remap"
-            | "multicam_sync" | "video_filters" | "keyframe_motion"
-            | "motion_graphics" | "interchange_atoms" | "audio_restoration"
-            | "mixer_widgets" => {}
-            "media_organizer" if i+1 == steps.len() => {}
-            "media_organizer" => return Err("Organize the final output after all edits".into()),
-            _ => return Err(format!("{name} is not a file processing operation")),
+        if !MEDIA_OPERATIONS.contains(&name) {
+            return Err(format!("{name} is not a file processing operation"));
+        }
+        if name == "media_organizer" && i+1 != steps.len() {
+            return Err("Organize the final output after all edits".into());
         }
         let mut options = step.as_object().ok_or("Expected a media step")?.clone();
         options.remove("operation");
         if ["source", "source_path", "output"].iter().any(|k| options.contains_key(*k)) {
             return Err(format!("The pipeline supplies the paths for {name}"));
+        }
+        crate::operation_contract::check(name, &V::Object(options.clone()), false)
+            .map_err(|e| format!("steps[{i}]: {e}"))?;
+        if name == "time_remap" {
+            crate::sound::validate_remap_options(&options)
+                .map_err(|e| format!("Time remap in step {}: {e}", i + 1))?;
         }
         plan.push((name, options));
     }

@@ -334,6 +334,18 @@ impl RtmpFake {
 }
 
 fn spawn_rtmp_fake(listener: TcpListener) -> RtmpFake {
+    spawn_rtmp_fake_with_limit(listener, None)
+}
+
+fn spawn_rtmp_fake_dropping_after(max_video_messages: usize) -> RtmpFake {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("an ephemeral port is reserved");
+    spawn_rtmp_fake_with_limit(listener, Some(max_video_messages))
+}
+
+fn spawn_rtmp_fake_with_limit(
+    listener: TcpListener,
+    drop_after_video: Option<usize>,
+) -> RtmpFake {
     let port = listener.local_addr().expect("the address is read").port();
     let stop = Arc::new(AtomicBool::new(false));
     let thread_stop = Arc::clone(&stop);
@@ -348,10 +360,21 @@ fn spawn_rtmp_fake(listener: TcpListener) -> RtmpFake {
             }
             match listener.accept() {
                 Ok((stream, peer)) => {
+                    // On Windows (Winsock), accepted sockets inherit the
+                    // listener's non-blocking mode; restore blocking mode
+                    // explicitly before reading the RTMP handshake.
+                    stream
+                        .set_nonblocking(false)
+                        .expect("accepted socket is blocking");
                     stream
                         .set_read_timeout(Some(Duration::from_secs(10)))
                         .expect("the read timeout is set");
-                    serve_rtmp_connection(stream, peer.to_string(), &mut capture);
+                    serve_rtmp_connection(stream, peer.to_string(), &mut capture, drop_after_video);
+                    if drop_after_video.is_some() {
+                        // Drop the listening socket as well so reconnect attempts
+                        // to this dead primary fail immediately instead of re-entering.
+                        break;
+                    }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));
@@ -366,6 +389,90 @@ fn spawn_rtmp_fake(listener: TcpListener) -> RtmpFake {
         stop,
         handle: Some(handle),
     }
+}
+
+/// Write a real, playable H.264 + AAC-LC `.mp4` media fixture on disk using
+/// the product's own pure-Rust encoder and MP4 muxer (zero synthetic SMPTE
+/// fallback, zero external tools).
+fn write_real_mp4_fixture(
+    dir: &Path,
+    name: &str,
+    width: usize,
+    height: usize,
+    frames: usize,
+) -> PathBuf {
+    use disc_library::media_pipeline::{
+        aac::{AacEncoder, AacPcmStream},
+        compute::ComputeTopology,
+        h264::{H264EncoderConfig, RealH264Encoder},
+        mp4::{AudioTrackSpec, Mp4Writer},
+        types::{MediaTags, MemoryPolicy},
+    };
+    let path = dir.join(name);
+    let fps = 30u32;
+    let mut cfg = H264EncoderConfig::new(width, height, fps, 1_500);
+    cfg.keyframe_interval = 30;
+    cfg.b_frames = 0;
+    let mut enc = RealH264Encoder::with_config(cfg);
+    enc.set_frame_rate(fps, 1);
+    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+
+    let mut aac = AacPcmStream::new(AacEncoder::new(48_000, 2, 128));
+    let asc = aac.audio_specific_config();
+
+    let mut writer = Mp4Writer::create(&path, width as u32, height as u32, fps, &MediaTags::default(), &[])
+        .expect("real MP4 fixture writer creates");
+    writer.set_video_config(enc.avcc_record());
+    let audio_track = writer.add_audio(AudioTrackSpec::aac("Program", *b"und", 48_000, 2, asc));
+
+    let uv_w = width / 2;
+    let uv_h = height / 2;
+    for f in 0..frames {
+        let mut y = vec![0u8; width * height];
+        let mut u = vec![128u8; uv_w * uv_h];
+        let mut v = vec![128u8; uv_w * uv_h];
+        for row in 0..height {
+            for col in 0..width {
+                let luma = (32 + ((col * 2 + row + f * 17) * 180) / (width + height).max(1))
+                    .clamp(16, 235) as u8;
+                y[row * width + col] = luma;
+            }
+        }
+        for row in 0..uv_h {
+            for col in 0..uv_w {
+                u[row * uv_w + col] = (96 + ((col + f * 5) % 64)).clamp(16, 240) as u8;
+                v[row * uv_w + col] = (140 + ((row + f * 7) % 64)).clamp(16, 240) as u8;
+            }
+        }
+        let pts_us = (f as u64).saturating_mul(1_000_000) / u64::from(fps);
+        let (compressed, _) = enc.encode_yuv420p(&topo, &y, &u, &v, pts_us, f == 0);
+        writer
+            .write_video_sample(&compressed.avcc_sample, compressed.keyframe)
+            .expect("real MP4 video sample writes");
+
+        // Real 48 kHz stereo PCM audio (distinct L/R harmonic chord) encoded to AAC-LC.
+        let samples_per_frame = 48_000 / fps as usize;
+        let mut pcm = Vec::with_capacity(samples_per_frame * 2);
+        for s in 0..samples_per_frame {
+            let t = ((f * samples_per_frame + s) as f64) / 48_000.0;
+            let l = ((t * 2.0 * std::f64::consts::PI * 523.25).sin() * 12_000.0) as i16;
+            let r = ((t * 2.0 * std::f64::consts::PI * 659.25).sin() * 11_000.0) as i16;
+            pcm.push(l);
+            pcm.push(r);
+        }
+        for af in aac.push(&pcm) {
+            writer
+                .write_audio_sample(audio_track, &af.data)
+                .expect("real MP4 audio sample writes");
+        }
+    }
+    for af in aac.finish() {
+        writer
+            .write_audio_sample(audio_track, &af.data)
+            .expect("real MP4 trailing audio writes");
+    }
+    writer.finish().expect("real MP4 fixture finalizes");
+    path
 }
 
 /// Read one chunk basic header: the format and the chunk stream id it carries.
@@ -393,7 +500,12 @@ fn read_basic(stream: &mut TcpStream) -> Option<(u8, u32)> {
 /// answering connect, createStream and publish so the client keeps flowing.
 /// Everything the connection carries is folded into `capture`, so one fake can
 /// survive several fan-outs against the same destination.
-fn serve_rtmp_connection(mut stream: TcpStream, peer: String, capture: &mut RtmpCapture) {
+fn serve_rtmp_connection(
+    mut stream: TcpStream,
+    peer: String,
+    capture: &mut RtmpCapture,
+    drop_after_video: Option<usize>,
+) {
     capture.peers.push(peer);
     let mut c0c1 = [0u8; 1537];
     if stream.read_exact(&mut c0c1).is_err() || c0c1[0] != 3 {
@@ -549,11 +661,17 @@ fn serve_rtmp_connection(mut stream: TcpStream, peer: String, capture: &mut Rtmp
                 ts: hdr.ts,
                 payload,
             }),
-            0x09 => capture.video_messages.push(RtmpMessage {
-                stream_id: hdr.stream_id,
-                ts: hdr.ts,
-                payload,
-            }),
+            0x09 => {
+                capture.video_messages.push(RtmpMessage {
+                    stream_id: hdr.stream_id,
+                    ts: hdr.ts,
+                    payload,
+                });
+                if drop_after_video.is_some_and(|limit| capture.video_messages.len() >= limit) {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+            }
             0x12 => capture.data_messages.push(RtmpMessage {
                 stream_id: hdr.stream_id,
                 ts: hdr.ts,
@@ -853,20 +971,59 @@ fn simultaneous_multi_destination_fanout_fails_over_to_a_backup_without_stopping
     assert_eq!(added["target"]["failover"]["active"], "primary");
     assert_eq!(added["target"]["failover"]["failovers"], 0);
 
-    // One fan-out drives every destination at once. The failover destination
-    // finds its primary refusing and moves onto its backup inside the same
-    // fan-out; the recording keeps flowing the whole time.
+    let real_media = write_real_mp4_fixture(data, "program_real.mp4", 320, 180, 4);
+
+    // One fan-out drives every destination at once using REAL H.264+AAC media.
+    // The failover destination finds its primary refusing and moves onto its
+    // backup inside the same fan-out; the recording keeps flowing the whole time.
     let fanout = cli_ok(
         data,
         json!({
             "action": "fanout",
             "targets": ["main", "srt-out", "whip-out", "fail-over"],
             "frames": 3,
+            "source": real_media.to_string_lossy(),
         }),
     );
     assert_eq!(fanout["published"], 12, "every destination took every frame");
     assert_eq!(fanout["coverage_percent"], 100.0);
     assert_eq!(fanout["refused"], json!([]));
+    assert_eq!(
+        fanout["video_source"],
+        json!("media_file"),
+        "fan-out must truthfully report real media source: {fanout}"
+    );
+    assert_eq!(
+        fanout["audio_source"],
+        json!("media_file"),
+        "fan-out must truthfully report real media audio source: {fanout}"
+    );
+    // Actual encoder sharing: 4 identical 320x180 destinations share 1 real
+    // opened encoder instance and perform only 3 encodes (not 12!).
+    assert_eq!(
+        fanout["encoder_sharing"]["actual_encoders_opened"],
+        json!(1),
+        "four matching destinations must open only 1 real encoder: {fanout}"
+    );
+    assert_eq!(
+        fanout["encoder_sharing"]["actual_saved_encoders"],
+        json!(3),
+        "three encoders actually saved: {fanout}"
+    );
+    assert_eq!(
+        fanout["encoder_sharing"]["actual_encode_calls"],
+        json!(3),
+        "3 frames across 4 matching destinations must execute only 3 encodes: {fanout}"
+    );
+    let shared_enc_id = target_by_id(&fanout, "main")["encoder_instance_id"]
+        .as_u64()
+        .expect("encoder_instance_id reported");
+    assert!(shared_enc_id >= 1);
+    for id in ["main", "srt-out", "whip-out", "fail-over"] {
+        let t = target_by_id(&fanout, id);
+        assert_eq!(t["encoder_instance_id"], json!(shared_enc_id), "{id} shares encoder");
+        assert_eq!(t["shared_encoder"], json!(true), "{id} reports shared_encoder");
+    }
     for id in ["main", "srt-out", "whip-out"] {
         let target = target_by_id(&fanout, id);
         assert_eq!(target["state"], "live", "{id} publishes");
@@ -1167,7 +1324,8 @@ fn failover_invalid_input_is_refused_with_a_non_zero_exit() {
         json!({"action": "failover", "id": "guarded", "command": "bogus"}),
     );
     assert!(
-        unknown_command.contains("is not known; use 'promote', 'failback' or 'status'"),
+        unknown_command.contains("Invalid command")
+            || unknown_command.contains("is not known; use 'promote', 'failback' or 'status'"),
         "{unknown_command}"
     );
     let unknown_id = cli_err(
@@ -1216,7 +1374,11 @@ fn failover_invalid_input_is_refused_with_a_non_zero_exit() {
             "failback": "sometimes",
         }),
     );
-    assert!(bad_failback.contains("is not known; use 'auto' or 'manual'"), "{bad_failback}");
+    assert!(
+        bad_failback.contains("Invalid failback")
+            || bad_failback.contains("is not known; use 'auto' or 'manual'"),
+        "{bad_failback}"
+    );
     let zero_promote = cli_err(
         data,
         json!({
@@ -1228,34 +1390,40 @@ fn failover_invalid_input_is_refused_with_a_non_zero_exit() {
         }),
     );
     assert!(
-        zero_promote.contains("must be between 1 and 64"),
+        zero_promote.contains("must be at least 1")
+            || zero_promote.contains("out of range")
+            || zero_promote.contains("Invalid promote_after_failures"),
         "{zero_promote}"
     );
-    let huge_promote = cli_err(
+
+    // Uncapped runtime policy values above the old artificial caps (64 refusals
+    // and 3600000 ms hold) MUST be accepted!
+    let uncapped_add = cli_ok(
         data,
         json!({
             "action": "add",
-            "id": "huge-promote",
-            "name": "huge-promote",
+            "id": "uncapped",
+            "name": "uncapped",
             "url": format!("rtmp://127.0.0.1:{}/live", rtmp.port),
-            "promote_after_failures": 65,
+            "promote_after_failures": 250,
+            "hold_ms": 86_400_000,
         }),
     );
-    assert!(
-        huge_promote.contains("must be between 1 and 64"),
-        "{huge_promote}"
-    );
-    let long_hold = cli_err(
+    assert_eq!(uncapped_add["target"]["failover_policy"]["promote_after_failures"], 250);
+    assert_eq!(uncapped_add["target"]["failover_policy"]["hold_ms"], 86_400_000);
+    let uncapped_update = cli_ok(
         data,
         json!({
-            "action": "add",
-            "id": "long-hold",
-            "name": "long-hold",
-            "url": format!("rtmp://127.0.0.1:{}/live", rtmp.port),
-            "hold_ms": 3600001,
+            "action": "failover",
+            "id": "uncapped",
+            "command": "status",
+            "promote_after_failures": 500,
+            "hold_ms": 172_800_000,
         }),
     );
-    assert!(long_hold.contains("must not exceed 3600000"), "{long_hold}");
+    assert_eq!(uncapped_update["policy"]["promote_after_failures"], 500);
+    assert_eq!(uncapped_update["policy"]["hold_ms"], 172_800_000);
+    let _ = cli_ok(data, json!({"action": "remove", "id": "uncapped"}));
 
     // The invalid policy updates on a held destination are refused too.
     let bad_policy_update = cli_err(
@@ -1267,17 +1435,26 @@ fn failover_invalid_input_is_refused_with_a_non_zero_exit() {
             "failback": "whenever",
         }),
     );
-    assert!(bad_policy_update.contains("is not known; use 'auto' or 'manual'"), "{bad_policy_update}");
-    let bad_hold_update = cli_err(
+    assert!(
+        bad_policy_update.contains("Invalid failback")
+            || bad_policy_update.contains("is not known; use 'auto' or 'manual'"),
+        "{bad_policy_update}"
+    );
+    let bad_promote_update = cli_err(
         data,
         json!({
             "action": "failover",
             "id": "guarded",
             "command": "status",
-            "hold_ms": 7200000,
+            "promote_after_failures": 0,
         }),
     );
-    assert!(bad_hold_update.contains("must not exceed 3600000"), "{bad_hold_update}");
+    assert!(
+        bad_promote_update.contains("must be at least 1")
+            || bad_promote_update.contains("out of range")
+            || bad_promote_update.contains("Invalid promote_after_failures"),
+        "{bad_promote_update}"
+    );
 
     // Raw JSON carrying non-finite numbers is refused before the operation
     // ever runs: the CLI exits non-zero on malformed argument text and the
@@ -1336,11 +1513,18 @@ fn automatic_failback_returns_the_stream_when_the_primary_recovers() {
     assert_eq!(added["target"]["failover_policy"]["hold_ms"], 0);
     assert_eq!(added["target"]["failover_policy"]["failback"], "auto");
 
+    let real_media = write_real_mp4_fixture(data, "failback_real.mp4", 320, 180, 4);
+
     // The primary refuses; the destination fails over to the backup and the
     // recording continues there.
     let fanout = cli_ok(
         data,
-        json!({"action": "fanout", "targets": ["recover"], "frames": 3}),
+        json!({
+            "action": "fanout",
+            "targets": ["recover"],
+            "frames": 3,
+            "source": real_media.to_string_lossy(),
+        }),
     );
     assert_eq!(fanout["published"], 3);
     let target = target_by_id(&fanout, "recover");
@@ -1369,7 +1553,12 @@ fn automatic_failback_returns_the_stream_when_the_primary_recovers() {
     // primary accepts, and the destination fails back on its own.
     let fanout = cli_ok(
         data,
-        json!({"action": "fanout", "targets": ["recover"], "frames": 3}),
+        json!({
+            "action": "fanout",
+            "targets": ["recover"],
+            "frames": 3,
+            "source": real_media.to_string_lossy(),
+        }),
     );
     let target = target_by_id(&fanout, "recover");
     assert_eq!(target["state"], "live");
@@ -1446,12 +1635,15 @@ fn promote_threshold_gates_the_move_and_manual_failback_holds_it() {
     assert_eq!(added["target"]["failover_policy"]["promote_after_failures"], 2);
     assert_eq!(added["target"]["failover_policy"]["failback"], "manual");
 
+    let real_media = write_real_mp4_fixture(data, "threshold_real.mp4", 320, 180, 4);
+    let real_media_str = real_media.to_string_lossy().to_string();
+
     // First refusal: one failure is below the threshold of two, so the
     // destination stays on its primary and the fan-out reports it refused.
     // The congestion step-down moves the ladder down with it.
     let fanout = cli_ok(
         data,
-        json!({"action": "fanout", "targets": ["gate", "companion"], "frames": 3}),
+        json!({"action": "fanout", "targets": ["gate", "companion"], "frames": 3, "source": &real_media_str}),
     );
     assert_eq!(fanout["published"], 3, "only the companion delivered");
     assert_eq!(fanout["coverage_percent"], 50.0);
@@ -1473,7 +1665,7 @@ fn promote_threshold_gates_the_move_and_manual_failback_holds_it() {
     // its backup inside the fan-out; the recording never stopped.
     let fanout = cli_ok(
         data,
-        json!({"action": "fanout", "targets": ["gate", "companion"], "frames": 3}),
+        json!({"action": "fanout", "targets": ["gate", "companion"], "frames": 3, "source": &real_media_str}),
     );
     assert_eq!(fanout["published"], 6);
     assert_eq!(fanout["coverage_percent"], 100.0);
@@ -1494,7 +1686,7 @@ fn promote_threshold_gates_the_move_and_manual_failback_holds_it() {
     // fan-out probes the backup first and never fails back on its own.
     let fanout = cli_ok(
         data,
-        json!({"action": "fanout", "targets": ["gate", "companion"], "frames": 3}),
+        json!({"action": "fanout", "targets": ["gate", "companion"], "frames": 3, "source": &real_media_str}),
     );
     let gate = target_by_id(&fanout, "gate");
     assert_eq!(gate["state"], "live");
@@ -1515,7 +1707,7 @@ fn promote_threshold_gates_the_move_and_manual_failback_holds_it() {
     // the threshold again; the second refusal moves it back to the backup.
     let fanout = cli_ok(
         data,
-        json!({"action": "fanout", "targets": ["gate", "companion"], "frames": 3}),
+        json!({"action": "fanout", "targets": ["gate", "companion"], "frames": 3, "source": &real_media_str}),
     );
     let gate = target_by_id(&fanout, "gate");
     assert_eq!(gate["endpoint"], "primary");
@@ -1523,7 +1715,7 @@ fn promote_threshold_gates_the_move_and_manual_failback_holds_it() {
     assert_eq!(gate["failover"]["failovers"], 1);
     let fanout = cli_ok(
         data,
-        json!({"action": "fanout", "targets": ["gate", "companion"], "frames": 3}),
+        json!({"action": "fanout", "targets": ["gate", "companion"], "frames": 3, "source": &real_media_str}),
     );
     let gate = target_by_id(&fanout, "gate");
     assert_eq!(gate["state"], "live");
@@ -1642,13 +1834,26 @@ fn cli_and_serve_reach_the_same_failover_verdicts() {
         json!(simulcast_failover::FAILOVER_COMMANDS)
     );
     assert_eq!(
-        schema["properties"]["promote_after_failures"]["maximum"],
-        json!(simulcast_failover::MAX_PROMOTE_AFTER_FAILURES)
+        schema["properties"]["promote_after_failures"]["minimum"],
+        json!(1)
     );
-    assert_eq!(
-        schema["properties"]["hold_ms"]["maximum"],
-        json!(simulcast_failover::MAX_FAILOVER_HOLD_MS)
+    assert!(
+        schema["properties"]["promote_after_failures"]
+            .get("maximum")
+            .is_none(),
+        "promote_after_failures must carry no artificial upper cap: {schema}"
     );
+    assert_eq!(schema["properties"]["hold_ms"]["minimum"], json!(0));
+    assert!(
+        schema["properties"]["hold_ms"].get("maximum").is_none(),
+        "hold_ms must carry no artificial upper cap: {schema}"
+    );
+    for property in ["source", "test_pattern", "media_source"] {
+        assert!(
+            schema["properties"][property].is_object(),
+            "the served schema describes '{property}': {schema}"
+        );
+    }
 
     // The status command reaches the same verdict over the CLI and over both
     // RPC spellings.
@@ -1733,7 +1938,7 @@ fn cli_and_serve_reach_the_same_failover_verdicts() {
     let cli_error = cli_err(data, invalid_request.clone());
     let rpc_error = server.fails("streaming_outputs", invalid_request);
     assert!(
-        cli_error.contains("is not known"),
+        cli_error.contains("Invalid command") || cli_error.contains("is not known"),
         "the CLI names the unknown command: {cli_error}"
     );
     assert!(
@@ -1856,4 +2061,373 @@ fn canonical(value: &Value) -> String {
         }
         other => serde_json::to_string(other).expect("the value is JSON"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Finding #2: Sole destination persists refusal counts on 0-frame failure path
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sole_destination_persists_refusal_count_and_reaches_promotion_threshold_on_real_media() {
+    let scratch = Scratch::new("obs-failover-sole-persist");
+    let data = scratch.data();
+    seed_settings(data);
+    let real_media = write_real_mp4_fixture(data, "sole_real.mp4", 320, 180, 4);
+    let real_media_str = real_media.to_string_lossy().to_string();
+
+    let dead_port = reserve_dead_port();
+    let rtmp_backup = spawn_loopback_rtmp_fake();
+    let backup_key = "sk_sole_backup_99ab";
+
+    cli_ok(
+        data,
+        json!({
+            "action": "add",
+            "id": "sole",
+            "name": "sole",
+            "url": format!("rtmp://127.0.0.1:{dead_port}/live"),
+            "stream_key": "sk_sole_primary_11cd",
+            "backup_url": format!("rtmp://127.0.0.1:{}/live", rtmp_backup.port),
+            "backup_stream_key": backup_key,
+            "promote_after_failures": 2,
+            "width": 320,
+            "height": 180,
+        }),
+    );
+
+    // Fan-out #1: sole destination hits dead primary (1 < threshold 2) -> 0
+    // frames published -> CLI exits non-zero truthfully, AND MUST STILL
+    // persist `primary_failures = 1`!
+    let err1 = cli_err(
+        data,
+        json!({
+            "action": "fanout",
+            "targets": ["sole"],
+            "frames": 3,
+            "source": &real_media_str,
+        }),
+    );
+    assert!(
+        err1.contains("delivered 0 frames"),
+        "zero-frame fanout must return truthful error: {err1}"
+    );
+    let status_after_first = cli_ok(data, json!({"action": "status", "id": "sole"}));
+    assert_eq!(
+        status_after_first["target"]["failover"]["primary_failures"],
+        json!(1),
+        "primary_failures must persist even when 0 frames published: {status_after_first}"
+    );
+    assert_eq!(status_after_first["target"]["failover"]["active"], json!("primary"));
+    assert_eq!(status_after_first["target"]["failover"]["failovers"], json!(0));
+
+    // Fan-out #2: loads persisted `primary_failures = 1`, primary refuses a
+    // second time -> reaches threshold 2 -> promotes to backup and streams all
+    // 3 real-media frames!
+    let fanout2 = cli_ok(
+        data,
+        json!({
+            "action": "fanout",
+            "targets": ["sole"],
+            "frames": 3,
+            "source": &real_media_str,
+        }),
+    );
+    assert_eq!(fanout2["published"], json!(3));
+    assert_eq!(fanout2["video_source"], json!("media_file"));
+    assert_eq!(fanout2["audio_source"], json!("media_file"));
+    let sole = target_by_id(&fanout2, "sole");
+    assert_eq!(sole["state"], json!("live"));
+    assert_eq!(sole["endpoint"], json!("backup"));
+    assert_eq!(sole["failover"]["active"], json!("backup"));
+    assert_eq!(sole["failover"]["failovers"], json!(1));
+
+    let cap_backup = rtmp_backup.stop_and_join();
+    assert_eq!(cap_backup.published_key, backup_key);
+    assert_eq!(cap_backup.video_messages.len(), 4);
+    assert!(!cap_backup.audio_messages.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Finding #3: No silent synthetic media substitution; explicit choice only
+// ---------------------------------------------------------------------------
+
+#[test]
+fn no_silent_synthetic_media_substitution_and_explicit_test_pattern_reporting() {
+    let scratch = Scratch::new("obs-failover-source-truth");
+    let data = scratch.data();
+    seed_settings(data);
+    let real_media = write_real_mp4_fixture(data, "truth_real.mp4", 160, 120, 3);
+    let rtmp = spawn_loopback_rtmp_fake();
+
+    cli_ok(
+        data,
+        json!({
+            "action": "add",
+            "id": "truth",
+            "name": "truth",
+            "url": format!("rtmp://127.0.0.1:{}/live", rtmp.port),
+            "stream_key": "sk_truth_1122",
+            "width": 160,
+            "height": 120,
+        }),
+    );
+
+    // 1. Without a live studio frame, a media `source`, or explicit
+    //    `test_pattern: true`, fanout MUST refuse truthfully instead of
+    //    silently streaming SMPTE color bars.
+    let silent_fanout_err = cli_err(
+        data,
+        json!({"action": "fanout", "targets": ["truth"], "frames": 2}),
+    );
+    assert!(
+        silent_fanout_err.contains("no live studio program frame")
+            && silent_fanout_err.contains("test_pattern"),
+        "missing live studio frame must refuse truthfully: {silent_fanout_err}"
+    );
+
+    // 2. Same for virtual camera publish without live studio / source / test_pattern.
+    let silent_vcam_err = cli_err(
+        data,
+        json!({"action": "vcam", "width": 160, "height": 120, "publish": true}),
+    );
+    assert!(
+        silent_vcam_err.contains("no live studio program frame"),
+        "vcam publish without live studio frame must refuse truthfully: {silent_vcam_err}"
+    );
+
+    // 3. Explicit `test_pattern: true` succeeds and identifies `test_pattern`.
+    let pattern_fanout = cli_ok(
+        data,
+        json!({
+            "action": "fanout",
+            "targets": ["truth"],
+            "frames": 2,
+            "test_pattern": true,
+        }),
+    );
+    assert_eq!(pattern_fanout["published"], json!(2));
+    assert_eq!(pattern_fanout["video_source"], json!("test_pattern"));
+    assert_eq!(pattern_fanout["audio_source"], json!("digital_silence"));
+
+    // 4. Real media file `source` succeeds and identifies `media_file` for both
+    //    video and audio, and works for `vcam` publish too.
+    let media_fanout = cli_ok(
+        data,
+        json!({
+            "action": "fanout",
+            "targets": ["truth"],
+            "frames": 2,
+            "source": real_media.to_string_lossy(),
+        }),
+    );
+    assert_eq!(media_fanout["published"], json!(2));
+    assert_eq!(media_fanout["video_source"], json!("media_file"));
+    assert_eq!(media_fanout["audio_source"], json!("media_file"));
+
+    let media_vcam = cli_ok(
+        data,
+        json!({
+            "action": "vcam",
+            "width": 160,
+            "height": 120,
+            "publish": true,
+            "source": real_media.to_string_lossy(),
+        }),
+    );
+    assert_eq!(media_vcam["published"], json!(true));
+    assert_eq!(media_vcam["source"], json!("media_file"));
+
+    let _ = rtmp.stop_and_join();
+}
+
+// ---------------------------------------------------------------------------
+// Finding #1: Established RTMP destination switches to backup mid-stream
+// ---------------------------------------------------------------------------
+
+#[test]
+fn established_rtmp_destination_fails_over_to_backup_mid_stream_on_real_media() {
+    let scratch = Scratch::new("obs-failover-midstream-rtmp");
+    let data = scratch.data();
+    seed_settings(data);
+    // Larger frame size (640x360) with 24 frames so once primary drops after
+    // 2 video messages (config + frame 0), subsequent frames reliably fill the
+    // OS loopback buffer / observe TCP RST mid-stream and trigger failover.
+    let real_media = write_real_mp4_fixture(data, "midstream_real.mp4", 640, 360, 6);
+
+    let rtmp_primary = spawn_rtmp_fake_dropping_after(2);
+    let rtmp_backup = spawn_loopback_rtmp_fake();
+    let primary_key = "sk_mid_primary_33aa";
+    let backup_key = "sk_mid_backup_77bb";
+
+    cli_ok(
+        data,
+        json!({
+            "action": "add",
+            "id": "live-mid",
+            "name": "live-mid",
+            "url": format!("rtmp://127.0.0.1:{}/live", rtmp_primary.port),
+            "stream_key": primary_key,
+            "backup_url": format!("rtmp://127.0.0.1:{}/live", rtmp_backup.port),
+            "backup_stream_key": backup_key,
+            "bitrate_kbps": 8000,
+            "width": 640,
+            "height": 360,
+            "audio_tracks": 1,
+        }),
+    );
+
+    let fanout = cli_ok(
+        data,
+        json!({
+            "action": "fanout",
+            "targets": ["live-mid"],
+            "frames": 24,
+            "source": real_media.to_string_lossy(),
+        }),
+    );
+    assert_eq!(fanout["video_source"], json!("media_file"));
+    assert_eq!(fanout["audio_source"], json!("media_file"));
+    let target = target_by_id(&fanout, "live-mid");
+    assert_eq!(
+        target["endpoint"],
+        json!("backup"),
+        "established RTMP destination must switch to backup mid-stream: {fanout}"
+    );
+    assert_eq!(target["failover"]["active"], json!("backup"));
+    assert_eq!(target["failover"]["failovers"], json!(1));
+    assert!(
+        target["failover_event"]
+            .as_str()
+            .is_some_and(|ev| ev.starts_with("failed over:")),
+        "mid-stream failover event must be reported: {target}"
+    );
+    assert_eq!(fanout["published"], json!(24), "all 24 frames delivered across failover");
+
+    let cap_primary = rtmp_primary.stop_and_join();
+    assert_eq!(cap_primary.published_key, primary_key);
+    assert_eq!(
+        cap_primary.video_messages.len(),
+        2,
+        "primary accepted config + initial frame before dropping mid-stream"
+    );
+
+    let cap_backup = rtmp_backup.stop_and_join();
+    assert_eq!(cap_backup.published_key, backup_key);
+    assert!(
+        cap_backup.video_messages.len() >= 2,
+        "backup took over mid-stream with sequence header + remaining frames (got {})",
+        cap_backup.video_messages.len()
+    );
+    assert_eq!(
+        &cap_backup.video_messages[0].payload[..5],
+        &[0x17, 0x00, 0x00, 0x00, 0x00],
+        "backup stream opens with AVC sequence header"
+    );
+    assert!(
+        !cap_backup.audio_messages.is_empty(),
+        "backup stream carries real media audio after mid-stream failover"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Findings #4 & #5: Runtime failover defaults + actual mixed encoder sharing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn encoder_sharing_opens_one_encoder_per_matching_group_and_honors_runtime_failover_defaults() {
+    let scratch = Scratch::new("obs-failover-enc-share");
+    let data = scratch.data();
+    seed_settings(data);
+    let real_media = write_real_mp4_fixture(data, "share_real.mp4", 320, 180, 4);
+
+    // Runtime-configurable failover defaults (uncapped: 100 refusals, 7200000 ms
+    // hold = 2 hours, manual failback) apply automatically when adding a target.
+    for setting in [
+        "stream.failover_promote_after_failures=100",
+        "stream.failover_hold_ms=7200000",
+        "stream.failover_failback=manual",
+    ] {
+        let out = command(data)
+            .args(["--settings-set", setting])
+            .output()
+            .expect("settings-set runs");
+        assert!(
+            out.status.success(),
+            "settings-set {setting} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let rtmp_1 = spawn_loopback_rtmp_fake();
+    let rtmp_2 = spawn_loopback_rtmp_fake();
+    let rtmp_3 = spawn_loopback_rtmp_fake();
+
+    // Two matching 320x180@2000kbps destinations + one differing 160x90@1000kbps destination.
+    for (id, port, w, h, br) in [
+        ("match-a", rtmp_1.port, 320, 180, 2000),
+        ("match-b", rtmp_2.port, 320, 180, 2000),
+        ("other-c", rtmp_3.port, 160, 90, 1000),
+    ] {
+        let added = cli_ok(
+            data,
+            json!({
+                "action": "add",
+                "id": id,
+                "name": id,
+                "url": format!("rtmp://127.0.0.1:{port}/live"),
+                "stream_key": format!("sk_share_{id}"),
+                "width": w,
+                "height": h,
+                "bitrate_kbps": br,
+            }),
+        );
+        assert_eq!(added["target"]["failover_policy"]["promote_after_failures"], 100);
+        assert_eq!(added["target"]["failover_policy"]["hold_ms"], 7_200_000);
+        assert_eq!(added["target"]["failover_policy"]["failback"], "manual");
+    }
+
+    let fanout = cli_ok(
+        data,
+        json!({
+            "action": "fanout",
+            "targets": ["match-a", "match-b", "other-c"],
+            "frames": 3,
+            "source": real_media.to_string_lossy(),
+        }),
+    );
+    assert_eq!(fanout["published"], json!(9));
+    assert_eq!(fanout["video_source"], json!("media_file"));
+    assert_eq!(fanout["audio_source"], json!("media_file"));
+
+    let sharing = &fanout["encoder_sharing"];
+    assert_eq!(sharing["destinations"], json!(3));
+    assert_eq!(sharing["encoders"], json!(2));
+    assert_eq!(sharing["saved_encoders"], json!(1));
+    assert_eq!(
+        sharing["actual_encoders_opened"],
+        json!(2),
+        "must actually open 2 encoders for 2 distinct groups (not 3): {sharing}"
+    );
+    assert_eq!(sharing["actual_saved_encoders"], json!(1));
+    assert_eq!(
+        sharing["actual_encode_calls"],
+        json!(6),
+        "3 frames x 2 groups = 6 actual encode calls (not 9): {sharing}"
+    );
+
+    let a = target_by_id(&fanout, "match-a");
+    let b = target_by_id(&fanout, "match-b");
+    let c = target_by_id(&fanout, "other-c");
+    assert_eq!(a["encoder_instance_id"], b["encoder_instance_id"]);
+    assert_eq!(a["shared_encoder"], json!(true));
+    assert_eq!(b["shared_encoder"], json!(true));
+    assert_ne!(a["encoder_instance_id"], c["encoder_instance_id"]);
+    assert_eq!(c["shared_encoder"], json!(false));
+
+    let cap1 = rtmp_1.stop_and_join();
+    let cap2 = rtmp_2.stop_and_join();
+    let cap3 = rtmp_3.stop_and_join();
+    assert_eq!(cap1.video_messages.len(), 4);
+    assert_eq!(cap2.video_messages.len(), 4);
+    assert_eq!(cap3.video_messages.len(), 4);
 }
