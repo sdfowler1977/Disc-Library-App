@@ -38,13 +38,6 @@ impl SpeedMultiplier {
     /// The pace of a recording that consumes its source as it plays.
     pub const REALTIME: f64 = 1.0;
 
-    /// The pace that consumes the source as it plays.
-    pub fn realtime() -> Self {
-        Self {
-            value: Self::REALTIME,
-        }
-    }
-
     /// The pace that consumes the source `value` times as fast as it plays.
     pub fn new(value: f64) -> Result<Self, String> {
         if !value.is_finite() || value <= 0.0 {
@@ -104,27 +97,6 @@ impl CapturePace {
         })
     }
 
-    /// The pace for a source that plays at `fps` frames per second.
-    ///
-    /// A frame rate of zero names no pace, so it reads as one frame per
-    /// second rather than as a failure.
-    pub fn at_rate(multiplier: SpeedMultiplier, fps: u32) -> Self {
-        Self::from_frame_rate(multiplier, fps.max(1), 1).unwrap_or(Self {
-            multiplier,
-            frame_duration_us: 1_000_000,
-        })
-    }
-
-    /// The pace of the recording.
-    pub fn multiplier(&self) -> SpeedMultiplier {
-        self.multiplier
-    }
-
-    /// Whether the pace consumes the source as it plays.
-    pub fn is_realtime(&self) -> bool {
-        self.multiplier.is_realtime()
-    }
-
     /// The source frame interval in microseconds.
     pub fn frame_duration_us(&self) -> u64 {
         self.frame_duration_us
@@ -139,12 +111,6 @@ impl CapturePace {
     /// The timestamp of a frame on the source timeline, in microseconds.
     pub fn media_time_us(&self, frame: u64) -> u64 {
         frame.saturating_mul(self.frame_duration_us)
-    }
-
-    /// The wall-clock time a span of the source takes to record at this pace.
-    pub fn wall_time_for_media_us(&self, media_us: u64) -> Duration {
-        let nanos = (media_us as f64 * 1_000.0) / self.multiplier.value();
-        Duration::from_nanos(nanos.round().max(0.0) as u64)
     }
 }
 
@@ -253,6 +219,7 @@ pub fn record_at_speed(options: &SpeedRecordOptions) -> Result<SpeedReport, Stri
     let source_duration_ms = pace.media_time_us(frame_count) / 1_000;
     let sound = clip.audio.first();
     let audio_format = sound.map(|track| (track.sample_rate, track.channels));
+    let audio_frames = sound.map(|track| track.samples.len() / track.channels.max(1));
     let mut options_for_sink = crate::container_recording::ContainerEncodeOptions::basic_default(
         container,
         clip.width,
@@ -266,21 +233,17 @@ pub fn record_at_speed(options: &SpeedRecordOptions) -> Result<SpeedReport, Stri
         options_for_sink.primary_audio_name = track.name.clone();
         options_for_sink.primary_audio_language = track.language;
     }
-    let mut sink = crate::container_recording::ContainerMediaSink::create(
-        &options.output,
-        options_for_sink,
-    )?;
+    let mut sink =
+        crate::container_recording::ContainerMediaSink::create(&options.output, options_for_sink)?;
     let mut bgra: Vec<u8> = Vec::with_capacity(clip.width * clip.height * 4);
-    let mut audio_cursor = 0usize;
     let start = Instant::now();
     for (index, rgb) in clip.frames.iter().enumerate() {
         let frame = index as u64;
         let media_us = pace.media_time_us(frame);
         rgb24_to_bgra(rgb, &mut bgra);
         sink.push_bgra_vfr(&bgra, media_us, pace.frame_duration_us())?;
-        if let Some(track) = sound {
+        if let Some((track, total_frames)) = sound.zip(audio_frames) {
             let channels = track.channels.max(1);
-            let total_frames = track.samples.len() / channels;
             let start_frame = audio_start_frame(&pace, track.sample_rate, frame, total_frames);
             let end_frame = if frame + 1 >= frame_count {
                 total_frames
@@ -291,7 +254,6 @@ pub fn record_at_speed(options: &SpeedRecordOptions) -> Result<SpeedReport, Stri
                 let from = start_frame * channels;
                 let to = end_frame * channels;
                 sink.push_audio(&track.samples[from..to.min(track.samples.len())])?;
-                audio_cursor = end_frame;
             }
         }
         // The pace is the deadline: a recorder that keeps up waits for the
@@ -388,9 +350,8 @@ pub fn operation(input: &Value) -> Result<Value, String> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if output.exists() && overwrite {
-        std::fs::remove_file(&output).map_err(|error| {
-            format!("The existing output could not be replaced: {error}")
-        })?;
+        std::fs::remove_file(&output)
+            .map_err(|error| format!("The existing output could not be replaced: {error}"))?;
     }
     let report = record_at_speed(&SpeedRecordOptions {
         source,
@@ -499,15 +460,16 @@ mod tests {
         // caps: a rate above four times real time is as acceptable as four.
         assert!(SpeedMultiplier::new(64.0).is_ok());
         assert!(SpeedMultiplier::new(1_000.0).is_ok());
-        let pace = CapturePace::from_frame_rate(SpeedMultiplier::new(64.0).unwrap(), 25, 1).unwrap();
+        let pace =
+            CapturePace::from_frame_rate(SpeedMultiplier::new(64.0).unwrap(), 25, 1).unwrap();
         assert_eq!(pace.frame_duration_us(), 40_000);
         assert_eq!(pace.wall_budget(), Duration::from_micros(625));
     }
 
     #[test]
     fn the_pace_names_the_rate_it_runs_at() {
-        assert!(SpeedMultiplier::realtime().is_realtime());
-        assert!(!SpeedMultiplier::realtime().is_faster_than_realtime());
+        assert!(SpeedMultiplier::new(1.0).unwrap().is_realtime());
+        assert!(!SpeedMultiplier::new(1.0).unwrap().is_faster_than_realtime());
         assert!(SpeedMultiplier::new(4.0).unwrap().is_faster_than_realtime());
         assert!(!SpeedMultiplier::new(0.5).unwrap().is_faster_than_realtime());
     }
@@ -519,21 +481,19 @@ mod tests {
         assert_eq!(pace.media_time_us(25), 1_000_000);
         // A frame may take a quarter of its interval at four times real time.
         assert_eq!(pace.wall_budget(), Duration::from_millis(10));
-        assert_eq!(
-            pace.wall_time_for_media_us(1_000_000),
-            Duration::from_millis(250)
-        );
+        // Twenty five frames of a second take a quarter of a second to record.
+        assert_eq!(pace.wall_budget() * 25, Duration::from_millis(250));
     }
 
     #[test]
     fn a_real_time_pace_spends_the_whole_frame_interval() {
-        let pace = CapturePace::from_frame_rate(SpeedMultiplier::realtime(), 25, 1).unwrap();
+        let pace = CapturePace::from_frame_rate(SpeedMultiplier::new(1.0).unwrap(), 25, 1).unwrap();
         assert_eq!(pace.wall_budget(), Duration::from_millis(40));
     }
 
     #[test]
     fn the_sound_that_belongs_to_a_picture_frame_is_the_sound_of_its_span() {
-        let pace = CapturePace::from_frame_rate(SpeedMultiplier::realtime(), 25, 1).unwrap();
+        let pace = CapturePace::from_frame_rate(SpeedMultiplier::new(1.0).unwrap(), 25, 1).unwrap();
         // Twenty five frames of one second at 48 kHz are one second of sound.
         assert_eq!(audio_start_frame(&pace, 48_000, 0, 48_000), 0);
         assert_eq!(audio_start_frame(&pace, 48_000, 25, 48_000), 48_000);

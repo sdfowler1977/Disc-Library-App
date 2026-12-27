@@ -945,9 +945,17 @@ fn format_faster_than_realtime_lines(response: &OperationValue) -> Vec<String> {
     }
     let requested = response["speed_multiplier"].as_f64().unwrap_or(1.0);
     let achieved = response["achieved_multiplier"].as_f64().unwrap_or(0.0);
+    // The pace names the mode the recording ran in, so the panel says
+    // whether the source was consumed faster than it plays.
+    let mode = match crate::faster_than_realtime::SpeedMultiplier::new(requested) {
+        Ok(pace) if pace.is_faster_than_realtime() => "faster than real time",
+        Ok(pace) if pace.is_realtime() => "real time",
+        Ok(_) => "slower than real time",
+        Err(_) => "an unnamed pace",
+    };
     push_wrapped(
         &mut lines,
-        format!("Pace: {requested:.2}x real time  ·  Reached: {achieved:.2}x real time"),
+        format!("Pace: {requested:.2}x ({mode})  ·  Reached: {achieved:.2}x"),
     );
     if let Some(frames) = response["frames"].as_u64() {
         push_wrapped(&mut lines, format!("Frames: {frames}"));
