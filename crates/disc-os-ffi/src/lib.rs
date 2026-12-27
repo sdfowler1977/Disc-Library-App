@@ -19,6 +19,7 @@ pub mod platform_win;
 pub mod platform_linux;
 
 pub mod audio_linux;
+pub mod audio_out;
 pub mod h264_annexb;
 pub mod vcam_com;
 pub mod vcam_win;
