@@ -13,6 +13,7 @@ pub mod cfr;
 pub mod dnxhr;
 mod dnxhr_tables;
 pub mod mezzanine;
+mod mkv_source;
 pub mod presets;
 pub mod proxy;
 pub mod stems;
@@ -61,6 +62,47 @@ pub const PROXY_SCALE_CHOICES: &[&str] = &["half", "quarter", "eighth"];
 /// The resource modes a run can work in.
 pub const RESOURCE_MODE_CHOICES: &[&str] = &["standard", "performance", "yolo"];
 
+/// The smallest bitrate (in kilobits per second) accepted across all surfaces.
+pub const MIN_BITRATE_KBPS: u32 = 1;
+/// The largest bitrate (in kilobits per second) accepted across all surfaces.
+pub const MAX_BITRATE_KBPS: u32 = u32::MAX;
+/// The smallest H.264 CRF / CQP value accepted across all surfaces.
+pub const MIN_CRF: u8 = 0;
+/// The largest H.264 CRF / CQP value accepted across all surfaces.
+pub const MAX_CRF: u8 = 51;
+
+/// Enforce the advertised MCP schema numeric bounds (`target_bitrate >= 1`,
+/// `max_bitrate >= 1`, `crf` in `0..=51`) across CLI, core, preset, and
+/// saved-default paths.
+pub fn validate_numeric_bounds(
+    target_bitrate: Option<u32>,
+    max_bitrate: Option<u32>,
+    crf: Option<u8>,
+) -> R<()> {
+    if let Some(target) = target_bitrate {
+        if target < MIN_BITRATE_KBPS {
+            return Err(format!(
+                "premiere_ingest: target_bitrate must be at least {MIN_BITRATE_KBPS}, got {target}"
+            ));
+        }
+    }
+    if let Some(max) = max_bitrate {
+        if max < MIN_BITRATE_KBPS {
+            return Err(format!(
+                "premiere_ingest: max_bitrate must be at least {MIN_BITRATE_KBPS}, got {max}"
+            ));
+        }
+    }
+    if let Some(value) = crf {
+        if value > MAX_CRF {
+            return Err(format!(
+                "premiere_ingest: crf must be between {MIN_CRF} and {MAX_CRF}, got {value}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 // One declaration drives deserialization, flat MCP properties and the
 // per-action field filter used by the desktop and command line.
 macro_rules! ingest_request {
@@ -97,13 +139,14 @@ ingest_request! {
     frame_rate: String, json!({"type":"string", "enum":FRAME_RATE_CHOICES}), "plan" | "render" | "split" | "proxy",
     codec: String, json!({"type":"string", "enum":CODEC_CHOICES}), "render" | "proxy",
     rate_control: String, json!({"type":"string", "enum":RATE_CONTROL_CHOICES}), "render",
-    target_bitrate: u32, json!({"type":"integer", "minimum":1, "maximum":u32::MAX}), "render",
-    max_bitrate: u32, json!({"type":"integer", "minimum":1, "maximum":u32::MAX}), "render",
-    crf: u8, json!({"type":"integer", "minimum":0, "maximum":51}), "render",
+    target_bitrate: u32, json!({"type":"integer", "minimum":MIN_BITRATE_KBPS, "maximum":MAX_BITRATE_KBPS}), "render",
+    max_bitrate: u32, json!({"type":"integer", "minimum":MIN_BITRATE_KBPS, "maximum":MAX_BITRATE_KBPS}), "render",
+    crf: u8, json!({"type":"integer", "minimum":MIN_CRF, "maximum":MAX_CRF}), "render",
     preset: String, json!({"type":"string", "enum":PRESET_CHOICES}), "render",
     stem_layout: String, json!({"type":"string", "enum":STEM_LAYOUT_CHOICES}), "render" | "split",
     proxy_scale: String, json!({"type":"string", "enum":PROXY_SCALE_CHOICES}), "render" | "proxy",
-    resource_mode: String, json!({"type":"string", "enum":RESOURCE_MODE_CHOICES}), "render" | "proxy" | "status",
+    resource_mode: String, json!({"type":"string", "enum":RESOURCE_MODE_CHOICES}), "render" | "proxy" | "split" | "status",
+    workers: u32, json!({"type":"integer", "minimum":0, "maximum":u32::MAX}), "render" | "proxy" | "split" | "status",
 }
 
 impl IngestRequest {
@@ -131,6 +174,7 @@ impl IngestRequest {
                 return Err(format!("premiere_ingest: {key} must have a value"));
             }
         }
+        validate_numeric_bounds(request.target_bitrate, request.max_bitrate, request.crf)?;
         Ok(())
     }
 }
@@ -142,6 +186,7 @@ impl IngestRequest {
 pub fn operation(input: &Value) -> R<Value> {
     let request: IngestRequest =
         serde_json::from_value(input.clone()).map_err(|e| format!("premiere_ingest: {e}"))?;
+    validate_numeric_bounds(request.target_bitrate, request.max_bitrate, request.crf)?;
     match request.action() {
         "status" => status(&request),
         "analyze" => analyze(&request),
@@ -172,6 +217,7 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "stem_layout",
     "proxy_scale",
     "resource_mode",
+    "workers",
 ];
 
 /// Validate one saved operation document against this operation's saved
@@ -191,6 +237,7 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
     }
     let request: IngestRequest = serde_json::from_value(Value::Object(values.clone()))
         .map_err(|e| format!("premiere_ingest: {e}"))?;
+    validate_numeric_bounds(request.target_bitrate, request.max_bitrate, request.crf)?;
     presets::resolve_codec(request.codec.as_deref())?;
     presets::resolve_rate_control(request.rate_control.as_deref())?;
     presets::resolve_preset(request.preset.as_deref())?;
@@ -224,17 +271,51 @@ pub fn resolve_resource_mode(requested: Option<&str>) -> R<crate::memory_budget:
     }
 }
 
+/// Compute the automatic worker count for a resource mode on a host exposing
+/// `cores` usable logical CPU cores.
+///
+/// Standard defaults to 50% of measured usable cores (at least 1).
+/// Performance and YOLO scale to full host capacity with no artificial cap.
+pub fn worker_count_for_cores(
+    mode: crate::memory_budget::ResourceMode,
+    cores: usize,
+) -> usize {
+    let cores = cores.max(1);
+    match mode {
+        crate::memory_budget::ResourceMode::Standard => (cores / 2).max(1),
+        crate::memory_budget::ResourceMode::Performance => cores,
+        crate::memory_budget::ResourceMode::Yolo => cores,
+    }
+}
+
 /// How many pictures are encoded at once in the given resource mode.
 ///
 /// The mode only changes how much work runs at the same time. The pictures
 /// that come out are the same in every mode.
 pub fn worker_count(mode: crate::memory_budget::ResourceMode) -> usize {
-    let cores = crate::memory_budget::host_cpu_cores().max(1);
-    match mode {
-        crate::memory_budget::ResourceMode::Standard => cores.min(2).max(1),
-        crate::memory_budget::ResourceMode::Performance => cores.min(8).max(2),
-        crate::memory_budget::ResourceMode::Yolo => cores.max(1),
+    worker_count_for_cores(mode, crate::memory_budget::host_cpu_cores())
+}
+
+/// Resolve the runtime worker count for a resource mode, honoring an explicit
+/// non-zero `requested` worker override across Standard, Performance, and YOLO
+/// modes (with `None` or `Some(0)` selecting the host-scaled automatic count).
+pub fn resolve_worker_count_for_cores(
+    mode: crate::memory_budget::ResourceMode,
+    cores: usize,
+    requested: Option<u32>,
+) -> usize {
+    match requested.filter(|&w| w > 0) {
+        Some(w) => w as usize,
+        None => worker_count_for_cores(mode, cores),
     }
+}
+
+/// Resolve the runtime worker count against the current host's measured CPU cores.
+pub fn resolve_worker_count(
+    mode: crate::memory_budget::ResourceMode,
+    requested: Option<u32>,
+) -> usize {
+    resolve_worker_count_for_cores(mode, crate::memory_budget::host_cpu_cores(), requested)
 }
 
 /// The path the request works on.
@@ -275,6 +356,7 @@ pub fn output_path(request: &IngestRequest, suffix: &str) -> R<PathBuf> {
 /// The report the status action returns.
 fn status(request: &IngestRequest) -> R<Value> {
     let mode = resolve_resource_mode(request.resource_mode.as_deref())?;
+    let workers = resolve_worker_count(mode, request.workers);
     Ok(json!({
         "action": "status",
         "actions": ACTIONS,
@@ -285,7 +367,8 @@ fn status(request: &IngestRequest) -> R<Value> {
         "stem_layouts": stems::layout_catalog(),
         "proxy_scales": proxy::scale_catalog(),
         "resource_mode": mode.key(),
-        "workers": worker_count(mode),
+        "workers": workers,
+        "host_cpu_cores": crate::memory_budget::host_cpu_cores(),
         "note": "The resource mode changes how much work runs at once; the pictures and the sound it writes are the same in every mode.",
     }))
 }

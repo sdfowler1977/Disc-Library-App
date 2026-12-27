@@ -112,7 +112,7 @@ impl PcmFormat {
         Some(fmt)
     }
 
-    fn decode(self, raw: &[u8], channels: usize, samples: &mut Vec<f32>) -> R<()> {
+    pub fn decode(self, raw: &[u8], channels: usize, samples: &mut Vec<f32>) -> R<()> {
         let width = usize::from(self.depth.bits() / 8);
         if channels == 0 || raw.len() % (channels * width) != 0 {
             return Err("PCM data ends in a partial sample frame".into());
@@ -2071,6 +2071,10 @@ pub struct Mp4Track {
     pub duration_ticks: u64,
     /// First presented decode tick after encoder delay.
     pub media_start: u64,
+    /// Exact start delay numerator in `start_delay_timescale` ticks.
+    pub start_delay_ticks: u64,
+    /// Clock (ticks per second) for `start_delay_ticks`.
+    pub start_delay_timescale: u32,
     pub start_delay_ms: u64,
     pub sizes: Vec<u32>,
     pub offsets: Vec<u64>,
@@ -2780,11 +2784,15 @@ pub fn read_tracks(path: &Path) -> R<Vec<Mp4Track>> {
                 let offset = track.composition_offsets.iter().copied().min().unwrap_or(0);
                 if offset > 0 {
                     let scale = u64::from(track.timescale);
+                    track.start_delay_ticks = offset as u64;
+                    track.start_delay_timescale = track.timescale;
                     track.start_delay_ms = (offset as u64 * 1000 + scale / 2) / scale;
                 }
             }
             if let Some(clock) = movie_clock.filter(|n| *n > 0) {
                 if let Some((_, delay)) = edit_start(trak) {
+                    track.start_delay_ticks = delay;
+                    track.start_delay_timescale = clock;
                     track.start_delay_ms = u64::try_from(
                         (u128::from(delay) * 1000 + u128::from(clock / 2)) / u128::from(clock)
                     ).map_err(|_| "Movie start delay overflow")?;
@@ -3172,6 +3180,8 @@ fn read_track(trak: &[u8]) -> Option<Mp4Track> {
         sample_durations,
         duration_ticks,
         media_start: edit_start(trak).map_or(0, |edit| edit.0),
+        start_delay_ticks: 0,
+        start_delay_timescale: 1_000,
         start_delay_ms: 0,
         sizes,
         offsets,

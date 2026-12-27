@@ -64,6 +64,12 @@ enum Mp4VideoDecoderState {
         ready: VecDeque<hevc::dec::DecodedHevcFrame>,
         flushed: bool,
     },
+    ProRes {
+        rank_to_decode: Vec<usize>,
+    },
+    Dnxhr {
+        rank_to_decode: Vec<usize>,
+    },
 }
 
 /// Bounded O(DPB) streaming MP4 video decoder delivering display-ordered YUV420p frames
@@ -177,6 +183,24 @@ impl Mp4MediaStream {
                 Ok(ready
                     .pop_front()
                     .map(|f| (f.width, f.height, f.y, f.u, f.v)))
+            }
+            Mp4VideoDecoderState::ProRes { rank_to_decode } => {
+                let idx = *rank_to_decode
+                    .get(self.next_display_rank)
+                    .ok_or_else(|| "MP4 ProRes display index out of range".to_owned())?;
+                let sample = mp4::read_sample(&mut self.file, &self.video, idx)?;
+                let decoded = crate::media_pipeline::prores::decode_prores_frame(&sample)?;
+                let (y, u, v) = decoded.to_yuv420p_8bit();
+                Ok(Some((decoded.width, decoded.height, y, u, v)))
+            }
+            Mp4VideoDecoderState::Dnxhr { rank_to_decode } => {
+                let idx = *rank_to_decode
+                    .get(self.next_display_rank)
+                    .ok_or_else(|| "MP4 DNxHR display index out of range".to_owned())?;
+                let sample = mp4::read_sample(&mut self.file, &self.video, idx)?;
+                let decoded = crate::premiere_ingest::dnxhr::decode_dnxhr_frame(&sample)?;
+                let (y, u, v) = decoded.to_yuv420p_8bit();
+                Ok(Some((decoded.width, decoded.height, y, u, v)))
             }
         }
     }
@@ -383,9 +407,11 @@ pub(crate) fn video_stream(
     let ts = u128::from(video.timescale);
     let millis = |ticks: u64| ((u128::from(ticks) * 1000 + ts / 2) / ts) as u64;
     let mut decode_to_rank = vec![0usize; video.sizes.len()];
+    let mut rank_to_decode = Vec::with_capacity(timeline.samples.len());
     let mut display_timings = Vec::with_capacity(timeline.samples.len());
     for (rank, sample) in timeline.samples.into_iter().enumerate() {
         decode_to_rank[sample.decode_index] = rank;
+        rank_to_decode.push(sample.decode_index);
         display_timings.push((millis(sample.pts), millis(sample.duration)));
     }
     let total_ticks = u128::from(timeline.duration_ticks);
@@ -409,9 +435,13 @@ pub(crate) fn video_stream(
             ready: VecDeque::new(),
             flushed: false,
         },
+        "apch" | "apcn" | "apcs" | "apco" | "ap4h" | "ap4x" => {
+            Mp4VideoDecoderState::ProRes { rank_to_decode }
+        }
+        "AVdh" | "AVdn" => Mp4VideoDecoderState::Dnxhr { rank_to_decode },
         other => {
             return Err(format!(
-                "Unsupported MP4 video codec {:?} in {} (expected avc1/avc3/hvc1/hev1)",
+                "Unsupported MP4 video codec {:?} in {} (expected avc1/avc3/hvc1/hev1/apch/apcn/apcs/apco/AVdh/AVdn)",
                 other,
                 path.display()
             ));

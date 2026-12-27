@@ -126,13 +126,21 @@ impl RateControl {
     /// Read a rate control from its name.
     ///
     /// The bitrates and the rate factor are read from the fields beside it;
-    /// the name only picks the mode.
+    /// the name only picks the mode. Values outside the advertised numeric
+    /// bounds (`target_kbps >= 1`, `max_kbps >= 1`, `crf` in `0..=51`) are
+    /// rejected.
     pub fn parse(
         raw: &str,
         target_kbps: Option<u32>,
         max_kbps: Option<u32>,
         crf: Option<u8>,
     ) -> Option<Self> {
+        if target_kbps == Some(0) || max_kbps == Some(0) {
+            return None;
+        }
+        if crf.is_some_and(|value| value > super::MAX_CRF) {
+            return None;
+        }
         match raw.trim().to_ascii_lowercase().as_str() {
             "vbr_1pass" | "vbr1pass" | "vbr" | "1pass" => Some(Self::Vbr1Pass {
                 target_kbps: target_kbps.unwrap_or(8_000),
@@ -499,6 +507,7 @@ pub fn resolve_codec_and_rate_with(
     request: &super::IngestRequest,
     fallback: MezzanineCodec,
 ) -> R<(MezzanineCodec, Option<RateControl>)> {
+    super::validate_numeric_bounds(request.target_bitrate, request.max_bitrate, request.crf)?;
     let preset = resolve_preset(request.preset.as_deref())?;
     let preset_rate = preset.and_then(|preset| preset.rate_control);
     // A preset fills the fields the request leaves unset, so the numbers of

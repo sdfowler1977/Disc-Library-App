@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
 
+use super::mkv_source::{MkvIndex};
 use super::R;
 
 /// A frame rate as an exact fraction of frames per second.
@@ -132,6 +133,10 @@ pub struct AudioTrackInfo {
     pub sample_rate: u32,
     /// The channel count.
     pub channels: u16,
+    /// Exact start delay numerator in `start_delay_timescale` ticks.
+    pub start_delay_ticks: u64,
+    /// Clock (ticks per second) for `start_delay_ticks`.
+    pub start_delay_timescale: u32,
     /// How far the sound starts after the first picture, in milliseconds.
     pub start_delay_ms: u64,
 }
@@ -177,6 +182,10 @@ pub struct SourceTiming {
     pub longest_frame_ms: u64,
     /// The length of the whole source in milliseconds.
     pub duration_ms: u64,
+    /// Exact start delay numerator for the picture track in `start_delay_timescale` ticks.
+    pub start_delay_ticks: u64,
+    /// Clock (ticks per second) for `start_delay_ticks`.
+    pub start_delay_timescale: u32,
     /// How far the first picture starts after the beginning, in milliseconds.
     pub start_delay_ms: u64,
     /// The sound tracks of the source.
@@ -282,6 +291,8 @@ pub(super) fn analyze_mp4(
             codec: track.codec.clone(),
             sample_rate: track.sample_rate,
             channels: track.channels,
+            start_delay_ticks: track.start_delay_ticks,
+            start_delay_timescale: track.start_delay_timescale,
             start_delay_ms: track.start_delay_ms,
         });
     }
@@ -299,6 +310,8 @@ pub(super) fn analyze_mp4(
         shortest_frame_ms: durations_ms.iter().copied().min().unwrap_or(0),
         longest_frame_ms: durations_ms.iter().copied().max().unwrap_or(0),
         duration_ms,
+        start_delay_ticks: video.start_delay_ticks,
+        start_delay_timescale: video.start_delay_timescale,
         start_delay_ms: video.start_delay_ms,
         audio_tracks,
         tick_timescale: timescale,
@@ -308,62 +321,96 @@ pub(super) fn analyze_mp4(
     Ok((timing, timeline))
 }
 
-/// Read the timing of a Matroska source.
+/// Read the timing of a Matroska source via streaming EBML indexing.
 fn analyze_matroska(path: &Path) -> R<SourceTiming> {
-    let demuxed = crate::media_pipeline::mkv::read_mkv_media(path)?;
-    let video = demuxed
-        .tracks
-        .iter()
-        .find(|track| track.track_type == 1)
-        .ok_or_else(|| format!("premiere_ingest: {} holds no picture track", path.display()))?;
-    let mut blocks: Vec<_> = demuxed
-        .blocks
-        .iter()
-        .filter(|block| block.track_number == video.track_number)
-        .collect();
-    blocks.sort_by_key(|block| block.pts_ms);
+    let index = MkvIndex::open(path)?;
+    analyze_matroska_index(path, &index)
+}
 
-    let first = blocks.first().map(|block| block.pts_ms).unwrap_or(0);
+/// Read the timing of an already-indexed Matroska source.
+pub(super) fn analyze_matroska_index(path: &Path, index: &MkvIndex) -> R<SourceTiming> {
+    let video = index
+        .video_track()
+        .ok_or_else(|| format!("premiere_ingest: {} holds no picture track", path.display()))?;
+    let mut blocks: Vec<_> = index.track_frames(video.track_number).iter().collect();
+    blocks.sort_by_key(|block| block.pts_ns);
+
+    let first_ns = blocks.first().map(|block| block.pts_ns).unwrap_or(0);
+    let default_dur_ns = if video.default_duration_ns > 0 {
+        video.default_duration_ns
+    } else {
+        40_000_000
+    };
     let mut tick_pts = Vec::with_capacity(blocks.len());
     let mut tick_durations = Vec::with_capacity(blocks.len());
     let mut durations_ms = Vec::with_capacity(blocks.len());
-    for block in &blocks {
-        let duration = block
-            .duration_ms
-            .unwrap_or_else(|| default_block_duration_ms(video.default_duration_ns))
-            .max(1);
-        tick_pts.push((block.pts_ms - first) * 1_000);
-        tick_durations.push(duration * 1_000);
-        durations_ms.push(duration);
+    // Express picture ticks in microseconds (timescale 1_000_000) so sub-ms
+    // Matroska timestamp scales (such as NTSC 41.708 ms) stay accurate without
+    // overflowing u64 or mis-scaling `plan_constant_rate`.
+    for (idx, block) in blocks.iter().enumerate() {
+        let dur_ns = block
+            .duration_ns
+            .filter(|&d| d > 0)
+            .or_else(|| {
+                blocks
+                    .get(idx + 1)
+                    .map(|next| next.pts_ns.saturating_sub(block.pts_ns))
+                    .filter(|&d| d > 0)
+            })
+            .unwrap_or(default_dur_ns);
+        let rel_us = (block.pts_ns.saturating_sub(first_ns) + 500) / 1_000;
+        let dur_us = ((dur_ns + 500) / 1_000).max(1);
+        let dur_ms = ((dur_ns + 500_000) / 1_000_000).max(1);
+        tick_pts.push(rel_us);
+        tick_durations.push(dur_us);
+        durations_ms.push(dur_ms);
     }
-    let distinct: BTreeSet<u64> = durations_ms.iter().copied().collect();
-    let duration_ms = demuxed.duration_ms.max(
-        blocks
-            .last()
-            .map(|block| block.pts_ms + block.duration_ms.unwrap_or(0))
-            .unwrap_or(0),
-    );
+    let distinct: BTreeSet<u64> = tick_durations.iter().copied().collect();
+    let total_ticks_us = tick_pts
+        .last()
+        .zip(tick_durations.last())
+        .map(|(&p, &d)| p + d)
+        .unwrap_or(0);
+    let duration_ms = ((total_ticks_us + 500) / 1_000)
+        .max((index.duration_ns + 500_000) / 1_000_000)
+        .max(1);
 
     let mut audio_tracks = Vec::new();
-    for track in demuxed.tracks.iter().filter(|track| track.track_type == 2) {
+    for track in index.audio_tracks() {
+        let first_audio_ns = index
+            .track_frames(track.track_number)
+            .iter()
+            .map(|f| f.pts_ns)
+            .min()
+            .unwrap_or(0);
         audio_tracks.push(AudioTrackInfo {
             name: track.name.clone(),
             language: String::from_utf8_lossy(&track.language).to_string(),
             codec: track.codec_id.clone(),
             sample_rate: track.sample_rate,
             channels: track.channels,
-            start_delay_ms: 0,
+            start_delay_ticks: first_audio_ns,
+            start_delay_timescale: 1_000_000_000,
+            start_delay_ms: (first_audio_ns + 500_000) / 1_000_000,
         });
     }
 
     let frames = tick_pts.len();
     let nominal_rate = if video.default_duration_ns > 0 {
         FrameRate::new(1_000_000_000, video.default_duration_ns as u32)
+    } else if total_ticks_us > 0 && frames > 0 {
+        FrameRate::new(
+            (frames as u64).saturating_mul(1_000_000).min(u64::from(u32::MAX)) as u32,
+            total_ticks_us.min(u64::from(u32::MAX)).max(1) as u32,
+        )
     } else {
         FrameRate::whole(24)
     };
-    let average_rate = if duration_ms > 0 && frames > 0 {
-        FrameRate::new(frames as u32 * 1_000, duration_ms as u32)
+    let average_rate = if total_ticks_us > 0 && frames > 0 {
+        FrameRate::new(
+            (frames as u64).saturating_mul(1_000_000).min(u64::from(u32::MAX)) as u32,
+            total_ticks_us.min(u64::from(u32::MAX)).max(1) as u32,
+        )
     } else {
         nominal_rate
     };
@@ -381,20 +428,14 @@ fn analyze_matroska(path: &Path) -> R<SourceTiming> {
         shortest_frame_ms: durations_ms.iter().copied().min().unwrap_or(0),
         longest_frame_ms: durations_ms.iter().copied().max().unwrap_or(0),
         duration_ms,
-        start_delay_ms: 0,
+        start_delay_ticks: first_ns,
+        start_delay_timescale: 1_000_000_000,
+        start_delay_ms: (first_ns + 500_000) / 1_000_000,
         audio_tracks,
-        tick_timescale: 1_000,
+        tick_timescale: 1_000_000,
         tick_pts,
         tick_durations,
     })
-}
-
-/// The length of one Matroska block when the block carries none of its own.
-fn default_block_duration_ms(default_duration_ns: u64) -> u64 {
-    if default_duration_ns == 0 {
-        return 40;
-    }
-    ((default_duration_ns + 500_000) / 1_000_000).max(1)
 }
 
 /// How the source's pictures land on a constant frame rate.

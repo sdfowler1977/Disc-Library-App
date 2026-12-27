@@ -1517,6 +1517,93 @@ fn persisted_stale_custom_default_preset_loads_cleanly_while_writes_stay_strict(
 }
 
 #[test]
+fn broadcast_streaming_discovery_and_ingest_settings_are_accessible_and_tunable_in_both_modes() {
+    let required_both_mode_keys = [
+        // Streaming / Broadcast Studio floor
+        "studio.studio_mode",
+        "studio.auto_record_when_streaming",
+        "studio.snapping_enabled",
+        "stream.protocol",
+        "stream.service",
+        "stream.server",
+        "stream.extra_endpoints",
+        "stream.whip_bearer_token",
+        "stream.auto_reconnect",
+        "stream.dynamic_bitrate",
+        "stream.vod_track_enabled",
+        "output.container",
+        "output.video_encoder",
+        "output.rate_control",
+        "output.video_bitrate_kbps",
+        "output.video_max_bitrate_kbps",
+        "output.qp_crf",
+        "output.multipass",
+        "output.keyframe_interval_sec",
+        "output.bframes",
+        "output.replay_buffer_enabled",
+        "output.virtual_camera_enabled",
+        "output.record_audio_tracks",
+        "recording.pause_enabled",
+        "recording.chapter_markers_enabled",
+        "audio.sample_rate_hz",
+        "audio.bit_depth",
+        "audio.sync_offset_ms",
+        "audio.auto_sync_enabled",
+        "audio.sync_reference_path",
+        "audio.noise_gate_enabled",
+        "audio.compressor_enabled",
+        "audio.limiter_enabled",
+        "audio.eq_enabled",
+        "video.canvas_width",
+        "video.canvas_height",
+        "video.fps_num",
+        "video.fps_den",
+        "video.transition_duration_ms",
+        "nle.write_nclx_colr_atom",
+        "nle.gop_aligned_render",
+        // Stream capture / Scheduler / Radio & Podcast discovery floor
+        "stream.scheduler_enabled",
+        "stream.scheduler_poll_secs",
+        "stream.podcast_auto_sync",
+        "stream.wishlist_auto_match",
+        "capture.auto_skip_ads",
+        "capture.auto_chapter_markers",
+        // Optical & legacy tape preservation floor
+        "disc.multi_language_audio",
+        "disc.keep_subtitles",
+        "vhs.tbc_enabled",
+        "vhs.dropout_concealment",
+    ];
+
+    for mode in [Mode::Basic, Mode::Professional] {
+        let mut reg = SettingsRegistry::new();
+        reg.set_mode(mode);
+        let visible: std::collections::HashSet<&str> = reg
+            .descriptors()
+            .iter()
+            .filter(|d| d.visible_modes.contains(&mode))
+            .map(|d| d.key)
+            .collect();
+        for key in required_both_mode_keys {
+            assert!(
+                visible.contains(key),
+                "setting {key} must be accessible in {mode:?} mode"
+            );
+            // Verify the key is genuinely tunable in this mode by writing back its own default.
+            let default_val = reg.get(key).unwrap().clone();
+            reg.set_user(key, default_val).unwrap_or_else(|e| {
+                panic!("setting {key} must be tunable in {mode:?} mode: {e}")
+            });
+        }
+        assert!(
+            reg.audit().is_empty(),
+            "registry must remain audit-clean in {mode:?}: {:?}",
+            reg.audit()
+        );
+    }
+}
+
+#[test]
 fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
     let mut registry = SettingsRegistry::new();
 
@@ -1621,4 +1708,43 @@ fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
         settings_registry::resolve_audio_track_language(Some(&registry), 3, *b"und"),
         *b"fra"
     );
+}
+
+#[test]
+fn premiere_ingest_settings_enforce_exact_schema_numeric_bounds_and_workers() {
+    let mut reg = SettingsRegistry::new();
+    // Registry audit passes cleanly with zero findings on premiere_ingest.*.
+    let findings = reg.audit();
+    assert!(
+        findings.iter().all(|f| !f.key.starts_with("premiere_ingest.")),
+        "unexpected audit findings for premiere_ingest settings: {findings:?}"
+    );
+
+    // target_bitrate and max_bitrate require 1..=u32::MAX.
+    for key in ["premiere_ingest.target_bitrate", "premiere_ingest.max_bitrate"] {
+        assert!(reg.set_user(key, SettingValue::Int(0)).is_err(), "{key} must refuse 0");
+        assert!(reg.set_user(key, SettingValue::Int(-1)).is_err(), "{key} must refuse -1");
+        assert!(
+            reg.set_user(key, SettingValue::Int(i64::from(u32::MAX) + 1)).is_err(),
+            "{key} must refuse u32::MAX + 1"
+        );
+        assert!(reg.set_user(key, SettingValue::Int(1)).is_ok(), "{key} must accept 1");
+        assert!(
+            reg.set_user(key, SettingValue::Int(i64::from(u32::MAX))).is_ok(),
+            "{key} must accept u32::MAX"
+        );
+    }
+
+    // crf requires 0..=51.
+    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(-1)).is_err());
+    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(52)).is_err());
+    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(255)).is_err());
+    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(0)).is_ok());
+    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(51)).is_ok());
+
+    // workers accepts 0 (auto) and any positive u32 (runtime configurable, uncapped).
+    assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(-1)).is_err());
+    assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(0)).is_ok());
+    assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(16)).is_ok());
+    assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(64)).is_ok());
 }

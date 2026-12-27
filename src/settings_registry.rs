@@ -2058,7 +2058,7 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             ValueType::Text,
             Unit::Choice,
             SettingValue::Text("vbr".to_owned()),
-            Rule::Choice(&["vbr", "cbr", "cqp"]),
+            Rule::Choice(&["vbr", "vbr_2pass", "cbr", "crf", "cqp"]),
             PROFESSIONAL_ONLY,
             2,
         ),
@@ -4276,6 +4276,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "dvd_remote",
+        "DVD or Blu-ray virtual remote and live playback engine. Accepts directories, ISO/IMG images, or optical drives; supports inspect, status, press, jump, keymap, frame export, and native remote window control.",
+        r#"{"contract_version":2}"#,
+    ),
+    (
         "vhs_calibration",
         "Tape calibration (source, output, size, levels, setup, border, chroma, delay limit, reference, crop border)",
         r#"{}"#,
@@ -4321,6 +4326,8 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
     ),
 ];
+
+pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
@@ -4457,6 +4464,60 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    for (key, label, value) in [
+        (
+            "dvd_remote.auto_skip_warnings",
+            "Skip the disc structure warnings the virtual remote reports",
+            false,
+        ),
+        (
+            "dvd_remote.resume_last_position",
+            "Resume the last playback position when the virtual remote reopens a disc",
+            false,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(value),
+            Rule::Boolean,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label) in [
+        (
+            "dvd_remote.default_audio_language",
+            "Default audio language the virtual remote selects when a title starts",
+        ),
+        (
+            "dvd_remote.default_subtitle_language",
+            "Default subtitle language the virtual remote selects when a title starts",
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    entries.push(descriptor(
+        "dvd_remote.repeat_delay_ms",
+        "Repeat delay of the virtual remote in milliseconds",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(DVD_REMOTE_REPEAT_DELAY_MS),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
     // The caption conform runs on exact rational frame rates named by label;
     // the captions operation validates the label against the standards it
     // knows and refuses one it cannot conform to.
@@ -4693,7 +4754,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::None,
         SettingValue::Int(8_000),
-        Rule::Positive,
+        Rule::PositiveU32,
         BOTH_MODES,
         1,
     ));
@@ -4703,7 +4764,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::None,
         SettingValue::Int(12_000),
-        Rule::Positive,
+        Rule::PositiveU32,
         BOTH_MODES,
         1,
     ));
@@ -4713,7 +4774,10 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::None,
         SettingValue::Int(23),
-        Rule::NonNegative,
+        Rule::BoundedInt {
+            min: i64::from(crate::premiere_ingest::MIN_CRF),
+            max: i64::from(crate::premiere_ingest::MAX_CRF),
+        },
         BOTH_MODES,
         1,
     ));
@@ -4744,6 +4808,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::Choice,
         SettingValue::Text("standard".into()),
         Rule::Choice(crate::premiere_ingest::RESOURCE_MODE_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.workers",
+        "Ingest parallel frame workers (zero auto)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
         BOTH_MODES,
         1,
     ));
@@ -5220,6 +5294,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "prores_proxy",
                 "prores_lt",
                 "prores_422",
+                "prores_422_hq",
                 "prores_hq",
                 "ffv1",
                 "mjpeg",
@@ -5592,6 +5667,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.dynamic_bitrate", "Adaptive congestion bitrate", false),
         ("stream.low_latency_network", "Low-latency network pacing", true),
         ("stream.vod_track_enabled", "Separate archive audio track", false),
+        ("stream.scheduler_enabled", "Background stream recording scheduler", true),
+        ("stream.podcast_auto_sync", "Auto-download subscribed podcast episodes", true),
+        ("stream.wishlist_auto_match", "Auto-fulfill radio and podcast capture wishlist", true),
         ("output.auto_remux_mp4", "Remux finished recordings to MP4", false),
         ("output.psycho_visual_tuning", "Psychovisual encoder tuning", true),
         ("output.replay_buffer_enabled", "Enable live replay buffer", true),
@@ -5602,6 +5680,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.compressor_enabled", "Audio downward compressor", false),
         ("audio.limiter_enabled", "Master true-peak limiter", true),
         ("audio.eq_enabled", "Parametric channel equalizer", false),
+        ("audio.auto_sync_enabled", "Waveform auto-sync against reference file", false),
         ("capture.auto_grab", "Find the playing window or game", false),
         ("capture.auto_crop", "Remove black bars on every edge", false),
         ("capture.auto_upscale", "Improve picture size without shrinking it", false),
@@ -5660,6 +5739,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream.reconnect_max_retries", "Stream reconnect attempts", 20, Unit::Count, Rule::NonNegative),
         ("stream.audio_track", "Primary stream audio track", 1, Unit::Count, Rule::Positive),
         ("stream.vod_track_index", "Archive audio track index", 2, Unit::Count, Rule::Positive),
+        ("stream.scheduler_poll_secs", "Stream scheduler poll interval", 15, Unit::Seconds, Rule::Positive),
         ("output.video_bitrate_kbps", "Output video bitrate", 8000, Unit::KilobitsPerSecond, Rule::Positive),
         ("output.video_max_bitrate_kbps", "Output peak video bitrate (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
         ("output.buffer_size_kbps", "Rate-control VBV buffer (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
@@ -5767,6 +5847,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("audio.desktop_device_2", "Desktop audio input 2", "Disabled"),
         ("audio.mic_device_1", "Microphone auxiliary input 1", "Default"),
         ("audio.mic_device_2", "Microphone auxiliary input 2", "Disabled"),
+        ("audio.sync_reference_path", "Waveform auto-sync reference media path", ""),
         ("hotkeys.start_record", "Hotkey: Start recording", "Ctrl+Shift+R"),
         ("hotkeys.stop_record", "Hotkey: Stop recording", "Ctrl+Shift+S"),
         ("hotkeys.pause_record", "Hotkey: Pause recording", "Ctrl+Shift+P"),
@@ -6000,6 +6081,8 @@ pub fn setting_category(key: &str) -> &'static str {
     {
         "nle_color"
     } else if key.starts_with("disc.")
+        || key == "dvd_remote"
+        || key.starts_with("dvd_remote.")
         || key.starts_with("vhs.")
         || key.starts_with("organizer.")
         || key.starts_with("compute.")

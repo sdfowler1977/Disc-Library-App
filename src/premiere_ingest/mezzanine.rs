@@ -17,10 +17,13 @@ use crate::media_pipeline::mp4::{
     open_unique_scratch_file, read_tracks, Mp4Brand, Mp4Track, Mp4Writer,
 };
 use crate::media_pipeline::prores::{ProResEncoder, ProResProfile};
-use crate::media_pipeline::types::MediaTags;
+use crate::media_pipeline::source::{detect, SourceKind};
+use crate::media_pipeline::types::{MediaTags, MemoryPolicy};
+use crate::memory_budget::{BudgetPolicy, ResourceMode};
 
 use super::cfr::{self, FrameRate};
 use super::dnxhr::DnxhrEncoder;
+use super::mkv_source::{MkvIndex, MkvVideoStream};
 use super::presets::{MezzanineCodec, RateControl};
 use super::{IngestRequest, R};
 
@@ -66,10 +69,39 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
         None => super::presets::resolve_codec_and_rate_with(request, options.default_codec)?,
     };
     let mode = super::resolve_resource_mode(request.resource_mode.as_deref())?;
-    let workers = super::worker_count(mode);
+    let workers = super::resolve_worker_count(mode, request.workers);
+    let policy = crate::memory_budget::system_policy_for(mode);
 
-    let mut tracks = read_tracks(&input)?;
-    let (timing, timeline) = cfr::analyze_mp4(&input, &tracks)?;
+    let kind = detect(&input)?;
+    let (timing, mut source) = match kind {
+        SourceKind::Mp4 => {
+            let mut tracks = read_tracks(&input)?;
+            let (timing, timeline) = cfr::analyze_mp4(&input, &tracks)?;
+            let index = tracks
+                .iter()
+                .position(Mp4Track::is_video)
+                .ok_or("Missing picture track")?;
+            let video_track = tracks.remove(index);
+            let file =
+                File::open(&input).map_err(|e| format!("Cannot open {}: {e}", input.display()))?;
+            let stream = video_stream(&input, file, video_track, timeline, None)?;
+            (timing, OpenedSource::Mp4 { stream, audio_tracks: tracks })
+        }
+        SourceKind::Matroska => {
+            let index = MkvIndex::open(&input)?;
+            let timing = cfr::analyze_matroska_index(&input, &index)?;
+            let stream = MkvVideoStream::open(&input, &index)?;
+            (timing, OpenedSource::Matroska { stream, index })
+        }
+        other => {
+            return Err(format!(
+                "premiere_ingest: {} is a {:?} source; the ingest pre-work reads QuickTime, MP4 and Matroska sources",
+                input.display(),
+                other
+            ));
+        }
+    };
+
     let rate = match request.frame_rate.as_deref() {
         Some(raw) => cfr::resolve_rate(raw)?,
         None => timing.nominal_rate,
@@ -103,19 +135,15 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
         None
     };
 
-    let index = tracks
-        .iter()
-        .position(Mp4Track::is_video)
-        .ok_or("Missing picture track")?;
-    let file = File::open(&input).map_err(|e| format!("Cannot open {}: {e}", input.display()))?;
-    let mut stream = video_stream(&input, file, tracks.remove(index), timeline, None)?;
     let mut avc = if codec == MezzanineCodec::H264 {
-        Some(Avc::new(&mut primary, &output, rate, rate_control)?)
+        Some(Avc::new(&mut primary, &output, rate, rate_control, mode)?)
     } else {
         None
     };
     let source_size = (timing.width as usize, timing.height as usize);
-    for_each_batch(&mut stream, &plan, workers, |frames, runs| {
+    let (batch_frames, _video_lease) =
+        negotiate_video_batch_reservation(&policy, source_size, (width as usize, height as usize), workers)?;
+    for_each_batch(&mut source, &plan, batch_frames, |frames, runs| {
         if let Some(proxy) = &mut linked {
             proxy.write_intra(source_size, frames, runs, workers)?;
         }
@@ -129,6 +157,7 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
         }
         Ok(())
     })?;
+    drop(_video_lease);
     if let Some(avc) = avc {
         avc.finish(&mut primary.writer, &plan)?;
     }
@@ -136,18 +165,36 @@ pub fn render_with(request: &IngestRequest, options: &RenderOptions) -> R<Value>
     if let Some(proxy) = &mut linked {
         movies.push(&mut proxy.writer);
     }
-    let (sound, stem_report) = super::stems::write_tracks(
-        stream.into_file(),
-        &input,
-        &tracks,
-        &timing,
-        rate,
-        &plan,
-        &mut movies,
-        stems
-            .as_ref()
-            .map(|(path, layout)| (path.as_path(), *layout)),
-    )?;
+    let stem_target = stems
+        .as_ref()
+        .map(|(path, layout)| (path.as_path(), *layout));
+    let (sound, stem_report) = match source {
+        OpenedSource::Mp4 {
+            stream,
+            audio_tracks,
+        } => super::stems::write_tracks_with_policy(
+            stream.into_file(),
+            &input,
+            &audio_tracks,
+            &timing,
+            rate,
+            &plan,
+            &policy,
+            &mut movies,
+            stem_target,
+        )?,
+        OpenedSource::Matroska { stream, index } => super::stems::write_mkv_tracks_with_policy(
+            stream.into_file(),
+            &input,
+            &index,
+            &timing,
+            rate,
+            &plan,
+            &policy,
+            &mut movies,
+            stem_target,
+        )?,
+    };
     let durations = vec![rate.den; plan.output_frames];
     primary.writer.set_video_durations(&durations)?;
     let proxy_report = if let Some(mut proxy) = linked {
@@ -310,10 +357,63 @@ impl Rendition {
     }
 }
 
+enum OpenedSource {
+    Mp4 {
+        stream: Mp4MediaStream,
+        audio_tracks: Vec<Mp4Track>,
+    },
+    Matroska {
+        stream: MkvVideoStream,
+        index: MkvIndex,
+    },
+}
+
+impl OpenedSource {
+    fn next_frame(&mut self) -> R<Option<DecodedMp4VideoFrame>> {
+        match self {
+            Self::Mp4 { stream, .. } => stream.next_frame(),
+            Self::Matroska { stream, .. } => stream.next_frame(),
+        }
+    }
+}
+
+fn negotiate_video_batch_reservation(
+    policy: &BudgetPolicy,
+    source_size: (usize, usize),
+    output_size: (usize, usize),
+    workers: usize,
+) -> R<(usize, Option<crate::memory_budget::DispatchLease>)> {
+    let workers = workers.max(1);
+    let src_bytes = (source_size.0 as u64)
+        .saturating_mul(source_size.1 as u64)
+        .saturating_mul(3)
+        / 2;
+    let out_bytes = (output_size.0 as u64)
+        .saturating_mul(output_size.1 as u64)
+        .saturating_mul(4);
+    let per_frame = src_bytes.saturating_add(out_bytes).max(1);
+    if policy.mode.is_yolo() {
+        return Ok((workers, None));
+    }
+    let mut batch = workers;
+    loop {
+        let needed = per_frame.saturating_mul(batch as u64);
+        match super::stems::reserve_for_policy(policy, needed, "video frame batch") {
+            Ok(lease) => return Ok((batch, lease)),
+            Err(err) => {
+                if batch <= 1 {
+                    return Err(err);
+                }
+                batch = (batch / 2).max(1);
+            }
+        }
+    }
+}
+
 /// Decode each source picture once, including when several locked output
 /// frames share it. Only one worker batch of decoded frames is retained.
 fn for_each_batch(
-    stream: &mut Mp4MediaStream,
+    stream: &mut OpenedSource,
     plan: &cfr::RatePlan,
     workers: usize,
     mut emit: impl FnMut(&[DecodedMp4VideoFrame], &[(usize, usize)]) -> R<()>,
@@ -673,6 +773,7 @@ impl Avc {
         path: &Path,
         rate: FrameRate,
         mode: Option<RateControl>,
+        resource_mode: ResourceMode,
     ) -> R<Self> {
         let target = mode
             .and_then(|rc| rc.target_bitrate())
@@ -704,6 +805,11 @@ impl Avc {
         output
             .writer
             .set_video_codec(*b"avc1", *b"avcC", encoder.avcc_record());
+        let mem_policy = match resource_mode {
+            ResourceMode::Standard => MemoryPolicy::Standard,
+            ResourceMode::Performance => MemoryPolicy::Performance,
+            ResourceMode::Yolo => MemoryPolicy::Yolo,
+        };
         Ok(Self {
             encoder,
             width,
@@ -711,10 +817,7 @@ impl Avc {
             rate,
             replay,
             encoded: 0,
-            topology: ComputeTopology::discover(
-                crate::media_pipeline::types::MemoryPolicy::Standard,
-                false,
-            ),
+            topology: ComputeTopology::discover(mem_policy, false),
         })
     }
 

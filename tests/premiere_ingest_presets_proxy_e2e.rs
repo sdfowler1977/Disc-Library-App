@@ -1146,6 +1146,10 @@ fn the_operations_widget_declares_the_operation_with_the_fields_it_reads() {
     let control = document["controls"]["premiere_ingest"]
         .as_object()
         .expect("the widget declares the premiere ingest control");
+    assert!(
+        document["controls"]["dvd_remote"].is_object(),
+        "upstream dvd_remote control must remain intact after merge"
+    );
     assert_eq!(control["label"], json!("Premiere ingest"));
     assert_eq!(
         control["actions"],
@@ -1198,6 +1202,7 @@ fn the_operations_widget_declares_the_operation_with_the_fields_it_reads() {
         "stem_layout",
         "proxy_scale",
         "resource_mode",
+        "workers",
     ] {
         assert!(
             named.contains(expected),
@@ -1215,4 +1220,622 @@ fn the_operations_widget_declares_the_operation_with_the_fields_it_reads() {
     let canonical = serde_json::to_string(&body).expect("the widget is serialisable");
     let digest = format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()));
     assert_eq!(declared.as_str().unwrap_or(""), digest);
+}
+
+#[test]
+fn streaming_audio_stays_within_standard_budget_and_enforces_ceilings() {
+    use disc_library::memory_budget::{BudgetPolicy, Ceiling, MemoryCapacity, ResourceMode};
+    use premiere_ingest::cfr::{analyze_source, plan_constant_rate, FrameRate};
+    use premiere_ingest::stems::{
+        audio_streaming_working_bytes, decode_tracks_with_policy, write_tracks_with_policy,
+        StemLayout, STREAM_BLOCK_FRAMES,
+    };
+
+    // Even for a 4-hour 8-channel track written to master + proxy + stems,
+    // streaming working memory stays tiny (< 2 MiB vs > 41 GiB unstreamed).
+    let working =
+        audio_streaming_working_bytes(8, STREAM_BLOCK_FRAMES, Some(StemLayout::Track), 2, 16_384);
+    assert!(
+        working < 2 * 1024 * 1024,
+        "streaming working set must stay bounded, got {working} bytes"
+    );
+
+    let dir = scratch("f2-budget");
+    let source = dir.join("source.mov");
+    build_source(&source);
+    let tracks = read_tracks(&source).expect("tracks read");
+    let timing = analyze_source(&source).expect("timing analyzes");
+    let rate = FrameRate::whole(24);
+    let plan = plan_constant_rate(&timing, rate).expect("plan succeeds");
+
+    // A tight Standard ceiling below the minimum streaming working set must be
+    // refused truthfully instead of silently exceeding the R16 ceiling.
+    let tight_standard = BudgetPolicy::with_ceiling(
+        ResourceMode::Standard,
+        MemoryCapacity::new(32u64 << 30, 16u64 << 30, 0, 0, false),
+        2u64 << 30,
+        Ceiling::Bytes(32 * 1024),
+    );
+    let file = fs::File::open(&source).expect("source opens");
+    let refused = write_tracks_with_policy(
+        file,
+        &source,
+        &tracks,
+        &timing,
+        rate,
+        &plan,
+        &tight_standard,
+        &mut [],
+        Some((dir.join("tight").as_path(), StemLayout::Track)),
+    )
+    .expect_err("tight Standard ceiling refuses oversized working set");
+    assert!(
+        refused.contains("ceiling") || refused.contains("budget"),
+        "expected memory ceiling error, got: {refused}"
+    );
+
+    // Full-track materialization via decode_tracks_with_policy also enforces
+    // Standard mode's ceiling rather than allocating unbounded RAM.
+    let refused_decode = decode_tracks_with_policy(&source, &tight_standard)
+        .expect_err("full-track decode refuses when track exceeds Standard ceiling");
+    assert!(
+        refused_decode.contains("ceiling"),
+        "expected memory ceiling error, got: {refused_decode}"
+    );
+
+    // Standard mode on a 32 GiB host (16 GiB ceiling) streams cleanly.
+    let standard_32g = BudgetPolicy::new(
+        ResourceMode::Standard,
+        MemoryCapacity::new(32u64 << 30, 16u64 << 30, 0, 0, false),
+    );
+    let file = fs::File::open(&source).expect("source opens");
+    let (_, report) = write_tracks_with_policy(
+        file,
+        &source,
+        &tracks,
+        &timing,
+        rate,
+        &plan,
+        &standard_32g,
+        &mut [],
+        Some((dir.join("standard_ok").as_path(), StemLayout::Track)),
+    )
+    .expect("Standard 32 GiB policy streams stems cleanly");
+    assert_eq!(report["files"].as_array().map(Vec::len), Some(2));
+
+    // YOLO mode lifts software budget caps even when synthetic capacity is tiny.
+    let yolo_policy = BudgetPolicy::with_ceiling(
+        ResourceMode::Yolo,
+        MemoryCapacity::new(64 * 1024, 64 * 1024, 0, 0, false),
+        0,
+        Ceiling::Bytes(32 * 1024),
+    );
+    let file = fs::File::open(&source).expect("source opens");
+    let (_, yolo_report) = write_tracks_with_policy(
+        file,
+        &source,
+        &tracks,
+        &timing,
+        rate,
+        &plan,
+        &yolo_policy,
+        &mut [],
+        Some((dir.join("yolo_ok").as_path(), StemLayout::Track)),
+    )
+    .expect("YOLO lifts software memory caps");
+    assert_eq!(yolo_report["files"].as_array().map(Vec::len), Some(2));
+}
+
+#[test]
+fn numeric_bounds_match_mcp_schema_across_core_presets_defaults_and_registry() {
+    use premiere_ingest::presets::{resolve_codec_and_rate, RateControl};
+    use premiere_ingest::IngestRequest;
+
+    // Invalid numeric values outside advertised MCP schema bounds must be
+    // refused consistently across every surface.
+    for (field, bad_val) in [
+        ("target_bitrate", json!(0)),
+        ("max_bitrate", json!(0)),
+        ("crf", json!(52)),
+        ("crf", json!(255)),
+    ] {
+        let mut fields = serde_json::Map::new();
+        fields.insert("action".into(), json!("render"));
+        fields.insert(field.into(), bad_val.clone());
+        assert!(
+            IngestRequest::validate_fields(&fields).is_err(),
+            "validate_fields must reject {field}={bad_val}"
+        );
+        assert!(
+            premiere_ingest::operation(&Value::Object(fields)).is_err(),
+            "operation must reject {field}={bad_val}"
+        );
+        let mut defaults = serde_json::Map::new();
+        defaults.insert(field.into(), bad_val.clone());
+        assert!(
+            premiere_ingest::validate_defaults(&defaults).is_err(),
+            "validate_defaults must reject {field}={bad_val}"
+        );
+        assert!(
+            premiere_ingest::validate_default_field(field, bad_val.clone()).is_err(),
+            "validate_default_field must reject {field}={bad_val}"
+        );
+    }
+
+    // Preset / RateControl construction enforces the exact same bounds.
+    assert!(RateControl::parse("vbr_1pass", Some(0), None, None).is_none());
+    assert!(RateControl::parse("vbr_1pass", Some(1_000), Some(0), None).is_none());
+    assert!(RateControl::parse("vbr_2pass", Some(0), None, None).is_none());
+    assert!(RateControl::parse("vbr_2pass", Some(1_000), Some(0), None).is_none());
+    assert!(RateControl::parse("crf", None, None, Some(52)).is_none());
+    assert!(RateControl::parse("cqp", None, None, Some(52)).is_none());
+
+    let bad_req: IngestRequest = serde_json::from_value(json!({
+        "action": "render",
+        "rate_control": "crf",
+        "crf": 52
+    }))
+    .expect("request parses");
+    assert!(resolve_codec_and_rate(&bad_req).is_err());
+
+    let bad_br: IngestRequest = serde_json::from_value(json!({
+        "action": "render",
+        "target_bitrate": 0
+    }))
+    .expect("request parses");
+    assert!(resolve_codec_and_rate(&bad_br).is_err());
+
+    // Exact inclusive boundary values (1, 0, 51) are accepted everywhere.
+    assert!(RateControl::parse("vbr_1pass", Some(1), Some(1), None).is_some());
+    assert!(RateControl::parse("crf", None, None, Some(0)).is_some());
+    assert!(RateControl::parse("crf", None, None, Some(51)).is_some());
+    for (field, ok_val) in [
+        ("target_bitrate", json!(1)),
+        ("max_bitrate", json!(1)),
+        ("crf", json!(0)),
+        ("crf", json!(51)),
+    ] {
+        let mut fields = serde_json::Map::new();
+        fields.insert("action".into(), json!("render"));
+        fields.insert(field.into(), ok_val.clone());
+        IngestRequest::validate_fields(&fields)
+            .unwrap_or_else(|e| panic!("validate_fields should accept {field}={ok_val}: {e}"));
+        premiere_ingest::validate_default_field(field, ok_val.clone())
+            .unwrap_or_else(|e| panic!("validate_default_field should accept {field}={ok_val}: {e}"));
+    }
+}
+
+#[test]
+fn matroska_source_works_end_to_end_across_analyze_plan_render_proxy_and_split() {
+    use disc_library::media_pipeline::aac_lc::encode_aac_lc_frame;
+    use disc_library::media_pipeline::mkv::{write_mkv, MkvAudioTrack, MkvPacket, MkvVideoTrack};
+
+    let dir = scratch("f4-mkv");
+    let source = dir.join("vfr_source.mkv");
+
+    // Encode H.264 frames with variable durations matching SOURCE_DURATIONS.
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut config = H264EncoderConfig::new(WIDTH, HEIGHT, SOURCE_RATE, 4_000);
+    config.keyframe_interval = SOURCE_RATE;
+    let mut encoder = RealH264Encoder::with_config(config);
+
+    let mut video_packets = Vec::with_capacity(FRAMES);
+    let mut ts_ms = 0u64;
+    for (index, &dur_ticks) in SOURCE_DURATIONS.iter().enumerate() {
+        let (y, u, v) = picture(index);
+        let dur_ms = u64::from(dur_ticks) * 1_000 / u64::from(SOURCE_RATE);
+        let (coded, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, ts_ms * 1_000, index == 0);
+        video_packets.push(MkvPacket {
+            timestamp_ms: ts_ms,
+            duration_ms: dur_ms,
+            keyframe: coded.keyframe,
+            data: coded.avcc_sample,
+        });
+        ts_ms += dur_ms;
+    }
+    let total_ms = ts_ms;
+
+    // Track 1: 24-bit little-endian stereo PCM.
+    let pcm_samples = tone(SAMPLE_RATE, total_ms, 440.0, 0.0);
+    let mut pcm_bytes = Vec::with_capacity(pcm_samples.len() * 2 * 3);
+    for s in &pcm_samples {
+        let q_l = PcmDepth::Bits24.quantize(*s);
+        let q_r = PcmDepth::Bits24.quantize(-*s);
+        pcm_bytes.extend_from_slice(&q_l.to_le_bytes()[..3]);
+        pcm_bytes.extend_from_slice(&q_r.to_le_bytes()[..3]);
+    }
+    let pcm_track = MkvAudioTrack {
+        codec_id: "A_PCM/INT/LIT".to_owned(),
+        codec_private: Vec::new(),
+        sample_rate: SAMPLE_RATE,
+        channels: 2,
+        bit_depth: 24,
+        language: *b"eng",
+        name: "Dialogue".to_owned(),
+        default_track: true,
+        codec_delay_ns: 0,
+        packets: vec![MkvPacket {
+            timestamp_ms: 0,
+            duration_ms: total_ms,
+            keyframe: true,
+            data: pcm_bytes,
+        }],
+    };
+
+    // Track 2: AAC-LC stereo track encoded by the product's own AAC-LC encoder.
+    let aac_pcm: Vec<i16> = tone(SAMPLE_RATE, total_ms, 330.0, 0.1)
+        .into_iter()
+        .flat_map(|s| {
+            let v = (s * 32_767.0).round() as i16;
+            [v, v]
+        })
+        .collect();
+    let mut aac_history = vec![[0.0; 1024]; 2];
+    let mut aac_packets = Vec::new();
+    for (idx, chunk) in aac_pcm.chunks_exact(1024 * 2).enumerate() {
+        let au = encode_aac_lc_frame(chunk, &mut aac_history, 2, SAMPLE_RATE, 192);
+        aac_packets.push(MkvPacket {
+            timestamp_ms: (idx as u64 * 1024 * 1_000) / u64::from(SAMPLE_RATE),
+            duration_ms: 21,
+            keyframe: true,
+            data: au,
+        });
+    }
+    let aac_track = MkvAudioTrack {
+        codec_id: "A_AAC".to_owned(),
+        codec_private: vec![0x11, 0x90], // 48 kHz, stereo AAC-LC
+        sample_rate: SAMPLE_RATE,
+        channels: 2,
+        bit_depth: 16,
+        language: *b"spa",
+        name: "Music".to_owned(),
+        default_track: false,
+        codec_delay_ns: 0,
+        packets: aac_packets,
+    };
+
+    let video_track_spec = MkvVideoTrack {
+        codec_id: "V_MPEG4/ISO/AVC".to_owned(),
+        codec_private: encoder.avcc_record(),
+        width: WIDTH as u32,
+        height: HEIGHT as u32,
+        fps: (SOURCE_RATE, 1),
+        packets: video_packets,
+    };
+    write_mkv(&source, Some(&video_track_spec), &[pcm_track, aac_track]).expect("write mkv");
+
+    // 1. Analyze
+    let analysis = run(json!({"action": "analyze", "input": source}));
+    assert_eq!(analysis["container"], json!("matroska"));
+    assert_eq!(analysis["frames"], json!(FRAMES));
+    assert_eq!(analysis["variable_frame_rate"], json!(true));
+    assert_eq!(analysis["audio_tracks"].as_array().map(Vec::len), Some(2));
+
+    // 2. Plan
+    let plan = run(json!({"action": "plan", "input": source, "frame_rate": "24"}));
+    assert_eq!(plan["output_frames"], json!(17));
+
+    // 3. Render with linked proxy + stems
+    let master = dir.join("mkv_master.mov");
+    let proxy = dir.join("mkv_proxy.mov");
+    let stems_dir = dir.join("mkv_stems");
+    let rendered = run(json!({
+        "action": "render",
+        "input": source,
+        "output": master,
+        "proxy_output": proxy,
+        "output_dir": stems_dir,
+        "codec": "prores_422",
+        "frame_rate": "24",
+        "proxy_scale": "half",
+    }));
+    assert_eq!(rendered["output_frames"], json!(17));
+    assert_eq!(video_track(&master).sizes.len(), 17);
+    assert_eq!(video_track(&proxy).sizes.len(), 17);
+    assert_eq!(audio_tracks(&master).len(), 2);
+    assert_eq!(audio_tracks(&proxy).len(), 2);
+    let master_frame = first_sample(&master, &video_track(&master));
+    let decoded = decode_prores_frame(&master_frame).expect("rendered MKV frame decodes as ProRes");
+    assert_eq!((decoded.width, decoded.height), (WIDTH, HEIGHT));
+    assert_eq!(rendered["stems"]["files"].as_array().map(Vec::len), Some(2));
+
+    // 4. Standalone proxy from MKV
+    let standalone_proxy = dir.join("mkv_proxy_only.mov");
+    let proxy_report = run(json!({
+        "action": "proxy",
+        "input": source,
+        "output": standalone_proxy,
+        "proxy_scale": "half",
+        "frame_rate": "24",
+    }));
+    assert_eq!(proxy_report["output_frames"], json!(17));
+    assert_eq!(video_track(&standalone_proxy).width, (WIDTH / 2) as u32);
+
+    // 5. Standalone split from MKV
+    let split_dir = dir.join("mkv_split_only");
+    let split_report = run(json!({
+        "action": "split",
+        "input": source,
+        "output_dir": split_dir,
+        "stem_layout": "track",
+        "frame_rate": "24",
+    }));
+    assert_eq!(split_report["files"].as_array().map(Vec::len), Some(2));
+}
+
+#[test]
+fn dnxhr_and_prores_mezzanines_decode_in_production_render_and_proxy_paths() {
+    let dir = scratch("f4-mezzanine-roundtrip");
+    let source = dir.join("source.mov");
+    build_source(&source);
+
+    // Produce 8-bit DNxHR HQ, 10-bit DNxHR HQX, and 10-bit ProRes 422 mezzanines.
+    let dnxhr_hq = dir.join("dnxhr_hq.mov");
+    run(json!({
+        "action": "render",
+        "input": source,
+        "output": dnxhr_hq,
+        "codec": "dnxhr_hq",
+        "frame_rate": "24",
+    }));
+    let dnxhr_hqx = dir.join("dnxhr_hqx.mov");
+    run(json!({
+        "action": "render",
+        "input": source,
+        "output": dnxhr_hqx,
+        "codec": "dnxhr_hqx",
+        "frame_rate": "24",
+    }));
+    let prores_422 = dir.join("prores_422.mov");
+    run(json!({
+        "action": "render",
+        "input": source,
+        "output": prores_422,
+        "codec": "prores_422",
+        "frame_rate": "24",
+    }));
+
+    // Production render + linked proxy + stems from 8-bit DNxHR HQ input.
+    let from_dnxhr = dir.join("from_dnxhr_hq.mov");
+    let from_dnxhr_proxy = dir.join("from_dnxhr_hq_proxy.mov");
+    let report = run(json!({
+        "action": "render",
+        "input": dnxhr_hq,
+        "output": from_dnxhr,
+        "proxy_output": from_dnxhr_proxy,
+        "output_dir": dir.join("dnxhr_stems"),
+        "codec": "h264",
+        "rate_control": "crf",
+        "crf": 20,
+        "proxy_scale": "half",
+    }));
+    assert_eq!(report["output_frames"], json!(17));
+    assert_eq!(video_track(&from_dnxhr).codec, "avc1");
+    assert_eq!(video_track(&from_dnxhr).sizes.len(), 17);
+    assert_eq!(video_track(&from_dnxhr_proxy).width, (WIDTH / 2) as u32);
+    assert_eq!(audio_tracks(&from_dnxhr).len(), 2);
+
+    // Production proxy from 10-bit DNxHR HQX input.
+    let from_hqx_proxy = dir.join("from_dnxhr_hqx_proxy.mov");
+    let hqx_proxy = run(json!({
+        "action": "proxy",
+        "input": dnxhr_hqx,
+        "output": from_hqx_proxy,
+        "proxy_scale": "half",
+    }));
+    assert_eq!(hqx_proxy["output_frames"], json!(17));
+    assert_eq!(video_track(&from_hqx_proxy).width, (WIDTH / 2) as u32);
+
+    // Production render from ProRes 422 input to DNxHR SQ.
+    let from_prores = dir.join("from_prores_to_dnxhr.mov");
+    let prores_rt = run(json!({
+        "action": "render",
+        "input": prores_422,
+        "output": from_prores,
+        "codec": "dnxhr_sq",
+    }));
+    assert_eq!(prores_rt["output_frames"], json!(17));
+    assert_eq!(video_track(&from_prores).codec, "AVdh");
+    let decoded = decode_dnxhr_frame(&first_sample(&from_prores, &video_track(&from_prores)))
+        .expect("DNxHR SQ frame from ProRes input decodes");
+    assert_eq!((decoded.width, decoded.height, decoded.cid), (WIDTH, HEIGHT, 1273));
+}
+
+#[test]
+fn performance_mode_scales_past_eight_cores_and_workers_are_runtime_configurable() {
+    use disc_library::memory_budget::ResourceMode;
+
+    // Performance scales to full host CPU capacity with no 8-worker cap.
+    assert_eq!(premiere_ingest::worker_count_for_cores(ResourceMode::Standard, 1), 1);
+    assert_eq!(premiere_ingest::worker_count_for_cores(ResourceMode::Standard, 16), 8);
+    assert_eq!(premiere_ingest::worker_count_for_cores(ResourceMode::Performance, 1), 1);
+    assert_eq!(premiere_ingest::worker_count_for_cores(ResourceMode::Performance, 16), 16);
+    assert_eq!(premiere_ingest::worker_count_for_cores(ResourceMode::Performance, 32), 32);
+    assert_eq!(premiere_ingest::worker_count_for_cores(ResourceMode::Performance, 64), 64);
+    assert_eq!(premiere_ingest::worker_count_for_cores(ResourceMode::Yolo, 32), 32);
+
+    // Explicit runtime worker overrides work across Standard, Performance, and YOLO.
+    for mode in [ResourceMode::Standard, ResourceMode::Performance, ResourceMode::Yolo] {
+        assert_eq!(
+            premiere_ingest::resolve_worker_count_for_cores(mode, 16, Some(12)),
+            12
+        );
+        assert_eq!(
+            premiere_ingest::resolve_worker_count_for_cores(mode, 16, Some(0)),
+            premiere_ingest::worker_count_for_cores(mode, 16)
+        );
+        assert_eq!(
+            premiere_ingest::resolve_worker_count_for_cores(mode, 16, None),
+            premiere_ingest::worker_count_for_cores(mode, 16)
+        );
+    }
+
+    let status = run(json!({
+        "action": "status",
+        "resource_mode": "performance",
+        "workers": 12,
+    }));
+    assert_eq!(status["workers"], json!(12));
+
+    let dir = scratch("f5-workers");
+    let source = dir.join("source.mov");
+    build_source(&source);
+    let one = dir.join("w1.mov");
+    let three = dir.join("w3.mov");
+    let r1 = run(json!({
+        "action": "render",
+        "input": source,
+        "output": one,
+        "codec": "prores_422",
+        "resource_mode": "standard",
+        "workers": 1,
+    }));
+    let r3 = run(json!({
+        "action": "render",
+        "input": source,
+        "output": three,
+        "codec": "prores_422",
+        "resource_mode": "performance",
+        "workers": 3,
+    }));
+    assert_eq!(r1["workers"], json!(1));
+    assert_eq!(r3["workers"], json!(3));
+    assert_eq!(digest_of(&one), digest_of(&three));
+}
+
+#[test]
+fn sub_millisecond_edit_list_delays_preserve_exact_sample_precision() {
+    use premiere_ingest::stems::exact_offset_samples;
+
+    // 1. Exact rational tick math without integer-millisecond rounding.
+    assert_eq!(
+        exact_offset_samples(35, 48_000, 0, 48_000, 17, 48_000, 48_000),
+        18,
+        "35/48000 - 17/48000 must be exactly 18 samples, not 48 from ms rounding"
+    );
+    assert_eq!(
+        exact_offset_samples(45, 90_000, 0, 48_000, 0, 90_000, 48_000),
+        24,
+        "0.5 ms on 90 kHz clock must be exactly 24 samples at 48 kHz"
+    );
+    assert_eq!(
+        exact_offset_samples(0, 48_000, 13, 48_000, 0, 48_000, 48_000),
+        -13,
+        "elst media_start trim must preserve exact sample count"
+    );
+    assert_eq!(
+        exact_offset_samples(0, 24_000, 0, 48_000, 1001, 24_000, 48_000),
+        -2002,
+        "one 23.976 fps frame delay must be exactly -2002 samples at 48 kHz"
+    );
+
+    // 2. End-to-end QuickTime file with mvhd timescale = 48_000, video elst empty
+    // edit = 17 ticks (0.354 ms -> rounds to 0 ms), audio elst empty edit = 35 ticks
+    // (0.729 ms -> rounds to 1 ms). True relative offset is 18 samples, NOT 48.
+    let dir = scratch("f6-subms");
+    let source = dir.join("subms.mov");
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut config = H264EncoderConfig::new(WIDTH, HEIGHT, 24, 2_000);
+    config.keyframe_interval = 24;
+    let mut encoder = RealH264Encoder::with_config(config);
+
+    let mut writer = Mp4Writer::create(
+        &source,
+        WIDTH as u32,
+        HEIGHT as u32,
+        24,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("writer starts");
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_video_config(encoder.avcc_record());
+    writer.set_picture_rate(24, 1).expect("picture rate");
+    writer.set_video_delay_ms(17).expect("video delay placeholder");
+    let audio_idx = writer.add_audio(AudioTrackSpec::pcm(
+        "Impulse",
+        *b"eng",
+        SAMPLE_RATE,
+        1,
+        PcmDepth::Bits24,
+    ));
+    writer.set_audio_lead_ms(audio_idx, 35);
+
+    for i in 0..4usize {
+        let (y, u, v) = picture(i);
+        let (coded, _) =
+            encoder.encode_yuv420p(&topology, &y, &u, &v, i as u64 * 1_000_000 / 24, i == 0);
+        writer
+            .write_video_sample(&coded.avcc_sample, coded.keyframe)
+            .expect("video frame");
+    }
+    let mut impulse = vec![0.0f32; 8_000];
+    impulse[0] = 0.5;
+    writer.write_pcm_samples(audio_idx, &impulse).expect("audio");
+    writer.finish().expect("finish");
+
+    // Patch mvhd timescale from 1_000 to 48_000 so the written elst empty-edit
+    // durations (17 and 35) represent exact 1/48000s ticks instead of ms.
+    let mut bytes = fs::read(&source).expect("read mov");
+    let mvhd_at = bytes
+        .windows(4)
+        .position(|w| w == b"mvhd")
+        .expect("mvhd box present");
+    // mvhd version 0: 4 (type) + 4 (ver/flags) + 4 (creation) + 4 (mod) = +16 for timescale.
+    assert_eq!(bytes[mvhd_at + 4], 0, "mvhd version 0");
+    assert_eq!(
+        u32::from_be_bytes(bytes[mvhd_at + 16..mvhd_at + 20].try_into().unwrap()),
+        1_000
+    );
+    bytes[mvhd_at + 16..mvhd_at + 20].copy_from_slice(&48_000u32.to_be_bytes());
+    fs::write(&source, &bytes).expect("write patched mov");
+
+    let tracks = read_tracks(&source).expect("tracks parse");
+    let vid = tracks.iter().find(|t| t.is_video()).unwrap();
+    let aud = tracks.iter().find(|t| t.is_audio()).unwrap();
+    assert_eq!((vid.start_delay_ticks, vid.start_delay_timescale), (17, 48_000));
+    assert_eq!((aud.start_delay_ticks, aud.start_delay_timescale), (35, 48_000));
+
+    let split_dir = dir.join("stems");
+    let split = run(json!({
+        "action": "split",
+        "input": source,
+        "output_dir": split_dir,
+        "stem_layout": "track",
+    }));
+    let file_entry = &split["files"][0];
+    assert_eq!(file_entry["offset_samples"], json!(18));
+    let (_, _, _, bits, wav_data) = read_wav(Path::new(file_entry["file"].as_str().unwrap()));
+    assert_eq!(bits, 24);
+    for sample_idx in 0..18usize {
+        assert_eq!(
+            &wav_data[sample_idx * 3..sample_idx * 3 + 3],
+            &[0, 0, 0],
+            "sample {sample_idx} before exact offset 18 must be silent"
+        );
+    }
+    let expected_impulse = PcmDepth::Bits24.quantize(0.5).to_le_bytes();
+    assert_eq!(
+        &wav_data[18 * 3..18 * 3 + 3],
+        &expected_impulse[..3],
+        "impulse must land at exact sample 18, not ms-rounded sample 48"
+    );
+
+    // Linked render also places the impulse at exact sample 18 in the MOV audio track.
+    let rendered = dir.join("rendered.mov");
+    run(json!({
+        "action": "render",
+        "input": source,
+        "output": rendered,
+        "codec": "prores_422",
+    }));
+    let out_audio = audio_tracks(&rendered);
+    let mut f = fs::File::open(&rendered).expect("open rendered");
+    let samples = out_audio[0].read_pcm_samples(&mut f).expect("read rendered pcm");
+    assert!(samples[..18].iter().all(|&s| s == 0.0));
+    assert!(
+        (samples[18] - 0.5).abs() < 1e-4,
+        "expected impulse 0.5 at sample 18, got {}",
+        samples[18]
+    );
 }

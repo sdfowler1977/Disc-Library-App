@@ -18,6 +18,23 @@
 
 use crate::capture_devices::{CaptureRect, R};
 
+/// Format an absolute filesystem path as a percent-encoded RFC 8089 `file://` URI
+/// for `org.freedesktop.FileManager1.ShowFolders`.
+pub fn file_uri_from_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(7 + raw.len());
+    out.push_str("file://");
+    for b in raw.as_bytes() {
+        let keep = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if keep {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
 /// Returns `true` when the active desktop environment advertises Wayland.
 pub fn is_wayland_session() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
@@ -197,6 +214,22 @@ pub mod dbus {
         signature: &str,
         body: &[u8],
     ) -> Vec<u8> {
+        build_method_call_with_fds(serial, destination, path, interface, member, signature, body, 0)
+    }
+
+    /// Build a complete little-endian D-Bus v1 `METHOD_CALL` frame carrying
+    /// `unix_fds` ancillary file descriptors (`HDR_UNIX_FDS`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_method_call_with_fds(
+        serial: u32,
+        destination: &str,
+        path: &str,
+        interface: &str,
+        member: &str,
+        signature: &str,
+        body: &[u8],
+        unix_fds: u32,
+    ) -> Vec<u8> {
         let mut w = Writer::new();
         w.byte(b'l'); // Little-endian
         w.byte(MSG_METHOD_CALL);
@@ -230,6 +263,12 @@ pub mod dbus {
                 h.byte(HDR_SIGNATURE);
                 h.signature("g");
                 h.signature(signature);
+            }
+            if unix_fds > 0 {
+                h.align(8);
+                h.byte(HDR_UNIX_FDS);
+                h.signature("u");
+                h.u32_val(unix_fds);
             }
         });
         w.align(8);
@@ -914,7 +953,7 @@ mod linux_impl {
     use super::{CaptureRect, R};
     use std::ffi::{c_char, c_int, c_void, CString};
     use std::os::fd::RawFd;
-    use std::ptr::{null, null_mut};
+    use std::ptr::null_mut;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -965,6 +1004,7 @@ mod linux_impl {
         fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
         fn connect(fd: c_int, addr: *const SockAddrUn, len: u32) -> c_int;
         fn send(fd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize;
+        fn sendmsg(fd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
         fn recvmsg(fd: c_int, msg: *mut MsgHdr, flags: c_int) -> isize;
         fn close(fd: c_int) -> c_int;
         fn geteuid() -> u32;
@@ -1235,6 +1275,90 @@ mod linux_impl {
             Err(format!("D-Bus {iface}.{member} timed out waiting for reply"))
         }
 
+        fn send_all_with_fd(&self, bytes: &[u8], attach_fd: RawFd) -> R<()> {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            let hdr_size = std::mem::size_of::<CMsgHdr>();
+            let data_len = std::mem::size_of::<RawFd>();
+            let cmsg_len = hdr_size + data_len;
+            let align = std::mem::size_of::<usize>();
+            let space = (cmsg_len + align - 1) & !(align - 1);
+            let mut cbuf = [0u64; 8];
+            debug_assert!(space <= std::mem::size_of_val(&cbuf));
+            let base = cbuf.as_mut_ptr().cast::<u8>();
+            // SAFETY: `cbuf` is 8-byte aligned and larger than `space`.
+            unsafe {
+                *(base as *mut CMsgHdr) = CMsgHdr {
+                    cmsg_len,
+                    cmsg_level: SOL_SOCKET,
+                    cmsg_type: SCM_RIGHTS,
+                };
+                *(base.add(hdr_size) as *mut RawFd) = attach_fd;
+            }
+            let mut iov = IoVec {
+                iov_base: bytes.as_ptr() as P,
+                iov_len: bytes.len(),
+            };
+            let msg = MsgHdr {
+                msg_name: null_mut(),
+                msg_namelen: 0,
+                _pad0: 0,
+                msg_iov: &mut iov,
+                msg_iovlen: 1,
+                msg_control: cbuf.as_mut_ptr().cast(),
+                msg_controllen: space,
+                msg_flags: 0,
+                _pad1: 0,
+            };
+            // SAFETY: `self.fd.0` is an open connected AF_UNIX socket with valid iovec and SCM_RIGHTS control buffer.
+            let n = unsafe { sendmsg(self.fd.0, &msg, 0) };
+            if n <= 0 {
+                return Err("Session D-Bus sendmsg(SCM_RIGHTS) failed".into());
+            }
+            let sent = n as usize;
+            if sent < bytes.len() {
+                self.send_all(&bytes[sent..])?;
+            }
+            Ok(())
+        }
+
+        fn call_with_fd(
+            &mut self,
+            dest: &str,
+            path: &str,
+            iface: &str,
+            member: &str,
+            sig: &str,
+            body: &[u8],
+            attach_fd: RawFd,
+        ) -> R<(DecodedMessage, Vec<RawFd>)> {
+            let serial = self.next_serial;
+            self.next_serial = self.next_serial.wrapping_add(1).max(1);
+            let frame =
+                dbus::build_method_call_with_fds(serial, dest, path, iface, member, sig, body, 1);
+            self.send_all_with_fd(&frame, attach_fd)?;
+            for _ in 0..128 {
+                let (msg, fds) = self.read_message()?;
+                if msg.reply_serial == Some(serial) {
+                    if msg.msg_type == dbus::MSG_ERROR {
+                        for fd in fds {
+                            unsafe { close(fd) };
+                        }
+                        return Err(format!(
+                            "D-Bus {iface}.{member} error: {}",
+                            msg.error_name.as_deref().unwrap_or("unknown")
+                        ));
+                    }
+                    return Ok((msg, fds));
+                }
+                for fd in fds {
+                    unsafe { close(fd) };
+                }
+            }
+            Err(format!("D-Bus {iface}.{member} timed out waiting for reply"))
+        }
+
         fn wait_portal_response(&mut self, request_path: &str) -> R<dbus::PortalScreenCastResponse> {
             for _ in 0..256 {
                 let (msg, fds) = self.read_message()?;
@@ -1367,6 +1491,65 @@ mod linux_impl {
             node_id: node.node_id,
             pw_fd,
         })
+    }
+
+    /// Open a local directory in the desktop file manager natively over the
+    /// Linux session D-Bus without spawning `xdg-open`:
+    /// 1. `org.freedesktop.FileManager1.ShowFolders`
+    /// 2. Fallback: `org.freedesktop.portal.OpenURI.OpenDirectory` with an
+    ///    `SCM_RIGHTS` directory file descriptor.
+    pub fn open_folder_via_dbus(path: &std::path::Path) -> R<()> {
+        use std::os::unix::io::AsRawFd;
+
+        if !path.is_dir() {
+            return Err(format!("Folder does not exist: {}", path.display()));
+        }
+        let canon = path
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut dbus = DbusClient::connect_session()?;
+
+        // Primary: org.freedesktop.FileManager1.ShowFolders(as uris, s startup_id)
+        let uri = super::file_uri_from_path(&canon);
+        let mut fm_body = Writer::new();
+        fm_body.array(4, |a| {
+            a.string(&uri);
+        });
+        fm_body.string("");
+        if let Ok((_, fds)) = dbus.call(
+            "org.freedesktop.FileManager1",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1",
+            "ShowFolders",
+            "ass",
+            &fm_body.buf,
+        ) {
+            for fd in fds {
+                unsafe { close(fd) };
+            }
+            return Ok(());
+        }
+
+        // Fallback: org.freedesktop.portal.OpenURI.OpenDirectory(s parent_window, h fd, a{sv} options)
+        let dir_file = std::fs::File::open(&canon)
+            .map_err(|e| format!("Could not open {}: {e}", canon.display()))?;
+        let mut portal_body = Writer::new();
+        portal_body.string("");
+        portal_body.u32_val(0); // UNIX_FD index 0 in attached SCM_RIGHTS array
+        portal_body.vardict(&[]);
+        let (_, fds) = dbus.call_with_fd(
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.OpenURI",
+            "OpenDirectory",
+            "sha{sv}",
+            &portal_body.buf,
+            dir_file.as_raw_fd(),
+        )?;
+        for fd in fds {
+            unsafe { close(fd) };
+        }
+        Ok(())
     }
 
     // ---- Dynamic `libpipewire-0.3.so.0` C ABI ----
@@ -1803,7 +1986,7 @@ mod linux_impl {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_impl::WaylandPipeWireSession;
+pub use linux_impl::{open_folder_via_dbus, WaylandPipeWireSession};
 
 #[cfg(test)]
 mod tests {
@@ -1927,5 +2110,31 @@ mod tests {
         assert_eq!((cw, ch), (2, 2));
         assert_eq!(&cropped[0..4], &[20, 20, 200, 255]);
         assert_eq!(&cropped[12..16], &[30, 30, 200, 255]);
+    }
+
+    #[test]
+    fn file_uri_encoding_and_dbus_unix_fd_header_roundtrip() {
+        let uri = file_uri_from_path(std::path::Path::new("/media/My Movies #1/100% Real"));
+        assert_eq!(uri, "file:///media/My%20Movies%20%231/100%25%20Real");
+
+        let mut body = dbus::Writer::new();
+        body.string("");
+        body.u32_val(0);
+        body.vardict(&[]);
+        let frame = dbus::build_method_call_with_fds(
+            11,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.OpenURI",
+            "OpenDirectory",
+            "sha{sv}",
+            &body.buf,
+            1,
+        );
+        let decoded = dbus::decode_message(&frame).unwrap();
+        assert_eq!(decoded.serial, 11);
+        assert_eq!(decoded.unix_fds, 1);
+        assert_eq!(decoded.member.as_deref(), Some("OpenDirectory"));
+        assert_eq!(decoded.signature, "sha{sv}");
     }
 }

@@ -926,6 +926,49 @@ pub struct DecodedDnxhrFrame {
     pub cr: Vec<u16>,
 }
 
+impl DecodedDnxhrFrame {
+    /// Convert decoded 4:2:2 (8-bit or 10-bit) planes to 8-bit planar YUV420p.
+    pub fn to_yuv420p_8bit(&self) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let ten_bit = self.bit_depth > 8;
+        let y: Vec<u8> = if ten_bit {
+            self.y
+                .iter()
+                .map(|&v| ((v.min(1023) + 2) >> 2).min(255) as u8)
+                .collect()
+        } else {
+            self.y.iter().map(|&v| v.min(255) as u8).collect()
+        };
+        let cw = self.width / 2;
+        let ch = self.height / 2;
+        let mut u = Vec::with_capacity(cw * ch);
+        let mut v = Vec::with_capacity(cw * ch);
+        for row in 0..ch {
+            let r0 = (row * 2).min(self.height.saturating_sub(1));
+            let r1 = (row * 2 + 1).min(self.height.saturating_sub(1));
+            for x in 0..cw {
+                let c0 = u32::from(self.cb[r0 * cw + x]);
+                let c1 = u32::from(self.cb[r1 * cw + x]);
+                let d0 = u32::from(self.cr[r0 * cw + x]);
+                let d1 = u32::from(self.cr[r1 * cw + x]);
+                let (avg_c, avg_d) = if ten_bit {
+                    (
+                        ((c0.min(1023) + c1.min(1023) + 4) >> 3).min(255) as u8,
+                        ((d0.min(1023) + d1.min(1023) + 4) >> 3).min(255) as u8,
+                    )
+                } else {
+                    (
+                        ((c0.min(255) + c1.min(255) + 1) >> 1).min(255) as u8,
+                        ((d0.min(255) + d1.min(255) + 1) >> 1).min(255) as u8,
+                    )
+                };
+                u.push(avg_c);
+                v.push(avg_d);
+            }
+        }
+        (y, u, v)
+    }
+}
+
 /// Read one VC-3 frame back into a picture.
 pub fn decode_dnxhr_frame(frame: &[u8]) -> R<DecodedDnxhrFrame> {
     if frame.len() < SHORT_HEADER_DATA_OFFSET {
