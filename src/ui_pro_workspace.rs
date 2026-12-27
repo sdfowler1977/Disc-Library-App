@@ -1038,6 +1038,7 @@ impl App {
         };
         let any_solo = !self.pro_solo_tracks.is_empty();
         let any_input_solo = self.pro_solo_tracks.iter().any(|&t| t >= 2);
+        let labels = self.mcp.studio_audio_labels();
 
         for (slot, &(track_id, muted, gain_db)) in tracks
             .iter()
@@ -1056,13 +1057,13 @@ impl App {
                     true
                 };
             let eff_muted = muted || solo_gated;
-            let track_name = match track_id {
+            let track_name = labels.get((track_id - 1) as usize).map(String::as_str).unwrap_or(match track_id {
                 1 => "Master / Desktop",
                 2 => "Mic / Aux 1",
                 3 => "Media / Capture",
                 4 => "Monitoring Bus",
                 _ => "Aux Channel",
-            };
+            });
             let db_label = format!("{:+.1} dB", gain_db);
             c.txt(ix, ry + 1, iw - 146, &format!("T{track_id} {track_name}"), 11, true, if eff_muted { MUTED } else { WHITE });
             c.text(ix + iw - 144, ry + 1, 56, 15, &db_label, 11, false, if gain_db > 0.0 { AMBER } else { SOFT }, 2);

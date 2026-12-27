@@ -26,6 +26,9 @@ use crate::media_pipeline::h264::BaselineH264Decoder;
 use crate::web_page::{PageAudio, WebPageRequest};
 use std::time::{Duration, Instant};
 
+#[path = "application_audio.rs"]
+pub(super) mod application_audio;
+
 /// The kinds of input a Studio scene layer can name (full OBS Studio source
 /// parity — browser view included — plus broadcast SDI, SRT, Network, and WHEP
 /// inputs).

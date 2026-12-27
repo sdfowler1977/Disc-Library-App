@@ -21,6 +21,11 @@ use crate::web_page::{
 use dom::DomArena;
 use eval::Runtime;
 
+/// Per-item byte footprint of a [`JsValue`] for workspace-proportional iterable defaults.
+pub(crate) fn js_value_byte_footprint() -> usize {
+    eval::js_value_byte_footprint()
+}
+
 /// Runtime configuration for executing scripts on one document.
 #[derive(Clone, Debug)]
 pub struct ScriptConfig {

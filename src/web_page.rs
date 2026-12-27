@@ -89,6 +89,12 @@ pub const DEFAULT_JS_TIMEOUT_MS: u64 = 2_000;
 /// The default JavaScript execution timeout in Performance mode when `js_timeout_ms` is zero.
 pub const PERFORMANCE_JS_TIMEOUT_MS: u64 = 10_000;
 
+/// The default JavaScript string output byte limit in Standard mode when `max_js_string_bytes` is zero.
+pub const DEFAULT_MAX_JS_STRING_BYTES: usize = 16 * 1024 * 1024;
+
+/// The default JavaScript array-like iterable item limit in Standard mode when `max_js_iterable_items` is zero.
+pub const DEFAULT_MAX_JS_ITERABLE_ITEMS: usize = 1_000_000;
+
 /// The default Standard-mode fetch timeout duration.
 pub const FETCH_TIMEOUT: Duration = Duration::from_millis(DEFAULT_FETCH_TIMEOUT_MS);
 
@@ -158,6 +164,10 @@ pub struct WebPageRequest {
     pub js_timeout_ms: u64,
     /// Deterministic virtual clock advance in milliseconds for page timers and `requestAnimationFrame` (0 runs immediate timers only).
     pub js_time_advance_ms: u64,
+    /// Maximum JavaScript generated string output size in bytes (0 follows the active resource mode; YOLO is uncapped).
+    pub max_js_string_bytes: u64,
+    /// Maximum JavaScript array-like iterable / array length in items (0 follows the active resource mode; YOLO is uncapped).
+    pub max_js_iterable_items: u64,
 }
 
 impl Default for WebPageRequest {
@@ -179,6 +189,8 @@ impl Default for WebPageRequest {
             max_js_ops: 0,
             js_timeout_ms: 0,
             js_time_advance_ms: 0,
+            max_js_string_bytes: 0,
+            max_js_iterable_items: 0,
         }
     }
 }
@@ -196,20 +208,23 @@ pub struct EffectiveResourceLimits {
     pub max_workers: Option<usize>,
     pub max_js_ops: Option<u64>,
     pub js_timeout: Option<Duration>,
+    pub max_js_string_bytes: Option<usize>,
+    pub max_js_iterable_items: Option<usize>,
 }
 
 /// Resolve the active HTTP body limit, fetch timeout, local/data input byte
 /// limit, render refresh-count bound, shared scheduler worker limit, and
-/// JavaScript operation/timeout budgets against the active resource mode.
-/// Standard applies proportional defaults unless configured, Performance raises
-/// automatic limits to the usable host workspace and core count, and YOLO lifts
-/// all software caps (`None`).
+/// JavaScript operation/timeout/string/iterable budgets against the active
+/// resource mode. Standard applies proportional defaults unless configured,
+/// Performance raises automatic limits to the usable host workspace and core
+/// count, and YOLO lifts all software caps (`None`).
 pub fn effective_resource_limits(
     request: &WebPageRequest,
     policy: &crate::memory_budget::BudgetPolicy,
 ) -> EffectiveResourceLimits {
     use crate::memory_budget::ResourceMode;
     let max_workers = scheduler::effective_worker_limit(request.max_workers, policy);
+    let item_bytes = script::js_value_byte_footprint().max(1);
     match policy.mode {
         ResourceMode::Yolo => EffectiveResourceLimits {
             mode: ResourceMode::Yolo,
@@ -220,6 +235,8 @@ pub fn effective_resource_limits(
             max_workers: None,
             max_js_ops: None,
             js_timeout: None,
+            max_js_string_bytes: None,
+            max_js_iterable_items: None,
         },
         ResourceMode::Standard => {
             let workspace = workspace_for_policy(policy);
@@ -253,6 +270,16 @@ pub fn effective_resource_limits(
             } else {
                 DEFAULT_JS_TIMEOUT_MS
             };
+            let max_js_string_bytes = if request.max_js_string_bytes > 0 {
+                usize::try_from(request.max_js_string_bytes).unwrap_or(usize::MAX)
+            } else {
+                DEFAULT_MAX_JS_STRING_BYTES.min(workspace)
+            };
+            let max_js_iterable_items = if request.max_js_iterable_items > 0 {
+                usize::try_from(request.max_js_iterable_items).unwrap_or(usize::MAX)
+            } else {
+                DEFAULT_MAX_JS_ITERABLE_ITEMS.min((workspace / item_bytes).max(1))
+            };
             EffectiveResourceLimits {
                 mode: ResourceMode::Standard,
                 max_http_bytes: Some(max_http_bytes),
@@ -262,6 +289,8 @@ pub fn effective_resource_limits(
                 max_workers,
                 max_js_ops: Some(max_js_ops),
                 js_timeout: Some(Duration::from_millis(js_timeout_ms)),
+                max_js_string_bytes: Some(max_js_string_bytes),
+                max_js_iterable_items: Some(max_js_iterable_items),
             }
         }
         ResourceMode::Performance => {
@@ -296,6 +325,16 @@ pub fn effective_resource_limits(
             } else {
                 PERFORMANCE_JS_TIMEOUT_MS
             };
+            let max_js_string_bytes = if request.max_js_string_bytes > 0 {
+                usize::try_from(request.max_js_string_bytes).unwrap_or(usize::MAX)
+            } else {
+                workspace
+            };
+            let max_js_iterable_items = if request.max_js_iterable_items > 0 {
+                usize::try_from(request.max_js_iterable_items).unwrap_or(usize::MAX)
+            } else {
+                (workspace / item_bytes).max(1)
+            };
             EffectiveResourceLimits {
                 mode: ResourceMode::Performance,
                 max_http_bytes: Some(max_http_bytes),
@@ -305,6 +344,8 @@ pub fn effective_resource_limits(
                 max_workers,
                 max_js_ops: Some(max_js_ops),
                 js_timeout: Some(Duration::from_millis(js_timeout_ms)),
+                max_js_string_bytes: Some(max_js_string_bytes),
+                max_js_iterable_items: Some(max_js_iterable_items),
             }
         }
     }
@@ -343,6 +384,8 @@ impl WebPageRequest {
         request.max_js_ops = optional_u64(object, "max_js_ops", 0)?;
         request.js_timeout_ms = optional_u64(object, "js_timeout_ms", 0)?;
         request.js_time_advance_ms = optional_u64(object, "js_time_advance_ms", 0)?;
+        request.max_js_string_bytes = optional_u64(object, "max_js_string_bytes", 0)?;
+        request.max_js_iterable_items = optional_u64(object, "max_js_iterable_items", 0)?;
         request.transparent = match object.get("transparent") {
             None => true,
             Some(Value::Bool(flag)) => *flag,
@@ -414,6 +457,8 @@ pub fn scene_source_request(
             ("web_page.max_js_ops", "max_js_ops"),
             ("web_page.js_timeout_ms", "js_timeout_ms"),
             ("web_page.js_time_advance_ms", "js_time_advance_ms"),
+            ("web_page.max_js_string_bytes", "max_js_string_bytes"),
+            ("web_page.max_js_iterable_items", "max_js_iterable_items"),
         ] {
             if object.contains_key(field) {
                 continue;
@@ -5871,6 +5916,8 @@ fn draw_page_inner(
                             max_js_ops: request.max_js_ops,
                             js_timeout_ms: request.js_timeout_ms,
                             js_time_advance_ms: request.js_time_advance_ms,
+                            max_js_string_bytes: request.max_js_string_bytes,
+                            max_js_iterable_items: request.max_js_iterable_items,
                         };
                         let mut sub_warn = Vec::new();
                         if let Ok(sub_page) =
@@ -6110,6 +6157,8 @@ fn status_for_request(request: &WebPageRequest) -> Value {
             "max_js_ops": 0,
             "js_timeout_ms": 0,
             "js_time_advance_ms": 0,
+            "max_js_string_bytes": 0,
+            "max_js_iterable_items": 0,
         },
         "effective_limits": {
             "max_http_bytes": limits.max_http_bytes.map(|v| v as u64),
@@ -6119,6 +6168,8 @@ fn status_for_request(request: &WebPageRequest) -> Value {
             "max_workers": limits.max_workers.map(|v| v as u64),
             "max_js_ops": limits.max_js_ops,
             "js_timeout_ms": limits.js_timeout.map(|d| d.as_millis() as u64),
+            "max_js_string_bytes": limits.max_js_string_bytes.map(|v| v as u64),
+            "max_js_iterable_items": limits.max_js_iterable_items.map(|v| v as u64),
         },
         "scheduler": {
             "live_workers": sched.live_workers,
@@ -6160,6 +6211,8 @@ pub fn operation(value: &Value) -> R<Value> {
             req.max_js_ops = optional_u64(object, "max_js_ops", 0)?;
             req.js_timeout_ms = optional_u64(object, "js_timeout_ms", 0)?;
             req.js_time_advance_ms = optional_u64(object, "js_time_advance_ms", 0)?;
+            req.max_js_string_bytes = optional_u64(object, "max_js_string_bytes", 0)?;
+            req.max_js_iterable_items = optional_u64(object, "max_js_iterable_items", 0)?;
             if let Some(Value::Bool(flag)) = object.get("javascript") {
                 req.javascript = *flag;
             }
@@ -6535,6 +6588,8 @@ mod tests {
         );
         assert_eq!(std_limits.max_input_bytes, Some(DEFAULT_MAX_INPUT_BYTES));
         assert_eq!(std_limits.max_refreshes, Some(DEFAULT_MAX_REFRESHES));
+        assert_eq!(std_limits.max_js_string_bytes, Some(DEFAULT_MAX_JS_STRING_BYTES));
+        assert_eq!(std_limits.max_js_iterable_items, Some(DEFAULT_MAX_JS_ITERABLE_ITEMS));
 
         let perf_limits = effective_resource_limits(
             &defaults,
@@ -6547,6 +6602,12 @@ mod tests {
         );
         assert!(perf_limits.max_input_bytes.unwrap() > std_limits.max_input_bytes.unwrap());
         assert_eq!(perf_limits.max_refreshes, Some(PERFORMANCE_MAX_REFRESHES));
+        assert!(
+            perf_limits.max_js_string_bytes.unwrap() > std_limits.max_js_string_bytes.unwrap()
+        );
+        assert!(
+            perf_limits.max_js_iterable_items.unwrap() > std_limits.max_js_iterable_items.unwrap()
+        );
 
         // Explicit runtime configuration overrides Standard/Performance auto defaults without an upper cap.
         let custom = WebPageRequest {
@@ -6554,6 +6615,8 @@ mod tests {
             fetch_timeout_ms: 120_000,
             max_input_bytes: 256,
             max_refreshes: 500,
+            max_js_string_bytes: 64 * 1024 * 1024,
+            max_js_iterable_items: 2_500_000,
             ..Default::default()
         };
         let custom_std =
@@ -6562,8 +6625,10 @@ mod tests {
         assert_eq!(custom_std.fetch_timeout, Some(Duration::from_secs(120)));
         assert_eq!(custom_std.max_input_bytes, Some(256));
         assert_eq!(custom_std.max_refreshes, Some(500));
+        assert_eq!(custom_std.max_js_string_bytes, Some(64 * 1024 * 1024));
+        assert_eq!(custom_std.max_js_iterable_items, Some(2_500_000));
 
-        // YOLO mode lifts all five software limits to uncapped (None).
+        // YOLO mode lifts all software limits to uncapped (None).
         let yolo_limits =
             effective_resource_limits(&custom, &BudgetPolicy::new(ResourceMode::Yolo, cap));
         assert_eq!(yolo_limits.max_http_bytes, None);
@@ -6571,6 +6636,10 @@ mod tests {
         assert_eq!(yolo_limits.max_input_bytes, None);
         assert_eq!(yolo_limits.max_refreshes, None);
         assert_eq!(yolo_limits.max_workers, None);
+        assert_eq!(yolo_limits.max_js_ops, None);
+        assert_eq!(yolo_limits.js_timeout, None);
+        assert_eq!(yolo_limits.max_js_string_bytes, None);
+        assert_eq!(yolo_limits.max_js_iterable_items, None);
 
         // Verify max_workers scales Standard <= Performance and respects explicit overrides.
         assert!(std_limits.max_workers.unwrap() >= 1);

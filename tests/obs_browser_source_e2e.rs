@@ -156,6 +156,8 @@ fn the_status_action_reports_the_source_surface() {
     assert_eq!(status["defaults"]["max_js_ops"], 0);
     assert_eq!(status["defaults"]["js_timeout_ms"], 0);
     assert_eq!(status["defaults"]["js_time_advance_ms"], 0);
+    assert_eq!(status["defaults"]["max_js_string_bytes"], 0);
+    assert_eq!(status["defaults"]["max_js_iterable_items"], 0);
     let supported = status["supported"].as_array().expect("a supported list");
     assert!(supported.len() >= 8, "the source names what it carries");
     assert!(
@@ -2368,6 +2370,8 @@ fn javascript_controls_are_wired_across_settings_cli_rpc_and_yolo_uncapped() {
         "web_page.max_js_ops",
         "web_page.js_timeout_ms",
         "web_page.js_time_advance_ms",
+        "web_page.max_js_string_bytes",
+        "web_page.max_js_iterable_items",
     ] {
         let desc = registry
             .descriptor(key)
@@ -2399,6 +2403,8 @@ fn javascript_controls_are_wired_across_settings_cli_rpc_and_yolo_uncapped() {
         "max_js_ops:uint",
         "js_timeout_ms:uint",
         "js_time_advance_ms:uint",
+        "max_js_string_bytes:uint",
+        "max_js_iterable_items:uint",
     ] {
         assert!(fields.contains(&field), "operations.dzv3 missing {field}");
     }
@@ -2502,6 +2508,273 @@ fn javascript_controls_are_wired_across_settings_cli_rpc_and_yolo_uncapped() {
     let yolo_status = server.tool_call("web_page", json!({"action": "status"}));
     assert!(yolo_status["structuredContent"]["effective_limits"]["max_js_ops"].is_null());
     assert!(yolo_status["structuredContent"]["effective_limits"]["js_timeout_ms"].is_null());
+    assert!(yolo_status["structuredContent"]["effective_limits"]["max_js_string_bytes"].is_null());
+    assert!(yolo_status["structuredContent"]["effective_limits"]["max_js_iterable_items"].is_null());
+
+    drop(server);
+}
+
+#[test]
+fn js_string_repeat_and_iterable_limits_are_configurable_uncapped_in_yolo_and_never_silently_truncate()
+{
+    let dir = scratch_dir("js-string-iterable-limits");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").unwrap();
+
+    let repeat_page = dir.join("repeat_100001.html");
+    std::fs::write(
+        &repeat_page,
+        r#"<!DOCTYPE html><html><head><title>init</title></head><body><script>document.title = "x".repeat(100001).length.toString();</script></body></html>"#,
+    )
+    .unwrap();
+    let iterable_page = dir.join("iterable_100001.html");
+    std::fs::write(
+        &iterable_page,
+        r#"<!DOCTYPE html><html><head><title>init</title></head><body><script>document.title = Array.from({ length: 100001 }).length.toString();</script></body></html>"#,
+    )
+    .unwrap();
+    let catch_page = dir.join("catch_range_error.html");
+    std::fs::write(
+        &catch_page,
+        r#"<!DOCTYPE html><html><head><title>init</title></head><body><script>try { "x".repeat(100001); document.title = "ok"; } catch (e) { document.title = e.name + ":" + e.message; }</script></body></html>"#,
+    )
+    .unwrap();
+    let yolo_large_page = dir.join("yolo_large.html");
+    std::fs::write(
+        &yolo_large_page,
+        r#"<!DOCTYPE html><html><head><title>init</title></head><body><script>document.title = "x".repeat(200000).length + "," + Array.from({ length: 200000 }).length;</script></body></html>"#,
+    )
+    .unwrap();
+    let huge_repeat_page = dir.join("huge_repeat.html");
+    std::fs::write(
+        &huge_repeat_page,
+        r#"<!DOCTYPE html><html><head><title>init</title></head><body><script>document.title = "x".repeat(1e15).length.toString();</script></body></html>"#,
+    )
+    .unwrap();
+    let huge_iterable_page = dir.join("huge_iterable.html");
+    std::fs::write(
+        &huge_iterable_page,
+        r#"<!DOCTYPE html><html><head><title>init</title></head><body><script>document.title = Array.from({ length: 1e15 }).length.toString();</script></body></html>"#,
+    )
+    .unwrap();
+
+    // 1. Standard defaults allow 100,001 without silent truncation to 100,000.
+    for page in [&repeat_page, &iterable_page] {
+        let out = run_cli(
+            &home,
+            &[
+                "--web-page",
+                &json!({
+                    "action": "inspect",
+                    "url": page.to_str().unwrap(),
+                })
+                .to_string(),
+            ],
+        );
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let body: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(body["title"], "100001", "unexpected output for {page:?}: {body}");
+        assert_eq!(body["script_errors"], json!([]), "{body}");
+    }
+
+    // 2. Runtime-configured CLI limits return a scoped RangeError instead of silently truncating.
+    let capped_repeat = run_cli(
+        &home,
+        &[
+            "--web-page",
+            &json!({
+                "action": "inspect",
+                "url": repeat_page.to_str().unwrap(),
+                "max_js_string_bytes": 100_000,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        capped_repeat.status.success(),
+        "{}",
+        String::from_utf8_lossy(&capped_repeat.stderr)
+    );
+    let capped_repeat_json: Value = serde_json::from_slice(&capped_repeat.stdout).unwrap();
+    assert_eq!(
+        capped_repeat_json["title"], "init",
+        "must not silently truncate repeat output: {capped_repeat_json}"
+    );
+    assert!(
+        capped_repeat_json["script_errors"].as_array().is_some_and(|arr| {
+            arr.iter().any(|e| {
+                e.as_str()
+                    .is_some_and(|s| s.contains("RangeError") && s.contains("max_js_string_bytes"))
+            })
+        }),
+        "expected scoped RangeError for repeat: {capped_repeat_json}"
+    );
+
+    let capped_iterable = run_cli(
+        &home,
+        &[
+            "--web-page",
+            &json!({
+                "action": "inspect",
+                "url": iterable_page.to_str().unwrap(),
+                "max_js_iterable_items": 100_000,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        capped_iterable.status.success(),
+        "{}",
+        String::from_utf8_lossy(&capped_iterable.stderr)
+    );
+    let capped_iterable_json: Value = serde_json::from_slice(&capped_iterable.stdout).unwrap();
+    assert_eq!(
+        capped_iterable_json["title"], "init",
+        "must not silently truncate iterable output: {capped_iterable_json}"
+    );
+    assert!(
+        capped_iterable_json["script_errors"].as_array().is_some_and(|arr| {
+            arr.iter().any(|e| {
+                e.as_str()
+                    .is_some_and(|s| s.contains("RangeError") && s.contains("max_js_iterable_items"))
+            })
+        }),
+        "expected scoped RangeError for iterable: {capped_iterable_json}"
+    );
+
+    // 3. Script try/catch observes a real RangeError when capped.
+    let caught = run_cli(
+        &home,
+        &[
+            "--web-page",
+            &json!({
+                "action": "inspect",
+                "url": catch_page.to_str().unwrap(),
+                "max_js_string_bytes": 100_000,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(caught.status.success(), "{}", String::from_utf8_lossy(&caught.stderr));
+    let caught_json: Value = serde_json::from_slice(&caught.stdout).unwrap();
+    assert!(
+        caught_json["title"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("RangeError:") && t.contains("max_js_string_bytes")),
+        "expected caught RangeError title: {caught_json}"
+    );
+    assert_eq!(caught_json["script_errors"], json!([]));
+
+    // 4. RPC/MCP settings configure both limits in Standard mode, lift them in YOLO mode,
+    //    and return scoped memory errors without crashing or poisoning subsequent calls.
+    let port = pick_port();
+    let server = Server::start(&home, port);
+
+    for (key, val) in [
+        ("web_page.max_js_string_bytes", "50000"),
+        ("web_page.max_js_iterable_items", "50000"),
+    ] {
+        let res = server.rpc(
+            "tools/call",
+            json!({"name": "settings_set", "arguments": {"key": key, "value": val}}),
+        );
+        assert_eq!(res["result"]["isError"], false, "{res}");
+    }
+
+    let std_status = server.tool_call("web_page", json!({"action": "status"}));
+    assert_eq!(
+        std_status["structuredContent"]["effective_limits"]["max_js_string_bytes"],
+        50_000
+    );
+    assert_eq!(
+        std_status["structuredContent"]["effective_limits"]["max_js_iterable_items"],
+        50_000
+    );
+
+    let std_repeat = server.tool_call(
+        "web_page",
+        json!({"action": "inspect", "url": repeat_page.to_str().unwrap()}),
+    );
+    assert_eq!(std_repeat["isError"], false, "{std_repeat}");
+    assert_eq!(std_repeat["structuredContent"]["title"], "init");
+    assert!(
+        std_repeat["structuredContent"]["script_errors"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|e| {
+                e.as_str()
+                    .is_some_and(|s| s.contains("RangeError") && s.contains("max_js_string_bytes"))
+            })),
+        "{std_repeat}"
+    );
+
+    let std_iter = server.tool_call(
+        "web_page",
+        json!({"action": "inspect", "url": iterable_page.to_str().unwrap()}),
+    );
+    assert_eq!(std_iter["isError"], false, "{std_iter}");
+    assert_eq!(std_iter["structuredContent"]["title"], "init");
+    assert!(
+        std_iter["structuredContent"]["script_errors"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|e| {
+                e.as_str()
+                    .is_some_and(|s| s.contains("RangeError") && s.contains("max_js_iterable_items"))
+            })),
+        "{std_iter}"
+    );
+
+    // Switch to YOLO mode: both configured caps lift to uncapped (null).
+    let yolo = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "memory_budget.mode", "value": "yolo"}}),
+    );
+    assert_eq!(yolo["result"]["isError"], false, "{yolo}");
+
+    let yolo_status = server.tool_call("web_page", json!({"action": "status"}));
+    assert!(yolo_status["structuredContent"]["effective_limits"]["max_js_string_bytes"].is_null());
+    assert!(yolo_status["structuredContent"]["effective_limits"]["max_js_iterable_items"].is_null());
+
+    // Outputs exceeding both the old 100,000 clamp and the saved 50,000 Standard settings succeed in YOLO.
+    let yolo_ok = server.tool_call(
+        "web_page",
+        json!({"action": "inspect", "url": yolo_large_page.to_str().unwrap()}),
+    );
+    assert_eq!(yolo_ok["isError"], false, "{yolo_ok}");
+    assert_eq!(yolo_ok["structuredContent"]["title"], "200000,200000");
+    assert_eq!(yolo_ok["structuredContent"]["script_errors"], json!([]));
+
+    // Impossibly large requests in YOLO fail with a scoped memory RangeError (never truncating or crashing).
+    for huge_page in [&huge_repeat_page, &huge_iterable_page] {
+        let huge_res = server.tool_call(
+            "web_page",
+            json!({"action": "inspect", "url": huge_page.to_str().unwrap()}),
+        );
+        assert_eq!(huge_res["isError"], false, "{huge_res}");
+        assert_eq!(huge_res["structuredContent"]["title"], "init");
+        assert!(
+            huge_res["structuredContent"]["script_errors"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|e| {
+                    e.as_str().is_some_and(|s| {
+                        s.contains("RangeError")
+                            && (s.contains("available system memory")
+                                || s.contains("addressable memory")
+                                || s.contains("could not allocate"))
+                    })
+                })),
+            "expected scoped memory RangeError in YOLO for {huge_page:?}: {huge_res}"
+        );
+    }
+
+    // Scoped-failure isolation: backend remains healthy after memory refusal.
+    let after = server.tool_call(
+        "web_page",
+        json!({"action": "inspect", "url": repeat_page.to_str().unwrap()}),
+    );
+    assert_eq!(after["isError"], false, "{after}");
+    assert_eq!(after["structuredContent"]["title"], "100001");
+    assert_eq!(after["structuredContent"]["script_errors"], json!([]));
 
     drop(server);
 }

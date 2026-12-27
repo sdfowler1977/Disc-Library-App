@@ -118,7 +118,13 @@ fn variants(widget: Option<&str>) -> Vec<Value> {
                 "fetch_timeout_ms":count.clone(),
                 "max_input_bytes":count.clone(),
                 "max_refreshes":count.clone(),
-                "max_workers":count.clone()
+                "max_workers":count.clone(),
+                "javascript":{"type":"boolean"},
+                "max_js_ops":count.clone(),
+                "js_timeout_ms":count.clone(),
+                "js_time_advance_ms":count.clone(),
+                "max_js_string_bytes":count.clone(),
+                "max_js_iterable_items":count.clone()
             }),
             &[],
         ));

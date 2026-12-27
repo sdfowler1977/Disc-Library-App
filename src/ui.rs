@@ -3381,6 +3381,8 @@ mod ui_tests {
             "max_js_ops:uint",
             "js_timeout_ms:uint",
             "js_time_advance_ms:uint",
+            "max_js_string_bytes:uint",
+            "max_js_iterable_items:uint",
         ] {
             assert!(
                 visible.iter().any(|spec| *spec == expected),
@@ -3407,6 +3409,63 @@ mod ui_tests {
         let ppm = std::fs::read(&out_ppm).expect("GUI render wrote ppm");
         let off = 13 + (16 * 32 + 16) * 3;
         assert_eq!(&ppm[off..off + 3], &[0, 255, 0], "JS-mutated box must be green");
+
+        // Exercise runtime-configurable JS string & iterable limits directly via GUI fields.
+        let repeat_page = data.path.join("repeat_limit.html");
+        std::fs::write(
+            &repeat_page,
+            r##"<!DOCTYPE html><html><head><title>init</title></head><body><script>
+                document.title = "x".repeat(100001).length + "," + Array.from({ length: 100001 }).length;
+            </script></body></html>"##,
+        )
+        .unwrap();
+        let repeat_url = repeat_page.to_str().unwrap().to_owned();
+
+        let mut app_lim = App::try_new(start(true)).expect("open GUI for JS limits");
+        app_lim.action("operations_page").unwrap();
+        app_lim.action("op:kind:web_page").unwrap();
+        app_lim.action("op:action:inspect").unwrap();
+        app_lim.action("op:field:url").unwrap();
+        app_lim.input(&repeat_url);
+        app_lim.action("op:field:max_js_string_bytes").unwrap();
+        app_lim.input("100000");
+        app_lim.action("op:field:max_js_iterable_items").unwrap();
+        app_lim.input("100000");
+        let capped_json = app_lim
+            .operation
+            .payload()
+            .expect("build capped web_page JSON from GUI");
+        let capped_resp = crate::engine_cli::gui_operation("web_page", &capped_json)
+            .expect("GUI-built capped inspect succeeds with scoped error");
+        assert_eq!(capped_resp["title"], "init", "must never silently truncate");
+        assert!(
+            capped_resp["script_errors"].as_array().is_some_and(|arr| {
+                arr.iter().any(|e| {
+                    e.as_str()
+                        .is_some_and(|s| s.contains("RangeError") && s.contains("max_js_string_bytes"))
+                })
+            }),
+            "expected scoped max_js_string_bytes RangeError: {capped_resp}"
+        );
+
+        let mut app_ok = App::try_new(start(true)).expect("open GUI for raised JS limits");
+        app_ok.action("operations_page").unwrap();
+        app_ok.action("op:kind:web_page").unwrap();
+        app_ok.action("op:action:inspect").unwrap();
+        app_ok.action("op:field:url").unwrap();
+        app_ok.input(&repeat_url);
+        app_ok.action("op:field:max_js_string_bytes").unwrap();
+        app_ok.input("100001");
+        app_ok.action("op:field:max_js_iterable_items").unwrap();
+        app_ok.input("100001");
+        let raised_json = app_ok
+            .operation
+            .payload()
+            .expect("build raised web_page JSON from GUI");
+        let raised_resp = crate::engine_cli::gui_operation("web_page", &raised_json)
+            .expect("GUI-built raised inspect succeeds");
+        assert_eq!(raised_resp["title"], "100001,100001");
+        assert_eq!(raised_resp["script_errors"], serde_json::json!([]));
 
         // Persisted web_page.javascript=false overrides the GUI default on reload.
         crate::engine_cli::settings_command(&[

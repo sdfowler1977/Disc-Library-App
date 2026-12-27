@@ -18,6 +18,11 @@ use crate::web_page::{child_resource_with_limits, resolve_reference, EffectiveRe
 
 const MAX_CALL_DEPTH: usize = 256;
 
+/// Per-item byte footprint of a [`JsValue`] for workspace-proportional iterable defaults.
+pub(crate) fn js_value_byte_footprint() -> usize {
+    std::mem::size_of::<JsValue>().max(1)
+}
+
 #[derive(Clone)]
 pub(crate) enum JsValue {
     Undefined,
@@ -616,6 +621,68 @@ impl Runtime {
         Ok(())
     }
 
+    fn range_error(&self, message: String) -> EvalSignal {
+        let o = Rc::new(RefCell::new(JsObject {
+            props: BTreeMap::new(),
+            proto: None,
+            tag: Some("Error".into()),
+        }));
+        o.borrow_mut()
+            .set("name".into(), JsValue::String("RangeError".into()));
+        o.borrow_mut()
+            .set("message".into(), JsValue::String(message));
+        EvalSignal::Throw(JsValue::Object(o))
+    }
+
+    fn check_available_memory(&self, bytes: usize, context: &str) -> EvalResult<()> {
+        if bytes > isize::MAX as usize {
+            return Err(self.range_error(format!(
+                "{context} requires {bytes} bytes, exceeding addressable memory"
+            )));
+        }
+        // Only query live host available memory for allocations above 1 MiB to
+        // keep small operations overhead-free while preventing OOM-killer crashes
+        // in uncapped YOLO mode or high configured limits.
+        if bytes > 1024 * 1024 {
+            let available = crate::memory_budget::measure_system().system_available;
+            if available > 0 && (bytes as u64) > available {
+                return Err(self.range_error(format!(
+                    "{context} requires {bytes} bytes, exceeding actual available system memory ({available} bytes)"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_string_allocation(&self, total_bytes: usize, context: &str) -> EvalResult<()> {
+        if let Some(limit) = self.limits.max_js_string_bytes {
+            if total_bytes > limit {
+                return Err(self.range_error(format!(
+                    "{context} output ({total_bytes} bytes) exceeds active max_js_string_bytes limit ({limit} bytes)"
+                )));
+            }
+        }
+        self.check_available_memory(total_bytes, context)
+    }
+
+    fn check_iterable_allocation(&self, item_count: usize, context: &str) -> EvalResult<()> {
+        if let Some(limit) = self.limits.max_js_iterable_items {
+            if item_count > limit {
+                return Err(self.range_error(format!(
+                    "{context} length ({item_count}) exceeds active max_js_iterable_items limit ({limit})"
+                )));
+            }
+        }
+        let bytes = item_count
+            .checked_mul(std::mem::size_of::<JsValue>())
+            .ok_or_else(|| {
+                self.range_error(format!(
+                    "{context} length ({item_count}) overflows addressable memory"
+                ))
+            })?;
+        self.check_available_memory(bytes, context)
+    }
+
     fn next_random(&mut self) -> f64 {
         let mut x = self.rng_state;
         x ^= x << 13;
@@ -922,7 +989,7 @@ impl Runtime {
                 body,
             } => {
                 let val = self.eval_expr(iterable, env, this_val)?;
-                let items = self.value_to_iterable(&val);
+                let items = self.value_to_iterable(&val)?;
                 for item in items {
                     self.tick_budget()?;
                     let iter_env = Env::new(Some(Rc::clone(env)), false);
@@ -1119,7 +1186,7 @@ impl Runtime {
                 Ok(())
             }
             Pattern::Array(items, rest) => {
-                let elems = self.value_to_iterable(&val);
+                let elems = self.value_to_iterable(&val)?;
                 for (i, item_pat) in items.iter().enumerate() {
                     if let Some(p) = item_pat {
                         let v = elems.get(i).cloned().unwrap_or(JsValue::Undefined);
@@ -1206,7 +1273,7 @@ impl Runtime {
                         CallArg::Expr(e) => vals.push(self.eval_expr(e, env, this_val)?),
                         CallArg::Spread(e) => {
                             let v = self.eval_expr(e, env, this_val)?;
-                            vals.extend(self.value_to_iterable(&v));
+                            vals.extend(self.value_to_iterable(&v)?);
                         }
                     }
                 }
@@ -1517,7 +1584,7 @@ impl Runtime {
                 CallArg::Expr(e) => out.push(self.eval_expr(e, env, this_val)?),
                 CallArg::Spread(e) => {
                     let v = self.eval_expr(e, env, this_val)?;
-                    out.extend(self.value_to_iterable(&v));
+                    out.extend(self.value_to_iterable(&v)?);
                 }
             }
         }
@@ -2291,7 +2358,7 @@ impl Runtime {
                 "apply" => {
                     let this_arg = args.first().cloned().unwrap_or(JsValue::Undefined);
                     let rest = match args.get(1) {
-                        Some(v) => self.value_to_iterable(v),
+                        Some(v) => self.value_to_iterable(v)?,
                         None => Vec::new(),
                     };
                     self.call_value(receiver, &this_arg, &rest)
@@ -2547,44 +2614,153 @@ impl Runtime {
                 }
             },
             "repeat" => {
-                let count = arg_i64(0, 0).clamp(0, 100_000) as usize;
-                JsValue::String(s.repeat(count))
+                let raw = args.first().map(to_number).unwrap_or(0.0);
+                if raw.is_infinite() || raw < 0.0 {
+                    return Err(self.range_error(format!(
+                        "String.prototype.repeat count must be finite and non-negative (got {raw})"
+                    )));
+                }
+                let count_f = if raw.is_nan() { 0.0 } else { raw.trunc() };
+                if count_f == 0.0 || s.is_empty() {
+                    JsValue::String(String::new())
+                } else {
+                    if count_f >= (isize::MAX as f64) {
+                        return Err(self.range_error(format!(
+                            "String.prototype.repeat count ({count_f}) exceeds addressable memory"
+                        )));
+                    }
+                    let count = count_f as usize;
+                    let total_bytes = s.len().checked_mul(count).ok_or_else(|| {
+                        self.range_error(format!(
+                            "String.prototype.repeat output size overflows addressable memory ({} * {count})",
+                            s.len()
+                        ))
+                    })?;
+                    self.check_string_allocation(total_bytes, "String.prototype.repeat")?;
+                    let mut out = String::new();
+                    out.try_reserve_exact(total_bytes).map_err(|err| {
+                        self.range_error(format!(
+                            "String.prototype.repeat could not allocate {total_bytes} bytes: {err}"
+                        ))
+                    })?;
+                    for _ in 0..count {
+                        out.push_str(s);
+                    }
+                    JsValue::String(out)
+                }
             }
             "padStart" => {
-                let target = arg_i64(0, 0).max(0) as usize;
+                let target_f = args
+                    .first()
+                    .filter(|v| !matches!(v, JsValue::Undefined))
+                    .map(to_number)
+                    .unwrap_or(0.0);
                 let pad = if args.len() > 1 {
                     arg_str(1)
                 } else {
                     " ".to_string()
                 };
-                if chars.len() >= target || pad.is_empty() {
+                if target_f.is_nan() || target_f <= (chars.len() as f64) || pad.is_empty() {
                     JsValue::String(s.to_string())
                 } else {
+                    if !target_f.is_finite() || target_f.trunc() >= (isize::MAX as f64) {
+                        return Err(self.range_error(format!(
+                            "String.prototype.padStart target length ({target_f}) exceeds addressable memory"
+                        )));
+                    }
+                    let target = target_f.trunc() as usize;
                     let needed = target - chars.len();
                     let pad_chars: Vec<char> = pad.chars().collect();
+                    let full_repeats = needed / pad_chars.len();
+                    let rem = needed % pad_chars.len();
+                    let rem_bytes: usize = pad_chars[..rem].iter().map(|c| c.len_utf8()).sum();
+                    let added_bytes = pad
+                        .len()
+                        .checked_mul(full_repeats)
+                        .and_then(|b| b.checked_add(rem_bytes))
+                        .ok_or_else(|| {
+                            self.range_error(
+                                "String.prototype.padStart output size overflows addressable memory"
+                                    .into(),
+                            )
+                        })?;
+                    let total_bytes = s.len().checked_add(added_bytes).ok_or_else(|| {
+                        self.range_error(
+                            "String.prototype.padStart output size overflows addressable memory"
+                                .into(),
+                        )
+                    })?;
+                    self.check_string_allocation(total_bytes, "String.prototype.padStart")?;
                     let mut prefix = String::new();
-                    for i in 0..needed {
-                        prefix.push(pad_chars[i % pad_chars.len()]);
+                    prefix.try_reserve_exact(total_bytes).map_err(|err| {
+                        self.range_error(format!(
+                            "String.prototype.padStart could not allocate {total_bytes} bytes: {err}"
+                        ))
+                    })?;
+                    for _ in 0..full_repeats {
+                        prefix.push_str(&pad);
+                    }
+                    for &c in &pad_chars[..rem] {
+                        prefix.push(c);
                     }
                     prefix.push_str(s);
                     JsValue::String(prefix)
                 }
             }
             "padEnd" => {
-                let target = arg_i64(0, 0).max(0) as usize;
+                let target_f = args
+                    .first()
+                    .filter(|v| !matches!(v, JsValue::Undefined))
+                    .map(to_number)
+                    .unwrap_or(0.0);
                 let pad = if args.len() > 1 {
                     arg_str(1)
                 } else {
                     " ".to_string()
                 };
-                if chars.len() >= target || pad.is_empty() {
+                if target_f.is_nan() || target_f <= (chars.len() as f64) || pad.is_empty() {
                     JsValue::String(s.to_string())
                 } else {
+                    if !target_f.is_finite() || target_f.trunc() >= (isize::MAX as f64) {
+                        return Err(self.range_error(format!(
+                            "String.prototype.padEnd target length ({target_f}) exceeds addressable memory"
+                        )));
+                    }
+                    let target = target_f.trunc() as usize;
                     let needed = target - chars.len();
                     let pad_chars: Vec<char> = pad.chars().collect();
-                    let mut out = s.to_string();
-                    for i in 0..needed {
-                        out.push(pad_chars[i % pad_chars.len()]);
+                    let full_repeats = needed / pad_chars.len();
+                    let rem = needed % pad_chars.len();
+                    let rem_bytes: usize = pad_chars[..rem].iter().map(|c| c.len_utf8()).sum();
+                    let added_bytes = pad
+                        .len()
+                        .checked_mul(full_repeats)
+                        .and_then(|b| b.checked_add(rem_bytes))
+                        .ok_or_else(|| {
+                            self.range_error(
+                                "String.prototype.padEnd output size overflows addressable memory"
+                                    .into(),
+                            )
+                        })?;
+                    let total_bytes = s.len().checked_add(added_bytes).ok_or_else(|| {
+                        self.range_error(
+                            "String.prototype.padEnd output size overflows addressable memory"
+                                .into(),
+                        )
+                    })?;
+                    self.check_string_allocation(total_bytes, "String.prototype.padEnd")?;
+                    let mut out = String::new();
+                    out.try_reserve_exact(total_bytes).map_err(|err| {
+                        self.range_error(format!(
+                            "String.prototype.padEnd could not allocate {total_bytes} bytes: {err}"
+                        ))
+                    })?;
+                    out.push_str(s);
+                    for _ in 0..full_repeats {
+                        out.push_str(&pad);
+                    }
+                    for &c in &pad_chars[..rem] {
+                        out.push(c);
                     }
                     JsValue::String(out)
                 }
@@ -4244,12 +4420,24 @@ impl Runtime {
             NativeFn::ArrayCtor => {
                 if args.len() == 1 {
                     if let JsValue::Number(n) = args[0] {
-                        if n >= 0.0 && n.fract() == 0.0 && n <= 1_000_000.0 {
-                            return Ok(JsValue::Array(Rc::new(RefCell::new(vec![
-                                JsValue::Undefined;
-                                n as usize
-                            ]))));
+                        if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
+                            return Err(self.range_error(format!("Invalid array length: {n}")));
                         }
+                        if n >= (isize::MAX as f64) {
+                            return Err(self.range_error(format!(
+                                "Array length ({n}) exceeds addressable memory"
+                            )));
+                        }
+                        let len = n as usize;
+                        self.check_iterable_allocation(len, "Array")?;
+                        let mut items = Vec::new();
+                        items.try_reserve_exact(len).map_err(|err| {
+                            self.range_error(format!(
+                                "Array could not allocate {len} items: {err}"
+                            ))
+                        })?;
+                        items.resize(len, JsValue::Undefined);
+                        return Ok(JsValue::Array(Rc::new(RefCell::new(items))));
                     }
                 }
                 Ok(JsValue::Array(Rc::new(RefCell::new(args.to_vec()))))
@@ -4298,8 +4486,8 @@ impl Runtime {
             NativeFn::MapCtor => {
                 let mut items = Vec::new();
                 if let Some(first) = args.first() {
-                    for entry in self.value_to_iterable(first) {
-                        let pair = self.value_to_iterable(&entry);
+                    for entry in self.value_to_iterable(first)? {
+                        let pair = self.value_to_iterable(&entry)?;
                         let k = pair.first().cloned().unwrap_or(JsValue::Undefined);
                         let v = pair.get(1).cloned().unwrap_or(JsValue::Undefined);
                         items.push((k, v));
@@ -4310,7 +4498,7 @@ impl Runtime {
             NativeFn::SetCtor => {
                 let mut items = Vec::new();
                 if let Some(first) = args.first() {
-                    for entry in self.value_to_iterable(first) {
+                    for entry in self.value_to_iterable(first)? {
                         if !items.iter().any(|x| same_value_zero(x, &entry)) {
                             items.push(entry);
                         }
@@ -4371,10 +4559,10 @@ impl Runtime {
                 ))))
             }
             NativeFn::PromiseAll => {
-                let items = args
-                    .first()
-                    .map(|v| self.value_to_iterable(v))
-                    .unwrap_or_default();
+                let items = match args.first() {
+                    Some(v) => self.value_to_iterable(v)?,
+                    None => Vec::new(),
+                };
                 let mut results = Vec::with_capacity(items.len());
                 for item in items {
                     match item {
@@ -4581,8 +4769,8 @@ impl Runtime {
                 "fromEntries" => {
                     let obj = Rc::new(RefCell::new(JsObject::new()));
                     if let Some(iter) = args.first() {
-                        for entry in self.value_to_iterable(iter) {
-                            let pair = self.value_to_iterable(&entry);
+                        for entry in self.value_to_iterable(iter)? {
+                            let pair = self.value_to_iterable(&entry)?;
                             if let Some(k) = pair.first() {
                                 let ks = self.to_string_val(k);
                                 let v = pair.get(1).cloned().unwrap_or(JsValue::Undefined);
@@ -4630,10 +4818,10 @@ impl Runtime {
                 "isArray" => Ok(JsValue::Bool(matches!(args.first(), Some(JsValue::Array(_))))),
                 "of" => Ok(JsValue::Array(Rc::new(RefCell::new(args.to_vec())))),
                 "from" => {
-                    let mut items = args
-                        .first()
-                        .map(|v| self.value_to_iterable(v))
-                        .unwrap_or_default();
+                    let mut items = match args.first() {
+                        Some(v) => self.value_to_iterable(v)?,
+                        None => Vec::new(),
+                    };
                     if let Some(mapper) = args.get(1).filter(|v| matches!(v, JsValue::Function(_)))
                     {
                         let mut mapped = Vec::with_capacity(items.len());
@@ -4838,28 +5026,54 @@ impl Runtime {
         }
     }
 
-    fn value_to_iterable(&self, val: &JsValue) -> Vec<JsValue> {
+    fn value_to_iterable(&self, val: &JsValue) -> EvalResult<Vec<JsValue>> {
         match val {
-            JsValue::Array(a) => a.borrow().clone(),
-            JsValue::DomCollection(list) => list.iter().copied().map(JsValue::DomNode).collect(),
-            JsValue::String(s) => s.chars().map(|c| JsValue::String(c.to_string())).collect(),
-            JsValue::Set(s) => s.borrow().clone(),
-            JsValue::Map(m) => m
+            JsValue::Array(a) => Ok(a.borrow().clone()),
+            JsValue::DomCollection(list) => {
+                Ok(list.iter().copied().map(JsValue::DomNode).collect())
+            }
+            JsValue::String(s) => Ok(s.chars().map(|c| JsValue::String(c.to_string())).collect()),
+            JsValue::Set(s) => Ok(s.borrow().clone()),
+            JsValue::Map(m) => Ok(m
                 .borrow()
                 .iter()
                 .map(|(k, v)| JsValue::Array(Rc::new(RefCell::new(vec![k.clone(), v.clone()]))))
-                .collect(),
+                .collect()),
             JsValue::Object(o) => {
                 if let Some(JsValue::Number(len)) = o.borrow().get("length") {
-                    let n = len.max(0.0).min(100_000.0) as usize;
-                    (0..n)
-                        .map(|i| o.borrow().get(&i.to_string()).unwrap_or(JsValue::Undefined))
-                        .collect()
+                    if len.is_nan() || len <= 0.0 {
+                        return Ok(Vec::new());
+                    }
+                    if !len.is_finite() || len.trunc() >= (isize::MAX as f64) {
+                        return Err(self.range_error(format!(
+                            "Array-like iterable length ({len}) exceeds addressable memory"
+                        )));
+                    }
+                    let n = len.trunc() as usize;
+                    self.check_iterable_allocation(n, "Array-like iterable")?;
+                    let mut out = Vec::new();
+                    out.try_reserve_exact(n).map_err(|err| {
+                        self.range_error(format!(
+                            "Array-like iterable could not allocate {n} items: {err}"
+                        ))
+                    })?;
+                    let borrow = o.borrow();
+                    if borrow.props.len() == 1
+                        && borrow.props.contains_key("length")
+                        && borrow.proto.is_none()
+                    {
+                        out.resize(n, JsValue::Undefined);
+                    } else {
+                        for i in 0..n {
+                            out.push(borrow.get(&i.to_string()).unwrap_or(JsValue::Undefined));
+                        }
+                    }
+                    Ok(out)
                 } else {
-                    Vec::new()
+                    Ok(Vec::new())
                 }
             }
-            _ => Vec::new(),
+            _ => Ok(Vec::new()),
         }
     }
 
