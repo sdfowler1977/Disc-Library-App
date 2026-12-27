@@ -2276,8 +2276,58 @@ mod tests {
             assert_eq!(blend_report.simd_kernel_used, None);
         }
 
-        // 3. Quantization (bytes/rgba16) and color matrix execute SIMD kernels and
-        //    record the actual executed tier while still reporting available_cpu_isa.
+        // 3. Quantization-only (bytes/rgba16) reports the tier the quantizer kernel
+        //    actually executed (never claiming unused host extensions like avx2+fma or
+        //    sse4.1), while keeping available_cpu_isa separate.
+        for (w, h) in [(1u32, 1u32), (2u32, 1u32), (32u32, 32u32)] {
+            let len = (w * h) as usize;
+            #[cfg(target_arch = "x86_64")]
+            let expected_quant_tier = if len >= 4 && std::arch::is_x86_feature_detected!("avx512f") {
+                "avx512f"
+            } else if len >= 2 && std::arch::is_x86_feature_detected!("avx2") {
+                "avx2"
+            } else if std::arch::is_x86_feature_detected!("sse2") {
+                "sse2"
+            } else {
+                "scalar"
+            };
+            #[cfg(target_arch = "aarch64")]
+            let expected_quant_tier = if std::arch::is_aarch64_feature_detected!("neon") {
+                "neon"
+            } else {
+                "scalar"
+            };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            let expected_quant_tier = "scalar";
+
+            let q_only_render = Render::with_options(None, Some("cpu"), Some(2), false, false);
+            let q_only_surface =
+                Surface::new(&q_only_render, w, h, [0.4, 0.6, 0.8, 1.0]).unwrap();
+            let _u8_buf = q_only_surface.bytes(&q_only_render, false).unwrap();
+            let _u16_buf = q_only_surface.rgba16(&q_only_render).unwrap();
+            let q_only_report =
+                q_only_render.compute_report(std::mem::size_of_val(q_only_surface.pixels.as_slice()));
+            let q_only_doc = q_only_report.to_json();
+            assert_eq!(q_only_report.available_cpu_isa, host_isa);
+            assert_eq!(q_only_report.cpu_isa, expected_quant_tier, "size={w}x{h}");
+            assert_eq!(q_only_doc["available_cpu_isa"], host_isa);
+            assert_eq!(q_only_doc["cpu_isa"], expected_quant_tier, "size={w}x{h}");
+            assert_ne!(q_only_report.cpu_isa, "avx2+fma", "quantizer does not execute FMA");
+            assert_ne!(q_only_report.cpu_isa, "sse4.1", "quantizer does not execute SSE4.1");
+            if expected_quant_tier != "scalar" {
+                assert_eq!(q_only_report.engine, "cpu_simd");
+                assert!(q_only_report.simd_used);
+                assert_eq!(q_only_report.simd_kernel_used, Some(expected_quant_tier));
+            } else {
+                assert_eq!(q_only_report.engine, "cpu");
+                assert!(!q_only_report.simd_used);
+                assert_eq!(q_only_report.simd_kernel_used, None);
+            }
+        }
+
+        // 4. Quantization + color matrix records the highest actually executed tier
+        //    (e.g. avx2+fma when apply_color_matrix_avx2_fma executes) while still
+        //    reporting available_cpu_isa.
         let quant_render = Render::with_options(None, Some("cpu"), Some(2), false, false);
         let mut quant_surface =
             Surface::new(&quant_render, 32, 32, [0.4, 0.6, 0.8, 1.0]).unwrap();

@@ -1489,3 +1489,77 @@ fn compositor_compute_report_separates_executed_engine_from_available_isa() {
     // 50% opacity of (0xc0, 0x60, 0x40) over opaque black canvas -> (0x60, 0x30, 0x20).
     assert!(blend_ppm.ends_with(&[0x60, 0x30, 0x20]));
 }
+
+#[test]
+fn real_png_quantization_reports_executed_tier_separately_from_available_isa() {
+    use disc_library::studio_compositor::{
+        image_io::decode_png_rgba_f32,
+        surface::{detected_cpu_isa, Render, Surface},
+    };
+
+    let session = Session::new();
+    let host_isa = detected_cpu_isa();
+
+    for (w, h, name) in [
+        (1u32, 1u32, "quant_1x1.png"),
+        (2u32, 1u32, "quant_2x1.png"),
+        (32u32, 32u32, "quant_32x32.png"),
+    ] {
+        let mut req = request(name);
+        req["width"] = json!(w);
+        req["height"] = json!(h);
+        req["sources"]["s"] = json!({"color": "#c06040"});
+        session.render(&req);
+
+        let png_bytes = session.read(name);
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let (dec_w, dec_h, pixels) = decode_png_rgba_f32(&png_bytes).expect("decode rendered PNG");
+        assert_eq!((dec_w, dec_h), (w, h));
+        let len = (w * h) as usize;
+        assert_eq!(pixels.len(), len);
+
+        #[cfg(target_arch = "x86_64")]
+        let expected_tier = if len >= 4 && std::arch::is_x86_feature_detected!("avx512f") {
+            "avx512f"
+        } else if len >= 2 && std::arch::is_x86_feature_detected!("avx2") {
+            "avx2"
+        } else if std::arch::is_x86_feature_detected!("sse2") {
+            "sse2"
+        } else {
+            "scalar"
+        };
+        #[cfg(target_arch = "aarch64")]
+        let expected_tier = if std::arch::is_aarch64_feature_detected!("neon") {
+            "neon"
+        } else {
+            "scalar"
+        };
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let expected_tier = "scalar";
+
+        let render = Render::with_options(None, Some("cpu"), Some(2), false, false);
+        let surface = Surface::from_pixels(&render, dec_w, dec_h, pixels).unwrap();
+        let u8_buf = surface.bytes(&render, false).unwrap();
+        let u16_buf = surface.rgba16(&render).unwrap();
+        assert_eq!(&u8_buf.as_slice()[..4], &[0xc0, 0x60, 0x40, 0xff]);
+        assert_eq!(u16_buf.as_slice()[0], [0xc0c0, 0x6060, 0x4040, 0xffff]);
+
+        let report = render.compute_report(std::mem::size_of_val(surface.pixels.as_slice()));
+        let doc = report.to_json();
+        assert_eq!(report.available_cpu_isa, host_isa);
+        assert_eq!(doc["available_cpu_isa"], host_isa);
+        assert_eq!(report.cpu_isa, expected_tier, "file={name}");
+        assert_eq!(doc["cpu_isa"], expected_tier, "file={name}");
+        assert_ne!(report.cpu_isa, "avx2+fma", "quantizer must not claim FMA");
+        assert_ne!(report.cpu_isa, "sse4.1", "quantizer must not claim SSE4.1");
+        if expected_tier != "scalar" {
+            assert_eq!(report.engine, "cpu_simd");
+            assert!(report.simd_used);
+            assert_eq!(report.simd_kernel_used, Some(expected_tier));
+        } else {
+            assert_eq!(report.engine, "cpu");
+            assert!(!report.simd_used);
+            assert_eq!(report.simd_kernel_used, None);
+        }
+    }
+}

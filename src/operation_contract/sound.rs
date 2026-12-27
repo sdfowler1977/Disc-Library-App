@@ -107,22 +107,7 @@ pub(super) fn properties(name: &str, props: &mut Value) {
             );
         }
         "time_remap" => {
-            fields.insert("speed".into(), json!({"type":"number"}));
-            fields.insert(
-                "interpolation".into(),
-                json!({"type":"string","enum":["motion","blend"]}),
-            );
-            for key in ["refinements", "search_radius", "window_radius"] {
-                fields.insert(key.into(), json!({"type":"integer","minimum":0}));
-            }
-            fields.insert(
-                "speed_points".into(),
-                json!({"type":"array","items":{
-                    "type":"object","properties":{
-                        "at_seconds":{"type":"number"},"speed":{"type":"number"}
-                    },"additionalProperties":false
-                }}),
-            );
+            crate::net::enrich_time_remap_properties(props);
         }
         "multicam_sync" => {
             fields.insert("second".into(), json!({"type":"string"}));
@@ -184,8 +169,17 @@ mod tests {
             (
                 "time_remap",
                 "speed_points",
-                json!([{"at_seconds":0.0,"speed":1.5}]),
+                json!([{"at_seconds":0.0,"speed":1.5,"direction":"reverse","shape":"ease_in_out","hold_seconds":0.25}]),
                 json!([{"at_second":0.0,"speed":1.5}]),
+            ),
+            (
+                "time_remap",
+                "segments",
+                json!([
+                    {"kind":"play","start":0.0,"end":1.0,"from_speed":0.75,"to_speed":1.5,"direction":"forward","shape":"linear"},
+                    {"kind":"hold","at":1.0,"duration":0.25}
+                ]),
+                json!([{"kind":"hold","at":1.0,"duration":0.25,"extra":true}]),
             ),
             (
                 "multicam_sync",

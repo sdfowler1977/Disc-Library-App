@@ -430,20 +430,12 @@ pub fn quantize_rgba_f32_to_u8_span(
         if src.len() >= 2 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 availability verified at runtime above.
             unsafe { quantize_f32_to_u8_avx2(src, dst, bgra) };
-            return if std::arch::is_x86_feature_detected!("fma") {
-                "avx2+fma"
-            } else {
-                "avx2"
-            };
+            return "avx2";
         }
         if std::arch::is_x86_feature_detected!("sse2") {
             // SAFETY: SSE2 availability verified at runtime above.
             unsafe { quantize_f32_to_u8_sse2(src, dst, bgra) };
-            return if std::arch::is_x86_feature_detected!("sse4.1") {
-                "sse4.1"
-            } else {
-                "sse2"
-            };
+            return "sse2";
         }
     }
     #[cfg(target_arch = "aarch64")]
@@ -595,20 +587,12 @@ pub fn quantize_rgba_f32_to_u16_span(src: &[[f32; 4]], dst: &mut [[u16; 4]]) -> 
         if src.len() >= 2 && std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 availability verified at runtime above.
             unsafe { quantize_f32_to_u16_avx2(src, dst) };
-            return if std::arch::is_x86_feature_detected!("fma") {
-                "avx2+fma"
-            } else {
-                "avx2"
-            };
+            return "avx2";
         }
         if std::arch::is_x86_feature_detected!("sse2") {
             // SAFETY: SSE2 availability verified at runtime above.
             unsafe { quantize_f32_to_u16_sse2(src, dst) };
-            return if std::arch::is_x86_feature_detected!("sse4.1") {
-                "sse4.1"
-            } else {
-                "sse2"
-            };
+            return "sse2";
         }
     }
     #[cfg(target_arch = "aarch64")]
@@ -1378,6 +1362,77 @@ mod tests {
                     want[c]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn quantizer_reports_executed_kernel_tier_not_unused_host_extensions() {
+        let caps = cpu_vector_matrix_caps();
+        assert_eq!(detected_cpu_isa(), caps.tier);
+
+        // Empty span always executes scalar.
+        let mut empty8: [[u8; 4]; 0] = [];
+        let mut empty16: [[u16; 4]; 0] = [];
+        assert_eq!(quantize_rgba_f32_to_u8_span(&[], &mut empty8, false), "scalar");
+        assert_eq!(quantize_rgba_f32_to_u16_span(&[], &mut empty16), "scalar");
+
+        // Test lengths covering every dispatch threshold:
+        // len = 1 (< 2: SSE2 fallback on x86_64), len = 2..3 (AVX2 on x86_64),
+        // len = 7 (>= 4: AVX-512F or AVX2 on x86_64).
+        for len in [1usize, 2, 3, 7] {
+            let src: Vec<[f32; 4]> = (0..len)
+                .map(|i| {
+                    let t = (i as f32 + 0.25) / (len as f32 + 1.0);
+                    [t, (1.0 - t).clamp(0.0, 1.0), (t * 0.5), 1.0]
+                })
+                .collect();
+
+            #[cfg(target_arch = "x86_64")]
+            let expected_tier = if len >= 4 && std::arch::is_x86_feature_detected!("avx512f") {
+                "avx512f"
+            } else if len >= 2 && std::arch::is_x86_feature_detected!("avx2") {
+                "avx2"
+            } else if std::arch::is_x86_feature_detected!("sse2") {
+                "sse2"
+            } else {
+                "scalar"
+            };
+            #[cfg(target_arch = "aarch64")]
+            let expected_tier = if std::arch::is_aarch64_feature_detected!("neon") {
+                "neon"
+            } else {
+                "scalar"
+            };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            let expected_tier = "scalar";
+
+            for bgra in [false, true] {
+                let mut got8 = vec![[0u8; 4]; len];
+                let mut want8 = vec![[0u8; 4]; len];
+                let tier8 = quantize_rgba_f32_to_u8_span(&src, &mut got8, bgra);
+                quantize_f32_to_u8_scalar(&src, &mut want8, bgra);
+                assert_eq!(got8, want8, "u8 mismatch len={len} bgra={bgra}");
+                assert_eq!(
+                    tier8, expected_tier,
+                    "u8 quantizer must report executed tier (len={len}, bgra={bgra}, host={})",
+                    caps.tier
+                );
+                assert_ne!(tier8, "avx2+fma", "quantizer AVX2 kernel does not execute FMA");
+                assert_ne!(tier8, "sse4.1", "quantizer SSE2 kernel does not execute SSE4.1");
+            }
+
+            let mut got16 = vec![[0u16; 4]; len];
+            let mut want16 = vec![[0u16; 4]; len];
+            let tier16 = quantize_rgba_f32_to_u16_span(&src, &mut got16);
+            quantize_f32_to_u16_scalar(&src, &mut want16);
+            assert_eq!(got16, want16, "u16 mismatch len={len}");
+            assert_eq!(
+                tier16, expected_tier,
+                "u16 quantizer must report executed tier (len={len}, host={})",
+                caps.tier
+            );
+            assert_ne!(tier16, "avx2+fma", "quantizer AVX2 kernel does not execute FMA");
+            assert_ne!(tier16, "sse4.1", "quantizer SSE2 kernel does not execute SSE4.1");
         }
     }
 }

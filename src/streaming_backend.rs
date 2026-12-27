@@ -49,7 +49,9 @@ use crate::replay_buffer::ReplayBuffer;
 use crate::screen_capture::config::EncoderPreference;
 use crate::screen_capture::frame::Frame as StudioBgraFrame;
 use crate::screen_capture::studio::encoder::{Packet, PacketKind, PacketSink};
-use crate::screen_capture::studio::recorder::{LiveCaptureControl, LiveVideoEncoder};
+use crate::screen_capture::studio::recorder::{
+    LiveCaptureControl, LiveVideoEncoder, StreamEncoderSettings,
+};
 use crate::screen_capture::studio::stream::{
     Endpoint, RtmpAudioMode, RtmpStreamMetadata, RtmpStreamSink, RtmpVideoCodec, SrtStreamSink,
     StreamTracks,
@@ -499,17 +501,21 @@ impl SendLiveEncoder {
         height: usize,
         fps: u32,
         bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        rate_control: &str,
         gop: u32,
         preference: EncoderPreference,
         requested: LiveVideoCodec,
         cpu_mv_threads: usize,
     ) -> R<Self> {
         if preference == EncoderPreference::Software {
-            return match LiveVideoEncoder::open_strict_codec(
+            return match LiveVideoEncoder::open_strict_codec_with_rc(
                 width,
                 height,
                 fps,
                 bitrate_kbps,
+                max_bitrate_kbps,
+                rate_control,
                 gop,
                 preference,
                 requested,
@@ -520,15 +526,18 @@ impl SendLiveEncoder {
             };
         }
 
+        let rate_control_owned = rate_control.to_owned();
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<R<HwInitOutcome>>(1);
         let join = std::thread::Builder::new()
             .name("stream-hw-enc".to_string())
             .spawn(move || {
-                match LiveVideoEncoder::open_strict_codec(
+                match LiveVideoEncoder::open_strict_codec_with_rc(
                     width,
                     height,
                     fps,
                     bitrate_kbps,
+                    max_bitrate_kbps,
+                    &rate_control_owned,
                     gop,
                     preference,
                     requested,
@@ -657,7 +666,16 @@ impl SendLiveEncoder {
             Self::Software(sw) => {
                 let pts_us = pts_ms.saturating_mul(1_000);
                 let (compressed, _receipt) =
-                    sw.try_encode_yuv420p(topo, y, u, v, pts_us, force_key)?;
+                    if sw.config.max_bitrate_kbps.is_some()
+                        || matches!(
+                            sw.config.rate_control,
+                            crate::media_pipeline::h264::RateControlMode::Cbr
+                        )
+                    {
+                        sw.encode_yuv420p_checked(topo, y, u, v, pts_us, force_key)?
+                    } else {
+                        sw.encode_yuv420p(topo, y, u, v, pts_us, force_key)
+                    };
                 let config_record = compressed.keyframe.then(|| sw.avcc_record());
                 Ok(vec![EncodedVideoFrame {
                     codec: LiveVideoCodec::H264,
@@ -712,26 +730,42 @@ impl SendLiveEncoder {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fallback_to_software_h264(
         &mut self,
         width: usize,
         height: usize,
         fps: u32,
         bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        rate_control: &str,
         gop: u32,
         cpu_mv_threads: usize,
     ) {
         let mut h264_cfg = H264EncoderConfig::new(width, height, fps.max(1), bitrate_kbps.max(1));
+        h264_cfg.rate_control = StreamEncoderSettings::h264_rate_control_mode(rate_control);
+        h264_cfg.max_bitrate_kbps = match h264_cfg.rate_control {
+            crate::media_pipeline::h264::RateControlMode::Cbr => Some(
+                max_bitrate_kbps
+                    .unwrap_or(bitrate_kbps.max(1))
+                    .max(bitrate_kbps.max(1)),
+            ),
+            _ => max_bitrate_kbps.map(|m| m.max(bitrate_kbps.max(1))),
+        };
         h264_cfg.keyframe_interval = gop.max(1);
         h264_cfg.b_frames = 0;
         let mut sw = RealH264Encoder::with_config(h264_cfg);
+        sw.set_frame_rate(fps.max(1), 1);
         sw.mv_track_threads = cpu_mv_threads.max(1);
         *self = Self::Software(Box::new(sw));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn set_bitrate_kbps(
         &mut self,
         bitrate_kbps: u32,
+        max_bitrate_kbps: Option<u32>,
+        rate_control: &str,
         width: usize,
         height: usize,
         fps: u32,
@@ -746,6 +780,8 @@ impl SendLiveEncoder {
                     height,
                     fps,
                     safe_bitrate,
+                    max_bitrate_kbps,
+                    rate_control,
                     gop,
                     cpu_mv_threads,
                 );
@@ -784,11 +820,15 @@ struct ProductDestinationSink {
     transport: ProductTransport,
     encoder: SendLiveEncoder,
     requested_codec: LiveVideoCodec,
+    rate_control: String,
     topo: ComputeTopology,
     target_width: u32,
     target_height: u32,
     fps: u32,
     bitrate_kbps: u32,
+    max_bitrate_kbps: Option<u32>,
+    audio_bitrate_kbps: u32,
+    keyframe_interval_seconds: u32,
     gop: u32,
     cpu_mv_threads: usize,
     audio_tracks: u32,
@@ -857,14 +897,47 @@ impl ProductDestinationSink {
         timeout: Duration,
         audio_feed: Option<LiveStudioAudioFeed>,
     ) -> R<Self> {
+        let stream_cfg = StreamEncoderSettings::from_runtime_settings();
         let target_width = target.effective_width();
         let target_height = target.effective_height();
         let fps = fps.max(1);
-        let safe_bitrate = bitrate_kbps.max(1);
-        let gop = fps.saturating_mul(target.keyframe_interval_seconds.max(1));
+        // Apply independent `stream.*` encoder settings as the authoritative
+        // streaming defaults while preserving explicit per-target overrides.
+        let safe_bitrate = if target.bitrate_kbps > 0 {
+            target.bitrate_kbps
+        } else if stream_cfg.video_bitrate_explicit {
+            stream_cfg.video_bitrate_kbps.max(1)
+        } else {
+            bitrate_kbps.max(1)
+        };
+        let max_bitrate_kbps = stream_cfg.effective_max_bitrate_kbps(safe_bitrate);
+        let audio_bitrate_kbps = stream_cfg.audio_bitrate_kbps.clamp(32, 512);
+        let keyframe_interval_seconds = if stream_cfg.keyframe_interval_explicit
+            && stream_cfg.keyframe_interval_sec > 0
+            && target.keyframe_interval_seconds == 2
+        {
+            stream_cfg.keyframe_interval_sec
+        } else {
+            target.keyframe_interval_seconds.max(1)
+        };
+        let gop = fps.saturating_mul(keyframe_interval_seconds);
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let cpu_mv_threads = (cores / parallel_targets.max(1)).max(1);
-        let requested_codec = parse_target_codec(&target.codec)?;
+        let effective_codec_str = if target.codec.trim().is_empty()
+            || target.codec.eq_ignore_ascii_case("auto")
+            || (target.codec.eq_ignore_ascii_case("h264")
+                && stream_cfg.video_encoder_explicit
+                && !stream_cfg.video_encoder.eq_ignore_ascii_case("auto"))
+        {
+            if stream_cfg.video_encoder.eq_ignore_ascii_case("auto") {
+                "h264"
+            } else {
+                stream_cfg.video_encoder.as_str()
+            }
+        } else {
+            target.codec.as_str()
+        };
+        let requested_codec = parse_target_codec(effective_codec_str)?;
         let preference = encoder_preference_from_settings();
 
         // Open the exact configured codec using R20 hardware encoders first
@@ -876,6 +949,8 @@ impl ProductDestinationSink {
             target_height as usize,
             fps,
             safe_bitrate,
+            max_bitrate_kbps,
+            &stream_cfg.rate_control,
             gop,
             preference,
             requested_codec,
@@ -895,7 +970,7 @@ impl ProductDestinationSink {
                     height: target_height,
                     fps,
                     video_bitrate_kbps: safe_bitrate,
-                    audio_bitrate_kbps: 128,
+                    audio_bitrate_kbps,
                     video_codec: RtmpVideoCodec::from_live_codec(active_codec),
                 };
                 let sink = RtmpStreamSink::connect_with_metadata_and_audio_tracks(
@@ -917,7 +992,11 @@ impl ProductDestinationSink {
                 )?;
                 let mut aac_tracks = Vec::with_capacity(target.audio_tracks as usize);
                 for _ in 0..target.audio_tracks {
-                    aac_tracks.push(AacPcmStream::new(AacEncoder::new(48_000, 2, 128)));
+                    aac_tracks.push(AacPcmStream::new(AacEncoder::new(
+                        48_000,
+                        2,
+                        audio_bitrate_kbps,
+                    )));
                 }
                 ProductTransport::Srt { sink, aac_tracks }
             }
@@ -957,11 +1036,15 @@ impl ProductDestinationSink {
             transport,
             encoder,
             requested_codec,
+            rate_control: stream_cfg.rate_control,
             topo: active_compute_topology(),
             target_width,
             target_height,
             fps,
             bitrate_kbps: safe_bitrate,
+            max_bitrate_kbps,
+            audio_bitrate_kbps,
+            keyframe_interval_seconds,
             gop,
             cpu_mv_threads,
             audio_tracks: target.audio_tracks,
@@ -1254,6 +1337,8 @@ impl FrameSink for ProductDestinationSink {
                     dst_h,
                     self.fps,
                     self.bitrate_kbps,
+                    self.max_bitrate_kbps,
+                    &self.rate_control,
                     self.gop,
                     self.cpu_mv_threads,
                 );
@@ -1353,6 +1438,11 @@ impl FrameSink for ProductDestinationSink {
             requested_codec: codec_id_str(self.requested_codec).to_string(),
             codec: codec_id_str(self.encoder.codec()).to_string(),
             encoder: self.encoder.label(),
+            rate_control: self.rate_control.clone(),
+            video_bitrate_kbps: self.bitrate_kbps,
+            video_max_bitrate_kbps: self.max_bitrate_kbps,
+            audio_bitrate_kbps: self.audio_bitrate_kbps,
+            keyframe_interval_seconds: self.keyframe_interval_seconds,
             hardware_accelerated: self.encoder.is_hardware(),
             audio_source: self.audio_source.clone(),
             audio_tracks_configured: self.audio_tracks,
@@ -1383,6 +1473,8 @@ impl FrameSink for ProductDestinationSink {
         }
         self.encoder.set_bitrate_kbps(
             safe_bitrate,
+            self.max_bitrate_kbps,
+            &self.rate_control,
             self.target_width as usize,
             self.target_height as usize,
             self.fps,
