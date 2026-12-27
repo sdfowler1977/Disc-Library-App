@@ -339,6 +339,7 @@ fn is_live_capture_kind(kind: SourceKind) -> bool {
             | SourceKind::Srt
             | SourceKind::NetworkStream
             | SourceKind::WhepStream
+            | SourceKind::Browser
     )
 }
 
@@ -546,13 +547,35 @@ impl ProjectorFeed {
                     capture_rect: Some(rect),
                 })
             }
-            SourceKind::Window | SourceKind::GameCapture => {
+            SourceKind::Window => {
                 let rect = resolve_window_rect(&spec.id)?;
                 let clock: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
                 Ok(LiveHandle {
                     source: Box::new(DisplaySource::new(rect, clock)),
                     stop: None,
                     capture_rect: Some(rect),
+                })
+            }
+            SourceKind::GameCapture => {
+                let src = crate::screen_capture::studio::scene_sources::GameCaptureFrameSource::from_spec(&spec.id);
+                Ok(LiveHandle {
+                    source: Box::new(src),
+                    stop: None,
+                    capture_rect: None,
+                })
+            }
+            SourceKind::Browser => {
+                let stop = Arc::new(AtomicBool::new(false));
+                let src = crate::screen_capture::studio::scene_sources::BrowserFrameSource::open_spec(
+                    &spec.id,
+                    1280,
+                    720,
+                    stop.clone(),
+                )?;
+                Ok(LiveHandle {
+                    source: Box::new(src),
+                    stop: Some(stop),
+                    capture_rect: None,
                 })
             }
             SourceKind::Srt => {
@@ -809,21 +832,30 @@ impl ProjectorFeed {
                 // Audio-only source contributes no video pixels to the canvas.
                 Ok(None)
             }
+            SourceKind::Image | SourceKind::ImageSlideshow => {
+                if let Some(cached) = self.media_cache.get(&spec.id) {
+                    return Ok(Some(cached.clone()));
+                }
+                let mut src = crate::screen_capture::studio::scene_sources::ImageFrameSource::open_spec(&spec.id)?;
+                if let Some(frame) = src.read_frame()? {
+                    self.media_cache.insert(spec.id.clone(), frame.clone());
+                    return Ok(Some(frame));
+                }
+                Ok(None)
+            }
             SourceKind::Text => {
-                let mut src = crate::screen_capture::studio::sources::TextFrameSource::new(
+                let mut src = crate::screen_capture::studio::scene_sources::TextFrameSource::from_spec(
                     &spec.id,
-                    canvas_w.max(64),
-                    canvas_h.max(32),
-                    24,
-                    [255, 255, 255, 255],
-                )?;
+                    canvas_w,
+                    canvas_h,
+                );
                 src.read_frame()
             }
             SourceKind::NestedScene | SourceKind::Group => {
                 // Nested scenes and groups are composed by the scene graph; standalone fallback yields transparent frame.
                 Ok(None)
             }
-            SourceKind::MediaFile | SourceKind::Image | SourceKind::ImageSlideshow => {
+            SourceKind::MediaFile => {
                 if let Some(cached) = self.media_cache.get(&spec.id) {
                     return Ok(Some(cached.clone()));
                 }

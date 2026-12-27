@@ -4517,6 +4517,21 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
                     session.registry_mut().register(&id, Box::new(src));
                 }
             }
+            SourceKind::Image => {
+                let _ = session.registry_mut().register_image(&id, &id);
+            }
+            SourceKind::Text => {
+                session.registry_mut().register_text(&id, &id, w, h);
+            }
+            SourceKind::Browser => {
+                let stop_preview = Arc::new(AtomicBool::new(true));
+                let _ = session
+                    .registry_mut()
+                    .register_browser(&id, &id, w, h, stop_preview);
+            }
+            SourceKind::GameCapture => {
+                session.registry_mut().register_game_capture(&id, &id);
+            }
             _ => {}
         }
     }
@@ -4599,6 +4614,28 @@ fn register_scene_sources(
                         &id,
                         Box::new(MediaFileSource::open(Path::new(&id), clock.clone())?),
                     );
+                }
+            }
+            SourceKind::Image => {
+                if !session.registry_mut().contains(&id) {
+                    session.registry_mut().register_image(&id, &id)?;
+                }
+            }
+            SourceKind::Text => {
+                if !session.registry_mut().contains(&id) {
+                    session.registry_mut().register_text(&id, &id, width, height);
+                }
+            }
+            SourceKind::Browser if is_active => {
+                if !session.registry_mut().contains(&id) {
+                    session
+                        .registry_mut()
+                        .register_browser(&id, &id, width, height, stop.clone())?;
+                }
+            }
+            SourceKind::GameCapture => {
+                if !session.registry_mut().contains(&id) {
+                    session.registry_mut().register_game_capture(&id, &id);
                 }
             }
             SourceKind::Srt if is_active => {
@@ -5668,7 +5705,7 @@ impl EncodedStreamSink {
             inner,
             encoder,
             encoder_label,
-            topology: crate::media_pipeline::active_topology(false),
+            topology: crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled()),
             pixel_buf: vec![0u8; buf_len],
             width,
             height,

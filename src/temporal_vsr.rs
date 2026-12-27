@@ -1304,7 +1304,7 @@ mod tests {
         assert_eq!(h264.qp_max, 32);
 
         // Switching back to Basic Mode restores clean Standard defaults without losing saved overrides.
-        reg.set_mode(Mode::Basic);
+        reg.set_mode(Mode::Standard);
         let basic = ProTuning::from_registry(&reg);
         assert_eq!(basic, ProTuning::default());
     }
