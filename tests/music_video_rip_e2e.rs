@@ -508,6 +508,63 @@ fn expected_words(start_ms: i64) -> String {
 }
 
 #[test]
+fn the_clips_can_be_written_as_matroska() {
+    let scratch = Scratch::new("mkv");
+    let capture = capture_for(&scratch);
+    let output = scratch.path().join("clips");
+    company_for(&capture);
+    name_capture(
+        &capture,
+        &TrackTags {
+            title: Some("The Song".to_owned()),
+            artist: Some("The Artist".to_owned()),
+            ..TrackTags::default()
+        },
+    );
+
+    let report = music_video_rip::operation(&json!({
+        "action": "rip",
+        "input": capture.to_string_lossy(),
+        "output_dir": output.to_string_lossy(),
+        "container": "mkv",
+        "min_clip_ms": MIN_CLIP_MS,
+    }))
+    .expect("the capture is ripped");
+
+    let clips = report["clips"].as_array().expect("the report lists the clips");
+    assert_eq!(clips.len(), 3, "three clips are cut out: {report}");
+
+    for clip in clips {
+        let path = PathBuf::from(clip["path"].as_str().expect("a path"));
+        assert_eq!(
+            path.extension().and_then(|name| name.to_str()),
+            Some("mkv"),
+            "the clip is written as Matroska: {}",
+            path.display()
+        );
+        assert!(path.is_file(), "the clip is written: {}", path.display());
+        let bytes = fs::read(&path).expect("the clip is read");
+        assert!(
+            bytes.windows(b"The Song".len()).any(|window| window == b"The Song"),
+            "the clip carries the name of the work: {}",
+            path.display()
+        );
+        assert!(
+            bytes
+                .windows(b"The Artist".len())
+                .any(|window| window == b"The Artist"),
+            "the clip carries the artist: {}",
+            path.display()
+        );
+        assert!(
+            path.with_extension("lrc").is_file(),
+            "the words are written beside the clip: {}",
+            path.display()
+        );
+    }
+}
+
+#[test]
 fn the_words_are_read_from_the_sidecar_beside_the_recording() {
     let scratch = Scratch::new("lyrics");
     let capture = capture_for(&scratch);
