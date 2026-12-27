@@ -398,6 +398,7 @@ pub struct Mp4Writer {
     /// The XMP document appended after the last sample payload, described by
     /// an item location in the movie header.
     xmp: Vec<u8>,
+    spherical_boxes: Vec<u8>,
     yolo: bool,
 }
 
@@ -535,6 +536,7 @@ impl Mp4Writer {
             quicktime_brand,
             exclusive,
             xmp: Vec::new(),
+            spherical_boxes: Vec::new(),
             yolo: false,
         })
     }
@@ -543,6 +545,11 @@ impl Mp4Writer {
     /// media payload. The writer describes its location in the movie header.
     pub fn set_xmp(&mut self, xmp: Vec<u8>) {
         self.xmp = xmp;
+    }
+
+    /// Stereoscopic and spherical boxes belonging to this visual sample entry.
+    pub fn set_spherical_boxes(&mut self, boxes: Vec<u8>) {
+        self.spherical_boxes = boxes;
     }
 
     /// Configure whether this writer lifts software R16 memory budget caps
@@ -1474,6 +1481,7 @@ impl Mp4Writer {
         vis_body.extend_from_slice(&visual_depth.to_be_bytes());
         vis_body.extend_from_slice(&(-1i16).to_be_bytes());
         vis_body.extend_from_slice(&cfg_box);
+        vis_body.extend_from_slice(&self.spherical_boxes);
         if let Some((primaries, transfer, matrix, full_range)) = self.color_nclx {
             let mut colr_body = Vec::with_capacity(11);
             colr_body.extend_from_slice(b"nclx");
@@ -1898,7 +1906,7 @@ impl Mp4Writer {
         infe_body.extend_from_slice(&1u16.to_be_bytes());
         infe_body.extend_from_slice(&0u16.to_be_bytes());
         infe_body.extend_from_slice(b"mime");
-        infe_body.push(0);
+        infe_body.extend_from_slice(b"XMP\0application/rdf+xml\0");
         let infe = full_box(b"infe", 2, 0, &infe_body);
 
         let mut iinf_body = Vec::new();
@@ -1907,16 +1915,14 @@ impl Mp4Writer {
         let iinf = full_box(b"iinf", 0, 0, &iinf_body);
 
         let mut iloc_body = Vec::new();
-        // The reserved nibble, then 8-bit offsets and 4-bit lengths.
-        iloc_body.push(0x08);
-        // The 4-bit length size, then the high bits of the item count.
-        iloc_body.push(0x40);
-        // One item.
-        iloc_body.push(0x01);
-        iloc_body.extend_from_slice(&1u16.to_be_bytes());
-        iloc_body.extend_from_slice(&1u16.to_be_bytes());
+        // Version zero, 8-byte extent offset and length, no base offset.
+        iloc_body.extend_from_slice(&[0x88, 0]);
+        iloc_body.extend_from_slice(&1u16.to_be_bytes()); // item count
+        iloc_body.extend_from_slice(&1u16.to_be_bytes()); // item ID
+        iloc_body.extend_from_slice(&0u16.to_be_bytes()); // same file
+        iloc_body.extend_from_slice(&1u16.to_be_bytes()); // extent count
         iloc_body.extend_from_slice(&xmp_offset.to_be_bytes());
-        iloc_body.extend_from_slice(&(self.xmp.len() as u32).to_be_bytes());
+        iloc_body.extend_from_slice(&(self.xmp.len() as u64).to_be_bytes());
         let iloc = full_box(b"iloc", 0, 0, &iloc_body);
 
         let mut body = Vec::new();
@@ -2543,7 +2549,7 @@ fn top_level_box(path: &Path, wanted: &[u8; 4]) -> R<Vec<u8>> {
 
 /// Read one top-level box without loading the rest of the file, accounting for
 /// its heap allocation against the active R16 memory budget (uncapped in YOLO).
-fn top_level_box_budgeted(path: &Path, wanted: &[u8; 4], yolo: bool) -> R<AccountedVec<u8>> {
+pub fn top_level_box_budgeted(path: &Path, wanted: &[u8; 4], yolo: bool) -> R<AccountedVec<u8>> {
     let mut file = File::open(path).map_err(|e| format!("Cannot read the source: {e}"))?;
     let len = file
         .metadata()
@@ -2821,45 +2827,29 @@ fn replace_moov_udta(moov_body: &[u8], new_udta: &[u8]) -> Vec<u8> {
     box_wrap(b"moov", &out)
 }
 
-/// Shift every `stco` / `co64` chunk offset inside `moov_body` by signed `delta`
-/// bytes (used only when a faststart `moov` has to grow and shift `mdat`).
 /// Rewrite the XMP item's single extent offset to its absolute file
 /// position. The item is built at its position inside the media payload and
 /// the movie header is serialized before that position is known; the offset
 /// field is a fixed eight bytes wide, so writing it in place leaves the
 /// header size, and every other offset, in place.
 fn patch_xmp_item_offset(moov_box: &mut [u8], xmp_offset: u64) -> R<()> {
-    let mut patched = 0;
-    let mut pos = 0usize;
-    while pos + 31 <= moov_box.len() {
-        let size = u32::from_be_bytes([
-            moov_box[pos],
-            moov_box[pos + 1],
-            moov_box[pos + 2],
-            moov_box[pos + 3],
-        ]) as usize;
-        if &moov_box[pos + 4..pos + 8] == b"iloc"
-            && size >= 31
-            && pos + size <= moov_box.len()
-            && moov_box[pos + 8] == 0
-            && moov_box[pos + 9] == 0
-            && moov_box[pos + 10] == 0
-            && moov_box[pos + 11] == 0
-            && moov_box[pos + 12] == 0x08
-            && moov_box[pos + 13] == 0x40
-        {
-            let field = pos + 19;
-            moov_box[field..field + 8].copy_from_slice(&xmp_offset.to_be_bytes());
-            patched += 1;
+    let mut body = moov_box;
+    for code in [b"moov", b"udta", b"meta", b"iloc"] {
+        let (_, (start, end)) = boxes(body).into_iter().find(|(tag, _)| tag == code)
+            .ok_or("The movie header carries no XMP item location")?;
+        body = &mut body[start..end];
+        if code == b"meta" {
+            body = body.get_mut(4..).ok_or("Truncated metadata box")?;
         }
-        pos += 1;
     }
-    if patched == 0 {
-        return Err("The movie header carries no XMP item location".into());
+    if body.len() != 30 || body[..14] != [0,0,0,0,0x88,0,0,1,0,1,0,0,0,1] {
+        return Err("Invalid XMP item extent".into());
     }
+    body[14..22].copy_from_slice(&xmp_offset.to_be_bytes());
     Ok(())
 }
 
+/// Shift chunk offsets when a faststart movie header grows.
 fn shift_moov_chunk_offsets(moov_box: &mut [u8], delta: i64) -> R<()> {
     fn patch_recursive(buf: &mut [u8], delta: i64) -> R<()> {
         let mut pos = 0usize;

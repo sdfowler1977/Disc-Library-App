@@ -35,12 +35,16 @@ pub fn decode(data: &[u8]) -> Result<RgbaImage, String> {
 
 /// The Cyclic Redundancy Check of a run of bytes, as the picture chunks
 /// carry it.
-fn crc32(data: &[u8]) -> u32 {
+pub(super) fn crc32(data: &[u8]) -> u32 {
     let mut table = [0u32; 256];
     for index in 0..256u32 {
         let mut value = index;
         for _ in 0..8 {
-            value = if value & 1 != 0 { 0xEDB8_8320 ^ (value >> 1) } else { value >> 1 };
+            value = if value & 1 != 0 {
+                0xEDB8_8320 ^ (value >> 1)
+            } else {
+                value >> 1
+            };
         }
         table[index as usize] = value;
     }
@@ -139,7 +143,7 @@ impl HuffTable {
     fn decode(&self, reader: &mut BitReader) -> Result<u16, String> {
         let mut code = 0i32;
         let mut first = 0i32;
-        let mut index = 0i32;
+        let mut index = i32::from(self.counts[0]);
         for length in 1..=15 {
             code |= reader.bits(1)? as i32;
             let count = self.counts[length] as i32;
@@ -180,8 +184,8 @@ fn fixed_distance_table() -> HuffTable {
 
 /// The base length and extra bits of every length code.
 const LENGTH_BASE: [u32; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115,
-    131, 163, 195, 227, 258,
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
 ];
 const LENGTH_EXTRA: [u32; 29] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
@@ -192,8 +196,8 @@ const DISTANCE_BASE: [u32; 30] = [
     2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
 ];
 const DISTANCE_EXTRA: [u32; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
-    13, 13,
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
 ];
 
 /// The codes of one block, until the end code closes the block.
@@ -201,12 +205,14 @@ fn inflate_block(
     reader: &mut BitReader,
     literals: &HuffTable,
     distances: &HuffTable,
-    out: &mut Vec<u8>,
+    out: &mut crate::memory_budget::AccountedVec<u8>,
+    limit: usize,
 ) -> Result<(), String> {
     loop {
         let symbol = literals.decode(reader)?;
         match symbol {
-            0..=255 => out.push(symbol as u8),
+            0..=255 if out.len() < limit => out.push(symbol as u8)?,
+            0..=255 => return Err("Inflated picture exceeds its dimensions".into()),
             256 => return Ok(()),
             257..=285 => {
                 let index = (symbol - 257) as usize;
@@ -222,9 +228,12 @@ fn inflate_block(
                     return Err("The compressed stream copies from before its start".into());
                 }
                 let start = out.len() - distance;
+                if length > limit - out.len() {
+                    return Err("Inflated picture exceeds its dimensions".into());
+                }
                 for offset in 0..length {
-                    let byte = out[start + offset];
-                    out.push(byte);
+                    let byte = out.as_slice()[start + offset];
+                    out.push(byte)?;
                 }
             }
             _ => return Err("The compressed stream holds a code past the length codes".into()),
@@ -238,16 +247,34 @@ const LENGTH_ORDER: [usize; 19] = [
 ];
 
 /// The bytes a zlib stream holds, expanded.
-fn inflate(data: &[u8], expected: usize) -> Result<Vec<u8>, String> {
-    if data.len() < 2 {
+fn inflate(data: &[u8], expected: usize) -> Result<crate::memory_budget::AccountedVec<u8>, String> {
+    if data.len() < 6 {
         return Err("The compressed stream is too short".into());
     }
     let header = (u16::from(data[0]) << 8) | u16::from(data[1]);
     if data[0] & 0x0F != 8 || header % 31 != 0 {
         return Err("The stream does not start with a zlib header".into());
     }
-    let mut reader = BitReader::new(&data[2..]);
-    let mut out = Vec::with_capacity(expected);
+    let end = data.len() - 4;
+    let out = inflate_raw(&data[2..end], Some(expected))?;
+    if adler32(out.as_slice()).to_be_bytes() != data[end..] {
+        return Err("Invalid picture data checksum".into());
+    }
+    Ok(out)
+}
+
+pub(super) fn inflate_raw(
+    data: &[u8],
+    expected: Option<usize>,
+) -> Result<crate::memory_budget::AccountedVec<u8>, String> {
+    let mut reader = BitReader::new(data);
+    let limit = expected.unwrap_or(usize::MAX);
+    let mut out = crate::memory_budget::AccountedVec::try_with_exact_capacity(
+        expected.unwrap_or(data.len()),
+        "spherical_video",
+        "deflate output",
+        false,
+    )?;
     loop {
         let final_block = reader.bits(1)? == 1;
         let kind = reader.bits(2)?;
@@ -259,14 +286,17 @@ fn inflate(data: &[u8], expected: usize) -> Result<Vec<u8>, String> {
                 if length as u32 ^ inverted != 0xFFFF {
                     return Err("The compressed stream carries a broken stored block".into());
                 }
+                if length > limit - out.len() {
+                    return Err("Inflated picture exceeds its dimensions".into());
+                }
                 for _ in 0..length {
-                    out.push(reader.bits(8)? as u8);
+                    out.push(reader.bits(8)? as u8)?;
                 }
             }
             1 => {
                 let literals = fixed_literal_table();
                 let distances = fixed_distance_table();
-                inflate_block(&mut reader, &literals, &distances, &mut out)?;
+                inflate_block(&mut reader, &literals, &distances, &mut out, limit)?;
             }
             2 => {
                 let literal_count = reader.bits(5)? as usize + 257;
@@ -311,6 +341,9 @@ fn inflate(data: &[u8], expected: usize) -> Result<Vec<u8>, String> {
                         }
                     }
                 }
+                if lengths.len() != literal_count + distance_count {
+                    return Err("Invalid compressed code lengths".into());
+                }
                 let literals = HuffTable::build(
                     &lengths[..literal_count],
                     &(0..literal_count as u16).collect::<Vec<_>>(),
@@ -319,7 +352,7 @@ fn inflate(data: &[u8], expected: usize) -> Result<Vec<u8>, String> {
                     &lengths[literal_count..],
                     &(0..distance_count as u16).collect::<Vec<_>>(),
                 );
-                inflate_block(&mut reader, &literals, &distances, &mut out)?;
+                inflate_block(&mut reader, &literals, &distances, &mut out, limit)?;
             }
             _ => return Err("The compressed stream carries an unknown block kind".into()),
         }
@@ -348,12 +381,11 @@ fn paeth_predictor(left: i64, up: i64, up_left: i64) -> u8 {
 /// The picture rows with their filters undone, one row per line of bytes.
 fn unfilter(
     raw: &[u8],
-    width: usize,
     height: usize,
     row_bytes: usize,
     bytes_per_pixel: usize,
 ) -> Result<Vec<u8>, String> {
-    let mut out = vec![0u8; width * height * row_bytes];
+    let mut out = super::zeroed(height.checked_mul(row_bytes).ok_or("Image size overflow")?)?;
     let mut source = 0usize;
     for row in 0..height {
         if source >= raw.len() {
@@ -380,8 +412,7 @@ fn unfilter(
             0 => {}
             1 => {
                 for index in bytes_per_pixel..row_bytes {
-                    current[index] =
-                        current[index].wrapping_add(current[index - bytes_per_pixel]);
+                    current[index] = current[index].wrapping_add(current[index - bytes_per_pixel]);
                 }
             }
             2 => {
@@ -413,10 +444,15 @@ fn unfilter(
                     } else {
                         0
                     };
-                    current[index] = current[index].wrapping_add(paeth_predictor(left, up, up_left));
+                    current[index] =
+                        current[index].wrapping_add(paeth_predictor(left, up, up_left));
                 }
             }
-            other => return Err(format!("The picture row carries an unknown filter type {other}")),
+            other => {
+                return Err(format!(
+                    "The picture row carries an unknown filter type {other}"
+                ))
+            }
         }
     }
     Ok(out)
@@ -440,7 +476,12 @@ pub fn decode_png(data: &[u8]) -> Result<RgbaImage, String> {
     let mut header_seen = false;
     while position + 8 <= data.len() {
         let length = u32::from_be_bytes(data[position..position + 4].try_into().unwrap()) as usize;
-        let kind = [data[position + 4], data[position + 5], data[position + 6], data[position + 7]];
+        let kind = [
+            data[position + 4],
+            data[position + 5],
+            data[position + 6],
+            data[position + 7],
+        ];
         let body_start = position + 8;
         let body_end = body_start + length;
         if body_end + 4 > data.len() {
@@ -490,20 +531,26 @@ pub fn decode_png(data: &[u8]) -> Result<RgbaImage, String> {
         3 => 1,
         4 => 2,
         6 => 4,
-        other => return Err(format!("The picture carries an unknown colour type {other}")),
+        other => {
+            return Err(format!(
+                "The picture carries an unknown colour type {other}"
+            ))
+        }
     };
     if interlace != 0 {
         return Err("The picture is interlaced, and the overlay reads plain pictures".into());
     }
     let bytes_per_pixel = (channels * usize::from(bit_depth)).div_ceil(8);
     let row_bytes = width * bytes_per_pixel;
-    let expected = height * (1 + row_bytes);
+    let expected = height
+        .checked_mul(1 + row_bytes)
+        .ok_or("Image size overflow")?;
     let raw = inflate(&compressed, expected)?;
     if raw.len() < expected {
         return Err("The picture data ends before the picture does".into());
     }
-    let flat = unfilter(&raw, width, height, row_bytes, bytes_per_pixel)?;
-    let mut pixels = vec![[0u8; 4]; width * height];
+    let flat = unfilter(raw.as_slice(), height, row_bytes, bytes_per_pixel)?;
+    let mut pixels = super::zeroed(width.checked_mul(height).ok_or("Image size overflow")?)?;
     for index in 0..width * height {
         let start = index * bytes_per_pixel;
         let sample = |offset: usize| -> u8 { flat[start + offset.min(bytes_per_pixel - 1)] };
@@ -529,7 +576,10 @@ pub fn decode_png(data: &[u8]) -> Result<RgbaImage, String> {
                         alpha = if value == key { 0 } else { 255 };
                     } else {
                         let value = [sample(0), sample(1), sample(2)];
-                        alpha = if value.iter().zip(key.iter()).all(|(v, k)| u16::from(*v) * 257 == *k)
+                        alpha = if value
+                            .iter()
+                            .zip(key.iter())
+                            .all(|(v, k)| u16::from(*v) * 257 == *k)
                         {
                             0
                         } else {
@@ -574,7 +624,7 @@ pub fn decode_png(data: &[u8]) -> Result<RgbaImage, String> {
 
 /// The words a picture header carries: the magic, the width, the height and
 /// the largest value, with the offsets that follow them.
-fn ppm_header(data: &[u8]) -> Result<(String, usize, usize, usize, usize), String> {
+pub(super) fn ppm_header(data: &[u8]) -> Result<(String, usize, usize, usize, usize), String> {
     let mut tokens: Vec<(String, usize)> = Vec::new();
     let mut position = 0usize;
     while position < data.len() && tokens.len() < 4 {
@@ -600,6 +650,7 @@ fn ppm_header(data: &[u8]) -> Result<(String, usize, usize, usize, usize), Strin
                     String::from_utf8_lossy(&data[start..end]).into_owned(),
                     start,
                 ));
+                position = end;
             }
         }
     }
@@ -628,10 +679,16 @@ pub fn decode_ppm(data: &[u8]) -> Result<RgbaImage, String> {
     if max_value != 255 {
         return Err("The overlay reads pictures whose largest value is 255".into());
     }
-    let mut pixels = vec![[0u8; 4]; width * height];
+    let count = width.checked_mul(height).ok_or("Image size overflow")?;
+    if count == 0 || count > data.len() / 3 {
+        return Err("Invalid PPM dimensions".into());
+    }
+    let mut pixels = super::zeroed(count)?;
     match magic.as_str() {
         "P6" => {
-            let body = data.get(after..).ok_or("The picture data ends before the picture does")?;
+            let body = data
+                .get(after..)
+                .ok_or("The picture data ends before the picture does")?;
             if body.len() < width * height * 3 {
                 return Err("The picture data ends before the picture does".into());
             }
@@ -657,7 +714,9 @@ pub fn decode_ppm(data: &[u8]) -> Result<RgbaImage, String> {
                         .ok()
                         .filter(|value| *value <= 255)
                         .map(|value| value as u8)
-                        .ok_or_else(|| "The picture data carries a value outside 0 to 255".to_string())
+                        .ok_or_else(|| {
+                            "The picture data carries a value outside 0 to 255".to_string()
+                        })
                 };
                 pixels[index] = [
                     read(index * 3)?,
@@ -696,14 +755,7 @@ pub fn encode_png(width: usize, height: usize, pixels: &[u32]) -> Vec<u8> {
         height,
         pixels: pixels
             .iter()
-            .map(|pixel| {
-                [
-                    (pixel >> 16) as u8,
-                    (pixel >> 8) as u8,
-                    *pixel as u8,
-                    255,
-                ]
-            })
+            .map(|pixel| [(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8, 255])
             .collect(),
     };
     png_bytes(&image)

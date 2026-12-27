@@ -2191,6 +2191,7 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 "source",
                 "source_path",
                 "output",
+                "source_projection",
                 "projection",
                 "stereo",
                 "stereo_half_size",

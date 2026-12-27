@@ -514,6 +514,8 @@ pub(crate) fn enrich_tool(entry: &mut V) {
             }
             "spherical_video" => {
                 props["source_path"] = json!({"type":"string"});
+                props["source_projection"] = json!({"type":"string","enum":["auto","equirectangular","half_equirectangular","cubemap","mesh"]});
+                props["projection"] = json!({"type":"string","enum":["equirectangular","half_equirectangular","cubemap","mesh"]});
                 props["view_keyframes"] = json!({"type":"array","items":{
                     "type":"object",
                     "additionalProperties":false,

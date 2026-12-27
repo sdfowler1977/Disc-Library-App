@@ -27,6 +27,7 @@ pub struct Overlay {
 /// and wide enough to keep the letters sharp at the scale a graphic reaches.
 const TITLE_WIDTH: u32 = 1024;
 const TITLE_HEIGHT: u32 = 256;
+pub(super) const TITLE_PIXELS: usize = (TITLE_WIDTH * TITLE_HEIGHT) as usize;
 
 /// The colour a name names: white when nothing is named.
 fn parse_color(color: &str) -> Result<[u8; 3], String> {
@@ -41,9 +42,10 @@ fn parse_color(color: &str) -> Result<[u8; 3], String> {
         .as_bytes()
         .chunks_exact(2)
         .map(|pair| {
-            let hex =
-                std::str::from_utf8(pair).map_err(|_| format!("The title colour {color} is not a colour"))?;
-            u8::from_str_radix(hex, 16).map_err(|_| format!("The title colour {color} is not a colour"))
+            let hex = std::str::from_utf8(pair)
+                .map_err(|_| format!("The title colour {color} is not a colour"))?;
+            u8::from_str_radix(hex, 16)
+                .map_err(|_| format!("The title colour {color} is not a colour"))
         })
         .collect::<Result<Vec<u8>, String>>()?;
     Ok([bytes[0], bytes[1], bytes[2]])
@@ -212,6 +214,34 @@ fn sample(image: &RgbaImage, u: f64, v: f64) -> [u8; 4] {
     [out[0] as u8, out[1] as u8, out[2] as u8, out[3] as u8]
 }
 
+impl Overlay {
+    pub fn blend(&self, ray: [f64; 3], pixel: &mut [u8]) {
+        let (forward, right, up) = View {
+            yaw: self.yaw,
+            pitch: self.pitch,
+            roll: 0.0,
+            fov: 90.0,
+        }
+        .basis();
+        let depth = dot(ray, forward);
+        if depth <= 0.0 {
+            return;
+        }
+        let span = self.scale * (22.5f64).to_radians().tan() * 2.0 * depth;
+        let u = 0.5 + dot(ray, right) / span;
+        let v = 0.5 - dot(ray, up) / span * self.image.width as f64 / self.image.height as f64;
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return;
+        }
+        let rgba = sample(&self.image, u, v);
+        let alpha = f64::from(rgba[3]) / 255.0 * self.opacity;
+        for i in 0..3 {
+            pixel[i] =
+                (f64::from(pixel[i]) * (1.0 - alpha) + f64::from(rgba[i]) * alpha).round() as u8;
+        }
+    }
+}
+
 /// The frame with the graphic laid at its point of the sphere. The graphic
 /// stands on the tangent plane at its anchor, so it keeps its shape when the
 /// view turns, and the per-pixel test keeps it off the pixels behind it.
@@ -222,7 +252,7 @@ pub fn composite(
     view: View,
     overlay: &Overlay,
 ) {
-    let scale = overlay.scale.clamp(0.001, 8.0);
+    let scale = overlay.scale;
     let opacity = overlay.opacity.clamp(0.0, 1.0);
     if opacity <= 0.0 || overlay.image.width == 0 || overlay.image.height == 0 {
         return;
@@ -245,14 +275,14 @@ pub fn composite(
         ]
     };
     let anchor_up = cross(anchor, anchor_right);
-    let tangent = ((scale * 45.0 / 2.0).to_radians()).tan();
+    let tangent = scale * (22.5f64).to_radians().tan();
     if !tangent.is_finite() || tangent <= 0.0 {
         return;
     }
     let tangent_height = tangent * (overlay.image.height as f64 / overlay.image.width as f64);
     // The corners of the graphic stand on the tangent plane; project them to
     // find the box of the picture the graphic can reach.
-    let tan_fov = ((view.fov.clamp(0.1, 179.9)) / 2.0).to_radians().tan();
+    let tan_fov = (view.fov / 2.0).to_radians().tan();
     let aspect = frame_height as f64 / frame_width as f64;
     let mut min_x = f64::MAX;
     let mut max_x = f64::MIN;
@@ -313,7 +343,8 @@ pub fn composite(
             let start = (py * frame_width + px) * 3;
             for channel in 0..3 {
                 let under = f64::from(frame[start + channel]);
-                frame[start + channel] = (f64::from(source[channel]) * alpha + under * (1.0 - alpha))
+                frame[start + channel] = (f64::from(source[channel]) * alpha
+                    + under * (1.0 - alpha))
                     .round()
                     .clamp(0.0, 255.0) as u8;
             }

@@ -2983,7 +2983,8 @@ fn looks_like_hevc_annexb(path: &Path) -> Result<bool, String> {
 }
 
 pub fn write(path: &Path, clip: &Clip, bitrate_kbps: u32) -> Result<(), String> {
-    write_with_tags(path, clip, bitrate_kbps, &MediaTags::default())
+    // A clip assembled by the caller already has its main track first.
+    write_movie(path, clip, bitrate_kbps, &MediaTags::default(), None, None, false)
 }
 
 pub fn write_with_tags(
@@ -3021,6 +3022,15 @@ pub(crate) fn write_with_audio(
     path: &Path, clip: &Clip, bitrate_kbps: u32, tags: &MediaTags,
     compressed: Option<&[CompressedAudioTrack]>,
     xmp: Option<&[u8]>,
+) -> Result<(), String> {
+    write_movie(path, clip, bitrate_kbps, tags, compressed, xmp, true)
+}
+
+fn write_movie(
+    path: &Path, clip: &Clip, bitrate_kbps: u32, tags: &MediaTags,
+    compressed: Option<&[CompressedAudioTrack]>,
+    xmp: Option<&[u8]>,
+    select_main: bool,
 ) -> Result<(), String> {
     if path.exists() {
         return Err("The output already exists".into());
@@ -3093,7 +3103,7 @@ pub(crate) fn write_with_audio(
         }
     }
     let mut audio_encoders = Vec::new();
-    if decoded.len() > 1 {
+    if select_main && decoded.len() > 1 {
         let preferred: Vec<[u8; 3]> = crate::playback::preferred_languages().iter()
             .filter_map(|code| {
                 let short: [u8; 2] = code.as_bytes().try_into().ok()?;

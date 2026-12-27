@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:ab6b7fa49296a7567b0c74758a1eabfc4909eb14a29e37cb6c908448a0fe77a0",
+  "content_digest": "sha256:fab0f69fb522ea9d0920ace14bf39346e2a6d82d7b7dd4f855b0c8a376a63d28",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1652,7 +1652,8 @@
       "fields": [
         "source:path",
         "output:path",
-        "projection:choice:equirectangular|half_equirectangular",
+        "source_projection:choice:auto|equirectangular|half_equirectangular|cubemap|mesh",
+        "projection:choice:equirectangular|half_equirectangular|cubemap|mesh",
         "stereo:choice:monoscopic|side_by_side|top_bottom",
         "stereo_half_size:bool",
         "swapped_eyes:bool",

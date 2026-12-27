@@ -4816,9 +4816,15 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES, 2,
     ));
     entries.push(descriptor(
-        "spherical_video.projection", "Input projection of the spherical footage", ValueType::Text, Unit::Choice,
+        "spherical_video.source_projection", "Untagged source projection (auto follows projection)", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "equirectangular", "half_equirectangular", "cubemap", "mesh"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.projection", "Output projection and fallback for untagged footage", ValueType::Text, Unit::Choice,
         SettingValue::Text("equirectangular".into()),
-        Rule::Choice(&["equirectangular", "half_equirectangular"]),
+        Rule::Choice(&["equirectangular", "half_equirectangular", "cubemap", "mesh"]),
         BOTH_MODES, 2,
     ));
     entries.push(descriptor(

@@ -72,10 +72,13 @@ fn sample_grid(grid: &[f64], cells_w: usize, cells_h: usize, x: f64, y: f64, wra
     } else {
         (x0 + 1).min(cells_w - 1)
     };
-    let fx = x - x0 as f64;
+    let fx = if wrap {
+        x - x.floor()
+    } else {
+        x.clamp(0.0, (cells_w - 1) as f64) - x0 as f64
+    };
     let top = grid[y0 * cells_w + x0] + (grid[y0 * cells_w + x1] - grid[y0 * cells_w + x0]) * fx;
-    let bottom =
-        grid[y1 * cells_w + x0] + (grid[y1 * cells_w + x1] - grid[y1 * cells_w + x0]) * fx;
+    let bottom = grid[y1 * cells_w + x0] + (grid[y1 * cells_w + x1] - grid[y1 * cells_w + x0]) * fx;
     top + (bottom - top) * fy
 }
 
@@ -96,11 +99,15 @@ fn measure_roll(
     let band = (cells_h as f64 / 4.0).floor().max(1.0) as isize;
     let row_start = (center_y as isize - band).max(0) as usize;
     let row_end = (center_y as isize + band).min(cells_h as isize - 1) as usize;
-    let step = 0.5f64;
+    // Rotations repeat after one turn. Include zero even when the maximum
+    // is not an exact multiple of the measurement resolution.
+    let max_roll = max_roll.min(180.0);
+    let steps = (max_roll / 0.5).ceil().max(1.0) as i32;
+    let step = max_roll / f64::from(steps);
     let mut candidates: Vec<f64> = Vec::new();
     let mut scores: Vec<f64> = Vec::new();
-    let mut angle = -max_roll;
-    while angle <= max_roll + 1e-9 {
+    for n in -steps..=steps {
+        let angle = f64::from(n) * step;
         let (sin, cos) = angle.to_radians().sin_cos();
         let mut total = 0.0f64;
         let mut count = 0.0f64;
@@ -117,10 +124,9 @@ fn measure_roll(
         }
         candidates.push(angle);
         scores.push(if count > 0.0 { total / count } else { 0.0 });
-        angle += step;
     }
-    let mut best = 0usize;
-    for index in 1..scores.len() {
+    let mut best = steps as usize;
+    for index in 0..scores.len() {
         if scores[index] < scores[best] {
             best = index;
         }
@@ -138,6 +144,44 @@ fn measure_roll(
         }
     }
     candidates[best]
+}
+
+/// Only the preceding grid and the two filter accumulators cross a render batch.
+#[derive(Default)]
+pub struct Stabilizer {
+    previous: Option<Vec<f64>>,
+    raw: f64,
+    smoothed: f64,
+    pub count: usize,
+    pub peak: f64,
+    pub last: f64,
+}
+
+impl Stabilizer {
+    pub fn next(
+        &mut self,
+        frame: &[u8],
+        width: usize,
+        wrap: bool,
+        strength: f64,
+        smoothing: f64,
+        limit: f64,
+    ) -> f64 {
+        let cells = grid_cells(width, frame.len() / (width * 3));
+        let grid = luma_grid(frame, width, cells);
+        if let Some(old) = self.previous.replace(grid) {
+            self.raw += measure_roll(&old, self.previous.as_ref().unwrap(), cells, limit, wrap);
+            self.smoothed = if self.count == 1 {
+                self.raw
+            } else {
+                smoothing * self.smoothed + (1.0 - smoothing) * self.raw
+            };
+        }
+        self.count += 1;
+        self.last = self.smoothed.clamp(-limit, limit) * strength;
+        self.peak = self.peak.max(self.last.abs());
+        self.last
+    }
 }
 
 /// The corrections the frames carry: the measured rolls accumulated, the
