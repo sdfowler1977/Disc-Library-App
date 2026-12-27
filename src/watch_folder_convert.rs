@@ -23,10 +23,11 @@
 //! CLI, the `--serve` RPC surface and the operations panel all queue and
 //! track the same durable work.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -38,8 +39,15 @@ pub type R<T> = Result<T, String>;
 
 /// Current checkpoint document version.
 const CHECKPOINT_VERSION: u32 = 1;
+/// Current fingerprint cache document version.
+const FINGERPRINT_CACHE_VERSION: u32 = 1;
 /// Default attempts a job gets before it is recorded as failed.
 pub const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+/// Default fingerprint reconciliation interval in milliseconds (5 minutes).
+/// Unchanged settled files reuse their cached fingerprint until filesystem
+/// change metadata differs or this interval elapses; zero disables periodic
+/// time-based reconciliation and relies solely on filesystem change metadata.
+pub const DEFAULT_RECONCILE_INTERVAL_MS: u64 = 300_000;
 /// Default backoff floor, ceiling (milliseconds) and growth multiplier for a
 /// retried job. Every value is runtime-configurable through settings, CLI,
 /// RPC/MCP and the operations panel.
@@ -266,6 +274,9 @@ pub struct WatchSettings {
     pub include_subfolders: bool,
     /// Maximum directory depth for loose media, or zero for the entire tree.
     pub scan_depth: u32,
+    /// Periodic fingerprint reconciliation interval in milliseconds, or zero
+    /// to rely solely on filesystem change metadata.
+    pub reconcile_interval_ms: u64,
     /// Runtime retry backoff floor, ceiling and growth factor.
     pub backoff: RetryBackoff,
 }
@@ -329,6 +340,11 @@ impl WatchSettings {
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let scan_depth = count_setting(input, "scan_depth", 0)?;
+        let reconcile_interval_ms = u64_setting(
+            input,
+            "reconcile_interval_ms",
+            DEFAULT_RECONCILE_INTERVAL_MS,
+        )?;
         let backoff_floor_ms = u64_setting(input, "backoff_floor_ms", DEFAULT_BACKOFF_FLOOR_MS)?;
         let backoff_ceiling_ms =
             u64_setting(input, "backoff_ceiling_ms", DEFAULT_BACKOFF_CEILING_MS)?;
@@ -342,6 +358,7 @@ impl WatchSettings {
             settle_ms,
             include_subfolders,
             scan_depth,
+            reconcile_interval_ms,
             backoff,
         })
     }
@@ -468,6 +485,20 @@ fn local_metadata(path: &Path) -> R<fs::Metadata> {
 /// Hash every byte with bounded memory. A partial read or a changed file
 /// cannot become the durable identity of a finished input.
 pub fn content_fingerprint(path: &Path) -> R<String> {
+    content_fingerprint_cancellable(path, &|| false)?
+        .ok_or_else(|| "fingerprint cancelled".into())
+}
+
+/// Cancellable variant of [`content_fingerprint`]. Checks `should_stop` before
+/// opening the file and before every chunk read so a watch stop or MCP
+/// cancellation interrupts multi-gigabyte hashing promptly.
+pub fn content_fingerprint_cancellable(
+    path: &Path,
+    should_stop: &(dyn Fn() -> bool + Sync),
+) -> R<Option<String>> {
+    if should_stop() {
+        return Ok(None);
+    }
     if !local_metadata(path)?.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
@@ -486,16 +517,22 @@ pub fn content_fingerprint(path: &Path) -> R<String> {
     let mut buffer = vec![0; 256 * 1024];
     let mut remaining = len;
     while remaining != 0 {
+        if should_stop() {
+            return Ok(None);
+        }
         let n = remaining.min(buffer.len() as u64) as usize;
         file.read_exact(&mut buffer[..n]).map_err(|e| format!("read {}: {e}", path.display()))?;
         hash.update(&buffer[..n]);
         remaining -= n as u64;
     }
+    if should_stop() {
+        return Ok(None);
+    }
     let after = file.metadata().map_err(|e| e.to_string())?;
     if after.len() != len || after.modified().ok() != before.modified().ok() {
         return Err(format!("{} changed while being read", path.display()));
     }
-    Ok(format!("{len}:{:x}", hash.finalize()))
+    Ok(Some(format!("{len}:{:x}", hash.finalize())))
 }
 
 /// A stable content identity for a directory candidate — a VIDEO_TS disc
@@ -507,14 +544,29 @@ pub fn content_fingerprint(path: &Path) -> R<String> {
 /// are named or placed, while two rips of the same film with differing
 /// bytes are told apart, because every file's content is folded in.
 pub fn directory_fingerprint(dir: &Path) -> R<String> {
+    directory_fingerprint_cancellable(dir, &|| false)?
+        .ok_or_else(|| "fingerprint cancelled".into())
+}
+
+/// Cancellable variant of [`directory_fingerprint`].
+pub fn directory_fingerprint_cancellable(
+    dir: &Path,
+    should_stop: &(dyn Fn() -> bool + Sync),
+) -> R<Option<String>> {
     let mut entries: Vec<(String, String)> = Vec::new();
     let mut pending = vec![dir.to_owned()];
     while let Some(folder) = pending.pop() {
+        if should_stop() {
+            return Ok(None);
+        }
         if !local_metadata(&folder)?.is_dir() {
             return Err(format!("{} is not a disc directory", folder.display()));
         }
         let children = fs::read_dir(&folder).map_err(|e| format!("read {}: {e}", folder.display()))?;
         for child in children {
+            if should_stop() {
+                return Ok(None);
+            }
             let path = child.map_err(|e| e.to_string())?.path();
             let metadata = local_metadata(&path)?;
             if metadata.is_dir() {
@@ -522,11 +574,17 @@ pub fn directory_fingerprint(dir: &Path) -> R<String> {
             } else if metadata.is_file() {
                 let rel = path.strip_prefix(dir).map_err(|e| e.to_string())?
                     .to_str().ok_or_else(|| format!("invalid disc filename: {}", path.display()))?;
-                entries.push((rel.to_owned(), content_fingerprint(&path)?));
+                let Some(digest) = content_fingerprint_cancellable(&path, should_stop)? else {
+                    return Ok(None);
+                };
+                entries.push((rel.to_owned(), digest));
             } else {
                 return Err(format!("non-regular disc entry: {}", path.display()));
             }
         }
+    }
+    if should_stop() {
+        return Ok(None);
     }
     entries.sort();
     let mut hash = Sha256::new();
@@ -544,21 +602,33 @@ pub fn directory_fingerprint(dir: &Path) -> R<String> {
         use std::fmt::Write as _;
         let _ = write!(text, "{byte:02x}");
     }
-    Ok(text)
+    Ok(Some(text))
 }
 
 /// The content identity of one watch candidate: a file is fingerprinted by
 /// its bytes, a directory (a VIDEO_TS disc image) by the fold of its tree.
 pub fn fingerprint_path(path: &Path) -> R<String> {
+    fingerprint_path_cancellable(path, &|| false)?
+        .ok_or_else(|| "fingerprint cancelled".into())
+}
+
+/// Cancellable variant of [`fingerprint_path`].
+pub fn fingerprint_path_cancellable(
+    path: &Path,
+    should_stop: &(dyn Fn() -> bool + Sync),
+) -> R<Option<String>> {
+    if should_stop() {
+        return Ok(None);
+    }
     if local_metadata(path)?.is_dir() {
-        directory_fingerprint(path)
+        directory_fingerprint_cancellable(path, should_stop)
     } else {
-        content_fingerprint(path)
+        content_fingerprint_cancellable(path, should_stop)
     }
 }
 
 // ---------------------------------------------------------------------------
-// Time helpers
+// Time helpers and filesystem change stamps
 // ---------------------------------------------------------------------------
 
 /// The current wall-clock time in milliseconds since the Unix epoch.
@@ -575,30 +645,133 @@ fn ms_of(time: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-enum CandidateActivity {
-    Partial,
-    Modified(Option<u64>),
+fn timestamp_of(time: SystemTime) -> Option<(u64, u32)> {
+    let dur = time.duration_since(UNIX_EPOCH).ok()?;
+    Some((dur.as_secs(), dur.subsec_nanos()))
 }
 
-/// Latest modification timestamp in milliseconds across a candidate file or
-/// an entire disc directory tree (including nested `VIDEO_TS` files and
-/// subdirectories). Refuses symbolic links and non-regular entries identically
-/// to [`directory_fingerprint`], and flags any nested partial writer file.
-fn candidate_latest_mtime_ms(path: &Path) -> R<CandidateActivity> {
+/// Platform filesystem change metadata for one regular file. Any change in
+/// length, timestamps, inode/device, ctime, or file attributes invalidates
+/// a cached content fingerprint immediately.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct FileChangeStamp {
+    len: u64,
+    modified: Option<(u64, u32)>,
+    created: Option<(u64, u32)>,
+    #[serde(default)]
+    dev: u64,
+    #[serde(default)]
+    ino: u64,
+    #[serde(default)]
+    ctime_sec: i64,
+    #[serde(default)]
+    ctime_nsec: i64,
+    #[serde(default)]
+    last_write_time: u64,
+    #[serde(default)]
+    creation_time: u64,
+    #[serde(default)]
+    file_attributes: u32,
+}
+
+impl FileChangeStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        let modified = meta.modified().ok().and_then(timestamp_of);
+        let created = meta.created().ok().and_then(timestamp_of);
+        #[cfg(unix)]
+        let (dev, ino, ctime_sec, ctime_nsec) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+        };
+        #[cfg(not(unix))]
+        let (dev, ino, ctime_sec, ctime_nsec) = (0, 0, 0, 0);
+        #[cfg(windows)]
+        let (last_write_time, creation_time, file_attributes) = {
+            use std::os::windows::fs::MetadataExt;
+            (
+                meta.last_write_time(),
+                meta.creation_time(),
+                meta.file_attributes(),
+            )
+        };
+        #[cfg(not(windows))]
+        let (last_write_time, creation_time, file_attributes) = (0, 0, 0);
+        Self {
+            len: meta.len(),
+            modified,
+            created,
+            dev,
+            ino,
+            ctime_sec,
+            ctime_nsec,
+            last_write_time,
+            creation_time,
+            file_attributes,
+        }
+    }
+}
+
+/// Filesystem change stamp for a candidate file or a complete disc directory tree.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum CandidateStamp {
+    File {
+        file: FileChangeStamp,
+    },
+    Directory {
+        entries: Vec<(String, FileChangeStamp)>,
+    },
+}
+
+enum CandidateObservation {
+    Partial,
+    Ready {
+        latest_mtime_ms: Option<u64>,
+        stamp: CandidateStamp,
+    },
+}
+
+/// Observe one candidate file or an entire disc directory tree (including
+/// nested `VIDEO_TS` files and subdirectories) in a single metadata pass:
+/// returns its latest modification timestamp, flags any nested partial writer
+/// file, refuses symbolic links and non-regular entries, and captures its
+/// full filesystem change stamp.
+fn observe_candidate(
+    path: &Path,
+    should_stop: &(dyn Fn() -> bool + Sync),
+) -> R<Option<CandidateObservation>> {
+    if should_stop() {
+        return Ok(None);
+    }
     let root_meta = local_metadata(path)?;
     let mut latest = root_meta.modified().ok().map(ms_of);
     if !root_meta.is_dir() {
-        return Ok(CandidateActivity::Modified(latest));
+        if !root_meta.is_file() {
+            return Err(format!("{} is not a regular file", path.display()));
+        }
+        return Ok(Some(CandidateObservation::Ready {
+            latest_mtime_ms: latest,
+            stamp: CandidateStamp::File {
+                file: FileChangeStamp::from_metadata(&root_meta),
+            },
+        }));
     }
+    let mut entries = Vec::new();
     let mut pending = vec![path.to_path_buf()];
     while let Some(folder) = pending.pop() {
-        let entries = fs::read_dir(&folder)
+        if should_stop() {
+            return Ok(None);
+        }
+        let children = fs::read_dir(&folder)
             .map_err(|e| format!("read {}: {e}", folder.display()))?;
-        for child in entries {
+        for child in children {
+            if should_stop() {
+                return Ok(None);
+            }
             let child_path = child.map_err(|e| e.to_string())?.path();
             let meta = local_metadata(&child_path)?;
             if has_partial_suffix(&child_path) {
-                return Ok(CandidateActivity::Partial);
+                return Ok(Some(CandidateObservation::Partial));
             }
             if let Ok(modified) = meta.modified() {
                 let ms = ms_of(modified);
@@ -606,12 +779,77 @@ fn candidate_latest_mtime_ms(path: &Path) -> R<CandidateActivity> {
             }
             if meta.is_dir() {
                 pending.push(child_path);
-            } else if !meta.is_file() {
+            } else if meta.is_file() {
+                let rel = child_path
+                    .strip_prefix(path)
+                    .map_err(|e| e.to_string())?
+                    .to_str()
+                    .ok_or_else(|| format!("invalid disc filename: {}", child_path.display()))?;
+                entries.push((rel.to_owned(), FileChangeStamp::from_metadata(&meta)));
+            } else {
                 return Err(format!("non-regular disc entry: {}", child_path.display()));
             }
         }
     }
-    Ok(CandidateActivity::Modified(latest))
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(Some(CandidateObservation::Ready {
+        latest_mtime_ms: latest,
+        stamp: CandidateStamp::Directory { entries },
+    }))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct FingerprintCacheEntry {
+    stamp: CandidateStamp,
+    content_key: String,
+    verified_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+struct FingerprintCacheDocument {
+    version: u32,
+    entries: BTreeMap<String, FingerprintCacheEntry>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FingerprintCache {
+    entries: BTreeMap<PathBuf, FingerprintCacheEntry>,
+}
+
+impl FingerprintCache {
+    /// Load a persisted fingerprint cache if present and well-formed.
+    /// A missing or malformed cache file never blocks production scanning.
+    fn load(path: &Path) -> Self {
+        let Ok(text) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let Ok(doc) = serde_json::from_str::<FingerprintCacheDocument>(&text) else {
+            return Self::default();
+        };
+        if doc.version != FINGERPRINT_CACHE_VERSION {
+            return Self::default();
+        }
+        let entries = doc
+            .entries
+            .into_iter()
+            .map(|(k, v)| (PathBuf::from(k), v))
+            .collect();
+        Self { entries }
+    }
+
+    fn save(&self, path: &Path) -> R<()> {
+        let doc = FingerprintCacheDocument {
+            version: FINGERPRINT_CACHE_VERSION,
+            entries: self
+                .entries
+                .iter()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.clone()))
+                .collect(),
+        };
+        let text = serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("serialize fingerprint cache: {e}"))?;
+        render_queue::write_atomic(path, &text)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -980,6 +1218,22 @@ impl ConvertQueue {
         true
     }
 
+    /// Return a running job to the queue without charging an attempt when the
+    /// watcher stops before the conversion engine has started.
+    pub fn release_for_stop(&mut self, id: u64) -> bool {
+        let Some(job) = self.jobs.get_mut(&id) else {
+            return false;
+        };
+        if job.state == ConvertState::Running {
+            job.state = ConvertState::Queued;
+            job.attempts = job.attempts.saturating_sub(1);
+            job.started_ms = None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Cancel a queued or running job. Returns whether it was cancelled.
     pub fn cancel(&mut self, id: u64) -> bool {
         let Some(job) = self.jobs.get_mut(&id) else {
@@ -1073,6 +1327,12 @@ pub struct WatchScanReport {
     pub settling: Vec<PathBuf>,
     /// Folders that could not be read, named with the reason.
     pub unreadable: Vec<(PathBuf, String)>,
+    /// Settled candidates whose bytes were SHA-256 hashed during this scan.
+    pub hashed: usize,
+    /// Settled candidates whose fingerprint was served from the change-metadata cache.
+    pub cached: usize,
+    /// Cached candidates re-hashed because the reconciliation interval elapsed.
+    pub reconciled: usize,
 }
 
 impl WatchScanReport {
@@ -1098,6 +1358,8 @@ impl WatchScanReport {
 /// de-duplicating identical content and re-pointing renamed files.
 pub struct WatchScanner {
     settings: WatchSettings,
+    cache_path: Option<PathBuf>,
+    cache: Mutex<FingerprintCache>,
 }
 
 /// Scanning and hashing may take minutes on disc images. Keep this work
@@ -1108,9 +1370,25 @@ pub struct PreparedScan {
 }
 
 impl WatchScanner {
-    /// A scanner for one resolved settings set.
+    /// A scanner for one resolved settings set with an in-memory fingerprint cache.
     pub fn new(settings: WatchSettings) -> Self {
-        WatchScanner { settings }
+        WatchScanner {
+            settings,
+            cache_path: None,
+            cache: Mutex::new(FingerprintCache::default()),
+        }
+    }
+
+    /// A scanner backed by a durable on-disk fingerprint cache alongside the
+    /// queue checkpoint so separate scan/run invocations and watch restarts
+    /// avoid rehashing unchanged settled media.
+    pub fn with_cache_path(settings: WatchSettings, cache_path: PathBuf) -> Self {
+        let cache = FingerprintCache::load(&cache_path);
+        WatchScanner {
+            settings,
+            cache_path: Some(cache_path),
+            cache: Mutex::new(cache),
+        }
     }
 
     /// The settings in force.
@@ -1129,6 +1407,29 @@ impl WatchScanner {
     }
 
     pub fn prepare_scan(&self) -> R<PreparedScan> {
+        self.prepare_scan_at_cancellable(now_ms(), &|| false)?
+            .ok_or_else(|| "watch scan cancelled".into())
+    }
+
+    /// Cancellable scan preparation: observes `should_stop` during directory
+    /// traversal, metadata inspection, and file/disc hashing. Returns
+    /// `Ok(None)` when cancelled cleanly.
+    pub fn prepare_scan_cancellable(
+        &self,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> R<Option<PreparedScan>> {
+        self.prepare_scan_at_cancellable(now_ms(), should_stop)
+    }
+
+    /// Deterministic clock entry point for scan preparation and reconciliation.
+    pub fn prepare_scan_at_cancellable(
+        &self,
+        scan_now: u64,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> R<Option<PreparedScan>> {
+        if should_stop() {
+            return Ok(None);
+        }
         let mut report = WatchScanReport::default();
         let mut ready = Vec::new();
         let mut candidates = Vec::new();
@@ -1140,6 +1441,9 @@ impl WatchScanner {
             Err(err) => return Err(format!("resolve output directory: {err}")),
         };
         for folder in &self.settings.folders {
+            if should_stop() {
+                return Ok(None);
+            }
             let root = match fs::canonicalize(folder) {
                 Ok(root) => root,
                 Err(error) => {
@@ -1150,13 +1454,24 @@ impl WatchScanner {
             if output.as_ref().is_some_and(|dir| root.starts_with(dir)) {
                 return Err(format!("watch folder {} must be outside the output directory", folder.display()));
             }
-            self.collect(root, output.as_deref(), &mut candidates, &mut report);
+            if !self.collect(root, output.as_deref(), should_stop, &mut candidates, &mut report) {
+                return Ok(None);
+            }
+        }
+        if should_stop() {
+            return Ok(None);
         }
         candidates.sort();
         candidates.dedup();
         report.seen = candidates.len();
 
+        let mut seen_paths = BTreeSet::new();
+        let mut cache_dirty = false;
+
         for path in candidates {
+            if should_stop() {
+                return Ok(None);
+            }
             if is_partial(&path) {
                 report.partial.push(path);
                 continue;
@@ -1186,18 +1501,17 @@ impl WatchScanner {
             // finished only when the latest modification across the entire
             // directory tree (including nested VIDEO_TS files) has stood still
             // for the whole settle window and no nested partial file remains.
-            let check_now = now_ms();
-            let latest_before = match candidate_latest_mtime_ms(&path) {
-                Ok(CandidateActivity::Partial) => {
+            let (mtime_before, stamp_before) = match observe_candidate(&path, should_stop) {
+                Ok(None) => return Ok(None),
+                Ok(Some(CandidateObservation::Partial)) => {
                     report.partial.push(path);
                     continue;
                 }
-                Ok(CandidateActivity::Modified(Some(mtime)))
-                    if check_now.saturating_sub(mtime) >= self.settings.settle_ms =>
-                {
-                    mtime
-                }
-                Ok(CandidateActivity::Modified(_)) => {
+                Ok(Some(CandidateObservation::Ready {
+                    latest_mtime_ms: Some(mtime),
+                    stamp,
+                })) if scan_now.saturating_sub(mtime) >= self.settings.settle_ms => (mtime, stamp),
+                Ok(Some(CandidateObservation::Ready { .. })) => {
                     report.settling.push(path);
                     continue;
                 }
@@ -1206,28 +1520,71 @@ impl WatchScanner {
                     continue;
                 }
             };
-            let content_key = match fingerprint_path(&path) {
-                Ok(key) => key,
-                Err(error) => {
-                    if self.settings.settle_ms > 0 && error.contains("changed while being read") {
-                        report.settling.push(path);
-                    } else {
-                        report.unreadable.push((path, error));
-                    }
-                    continue;
-                }
+
+            seen_paths.insert(path.clone());
+
+            let cached_entry = {
+                let cache = self
+                    .cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                cache.entries.get(&path).cloned()
             };
-            if kind == ConvertKind::DiscImage && path.is_dir() && self.settings.settle_ms > 0 {
-                match candidate_latest_mtime_ms(&path) {
-                    Ok(CandidateActivity::Partial) => {
+            let (reused_key, is_reconcile) = match cached_entry {
+                Some(entry) if entry.stamp == stamp_before => {
+                    let due_reconcile = self.settings.reconcile_interval_ms > 0
+                        && scan_now.saturating_sub(entry.verified_at_ms)
+                            >= self.settings.reconcile_interval_ms;
+                    if due_reconcile {
+                        (None, true)
+                    } else {
+                        (Some(entry.content_key), false)
+                    }
+                }
+                _ => (None, false),
+            };
+
+            let content_key = if let Some(key) = reused_key {
+                report.cached += 1;
+                key
+            } else {
+                let key = match fingerprint_path_cancellable(&path, should_stop) {
+                    Ok(None) => return Ok(None),
+                    Ok(Some(key)) => key,
+                    Err(error) => {
+                        if self.settings.settle_ms > 0 && error.contains("changed while being read") {
+                            report.settling.push(path);
+                        } else {
+                            report.unreadable.push((path, error));
+                        }
+                        continue;
+                    }
+                };
+                // Re-observe metadata after hashing so a concurrent write
+                // during hashing is never cached or enqueued as settled.
+                match observe_candidate(&path, should_stop) {
+                    Ok(None) => return Ok(None),
+                    Ok(Some(CandidateObservation::Partial)) => {
                         report.partial.push(path);
                         continue;
                     }
-                    Ok(CandidateActivity::Modified(Some(latest_after)))
-                        if latest_after == latest_before
-                            && now_ms().saturating_sub(latest_after) >= self.settings.settle_ms => {}
-                    Ok(CandidateActivity::Modified(_)) => {
-                        report.settling.push(path);
+                    Ok(Some(CandidateObservation::Ready {
+                        latest_mtime_ms: Some(mtime_after),
+                        stamp: stamp_after,
+                    })) if stamp_after == stamp_before
+                        && mtime_after == mtime_before
+                        && (self.settings.settle_ms == 0
+                            || scan_now.max(now_ms()).saturating_sub(mtime_after)
+                                >= self.settings.settle_ms) => {}
+                    Ok(Some(CandidateObservation::Ready { .. })) => {
+                        if self.settings.settle_ms > 0 {
+                            report.settling.push(path);
+                        } else {
+                            report.unreadable.push((
+                                path,
+                                "source changed while being read".into(),
+                            ));
+                        }
                         continue;
                     }
                     Err(error) => {
@@ -1235,11 +1592,52 @@ impl WatchScanner {
                         continue;
                     }
                 }
-            }
+                {
+                    let mut cache = self
+                        .cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    cache.entries.insert(
+                        path.clone(),
+                        FingerprintCacheEntry {
+                            stamp: stamp_before,
+                            content_key: key.clone(),
+                            verified_at_ms: scan_now,
+                        },
+                    );
+                    cache_dirty = true;
+                }
+                report.hashed += 1;
+                if is_reconcile {
+                    report.reconciled += 1;
+                }
+                key
+            };
+
             report.finished += 1;
             ready.push((path, kind, content_key));
         }
-        Ok(PreparedScan { report, ready })
+
+        // Prune removed/moved paths after a complete non-cancelled scan so the
+        // cache remains bounded to currently watched settled entries.
+        {
+            let mut cache = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let before_len = cache.entries.len();
+            cache.entries.retain(|path, _| seen_paths.contains(path));
+            if cache.entries.len() != before_len {
+                cache_dirty = true;
+            }
+            if cache_dirty {
+                if let Some(cache_path) = &self.cache_path {
+                    let _ = cache.save(cache_path);
+                }
+            }
+        }
+
+        Ok(Some(PreparedScan { report, ready }))
     }
 
     /// Reconcile observations with the *current* queue under its write lock.
@@ -1285,15 +1683,20 @@ impl WatchScanner {
 
     /// Walk without recursion. A configured depth limit is reported for
     /// every pruned folder. Disc trees are always fingerprinted in full.
+    /// Returns `false` if cancelled via `should_stop`.
     fn collect(
         &self,
         root: PathBuf,
         output: Option<&Path>,
+        should_stop: &(dyn Fn() -> bool + Sync),
         out: &mut Vec<PathBuf>,
         report: &mut WatchScanReport,
-    ) {
+    ) -> bool {
         let mut pending = vec![(root, 0u32)];
         while let Some((folder, depth)) = pending.pop() {
+            if should_stop() {
+                return false;
+            }
             if let Err(error) = local_metadata(&folder) {
                 report.unreadable.push((folder, error));
                 continue;
@@ -1314,6 +1717,9 @@ impl WatchScanner {
                 }
             };
             for child in entries {
+                if should_stop() {
+                    return false;
+                }
                 let path = match child {
                     Ok(child) => child.path(),
                     Err(e) => {
@@ -1340,6 +1746,7 @@ impl WatchScanner {
                 }
             }
         }
+        true
     }
 
     /// Move a finished original aside after a successful conversion, when the
@@ -1463,6 +1870,7 @@ mod tests {
             settle_ms: 0,
             include_subfolders: true,
             scan_depth: 0,
+            reconcile_interval_ms: DEFAULT_RECONCILE_INTERVAL_MS,
             backoff: RetryBackoff::default(),
         }
     }
@@ -1706,6 +2114,171 @@ mod tests {
         assert_eq!(queue.dispatch(1, 1_375).len(), 1);
         assert!(queue.fail(id, "attempt 3".into(), 1_375));
         assert_eq!(queue.get(id).unwrap().retry_after_ms, Some(1_675));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fingerprint_cache_skips_rehash_until_filesystem_change_or_reconciliation() {
+        let dir = std::env::temp_dir().join(format!(
+            "watch_folder_convert_fp_cache_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let watched = dir.join("incoming");
+        let movie = watched.join("MOVIE");
+        let video_ts = movie.join("VIDEO_TS");
+        let output_dir = dir.join("converted");
+        fs::create_dir_all(&video_ts).unwrap();
+        fs::create_dir_all(&output_dir).unwrap();
+
+        let clip = watched.join("clip.mkv");
+        fs::write(&clip, b"initial clip bytes").unwrap();
+        fs::write(video_ts.join("VIDEO_TS.IFO"), b"ifo bytes").unwrap();
+        fs::write(video_ts.join("VTS_01_1.VOB"), b"initial vob bytes").unwrap();
+
+        let cache_path = dir.join("watch-folder-convert-queue.json.fingerprints.json");
+        let mut settings = test_settings(watched.clone(), output_dir.clone());
+        settings.reconcile_interval_ms = 5_000;
+
+        let scanner = WatchScanner::with_cache_path(settings.clone(), cache_path.clone());
+        let mut queue = ConvertQueue::open(dir.join("queue.json"), DEFAULT_MAX_ATTEMPTS).unwrap();
+
+        let base_now = now_ms().saturating_add(10_000);
+
+        // Scan 1: cold cache hashes both the loose file and the VIDEO_TS tree.
+        let p1 = scanner
+            .prepare_scan_at_cancellable(base_now, &|| false)
+            .unwrap()
+            .expect("scan 1 completed");
+        let r1 = scanner.enqueue(&mut queue, p1);
+        assert_eq!(r1.hashed, 2, "{r1:?}");
+        assert_eq!(r1.cached, 0, "{r1:?}");
+        assert_eq!(r1.reconciled, 0, "{r1:?}");
+        assert_eq!(r1.enqueued.len(), 2, "{r1:?}");
+        assert!(cache_path.is_file(), "persistent fingerprint cache should be written");
+
+        // Scan 2 within reconcile_interval_ms: both fingerprints served from cache.
+        let p2 = scanner
+            .prepare_scan_at_cancellable(base_now + 1_000, &|| false)
+            .unwrap()
+            .expect("scan 2 completed");
+        let r2 = scanner.enqueue(&mut queue, p2);
+        assert_eq!(r2.hashed, 0, "{r2:?}");
+        assert_eq!(r2.cached, 2, "{r2:?}");
+        assert_eq!(r2.reconciled, 0, "{r2:?}");
+        assert!(r2.enqueued.is_empty(), "{r2:?}");
+
+        // A fresh scanner reloading the persisted cache also hits cache without rehashing.
+        let reloaded = WatchScanner::with_cache_path(settings.clone(), cache_path.clone());
+        let p3 = reloaded
+            .prepare_scan_at_cancellable(base_now + 2_000, &|| false)
+            .unwrap()
+            .expect("scan 3 completed");
+        let r3 = reloaded.enqueue(&mut queue, p3);
+        assert_eq!(r3.hashed, 0, "{r3:?}");
+        assert_eq!(r3.cached, 2, "{r3:?}");
+        assert_eq!(r3.reconciled, 0, "{r3:?}");
+
+        // Modifying both the loose file and a nested VOB immediately invalidates cache.
+        fs::write(&clip, b"updated clip bytes with different length").unwrap();
+        fs::write(
+            video_ts.join("VTS_01_1.VOB"),
+            b"updated nested vob payload with different length",
+        )
+        .unwrap();
+        let after_edit = now_ms().max(base_now + 2_500);
+        let p4 = reloaded
+            .prepare_scan_at_cancellable(after_edit, &|| false)
+            .unwrap()
+            .expect("scan 4 completed");
+        let r4 = reloaded.enqueue(&mut queue, p4);
+        assert_eq!(r4.hashed, 2, "{r4:?}");
+        assert_eq!(r4.cached, 0, "{r4:?}");
+        assert_eq!(r4.reconciled, 0, "{r4:?}");
+        assert_eq!(r4.enqueued.len(), 2, "changed files must enqueue new jobs: {r4:?}");
+
+        // Once reconcile_interval_ms elapses, cached entries are reconciled.
+        let p5 = reloaded
+            .prepare_scan_at_cancellable(after_edit + 5_000, &|| false)
+            .unwrap()
+            .expect("scan 5 completed");
+        let r5 = reloaded.enqueue(&mut queue, p5);
+        assert_eq!(r5.hashed, 2, "{r5:?}");
+        assert_eq!(r5.cached, 0, "{r5:?}");
+        assert_eq!(r5.reconciled, 2, "{r5:?}");
+
+        // With reconcile_interval_ms == 0, periodic re-hashing is disabled.
+        let mut metadata_only = settings.clone();
+        metadata_only.reconcile_interval_ms = 0;
+        let scanner_no_reconcile = WatchScanner::with_cache_path(metadata_only, cache_path.clone());
+        let p6 = scanner_no_reconcile
+            .prepare_scan_at_cancellable(after_edit + 50_000_000, &|| false)
+            .unwrap()
+            .expect("scan 6 completed");
+        let r6 = scanner_no_reconcile.enqueue(&mut queue, p6);
+        assert_eq!(r6.hashed, 0, "{r6:?}");
+        assert_eq!(r6.cached, 2, "{r6:?}");
+        assert_eq!(r6.reconciled, 0, "{r6:?}");
+
+        // A corrupt cache file never blocks scanning (R5/R8).
+        fs::write(&cache_path, b"{not valid json").unwrap();
+        let recovered = WatchScanner::with_cache_path(settings, cache_path);
+        let p7 = recovered
+            .prepare_scan_at_cancellable(after_edit + 6_000, &|| false)
+            .unwrap()
+            .expect("scan 7 completed");
+        assert_eq!(p7.report.hashed, 2);
+        assert_eq!(p7.report.cached, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancellable_scan_and_hashing_stops_mid_file_without_blocking() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "watch_folder_convert_cancel_hash_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let watched = dir.join("incoming");
+        let output_dir = dir.join("converted");
+        fs::create_dir_all(&watched).unwrap();
+        fs::create_dir_all(&output_dir).unwrap();
+
+        // 8 MiB = 32 chunks of 256 KiB.
+        let large = watched.join("big.mp4");
+        fs::write(&large, vec![0x5au8; 8 * 1024 * 1024]).unwrap();
+
+        let checks = AtomicUsize::new(0);
+        let stop_after_two_chunks = || checks.fetch_add(1, Ordering::Relaxed) >= 3;
+        let hash_outcome = content_fingerprint_cancellable(&large, &stop_after_two_chunks).unwrap();
+        assert!(
+            hash_outcome.is_none(),
+            "hashing must abort mid-file when cancelled"
+        );
+        assert!(
+            checks.load(Ordering::Relaxed) <= 5,
+            "expected prompt cancellation after ~2 chunks, checked {} times",
+            checks.load(Ordering::Relaxed)
+        );
+
+        let cache_path = dir.join("fp-cache.json");
+        let scanner =
+            WatchScanner::with_cache_path(test_settings(watched, output_dir), cache_path.clone());
+        let scan_checks = AtomicUsize::new(0);
+        let stop_during_scan = || scan_checks.fetch_add(1, Ordering::Relaxed) >= 8;
+        let prepared = scanner.prepare_scan_cancellable(&stop_during_scan).unwrap();
+        assert!(
+            prepared.is_none(),
+            "prepare_scan_cancellable must return None when cancelled mid-hash"
+        );
+        assert!(
+            !cache_path.exists(),
+            "cancelled scan must not write partial cache state"
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

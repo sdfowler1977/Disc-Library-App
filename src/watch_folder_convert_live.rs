@@ -54,6 +54,12 @@ fn watch_state_path(queue_path: &Path) -> PathBuf {
     queue_path.with_added_extension("watch.json")
 }
 
+/// Durable fingerprint metadata cache alongside the queue checkpoint so
+/// repeated scans and watch restarts skip rehashing unchanged settled media.
+pub fn fingerprint_cache_path(queue_path: &Path) -> PathBuf {
+    queue_path.with_added_extension("fingerprints.json")
+}
+
 /// Cross-process stop signal sidecar alongside the queue checkpoint.
 fn watch_stop_path(queue_path: &Path) -> PathBuf {
     queue_path.with_added_extension("watch.stop")
@@ -68,54 +74,124 @@ fn canonical_queue_key(queue_path: &Path) -> PathBuf {
     fs::canonicalize(queue_path).unwrap_or_else(|_| queue_path.to_path_buf())
 }
 
-fn active_watches() -> &'static Mutex<BTreeMap<PathBuf, Vec<Arc<AtomicBool>>>> {
-    static ACTIVE: OnceLock<Mutex<BTreeMap<PathBuf, Vec<Arc<AtomicBool>>>>> = OnceLock::new();
+fn active_watches() -> &'static Mutex<BTreeMap<PathBuf, Arc<AtomicBool>>> {
+    static ACTIVE: OnceLock<Mutex<BTreeMap<PathBuf, Arc<AtomicBool>>>> = OnceLock::new();
     ACTIVE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-struct ActiveWatchGuard {
+struct InProcessReservation {
     key: PathBuf,
     stop: Arc<AtomicBool>,
-    stop_path: PathBuf,
-    owns_lock: bool,
+    armed: bool,
 }
 
-impl Drop for ActiveWatchGuard {
+impl Drop for InProcessReservation {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let mut guard = active_watches()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entries) = guard.get_mut(&self.key) {
-            entries.retain(|flag| !Arc::ptr_eq(flag, &self.stop));
-            if entries.is_empty() {
-                guard.remove(&self.key);
-            }
-        }
-        drop(guard);
-        if self.owns_lock {
-            let _ = fs::remove_file(&self.stop_path);
+        if guard
+            .get(&self.key)
+            .is_some_and(|flag| Arc::ptr_eq(flag, &self.stop))
+        {
+            guard.remove(&self.key);
         }
     }
 }
 
-fn register_active_watch(queue_path: &Path, owns_lock: bool) -> (ActiveWatchGuard, Arc<AtomicBool>) {
-    let key = canonical_queue_key(queue_path);
+/// Exclusive per-queue watch ownership across both threads and processes.
+/// Holds the in-process slot and the OS file lock until the watcher has
+/// finished writing its final state and removed any pending stop signal.
+struct WatchOwnershipGuard {
+    key: PathBuf,
+    stop: Arc<AtomicBool>,
+    stop_path: PathBuf,
+    _lock_file: fs::File,
+}
+
+impl Drop for WatchOwnershipGuard {
+    fn drop(&mut self) {
+        // Remove the stop signal and clear the in-process owner while still
+        // holding `_lock_file`, so the OS lock is released strictly last.
+        let _ = fs::remove_file(&self.stop_path);
+        let mut guard = active_watches()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .get(&self.key)
+            .is_some_and(|flag| Arc::ptr_eq(flag, &self.stop))
+        {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+fn acquire_watch_ownership(queue: &QueueStore) -> R<(WatchOwnershipGuard, Arc<AtomicBool>)> {
+    let key = canonical_queue_key(&queue.path);
     let stop = Arc::new(AtomicBool::new(false));
     {
         let mut guard = active_watches()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.entry(key.clone()).or_default().push(Arc::clone(&stop));
+        if guard.contains_key(&key) {
+            return Err(format!(
+                "A watch is already active for queue {}",
+                queue.path.display()
+            ));
+        }
+        guard.insert(key.clone(), Arc::clone(&stop));
     }
-    (
-        ActiveWatchGuard {
+    let mut reservation = InProcessReservation {
+        key: key.clone(),
+        stop: Arc::clone(&stop),
+        armed: true,
+    };
+
+    let lock_file = queue.handle("watch")?;
+    let mut acquired = false;
+    for attempt in 0..3 {
+        match lock_file.try_lock() {
+            Ok(()) => {
+                acquired = true;
+                break;
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                // Retry briefly to avoid colliding with a microsecond shared-lock
+                // liveness probe from a concurrent `status` call.
+                if attempt < 2 {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(format!("lock watch {}: {e}", queue.path.display()));
+            }
+        }
+    }
+    if !acquired {
+        return Err(format!(
+            "A watch is already active for queue {}",
+            queue.path.display()
+        ));
+    }
+
+    let stop_path = watch_stop_path(&queue.path);
+    // Only the verified exclusive owner clears any leftover stop marker from a
+    // prior exited or crashed run.
+    let _ = fs::remove_file(&stop_path);
+    reservation.armed = false;
+
+    Ok((
+        WatchOwnershipGuard {
             key,
             stop: Arc::clone(&stop),
-            stop_path: watch_stop_path(queue_path),
-            owns_lock,
+            stop_path,
+            _lock_file: lock_file,
         },
         stop,
-    )
+    ))
 }
 
 fn signal_in_process_watches(queue_path: &Path) -> bool {
@@ -123,13 +199,11 @@ fn signal_in_process_watches(queue_path: &Path) -> bool {
     let guard = active_watches()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let Some(entries) = guard.get(&key) else {
+    let Some(flag) = guard.get(&key) else {
         return false;
     };
-    for flag in entries {
-        flag.store(true, Ordering::Release);
-    }
-    !entries.is_empty()
+    flag.store(true, Ordering::Release);
+    true
 }
 
 fn has_active_in_process_watch(queue_path: &Path) -> bool {
@@ -137,7 +211,7 @@ fn has_active_in_process_watch(queue_path: &Path) -> bool {
     let guard = active_watches()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    guard.get(&key).is_some_and(|entries| !entries.is_empty())
+    guard.contains_key(&key)
 }
 
 fn watch_is_active_path(queue_path: &Path) -> bool {
@@ -151,7 +225,7 @@ fn watch_is_active_path(queue_path: &Path) -> bool {
     let Ok(handle) = fs::OpenOptions::new().read(true).write(true).open(&lock_path) else {
         return false;
     };
-    matches!(handle.try_lock(), Err(fs::TryLockError::WouldBlock))
+    matches!(handle.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
 }
 
 fn watch_is_active(store: &QueueStore) -> bool {
@@ -266,6 +340,9 @@ impl WatchEventLog {
                         "unsupported": entry["unsupported"],
                         "settling": entry["settling"],
                         "unreadable": entry["unreadable"],
+                        "hashed": entry.get("hashed").cloned().unwrap_or_else(|| json!(0)),
+                        "cached": entry.get("cached").cloned().unwrap_or_else(|| json!(0)),
+                        "reconciled": entry.get("reconciled").cloned().unwrap_or_else(|| json!(0)),
                     }));
                 }
                 Some("job") => {
@@ -478,10 +555,12 @@ fn live(input: &Value) -> R<Live> {
         poll_ms
     };
     let backoff = settings.backoff;
+    let qpath = queue_path(input);
+    let cache_path = fingerprint_cache_path(&qpath);
     Ok(Live {
-        scanner: WatchScanner::new(settings),
+        scanner: WatchScanner::with_cache_path(settings, cache_path),
         queue: QueueStore {
-            path: queue_path(input),
+            path: qpath,
             attempts,
             backoff,
         },
@@ -543,12 +622,31 @@ fn scan_report_json(report: &WatchScanReport) -> Value {
         "unreadable": report.unreadable.iter()
             .map(|(path, error)| json!({"path": path.display().to_string(), "error": error}))
             .collect::<Vec<_>>(),
+        "hashed": report.hashed,
+        "cached": report.cached,
+        "reconciled": report.reconciled,
     })
 }
 
 fn scan_into(live: &Live) -> R<WatchScanReport> {
-    let scan = live.scanner.prepare_scan()?;
+    scan_into_cancellable(live, &|| false)?
+        .ok_or_else(|| "watch scan cancelled".into())
+}
+
+fn scan_into_cancellable(
+    live: &Live,
+    should_stop: &(dyn Fn() -> bool + Sync),
+) -> R<Option<WatchScanReport>> {
+    let Some(scan) = live.scanner.prepare_scan_cancellable(should_stop)? else {
+        return Ok(None);
+    };
+    if should_stop() {
+        return Ok(None);
+    }
     let (_lock, mut guard) = live.queue.transaction()?;
+    if should_stop() {
+        return Ok(None);
+    }
     let report = live.scanner.enqueue(&mut guard, scan);
     if !report.enqueued.is_empty()
         || !report.renamed.is_empty()
@@ -557,7 +655,7 @@ fn scan_into(live: &Live) -> R<WatchScanReport> {
     {
         guard.checkpoint()?;
     }
-    Ok(report)
+    Ok(Some(report))
 }
 
 /// Scan the watched folders and queue what is finished.
@@ -589,6 +687,7 @@ fn status(input: &Value) -> R<Value> {
         "workers": live.workers,
         "scan_depth": live.scanner.settings().scan_depth,
         "poll_ms": live.poll_ms,
+        "reconcile_interval_ms": live.scanner.settings().reconcile_interval_ms,
         "delivery_profile": live.scanner.settings().delivery_profile,
         "folders": live.scanner.settings().folders.iter()
             .map(|folder| json!(folder.display().to_string()))
@@ -666,6 +765,9 @@ fn stop_watch(input: &Value) -> R<Value> {
         let _ = fs::write(&stop_path, format!("{}\n", now_ms()));
         let deadline = Instant::now() + Duration::from_secs(5);
         while watch_is_active_path(&qpath) && Instant::now() < deadline {
+            if !stop_path.exists() {
+                let _ = fs::write(&stop_path, format!("{}\n", now_ms()));
+            }
             thread::sleep(Duration::from_millis(15));
         }
     }
@@ -719,18 +821,12 @@ fn watch_with_options(
         duration_ms.is_none() || input.get("stream").and_then(Value::as_bool).unwrap_or(false);
     let poll_ms = live.poll_ms;
     let started = Instant::now();
+    // Enforce exclusive per-queue watch ownership before opening logs or
+    // touching live watch state so a duplicate watcher fails cleanly instead of
+    // running untracked behind the owner.
+    let (ownership_guard, local_stop) = acquire_watch_ownership(&live.queue)?;
     let event_log = WatchEventLog::open(&live.queue.path, stdout_stream)?;
-    let watch_lock = live
-        .queue
-        .handle("watch")
-        .ok()
-        .and_then(|file| file.try_lock().ok().map(|()| file));
     let stop_path = watch_stop_path(&live.queue.path);
-    if watch_lock.is_some() {
-        let _ = fs::remove_file(&stop_path);
-    }
-    let (_active_guard, local_stop) =
-        register_active_watch(&live.queue.path, watch_lock.is_some());
     let progress_cb = on_progress.map(Mutex::new);
 
     let is_stopped = || -> bool {
@@ -770,7 +866,9 @@ fn watch_with_options(
             break;
         }
         round += 1;
-        let report = scan_into(&live)?;
+        let Some(report) = scan_into_cancellable(&live, &is_stopped)? else {
+            break;
+        };
         let ts = now_ms();
         let scan_row = json!({
             "round": round,
@@ -785,6 +883,9 @@ fn watch_with_options(
             "unsupported": report.unsupported.len(),
             "settling": report.settling.len(),
             "unreadable": report.unreadable.len(),
+            "hashed": report.hashed,
+            "cached": report.cached,
+            "reconciled": report.reconciled,
         });
         let signature = (report.summary(), report.unreadable.clone());
         let has_action = !report.enqueued.is_empty() || !report.renamed.is_empty();
@@ -894,8 +995,7 @@ fn watch_with_options(
             cb(final_snapshot);
         }
     }
-    drop(_active_guard);
-    drop(watch_lock);
+    drop(ownership_guard);
 
     if stream_only {
         let summary = json!({
@@ -1052,7 +1152,7 @@ fn drain_with(
                         guard.checkpoint()?;
                         job
                     };
-                    let outcome = convert_one(live, &job);
+                    let outcome = convert_one(live, &job, should_stop);
                     let (_lock, mut guard) = live.queue.transaction()?;
                     // A cancel that landed while the engine worked wins over
                     // the completion or failure the engine reported.
@@ -1060,6 +1160,11 @@ fn drain_with(
                         .get(job.id)
                         .map(|job| job.state == ConvertState::Running)
                         == Some(true);
+                    if still_running && matches!(outcome, Ok(None)) {
+                        guard.release_for_stop(job.id);
+                        guard.checkpoint()?;
+                        return Ok(());
+                    }
                     let mut row = json!({
                         "id": job.id, "source": job.source, "kind": job.kind.label()
                     });
@@ -1068,7 +1173,10 @@ fn drain_with(
                     } else {
                         // Publication and original relocation share the same
                         // critical section as the final cancellation check.
-                        match outcome.and_then(|stage| stage.publish(live, &job)) {
+                        let staged = outcome.and_then(|opt| {
+                            opt.ok_or_else(|| "watch stopped before conversion".to_owned())
+                        });
+                        match staged.and_then(|stage| stage.publish(live, &job)) {
                             Ok(detail) => {
                                 let moved = detail["moved_original"].as_str().map(PathBuf::from);
                                 guard.complete(job.id, job.output.clone(), moved, now_ms());
@@ -1186,9 +1294,21 @@ struct StagedDelivery {
     detail: Value,
 }
 
-fn convert_one(live: &Live, job: &ConvertJob) -> R<StagedDelivery> {
-    if crate::watch_folder_convert::fingerprint_path(&job.source)? != job.content_key {
+fn convert_one(
+    live: &Live,
+    job: &ConvertJob,
+    should_stop: &(dyn Fn() -> bool + Sync),
+) -> R<Option<StagedDelivery>> {
+    let Some(actual) =
+        crate::watch_folder_convert::fingerprint_path_cancellable(&job.source, should_stop)?
+    else {
+        return Ok(None);
+    };
+    if actual != job.content_key {
         return Err("Source changed since scan".into());
+    }
+    if should_stop() {
+        return Ok(None);
     }
     let parent = job.output.parent().ok_or("output has no parent")?;
     let work = WorkDirectory::create(parent)?;
@@ -1200,7 +1320,7 @@ fn convert_one(live: &Live, job: &ConvertJob) -> R<StagedDelivery> {
         ConvertKind::Audio => convert_audio(job, &output)?,
         ConvertKind::DiscImage => convert_disc_image(job, &output, live.mode)?,
     };
-    Ok(StagedDelivery { work, detail })
+    Ok(Some(StagedDelivery { work, detail }))
 }
 
 impl StagedDelivery {
@@ -1666,6 +1786,124 @@ mod iso_staging_tests {
         assert_eq!(idle_stop["was_active"], json!(false), "{idle_stop}");
         assert_eq!(idle_stop["stopped"], json!(false), "{idle_stop}");
         assert_eq!(idle_stop["active"], json!(false), "{idle_stop}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exclusive_watch_ownership_rejects_second_watcher_and_releases_cleanly_on_stop() {
+        let dir = std::env::temp_dir().join(format!(
+            "watch-exclusive-owner-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let inbox = dir.join("inbox");
+        let out = dir.join("out");
+        let queue_file = dir.join("watch-folder-convert-queue.json");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::create_dir_all(&out).unwrap();
+
+        let watch_input = json!({
+            "action": "watch",
+            "folders": [inbox.display().to_string()],
+            "output_dir": out.display().to_string(),
+            "delivery_profile": "archival-master",
+            "settle_ms": 0,
+            "poll_ms": 30_000,
+            "queue": queue_file.display().to_string(),
+        });
+        let stop_input = json!({
+            "action": "stop",
+            "queue": queue_file.display().to_string(),
+        });
+
+        thread::scope(|scope| {
+            let first = scope.spawn(|| operation(&watch_input));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !watch_is_active_path(&queue_file) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(watch_is_active_path(&queue_file), "first watch did not become active");
+
+            let duplicate_err = operation(&watch_input)
+                .expect_err("second watcher on the same queue must be refused");
+            assert!(
+                duplicate_err.contains("already active"),
+                "unexpected duplicate watch error: {duplicate_err}"
+            );
+
+            let stop_receipt = operation(&stop_input).expect("stop active watcher");
+            assert_eq!(stop_receipt["was_active"], json!(true), "{stop_receipt}");
+            assert_eq!(stop_receipt["stopped"], json!(true), "{stop_receipt}");
+            assert_eq!(stop_receipt["active"], json!(false), "{stop_receipt}");
+
+            let summary = first.join().unwrap().expect("first watcher exited cleanly");
+            assert_eq!(summary["event"], json!("watch_stopped"), "{summary}");
+            assert_eq!(summary["stopped"], json!(true), "{summary}");
+        });
+
+        assert!(
+            !watch_is_active_path(&queue_file),
+            "queue watch lock must be released after stop"
+        );
+
+        // Once stopped, a fresh watcher can acquire the queue again cleanly.
+        let mut bounded = watch_input.clone();
+        bounded["duration_ms"] = json!(25);
+        bounded["poll_ms"] = json!(10);
+        let restarted = operation(&bounded).expect("new watch after stop");
+        assert!(restarted["rounds"].as_u64().unwrap_or(0) >= 1, "{restarted}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stopping_watch_cancels_in_flight_hashing_promptly() {
+        let dir = std::env::temp_dir().join(format!(
+            "watch-cancel-during-hash-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let inbox = dir.join("inbox");
+        let out = dir.join("out");
+        let queue_file = dir.join("watch-folder-convert-queue.json");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::create_dir_all(&out).unwrap();
+
+        // Create several large files so scanning spends real time hashing.
+        let payload = vec![0x33u8; 8 * 1024 * 1024];
+        for idx in 0..8 {
+            fs::write(inbox.join(format!("large-{idx}.mp4")), &payload).unwrap();
+        }
+
+        let watch_input = json!({
+            "action": "watch",
+            "folders": [inbox.display().to_string()],
+            "output_dir": out.display().to_string(),
+            "delivery_profile": "archival-master",
+            "settle_ms": 0,
+            "poll_ms": 30_000,
+            "queue": queue_file.display().to_string(),
+        });
+
+        let stop = AtomicBool::new(false);
+        let (summary, elapsed) = thread::scope(|scope| {
+            let handle = scope.spawn(|| watch_with_options(&watch_input, false, Some(&stop), None));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !watch_is_active_path(&queue_file) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            let started_cancel = Instant::now();
+            stop.store(true, Ordering::Release);
+            let summary = handle.join().unwrap().expect("cancelled watch exits cleanly");
+            (summary, started_cancel.elapsed())
+        });
+
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "cancellation during scan/hash must return promptly, took {elapsed:?}"
+        );
+        assert_eq!(summary["event"], json!("watch_stopped"), "{summary}");
+        assert_eq!(summary["stopped"], json!(true), "{summary}");
+        assert_eq!(summary["cancelled"], json!(true), "{summary}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

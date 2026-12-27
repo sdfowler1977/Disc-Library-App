@@ -4299,7 +4299,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "watch_folder_auto_convert",
-        "Watch folders and convert finished video, audio and disc-image files to a delivery profile (status, list, scan, run, watch, stop, cancel, retry; folders, output_dir, delivery_profile, move_originals, settle_ms, include_subfolders, workers, max_attempts, scan_depth, poll_ms, backoff_floor_ms, backoff_ceiling_ms, backoff_growth)",
+        "Watch folders and convert finished video, audio and disc-image files to a delivery profile (status, list, scan, run, watch, stop, cancel, retry; folders, output_dir, delivery_profile, move_originals, settle_ms, include_subfolders, workers, max_attempts, scan_depth, poll_ms, reconcile_interval_ms, backoff_floor_ms, backoff_ceiling_ms, backoff_growth)",
         r#"{}"#,
     ),
     (
@@ -5986,6 +5986,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Bool(true),
         Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "watch_folder_auto_convert.reconcile_interval_ms",
+        "Fingerprint reconciliation interval in milliseconds (zero relies on filesystem change metadata only)",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(300_000),
+        Rule::NonNegative,
         BOTH_MODES,
         1,
     ));

@@ -1266,6 +1266,7 @@ fn operations_widget_carries_the_watch_folder_control_digest() {
         "max_attempts:uint",
         "scan_depth:uint",
         "poll_ms:uint",
+        "reconcile_interval_ms:uint",
         "backoff_floor_ms:uint",
         "backoff_ceiling_ms:uint",
         "backoff_growth:float",
@@ -1800,28 +1801,404 @@ fn retry_backoff_is_runtime_configurable_via_settings_cli_and_mcp_preserving_def
     let refused = server.refused("watch_folder_auto_convert", Value::Object(bad_mcp));
     assert!(refused.contains("backoff_growth"), "{refused}");
 
-    // 4. Real failed conversion honors configured short backoff (80ms floor, 120ms ceiling, x1.5)
-    // instead of the old hardcoded 250ms->500ms floor.
+    // 4a. Real failed conversion honors configured short backoff (80ms floor, 120ms ceiling, x1.5)
+    // instead of the old hardcoded 250ms->500ms floor. Collect attempts cleanly while waiting on
+    // each job's persisted retry_after_ms so host scheduling jitter never causes flaky count splits.
+    let now_epoch_ms = || -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    };
+    let wait_until_ms = |target_ms: u64| {
+        let now = now_epoch_ms();
+        if target_ms > now {
+            std::thread::sleep(Duration::from_millis(target_ms - now + 15));
+        } else {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+    };
+
     fs::write(scratch.inbox().join("corrupt.wav"), b"not a valid wav payload").unwrap();
     let mut run_body = scratch.body();
     run_body["max_attempts"] = json!(3);
 
-    let first = scratch.action("run", &run_body);
-    assert_eq!(first["jobs"].as_array().unwrap().len(), 1, "{first}");
-    assert_eq!(first["jobs"][0]["state"], json!("queued"), "{first}");
-    assert_eq!(first["jobs"][0]["retry_delay_ms"], json!(120), "{first}");
+    let mut attempts: Vec<Value> = Vec::new();
+    let mut last_counts = json!({});
+    for _ in 0..8 {
+        let step = scratch.action("run", &run_body);
+        last_counts = step["counts"].clone();
+        if let Some(jobs) = step["jobs"].as_array() {
+            attempts.extend(jobs.iter().cloned());
+        }
+        if last_counts["failed"] == json!(1) {
+            break;
+        }
+        if let Some(retry_after) = attempts
+            .last()
+            .and_then(|row| row.get("retry_after_ms"))
+            .and_then(Value::as_u64)
+        {
+            wait_until_ms(retry_after);
+        } else {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+    assert_eq!(attempts.len(), 3, "expected 3 total attempts: {attempts:?}");
+    assert_eq!(attempts[0]["state"], json!("queued"), "{attempts:?}");
+    assert_eq!(attempts[0]["retry_delay_ms"], json!(120), "{attempts:?}");
+    assert_eq!(attempts[1]["state"], json!("queued"), "{attempts:?}");
+    assert_eq!(attempts[1]["retry_delay_ms"], json!(120), "{attempts:?}");
+    assert_eq!(attempts[2]["state"], json!("failed"), "{attempts:?}");
+    assert_eq!(last_counts["failed"], json!(1), "{last_counts}");
 
-    // Wait 160ms — shorter than the old hardcoded 500ms first-retry backoff,
-    // so attempt 2 only runs because our runtime backoff ceiling (120ms) took effect.
-    std::thread::sleep(Duration::from_millis(160));
-    let second = scratch.action("run", &run_body);
-    assert_eq!(second["jobs"].as_array().unwrap().len(), 1, "{second}");
-    assert_eq!(second["jobs"][0]["state"], json!("queued"), "{second}");
-    assert_eq!(second["jobs"][0]["retry_delay_ms"], json!(120), "{second}");
+    // 4b. Verify strict backoff gating deterministically using a runtime override
+    // (5000ms floor, 10000ms ceiling, x1.5 -> 7500ms first retry delay) so an
+    // immediate follow-up `run` never dispatches before retry_after_ms even under heavy load.
+    fs::write(
+        scratch.inbox().join("corrupt-gated.wav"),
+        b"second invalid wav payload for backoff gating",
+    )
+    .unwrap();
+    let mut gated_body = scratch.body();
+    gated_body["max_attempts"] = json!(3);
+    gated_body["backoff_floor_ms"] = json!(5_000);
+    gated_body["backoff_ceiling_ms"] = json!(10_000);
+    gated_body["backoff_growth"] = json!(1.5);
 
-    std::thread::sleep(Duration::from_millis(160));
-    let third = scratch.action("run", &run_body);
-    assert_eq!(third["jobs"].as_array().unwrap().len(), 1, "{third}");
-    assert_eq!(third["jobs"][0]["state"], json!("failed"), "{third}");
-    assert_eq!(third["counts"]["failed"], json!(1), "{third}");
+    let gated_first = scratch.action("run", &gated_body);
+    assert_eq!(gated_first["jobs"].as_array().unwrap().len(), 1, "{gated_first}");
+    assert_eq!(gated_first["jobs"][0]["state"], json!("queued"), "{gated_first}");
+    assert_eq!(
+        gated_first["jobs"][0]["retry_delay_ms"],
+        json!(7_500),
+        "{gated_first}"
+    );
+    let gated_immediate = scratch.action("run", &gated_body);
+    assert!(
+        gated_immediate["jobs"].as_array().unwrap().is_empty(),
+        "job inside 7500ms backoff window must not dispatch early: {gated_immediate}"
+    );
+}
+
+/// Exclusive per-queue watch ownership across separate OS processes and MCP:
+/// a second watcher on the same queue is refused while the first owns it,
+/// `stop` cleanly stops the sole owner and reports `stopped:true`/`active:false`,
+/// and a new watcher can acquire the queue afterward.
+#[test]
+fn exclusive_watch_ownership_enforced_across_processes_and_mcp() {
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let scratch = Scratch::new("exclusive-owner-multiproc");
+    let server = LiveServer::start(scratch.data_dir().to_path_buf());
+
+    let mut watch_body = scratch.body();
+    watch_body["poll_ms"] = json!(25);
+
+    // 1. Spawn Process 1 running indefinite watch and wait for its round 1 scan.
+    let mut child1 = ChildGuard(Some(
+        scratch
+            .command()
+            .args([
+                "--watch-folder-auto-convert",
+                "watch",
+                &watch_body.to_string(),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn first CLI watcher"),
+    ));
+    let mut reader1 = BufReader::new(
+        child1
+            .0
+            .as_mut()
+            .unwrap()
+            .stdout
+            .take()
+            .expect("first watcher stdout"),
+    );
+    let mut line = String::new();
+    assert!(reader1.read_line(&mut line).unwrap() > 0);
+    let first_scan: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(first_scan["event"], json!("scan"), "{first_scan}");
+
+    // 2. Spawn Process 2 trying to watch the same queue -> MUST be refused.
+    let second_out = scratch
+        .command()
+        .args([
+            "--watch-folder-auto-convert",
+            "watch",
+            &watch_body.to_string(),
+        ])
+        .output()
+        .expect("spawn conflicting second CLI watcher");
+    assert!(
+        !second_out.status.success(),
+        "second watcher on the same queue must fail instead of running untracked: {}",
+        String::from_utf8_lossy(&second_out.stdout)
+    );
+    let second_err = String::from_utf8_lossy(&second_out.stderr);
+    assert!(
+        second_err.contains("already active"),
+        "second watcher refusal must name active ownership: {second_err}"
+    );
+
+    // 3. Attempting an MCP watch on the same queue while Process 1 owns it -> MUST be refused.
+    let mut mcp_watch = watch_body.as_object().unwrap().clone();
+    mcp_watch.insert("folders".into(), json!(scratch.inbox().display().to_string()));
+    mcp_watch.insert("action".into(), json!("watch"));
+    let mcp_refusal = server.refused("watch_folder_auto_convert", Value::Object(mcp_watch));
+    assert!(
+        mcp_refusal.contains("already active"),
+        "MCP duplicate watcher must be refused: {mcp_refusal}"
+    );
+
+    // 4. Process 1 is still healthy and converts a real WAV dropped into inbox.
+    write_tone_wav(&scratch.inbox().join("owner-proof.wav"));
+    let job_event = loop {
+        line.clear();
+        let n = reader1.read_line(&mut line).expect("read from watcher 1");
+        assert!(n > 0, "watcher 1 exited prematurely");
+        let ev: Value = serde_json::from_str(line.trim()).unwrap();
+        if ev["event"] == json!("job") {
+            break ev;
+        }
+    };
+    assert_eq!(job_event["job"]["state"], json!("completed"), "{job_event}");
+    assert_audio_delivers(&scratch.out().join("owner-proof.m4a"));
+
+    // 5. Public CLI `stop` stops Process 1 and reports stopped:true, active:false.
+    let stop_out = scratch
+        .command()
+        .args(["--watch-folder-auto-convert", "stop"])
+        .output()
+        .expect("run CLI stop");
+    assert!(
+        stop_out.status.success(),
+        "CLI stop failed: {}",
+        String::from_utf8_lossy(&stop_out.stderr)
+    );
+    let stop_receipt: Value = serde_json::from_slice(&stop_out.stdout).unwrap();
+    assert_eq!(stop_receipt["was_active"], json!(true), "{stop_receipt}");
+    assert_eq!(stop_receipt["stopped"], json!(true), "{stop_receipt}");
+    assert_eq!(stop_receipt["active"], json!(false), "{stop_receipt}");
+
+    let mut proc1 = child1.0.take().unwrap();
+    let exit1 = proc1.wait().expect("wait for watcher 1");
+    assert!(exit1.success(), "watcher 1 must exit cleanly on stop: {exit1}");
+    let mut tail = String::new();
+    reader1.read_to_string(&mut tail).unwrap();
+    let final_event: Value = serde_json::from_str(tail.trim()).unwrap();
+    assert_eq!(final_event["event"], json!("watch_stopped"), "{final_event}");
+    assert_eq!(final_event["stopped"], json!(true), "{final_event}");
+    assert_eq!(final_event["totals"]["completed"], json!(1), "{final_event}");
+
+    let after_status = scratch.action("status", &scratch.body());
+    assert_eq!(after_status["watch"]["active"], json!(false), "{after_status}");
+
+    // 6. After Process 1 stops, a fresh Process 3 can acquire watch ownership and stop cleanly.
+    let mut child3 = ChildGuard(Some(
+        scratch
+            .command()
+            .args([
+                "--watch-folder-auto-convert",
+                "watch",
+                &watch_body.to_string(),
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn replacement CLI watcher"),
+    ));
+    let mut reader3 = BufReader::new(
+        child3
+            .0
+            .as_mut()
+            .unwrap()
+            .stdout
+            .take()
+            .expect("replacement watcher stdout"),
+    );
+    line.clear();
+    assert!(reader3.read_line(&mut line).unwrap() > 0);
+    let third_scan: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(third_scan["event"], json!("scan"), "{third_scan}");
+
+    let stop3_out = scratch
+        .command()
+        .args(["--watch-folder-auto-convert", "stop"])
+        .output()
+        .expect("stop replacement watcher");
+    assert!(stop3_out.status.success());
+    let stop3: Value = serde_json::from_slice(&stop3_out.stdout).unwrap();
+    assert_eq!(stop3["stopped"], json!(true), "{stop3}");
+    assert_eq!(stop3["active"], json!(false), "{stop3}");
+    let mut proc3 = child3.0.take().unwrap();
+    assert!(proc3.wait().unwrap().success());
+}
+
+/// Settled media fingerprints are cached across scans using filesystem change
+/// metadata, periodic reconciliation is runtime-configurable across settings,
+/// CLI, and MCP, real file/disc changes invalidate the cache immediately, and
+/// scanning/hashing is promptly cancellable.
+#[test]
+fn watch_scan_caches_stable_fingerprints_supports_reconciliation_and_cancels_during_hashing() {
+    let scratch = Scratch::new("fingerprint-cache-reconcile");
+    let server = LiveServer::start(scratch.data_dir().to_path_buf());
+
+    // 1. Default reconcile_interval_ms is 300,000 ms on CLI and MCP.
+    let default_status = scratch.action("status", &scratch.body());
+    assert_eq!(
+        default_status["reconcile_interval_ms"],
+        json!(300_000),
+        "{default_status}"
+    );
+
+    // 2. Drop real media: an MPEG-2 video clip and a real VIDEO_TS disc folder.
+    let clip_path = scratch.inbox().join("clip.m2v");
+    let dvd_dir = scratch.inbox().join("MOVIE");
+    write_video_clip(&clip_path);
+    write_video_ts(&dvd_dir);
+
+    // Scan 1: cold cache hashes both real media inputs.
+    let scan1 = scratch.action("scan", &scratch.body());
+    assert_eq!(scan1["scan"]["hashed"], json!(2), "{scan1}");
+    assert_eq!(scan1["scan"]["cached"], json!(0), "{scan1}");
+    assert_eq!(scan1["scan"]["reconciled"], json!(0), "{scan1}");
+    assert_eq!(scan1["scan"]["enqueued"].as_array().unwrap().len(), 2, "{scan1}");
+
+    // Scan 2 (separate CLI process) and Scan 3 (MCP): both reuse cached fingerprints without rehashing.
+    let scan2 = scratch.action("scan", &scratch.body());
+    assert_eq!(scan2["scan"]["hashed"], json!(0), "{scan2}");
+    assert_eq!(scan2["scan"]["cached"], json!(2), "{scan2}");
+    assert_eq!(scan2["scan"]["reconciled"], json!(0), "{scan2}");
+    assert_eq!(scan2["scan"]["duplicates"].as_array().unwrap().len(), 2, "{scan2}");
+
+    let mut mcp_scan_req = scratch.body().as_object().unwrap().clone();
+    mcp_scan_req.insert("folders".into(), json!(scratch.inbox().display().to_string()));
+    mcp_scan_req.insert("action".into(), json!("scan"));
+    let mcp_scan = server.ok("watch_folder_auto_convert", Value::Object(mcp_scan_req.clone()));
+    assert_eq!(mcp_scan["scan"]["hashed"], json!(0), "{mcp_scan}");
+    assert_eq!(mcp_scan["scan"]["cached"], json!(2), "{mcp_scan}");
+    assert_eq!(mcp_scan["scan"]["reconciled"], json!(0), "{mcp_scan}");
+
+    // 3. Modifying the real video file invalidates its cache entry immediately while leaving
+    // the unchanged VIDEO_TS tree cached.
+    let mut updated_video = video_clip_bytes();
+    updated_video.extend_from_slice(&[0u8; 64]);
+    fs::write(&clip_path, &updated_video).unwrap();
+    let scan_after_edit = scratch.action("scan", &scratch.body());
+    assert_eq!(scan_after_edit["scan"]["hashed"], json!(1), "{scan_after_edit}");
+    assert_eq!(scan_after_edit["scan"]["cached"], json!(1), "{scan_after_edit}");
+    assert_eq!(
+        scan_after_edit["scan"]["enqueued"].as_array().unwrap().len(),
+        1,
+        "modified file must enqueue a new job: {scan_after_edit}"
+    );
+
+    // 4. Runtime-configurable reconciliation via settings registry across CLI & MCP.
+    let set_out = scratch
+        .command()
+        .args([
+            "--settings-set",
+            "watch_folder_auto_convert.reconcile_interval_ms=60",
+        ])
+        .output()
+        .expect("settings-set reconcile_interval_ms");
+    assert!(
+        set_out.status.success(),
+        "settings-set failed: {}",
+        String::from_utf8_lossy(&set_out.stderr)
+    );
+    let cli_status = scratch.action("status", &scratch.body());
+    assert_eq!(cli_status["reconcile_interval_ms"], json!(60), "{cli_status}");
+    let mut mcp_status_req = mcp_scan_req.clone();
+    mcp_status_req.insert("action".into(), json!("status"));
+    let mcp_status = server.ok("watch_folder_auto_convert", Value::Object(mcp_status_req));
+    assert_eq!(mcp_status["reconcile_interval_ms"], json!(60), "{mcp_status}");
+
+    // Wait past the 60ms reconciliation interval -> both settled entries reconcile.
+    std::thread::sleep(Duration::from_millis(85));
+    let reconciled_scan = scratch.action("scan", &scratch.body());
+    assert_eq!(reconciled_scan["scan"]["hashed"], json!(2), "{reconciled_scan}");
+    assert_eq!(reconciled_scan["scan"]["reconciled"], json!(2), "{reconciled_scan}");
+    assert_eq!(reconciled_scan["scan"]["cached"], json!(0), "{reconciled_scan}");
+
+    // Setting reconcile_interval_ms=0 disables periodic time-based reconciliation.
+    let mut meta_only = scratch.body();
+    meta_only["reconcile_interval_ms"] = json!(0);
+    std::thread::sleep(Duration::from_millis(85));
+    let cached_only = scratch.action("scan", &meta_only);
+    assert_eq!(cached_only["scan"]["hashed"], json!(0), "{cached_only}");
+    assert_eq!(cached_only["scan"]["reconciled"], json!(0), "{cached_only}");
+    assert_eq!(cached_only["scan"]["cached"], json!(2), "{cached_only}");
+
+    // 5. Cancelling an MCP watch via `notifications/cancelled` interrupts promptly even
+    // when large media files are present in the watched folder.
+    let cancel_scratch = Scratch::new("cancel-during-hash");
+    let cancel_server = LiveServer::start(cancel_scratch.data_dir().to_path_buf());
+    let chunk = vec![0x42u8; 8 * 1024 * 1024];
+    for idx in 0..6 {
+        fs::write(cancel_scratch.inbox().join(format!("bulk-{idx}.mp4")), &chunk).unwrap();
+    }
+    let mut mcp_watch = cancel_scratch.body().as_object().unwrap().clone();
+    mcp_watch.insert(
+        "folders".into(),
+        json!(cancel_scratch.inbox().display().to_string()),
+    );
+    mcp_watch.insert("poll_ms".into(), json!(30_000));
+    mcp_watch.insert("action".into(), json!("watch"));
+    let mut mcp_cancel_status = mcp_watch.clone();
+    mcp_cancel_status.insert("action".into(), json!("status"));
+
+    let cancel_result = std::thread::scope(|scope| {
+        let handle = scope.spawn(|| {
+            cancel_server.rpc_with_id(
+                json!(9123),
+                "watch_folder_auto_convert",
+                Value::Object(mcp_watch),
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let st = cancel_server.ok(
+                "watch_folder_auto_convert",
+                Value::Object(mcp_cancel_status.clone()),
+            );
+            if st["watch"]["active"] == json!(true) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watch did not become active: {st}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let started = std::time::Instant::now();
+        let code = cancel_server.notify(
+            "notifications/cancelled",
+            json!({"requestId": 9123, "reason": "cancel during scan/hash"}),
+        );
+        assert_eq!(code, 202);
+        let res = handle.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancellation during scan/hash must return promptly"
+        );
+        res
+    });
+    assert_ne!(cancel_result["isError"], json!(true), "{cancel_result}");
+    let structured = &cancel_result["structuredContent"];
+    assert_eq!(structured["event"], json!("watch_stopped"), "{structured}");
+    assert_eq!(structured["stopped"], json!(true), "{structured}");
+    assert_eq!(structured["cancelled"], json!(true), "{structured}");
 }
