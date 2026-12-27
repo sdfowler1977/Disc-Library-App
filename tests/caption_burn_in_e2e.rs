@@ -1106,3 +1106,83 @@ fn the_operations_widget_carries_the_operation() {
         assert!(fields.contains(&field), "the widget carries {field}: {entry}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The registry carries the operation's own defaults.
+// ---------------------------------------------------------------------------
+
+fn settings_set(dir: &Path, value: &str) -> std::process::Output {
+    process(dir)
+        .args(["--settings-set", &format!("caption_burn_in={value}")])
+        .output()
+        .unwrap()
+}
+
+fn settings_get(dir: &Path) -> Value {
+    let output = process(dir).args(["--settings-get", "caption_burn_in"]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "the registry reads the setting: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+const SAVED_DEFAULTS: &str =
+    "{\"font_size\":40,\"position\":\"top\",\"fill_color\":\"#00FF00\",\"edge_width\":2,\"background_box\":true}";
+
+#[test]
+fn the_settings_registry_carries_the_operations_own_defaults() {
+    let dir = scratch("registry");
+    let source = write_sidecar(dir.path());
+
+    // The registry knows the operation and ships it with empty defaults, so
+    // an untouched install answers with the module's own style.
+    let untouched = settings_get(dir.path());
+    assert_eq!(untouched["value"], json!("{}"));
+    let baseline = operation(
+        dir.path(),
+        json!({"action": "report", "source": source.to_str().unwrap(), "timestamp_ms": 1000}),
+    );
+    assert_eq!(baseline["style"]["font_size"], json!(28));
+
+    // Saved defaults reach the operation.
+    settings_set(dir.path(), SAVED_DEFAULTS);
+    let saved = settings_get(dir.path());
+    assert_eq!(saved["origin"], json!("user override"));
+    let report = operation(
+        dir.path(),
+        json!({"action": "report", "source": source.to_str().unwrap(), "timestamp_ms": 1000}),
+    );
+    let style = &report["style"];
+    assert_eq!(style["font_size"], json!(40));
+    assert_eq!(style["position"], json!("top"));
+    assert_eq!(style["fill_color"], json!("#00FF00"));
+    assert_eq!(style["edge_width"], json!(2));
+    assert_eq!(style["background_box"], json!(true));
+
+    // A request field still outranks the saved default.
+    let explicit = operation(
+        dir.path(),
+        json!({
+            "action": "report",
+            "source": source.to_str().unwrap(),
+            "timestamp_ms": 1000,
+            "font_size": 12,
+            "position": "middle",
+        }),
+    );
+    assert_eq!(explicit["style"]["font_size"], json!(12));
+    assert_eq!(explicit["style"]["position"], json!("middle"));
+    assert_eq!(explicit["style"]["fill_color"], json!("#00FF00"));
+
+    // A saved default the operation cannot read is refused where it is saved.
+    let bad = settings_set(dir.path(), r#"{"position":"sideways"}"#);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr).contains("Unknown position"),
+        "the refusal names the field: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    assert_eq!(settings_get(dir.path())["value"], json!(SAVED_DEFAULTS));
+}
