@@ -143,6 +143,10 @@ fn main() {
         Ok(clean) => clean,
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     };
+    a = match engine_cli::configure_and_strip_hardware_decode_cli(&a) {
+        Ok(clean) => clean,
+        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+    };
     a = match engine_cli::configure_and_strip_window_backend_cli(&a) {
         Ok(clean) => clean,
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }

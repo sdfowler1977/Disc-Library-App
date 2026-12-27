@@ -951,6 +951,141 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
     Ok(clean)
 }
 
+/// Strip global hardware-decode CLI flags (`--hw-decode`, `--no-hw-decode`,
+/// `--hw-decode-av1`, `--no-hw-decode-av1`, `--av1-verify-frames N`,
+/// `--av1-verify-max-mae F`) from `args`, validate them strictly, and apply
+/// them as CLI overrides synced into the active hardware decode config.
+pub fn configure_and_strip_hardware_decode_cli(args: &[String]) -> R<Vec<String>> {
+    let mut clean = Vec::with_capacity(args.len());
+    if let Some(first) = args.first() {
+        clean.push(first.clone());
+    }
+    let parse_bool = |flag: &str, raw: &str| -> R<bool> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(format!("Invalid boolean value {raw:?} for {flag}")),
+        }
+    };
+    let mut changed = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        let token = &args[i];
+        if token == "--hw-decode" {
+            crate::overrides::set_cli_override("hardware_decode_enabled", "--hw-decode", "true");
+            changed = true;
+            i += 1;
+        } else if token == "--no-hw-decode" {
+            crate::overrides::set_cli_override("hardware_decode_enabled", "--no-hw-decode", "false");
+            changed = true;
+            i += 1;
+        } else if let Some(v) = token.strip_prefix("--hw-decode=") {
+            let b = parse_bool("--hw-decode", v)?;
+            crate::overrides::set_cli_override(
+                "hardware_decode_enabled",
+                "--hw-decode",
+                if b { "true" } else { "false" },
+            );
+            changed = true;
+            i += 1;
+        } else if token == "--hw-decode-av1" {
+            crate::overrides::set_cli_override(
+                "hardware_decode_av1_enabled",
+                "--hw-decode-av1",
+                "true",
+            );
+            changed = true;
+            i += 1;
+        } else if token == "--no-hw-decode-av1" {
+            crate::overrides::set_cli_override(
+                "hardware_decode_av1_enabled",
+                "--no-hw-decode-av1",
+                "false",
+            );
+            changed = true;
+            i += 1;
+        } else if let Some(v) = token.strip_prefix("--hw-decode-av1=") {
+            let b = parse_bool("--hw-decode-av1", v)?;
+            crate::overrides::set_cli_override(
+                "hardware_decode_av1_enabled",
+                "--hw-decode-av1",
+                if b { "true" } else { "false" },
+            );
+            changed = true;
+            i += 1;
+        } else if token == "--av1-verify-frames" {
+            let raw = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or("Missing --av1-verify-frames value (expected non-negative integer)")?;
+            let n: u64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid --av1-verify-frames value {raw:?}"))?;
+            crate::overrides::set_cli_override(
+                "hardware_decode_av1_verify_window_frames",
+                "--av1-verify-frames",
+                &n.to_string(),
+            );
+            changed = true;
+            i += 2;
+        } else if let Some(raw) = token.strip_prefix("--av1-verify-frames=") {
+            let n: u64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid --av1-verify-frames value {raw:?}"))?;
+            crate::overrides::set_cli_override(
+                "hardware_decode_av1_verify_window_frames",
+                "--av1-verify-frames",
+                &n.to_string(),
+            );
+            changed = true;
+            i += 1;
+        } else if token == "--av1-verify-max-mae" {
+            let raw = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or("Missing --av1-verify-max-mae value (expected non-negative number)")?;
+            let v: f64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid --av1-verify-max-mae value {raw:?}"))?;
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!("Invalid --av1-verify-max-mae value {raw:?}"));
+            }
+            crate::overrides::set_cli_override(
+                "hardware_decode_av1_verify_max_plane_mae",
+                "--av1-verify-max-mae",
+                &v.to_string(),
+            );
+            changed = true;
+            i += 2;
+        } else if let Some(raw) = token.strip_prefix("--av1-verify-max-mae=") {
+            let v: f64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid --av1-verify-max-mae value {raw:?}"))?;
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!("Invalid --av1-verify-max-mae value {raw:?}"));
+            }
+            crate::overrides::set_cli_override(
+                "hardware_decode_av1_verify_max_plane_mae",
+                "--av1-verify-max-mae",
+                &v.to_string(),
+            );
+            changed = true;
+            i += 1;
+        } else {
+            clean.push(token.clone());
+            i += 1;
+        }
+    }
+    if changed {
+        let _ = sync_hardware_decode_settings();
+    }
+    Ok(clean)
+}
+
 /// Strip the window-surface backend CLI flag (`--window-backend MODE`,
 /// `--window-backend=MODE`) from `args`, validate it strictly, and record the
 /// chosen backend as a CLI override. `auto` defers to desktop detection and
@@ -2273,6 +2408,76 @@ pub(crate) fn sync_memory_budget_settings() -> R<()> {
         return Ok(());
     }
     crate::memory_budget::apply_shared_config(parsed.to_config());
+    Ok(())
+}
+
+/// Apply saved, environment, and CLI `hardware_decode.*` preferences to the
+/// active runtime [`crate::media_pipeline::hardware_decode::HardwareDecodeConfig`].
+pub(crate) fn sync_hardware_decode_settings() -> R<()> {
+    use crate::media_pipeline::hardware_decode::{set_hardware_decode_config, HardwareDecodeConfig};
+    use crate::settings_registry::parse_text_value;
+    let settings = runtime_settings()?;
+    let mut cfg = HardwareDecodeConfig::default();
+    let specs: [(&str, &str); 4] = [
+        ("hardware_decode.enabled", "hardware_decode_enabled"),
+        ("hardware_decode.av1_enabled", "hardware_decode_av1_enabled"),
+        (
+            "hardware_decode.av1_verify_window_frames",
+            "hardware_decode_av1_verify_window_frames",
+        ),
+        (
+            "hardware_decode.av1_verify_max_plane_mae",
+            "hardware_decode_av1_verify_max_plane_mae",
+        ),
+    ];
+    for (key, cli_key) in specs {
+        let descriptor = settings
+            .descriptor(key)
+            .ok_or_else(|| format!("Unknown setting {key}"))?;
+        let value = if let Some((flag, raw)) = crate::overrides::get_cli_override(cli_key) {
+            let v = parse_text_value(descriptor.kind, &raw)
+                .map_err(|e| format!("{flag}: {e}"))?;
+            descriptor
+                .rule
+                .check(descriptor.kind, &v)
+                .map_err(|e| format!("{flag}: {e}"))?;
+            v
+        } else if let Some((var, raw)) = crate::overrides::studio_environment(key)? {
+            let v = parse_text_value(descriptor.kind, &raw)
+                .map_err(|e| format!("{var}: {e}"))?;
+            descriptor
+                .rule
+                .check(descriptor.kind, &v)
+                .map_err(|e| format!("{var}: {e}"))?;
+            v
+        } else {
+            settings.get_with_origin(key).map_err(|e| e.to_string())?.0
+        };
+        match key {
+            "hardware_decode.enabled" => {
+                if let Some(b) = value.as_bool() {
+                    cfg.enabled = b;
+                }
+            }
+            "hardware_decode.av1_enabled" => {
+                if let Some(b) = value.as_bool() {
+                    cfg.av1_enabled = b;
+                }
+            }
+            "hardware_decode.av1_verify_window_frames" => {
+                if let Some(n) = value.as_int() {
+                    cfg.av1_verify_window_frames = n.max(0) as u64;
+                }
+            }
+            "hardware_decode.av1_verify_max_plane_mae" => {
+                if let Some(f) = value.as_float() {
+                    cfg.av1_verify_max_plane_mae = f.max(0.0);
+                }
+            }
+            _ => {}
+        }
+    }
+    set_hardware_decode_config(cfg);
     Ok(())
 }
 
@@ -5286,7 +5491,7 @@ Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous.
 Audio formats (input and output): WAV, FLAC, ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG, Opus, MP4, MKV, MOV (plus legacy container inputs).
 Remote settings: dvd_remote.default_audio_language, dvd_remote.default_subtitle_language, dvd_remote.auto_skip_warnings, dvd_remote.resume_last_position, dvd_remote.repeat_delay_ms.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine, radio.max_parallel_stations.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, hardware_decode.enabled, hardware_decode.av1_enabled, hardware_decode.av1_verify_window_frames, hardware_decode.av1_verify_max_plane_mae, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine, radio.max_parallel_stations.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -5645,6 +5850,26 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
     if let Some((_, raw)) = crate::overrides::get_cli_override("memory_budget_mode") {
         reg.set_session("memory_budget.mode", SettingValue::Text(raw))
             .map_err(|e| e.to_string())?;
+    }
+    for (setting_key, cli_key) in [
+        ("hardware_decode.enabled", "hardware_decode_enabled"),
+        ("hardware_decode.av1_enabled", "hardware_decode_av1_enabled"),
+        (
+            "hardware_decode.av1_verify_window_frames",
+            "hardware_decode_av1_verify_window_frames",
+        ),
+        (
+            "hardware_decode.av1_verify_max_plane_mae",
+            "hardware_decode_av1_verify_max_plane_mae",
+        ),
+    ] {
+        if let Some((_, raw)) = crate::overrides::get_cli_override(cli_key) {
+            if let Some(desc) = reg.descriptor(setting_key) {
+                if let Ok(parsed) = crate::settings_registry::parse_text_value(desc.kind, &raw) {
+                    let _ = reg.set_session(setting_key, parsed);
+                }
+            }
+        }
     }
     Ok(reg)
 }
@@ -9309,8 +9534,23 @@ pub fn settings_command(args: &[String]) -> R<String> {
             if row.key == "memory_budget.mode" {
                 crate::overrides::remove_cli_override("memory_budget_mode");
             }
-            if row.key == "ui.window_backend" {
-                crate::overrides::remove_cli_override("window_backend");
+            match row.key {
+                "hardware_decode.enabled" => {
+                    crate::overrides::remove_cli_override("hardware_decode_enabled");
+                }
+                "hardware_decode.av1_enabled" => {
+                    crate::overrides::remove_cli_override("hardware_decode_av1_enabled");
+                }
+                "hardware_decode.av1_verify_window_frames" => {
+                    crate::overrides::remove_cli_override("hardware_decode_av1_verify_window_frames");
+                }
+                "hardware_decode.av1_verify_max_plane_mae" => {
+                    crate::overrides::remove_cli_override("hardware_decode_av1_verify_max_plane_mae");
+                }
+                "ui.window_backend" => {
+                    crate::overrides::remove_cli_override("window_backend");
+                }
+                _ => {}
             }
             let final_row = if crate::capture_select::is_capture_setting_key(row.key) {
                 let raw = args
@@ -9350,6 +9590,9 @@ pub fn settings_command(args: &[String]) -> R<String> {
             }
             if final_row.key.starts_with("memory_budget.") {
                 sync_memory_budget_settings()?;
+            }
+            if final_row.key.starts_with("hardware_decode.") {
+                sync_hardware_decode_settings()?;
             }
             view_to_json(&final_row)
         }

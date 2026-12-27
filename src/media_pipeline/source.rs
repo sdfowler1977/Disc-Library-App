@@ -491,6 +491,7 @@ fn probe_mp4(path: &Path) -> R<Info> {
             .map(|t| match t.codec.as_str() {
                 "hvc1" | "hev1" => VIDEO_HEVC,
                 "avc1" | "avc3" => VIDEO_H264,
+                "av01" => VIDEO_AV1,
                 "mp4v" => VIDEO_MPEG4,
                 _ => 0,
             })
