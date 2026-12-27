@@ -58,8 +58,8 @@ impl App {
             );
             return;
         }
-        if let Some(capture) = &self.capture {
-            let waiting = capture.frames() == 0;
+        if let Some(capture) = self.active_capture() {
+            let waiting = capture.frames == 0;
             c.txt(
                 left,
                 top + 22,
@@ -179,7 +179,7 @@ impl App {
 
     fn guided_action(&mut self, action: &str) -> R<()> {
         use crate::guided::{Request, Workflow};
-        if self.capture.is_some() || self.guided_job.is_some() {
+        if self.has_active_capture() || self.guided_job.is_some() {
             return Err("A recording is already in progress.".into());
         }
         let workflow = match action {
@@ -215,9 +215,10 @@ impl App {
         };
         let plan = request.resolve(self.studio_settings.clone())?;
         if plan.live() {
-            let handle = plan.start()?;
-            self.capture = Some(crate::capture::ActiveCapture::Engine(handle));
-            let _ = self.capture_studio.start_recording();
+            self.mcp.studio_start_guided_plan(&plan)?;
+            if !self.capture_studio.recording() {
+                let _ = self.capture_studio.start_recording();
+            }
             crate::capture_studio_widgets::sync_tallies(
                 &self.capture_studio,
                 &mut self.stream_deck,
@@ -262,7 +263,10 @@ impl App {
     }
 
     fn poll_guided(&mut self) -> bool {
-        if matches!(&self.capture, Some(crate::capture::ActiveCapture::Engine(h)) if h.finished()) {
+        if self
+            .capture_snapshot()
+            .is_some_and(|cap| cap.is_engine && cap.finished)
+        {
             self.stop_real_capture();
             return true;
         }

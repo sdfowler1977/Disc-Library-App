@@ -66,7 +66,7 @@ impl App {
         let full_w = w - left * 2;
         let layout = self.pro_layout_name();
         let studio_mode = self.pro_studio_mode_enabled();
-        let recording = self.capture.is_some() || self.capture_studio.recording();
+        let recording = self.has_active_capture();
         let streaming = self.mcp.studio_streaming() || self.capture_studio.streaming();
         let vcam = self
             .studio_settings
@@ -780,9 +780,9 @@ impl App {
         let fy = y + h - footer_h;
         c.fill_rect(x + 1, fy, w - 2, 1, LINE);
         if is_program {
-            let elapsed = if let Some(ref cap) = self.capture {
-                let s = cap.elapsed().as_secs();
-                format!("{:02}:{:02}:{:02}:00  ·  {} f", s / 3600, (s % 3600) / 60, s % 60, cap.frames())
+            let elapsed = if let Some(cap) = self.active_capture() {
+                let s = cap.elapsed.as_secs();
+                format!("{:02}:{:02}:{:02}:00  ·  {} f", s / 3600, (s % 3600) / 60, s % 60, cap.frames)
             } else {
                 format!("TC {tc_start}  ·  {canvas_w}×{canvas_h}")
             };
@@ -1097,10 +1097,10 @@ impl App {
         replay_armed: bool,
         container: &str,
     ) {
-        let pause = self
-            .capture
+        let active_capture = self.active_capture();
+        let pause = active_capture
             .as_ref()
-            .and_then(|cap| cap.pause_status().ok())
+            .and_then(|cap| cap.pause.clone())
             .or_else(|| {
                 crate::recording_pause::active_controller()
                     .ok()
@@ -1173,7 +1173,7 @@ impl App {
             format!("Add Chapter Marker · {markers}")
         };
         let stream_label = if streaming { "Stop Streaming" } else { "Start Streaming" };
-        let rec_label = if self.capture.as_ref().is_some_and(|h| h.frames() == 0) {
+        let rec_label = if active_capture.as_ref().is_some_and(|h| h.frames == 0) {
             "Cancel wait"
         } else if recording { "Stop Recording" } else { "Start Recording" };
         let pause_label = if paused { "Resume" } else { "Pause" };

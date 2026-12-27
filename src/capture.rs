@@ -378,6 +378,29 @@ impl ActiveCapture {
             ActiveCapture::Engine(handle) => handle.pause_status(),
         }
     }
+
+    /// Whether this active capture runs through the capture engine rather than direct window capture.
+    pub fn is_engine(&self) -> bool {
+        matches!(self, ActiveCapture::Engine(_))
+    }
+
+    /// Stop the capture and collect what it produced.
+    pub fn stop(self) -> R<crate::screen_capture::engine::CaptureSummary> {
+        match self {
+            ActiveCapture::Window(handle) => handle.stop().map(|summary| {
+                crate::screen_capture::engine::CaptureSummary {
+                    mode: crate::screen_capture::engine::EngineMode::Basic,
+                    output: summary.output,
+                    frames: summary.frames,
+                    duration_ms: summary.duration_ms,
+                    backend: summary.backend,
+                    chapters_sidecar: None,
+                    warnings: Vec::new(),
+                }
+            }),
+            ActiveCapture::Engine(handle) => handle.stop(),
+        }
+    }
 }
 
 fn wait_until_active(

@@ -196,11 +196,30 @@ struct EncodeProfile {
 
 /// A capture the studio is running.
 struct RunningCapture {
-    handle: capture_engine::CaptureHandle,
+    handle: crate::capture::ActiveCapture,
     name: String,
+    mode: String,
     /// Last valid active audio source count for this running session so an
     /// unreadable scene file mid-capture never undercounts final deliverables.
     audio_source_count: usize,
+}
+
+/// Snapshot of the active capture stored in the shared studio state.
+#[derive(Clone, Debug)]
+pub(crate) struct CaptureSnapshot {
+    pub frames: u64,
+    pub elapsed: Duration,
+    pub finished: bool,
+    pub is_engine: bool,
+    pub pause: Option<crate::recording_pause::PauseStatus>,
+}
+
+enum CaptureStopOutcome {
+    NoCapture,
+    Stopped {
+        receipt: V,
+        summary: capture_engine::CaptureSummary,
+    },
 }
 
 /// The live state of the capture studio: scenes, the running capture, the
@@ -1971,7 +1990,7 @@ impl Studio {
                     json!({
                         "running": !finished,
                         "name": running.name,
-                        "mode": "Studio",
+                        "mode": running.mode,
                         "elapsed_ms": running.handle.elapsed().as_millis() as u64,
                         "frames": frames,
                         "state": if finished { "finished" }
@@ -2130,28 +2149,163 @@ impl Studio {
         if !plan.live() {
             return plan.archive();
         }
-        let mut st = self.lock();
-        // Reap a failed launch atomically. Dropping the state lock here
-        // could otherwise let a concurrent retry stop a different session.
-        if let Some(previous) = st.capture.take_if(|c| c.handle.finished()) {
-            let detail = match previous.handle.stop() {
-                Ok(saved) => format!("Saved {}", saved.output.display()),
-                Err(error) => format!("Recording interrupted: {error}"),
-            };
-            self.log(&mut st, "capture_stopped", &detail);
-        }
-        if st.capture.is_some() {
-            return Err("A capture is already running".into());
-        }
-        let handle = plan.start()?;
-        let audio_source_count = st.source_count();
-        st.capture = Some(RunningCapture {
-            handle,
-            name: "Recording".into(),
-            audio_source_count,
-        });
-        self.log(&mut st, "capture_started", "Guided recording requested");
-        Ok(json!({"running":true,"state":"starting","output_directory":plan.directory}))
+        self.start_guided_plan(&plan)
+    }
+
+    fn start_guided_plan(&self, plan: &crate::guided::Plan) -> R<V> {
+        let (result, event) = {
+            let mut st = self.lock();
+            // Reap a failed launch atomically. Dropping the state lock here
+            // could otherwise let a concurrent retry stop a different session.
+            if let Some(previous) = st.capture.take_if(|c| c.handle.finished()) {
+                let detail = match previous.handle.stop() {
+                    Ok(saved) => format!("Saved {}", saved.output.display()),
+                    Err(error) => format!("Recording interrupted: {error}"),
+                };
+                self.log(&mut st, "capture_stopped", &detail);
+            }
+            if st.capture.is_some() {
+                return Err("A capture is already running".into());
+            }
+            let handle = plan.start()?;
+            let audio_source_count = st.source_count();
+            st.capture = Some(RunningCapture {
+                handle: crate::capture::ActiveCapture::Engine(handle),
+                name: "Recording".into(),
+                mode: "Studio".into(),
+                audio_source_count,
+            });
+            let event = self.log(&mut st, "capture_started", "Guided recording requested");
+            (
+                json!({"running":true,"state":"starting","output_directory":plan.directory}),
+                event,
+            )
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
+    }
+
+    fn start_engine_capture_custom(
+        &self,
+        engine_mode: EngineMode,
+        mode_label: &str,
+        settings: &EngineSettings,
+        out_dir: &Path,
+        base_name: &str,
+    ) -> R<V> {
+        let (result, event) = {
+            let mut st = self.lock();
+            if let Some(previous) = st.capture.take_if(|c| c.handle.finished()) {
+                let detail = match previous.handle.stop() {
+                    Ok(saved) => format!("Saved {}", saved.output.display()),
+                    Err(error) => format!("Recording interrupted: {error}"),
+                };
+                self.log(&mut st, "capture_stopped", &detail);
+            }
+            if st.capture.is_some() {
+                return Err("A capture is already running".into());
+            }
+            fs::create_dir_all(out_dir).s()?;
+            let scene_name = st
+                .scenes
+                .as_ref()
+                .ok()
+                .and_then(|s| s.active_scene())
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            st.settings.studio.fps = settings.studio.fps;
+            st.settings.studio.audio_bitrate_kbps = settings.studio.audio_bitrate_kbps;
+            {
+                let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+                ctrl.scene = None;
+                ctrl.pending_transition = None;
+                ctrl.solo_tracks = st
+                    .audio
+                    .iter()
+                    .filter_map(|(&tid, s)| s.solo.then_some(tid))
+                    .collect();
+            }
+            let replay_enabled = st
+                .limits
+                .get_bool("output.replay_buffer_enabled")
+                .unwrap_or(true);
+            let replay_handle = replay_enabled.then(|| st.replay.clone());
+            let handle = capture_engine::start_capture_with_replay(
+                engine_mode,
+                settings,
+                out_dir,
+                base_name,
+                replay_handle,
+                Some(st.control.clone()),
+            )?;
+            let audio_source_count = st.source_count();
+            st.capture = Some(RunningCapture {
+                handle: crate::capture::ActiveCapture::Engine(handle),
+                name: base_name.to_owned(),
+                mode: mode_label.to_owned(),
+                audio_source_count,
+            });
+            let event = self.log(
+                &mut st,
+                "capture_started",
+                &format!("name={base_name} mode={mode_label} scene={scene_name}"),
+            );
+            (
+                json!({
+                    "running": true,
+                    "name": base_name,
+                    "mode": mode_label,
+                    "scene": scene_name,
+                    "output_directory": out_dir.display().to_string(),
+                }),
+                event,
+            )
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
+    }
+
+    fn start_window_capture_custom(
+        &self,
+        base_name: &str,
+        start: impl FnOnce() -> R<crate::capture::CaptureHandle>,
+    ) -> R<V> {
+        let (result, event) = {
+            let mut st = self.lock();
+            if let Some(previous) = st.capture.take_if(|c| c.handle.finished()) {
+                let detail = match previous.handle.stop() {
+                    Ok(saved) => format!("Saved {}", saved.output.display()),
+                    Err(error) => format!("Recording interrupted: {error}"),
+                };
+                self.log(&mut st, "capture_stopped", &detail);
+            }
+            if st.capture.is_some() {
+                return Err("A capture is already running".into());
+            }
+            let handle = start()?;
+            let audio_source_count = st.source_count();
+            st.capture = Some(RunningCapture {
+                handle: crate::capture::ActiveCapture::Window(handle),
+                name: base_name.to_owned(),
+                mode: "Window".into(),
+                audio_source_count,
+            });
+            let event = self.log(
+                &mut st,
+                "capture_started",
+                &format!("name={base_name} mode=Window"),
+            );
+            (
+                json!({
+                    "running": true,
+                    "name": base_name,
+                    "mode": "Window",
+                }),
+                event,
+            )
+        };
+        self.evaluate_event_playbooks(&event);
+        Ok(result)
     }
 
     fn capture_start(&self, name: Option<&str>, scene: Option<&str>) -> R<V> {
@@ -2239,8 +2393,9 @@ impl Studio {
             )?;
             let audio_source_count = st.source_count();
             st.capture = Some(RunningCapture {
-                handle,
+                handle: crate::capture::ActiveCapture::Engine(handle),
                 name: name.clone(),
+                mode: "Studio".into(),
                 audio_source_count,
             });
             let event = self.log(
@@ -2263,9 +2418,12 @@ impl Studio {
         Ok(result)
     }
 
-    fn capture_pause_control(&self, action: crate::recording_pause::PauseAction) -> R<V> {
+    fn capture_pause_action(
+        &self,
+        action: crate::recording_pause::PauseAction,
+    ) -> R<(crate::recording_pause::PauseStatus, V, u64)> {
         self.refresh_settings()?;
-        let (controller, enabled, name) = {
+        let (controller, enabled, name, frames) = {
             let st = self.lock();
             let running = st
                 .capture
@@ -2278,6 +2436,7 @@ impl Studio {
                     .get_bool("recording.pause_enabled")
                     .unwrap_or(true),
                 running.name.clone(),
+                running.handle.frames(),
             )
         };
         let status = crate::recording_pause::perform_action(&controller, action, enabled)?;
@@ -2298,7 +2457,11 @@ impl Studio {
             self.log(&mut st, kind, &detail)
         };
         self.evaluate_event_playbooks(&event);
-        Ok(receipt)
+        Ok((status, receipt, frames))
+    }
+
+    fn capture_pause_control(&self, action: crate::recording_pause::PauseAction) -> R<V> {
+        self.capture_pause_action(action).map(|(_, receipt, _)| receipt)
     }
 
     fn capture_pause(&self) -> R<V> {
@@ -2341,11 +2504,13 @@ impl Studio {
         (receipt, detail)
     }
 
-    fn capture_stop(&self) -> R<V> {
+    fn stop_active_capture(&self) -> R<CaptureStopOutcome> {
         self.sync_capture_switches();
         let outcome = {
             let mut st = self.lock();
-            let running = st.capture.take().ok_or("No capture is running")?;
+            let Some(running) = st.capture.take() else {
+                return Ok(CaptureStopOutcome::NoCapture);
+            };
             match running.handle.stop() {
                 Ok(summary) => {
                     let started_at_ms = st
@@ -2393,7 +2558,7 @@ impl Studio {
                     if !post.split_tracks.is_empty() {
                         receipt["split_tracks"] = json!(post.split_tracks);
                     }
-                    Ok((receipt, event))
+                    Ok((receipt, summary, event))
                 }
                 Err(e) => {
                     let event = self.log(
@@ -2406,14 +2571,21 @@ impl Studio {
             }
         };
         match outcome {
-            Ok((value, event)) => {
+            Ok((receipt, summary, event)) => {
                 self.evaluate_event_playbooks(&event);
-                Ok(value)
+                Ok(CaptureStopOutcome::Stopped { receipt, summary })
             }
             Err((err, event)) => {
                 self.evaluate_event_playbooks(&event);
                 Err(err)
             }
+        }
+    }
+
+    fn capture_stop(&self) -> R<V> {
+        match self.stop_active_capture()? {
+            CaptureStopOutcome::NoCapture => Err("No capture is running".into()),
+            CaptureStopOutcome::Stopped { receipt, .. } => Ok(receipt),
         }
     }
 
@@ -2491,8 +2663,9 @@ impl Studio {
             )?;
             let audio_source_count = st.source_count();
             st.stream = Some(RunningCapture {
-                handle,
+                handle: crate::capture::ActiveCapture::Engine(handle),
                 name: name.clone(),
+                mode: "Studio".into(),
                 audio_source_count,
             });
             let auto_record = st
@@ -4740,10 +4913,77 @@ struct Desktop {
     studio: Studio,
 }
 impl State {
-    pub(crate) fn capture_bindings(&self) -> R<(Arc<Mutex<ReplayBuffer>>, Arc<Mutex<crate::screen_capture::studio::recorder::LiveCaptureControl>>)> {
+    pub(crate) fn studio_capture_snapshot(&self) -> Option<CaptureSnapshot> {
+        let guard = self
+            .shared
+            .studio
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let running = guard.as_ref()?.capture.as_ref()?;
+        Some(CaptureSnapshot {
+            frames: running.handle.frames(),
+            elapsed: running.handle.elapsed(),
+            finished: running.handle.finished(),
+            is_engine: running.handle.is_engine(),
+            pause: running.handle.pause_status().ok(),
+        })
+    }
+    pub(crate) fn studio_capture_finished(&self) -> bool {
+        self.shared
+            .studio
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .and_then(|st| st.capture.as_ref())
+            .is_some_and(|c| c.handle.finished())
+    }
+    pub(crate) fn studio_start_engine_capture(
+        &self,
+        engine_mode: EngineMode,
+        mode_label: &str,
+        settings: &EngineSettings,
+        out_dir: &Path,
+        base_name: &str,
+    ) -> R<V> {
         self.shared.studio.refresh_settings()?;
-        let state = self.shared.studio.lock();
-        Ok((state.replay.clone(), state.control.clone()))
+        self.shared.studio.start_engine_capture_custom(
+            engine_mode,
+            mode_label,
+            settings,
+            out_dir,
+            base_name,
+        )
+    }
+    pub(crate) fn studio_start_window_capture(
+        &self,
+        base_name: &str,
+        start: impl FnOnce() -> R<crate::capture::CaptureHandle>,
+    ) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared
+            .studio
+            .start_window_capture_custom(base_name, start)
+    }
+    pub(crate) fn studio_start_guided_plan(&self, plan: &crate::guided::Plan) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.start_guided_plan(plan)
+    }
+    pub(crate) fn studio_capture_stop(&self) -> R<Option<capture_engine::CaptureSummary>> {
+        let _ = self.shared.studio.refresh_settings();
+        match self.shared.studio.stop_active_capture()? {
+            CaptureStopOutcome::NoCapture => Ok(None),
+            CaptureStopOutcome::Stopped { summary, .. } => Ok(Some(summary)),
+        }
+    }
+    pub(crate) fn studio_capture_pause_toggle(
+        &self,
+    ) -> R<(crate::recording_pause::PauseStatus, u64)> {
+        self.shared
+            .studio
+            .capture_pause_action(crate::recording_pause::PauseAction::Toggle)
+            .map(|(status, _, frames)| (status, frames))
     }
     pub(crate) fn replay_stats(&self) -> R<(u64, u64)> {
         self.shared.studio.refresh_settings()?;

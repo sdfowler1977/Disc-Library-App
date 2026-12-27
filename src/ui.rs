@@ -82,7 +82,6 @@ struct App {
     notice_tx: Sender<(String, Option<Vec<(String, String)>>)>,
     notice_rx: Receiver<(String, Option<Vec<(String, String)>>)>,
     search: String,
-    capture: Option<crate::capture::ActiveCapture>,
     cap_sources: Vec<crate::capture::CaptureSource>,
     cap_idx: usize,
     cap_title: String,
@@ -341,7 +340,6 @@ impl App {
                 })
                 .unwrap_or_else(|_| "Choose a paired worker or a shared exchange folder.".into()),
             search: String::new(),
-            capture: None,
             cap_sources: crate::capture::list_sources(),
             cap_idx: 0,
             cap_title: "Stream Capture".into(),
@@ -769,6 +767,37 @@ impl App {
         self.apply_loaded_studio_settings(refreshed, stamp);
         true
     }
+    fn capture_snapshot(&self) -> Option<crate::bridge::CaptureSnapshot> {
+        self.mcp.studio_capture_snapshot()
+    }
+
+    fn active_capture(&self) -> Option<crate::bridge::CaptureSnapshot> {
+        self.mcp.studio_capture_snapshot().filter(|c| !c.finished)
+    }
+
+    fn has_active_capture(&self) -> bool {
+        self.active_capture().is_some()
+    }
+
+    fn sync_capture_widget_state(&mut self) -> bool {
+        let live = self.has_active_capture();
+        let mut changed = false;
+        if live && !self.capture_studio.recording() {
+            let _ = self.capture_studio.start_recording();
+            changed = true;
+        } else if !live && self.capture_studio.recording() {
+            let _ = self.capture_studio.stop_recording();
+            changed = true;
+        }
+        if changed {
+            crate::capture_studio_widgets::sync_tallies(
+                &self.capture_studio,
+                &mut self.stream_deck,
+            );
+        }
+        changed
+    }
+
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
         if let Some(mut session) = self.remote_window.take() {
@@ -811,17 +840,18 @@ impl App {
         }
         // Reconcile a capture worker that exited mid-flight so the GUI never
         // stays stuck showing a recording in progress after a worker stops.
-        if self
-            .capture
-            .as_ref()
-            .is_some_and(crate::capture::ActiveCapture::finished)
-        {
+        if self.mcp.studio_capture_finished() {
             self.stop_real_capture();
+            change = true;
+        }
+        // Keep Capture Studio and Macro Pad recording tallies synchronized with
+        // the shared Studio capture state (including RPC-started or RPC-stopped captures).
+        if self.sync_capture_widget_state() {
             change = true;
         }
         // Sync real encoded packet and byte counts from the live replay ring
         // into the Capture Studio and Macro Pad widgets (never estimated bytes).
-        if self.capture.is_some() {
+        if self.has_active_capture() {
             if let Ok((packets, bytes)) = self.mcp.replay_stats() {
                 self.capture_studio.set_retained(packets, bytes);
                 self.stream_deck.set_retained(packets, bytes);
@@ -1361,8 +1391,9 @@ impl App {
         // Unified Pro Studio Top Chrome Bar (integrated tab strip + segmented mode switcher).
         c.fill_rect(0, 0, w, header_h, CHROME);
         c.fill_rect(0, header_h, w, 1, LINE);
-        let recording_or_streaming =
-            self.capture.is_some() || self.mcp.studio_streaming() || self.capture_studio.streaming();
+        let recording_or_streaming = self.has_active_capture()
+            || self.mcp.studio_streaming()
+            || self.capture_studio.streaming();
         let saved = self.jobs.iter().filter(|j| j.phase == "Saved").count();
         let active = self.jobs.iter().filter(|j| j.active()).count();
         let changes = {
@@ -3129,7 +3160,7 @@ mod ui_tests {
         }
         // Start real recording via Macro Pad key 0 (start_capture).
         relaunched.action("pad_key:0").unwrap();
-        assert!(relaunched.capture.is_some(), "live capture did not start: {}", relaunched.status);
+        assert!(relaunched.has_active_capture(), "live capture did not start: {}", relaunched.status);
         assert!(relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
@@ -3177,7 +3208,7 @@ mod ui_tests {
 
         // Stop real capture via Macro Pad key 1 (stop_capture).
         relaunched.action("pad_key:1").unwrap();
-        assert!(relaunched.capture.is_none());
+        assert!(!relaunched.has_active_capture());
         assert!(!relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
@@ -5788,6 +5819,298 @@ audio_mute track=3 mute=true
         assert_eq!(
             app.mcp.endpoint_mask(),
             crate::net::ENDPOINT_ACP | crate::net::ENDPOINT_A2A
+        );
+    }
+
+    #[test]
+    fn gui_and_rpc_share_unified_capture_state_status_stop_pause_and_duplicate_guard() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("gui-rpc-unified-capture");
+        let dest_root = data.path.join("library");
+        let captures_dir = data.path.join("captures");
+        fs::create_dir_all(&dest_root).unwrap();
+        fs::create_dir_all(&captures_dir).unwrap();
+
+        let mut studio_reg = crate::settings_registry::SettingsRegistry::new();
+        studio_reg
+            .set(
+                "capture.mode",
+                crate::settings_registry::SettingValue::Text("professional".into()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "output.directory",
+                crate::settings_registry::SettingValue::Text(captures_dir.display().to_string()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "output.container",
+                crate::settings_registry::SettingValue::Text("mp4".into()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "capture.auto_start",
+                crate::settings_registry::SettingValue::Bool(false),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg.save_file(&data.path.join("studio.json")).unwrap();
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 64;
+        scenes.scenes[0].height = 64;
+        scenes.save().unwrap();
+
+        let mut app = App::try_new(start(true)).expect("App::try_new failed");
+        app.cfg.dest = dest_root.display().to_string();
+        app.edit.dest = app.cfg.dest.clone();
+        app.serve_controls.toggle(crate::serve_controls::Endpoint::Mcp);
+        app.serve_commit();
+        let port = app
+            .mcp
+            .bound_port()
+            .expect("App must bind live MCP server when MCP is toggled on");
+        let key_file = data.path.join("gui-rpc-capture.peer");
+        fs::write(&key_file, format!("127.0.0.1:{port}\n{}", app.mcp.key)).unwrap();
+        let peer = crate::net::Client::load(&key_file).unwrap();
+
+        let cmds = crate::capture_studio_widgets::PAD_KEY_COMMANDS;
+        let assign_via_gui = |app: &mut App, key_idx: usize, want_cmd: &str| {
+            app.pad_selected_key = key_idx;
+            app.pad_cmd_idx = cmds.iter().position(|c| *c == want_cmd).unwrap();
+            app.action("pad_assign").unwrap();
+        };
+        app.action("capture_page").unwrap();
+        assign_via_gui(&mut app, 0, "start_capture");
+        assign_via_gui(&mut app, 1, "stop_capture");
+
+        let call_mcp = |name: &str, args: serde_json::Value| -> (bool, serde_json::Value) {
+            let body = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": args}
+            });
+            let raw = peer
+                .http(
+                    "POST",
+                    "/mcp",
+                    "Content-Type: application/json\r\n",
+                    body.to_string().as_bytes(),
+                )
+                .expect("MCP HTTP round-trip failed");
+            let envelope: serde_json::Value =
+                serde_json::from_slice(&raw).expect("valid JSON-RPC response");
+            let result = envelope
+                .get("result")
+                .unwrap_or_else(|| panic!("expected result envelope for {name}: {envelope}"));
+            let is_err = result["isError"].as_bool().unwrap_or(false);
+            let text = result["content"][0]["text"].as_str().unwrap_or("");
+            let parsed = serde_json::from_str::<serde_json::Value>(text)
+                .unwrap_or_else(|_| serde_json::json!({"text": text}));
+            (is_err, parsed)
+        };
+
+        // Baseline: neither GUI nor RPC sees a running capture.
+        let (err, baseline) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err, "baseline studio_status failed: {baseline}");
+        assert_eq!(baseline["capture"]["running"], serde_json::json!(false));
+        assert!(!app.has_active_capture());
+
+        // 1. Start capture from the GUI (Macro Pad key 0 -> start_real_studio_capture).
+        app.cap_title = "GUI Cross Surface".into();
+        while app.capture_studio.selected_source().name != "Color" {
+            app.action("cs_src_next").unwrap();
+        }
+        app.action("pad_key:0").unwrap();
+        assert!(
+            app.has_active_capture(),
+            "GUI capture must be active in shared state: {}",
+            app.status
+        );
+        assert!(app.capture_studio.recording());
+        assert_eq!(
+            app.stream_deck.tally(0).unwrap(),
+            crate::capture_studio_widgets::TallyState::OnAir
+        );
+
+        // RPC studio_status must immediately report the GUI-started recording.
+        let (err, gui_status) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err, "studio_status during GUI capture failed: {gui_status}");
+        assert_eq!(
+            gui_status["capture"]["running"],
+            serde_json::json!(true),
+            "studio_status must report running=true during a GUI-started recording: {gui_status}"
+        );
+        assert_eq!(gui_status["capture"]["mode"], serde_json::json!("Studio"));
+        assert_eq!(
+            gui_status["capture"]["name"],
+            serde_json::json!("GUI Cross Surface")
+        );
+
+        // RPC capture_start must refuse a duplicate recording while the GUI capture is active.
+        let (dup_err, dup_resp) = call_mcp(
+            "capture_start",
+            serde_json::json!({"name": "duplicate-attempt"}),
+        );
+        assert!(
+            dup_err,
+            "RPC capture_start must refuse a duplicate during an active GUI capture: {dup_resp}"
+        );
+        assert!(
+            dup_resp["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_lowercase()
+                .contains("already running"),
+            "duplicate refusal must report already running: {dup_resp}"
+        );
+
+        // Wait for real encoded frames, then verify pause/resume consistency across GUI and RPC.
+        let frame_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < frame_deadline {
+            app.poll();
+            if app.active_capture().is_some_and(|cap| cap.frames >= 2) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            app.active_capture().is_some_and(|cap| cap.frames >= 1),
+            "GUI capture produced zero frames before pause check"
+        );
+
+        app.action("capture_pause_toggle").unwrap();
+        let (err, paused_status) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err, "studio_status while paused failed: {paused_status}");
+        assert_eq!(
+            paused_status["capture"]["paused"],
+            serde_json::json!(true),
+            "RPC studio_status must reflect GUI pause: {paused_status}"
+        );
+
+        let (err, resumed) = call_mcp("capture_resume", serde_json::json!({}));
+        assert!(!err, "RPC capture_resume of GUI capture failed: {resumed}");
+        assert_eq!(
+            app.active_capture()
+                .and_then(|cap| cap.pause)
+                .map(|p| p.state),
+            Some(crate::recording_pause::PauseState::Recording),
+            "GUI snapshot must reflect RPC resume immediately"
+        );
+        thread::sleep(Duration::from_millis(120));
+
+        // Stop the GUI-started recording via RPC capture_stop and verify real playable MP4 output.
+        let (err, rpc_stopped) = call_mcp("capture_stop", serde_json::json!({}));
+        assert!(
+            !err,
+            "RPC capture_stop must stop a GUI-started recording cleanly: {rpc_stopped}"
+        );
+        assert_eq!(rpc_stopped["stopped"], serde_json::json!(true));
+        let gui_mp4 = PathBuf::from(
+            rpc_stopped["output"]
+                .as_str()
+                .expect("capture_stop must return output path"),
+        );
+        assert!(
+            gui_mp4.is_file(),
+            "RPC-stopped GUI capture must write a real output file: {}",
+            gui_mp4.display()
+        );
+        let decoded_gui = crate::footage::read(&gui_mp4)
+            .expect("RPC-stopped GUI capture MP4 must decode as real media");
+        assert!(
+            !decoded_gui.frames.is_empty(),
+            "RPC-stopped GUI capture must contain decoded video frames"
+        );
+
+        // GUI poll must reconcile recording widget state and tallies after RPC stop.
+        app.poll();
+        assert!(!app.has_active_capture());
+        assert!(!app.capture_studio.recording());
+        assert_eq!(
+            app.stream_deck.tally(0).unwrap(),
+            crate::capture_studio_widgets::TallyState::Off
+        );
+        let (err, after_rpc_stop) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err);
+        assert_eq!(after_rpc_stop["capture"]["running"], serde_json::json!(false));
+
+        // 2. Start capture via RPC capture_start -> GUI observes, guards duplicates, and stops.
+        let (err, rpc_started) = call_mcp(
+            "capture_start",
+            serde_json::json!({"name": "rpc-cross-surface"}),
+        );
+        assert!(!err, "RPC capture_start failed: {rpc_started}");
+        assert_eq!(rpc_started["running"], serde_json::json!(true));
+
+        app.poll();
+        assert!(
+            app.has_active_capture(),
+            "GUI must immediately reflect an RPC-started recording"
+        );
+        assert!(app.capture_studio.recording());
+        assert_eq!(
+            app.stream_deck.tally(0).unwrap(),
+            crate::capture_studio_widgets::TallyState::OnAir
+        );
+
+        // GUI start must refuse a duplicate recording while the RPC capture is active.
+        let gui_dup = app.start_real_studio_capture();
+        assert!(
+            gui_dup.is_err(),
+            "GUI start_real_studio_capture must refuse duplicate during RPC capture"
+        );
+
+        let rpc_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < rpc_deadline {
+            app.poll();
+            if app.active_capture().is_some_and(|cap| cap.frames >= 2) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+
+        // Stop the RPC-started recording via GUI Macro Pad key 1 (stop_capture).
+        let jobs_before = app.jobs.len();
+        app.action("pad_key:1").unwrap();
+        assert!(!app.has_active_capture());
+        assert!(!app.capture_studio.recording());
+        assert_eq!(
+            app.stream_deck.tally(0).unwrap(),
+            crate::capture_studio_widgets::TallyState::Off
+        );
+        assert!(
+            app.jobs.len() > jobs_before,
+            "GUI stopping an RPC capture must record the saved capture job: {}",
+            app.status
+        );
+        let rpc_mp4 = app.jobs[0].saved.clone();
+        assert!(
+            rpc_mp4.is_file(),
+            "GUI-stopped RPC capture must leave a real MP4 on disk: {}",
+            rpc_mp4.display()
+        );
+        let decoded_rpc = crate::footage::read(&rpc_mp4)
+            .expect("GUI-stopped RPC capture MP4 must decode as real media");
+        assert!(
+            !decoded_rpc.frames.is_empty(),
+            "GUI-stopped RPC capture must contain decoded video frames"
+        );
+
+        // RPC studio_status and capture_stop must agree the capture is now stopped.
+        let (err, final_status) = call_mcp("studio_status", serde_json::json!({}));
+        assert!(!err);
+        assert_eq!(final_status["capture"]["running"], serde_json::json!(false));
+        let (stop_err, _) = call_mcp("capture_stop", serde_json::json!({}));
+        assert!(
+            stop_err,
+            "RPC capture_stop must refuse after GUI already stopped the capture"
         );
     }
 }

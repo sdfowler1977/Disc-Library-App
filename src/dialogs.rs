@@ -1496,7 +1496,7 @@ impl App {
             }
             return;
         }
-        if self.page == Page::Capture && self.capture.is_none() {
+        if self.page == Page::Capture && !self.has_active_capture() {
             // The Capture Studio's two text controls carry digits with no artificial
             // digit cap and write each parsed value straight through to the widget
             // state, the live capture engine settings, and the persisted store.
@@ -1997,7 +1997,7 @@ impl App {
                 self.refresh_cap_picker();
                 self.refresh_playbooks_state();
                 self.refresh_hotkeys_state();
-                if self.capture.is_none() {
+                if !self.has_active_capture() {
                     match crate::engine_cli::load_capture_studio_widgets() {
                         Ok((studio, mut pad)) => {
                             pad.sync_playbooks(&self.mcp.studio_playbooks());
@@ -2486,16 +2486,27 @@ impl App {
                 self.cap_mode = crate::capture::CaptureMode::Studio;
             }
             "capture_pause_toggle" => {
-                let active_controller = self
-                    .capture
-                    .as_ref()
-                    .map(|cap| (cap.pause_controller(), Some(cap.frames())))
-                    .or_else(|| {
-                        crate::recording_pause::active_controller()
-                            .ok()
-                            .map(|controller| (controller, None))
-                    });
-                if let Some((controller, frames)) = active_controller {
+                if self.has_active_capture() {
+                    match self.mcp.studio_capture_pause_toggle() {
+                        Ok((status, frames)) => {
+                            if status.state == crate::recording_pause::PauseState::Paused {
+                                self.status = format!(
+                                    "Recording paused at {} ({frames} frames captured).",
+                                    crate::recording_pause::format_clock(
+                                        status.recorded_duration
+                                    ),
+                                );
+                            } else {
+                                self.status = format!(
+                                    "Recording resumed after {} paused ({} recorded).",
+                                    crate::recording_pause::format_clock(status.paused_duration),
+                                    crate::recording_pause::format_clock(status.recorded_duration)
+                                );
+                            }
+                        }
+                        Err(e) => self.status = format!("Pause error: {e}"),
+                    }
+                } else if let Ok(controller) = crate::recording_pause::active_controller() {
                     let pause_enabled = crate::engine_cli::runtime_settings()
                         .ok()
                         .and_then(|settings| settings.get_bool("recording.pause_enabled").ok())
@@ -2507,20 +2518,12 @@ impl App {
                     ) {
                         Ok(status) => {
                             if status.state == crate::recording_pause::PauseState::Paused {
-                                self.status = match frames {
-                                    Some(count) => format!(
-                                        "Recording paused at {} ({count} frames captured).",
-                                        crate::recording_pause::format_clock(
-                                            status.recorded_duration
-                                        ),
+                                self.status = format!(
+                                    "Recording paused at {}.",
+                                    crate::recording_pause::format_clock(
+                                        status.recorded_duration
                                     ),
-                                    None => format!(
-                                        "Recording paused at {}.",
-                                        crate::recording_pause::format_clock(
-                                            status.recorded_duration
-                                        ),
-                                    ),
-                                };
+                                );
                             } else {
                                 self.status = format!(
                                     "Recording resumed after {} paused ({} recorded).",
@@ -2536,7 +2539,8 @@ impl App {
                 }
             }
             "capture_toggle" => {
-                if self.capture.is_some() {
+                self.sync_capture_widget_state();
+                if self.has_active_capture() {
                     if self
                         .studio_settings
                         .get_bool("studio.confirm_record_stop")
@@ -2615,16 +2619,17 @@ impl App {
                                 crate::screen_capture::engine::EngineMode::Basic,
                             );
                             let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
-                            let handle = crate::capture::start_capture_with_container(
-                                &src,
-                                out_file,
-                                video,
-                                audio,
-                                cfr,
-                                resolved_container,
-                                Some(&runtime_reg),
-                            )?;
-                            self.capture = Some(crate::capture::ActiveCapture::Window(handle));
+                            self.mcp.studio_start_window_capture(&base_name, || {
+                                crate::capture::start_capture_with_container(
+                                    &src,
+                                    out_file,
+                                    video,
+                                    audio,
+                                    cfr,
+                                    resolved_container,
+                                    Some(&runtime_reg),
+                                )
+                            })?;
                             if !self.capture_studio.recording() {
                                 let _ = self.capture_studio.start_recording();
                             }
@@ -2784,7 +2789,8 @@ impl App {
                 }
             }
             "cs_record" => {
-                if self.capture.is_some() || self.capture_studio.recording() {
+                self.sync_capture_widget_state();
+                if self.has_active_capture() {
                     if self
                         .studio_settings
                         .get_bool("studio.confirm_record_stop")
@@ -3610,16 +3616,13 @@ impl App {
         )?;
         crate::screen_capture::settings::apply_overrides(&mut settings);
         settings.validate()?;
-        let (replay, control) = self.mcp.capture_bindings()?;
-        let handle = crate::screen_capture::engine::start_capture_with_replay(
+        self.mcp.studio_start_engine_capture(
             engine_mode,
+            mode_label,
             &settings,
             &out_dir,
             &base_name,
-            Some(replay),
-            Some(control),
         )?;
-        self.capture = Some(crate::capture::ActiveCapture::Engine(handle));
         if !self.capture_studio.recording() {
             let _ = self.capture_studio.start_recording();
         }
@@ -3636,7 +3639,7 @@ impl App {
     }
 
     fn start_real_studio_capture(&mut self) -> R<()> {
-        if self.capture.is_some() {
+        if self.has_active_capture() {
             return Err("A capture is already running".into());
         }
         if !self.cap_region_text.trim().is_empty() || !self.cap_displays.is_empty() {
@@ -3653,76 +3656,75 @@ impl App {
     }
 
     fn stop_real_capture(&mut self) {
-        if let Some(handle) = self.capture.take() {
-            let finished = match handle {
-                crate::capture::ActiveCapture::Window(handle) => {
-                    handle.stop().map(|s| (s.output, s.frames, s.duration_ms, s.backend, Vec::new()))
+        let stopped = self.mcp.studio_capture_stop();
+        if let Ok((packets, bytes)) = self.mcp.replay_stats() {
+            self.capture_studio.set_retained(packets, bytes);
+            self.stream_deck.set_retained(packets, bytes);
+        }
+        match stopped {
+            Ok(Some(summary)) => {
+                if self.capture_studio.recording() {
+                    let _ = self.capture_studio.stop_recording();
                 }
-                crate::capture::ActiveCapture::Engine(handle) => {
-                    handle
-                        .stop()
-                        .map(|s| (s.output, s.frames, s.duration_ms, s.backend, s.warnings))
-                }
-            };
-            if let Ok((packets, bytes)) = self.mcp.replay_stats() {
-                self.capture_studio.set_retained(packets, bytes);
-                self.stream_deck.set_retained(packets, bytes);
-            }
-            if self.capture_studio.recording() {
-                let _ = self.capture_studio.stop_recording();
-            }
-            crate::capture_studio_widgets::sync_tallies(
-                &self.capture_studio,
-                &mut self.stream_deck,
-            );
-            match finished {
-                Ok((output, frames, duration_ms, backend, warnings)) => {
-                    let title = {
-                        let t = self.cap_title.trim();
-                        if t.is_empty() {
-                            "Stream Capture".to_string()
-                        } else {
-                            t.to_string()
-                        }
-                    };
-                    let warning_note = if warnings.is_empty() {
-                        String::new()
+                crate::capture_studio_widgets::sync_tallies(
+                    &self.capture_studio,
+                    &mut self.stream_deck,
+                );
+                let title = {
+                    let t = self.cap_title.trim();
+                    if t.is_empty() {
+                        "Stream Capture".to_string()
                     } else {
-                        format!("; {}", warnings.join("; "))
-                    };
-                    let mut j = Job::new(output.clone(), None);
-                    j.name = title;
-                    j.phase = "Saved".into();
-                    j.pct = 1.0;
-                    j.saved = output.clone();
-                    j.note = format!(
-                        "Stream capture ({} frames, {:.1}s, {}){}",
-                        frames,
-                        duration_ms as f64 / 1000.0,
-                        backend,
-                        warning_note
-                    );
-                    let _ = j.persist();
-                    self.jobs.insert(0, j);
-                    self.status = format!(
-                        "Saved capture {} ({} frames, {:.1}s){}",
-                        output.display(),
-                        frames,
-                        duration_ms as f64 / 1000.0,
-                        warning_note
-                    );
+                        t.to_string()
+                    }
+                };
+                let warning_note = if summary.warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!("; {}", summary.warnings.join("; "))
+                };
+                let mut j = Job::new(summary.output.clone(), None);
+                j.name = title;
+                j.phase = "Saved".into();
+                j.pct = 1.0;
+                j.saved = summary.output.clone();
+                j.note = format!(
+                    "Stream capture ({} frames, {:.1}s, {}){}",
+                    summary.frames,
+                    summary.duration_ms as f64 / 1000.0,
+                    summary.backend,
+                    warning_note
+                );
+                let _ = j.persist();
+                self.jobs.insert(0, j);
+                self.status = format!(
+                    "Saved capture {} ({} frames, {:.1}s){}",
+                    summary.output.display(),
+                    summary.frames,
+                    summary.duration_ms as f64 / 1000.0,
+                    warning_note
+                );
+            }
+            Err(e) => {
+                if self.capture_studio.recording() {
+                    let _ = self.capture_studio.stop_recording();
                 }
-                Err(e) => {
-                    self.status = self.recording_error(&e);
+                crate::capture_studio_widgets::sync_tallies(
+                    &self.capture_studio,
+                    &mut self.stream_deck,
+                );
+                self.status = self.recording_error(&e);
+            }
+            Ok(None) => {
+                if self.capture_studio.recording() {
+                    let _ = self.capture_studio.stop_recording();
+                    crate::capture_studio_widgets::sync_tallies(
+                        &self.capture_studio,
+                        &mut self.stream_deck,
+                    );
+                    self.status = "No live capture was running.".into();
                 }
             }
-        } else if self.capture_studio.recording() {
-            let _ = self.capture_studio.stop_recording();
-            crate::capture_studio_widgets::sync_tallies(
-                &self.capture_studio,
-                &mut self.stream_deck,
-            );
-            self.status = "No live capture was running.".into();
         }
     }
 
