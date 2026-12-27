@@ -19,7 +19,7 @@ use disc_os_ffi::capture_devices::{list_cameras, probe_sdi_devices, DeviceKind, 
 
 use super::super::frame::{Frame, R};
 use super::super::upscale;
-use super::stream::SrtStreamSource;
+use super::stream::{RistStreamSource, SrtStreamSource};
 use super::encoder::PacketKind;
 use crate::media_pipeline::color::yuv420p_to_rgb24;
 use crate::media_pipeline::h264::BaselineH264Decoder;
@@ -69,6 +69,8 @@ pub enum SourceKind {
     Color,
     /// A live encoded feed received through the protected transport.
     Srt,
+    /// A live encoded feed received over RIST (Simple or Main profile).
+    Rist,
     /// A live network stream URL (HLS, MPEG-DASH, RTSP, ICY Radio, or MPEG-TS).
     NetworkStream,
     /// A live WebRTC WHEP viewer (`draft-ietf-wish-whep`) or WHIP ingest (RFC 9725) feed.
@@ -97,6 +99,7 @@ impl SourceKind {
             SourceKind::Sdi => "sdi",
             SourceKind::Color => "color",
             SourceKind::Srt => "srt",
+            SourceKind::Rist => "rist",
             SourceKind::NetworkStream => "network_stream",
             SourceKind::WhepStream => "whep_stream",
         }
@@ -122,13 +125,14 @@ impl SourceKind {
             "sdi" => SourceKind::Sdi,
             "color" => SourceKind::Color,
             "srt" => SourceKind::Srt,
+            "rist" => SourceKind::Rist,
             "network_stream" => SourceKind::NetworkStream,
             "whep_stream" => SourceKind::WhepStream,
             _ => return None,
         })
     }
 
-    pub const ALL: [SourceKind; 20] = [
+    pub const ALL: [SourceKind; 21] = [
         SourceKind::Screen,
         SourceKind::Window,
         SourceKind::GameCapture,
@@ -147,6 +151,7 @@ impl SourceKind {
         SourceKind::Sdi,
         SourceKind::Color,
         SourceKind::Srt,
+        SourceKind::Rist,
         SourceKind::NetworkStream,
         SourceKind::WhepStream,
     ];
@@ -306,6 +311,123 @@ impl FrameSource for SrtFrameSource {
             let (_, chunk) = self.audio.pop_front().expect("checked audio queue");
             if let Some(existing) = &mut mixed { existing.samples.extend(chunk.samples); }
             else { mixed = Some(chunk); }
+        }
+        Ok(mixed)
+    }
+}
+
+/// Decoder-backed Studio frame source fed by a live RIST receiver (Simple or Main profile).
+pub struct RistFrameSource {
+    input: RistStreamSource,
+    decoder: Option<BaselineH264Decoder>,
+    packer: disc_os_ffi::h264_annexb::H264AnnexBPacker,
+    picture: Option<Frame>,
+    generation: u64,
+    local_ms: u64,
+    origin: Option<(u64, u64)>,
+    audio: std::collections::VecDeque<(u64, super::super::analysis::AudioChunk)>,
+}
+
+impl RistFrameSource {
+    pub fn new(input: RistStreamSource) -> Self {
+        let generation = input.generation();
+        Self {
+            input,
+            decoder: None,
+            packer: disc_os_ffi::h264_annexb::H264AnnexBPacker::new(),
+            picture: None,
+            generation,
+            local_ms: 0,
+            origin: None,
+            audio: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+impl FrameSource for RistFrameSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        let packets = self.input.receive(Duration::from_millis(8))?;
+        if self.input.generation() != self.generation {
+            self.decoder = None;
+            self.picture = None;
+            self.origin = None;
+            self.audio.clear();
+            self.generation = self.input.generation();
+        }
+        for packet in packets {
+            let &(remote, local) = &*self.origin.get_or_insert((packet.pts_ms, self.local_ms));
+            let pts = local.saturating_add(packet.pts_ms.saturating_sub(remote));
+            match packet.kind {
+                PacketKind::Config => {
+                    self.decoder = Some(BaselineH264Decoder::from_avcc(&packet.bytes)?);
+                }
+                PacketKind::KeyFrame | PacketKind::DeltaFrame => {
+                    // Support both AVCC length-prefixed samples and Annex-B access units.
+                    let avcc_sample = if packet.bytes.starts_with(&[0, 0, 0, 1])
+                        || packet.bytes.starts_with(&[0, 0, 1])
+                    {
+                        if let Some(packed) = self.packer.pack_annex_b(&packet.bytes) {
+                            if let Some(avcc) = packed.avcc_record {
+                                self.decoder = Some(BaselineH264Decoder::from_avcc(&avcc)?);
+                            }
+                            packed.avcc_sample
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        packet.bytes
+                    };
+                    let decoder = self
+                        .decoder
+                        .as_mut()
+                        .ok_or("live RIST video has no decoder configuration")?;
+                    let decoded = decoder.decode_avcc_sample(&avcc_sample)?;
+                    let rgb = yuv420p_to_rgb24(
+                        &decoded.y,
+                        &decoded.u,
+                        &decoded.v,
+                        decoded.width,
+                        decoded.height,
+                    )?;
+                    self.picture = Some(Frame::from_bgra(
+                        decoded.width as u32,
+                        decoded.height as u32,
+                        pts,
+                        upscale::rgb24_to_bgra(&rgb),
+                    )?);
+                }
+                PacketKind::Audio => {
+                    if packet.bytes.len() % 4 == 0 && !packet.bytes.is_empty() {
+                        let samples = packet
+                            .bytes
+                            .chunks_exact(2)
+                            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                            .collect();
+                        self.audio.push_back((
+                            pts,
+                            super::super::analysis::AudioChunk {
+                                sample_rate: 48_000,
+                                channels: 2,
+                                samples,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(self.picture.clone())
+    }
+
+    fn take_audio(&mut self, pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+        self.local_ms = pts_ms;
+        let mut mixed = None::<super::super::analysis::AudioChunk>;
+        while self.audio.front().is_some_and(|(pts, _)| *pts <= pts_ms) {
+            let (_, chunk) = self.audio.pop_front().expect("checked audio queue");
+            if let Some(existing) = &mut mixed {
+                existing.samples.extend(chunk.samples);
+            } else {
+                mixed = Some(chunk);
+            }
         }
         Ok(mixed)
     }
@@ -487,6 +609,10 @@ impl SourceRegistry {
         self.register(id, Box::new(SrtFrameSource::new(source)));
     }
 
+    pub fn register_rist(&mut self, id: &str, source: RistStreamSource) {
+        self.register(id, Box::new(RistFrameSource::new(source)));
+    }
+
     pub fn register_network_stream(
         &mut self,
         id: &str,
@@ -665,6 +791,7 @@ mod tests {
             SourceKind::Sdi,
             SourceKind::Color,
             SourceKind::Srt,
+            SourceKind::Rist,
             SourceKind::NetworkStream,
             SourceKind::WhepStream,
         ] {
@@ -779,5 +906,88 @@ mod tests {
             assert!(!source.id.is_empty());
             assert!(!source.name.is_empty());
         }
+    }
+
+    #[test]
+    fn rist_frame_source_receives_and_decodes_real_encrypted_h264_and_audio_over_udp() {
+        use super::super::encoder::{Packet, PacketKind, PacketSink};
+        use super::super::stream::{Endpoint, RistStreamSink, RistStreamSource, StreamTracks};
+
+        let (w, h) = (64usize, 64usize);
+        let topo = crate::media_pipeline::active_topology(false);
+        let mut enc = crate::media_pipeline::h264::RealH264Encoder::new(w, h, 30, 800);
+        let y = vec![190u8; w * h];
+        let u = vec![128u8; (w / 2) * (h / 2)];
+        let v = vec![128u8; (w / 2) * (h / 2)];
+        let (encoded, _) = enc.encode_yuv420p(&topo, &y, &u, &v, 0, true);
+        let avcc = enc.avcc_record();
+
+        let pass = "studio-rist-capture-secret";
+        let mut rx_cfg = crate::transport_rist::RistConfig::default();
+        rx_cfg.profile = crate::transport_rist::RistProfile::Main;
+        rx_cfg.encryption = crate::transport_rist::RistEncryption::Aes128;
+        rx_cfg.passphrase = pass.to_string();
+        rx_cfg.buffer_ms = 20;
+        let rx_stream = RistStreamSource::open(
+            crate::transport_rist::RistRole::Listener,
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            rx_cfg,
+        )
+        .expect("open RIST stream source");
+        let port = rx_stream.local_addr().unwrap().port();
+        let mut frame_source = RistFrameSource::new(rx_stream);
+
+        let ep = Endpoint::parse(&format!(
+            "rist://127.0.0.1:{port}?profile=main&buffer=20&encryption=aes128"
+        ))
+        .unwrap();
+        let mut sink = RistStreamSink::connect_with_passphrase(
+            &ep,
+            StreamTracks::BOTH,
+            pass,
+            Duration::from_secs(5),
+        )
+        .expect("connect RIST stream sink");
+
+        sink.write_packet(&Packet {
+            kind: PacketKind::Config,
+            pts_ms: 0,
+            bytes: avcc,
+        })
+        .unwrap();
+        sink.write_packet(&Packet {
+            kind: PacketKind::KeyFrame,
+            pts_ms: 0,
+            bytes: encoded.avcc_sample,
+        })
+        .unwrap();
+        // 480 stereo PCM16 samples = 1920 bytes.
+        let pcm = vec![0x10u8; 480 * 4];
+        sink.write_packet(&Packet {
+            kind: PacketKind::Audio,
+            pts_ms: 0,
+            bytes: pcm,
+        })
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut decoded_frame = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(frame) = frame_source.read_frame().expect("decode RIST frame") {
+                decoded_frame = Some(frame);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let frame = decoded_frame.expect("RistFrameSource must yield decoded BGRA frame");
+        assert_eq!((frame.width, frame.height), (64, 64));
+        assert!(frame.pixel(32, 32)[0] > 140, "decoded bright gray BGRA pixel");
+        let audio = frame_source
+            .take_audio(100)
+            .expect("take RIST audio")
+            .expect("RistFrameSource must yield stereo PCM audio");
+        assert_eq!(audio.channels, 2);
+        assert_eq!(audio.samples.len(), 960);
     }
 }
