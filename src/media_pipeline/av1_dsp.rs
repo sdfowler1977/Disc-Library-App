@@ -2266,6 +2266,42 @@ fn cdef_constrain(diff: i32, threshold: i32, damping: i32) -> i32 {
     sign * (threshold - (abs_d >> damping_adj)).clamp(0, abs_d)
 }
 
+/// Checked multiplication for buffer element counts.
+#[inline]
+pub fn checked_mul_usize(a: usize, b: usize, label: &str) -> Result<usize, String> {
+    a.checked_mul(b)
+        .ok_or_else(|| format!("AV1 size overflow for {label} ({a} * {b})"))
+}
+
+/// Fallibly allocate a `Vec<T>` filled with `value` of length `len`, returning
+/// a scoped error instead of aborting on OOM.
+pub fn try_vec_filled<T: Clone>(value: T, len: usize, label: &str) -> Result<Vec<T>, String> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| {
+        format!(
+            "Memory allocation failed for {label} ({len} elements of {} bytes)",
+            std::mem::size_of::<T>()
+        )
+    })?;
+    out.resize(len, value);
+    Ok(out)
+}
+
+/// Fallibly clone a 3-plane `Vec<u16>` frame buffer without aborting on OOM.
+pub fn try_clone_planes(src: &[Vec<u16>; 3], label: &str) -> Result<[Vec<u16>; 3], String> {
+    let mut out = [Vec::new(), Vec::new(), Vec::new()];
+    for plane in 0..3 {
+        out[plane].try_reserve_exact(src[plane].len()).map_err(|_| {
+            format!(
+                "Memory allocation failed for {label} plane {plane} ({} samples)",
+                src[plane].len()
+            )
+        })?;
+        out[plane].extend_from_slice(&src[plane]);
+    }
+    Ok(out)
+}
+
 pub fn apply_av1_cdef(
     src: &[Vec<u16>; 3],
     w: usize,
@@ -2273,8 +2309,8 @@ pub fn apply_av1_cdef(
     bit_depth: u8,
     cdef: &StdVideoAV1CDEF,
     meta: &FrameFilterMeta,
-) -> [Vec<u16>; 3] {
-    let mut out = src.clone();
+) -> Result<[Vec<u16>; 3], String> {
+    let mut out = try_clone_planes(src, "AV1 CDEF output")?;
     let coeff_shift = u32::from(bit_depth) - 8;
     let cdef_damping = i32::from(cdef.cdef_damping_minus_3) + 3;
     let cw = (w + 1) >> 1;
@@ -2386,7 +2422,7 @@ pub fn apply_av1_cdef(
         }
         r += 2;
     }
-    out
+    Ok(out)
 }
 
 fn cdef_find_dir(
@@ -2578,7 +2614,7 @@ pub struct FrameLrState {
 }
 
 impl FrameLrState {
-    pub fn new(lr: &StdVideoAV1LoopRestoration, w: usize, h: usize) -> Self {
+    pub fn try_new(lr: &StdVideoAV1LoopRestoration, w: usize, h: usize) -> Result<Self, String> {
         let mut unit_size = [64usize; 3];
         let mut unit_rows = [1usize; 3];
         let mut unit_cols = [1usize; 3];
@@ -2593,15 +2629,16 @@ impl FrameLrState {
                 unit_size[plane] = sz;
                 unit_rows[plane] = ur;
                 unit_cols[plane] = uc;
-                units[plane] = vec![LrUnitInfo::default(); ur * uc];
+                let total = checked_mul_usize(ur, uc, "AV1 loop restoration unit grid")?;
+                units[plane] = try_vec_filled(LrUnitInfo::default(), total, "AV1 LR units")?;
             }
         }
-        Self {
+        Ok(Self {
             unit_size,
             unit_rows,
             unit_cols,
             units,
-        }
+        })
     }
 }
 
@@ -2613,8 +2650,8 @@ pub fn apply_av1_loop_restoration(
     bit_depth: u8,
     lr: &StdVideoAV1LoopRestoration,
     state: &FrameLrState,
-) -> [Vec<u16>; 3] {
-    let mut out = cdef_frame.clone();
+) -> Result<[Vec<u16>; 3], String> {
+    let mut out = try_clone_planes(cdef_frame, "AV1 loop restoration output")?;
     for plane in 0..3 {
         if lr.frame_restoration_type[plane] == STD_VIDEO_AV1_FRAME_RESTORATION_TYPE_NONE {
             continue;
@@ -2709,7 +2746,7 @@ pub fn apply_av1_loop_restoration(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[inline]

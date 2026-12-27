@@ -21,11 +21,90 @@ use disc_os_ffi::vulkan_video::av1::{
     parse_av1_sequence_header_for_decode, parse_av1c_sequence_header, Av1DecodeSequence,
 };
 
-/// Maximum number of access units / temporal units retained since the last
-/// IDR / keyframe anchor so a hardware decode failure can cleanly re-seed the
-/// software decoder.
+/// Number of displayed AV1 frames verified against `SoftwareAv1Decoder` at the
+/// start of a stream (and after any in-band `OBU_SEQUENCE_HEADER` change) so
+/// driver/bitstream mismatches trigger immediate truthful CPU fallback instead
+/// of publishing corrupted frames.
 #[cfg(any(target_os = "linux", test))]
-const MAX_GOP_RESEED_HISTORY: usize = 600;
+const AV1_HW_VERIFY_WINDOW_FRAMES: u64 = 4;
+
+/// Maximum permitted per-plane Mean Absolute Error between Vulkan Video AV1
+/// hardware output and the pure-Rust CPU reference during verification.
+#[cfg(any(target_os = "linux", test))]
+const AV1_HW_VERIFY_MAX_PLANE_MAE: f64 = 0.25;
+
+/// Fallibly append a compressed access unit / temporal unit to a GOP replay
+/// buffer while respecting the active `MemoryPolicy` budget (uncapped in YOLO
+/// mode, proportional RAM budget in Standard/Performance, and always fallible).
+#[cfg(any(target_os = "linux", test))]
+fn try_push_gop_unit(
+    history: &mut Vec<Vec<u8>>,
+    history_bytes: &mut usize,
+    sample: &[u8],
+) -> bool {
+    let Some(next_bytes) = history_bytes.checked_add(sample.len()) else {
+        return false;
+    };
+    let topology = disc_library::media_pipeline::active_topology(false);
+    if !topology.memory.allows(next_bytes as u64) {
+        return false;
+    }
+    if history.try_reserve(1).is_err() {
+        return false;
+    }
+    let mut copy = Vec::new();
+    if copy.try_reserve_exact(sample.len()).is_err() {
+        return false;
+    }
+    copy.extend_from_slice(sample);
+    history.push(copy);
+    *history_bytes = next_bytes;
+    true
+}
+
+/// Mean Absolute Error between two equal-length pixel planes (`255.0` on size mismatch).
+#[cfg(any(target_os = "linux", test))]
+fn plane_mean_abs_diff(a: &[u8], b: &[u8]) -> f64 {
+    if a.len() != b.len() {
+        return 255.0;
+    }
+    if a.is_empty() {
+        return 0.0;
+    }
+    let sum: u64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| u64::from(x.abs_diff(y)))
+        .sum();
+    sum as f64 / a.len() as f64
+}
+
+/// Validate basic decoded YUV 4:2:0 geometry and plane lengths.
+#[cfg(any(target_os = "linux", test))]
+fn validate_decoded_frame_geometry(frame: &DecodedYuvFrame) -> Result<(), String> {
+    if frame.width == 0 || frame.height == 0 || frame.width % 2 != 0 || frame.height % 2 != 0 {
+        return Err(format!(
+            "invalid decoded frame dimensions {}x{}",
+            frame.width, frame.height
+        ));
+    }
+    let expected_y = frame
+        .width
+        .checked_mul(frame.height)
+        .ok_or_else(|| "decoded luma size overflow".to_string())?;
+    let expected_uv = (frame.width / 2)
+        .checked_mul(frame.height / 2)
+        .ok_or_else(|| "decoded chroma size overflow".to_string())?;
+    if frame.y.len() != expected_y || frame.u.len() != expected_uv || frame.v.len() != expected_uv {
+        return Err(format!(
+            "decoded plane byte-length mismatch (got Y={}, U={}, V={}, expected Y={expected_y}, UV={expected_uv})",
+            frame.y.len(),
+            frame.u.len(),
+            frame.v.len()
+        ));
+    }
+    Ok(())
+}
 
 /// The execution engine that decoded a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +202,8 @@ pub struct VideoDecoder {
     #[cfg(any(target_os = "linux", test))]
     gop_history: Vec<Vec<u8>>,
     #[cfg(any(target_os = "linux", test))]
+    gop_history_bytes: usize,
+    #[cfg(any(target_os = "linux", test))]
     has_idr_anchor: bool,
     last_engine: Option<DecodeEngine>,
     hardware_frames: u64,
@@ -195,6 +276,8 @@ impl VideoDecoder {
             #[cfg(any(target_os = "linux", test))]
             gop_history: Vec::new(),
             #[cfg(any(target_os = "linux", test))]
+            gop_history_bytes: 0,
+            #[cfg(any(target_os = "linux", test))]
             has_idr_anchor: false,
             last_engine: None,
             hardware_frames: 0,
@@ -237,22 +320,23 @@ impl VideoDecoder {
         }
     }
 
-    /// Record a sample into the bounded GOP replay buffer while hardware decode
-    /// is running so a later fallback can re-seed the software decoder from the
-    /// most recent IDR.
+    /// Record a sample into the GOP replay buffer while hardware decode is
+    /// running so a later fallback can re-seed the software decoder from the
+    /// most recent IDR. Uses active memory policy and fallible allocation with
+    /// no artificial frame-count cap.
     #[cfg(any(target_os = "linux", test))]
     fn record_gop_sample(&mut self, sample: &[u8]) {
         if sample_contains_idr(sample) {
             self.gop_history.clear();
-            self.gop_history.push(sample.to_vec());
-            self.has_idr_anchor = true;
-        } else if self.has_idr_anchor {
-            if self.gop_history.len() < MAX_GOP_RESEED_HISTORY {
-                self.gop_history.push(sample.to_vec());
-            } else {
-                self.gop_history.clear();
-                self.has_idr_anchor = false;
-            }
+            self.gop_history_bytes = 0;
+            self.has_idr_anchor =
+                try_push_gop_unit(&mut self.gop_history, &mut self.gop_history_bytes, sample);
+        } else if self.has_idr_anchor
+            && !try_push_gop_unit(&mut self.gop_history, &mut self.gop_history_bytes, sample)
+        {
+            self.gop_history.clear();
+            self.gop_history_bytes = 0;
+            self.has_idr_anchor = false;
         }
     }
 
@@ -273,6 +357,7 @@ impl VideoDecoder {
         if sample_contains_idr(failed_sample) {
             self.software = BaselineH264Decoder::from_avcc(&self.avcc_config)?;
             self.gop_history.clear();
+            self.gop_history_bytes = 0;
             self.has_idr_anchor = false;
             return Ok(());
         }
@@ -283,6 +368,7 @@ impl VideoDecoder {
             }
             self.software = reseeded;
             self.gop_history.clear();
+            self.gop_history_bytes = 0;
             self.has_idr_anchor = false;
             return Ok(());
         }
@@ -362,7 +448,13 @@ pub struct Av1VideoDecoder {
     #[cfg(any(target_os = "linux", test))]
     gop_history: Vec<Vec<u8>>,
     #[cfg(any(target_os = "linux", test))]
+    gop_history_bytes: usize,
+    #[cfg(any(target_os = "linux", test))]
     has_keyframe_anchor: bool,
+    #[cfg(any(target_os = "linux", test))]
+    hw_verified_frames: u64,
+    #[cfg(any(target_os = "linux", test))]
+    sw_in_sync: bool,
     last_engine: Option<DecodeEngine>,
     hardware_frames: u64,
     software_frames: u64,
@@ -408,7 +500,13 @@ impl Av1VideoDecoder {
             #[cfg(any(target_os = "linux", test))]
             gop_history: Vec::new(),
             #[cfg(any(target_os = "linux", test))]
+            gop_history_bytes: 0,
+            #[cfg(any(target_os = "linux", test))]
             has_keyframe_anchor: false,
+            #[cfg(any(target_os = "linux", test))]
+            hw_verified_frames: 0,
+            #[cfg(any(target_os = "linux", test))]
+            sw_in_sync: false,
             last_engine: None,
             hardware_frames: 0,
             software_frames: 0,
@@ -457,15 +555,22 @@ impl Av1VideoDecoder {
     fn record_gop_temporal_unit(&mut self, temporal_unit: &[u8]) {
         if av1_sample_is_keyframe_anchor(temporal_unit, &self.sequence) {
             self.gop_history.clear();
-            self.gop_history.push(temporal_unit.to_vec());
-            self.has_keyframe_anchor = true;
-        } else if self.has_keyframe_anchor {
-            if self.gop_history.len() < MAX_GOP_RESEED_HISTORY {
-                self.gop_history.push(temporal_unit.to_vec());
-            } else {
-                self.gop_history.clear();
-                self.has_keyframe_anchor = false;
-            }
+            self.gop_history_bytes = 0;
+            self.has_keyframe_anchor = try_push_gop_unit(
+                &mut self.gop_history,
+                &mut self.gop_history_bytes,
+                temporal_unit,
+            );
+        } else if self.has_keyframe_anchor
+            && !try_push_gop_unit(
+                &mut self.gop_history,
+                &mut self.gop_history_bytes,
+                temporal_unit,
+            )
+        {
+            self.gop_history.clear();
+            self.gop_history_bytes = 0;
+            self.has_keyframe_anchor = false;
         }
     }
 
@@ -476,10 +581,18 @@ impl Av1VideoDecoder {
         hw_err: &str,
     ) -> Result<(), String> {
         self.fallback_reason = Some(hw_err.to_owned());
+        if self.sw_in_sync && self.has_keyframe_anchor {
+            self.gop_history.clear();
+            self.gop_history_bytes = 0;
+            self.has_keyframe_anchor = false;
+            return Ok(());
+        }
         if av1_sample_is_keyframe_anchor(failed_tu, &self.sequence) {
             self.software = SoftwareAv1Decoder::from_sequence(self.sequence.clone())?;
             self.gop_history.clear();
+            self.gop_history_bytes = 0;
             self.has_keyframe_anchor = false;
+            self.sw_in_sync = true;
             return Ok(());
         }
         if self.has_keyframe_anchor && !self.gop_history.is_empty() {
@@ -489,7 +602,9 @@ impl Av1VideoDecoder {
             }
             self.software = reseeded;
             self.gop_history.clear();
+            self.gop_history_bytes = 0;
             self.has_keyframe_anchor = false;
+            self.sw_in_sync = true;
             return Ok(());
         }
         if self.hardware_frames == 0 {
@@ -500,6 +615,139 @@ impl Av1VideoDecoder {
         Err(format!(
             "Hardware AV1 decode failed mid-GOP ({hw_err}) without a keyframe anchor to re-seed software reference state"
         ))
+    }
+
+    /// Verify Vulkan Video AV1 hardware output for structural integrity and
+    /// (during the startup / post-sequence-header verification window) pixel
+    /// agreement against `SoftwareAv1Decoder`. On any divergence or invalid
+    /// output, drops the hardware session, records a truthful fallback reason,
+    /// and returns the verified CPU frames instead of corrupt hardware output.
+    #[cfg(any(target_os = "linux", test))]
+    fn accept_or_fallback_hw_frames(
+        &mut self,
+        temporal_unit: &[u8],
+        hw_frames: Vec<DecodedYuvFrame>,
+    ) -> Result<Vec<DecodedYuvFrame>, String> {
+        if let Ok(inband_seq) = parse_av1_sequence_header_for_decode(temporal_unit) {
+            if inband_seq.header.obu != self.sequence.header.obu {
+                self.sequence = inband_seq;
+                self.hw_verified_frames = 0;
+            }
+        }
+
+        for frame in &hw_frames {
+            if let Err(geom_err) = validate_decoded_frame_geometry(frame) {
+                #[cfg(target_os = "linux")]
+                {
+                    self.hardware = None;
+                }
+                let reason = format!(
+                    "Vulkan Video AV1 produced invalid frame geometry ({geom_err}); fell back to pure-Rust CPU AV1 decoder"
+                );
+                self.reseed_software_after_hw_failure(temporal_unit, &reason)?;
+                let sw_frames = self.software.decode_temporal_unit(temporal_unit)?;
+                self.software_frames += sw_frames.len() as u64;
+                self.last_engine = Some(DecodeEngine::SoftwareAv1);
+                return Ok(sw_frames);
+            }
+        }
+
+        if self.hw_verified_frames < AV1_HW_VERIFY_WINDOW_FRAMES {
+            if !self.sw_in_sync {
+                if av1_sample_is_keyframe_anchor(temporal_unit, &self.sequence) {
+                    if let Ok(fresh) = SoftwareAv1Decoder::from_sequence(self.sequence.clone()) {
+                        self.software = fresh;
+                        self.sw_in_sync = true;
+                    }
+                } else if self.has_keyframe_anchor && !self.gop_history.is_empty() {
+                    if let Ok(mut reseeded) =
+                        SoftwareAv1Decoder::from_sequence(self.sequence.clone())
+                    {
+                        let mut ok = true;
+                        for prior in &self.gop_history {
+                            if reseeded.decode_temporal_unit(prior).is_err() {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            self.software = reseeded;
+                            self.sw_in_sync = true;
+                        }
+                    }
+                }
+            }
+
+            if self.sw_in_sync {
+                match self.software.decode_temporal_unit(temporal_unit) {
+                    Ok(sw_frames) => {
+                        let mut divergence: Option<String> = None;
+                        if hw_frames.len() != sw_frames.len() {
+                            divergence = Some(format!(
+                                "frame count mismatch (hw={} vs cpu={})",
+                                hw_frames.len(),
+                                sw_frames.len()
+                            ));
+                        } else {
+                            for (idx, (hw, sw)) in
+                                hw_frames.iter().zip(sw_frames.iter()).enumerate()
+                            {
+                                if hw.width != sw.width || hw.height != sw.height {
+                                    divergence = Some(format!(
+                                        "frame {idx} dimension mismatch (hw={}x{} vs cpu={}x{})",
+                                        hw.width, hw.height, sw.width, sw.height
+                                    ));
+                                    break;
+                                }
+                                let mae_y = plane_mean_abs_diff(&hw.y, &sw.y);
+                                let mae_u = plane_mean_abs_diff(&hw.u, &sw.u);
+                                let mae_v = plane_mean_abs_diff(&hw.v, &sw.v);
+                                if mae_y > AV1_HW_VERIFY_MAX_PLANE_MAE
+                                    || mae_u > AV1_HW_VERIFY_MAX_PLANE_MAE
+                                    || mae_v > AV1_HW_VERIFY_MAX_PLANE_MAE
+                                {
+                                    divergence = Some(format!(
+                                        "frame {idx} pixel divergence (MAE Y={mae_y:.3}, U={mae_u:.3}, V={mae_v:.3}, limit={AV1_HW_VERIFY_MAX_PLANE_MAE:.2})"
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+
+                        if let Some(detail) = divergence {
+                            #[cfg(target_os = "linux")]
+                            {
+                                self.hardware = None;
+                            }
+                            self.fallback_reason = Some(format!(
+                                "Vulkan Video AV1 output diverged from CPU reference ({detail}); fell back to pure-Rust CPU AV1 decoder"
+                            ));
+                            self.gop_history.clear();
+                            self.gop_history_bytes = 0;
+                            self.has_keyframe_anchor = false;
+                            self.software_frames += sw_frames.len() as u64;
+                            self.last_engine = Some(DecodeEngine::SoftwareAv1);
+                            return Ok(sw_frames);
+                        }
+
+                        self.hw_verified_frames += hw_frames.len() as u64;
+                    }
+                    Err(_) => {
+                        // Hardware decoded a feature the CPU verifier cannot yet compare
+                        // (e.g. super-resolution or film-grain synthesis); preserve the
+                        // structurally valid hardware output.
+                        self.sw_in_sync = false;
+                    }
+                }
+            }
+        } else {
+            self.sw_in_sync = false;
+        }
+
+        self.hardware_frames += hw_frames.len() as u64;
+        self.last_engine = Some(DecodeEngine::VulkanVideoAv1);
+        self.record_gop_temporal_unit(temporal_unit);
+        Ok(hw_frames)
     }
 
     /// Decode one AV1 temporal unit and return every displayed frame in order.
@@ -522,10 +770,7 @@ impl Av1VideoDecoder {
                             field_order: H264FieldOrder::Progressive,
                         })
                         .collect();
-                    self.hardware_frames += frames.len() as u64;
-                    self.last_engine = Some(DecodeEngine::VulkanVideoAv1);
-                    self.record_gop_temporal_unit(temporal_unit);
-                    return Ok(frames);
+                    return self.accept_or_fallback_hw_frames(temporal_unit, frames);
                 }
                 Err(hw_err) => {
                     self.hardware = None;
@@ -674,16 +919,34 @@ pub fn live_decode_probe() -> Result<HardwareDecodeProbeReceipt, String> {
     }
 }
 
+/// Default dimensions used by [`live_av1_decode_probe`]. `128x128` satisfies
+/// hardware AV1 minimum coded-extent bounds (e.g. `128x128..8192x8192`) while
+/// still exercising 2-tile (`64x128` x 2) decode.
+pub const AV1_LIVE_PROBE_DEFAULT_SIZE: (usize, usize) = (128, 128);
+
 /// Run a live multi-frame AV1 hardware decode probe (2-tile KEY -> hidden INTER
-/// -> INTER -> `show_existing_frame`) on `VK_KHR_video_decode_av1` and verify
-/// every decoded Y, U, and V plane against `SoftwareAv1Decoder`.
+/// -> INTER -> `show_existing_frame`) on `VK_KHR_video_decode_av1` at the
+/// default `128x128` geometry and verify every decoded Y, U, and V plane
+/// against `SoftwareAv1Decoder`.
 pub fn live_av1_decode_probe() -> Result<HardwareDecodeProbeReceipt, String> {
+    live_av1_decode_probe_with_size(
+        AV1_LIVE_PROBE_DEFAULT_SIZE.0,
+        AV1_LIVE_PROBE_DEFAULT_SIZE.1,
+    )
+}
+
+/// Run a live multi-frame AV1 hardware decode probe at an explicit coded size
+/// (multiples of 16, at least `128x128` recommended for desktop GPUs).
+pub fn live_av1_decode_probe_with_size(
+    width: usize,
+    height: usize,
+) -> Result<HardwareDecodeProbeReceipt, String> {
     #[cfg(target_os = "linux")]
     {
         use super::av1::RealAv1Encoder;
         use std::time::Instant;
 
-        let (w, h) = (128usize, 64usize);
+        let (w, h) = (width.max(16) & !15, height.max(16) & !15);
         let mut enc = RealAv1Encoder::new(w, h, 30, 16, 1);
         let seq = parse_av1_sequence_header_for_decode(enc.sequence_header_obu())?;
 
@@ -1106,5 +1369,126 @@ mod tests {
             assert_eq!(fnv1a64(&out[0].u), vec.ref_fnv_u, "{}: U exact", vec.name);
             assert_eq!(fnv1a64(&out[0].v), vec.ref_fnv_v, "{}: V exact", vec.name);
         }
+    }
+
+    #[test]
+    fn av1_divergent_hardware_output_falls_back_to_verified_cpu_frames() {
+        let (w, h) = (128usize, 128usize);
+        let mut enc = RealAv1Encoder::new(w, h, 30, 16, 1);
+        let av1c = enc.av1c_record();
+        let y0: Vec<u8> = (0..(w * h)).map(|i| (48 + (i % 140)) as u8).collect();
+        let y1: Vec<u8> = (0..(w * h)).map(|i| (56 + ((i * 3) % 140)) as u8).collect();
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+        let tu0 = enc.encode_yuv420p(&y0, &uv, &uv, true, true, 0xFF).unwrap();
+        let tu1 = enc.encode_yuv420p(&y1, &uv, &uv, false, true, 1 << 1).unwrap();
+
+        let mut ref_sw = SoftwareAv1Decoder::from_av1c(&av1c).unwrap();
+        let ref_f0 = ref_sw.decode_temporal_unit(&tu0).unwrap();
+        let ref_f1 = ref_sw.decode_temporal_unit(&tu1).unwrap();
+
+        // 1. Severe GOP corruption (e.g. SVT-AV1 hardware MAE ~54 / max delta 127)
+        let mut dec_severe = Av1VideoDecoder::from_av1c(&av1c).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            dec_severe.hardware = None;
+        }
+        let mut corrupt_severe = ref_f0[0].clone();
+        for p in &mut corrupt_severe.y {
+            *p = p.wrapping_add(64);
+        }
+        let out0 = dec_severe
+            .accept_or_fallback_hw_frames(&tu0, vec![corrupt_severe])
+            .expect("divergent hardware output must fall back to verified CPU decode");
+        assert_eq!(out0.len(), 1);
+        assert_eq!(out0[0].y, ref_f0[0].y, "must publish exact CPU pixels, never corrupt hw pixels");
+        assert_eq!(out0[0].u, ref_f0[0].u);
+        assert_eq!(out0[0].v, ref_f0[0].v);
+        let r = dec_severe.receipt();
+        assert_eq!(r.hardware_frames, 0, "corrupt hw frame must not be counted as hw success");
+        assert_eq!(r.software_frames, 1);
+        assert_eq!(r.last_engine, Some(DecodeEngine::SoftwareAv1));
+        assert!(
+            r.fallback_reason
+                .as_deref()
+                .is_some_and(|s| s.contains("diverged")),
+            "fallback reason must truthfully record divergence: {:?}",
+            r.fallback_reason
+        );
+        // Subsequent inter frame decodes cleanly on the already-synced CPU decoder.
+        let out1 = dec_severe.decode_temporal_unit(&tu1).unwrap();
+        assert_eq!(out1[0].y, ref_f1[0].y);
+
+        // 2. Subtle single-frame intra divergence (e.g. MAE ~0.42, above 0.25 limit)
+        let mut dec_subtle = Av1VideoDecoder::from_av1c(&av1c).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            dec_subtle.hardware = None;
+        }
+        let mut corrupt_subtle = ref_f0[0].clone();
+        for (i, p) in corrupt_subtle.y.iter_mut().enumerate() {
+            if i % 10 == 0 {
+                *p = p.saturating_add(5); // MAE ~ 0.50 > 0.25
+            }
+        }
+        let out_subtle = dec_subtle
+            .accept_or_fallback_hw_frames(&tu0, vec![corrupt_subtle])
+            .expect("subtle hw divergence must fall back to CPU");
+        assert_eq!(out_subtle[0].y, ref_f0[0].y);
+        assert_eq!(dec_subtle.receipt().hardware_frames, 0);
+        assert_eq!(dec_subtle.receipt().last_engine, Some(DecodeEngine::SoftwareAv1));
+
+        // 3. Matching hardware output is accepted and counted as VulkanVideoAv1.
+        let mut dec_ok = Av1VideoDecoder::from_av1c(&av1c).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            dec_ok.hardware = None;
+        }
+        let out_ok = dec_ok
+            .accept_or_fallback_hw_frames(&tu0, ref_f0.clone())
+            .expect("exact matching hw output is accepted");
+        assert_eq!(out_ok[0].y, ref_f0[0].y);
+        assert_eq!(dec_ok.receipt().hardware_frames, 1);
+        assert_eq!(dec_ok.receipt().last_engine, Some(DecodeEngine::VulkanVideoAv1));
+    }
+
+    #[test]
+    fn av1_live_probe_default_geometry_meets_hardware_minimum_and_decodes_cleanly() {
+        let (w, h) = AV1_LIVE_PROBE_DEFAULT_SIZE;
+        assert!(
+            w >= 128 && h >= 128 && w % 16 == 0 && h % 16 == 0,
+            "AV1 live probe default size {w}x{h} must satisfy 128x128 hardware minimum bounds"
+        );
+        let mut enc = RealAv1Encoder::new(w, h, 30, 16, 1);
+        let y = vec![120u8; w * h];
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+        let tu = enc.encode_yuv420p(&y, &uv, &uv, true, true, 0xFF).unwrap();
+        let mut sw = SoftwareAv1Decoder::from_av1c(&enc.av1c_record()).unwrap();
+        let out = sw.decode_temporal_unit(&tu).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!((out[0].width, out[0].height), (w, h));
+        assert_eq!(sw.last_tile_count(), 2);
+    }
+
+    #[test]
+    fn av1_gop_reseed_anchor_persists_past_600_temporal_units() {
+        let (w, h) = (128usize, 64usize);
+        let mut enc = RealAv1Encoder::new(w, h, 30, 16, 1);
+        let av1c = enc.av1c_record();
+        let y0 = vec![96u8; w * h];
+        let y1 = vec![104u8; w * h];
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+        let tu_key = enc.encode_yuv420p(&y0, &uv, &uv, true, true, 0xFF).unwrap();
+        let tu_inter = enc.encode_yuv420p(&y1, &uv, &uv, false, true, 1 << 1).unwrap();
+
+        let mut dec = Av1VideoDecoder::from_av1c(&av1c).unwrap();
+        dec.record_gop_temporal_unit(&tu_key);
+        for _ in 0..650 {
+            dec.record_gop_temporal_unit(&tu_inter);
+        }
+        assert!(
+            dec.has_keyframe_anchor,
+            "GOP reseed anchor must not be cleared at an artificial 600-unit ceiling"
+        );
+        assert_eq!(dec.gop_history.len(), 651);
     }
 }

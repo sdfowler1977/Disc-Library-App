@@ -296,9 +296,24 @@ pub fn unpack_nv12_to_yuv420p(
         ));
     }
 
-    let mut y = vec![0u8; width * height];
-    let mut u = vec![0u8; chroma_w * chroma_h];
-    let mut v = vec![0u8; chroma_w * chroma_h];
+    let luma_len = width
+        .checked_mul(height)
+        .ok_or_else(|| "NV12 luma output size overflow".to_string())?;
+    let chroma_len = chroma_w
+        .checked_mul(chroma_h)
+        .ok_or_else(|| "NV12 chroma output size overflow".to_string())?;
+    let mut y = Vec::new();
+    y.try_reserve_exact(luma_len)
+        .map_err(|_| format!("Memory allocation failed for NV12 luma plane ({luma_len} bytes)"))?;
+    y.resize(luma_len, 0u8);
+    let mut u = Vec::new();
+    u.try_reserve_exact(chroma_len)
+        .map_err(|_| format!("Memory allocation failed for NV12 U plane ({chroma_len} bytes)"))?;
+    u.resize(chroma_len, 0u8);
+    let mut v = Vec::new();
+    v.try_reserve_exact(chroma_len)
+        .map_err(|_| format!("Memory allocation failed for NV12 V plane ({chroma_len} bytes)"))?;
+    v.resize(chroma_len, 0u8);
 
     for row in 0..height {
         let src_start = y_offset + row * y_pitch;
@@ -358,9 +373,24 @@ pub fn unpack_p010_to_yuv420p(
         ));
     }
 
-    let mut y = vec![0u8; width * height];
-    let mut u = vec![0u8; chroma_w * chroma_h];
-    let mut v = vec![0u8; chroma_w * chroma_h];
+    let luma_len = width
+        .checked_mul(height)
+        .ok_or_else(|| "P010 luma output size overflow".to_string())?;
+    let chroma_len = chroma_w
+        .checked_mul(chroma_h)
+        .ok_or_else(|| "P010 chroma output size overflow".to_string())?;
+    let mut y = Vec::new();
+    y.try_reserve_exact(luma_len)
+        .map_err(|_| format!("Memory allocation failed for P010 luma plane ({luma_len} bytes)"))?;
+    y.resize(luma_len, 0u8);
+    let mut u = Vec::new();
+    u.try_reserve_exact(chroma_len)
+        .map_err(|_| format!("Memory allocation failed for P010 U plane ({chroma_len} bytes)"))?;
+    u.resize(chroma_len, 0u8);
+    let mut v = Vec::new();
+    v.try_reserve_exact(chroma_len)
+        .map_err(|_| format!("Memory allocation failed for P010 V plane ({chroma_len} bytes)"))?;
+    v.resize(chroma_len, 0u8);
 
     let sample_10_to_8 = |lo: u8, hi: u8| -> u8 {
         let s10 = u16::from_le_bytes([lo, hi]) >> 6;
@@ -407,6 +437,13 @@ struct ActiveDpbRef {
 /// Per-session AV1 DPB & parser state owned by `VulkanVideoDecoder`.
 struct Av1DecodeState {
     parser: Av1DecodeParser,
+    /// Raw OBU bytes of the `StdVideoAV1SequenceHeader` currently bound into
+    /// `VulkanVideoDecoder::session_params`. When an in-band
+    /// `OBU_SEQUENCE_HEADER` differs from `av1C` extradata (as SVT-AV1 emits),
+    /// `session_params` is rebuilt before decoding the new sequence.
+    active_seq_obu: Vec<u8>,
+    /// Whether the Vulkan decode session was created with `film_grain_support`.
+    film_grain_enabled: bool,
     /// Maps each of the 8 AV1 logical reference buffers to its Vulkan DPB slot.
     ref_dpb_map: [Option<usize>; STD_VIDEO_AV1_NUM_REF_FRAMES],
     /// Per Vulkan DPB slot reference descriptor (`StdVideoDecodeAV1ReferenceInfo`).
@@ -477,6 +514,7 @@ unsafe impl Send for VulkanVideoDecoder {}
 
 /// The entry points the decoder calls for every picture.
 struct DecodeFns {
+    create_vsp: FnCreateVideoParams,
     cmd_begin_video: FnCmdBeginVideo,
     cmd_control_video: FnCmdControlVideo,
     cmd_decode_video: FnCmdDecodeVideo,
@@ -1081,6 +1119,8 @@ impl VulkanVideoDecoder {
         };
         let av1_state = Av1DecodeState {
             parser: Av1DecodeParser::new(seq.clone()),
+            active_seq_obu: seq.header.obu.clone(),
+            film_grain_enabled: film_grain_present,
             ref_dpb_map: [None; STD_VIDEO_AV1_NUM_REF_FRAMES],
             slot_ref_info: vec![None; max_dpb_slots],
             slot_cached_pic: vec![None; max_dpb_slots],
@@ -1330,6 +1370,7 @@ impl VulkanVideoDecoder {
             poc_state: H264PocState::default(),
             av1: av1_state,
             fns: DecodeFns {
+                create_vsp,
                 cmd_begin_video,
                 cmd_control_video,
                 cmd_decode_video,
@@ -1535,7 +1576,11 @@ impl VulkanVideoDecoder {
         };
 
         // Compressed bitstream source buffer (must chain VkVideoProfileListInfoKHR).
-        let raw_src_size = (u64::from(width) * u64::from(height) * 4).max(1 << 20);
+        let raw_src_size = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "Vulkan Video bitstream buffer size overflow".to_string())?
+            .max(1 << 20);
         decoder.src_size = align_up_u64(raw_src_size, decoder.min_bitstream_size_align.max(4096));
         let buf_ci = VkBufferCreateInfo {
             s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -1576,10 +1621,18 @@ impl VulkanVideoDecoder {
         }
 
         // Host-visible staging buffer for NV12/P010 readback via vkCmdCopyImageToBuffer.
-        let y_bytes = u64::from(width) * u64::from(height) * (bytes_per_sample as u64);
-        let uv_bytes =
-            u64::from((width / 2) * 2) * u64::from(height / 2) * (bytes_per_sample as u64);
-        decoder.staging_size = align_up_u64(y_bytes + uv_bytes, 256);
+        let y_bytes = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|v| v.checked_mul(bytes_per_sample as u64))
+            .ok_or_else(|| "Vulkan Video luma staging size overflow".to_string())?;
+        let uv_bytes = u64::from((width / 2) * 2)
+            .checked_mul(u64::from(height / 2))
+            .and_then(|v| v.checked_mul(bytes_per_sample as u64))
+            .ok_or_else(|| "Vulkan Video chroma staging size overflow".to_string())?;
+        let staging_total = y_bytes
+            .checked_add(uv_bytes)
+            .ok_or_else(|| "Vulkan Video staging buffer total overflow".to_string())?;
+        decoder.staging_size = align_up_u64(staging_total, 256);
         let stg_ci = VkBufferCreateInfo {
             s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
             p_next: null(),
@@ -2606,6 +2659,89 @@ impl VulkanVideoDecoder {
         Ok(picture)
     }
 
+    /// Rebuild `VkVideoSessionParametersKHR` whenever an in-band AV1
+    /// `OBU_SEQUENCE_HEADER` updates sequence flags relative to `av1C` extradata
+    /// (for example, SVT-AV1 writes minimal flags in `av1C` and enables
+    /// `enable_intra_edge_filter`, `enable_interintra_compound`,
+    /// `enable_warped_motion`, and `enable_cdef` in-band on the first keyframe).
+    fn sync_av1_session_params(&mut self) -> Result<(), String> {
+        let Some(av1) = self.av1.as_ref() else {
+            return Err("AV1 decoder state missing".into());
+        };
+        let seq = av1.parser.sequence();
+        if seq.header.obu == av1.active_seq_obu {
+            return Ok(());
+        }
+        if seq.width > self.width
+            || seq.height > self.height
+            || seq.width < 16
+            || seq.height < 16
+            || seq.width % 2 != 0
+            || seq.height % 2 != 0
+        {
+            return Err(format!(
+                "In-band AV1 sequence header dimensions {}x{} exceed open Vulkan Video session {}x{}",
+                seq.width, seq.height, self.width, self.height
+            ));
+        }
+        if seq.header.sequence_header.seq_profile != STD_VIDEO_AV1_PROFILE_MAIN
+            || seq.mono_chrome
+            || !seq.subsampling_x
+            || !seq.subsampling_y
+            || (seq.bit_depth == 10) != self.ten_bit
+        {
+            return Err(format!(
+                "In-band AV1 sequence header format change (profile={}, {}-bit) incompatible with open Vulkan Video session",
+                seq.header.sequence_header.seq_profile, seq.bit_depth
+            ));
+        }
+        let needs_grain = seq.header.sequence_header.flags.get(
+            crate::vulkan_video::av1::StdVideoAV1SequenceHeaderFlags::FILM_GRAIN_PARAMS_PRESENT,
+        );
+        if needs_grain && !av1.film_grain_enabled {
+            return Err(
+                "In-band AV1 sequence header enables film grain on a Vulkan Video session opened without film_grain_support"
+                    .into(),
+            );
+        }
+
+        let std_seq = seq.header.std_sequence_header();
+        let av1_params_ci = VkVideoDecodeAV1SessionParametersCreateInfoKHR {
+            s_type: VK_STRUCTURE_TYPE_VIDEO_DECODE_AV1_SESSION_PARAMETERS_CREATE_INFO_KHR,
+            p_next: null(),
+            p_std_sequence_header: &std_seq,
+        };
+        let vsp_ci = VkVideoSessionParametersCreateInfoKHR {
+            s_type: VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR,
+            p_next: (&av1_params_ci as *const VkVideoDecodeAV1SessionParametersCreateInfoKHR).cast(),
+            flags: 0,
+            video_session_parameters_template: 0,
+            video_session: self.session,
+        };
+        let mut new_params = 0u64;
+        let vsp_res = unsafe {
+            (self.fns.create_vsp)(self.device, &vsp_ci, null_mut(), &mut new_params)
+        };
+        if vsp_res != VK_SUCCESS {
+            return Err(format!(
+                "vkCreateVideoSessionParametersKHR(AV1 in-band sequence update) failed (VkResult={vsp_res})"
+            ));
+        }
+        let old_params = self.session_params;
+        self.session_params = new_params;
+        if old_params != 0 {
+            unsafe {
+                (self.destroy.destroy_video_params)(self.device, old_params, null_mut());
+            }
+        }
+        let new_obu = seq.header.obu.clone();
+        if let Some(av1_mut) = self.av1.as_mut() {
+            av1_mut.active_seq_obu = new_obu;
+        }
+        self.session_initialized = false;
+        Ok(())
+    }
+
     /// Decode one AV1 temporal unit (containing one or more coded frames and/or
     /// `show_existing_frame` directives) on the Vulkan Video AV1 decode queue.
     ///
@@ -2625,6 +2761,7 @@ impl VulkanVideoDecoder {
                 .ok_or_else(|| "AV1 decoder state missing".to_string())?;
             av1.parser.parse_temporal_unit(temporal_unit)?
         };
+        self.sync_av1_session_params()?;
 
         let mut outputs = Vec::new();
         for parsed in parsed_frames {

@@ -113,6 +113,8 @@ pub mod media_pipeline {
     pub mod scale;
     #[path = "source.rs"]
     pub mod source;
+    #[path = "topology.rs"]
+    pub mod topology;
     #[path = "transport.rs"]
     pub mod transport;
     #[path = "types.rs"]
@@ -124,6 +126,7 @@ pub mod media_pipeline {
 
     #[allow(unused_imports)]
     pub use source::{probe, SourceKind};
+    pub use topology::{active_memory_policy, active_topology};
     pub use types::{MarkerSpan, MediaTags};
 
     /// A scratch directory for a test, emptied before the test uses it.

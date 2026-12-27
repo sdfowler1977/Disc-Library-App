@@ -545,6 +545,95 @@ pub fn split_av1_obus(data: &[u8]) -> Result<Vec<ObuSlice<'_>>, String> {
 // Sequence Header Parser -> StdVideoAV1SequenceHeader + Decoder Model Info
 // ---------------------------------------------------------------------------
 
+/// Fallibly copy a byte slice into a new `Vec<u8>`.
+fn try_clone_slice(bytes: &[u8], label: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(bytes.len())
+        .map_err(|_| format!("Memory allocation failed for {label} ({} bytes)", bytes.len()))?;
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
+/// Fallibly append a byte slice onto an existing `Vec<u8>`.
+fn try_extend_slice(dst: &mut Vec<u8>, src: &[u8], label: &str) -> Result<(), String> {
+    dst.try_reserve(src.len())
+        .map_err(|_| format!("Memory allocation failed while extending {label} by {} bytes", src.len()))?;
+    dst.extend_from_slice(src);
+    Ok(())
+}
+
+/// Compute the 4x4 mode-info grid dimensions `(mi_cols, mi_rows)` with
+/// overflow checks per AV1 §5.9.5 (`mi_cols = 2 * ((w + 7) >> 3)`).
+pub fn checked_av1_mi_grid(width: u32, height: u32) -> Result<(usize, usize), String> {
+    if width == 0 || height == 0 {
+        return Err(format!("Invalid AV1 dimensions: {width}x{height}"));
+    }
+    let mi_cols = u64::from(width)
+        .checked_add(7)
+        .map(|v| (v >> 3) * 2)
+        .ok_or_else(|| "AV1 frame width overflow".to_string())?;
+    let mi_rows = u64::from(height)
+        .checked_add(7)
+        .map(|v| (v >> 3) * 2)
+        .ok_or_else(|| "AV1 frame height overflow".to_string())?;
+    if mi_cols > u64::from(u16::MAX) || mi_rows > u64::from(u16::MAX) {
+        return Err(format!(
+            "AV1 mode-info grid {mi_cols}x{mi_rows} exceeds tile-start u16 range"
+        ));
+    }
+    let cols = usize::try_from(mi_cols).map_err(|_| "AV1 mi_cols exceeds usize".to_string())?;
+    let rows = usize::try_from(mi_rows).map_err(|_| "AV1 mi_rows exceeds usize".to_string())?;
+    let _ = cols
+        .checked_mul(rows)
+        .ok_or_else(|| "AV1 mode-info cell count overflow".to_string())?;
+    Ok((cols, rows))
+}
+
+/// Estimate the peak CPU decode working-set bytes for one AV1 coded frame
+/// (planes + tile buffers + per-MI metadata + loop filter/CDEF buffers) using
+/// checked arithmetic so untrusted large headers never overflow or abort.
+pub fn estimate_av1_frame_working_bytes(
+    width: u32,
+    height: u32,
+    mono_chrome: bool,
+) -> Result<u64, String> {
+    let (mi_cols, mi_rows) = checked_av1_mi_grid(width, height)?;
+    let mi_cells = (mi_cols as u64)
+        .checked_mul(mi_rows as u64)
+        .ok_or_else(|| "AV1 mode-info area overflow".to_string())?;
+    let coded_w = (mi_cols as u64)
+        .checked_mul(4)
+        .ok_or_else(|| "AV1 coded width overflow".to_string())?;
+    let coded_h = (mi_rows as u64)
+        .checked_mul(4)
+        .ok_or_else(|| "AV1 coded height overflow".to_string())?;
+    let luma_samples = coded_w
+        .checked_mul(coded_h)
+        .ok_or_else(|| "AV1 luma sample count overflow".to_string())?;
+    // Y plane (u16) + optional U/V 4:2:0 planes (each 1/4 of luma, u16) = 3 bytes/sample (Y+U+V)
+    // Held simultaneously in tile buffers, assembled frame planes, and CDEF/LR output (~3x).
+    let plane_bytes = if mono_chrome {
+        luma_samples
+            .checked_mul(2)
+            .ok_or_else(|| "AV1 luma plane byte count overflow".to_string())?
+    } else {
+        luma_samples
+            .checked_mul(3)
+            .ok_or_else(|| "AV1 YUV420 plane byte count overflow".to_string())?
+    };
+    let total_plane_working = plane_bytes
+        .checked_mul(3)
+        .ok_or_else(|| "AV1 working plane memory overflow".to_string())?;
+    // Per-MI tile + frame metadata (modes, skips, refs, MVs, palette colors, delta_lf, tx sizes)
+    // is ~128 bytes per 4x4 MI cell across tile + frame assembly.
+    let meta_bytes = mi_cells
+        .checked_mul(128)
+        .ok_or_else(|| "AV1 metadata working memory overflow".to_string())?;
+    total_plane_working
+        .checked_add(meta_bytes)
+        .ok_or_else(|| "AV1 total working memory overflow".to_string())
+}
+
 /// Complete parsed AV1 sequence header ready for both `VK_KHR_video_decode_av1`
 /// session creation and frame header parsing.
 #[derive(Clone, Debug)]
@@ -602,6 +691,12 @@ impl Av1DecodeSequence {
             .sequence_header
             .flags
             .get(StdVideoAV1SequenceHeaderFlags::FRAME_ID_NUMBERS_PRESENT_FLAG)
+    }
+
+    /// Checked estimate of peak CPU decode working-set bytes for one frame of
+    /// this sequence.
+    pub fn estimated_decode_working_bytes(&self) -> Result<u64, String> {
+        estimate_av1_frame_working_bytes(self.width, self.height, self.mono_chrome)
     }
 }
 
@@ -935,6 +1030,7 @@ fn parse_av1_sequence_payload(payload: &[u8], raw_obu: &[u8]) -> Result<Av1Decod
     };
     let width = u32::from(max_frame_width_minus_1) + 1;
     let height = u32::from(max_frame_height_minus_1) + 1;
+    let _ = checked_av1_mi_grid(width, height)?;
     let order_hint_bits = if enable_order_hint {
         order_hint_bits_minus_1 + 1
     } else {
@@ -947,7 +1043,7 @@ fn parse_av1_sequence_payload(payload: &[u8], raw_obu: &[u8]) -> Result<Av1Decod
             color_config,
             timing_info,
             operating_point,
-            obu: raw_obu.to_vec(),
+            obu: try_clone_slice(raw_obu, "AV1 sequence header OBU")?,
         },
         width,
         height,
@@ -1311,7 +1407,7 @@ impl Av1DecodeParser {
                         return Err("AV1 OBU_TILE_GROUP appeared without a preceding frame header".into());
                     };
                     let base = p.frame.bitstream.len();
-                    p.frame.bitstream.extend_from_slice(obu.raw);
+                    try_extend_slice(&mut p.frame.bitstream, obu.raw, "AV1 tile group bitstream")?;
                     let payload_base = base + obu.payload_offset_in_raw;
                     parse_tile_group_into(obu.payload, payload_base, &mut p.frame)?;
                     let expected_tiles =
@@ -2033,7 +2129,7 @@ impl Av1DecodeParser {
             loop_restoration,
             global_motion,
             film_grain,
-            bitstream: raw_obu.to_vec(),
+            bitstream: try_clone_slice(raw_obu, "AV1 frame bitstream")?,
             frame_header_offset: 0,
             tile_offsets: Vec::new(),
             tile_sizes: Vec::new(),
@@ -2095,12 +2191,21 @@ fn read_frame_size(
     let (upscaled_width, frame_height) = if frame_size_override_flag {
         let w_bits = usize::from(seq.header.sequence_header.frame_width_bits_minus_1) + 1;
         let h_bits = usize::from(seq.header.sequence_header.frame_height_bits_minus_1) + 1;
-        (br.read(w_bits)? + 1, br.read(h_bits)? + 1)
+        let uw = br.read(w_bits)? + 1;
+        let fh = br.read(h_bits)? + 1;
+        if uw > seq.width || fh > seq.height {
+            return Err(format!(
+                "AV1 frame dimensions {uw}x{fh} exceed sequence header maximum {}x{}",
+                seq.width, seq.height
+            ));
+        }
+        (uw, fh)
     } else {
         (seq.width, seq.height)
     };
     let (frame_width, coded_denom, use_superres) =
         read_superres_params(br, seq, upscaled_width)?;
+    let _ = checked_av1_mi_grid(frame_width, frame_height)?;
     Ok((
         frame_width,
         frame_height,
@@ -3240,5 +3345,121 @@ mod tests {
                 refresh_key_frame: false,
             }
         ));
+    }
+
+    #[test]
+    fn av1_decode_parser_updates_sequence_header_on_inband_svt_style_change() {
+        // Simulate SVT-AV1: av1C carries minimal flags (enable_cdef=0, enable_intra_edge_filter=0),
+        // while the first temporal unit carries an in-band OBU_SEQUENCE_HEADER with those flags enabled.
+        let mut w_min = RbspWriter::new();
+        w_min.write_bits(0, 3); // seq_profile = Main
+        w_min.write_bit(false); // still_picture
+        w_min.write_bit(false); // reduced_still_picture_header
+        w_min.write_bit(false); // timing_info_present
+        w_min.write_bit(false); // initial_display_delay_present
+        w_min.write_bits(0, 5); // operating_points_cnt_minus_1
+        w_min.write_bits(0, 12); // operating_point_idc[0]
+        w_min.write_bits(0, 5); // seq_level_idx[0]
+        w_min.write_bits(6, 4); // frame_width_bits_minus_1 = 6 (7 bits)
+        w_min.write_bits(6, 4); // frame_height_bits_minus_1 = 6 (7 bits)
+        w_min.write_bits(127, 7); // max_frame_width_minus_1 = 127 (128px)
+        w_min.write_bits(127, 7); // max_frame_height_minus_1 = 127 (128px)
+        w_min.write_bit(false); // frame_id_numbers_present
+        w_min.write_bit(false); // use_128x128_superblock
+        w_min.write_bit(false); // enable_filter_intra
+        w_min.write_bit(false); // enable_intra_edge_filter = 0
+        w_min.write_bit(false); // enable_interintra_compound = 0
+        w_min.write_bit(false); // enable_masked_compound
+        w_min.write_bit(false); // enable_warped_motion = 0
+        w_min.write_bit(false); // enable_dual_filter
+        w_min.write_bit(true); // enable_order_hint = 1
+        w_min.write_bit(false); // enable_jnt_comp
+        w_min.write_bit(true); // enable_ref_frame_mvs
+        w_min.write_bit(true); // seq_choose_screen_content_tools
+        w_min.write_bit(true); // seq_choose_integer_mv
+        w_min.write_bits(6, 3); // order_hint_bits_minus_1
+        w_min.write_bit(false); // enable_superres
+        w_min.write_bit(false); // enable_cdef = 0
+        w_min.write_bit(false); // enable_restoration
+        w_min.write_bit(false); // high_bitdepth
+        w_min.write_bit(false); // mono_chrome
+        w_min.write_bit(false); // color_description_present
+        w_min.write_bit(false); // color_range
+        w_min.write_bits(0, 2); // chroma_sample_position
+        w_min.write_bit(false); // separate_uv_delta_q
+        w_min.write_bit(false); // film_grain_params_present
+        let min_seq_obu = build_obu(OBU_SEQUENCE_HEADER, &finish_av1_obu_bits(w_min));
+        let initial_seq =
+            parse_av1_sequence_header_for_decode(&min_seq_obu).expect("minimal av1C seq parses");
+        assert!(!initial_seq
+            .header
+            .sequence_header
+            .flags
+            .get(StdVideoAV1SequenceHeaderFlags::ENABLE_CDEF));
+        assert!(!initial_seq
+            .header
+            .sequence_header
+            .flags
+            .get(StdVideoAV1SequenceHeaderFlags::ENABLE_INTRA_EDGE_FILTER));
+
+        // Build an updated in-band sequence header with enable_cdef = 1
+        let updated_hdr = av1_sequence_header(128, 128, 30, false);
+        let mut tu = updated_hdr.obu.clone();
+        tu.extend_from_slice(&build_minimal_av1_frame_obu(
+            STD_VIDEO_AV1_FRAME_TYPE_KEY,
+            true,
+            0,
+            0xFF,
+            0,
+            &[&[0xAA, 0xBB]],
+        ));
+        let mut parser = Av1DecodeParser::new(initial_seq);
+        let frames = parser
+            .parse_temporal_unit(&tu)
+            .expect("in-band sequence header + keyframe TU parses");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(parser.sequence().header.obu, updated_hdr.obu);
+        assert!(parser
+            .sequence()
+            .header
+            .sequence_header
+            .flags
+            .get(StdVideoAV1SequenceHeaderFlags::ENABLE_CDEF));
+    }
+
+    #[test]
+    fn av1_untrusted_huge_dimensions_checked_estimate_without_panic() {
+        // Craft a 65536x65536 (16-bit max) Main 4:2:0 sequence header.
+        let mut w = RbspWriter::new();
+        w.write_bits(0, 3); // seq_profile = Main
+        w.write_bit(true); // still_picture
+        w.write_bit(true); // reduced_still_picture_header
+        w.write_bits(0, 5); // seq_level_idx[0]
+        w.write_bits(15, 4); // frame_width_bits_minus_1 = 15 (16 bits)
+        w.write_bits(15, 4); // frame_height_bits_minus_1 = 15 (16 bits)
+        w.write_bits(65535, 16); // max_frame_width_minus_1 = 65535 (65536 px)
+        w.write_bits(65535, 16); // max_frame_height_minus_1 = 65535 (65536 px)
+        w.write_bit(false); // use_128x128_superblock
+        w.write_bit(false); // enable_filter_intra
+        w.write_bit(false); // enable_intra_edge_filter
+        w.write_bit(false); // enable_superres
+        w.write_bit(false); // enable_cdef
+        w.write_bit(false); // enable_restoration
+        w.write_bit(false); // high_bitdepth
+        w.write_bit(false); // mono_chrome
+        w.write_bit(false); // color_description_present
+        w.write_bit(false); // color_range
+        w.write_bits(0, 2); // chroma_sample_position
+        w.write_bit(false); // separate_uv_delta_q
+        w.write_bit(false); // film_grain_params_present
+        let obu = build_obu(OBU_SEQUENCE_HEADER, &finish_av1_obu_bits(w));
+        let seq = parse_av1_sequence_header_for_decode(&obu)
+            .expect("parser handles 65536x65536 header without panicking");
+        assert_eq!((seq.width, seq.height), (65536, 65536));
+        let est = seq
+            .estimated_decode_working_bytes()
+            .expect("working-set estimate succeeds with checked u64 arithmetic");
+        // 65536*65536 = 4 Gi pixels; 3*3 = 9 bytes/pixel + MI metadata > 36 GiB.
+        assert!(est > 32 * 1024 * 1024 * 1024, "expected >32 GiB estimate, got {est}");
     }
 }

@@ -21,6 +21,7 @@ mod tests;
 pub use source::{probe, SourceKind};
 pub use types::{MarkerSpan, MediaTags};
 
+#[cfg(test)]
 use types::MemoryPolicy;
 
 use std::path::Path;
@@ -44,14 +45,10 @@ pub(crate) fn scratch_dir(prefix: &str, tag: &str) -> std::path::PathBuf {
 use crate::grain_dither;
 
 use compute::ComputeTopology;
-use h264::{BaselineH264Decoder, H264EncoderConfig, RealH264Encoder};
+use h264::{H264EncoderConfig, RealH264Encoder};
 use mp4::{AudioTrackSpec, Mp4Writer};
 use mpeg2::Mpeg2Reader;
 use ps::{EsKind, PsDemuxer};
-
-#[path = "media_pipeline/topology.rs"]
-mod topology;
-pub use topology::{active_memory_policy, active_topology};
 
 type R<T> = Result<T, String>;
 
@@ -700,27 +697,22 @@ fn calibrate_block_in_movie(source: &Path, step: usize, frames: usize) -> R<usiz
         .iter()
         .find(|t| t.is_video())
         .ok_or("The file has no picture track")?;
-    if !matches!(video.codec.as_str(), "avc1" | "avc3") {
-        return Err("The file does not hold H.264 video".into());
+    if !matches!(video.codec.as_str(), "avc1" | "avc3" | "av01") {
+        return Err("The file does not hold H.264 or AV1 video".into());
     }
-    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)?;
     let mut file = std::fs::File::open(source).map_err(|e| format!("Cannot read the file: {e}"))?;
     let mut samples: Vec<u8> = Vec::new();
     let mut taken = 0usize;
     let mut index = 0usize;
-    for sample_index in 0..video.sizes.len() {
-        let sample = mp4::read_sample(&mut file, video, sample_index)?;
-        let frame = decoder.decode_avcc_sample(&sample)?;
+    analysis::stream_ordered_video_frames(&mut file, video, |_, frame| {
         index += 1;
         if step > 1 && index % step == 0 {
-            continue;
+            return Ok(true);
         }
         measure_block(&mut samples, &frame.y, frame.width, frame.height);
         taken += 1;
-        if taken >= frames.max(1) || samples.len() >= 320 * 240 * 4 * 4 {
-            break;
-        }
-    }
+        Ok(!(taken >= frames.max(1) || samples.len() >= 320 * 240 * 4 * 4))
+    })?;
     if samples.len() < 320 * 240 * 4 {
         return Err("No frames available to check for blocking".into());
     }
@@ -2612,8 +2604,8 @@ fn encode_movie(
         .iter()
         .find(|t| t.is_video())
         .ok_or("The movie has no video track")?;
-    if !matches!(video.codec.as_str(), "avc1" | "avc3") {
-        return Err("The movie does not hold H.264 video".into());
+    if !matches!(video.codec.as_str(), "avc1" | "avc3" | "av01") {
+        return Err("The movie does not hold H.264 or AV1 video".into());
     }
     let sound = tracks.iter().find(|t| t.handler == *b"soun");
     if let Some(track) = sound {
@@ -2714,7 +2706,7 @@ fn encode_movie(
     let mut pictures_written = 0u64;
     let cleanup = request.cleanup;
     let resampler = request.resampler;
-    analysis::stream_ordered_avc_frames(&mut file, video, |index, frame| {
+    analysis::stream_ordered_video_frames(&mut file, video, |index, frame| {
         let (y, u, v) = prepare(
             &frame.y,
             &frame.u,
@@ -2735,7 +2727,7 @@ fn encode_movie(
             encoder.encode_yuv420p(&topology, &y, &u, &v, pts_us, keyframe);
         writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
         pictures_written += 1;
-        request.progress(index as f32 / total)?;
+        request.progress((index as f32 / total).min(1.0))?;
         Ok(true)
     })?;
     if pictures_written == 0 {
@@ -3189,7 +3181,15 @@ fn remux_mp4(request: &mut EncodeRequest) -> R<String> {
         &tags,
         &src_chapters,
     )?;
-    writer.set_video_config(video.avcc_record.clone());
+    if video.timescale > 0 && video.sample_delta > 0 {
+        writer.set_picture_rate(video.timescale, video.sample_delta)?;
+    }
+    match video.codec.as_str() {
+        "av01" => writer.set_video_codec(*b"av01", *b"av1C", video.avcc_record.clone()),
+        "hvc1" => writer.set_video_codec(*b"hvc1", *b"hvcC", video.avcc_record.clone()),
+        "hev1" => writer.set_video_codec(*b"hev1", *b"hvcC", video.avcc_record.clone()),
+        _ => writer.set_video_config(video.avcc_record.clone()),
+    }
     let audio_track = audio.map(|track| {
         let spec = if track.is_ac3 {
             AudioTrackSpec::ac3(
@@ -3258,14 +3258,14 @@ pub fn preview_stream(
         let tracks = mp4::read_tracks(source)?;
         let video = tracks
             .iter()
-            .find(|t| t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3"))
-            .ok_or("Preview requires an AVC picture track")?;
+            .find(|t| t.is_video() && matches!(t.codec.as_str(), "avc1" | "avc3" | "av01"))
+            .ok_or("Preview requires an AVC or AV1 picture track")?;
         if video.sizes.is_empty() || video.timescale == 0 || video.sample_delta == 0 {
             return Err("The movie has no timed pictures".into());
         }
         let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
         let topology = active_topology(false);
-        analysis::stream_ordered_avc_frames(&mut file, video, |index, picture| {
+        analysis::stream_ordered_video_frames(&mut file, video, |index, picture| {
             let (w, h) = fit(picture.width, picture.height);
             let (y, u, v) = if (w, h) == (picture.width, picture.height) {
                 (picture.y, picture.u, picture.v)

@@ -143,10 +143,35 @@ pub struct VideoTrack {
     pub height: usize,
 }
 
-/// Decode every picture of a file that holds H.264.
-///
-/// The file is read back and decoded with the owned decoder, so a file that
-/// cannot be decoded is reported rather than counted.
+/// Decode every picture of a file that holds H.264 or AV1 and deliver them in
+/// display order without holding the entire track in memory.
+pub fn stream_ordered_video_frames(
+    file: &mut std::fs::File,
+    video: &mp4::Mp4Track,
+    mut on_frame: impl FnMut(usize, super::h264::DecodedYuvFrame) -> R<bool>,
+) -> R<()> {
+    if video.codec == "av01" {
+        let mut decoder = super::hardware_decode::Av1VideoDecoder::from_av1c(&video.avcc_record)?;
+        let mut sample = Vec::new();
+        let mut emitted = 0usize;
+        for index in 0..video.sizes.len() {
+            mp4::read_sample_into(file, video, index, &mut sample)?;
+            for frame in decoder.decode_temporal_unit(&sample)? {
+                let out_idx = emitted;
+                emitted += 1;
+                if !on_frame(out_idx, frame)? {
+                    return Ok(());
+                }
+            }
+        }
+        return Ok(());
+    }
+    if matches!(video.codec.as_str(), "avc1" | "avc3") {
+        return stream_ordered_avc_frames_from(file, video, 0, on_frame);
+    }
+    Err("The file does not hold H.264 or AV1 video".into())
+}
+
 /// Decode the H.264 samples of an MP4 track and deliver them in display order.
 ///
 /// When the track carries B-frame composition offsets that reorder display
