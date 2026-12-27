@@ -14,12 +14,12 @@
 use crate::disc::R;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,12 +32,12 @@ const SSDP_MULTICAST: &str = "239.255.255.250:1900";
 pub use crate::settings_registry::{
     DLNA_DEFAULT_ADVERTISE_SECONDS as DEFAULT_ADVERTISE_SECONDS,
     DLNA_DEFAULT_HTTP_PORT as DEFAULT_HTTP_PORT,
+    DLNA_DEFAULT_MAX_REQUEST_BODY_BYTES as DEFAULT_MAX_REQUEST_BODY_BYTES,
     DLNA_DEFAULT_SERVER_NAME as DEFAULT_SERVER_NAME,
     DLNA_DEFAULT_SSDP_PORT as DEFAULT_SSDP_PORT,
     DLNA_DEFAULT_TRANSCODE_BITRATE_KBPS as DEFAULT_TRANSCODE_BITRATE_KBPS,
 };
 
-const ROOT_DEVICE_TYPE: &str = "urn:schemas-upnp-org:device:Basic:1";
 const MEDIA_SERVER_TYPE: &str = "urn:schemas-upnp-org:device:MediaServer:1";
 const CONTENT_DIRECTORY_TYPE: &str = "urn:schemas-upnp-org:service:ContentDirectory:1";
 const CONNECTION_MANAGER_TYPE: &str = "urn:schemas-upnp-org:service:ConnectionManager:1";
@@ -65,6 +65,9 @@ pub struct DlnaConfig {
     pub transcode_height: u32,
     /// The target video bitrate of a conversion in kilobits per second.
     pub transcode_bitrate_kbps: u32,
+    /// Maximum HTTP request body size in bytes in Standard and Performance
+    /// modes. Zero disables the cap; YOLO mode always lifts this software cap.
+    pub max_request_body_bytes: u64,
 }
 
 impl Default for DlnaConfig {
@@ -78,6 +81,7 @@ impl Default for DlnaConfig {
             transcode_enabled: true,
             transcode_height: 0,
             transcode_bitrate_kbps: DEFAULT_TRANSCODE_BITRATE_KBPS,
+            max_request_body_bytes: DEFAULT_MAX_REQUEST_BODY_BYTES,
         }
     }
 }
@@ -127,7 +131,27 @@ impl DlnaConfig {
                 config.transcode_bitrate_kbps = bitrate as u32;
             }
         }
+        if let Ok(limit) = settings.get_int("dlna.max_request_body_bytes") {
+            if limit >= 0 {
+                config.max_request_body_bytes = limit as u64;
+            }
+        }
         Ok(config)
+    }
+}
+
+/// Resolve the effective HTTP request body cap for the active R16 resource
+/// mode. Returns `None` when uncapped: YOLO resource mode lifts all software
+/// caps, and setting `dlna.max_request_body_bytes` to zero also leaves
+/// request bodies uncapped. No artificial hard upper bound is imposed.
+pub fn effective_max_request_body_bytes(
+    config: &DlnaConfig,
+    mode: crate::memory_budget::ResourceMode,
+) -> Option<u64> {
+    if mode.is_yolo() || config.max_request_body_bytes == 0 {
+        None
+    } else {
+        Some(config.max_request_body_bytes)
     }
 }
 
@@ -169,6 +193,8 @@ pub struct Library {
     pub children: BTreeMap<String, Vec<String>>,
     /// The id of the root container.
     pub root: String,
+    /// The canonicalized root folder path used to enforce containment.
+    pub canonical_root: PathBuf,
 }
 
 /// The file extensions the library exposes, mapped to their MIME type.
@@ -256,12 +282,12 @@ fn display_title(path: &Path) -> String {
 /// Scan the library root and build the browsable object tree. Folders become
 /// containers and media files become items; ids are assigned in a stable
 /// depth-first order so they survive a restart of an unchanged library.
+///
+/// Containment and cycle protection: every candidate entry is canonicalized
+/// and must reside strictly inside the canonicalized library root, and each
+/// canonical directory is visited at most once. Symlinks pointing outside the
+/// root or forming directory cycles are ignored.
 pub fn scan_library(root: &Path) -> R<Library> {
-    let mut library = Library {
-        objects: BTreeMap::new(),
-        children: BTreeMap::new(),
-        root: "0".into(),
-    };
     let root_path = if root.as_os_str().is_empty() {
         crate::queue::home()
     } else {
@@ -270,24 +296,37 @@ pub fn scan_library(root: &Path) -> R<Library> {
     if !root_path.is_dir() {
         return Err(format!("The library root is not a folder: {}", root_path.display()));
     }
+    let canonical_root = std::fs::canonicalize(&root_path)
+        .map_err(|_| format!("The library root is not a folder: {}", root_path.display()))?;
+    if !canonical_root.is_dir() {
+        return Err(format!("The library root is not a folder: {}", root_path.display()));
+    }
+    let mut library = Library {
+        objects: BTreeMap::new(),
+        children: BTreeMap::new(),
+        root: "0".into(),
+        canonical_root: canonical_root.clone(),
+    };
     library.objects.insert(
         "0".into(),
         LibraryObject {
             id: "0".into(),
-            parent: String::new(),
+            parent: "-1".into(),
             is_container: true,
             title: library_title(&root_path),
             mime: String::new(),
             dlna_profile: String::new(),
             size: 0,
-            path: root_path.clone(),
+            path: canonical_root.clone(),
             duration_ticks: 0,
             width: 0,
             height: 0,
         },
     );
     let mut next_id = 1u64;
-    let mut queue = vec![(String::from("0"), root_path)];
+    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    visited_dirs.insert(canonical_root.clone());
+    let mut queue = vec![(String::from("0"), canonical_root.clone())];
     while let Some((parent_id, dir)) = queue.pop() {
         let mut entries: Vec<PathBuf> = match std::fs::read_dir(&dir) {
             Ok(reader) => reader
@@ -305,21 +344,35 @@ pub fn scan_library(root: &Path) -> R<Library> {
             if name.starts_with('.') {
                 continue;
             }
-            let is_dir = path.is_dir();
-            let id = next_id.to_string();
-            next_id += 1;
-            if is_dir {
+            // Resolve symlinks/junctions and enforce strict root containment.
+            let Ok(canonical) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if !canonical.starts_with(&canonical_root) {
+                continue;
+            }
+            let Ok(metadata) = std::fs::metadata(&canonical) else {
+                continue;
+            };
+            if metadata.is_dir() {
+                // Visit each canonical directory at most once so symlink or
+                // junction cycles cannot recurse indefinitely.
+                if !visited_dirs.insert(canonical.clone()) {
+                    continue;
+                }
+                let id = next_id.to_string();
+                next_id += 1;
                 library.objects.insert(
                     id.clone(),
                     LibraryObject {
                         id: id.clone(),
                         parent: parent_id.clone(),
                         is_container: true,
-                        title: display_title(&path).to_owned(),
+                        title: display_title(&path),
                         mime: String::new(),
                         dlna_profile: String::new(),
                         size: 0,
-                        path: path.clone(),
+                        path: canonical.clone(),
                         duration_ticks: 0,
                         width: 0,
                         height: 0,
@@ -330,21 +383,23 @@ pub fn scan_library(root: &Path) -> R<Library> {
                     .entry(parent_id.clone())
                     .or_default()
                     .push(id.clone());
-                queue.push((id.clone(), path));
-            } else if is_media_file(&path) {
-                let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                let (dlna_profile, duration_ticks, width, height) = probe_object(&path);
+                queue.push((id, canonical));
+            } else if metadata.is_file() && is_media_file(&path) {
+                let id = next_id.to_string();
+                next_id += 1;
+                let size = metadata.len();
+                let (dlna_profile, duration_ticks, width, height) = probe_object(&canonical);
                 library.objects.insert(
                     id.clone(),
                     LibraryObject {
                         id: id.clone(),
                         parent: parent_id.clone(),
                         is_container: false,
-                        title: display_title(&path).to_owned(),
+                        title: display_title(&path),
                         mime: mime_for_path(&path),
                         dlna_profile,
                         size,
-                        path: path.clone(),
+                        path: canonical,
                         duration_ticks,
                         width,
                         height,
@@ -560,15 +615,20 @@ fn soap_fault(code: u32, description: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// The UPnP device description document the server serves.
+///
+/// The MediaServer device is the root UPnP device so its `<UDN>` is a single
+/// valid UUID that agrees with every SSDP discovery identity (`USN` and `ST`).
 fn device_description(config: &DlnaConfig, base_url: &str, udn: &str) -> String {
     let name = xml_escape(&config.server_name);
+    let udn = xml_escape(udn);
+    let base_url = xml_escape(base_url);
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
          <root xmlns=\"urn:schemas-upnp-org:device-1-0\" \
          xmlns:dlna=\"urn:schemas-dlna-org:device-1-0\">\
          <specVersion><major>1</major><minor>0</minor></specVersion>\
          <device>\
-         <deviceType>{ROOT_DEVICE_TYPE}</deviceType>\
+         <deviceType>{MEDIA_SERVER_TYPE}</deviceType>\
          <friendlyName>{name}</friendlyName>\
          <manufacturer>Disc Library</manufacturer>\
          <modelName>Media Server</modelName>\
@@ -577,15 +637,6 @@ fn device_description(config: &DlnaConfig, base_url: &str, udn: &str) -> String 
          <iconList>\
          <icon><mimetype>image/png</mimetype><width>48</width><height>48</height><depth>32</depth></icon>\
          </iconList>\
-         <serviceList/>\
-         <deviceList>\
-         <device>\
-         <deviceType>{MEDIA_SERVER_TYPE}</deviceType>\
-         <friendlyName>{name}</friendlyName>\
-         <manufacturer>Disc Library</manufacturer>\
-         <modelName>Media Server</modelName>\
-         <modelDescription>DLNA media server for the Disc Library</modelDescription>\
-         <UDN>{udn}::ms</UDN>\
          <serviceList>\
          <service>\
          <serviceType>{CONTENT_DIRECTORY_TYPE}</serviceType>\
@@ -604,8 +655,6 @@ fn device_description(config: &DlnaConfig, base_url: &str, udn: &str) -> String 
          </serviceList>\
          <dlna:X_DLNADOC>DMS-1.50</dlna:X_DLNADOC>\
          </device>\
-         </deviceList>\
-         </device>\
          <URLBase>{base_url}</URLBase>\
          </root>",
     )
@@ -613,81 +662,104 @@ fn device_description(config: &DlnaConfig, base_url: &str, udn: &str) -> String 
 
 /// The ContentDirectory service description document.
 fn content_directory_scpd() -> String {
-    scpd_document(
-        &[
-            ("GetSearchCapabilities", &["SearchCaps"]),
-            ("GetSortExtensionCapabilities", &["SortExtensionCapabilities"]),
-            ("GetSystemUpdateID", &["Id"]),
-            ("GetContainerUpdateIDs", &[
-                "ContainerID", "UpdateID", "ContainerUpdateIDs", "LastChange"
-            ]),
-            ("Browse", &[
-                "ObjectID", "BrowseFlag", "Filter", "StartingIndex", "RequestedCount", "SortCriteria"
-            ]),
-            ("Browse", &["Result", "NumberReturned", "TotalMatches", "UpdateID"]),
-            ("Search", &[
-                "ContainerID", "Filter", "StartingIndex", "RequestedCount", "SortCriteria"
-            ]),
-            ("Search", &["Result", "NumberReturned", "TotalMatches", "UpdateID"]),
-        ],
-    )
+    scpd_document(&[
+        ("GetSearchCapabilities", &[], &["SearchCaps"]),
+        (
+            "GetSortExtensionCapabilities",
+            &[],
+            &["SortExtensionCapabilities"],
+        ),
+        ("GetSystemUpdateID", &[], &["Id"]),
+        (
+            "GetContainerUpdateIDs",
+            &["ContainerID"],
+            &["UpdateID", "ContainerUpdateIDs", "LastChange"],
+        ),
+        (
+            "Browse",
+            &[
+                "ObjectID",
+                "BrowseFlag",
+                "Filter",
+                "StartingIndex",
+                "RequestedCount",
+                "SortCriteria",
+            ],
+            &["Result", "NumberReturned", "TotalMatches", "UpdateID"],
+        ),
+        (
+            "Search",
+            &[
+                "ContainerID",
+                "Filter",
+                "StartingIndex",
+                "RequestedCount",
+                "SortCriteria",
+            ],
+            &["Result", "NumberReturned", "TotalMatches", "UpdateID"],
+        ),
+    ])
 }
 
 /// The ConnectionManager service description document.
 fn connection_manager_scpd() -> String {
-    scpd_document(
-        &[
-            ("GetProtocolInfo", &["Source", "Sink"]),
-            ("PrepareForConnection", &[
-                "RemoteProtocolInfo", "PeerConnectionManager", "PeerConnectionID", "Direction"
-            ]),
-            ("PrepareForConnection", &["ConnectionID"]),
-            ("ConnectionComplete", &["ConnectionID"]),
-        ],
-    )
+    scpd_document(&[
+        ("GetProtocolInfo", &[], &["Source", "Sink"]),
+        (
+            "PrepareForConnection",
+            &[
+                "RemoteProtocolInfo",
+                "PeerConnectionManager",
+                "PeerConnectionID",
+                "Direction",
+            ],
+            &["ConnectionID"],
+        ),
+        ("ConnectionComplete", &["ConnectionID"], &[]),
+    ])
 }
 
-/// Build an SCPD document from action and argument names. An action that
-/// appears in several entries collects the arguments of all of them, so the
-/// action list carries the inputs and the outputs together. Every argument
-/// references the state variable that carries its name, so the service
-/// state table and the action list agree.
-fn scpd_document(entries: &[(&str, &[&str])]) -> String {
-    let mut action_args: Vec<(&str, Vec<&str>)> = Vec::new();
+/// Build an SCPD document from action names and their input and output
+/// argument lists. Every argument emits its required `<direction>` (`in` or
+/// `out`) inside `<argumentList>`, with all input arguments preceding output
+/// arguments as required by UPnP Device Architecture 1.1, and references a
+/// declared state variable of the same name.
+fn scpd_document(entries: &[(&str, &[&str], &[&str])]) -> String {
     let mut state_variables = String::new();
-    let mut seen_state = std::collections::BTreeSet::new();
-    for (name, arguments) in entries {
-        match action_args
-            .iter_mut()
-            .find(|(existing, _)| *existing == *name)
-        {
-            Some((_, collected)) => collected.extend_from_slice(arguments),
-            None => action_args.push((*name, arguments.to_vec())),
-        }
-        for argument in *arguments {
+    let mut seen_state = BTreeSet::new();
+    let mut actions = String::new();
+    for (name, in_args, out_args) in entries {
+        let mut args = String::new();
+        for argument in *in_args {
             if seen_state.insert(*argument) {
                 state_variables.push_str(&format!(
                     "<stateVariable><name>{argument}</name><dataType>string</dataType></stateVariable>",
                 ));
             }
-        }
-    }
-    let mut actions = String::new();
-    for (name, arguments) in &action_args {
-        let mut args = String::new();
-        for argument in arguments {
             args.push_str(&format!(
-                "<argument><name>{argument}</name><relatedStateVariable>{argument}</relatedStateVariable></argument>",
+                "<argument><name>{argument}</name><direction>in</direction><relatedStateVariable>{argument}</relatedStateVariable></argument>",
             ));
         }
-        actions.push_str(&format!("<action><name>{name}</name>{args}</action>"));
+        for argument in *out_args {
+            if seen_state.insert(*argument) {
+                state_variables.push_str(&format!(
+                    "<stateVariable><name>{argument}</name><dataType>string</dataType></stateVariable>",
+                ));
+            }
+            args.push_str(&format!(
+                "<argument><name>{argument}</name><direction>out</direction><relatedStateVariable>{argument}</relatedStateVariable></argument>",
+            ));
+        }
+        actions.push_str(&format!(
+            "<action><name>{name}</name><argumentList>{args}</argumentList></action>"
+        ));
     }
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
          <scpd xmlns=\"urn:schemas-upnp-org:service-1-0\">\
          <specVersion><major>1</major><minor>0</minor></specVersion>\
-         <serviceStateTable>{state_variables}</serviceStateTable>\
          <actionList>{actions}</actionList>\
+         <serviceStateTable>{state_variables}</serviceStateTable>\
          </scpd>",
     )
 }
@@ -701,6 +773,10 @@ fn scpd_document(entries: &[(&str, &[&str])]) -> String {
 /// item is a JPEG; anything else leaves the protocol info without a
 /// DLNA.ORG_PN rather than claiming a profile the renderer cannot verify.
 fn protocol_options(object: &LibraryObject) -> String {
+    protocol_options_for(object, false)
+}
+
+fn protocol_options_for(object: &LibraryObject, converted: bool) -> String {
     let profile = if !object.dlna_profile.is_empty() {
         object.dlna_profile.clone()
     } else if object.mime == "image/jpeg" {
@@ -708,11 +784,12 @@ fn protocol_options(object: &LibraryObject) -> String {
     } else {
         String::new()
     };
+    let ci = if converted { 1 } else { 0 };
     if profile.is_empty() {
-        "DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000".to_owned()
+        format!("DLNA.ORG_OP=01;DLNA.ORG_CI={ci};DLNA.ORG_FLAGS=01700000000000000000000000000000")
     } else {
         format!(
-            "DLNA.ORG_PN={profile};DLNA.ORG_OP=01;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000",
+            "DLNA.ORG_PN={profile};DLNA.ORG_OP=01;DLNA.ORG_CI={ci};DLNA.ORG_FLAGS=01700000000000000000000000000000",
         )
     }
 }
@@ -944,7 +1021,10 @@ fn browse(
     state: &ContentDirectoryState,
     base_url: &str,
 ) -> R<String> {
-    if browse_flag == "BrowseDirectChildren" || object_id == "0" {
+    if browse_flag == "BrowseDirectChildren" {
+        if !library.objects.contains_key(object_id) {
+            return Err(soap_fault_code(701, "No such object"));
+        }
         let child_ids = library.children.get(object_id).cloned().unwrap_or_default();
         let total = child_ids.len() as u64;
         let slice = slice_ids(&child_ids, starting_index, requested_count);
@@ -979,7 +1059,7 @@ fn browse(
                 ),
             ))
         }
-        None => Err(soap_fault_code(402, "Invalid ObjectID")),
+        None => Err(soap_fault_code(701, "No such object")),
     }
 }
 
@@ -1174,34 +1254,47 @@ fn http_content_type(path: &Path) -> &'static str {
     }
 }
 
-/// The byte range a `Range` header asks for, or None.
-fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
-    let value = header.strip_prefix("bytes=")?.trim();
-    if let Some((start, end)) = value.split_once('-') {
-        let start = start.trim();
-        let end = end.trim();
-        if start.is_empty() {
-            // A suffix range: the last N bytes.
-            let suffix: u64 = end.parse().ok()?;
-            if suffix == 0 {
-                return Some((0, 0));
-            }
-            let from = total.saturating_sub(suffix);
-            return Some((from, total.saturating_sub(1)));
-        }
-        let start: u64 = start.parse().ok()?;
-        let end = if end.is_empty() {
-            total.saturating_sub(1)
-        } else {
-            end.parse().ok()?
-        };
-        if start > total.saturating_sub(1) && total > 0 {
-            return None;
-        }
-        Some((start, end.min(total.saturating_sub(1))))
+/// Strip a case-insensitive `bytes=` prefix from a `Range` header value.
+fn strip_bytes_prefix(header: &str) -> Option<&str> {
+    let trimmed = header.trim();
+    let prefix = trimmed.get(..6)?;
+    if prefix.eq_ignore_ascii_case("bytes=") {
+        Some(trimmed[6..].trim())
     } else {
         None
     }
+}
+
+/// The byte range a `Range` header asks for, or None when absent, malformed,
+/// reversed (`end < start`), or unsatisfiable for a resource of `total` bytes.
+fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    let value = strip_bytes_prefix(header)?;
+    if value.is_empty() || total == 0 {
+        return None;
+    }
+    let last = total - 1;
+    let (start, end) = value.split_once('-')?;
+    let start = start.trim();
+    let end = end.trim();
+    if start.is_empty() {
+        // A suffix range: the last N bytes. RFC 9110: bytes=-0 is unsatisfiable.
+        let suffix: u64 = end.parse().ok()?;
+        if suffix == 0 {
+            return None;
+        }
+        let from = total.saturating_sub(suffix);
+        return Some((from, last));
+    }
+    let start: u64 = start.parse().ok()?;
+    let end = if end.is_empty() {
+        last
+    } else {
+        end.parse().ok()?
+    };
+    if start > last || end < start {
+        return None;
+    }
+    Some((start, end.min(last)))
 }
 
 /// Write an HTTP response to a stream.
@@ -1229,35 +1322,85 @@ fn soap_error_body(error: &str) -> String {
 // SSDP
 // ---------------------------------------------------------------------------
 
-/// The SSDP alive notification the server broadcasts.
-fn ssdp_notify(base_url: &str, udn: &str) -> String {
+/// Format the UPnP USN header value for a search target or notification type.
+/// Per UPnP Device Architecture 1.1, when the target is the device UUID itself
+/// the USN is just `uuid:...`; otherwise it is `uuid:...::<target>`.
+fn ssdp_usn(udn: &str, target: &str) -> String {
+    if target == udn {
+        udn.to_owned()
+    } else {
+        format!("{udn}::{target}")
+    }
+}
+
+/// The UPnP discovery targets advertised for the MediaServer root device.
+fn ssdp_targets(udn: &str) -> Vec<String> {
+    vec![
+        "upnp:rootdevice".to_owned(),
+        udn.to_owned(),
+        MEDIA_SERVER_TYPE.to_owned(),
+        CONTENT_DIRECTORY_TYPE.to_owned(),
+        CONNECTION_MANAGER_TYPE.to_owned(),
+    ]
+}
+
+/// Build one SSDP alive notification for a specific notification type.
+fn ssdp_notify_for(nt: &str, base_url: &str, udn: &str) -> String {
+    let usn = ssdp_usn(udn, nt);
     format!(
         "NOTIFY * HTTP/1.1\r\n\
          HOST: {SSDP_MULTICAST}\r\n\
          CACHE-CONTROL: max-age=1800\r\n\
-         NT: upnp:rootdevice\r\n\
-         NTU: upnp:rootdevice\r\n\
-         USN: {udn}::upnp:rootdevice\r\n\
          LOCATION: {base_url}/description.xml\r\n\
+         NT: {nt}\r\n\
+         NTS: ssdp:alive\r\n\
          SERVER: DiscLibrary UPnP/1.0\r\n\
-         BOOTID.id: 0\r\n\
-         BOOTID.seq: 0\r\n\r\n",
+         USN: {usn}\r\n\
+         BOOTID.UPNP.ORG: 1\r\n\
+         CONFIGID.UPNP.ORG: 1\r\n\r\n",
     )
 }
 
-/// The SSDP M-SEARCH response for a matched search target.
+/// All SSDP alive notifications the server broadcasts for its root device and
+/// services.
+fn ssdp_notifications(base_url: &str, udn: &str) -> Vec<String> {
+    ssdp_targets(udn)
+        .into_iter()
+        .map(|nt| ssdp_notify_for(&nt, base_url, udn))
+        .collect()
+}
+
+/// Build one SSDP M-SEARCH response for a specific search target.
 fn ssdp_msearch_response(st: &str, base_url: &str, udn: &str) -> String {
+    let usn = ssdp_usn(udn, st);
     format!(
         "HTTP/1.1 200 OK\r\n\
          CACHE-CONTROL: max-age=1800\r\n\
-         SERVER: DiscLibrary UPnP/1.0\r\n\
-         BOOTID.id: 0\r\n\
-         BOOTID.seq: 0\r\n\
-         ST: {st}\r\n\
-         USN: {udn}::{st}\r\n\
          EXT:\r\n\
-         LOCATION: {base_url}/description.xml\r\n\r\n",
+         LOCATION: {base_url}/description.xml\r\n\
+         SERVER: DiscLibrary UPnP/1.0\r\n\
+         ST: {st}\r\n\
+         USN: {usn}\r\n\
+         BOOTID.UPNP.ORG: 1\r\n\
+         CONFIGID.UPNP.ORG: 1\r\n\r\n",
     )
+}
+
+/// The SSDP M-SEARCH responses for an incoming search target `st`.
+/// `ssdp:all` answers with one response per advertised target rather than an
+/// invalid `USN: ...::ssdp:all`.
+fn ssdp_msearch_responses(st: &str, base_url: &str, udn: &str) -> Vec<String> {
+    let st = st.trim();
+    if st == "ssdp:all" {
+        return ssdp_targets(udn)
+            .into_iter()
+            .map(|target| ssdp_msearch_response(&target, base_url, udn))
+            .collect();
+    }
+    if ssdp_targets(udn).iter().any(|target| target == st) {
+        return vec![ssdp_msearch_response(st, base_url, udn)];
+    }
+    Vec::new()
 }
 
 // ---------------------------------------------------------------------------
@@ -1319,7 +1462,7 @@ fn renderers() -> &'static Mutex<Vec<RendererInfo>> {
 }
 
 /// Run one AVTransport SOAP action against a renderer and return the parsed
-/// response arguments.
+/// response arguments. Fails on non-2xx HTTP status or any SOAP fault body.
 fn av_transport_action(
     renderer: &RendererInfo,
     action: &str,
@@ -1332,10 +1475,11 @@ fn av_transport_action(
     let envelope = soap_envelope(AV_TRANSPORT_TYPE, action, &body);
     let soap_action = format!("{AV_TRANSPORT_TYPE}#{action}");
     let response = http_post(&renderer.av_transport_control, &soap_action, &envelope)?;
-    Ok(parse_soap_response(&response, action))
+    check_soap_response(action, &response)
 }
 
-/// Run one RenderingControl SOAP action against a renderer.
+/// Run one RenderingControl SOAP action against a renderer. Fails on non-2xx
+/// HTTP status or any SOAP fault body.
 fn rendering_control_action(
     renderer: &RendererInfo,
     action: &str,
@@ -1348,7 +1492,67 @@ fn rendering_control_action(
     let envelope = soap_envelope(RENDERING_CONTROL_TYPE, action, &body);
     let soap_action = format!("{RENDERING_CONTROL_TYPE}#{action}");
     let response = http_post(&renderer.rendering_control, &soap_action, &envelope)?;
-    Ok(parse_soap_response(&response, action))
+    check_soap_response(action, &response)
+}
+
+/// Split a raw HTTP response into its numeric status code and body text.
+fn parse_http_response(raw: &str) -> R<(u16, &str)> {
+    let (head, body) = if let Some(split) = raw.find("\r\n\r\n") {
+        (&raw[..split], &raw[split + 4..])
+    } else if let Some(split) = raw.find("\n\n") {
+        (&raw[..split], &raw[split + 2..])
+    } else {
+        return Err("Malformed HTTP response from renderer: missing header separator".into());
+    };
+    let status_line = head
+        .lines()
+        .next()
+        .ok_or_else(|| "Malformed HTTP response from renderer: empty status line".to_owned())?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or_default();
+    if !version.to_ascii_uppercase().starts_with("HTTP/") {
+        return Err(format!(
+            "Malformed HTTP response from renderer: unexpected status line {status_line:?}"
+        ));
+    }
+    let status: u16 = parts
+        .next()
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| {
+            format!("Malformed HTTP response from renderer: invalid status code in {status_line:?}")
+        })?;
+    Ok((status, body))
+}
+
+/// Validate an HTTP SOAP response: reject non-2xx HTTP statuses and any SOAP
+/// Fault / UPnPError envelope, returning the parsed action arguments only on
+/// genuine success.
+fn check_soap_response(action: &str, raw_response: &str) -> R<Value> {
+    let (status, body) = parse_http_response(raw_response)?;
+    let has_fault = soap_find(body, "Fault").is_some()
+        || soap_find(body, "UPnPError").is_some()
+        || soap_find(body, "faultcode").is_some()
+        || soap_find(body, "faultstring").is_some();
+    if !(200..300).contains(&status) || has_fault {
+        let error_code = soap_find(body, "errorCode").unwrap_or_default();
+        let error_desc = soap_find(body, "errorDescription").unwrap_or_default();
+        let fault_string = soap_find(body, "faultstring").unwrap_or_default();
+        let detail = if !error_code.is_empty() && !error_desc.is_empty() {
+            format!("UPnP error {error_code}: {error_desc}")
+        } else if !error_code.is_empty() {
+            format!("UPnP error {error_code}")
+        } else if !error_desc.is_empty() {
+            error_desc
+        } else if !fault_string.is_empty() {
+            fault_string
+        } else {
+            format!("HTTP {status}")
+        };
+        return Err(format!(
+            "Renderer rejected {action} (HTTP {status}: {detail})"
+        ));
+    }
+    Ok(parse_soap_response(body, action))
 }
 
 /// POST a SOAP envelope to a control URL and return the response body.
@@ -1396,40 +1600,50 @@ fn parse_url(url: &str) -> R<(String, u16, String)> {
 /// Parse the arguments of a SOAP response into a JSON object.
 fn parse_soap_response(response: &str, _action: &str) -> Value {
     let mut arguments = Map::new();
-    // Find the response body and read its child elements.
+    // Find the response body regardless of namespace prefix (`<s:Body>`,
+    // `<SOAP-ENV:Body>`, or `<Body>`).
     if let Some(body_start) = response.find("Body>") {
         let after = &response[body_start + 5..];
-        if let Some(body_end) = after.find("</s:Body>") {
-            let body = &after[..body_end];
-            let mut index = 0usize;
-            while let Some(open) = body[index..].find('<') {
-                let start = index + open + 1;
-                if body[start..].starts_with('/') || body[start..].starts_with('?') {
-                    index = start;
-                    continue;
-                }
-                let mut end = start;
-                while end < body.len() && body.as_bytes()[end] != b'>' && body.as_bytes()[end] != b' ' {
-                    end += 1;
-                }
-                let tag: String = body[start..end].chars().collect();
-                let local = tag.rsplit(':').next().unwrap_or(&tag).to_owned();
-                // Skip the response wrapper element.
-                if local.ends_with("Response") {
-                    index = end + 1;
-                    continue;
-                }
-                // Read the element text.
-                let mut cursor = end + 1;
-                if let Some(close) = body[cursor..].find("</") {
-                    let text = &body[cursor..cursor + close];
-                    let close_tag_length = local.len();
-                    arguments.insert(local, Value::String(unescape_xml(text)));
-                    cursor += close + close_tag_length + 3;
-                    index = cursor;
-                } else {
-                    index = end + 1;
-                }
+        let body_end = after
+            .find("Body>")
+            .and_then(|pos| after[..pos].rfind("</"))
+            .unwrap_or(after.len());
+        let body = &after[..body_end];
+        let mut index = 0usize;
+        while let Some(open) = body[index..].find('<') {
+            let start = index + open + 1;
+            if body[start..].starts_with('/') || body[start..].starts_with('?') {
+                index = start;
+                continue;
+            }
+            let mut end = start;
+            while end < body.len() && body.as_bytes()[end] != b'>' && body.as_bytes()[end] != b' ' {
+                end += 1;
+            }
+            let tag: String = body[start..end].chars().collect();
+            let local = tag.rsplit(':').next().unwrap_or(&tag).to_owned();
+            // Advance to the end of the opening tag.
+            let Some(gt_rel) = body[end..].find('>') else {
+                break;
+            };
+            let gt = end + gt_rel;
+            // Skip the response wrapper element and self-closing tags.
+            if local.ends_with("Response") || (gt > start && body.as_bytes()[gt - 1] == b'/') {
+                index = gt + 1;
+                continue;
+            }
+            // Read the element text.
+            let cursor = gt + 1;
+            if let Some(close) = body[cursor..].find("</") {
+                let text = &body[cursor..cursor + close];
+                let after_close = body[cursor + close..]
+                    .find('>')
+                    .map(|p| cursor + close + p + 1)
+                    .unwrap_or(body.len());
+                arguments.insert(local, Value::String(unescape_xml(text)));
+                index = after_close;
+            } else {
+                index = gt + 1;
             }
         }
     }
@@ -1647,6 +1861,43 @@ fn find_all_text(description: &str, local_name: &str) -> Vec<String> {
 // Server lifecycle
 // ---------------------------------------------------------------------------
 
+/// Shared stop signal for a running media server: lock-free reads for loops
+/// plus a condition variable so a CLI process can wait for stop without
+/// holding the global server mutex.
+struct StopSignal {
+    stopped: AtomicBool,
+    lock: Mutex<bool>,
+    notify: Condvar,
+}
+
+impl StopSignal {
+    fn new() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            lock: Mutex::new(false),
+            notify: Condvar::new(),
+        }
+    }
+
+    fn trigger(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let mut flag = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        *flag = true;
+        self.notify.notify_all();
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    fn wait(&self) {
+        let mut flag = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*flag {
+            flag = self.notify.wait(flag).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 /// The state of a running media server.
 struct RunningServer {
     /// The configuration the server runs with.
@@ -1662,11 +1913,37 @@ struct RunningServer {
     /// The scanned library.
     library: Arc<Library>,
     /// Set to stop the HTTP listener and the SSDP responder.
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
     /// The HTTP listener thread.
     http_handle: Option<thread::JoinHandle<()>>,
     /// The SSDP responder thread.
     ssdp_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl RunningServer {
+    /// Signal stop, wake the SSDP socket, and join both worker threads.
+    /// Callers must never hold the global `SERVER` mutex while calling this.
+    fn shutdown_and_join(&mut self) {
+        self.stop.trigger();
+        wake_ssdp(self.ssdp_port);
+        if let Some(handle) = self.http_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.ssdp_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Wake a blocking SSDP receiver on loopback so it observes the stop flag
+/// immediately.
+fn wake_ssdp(ssdp_port: u16) {
+    if ssdp_port == 0 {
+        return;
+    }
+    if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
+        let _ = socket.send_to(b"stop", format!("127.0.0.1:{ssdp_port}"));
+    }
 }
 
 /// The running server registry.
@@ -1677,43 +1954,85 @@ fn server() -> &'static Mutex<Option<RunningServer>> {
     SERVER.get_or_init(|| Mutex::new(None))
 }
 
-/// Generate the stable unique device name for the server. The first start
-/// saves it to disk, so a restart keeps the same identity and control
-/// points keep their subscriptions.
-fn device_udn() -> String {
-    let path = crate::queue::home().join("dlna-udn.txt");
+/// Whether `udn` has the UPnP UUID UDN shape `uuid:8-4-4-4-12` (hex digits).
+pub fn is_valid_udn(udn: &str) -> bool {
+    let Some(uuid) = udn.strip_prefix("uuid:") else {
+        return false;
+    };
+    let bytes = uuid.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (index, byte) in bytes.iter().enumerate() {
+        if matches!(index, 8 | 13 | 18 | 23) {
+            if *byte != b'-' {
+                return false;
+            }
+        } else if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Format 16 bytes as a valid RFC 4122 version-4 UUID UDN (`uuid:8-4-4-4-12`).
+fn format_uuid_v4(mut bytes: [u8; 16]) -> String {
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "uuid:{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15],
+    )
+}
+
+/// Generate or load the stable unique device name in `home`. If an existing
+/// saved file holds a malformed UDN (such as an older non-UUID grouping), a
+/// valid RFC 4122 UUID UDN is generated and persisted in its place.
+fn device_udn_in(home: &Path) -> String {
+    let path = home.join("dlna-udn.txt");
     if let Ok(saved) = std::fs::read_to_string(&path) {
-        let saved = saved.trim().to_owned();
-        if saved.starts_with("uuid:") && saved.len() > 5 {
-            return saved;
+        let saved = saved.trim();
+        if is_valid_udn(saved) {
+            return saved.to_ascii_lowercase();
         }
     }
     let mut bytes = [0u8; 16];
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        let _ = file.read_exact(&mut bytes);
-    }
-    let mut hash = [0u8; 16];
-    {
+    if getrandom::fill(&mut bytes).is_err() {
         let mut hasher = Sha256::new();
-        hasher.update(&bytes);
-        hash.copy_from_slice(&hasher.finalize()[..16]);
+        hasher.update(std::process::id().to_le_bytes());
+        if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            hasher.update(now.as_nanos().to_le_bytes());
+        }
+        bytes.copy_from_slice(&hasher.finalize()[..16]);
     }
-    let udn = format!(
-        "uuid:{:08x}{:04x}-{:04x}-{:04x}-{:04x}-{:012x}",
-        u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]),
-        u16::from_be_bytes([hash[4], hash[5]]),
-        u16::from_be_bytes([hash[6], hash[7]]),
-        u16::from_be_bytes([hash[8], hash[9]]),
-        u16::from_be_bytes([hash[10], hash[11]]),
-        u64::from_be_bytes([
-            hash[12], hash[13], hash[14], hash[15], 0, 0, 0, 0
-        ])
-    );
+    let udn = format_uuid_v4(bytes);
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(&path, &udn);
     udn
+}
+
+/// Generate the stable unique device name for the server. The first start
+/// saves it to disk, so a restart keeps the same identity and control
+/// points keep their subscriptions.
+fn device_udn() -> String {
+    device_udn_in(&crate::queue::home())
 }
 
 /// The local IPv4 address the server is reachable at.
@@ -1735,30 +2054,46 @@ fn local_address() -> String {
 /// Start the media server: bind the HTTP listener and the SSDP responder,
 /// scan the library, and advertise the device.
 pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
-    let mut guard = server().lock().map_err(|e| e.to_string())?;
-    if let Some(running) = guard.as_ref() {
-        return Ok(json!({
-            "status": "already_running",
-            "base_url": running.base_url,
-            "http_port": running.http_port,
-            "ssdp_port": running.ssdp_port,
-        }));
+    let stale = {
+        let mut guard = server().lock().map_err(|e| e.to_string())?;
+        if let Some(running) = guard.as_ref() {
+            if running.stop.is_stopped() {
+                guard.take()
+            } else {
+                return Ok(json!({
+                    "status": "already_running",
+                    "udn": running.udn,
+                    "base_url": running.base_url,
+                    "http_port": running.http_port,
+                    "ssdp_port": running.ssdp_port,
+                }));
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(mut stale) = stale {
+        stale.shutdown_and_join();
     }
-    let config = override_config.unwrap_or(DlnaConfig::load()?);
+
+    let config = match override_config {
+        Some(config) => config,
+        None => DlnaConfig::load()?,
+    };
     let library = Arc::new(scan_library(&config.library_root)?);
     let udn = device_udn();
     let address = local_address();
     let http_port = config.http_port;
     let ssdp_port = config.ssdp_port;
-    let base_url = format!("http://{address}:{http_port}");
 
     // Bind the HTTP listener so a port conflict is reported before the threads
-    // start.
+    // start, and derive base_url from the actually bound port.
     let listener = TcpListener::bind(("0.0.0.0", http_port))
         .map_err(|e| format!("Cannot bind the media port {http_port}: {e}"))?;
     let bound_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let base_url = format!("http://{address}:{bound_port}");
 
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(StopSignal::new());
     let library_thread = Arc::clone(&library);
     let config_thread = config.clone();
     let base_url_thread = base_url.clone();
@@ -1799,8 +2134,12 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
         "library_root": config.library_root.display().to_string(),
         "object_count": library.objects.len(),
         "transcode_enabled": config.transcode_enabled,
+        "max_request_body_bytes": effective_max_request_body_bytes(
+            &config,
+            crate::memory_budget::shared_mode(),
+        ),
     });
-    *guard = Some(RunningServer {
+    let mut new_server = RunningServer {
         config,
         udn,
         base_url,
@@ -1810,28 +2149,55 @@ pub fn start_server(override_config: Option<DlnaConfig>) -> R<Value> {
         stop,
         http_handle: Some(http_handle),
         ssdp_handle: Some(ssdp_handle),
-    });
+    };
+    let mut guard = server().lock().map_err(|e| e.to_string())?;
+    if let Some(existing) = guard.as_ref().filter(|r| !r.stop.is_stopped()) {
+        let already = json!({
+            "status": "already_running",
+            "udn": existing.udn,
+            "base_url": existing.base_url,
+            "http_port": existing.http_port,
+            "ssdp_port": existing.ssdp_port,
+        });
+        drop(guard);
+        new_server.shutdown_and_join();
+        return Ok(already);
+    }
+    *guard = Some(new_server);
     Ok(status)
+}
+
+/// Wait until the server running in this process stops, then join its threads.
+/// Never holds the global `SERVER` mutex while waiting or joining, so
+/// same-process `stop_server`, `server_status`, and HTTP `/stop` all succeed
+/// without deadlocking.
+pub fn wait_for_stop() {
+    let stop = {
+        let guard = server().lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|running| Arc::clone(&running.stop))
+    };
+    if let Some(stop) = stop {
+        stop.wait();
+    }
+    let running = {
+        let mut guard = server().lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    if let Some(mut running) = running {
+        running.shutdown_and_join();
+    }
 }
 
 /// Stop the media server and join its threads. When this process holds no
 /// server, the configured port is asked to stop its own, so a stop from any
 /// process reaches the server that is running.
 pub fn stop_server() -> R<Value> {
-    let mut guard = server().lock().map_err(|e| e.to_string())?;
-    if let Some(mut running) = guard.take() {
-        running.stop.store(true, Ordering::Relaxed);
-        // Wake the blocking SSDP receive so the thread observes the stop
-        // flag immediately.
-        if let Ok(socket) = UdpSocket::bind("0.0.0.0:0") {
-            let _ = socket.send_to(b"stop", format!("127.0.0.1:{}", running.ssdp_port));
-        }
-        if let Some(handle) = running.http_handle.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = running.ssdp_handle.take() {
-            let _ = handle.join();
-        }
+    let running = {
+        let mut guard = server().lock().map_err(|e| e.to_string())?;
+        guard.take()
+    };
+    if let Some(mut running) = running {
+        running.shutdown_and_join();
         return Ok(json!({"status": "stopped"}));
     }
     let port = DlnaConfig::load()
@@ -1849,25 +2215,38 @@ pub fn stop_server() -> R<Value> {
 /// The status of the running server, or a probe of the configured port that
 /// reports a server running in another process.
 pub fn server_status() -> Value {
-    let guard = server().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(running) = guard.as_ref() {
-        return json!({
-            "status": "running",
-            "server_name": running.config.server_name,
-            "udn": running.udn,
-            "base_url": running.base_url,
-            "http_port": running.http_port,
-            "ssdp_port": running.ssdp_port,
-            "library_root": running.config.library_root.display().to_string(),
-            "object_count": running.library.objects.len(),
-            "transcode_enabled": running.config.transcode_enabled,
-            "renderer_count": renderers()
-                .lock()
-                .map(|r| r.len())
-                .unwrap_or(0),
-        });
+    let stale = {
+        let mut guard = server().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(running) = guard.as_ref() {
+            if !running.stop.is_stopped() {
+                return json!({
+                    "status": "running",
+                    "server_name": running.config.server_name,
+                    "udn": running.udn,
+                    "base_url": running.base_url,
+                    "http_port": running.http_port,
+                    "ssdp_port": running.ssdp_port,
+                    "library_root": running.config.library_root.display().to_string(),
+                    "object_count": running.library.objects.len(),
+                    "transcode_enabled": running.config.transcode_enabled,
+                    "max_request_body_bytes": effective_max_request_body_bytes(
+                        &running.config,
+                        crate::memory_budget::shared_mode(),
+                    ),
+                    "renderer_count": renderers()
+                        .lock()
+                        .map(|r| r.len())
+                        .unwrap_or(0),
+                });
+            }
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some(mut stale) = stale {
+        stale.shutdown_and_join();
     }
-    drop(guard);
     // No server in this process: probe the configured port so the status
     // does not claim a stopped server when another process runs one.
     let port = DlnaConfig::load()
@@ -1891,14 +2270,14 @@ fn http_listener_loop(
     library: &Library,
     base_url: &str,
     udn: &str,
-    stop: Arc<AtomicBool>,
+    stop: Arc<StopSignal>,
 ) {
     // Non-blocking accepts let the loop observe the stop flag on its own.
     if listener.set_nonblocking(true).is_err() {
         return;
     }
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.is_stopped() {
             break;
         }
         match listener.accept() {
@@ -1928,13 +2307,74 @@ fn http_listener_loop(
                 thread::sleep(Duration::from_millis(50));
             }
             Err(_) => {
-                if stop.load(Ordering::Relaxed) {
+                if stop.is_stopped() {
                     break;
                 }
                 thread::sleep(Duration::from_millis(50));
             }
         }
     }
+}
+
+/// Outcome of reading an HTTP request body incrementally.
+#[derive(Debug)]
+enum BodyReadError {
+    /// The request body exceeded the active runtime-configurable limit.
+    PayloadTooLarge,
+    /// The client closed the stream early or timed out before sending the
+    /// declared number of bytes.
+    Incomplete,
+    /// The host could not allocate the memory needed for the body.
+    AllocationFailed,
+}
+
+/// Read `content_length` body bytes incrementally in bounded chunks without
+/// pre-allocating attacker-controlled sizes up front. Enforces `max_bytes`
+/// when `Some` (Standard/Performance with a positive limit) and remains
+/// uncapped when `None` (YOLO mode or configured zero), while preserving
+/// fallible allocation recovery via `try_reserve`.
+fn read_request_body<R: Read>(
+    stream: &mut R,
+    buffered: &[u8],
+    content_length: u64,
+    max_bytes: Option<u64>,
+) -> Result<Vec<u8>, BodyReadError> {
+    if let Some(limit) = max_bytes {
+        if content_length > limit {
+            return Err(BodyReadError::PayloadTooLarge);
+        }
+    }
+    if content_length == 0 {
+        return Ok(Vec::new());
+    }
+    let mut body = Vec::new();
+    let initial_take = (buffered.len() as u64).min(content_length) as usize;
+    if initial_take > 0 {
+        body.try_reserve(initial_take)
+            .map_err(|_| BodyReadError::AllocationFailed)?;
+        body.extend_from_slice(&buffered[..initial_take]);
+    }
+    let mut remaining = content_length - initial_take as u64;
+    let mut chunk = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = (remaining.min(chunk.len() as u64)) as usize;
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) => return Err(BodyReadError::Incomplete),
+            Ok(read) => {
+                if let Some(limit) = max_bytes {
+                    if (body.len() as u64).saturating_add(read as u64) > limit {
+                        return Err(BodyReadError::PayloadTooLarge);
+                    }
+                }
+                body.try_reserve(read)
+                    .map_err(|_| BodyReadError::AllocationFailed)?;
+                body.extend_from_slice(&chunk[..read]);
+                remaining -= read as u64;
+            }
+            Err(_) => return Err(BodyReadError::Incomplete),
+        }
+    }
+    Ok(body)
 }
 
 /// Serve one HTTP connection on a stream.
@@ -1945,24 +2385,51 @@ fn serve_connection_stream(
     state: &ContentDirectoryState,
     base_url: &str,
     udn: &str,
-    stop: &Arc<AtomicBool>,
+    stop: &Arc<StopSignal>,
 ) {
     let mut stream = stream;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let max_body = effective_max_request_body_bytes(config, crate::memory_budget::shared_mode());
     let mut buffer = Vec::with_capacity(8192);
     let mut chunk = [0u8; 4096];
+    let mut header_too_large = false;
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => return,
             Ok(read) => {
+                if buffer.try_reserve(read).is_err() {
+                    let _ = write_response(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        "Content-Length: 0\r\nConnection: close\r\n",
+                        b"",
+                    );
+                    return;
+                }
                 buffer.extend_from_slice(&chunk[..read]);
-                if buffer.windows(4).any(|w| w == b"\r\n\r\n") || buffer.len() > 1024 * 1024 {
+                if buffer.windows(4).any(|w| w == b"\r\n\r\n") {
                     break;
+                }
+                if let Some(limit) = max_body {
+                    let header_budget = limit.max(64 * 1024);
+                    if buffer.len() as u64 > header_budget {
+                        header_too_large = true;
+                        break;
+                    }
                 }
             }
             Err(_) => return,
         }
+    }
+    if header_too_large {
+        let _ = write_response(
+            &mut stream,
+            "413 Payload Too Large",
+            "Content-Length: 0\r\nConnection: close\r\n",
+            b"",
+        );
+        return;
     }
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut request = httparse::Request::new(&mut headers);
@@ -1990,16 +2457,36 @@ fn serve_connection_stream(
             .trim()
             .to_owned()
     };
-    let content_length: usize = header("content-length").parse().unwrap_or(0);
-    let mut body = vec![0u8; content_length];
-    let have = content_length.min(buffer.len().saturating_sub(status));
-    body[..have].copy_from_slice(&buffer[status..status + have]);
-    if content_length > have {
-        let _ = stream.read_exact(&mut body[have..]);
+    let content_length_header = header("content-length");
+    let content_length: u64 = if content_length_header.is_empty() {
+        0
+    } else {
+        match content_length_header.parse::<u64>() {
+            Ok(length) => length,
+            Err(_) => {
+                let _ = write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "Content-Length: 0\r\nConnection: close\r\n",
+                    b"",
+                );
+                return;
+            }
+        }
+    };
+    if let Some(limit) = max_body {
+        if content_length > limit {
+            let _ = write_response(
+                &mut stream,
+                "413 Payload Too Large",
+                "Content-Length: 0\r\nConnection: close\r\n",
+                b"",
+            );
+            return;
+        }
     }
-    let body_text = String::from_utf8_lossy(&body).to_string();
 
-    // Route the request.
+    // Route requests that do not consume a body before reading any body bytes.
     if path == "/description.xml" && (method == "GET" || method == "HEAD") {
         let document = device_description(config, base_url, udn);
         let body = document.as_bytes();
@@ -2042,10 +2529,47 @@ fn serve_connection_stream(
         }
         return;
     }
-    if path == "/ctl/ContentDirectory" && method == "POST" {
+    if (path == "/ctl/ContentDirectory" || path == "/ctl/ConnectionManager") && method == "POST" {
+        let buffered_body = &buffer[status.min(buffer.len())..];
+        let body = match read_request_body(&mut stream, buffered_body, content_length, max_body) {
+            Ok(body) => body,
+            Err(BodyReadError::PayloadTooLarge) => {
+                let _ = write_response(
+                    &mut stream,
+                    "413 Payload Too Large",
+                    "Content-Length: 0\r\nConnection: close\r\n",
+                    b"",
+                );
+                return;
+            }
+            Err(BodyReadError::Incomplete) => {
+                let _ = write_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    "Content-Length: 0\r\nConnection: close\r\n",
+                    b"",
+                );
+                return;
+            }
+            Err(BodyReadError::AllocationFailed) => {
+                let _ = write_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "Content-Length: 0\r\nConnection: close\r\n",
+                    b"",
+                );
+                return;
+            }
+        };
+        let body_text = String::from_utf8_lossy(&body).to_string();
         let action = soap_action(&body_text).unwrap_or_default();
         let arguments = soap_arguments(&body_text);
-        match content_directory_action(&action, &arguments, library, state, base_url) {
+        let outcome = if path == "/ctl/ContentDirectory" {
+            content_directory_action(&action, &arguments, library, state, base_url)
+        } else {
+            connection_manager_action(&action, &arguments)
+        };
+        match outcome {
             Ok(response) => {
                 let body = response.as_bytes();
                 let headers = format!(
@@ -2060,37 +2584,20 @@ fn serve_connection_stream(
                     "Content-Type: text/xml; charset=\"utf-8\"\r\nContent-Length: {}\r\nConnection: close\r\n",
                     body.len()
                 );
-                let _ = write_response(&mut stream, "500 Internal Server Error", &headers, body.as_bytes());
-            }
-        }
-        return;
-    }
-    if path == "/ctl/ConnectionManager" && method == "POST" {
-        let action = soap_action(&body_text).unwrap_or_default();
-        let arguments = soap_arguments(&body_text);
-        match connection_manager_action(&action, &arguments) {
-            Ok(response) => {
-                let body = response.as_bytes();
-                let headers = format!(
-                    "Content-Type: text/xml; charset=\"utf-8\"\r\nContent-Length: {}\r\nConnection: close\r\n",
-                    body.len()
+                let _ = write_response(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &headers,
+                    body.as_bytes(),
                 );
-                let _ = write_response(&mut stream, "200 OK", &headers, body);
-            }
-            Err(error) => {
-                let body = soap_error_body(&error);
-                let headers = format!(
-                    "Content-Type: text/xml; charset=\"utf-8\"\r\nContent-Length: {}\r\nConnection: close\r\n",
-                    body.len()
-                );
-                let _ = write_response(&mut stream, "500 Internal Server Error", &headers, body.as_bytes());
             }
         }
         return;
     }
     if path == "/stop" && (method == "GET" || method == "HEAD") {
         // A stop request from another process or control point.
-        stop.store(true, Ordering::Relaxed);
+        stop.trigger();
+        wake_ssdp(config.ssdp_port);
         let _ = write_response(
             &mut stream,
             "200 OK",
@@ -2272,12 +2779,30 @@ fn serve_content(
     };
     // A converted item is served from its deterministic cache entry when one
     // exists, so a send from any process reaches the same converted bytes.
-    let path = if config.transcode_enabled {
+    let (path, is_cached_transcode) = if config.transcode_enabled {
         let cached = transcode_cache_dir().join(format!("{}.mp4", transcode_key(&object.path, config)));
-        if cached.is_file() { cached } else { object.path.clone() }
+        if cached.is_file() {
+            (cached, true)
+        } else {
+            (object.path.clone(), false)
+        }
     } else {
-        object.path.clone()
+        (object.path.clone(), false)
     };
+    if !is_cached_transcode && !library.canonical_root.as_os_str().is_empty() {
+        let inside_root = std::fs::canonicalize(&path)
+            .map(|canonical| canonical.starts_with(&library.canonical_root))
+            .unwrap_or(false);
+        if !inside_root {
+            let _ = write_response(
+                stream,
+                "403 Forbidden",
+                "Content-Length: 0\r\nConnection: close\r\n",
+                b"",
+            );
+            return;
+        }
+    }
     let metadata = std::fs::metadata(&path);
     let total = match &metadata {
         Ok(info) => info.len(),
@@ -2293,8 +2818,9 @@ fn serve_content(
     };
     let content_type = http_content_type(&path);
     let range = parse_range(range_header, total);
-    // A range the file cannot satisfy is a 416; an absent range is a full body.
-    if range_header.starts_with("bytes=") && range.is_none() {
+    // A range the file cannot satisfy (including reversed endpoints or empty
+    // files) is a scoped 416; an absent range is a full body.
+    if strip_bytes_prefix(range_header).is_some() && range.is_none() {
         let headers = format!(
             "Content-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n",
         );
@@ -2315,6 +2841,13 @@ fn serve_content(
     };
     match range {
         Some((start, end)) => {
+            if start > end || end >= total {
+                let headers = format!(
+                    "Content-Range: bytes */{total}\r\nContent-Length: 0\r\nConnection: close\r\n",
+                );
+                let _ = write_response(stream, "416 Range Not Satisfiable", &headers, b"");
+                return;
+            }
             let length = end - start + 1;
             let headers = format!(
                 "Content-Type: {content_type}\r\n\
@@ -2377,7 +2910,7 @@ fn serve_content(
 
 /// The SSDP responder loop: answer M-SEARCH requests and broadcast alive
 /// notifications.
-fn ssdp_responder_loop(config: &DlnaConfig, base_url: &str, udn: &str, stop: &AtomicBool) {
+fn ssdp_responder_loop(config: &DlnaConfig, base_url: &str, udn: &str, stop: &StopSignal) {
     let socket = match UdpSocket::bind(("0.0.0.0", config.ssdp_port)) {
         Ok(socket) => socket,
         Err(_) => return,
@@ -2389,15 +2922,16 @@ fn ssdp_responder_loop(config: &DlnaConfig, base_url: &str, udn: &str, stop: &At
     );
     let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
 
-    // Send the first alive notification immediately.
-    let notify = ssdp_notify(base_url, udn);
-    let _ = socket.send_to(notify.as_bytes(), SSDP_MULTICAST);
-    let _ = socket.send_to(notify.as_bytes(), "255.255.255.255:1900");
+    // Send the first alive notifications immediately.
+    for notify in ssdp_notifications(base_url, udn) {
+        let _ = socket.send_to(notify.as_bytes(), SSDP_MULTICAST);
+        let _ = socket.send_to(notify.as_bytes(), "255.255.255.255:1900");
+    }
 
     let mut buffer = [0u8; 4096];
     let mut next_advertise = Instant::now() + config.advertise_interval;
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.is_stopped() {
             break;
         }
         match socket.recv_from(&mut buffer) {
@@ -2406,12 +2940,7 @@ fn ssdp_responder_loop(config: &DlnaConfig, base_url: &str, udn: &str, stop: &At
                 let upper = text.to_ascii_uppercase();
                 if upper.starts_with("M-SEARCH") {
                     let st = find_header(&text, "ST").unwrap_or_default();
-                    let matched = st == "upnp:rootdevice"
-                        || st == MEDIA_SERVER_TYPE
-                        || st == "ssdp:all"
-                        || st == ROOT_DEVICE_TYPE;
-                    if matched {
-                        let response = ssdp_msearch_response(&st, base_url, udn);
+                    for response in ssdp_msearch_responses(&st, base_url, udn) {
                         let _ = socket.send_to(response.as_bytes(), from);
                     }
                 }
@@ -2421,8 +2950,9 @@ fn ssdp_responder_loop(config: &DlnaConfig, base_url: &str, udn: &str, stop: &At
             }
         }
         if Instant::now() >= next_advertise {
-            let notify = ssdp_notify(base_url, udn);
-            let _ = socket.send_to(notify.as_bytes(), SSDP_MULTICAST);
+            for notify in ssdp_notifications(base_url, udn) {
+                let _ = socket.send_to(notify.as_bytes(), SSDP_MULTICAST);
+            }
             next_advertise = Instant::now() + config.advertise_interval;
         }
     }
@@ -2540,19 +3070,7 @@ pub fn operation(x: &Value) -> R<Value> {
         "status" => Ok(server_status()),
         "start" => {
             let config = DlnaConfig::load()?;
-            let started = start_server(Some(config))?;
-            // Hold this operation until the server stops, so a CLI process
-            // keeps the server alive for as long as the command runs.
-            let mut guard = server().lock().map_err(|e| e.to_string())?;
-            if let Some(running) = guard.as_mut() {
-                if let Some(handle) = running.http_handle.take() {
-                    let _ = handle.join();
-                }
-                if let Some(handle) = running.ssdp_handle.take() {
-                    let _ = handle.join();
-                }
-            }
-            Ok(started)
+            start_server(Some(config))
         }
         "stop" => stop_server(),
         "discover" => {
@@ -2669,14 +3187,29 @@ fn send_item(x: &Value) -> R<Value> {
     // Resolve the library item by object id or by path.
     let object = resolve_library_item(&library, source)?;
     // Decide whether the renderer needs a conversion. The conversion writes
-    // into the deterministic cache, which the server serves from.
+    // into the deterministic cache, which the server serves from. When a
+    // cached conversion will be served, build DIDL metadata from that actual
+    // served file so MIME, size, duration and DLNA profile match the bytes
+    // delivered by `/content/{id}`.
     let mut converted = false;
-    if config.transcode_enabled && !renderer_supports(&renderer, &object.mime) {
-        transcode_for_renderer(&object.path, &config)?;
+    let served_path = if config.transcode_enabled && !renderer_supports(&renderer, &object.mime) {
+        let cached = transcode_for_renderer(&object.path, &config)?;
         converted = true;
-    }
+        cached
+    } else if config.transcode_enabled {
+        let cached = transcode_cache_dir().join(format!("{}.mp4", transcode_key(&object.path, &config)));
+        if cached.is_file() {
+            cached
+        } else {
+            object.path.clone()
+        }
+    } else {
+        object.path.clone()
+    };
+    let served_is_converted = converted || served_path != object.path;
+    let served_object = served_library_object(&object, &served_path);
     let url = format!("{}/content/{}", base_url, object.id);
-    let metadata = didl_item_metadata(&object, &title_override);
+    let metadata = didl_item_metadata(&served_object, &url, &title_override, served_is_converted);
     av_transport_action(
         &renderer,
         "SetAVTransportURI",
@@ -2701,8 +3234,39 @@ fn send_item(x: &Value) -> R<Value> {
         "renderer": renderer.friendly_name,
         "title": title,
         "url": url,
+        "mime": served_object.mime,
+        "size": served_object.size,
         "converted": converted,
     }))
+}
+
+/// Build the `LibraryObject` metadata describing the file that will actually
+/// be served for `object`. When `served_path` differs from `object.path`
+/// (for example a cached converted MP4), MIME, byte size, profile, duration
+/// and dimensions are updated from `served_path`.
+fn served_library_object(object: &LibraryObject, served_path: &Path) -> LibraryObject {
+    if served_path == object.path {
+        return object.clone();
+    }
+    let mut served = object.clone();
+    served.path = served_path.to_path_buf();
+    let mime = mime_for_path(served_path);
+    if !mime.is_empty() {
+        served.mime = mime;
+    }
+    if let Ok(meta) = std::fs::metadata(served_path) {
+        served.size = meta.len();
+    }
+    let (dlna_profile, duration_ticks, width, height) = probe_object(served_path);
+    served.dlna_profile = dlna_profile;
+    if duration_ticks > 0 {
+        served.duration_ticks = duration_ticks;
+    }
+    if width > 0 && height > 0 {
+        served.width = width;
+        served.height = height;
+    }
+    served
 }
 
 /// Resolve a library item by object id or file path.
@@ -2711,8 +3275,14 @@ fn resolve_library_item(library: &Library, source: &str) -> R<LibraryObject> {
         return Ok(object.clone());
     }
     let path = PathBuf::from(source);
+    let canonical_source = std::fs::canonicalize(&path).ok();
     for object in library.objects.values() {
-        if !object.is_container && object.path == path {
+        if !object.is_container
+            && (object.path == path
+                || canonical_source
+                    .as_ref()
+                    .is_some_and(|canonical| &object.path == canonical))
+        {
             return Ok(object.clone());
         }
     }
@@ -2720,32 +3290,40 @@ fn resolve_library_item(library: &Library, source: &str) -> R<LibraryObject> {
 }
 
 /// The DIDL-Lite metadata of one item, for SetAVTransportURI. An explicit
-/// title replaces the library title for the player's display.
-fn didl_item_metadata(object: &LibraryObject, title_override: &str) -> String {
+/// title replaces the library title for the player's display, and `<res>`
+/// carries the resource URL along with the MIME type, protocol info, duration
+/// and byte size of the resource actually served.
+fn didl_item_metadata(
+    object: &LibraryObject,
+    url: &str,
+    title_override: &str,
+    converted: bool,
+) -> String {
     let title = xml_escape(if title_override.is_empty() {
         &object.title
     } else {
         title_override
     });
     let duration = format_duration(object.duration_ticks);
-    let options = protocol_options(object);
+    let options = protocol_options_for(object, converted);
     format!(
         "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" \
          xmlns:dc=\"http://purl.org/dc/elements/1.1/\" \
-         xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\"> \
-         <item id=\"{id}\" parentID=\"{parent}\" restricted=\"0\"> \
-         <dc:title>{title}</dc:title> \
-         <upnp:class>{class}</upnp:class> \
-         <res protocolInfo=\"http-get:*:{mime}:{options}\" duration=\"{duration}\" size=\"{size}\" bitrate=\"0\"/> \
+         xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">\
+         <item id=\"{id}\" parentID=\"{parent}\" restricted=\"0\">\
+         <dc:title>{title}</dc:title>\
+         <upnp:class>{class}</upnp:class>\
+         <res protocolInfo=\"http-get:*:{mime}:{options}\" duration=\"{duration}\" size=\"{size}\" bitrate=\"0\">{url}</res>\
          </item></DIDL-Lite>",
         id = object.id,
         parent = object.parent,
         title = title,
         class = upnp_class(&object.mime),
-        mime = object.mime,
+        mime = xml_escape(&object.mime),
         options = options,
         duration = duration,
         size = object.size,
+        url = xml_escape(url),
     )
 }
 
@@ -3242,7 +3820,11 @@ mod tests {
 
     #[test]
     fn device_udn_is_stable_across_calls() {
-        assert_eq!(device_udn(), device_udn());
+        let scratch = UnitScratch::new("udn-stable");
+        let first = device_udn_in(scratch.path());
+        let second = device_udn_in(scratch.path());
+        assert_eq!(first, second);
+        assert!(is_valid_udn(&first), "expected valid UUID UDN, got {first}");
     }
 
     #[test]
@@ -3296,14 +3878,42 @@ mod tests {
         assert!(validate_request("send", &fields).is_err());
     }
 
+    struct UnitScratch(PathBuf);
+
+    impl UnitScratch {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("bloat")
+                .join("tmp")
+                .join(format!("dlna-unit-{label}-{}-{seq}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("unit scratch directory");
+            UnitScratch(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for UnitScratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    static TEST_SERVER_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn scan_library_lists_folders_and_media() {
-        let dir = std::env::temp_dir().join(format!("dlna-scan-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let scratch = UnitScratch::new("scan");
+        let dir = scratch.path();
         std::fs::create_dir_all(dir.join("movies")).unwrap();
         std::fs::write(dir.join("movies").join("clip.mp4"), b"not really an mp4").unwrap();
         std::fs::write(dir.join("notes.txt"), b"ignored").unwrap();
-        let library = scan_library(&dir).unwrap();
+        let library = scan_library(dir).unwrap();
         let titles: Vec<String> = library
             .objects
             .values()
@@ -3312,6 +3922,462 @@ mod tests {
         assert!(titles.iter().any(|title| title == "movies"));
         assert!(titles.iter().any(|title| title == "clip"));
         assert!(!titles.iter().any(|title| title == "notes"));
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_library_rejects_outside_symlinks_and_breaks_directory_cycles() {
+        let scratch = UnitScratch::new("containment");
+        let outside = scratch.path().join("outside");
+        let root = scratch.path().join("library");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(root.join("movies")).unwrap();
+        let secret = outside.join("secret.mp4");
+        std::fs::write(&secret, b"outside-media").unwrap();
+        let inside = root.join("movies").join("inside.mp4");
+        std::fs::write(&inside, b"inside-media").unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret, root.join("escape_file.mp4")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("escape_dir")).unwrap();
+            std::os::unix::fs::symlink(&root, root.join("movies").join("loop_to_root")).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let _ = std::os::windows::fs::symlink_file(&secret, root.join("escape_file.mp4"));
+            let _ = std::os::windows::fs::symlink_dir(&outside, root.join("escape_dir"));
+            let _ = std::os::windows::fs::symlink_dir(&root, root.join("movies").join("loop_to_root"));
+        }
+
+        let library = scan_library(&root).unwrap();
+        let titles: Vec<String> = library
+            .objects
+            .values()
+            .map(|object| object.title.clone())
+            .collect();
+        assert!(titles.iter().any(|title| title == "inside"), "{titles:?}");
+        assert!(titles.iter().any(|title| title == "movies"), "{titles:?}");
+        assert!(!titles.iter().any(|title| title == "secret"), "{titles:?}");
+        assert!(!titles.iter().any(|title| title == "escape file"), "{titles:?}");
+        assert!(!titles.iter().any(|title| title == "escape dir"), "{titles:?}");
+        assert!(!titles.iter().any(|title| title == "loop to root"), "{titles:?}");
+        let canonical_root = std::fs::canonicalize(&root).unwrap();
+        for object in library.objects.values() {
+            assert!(
+                object.path.starts_with(&canonical_root),
+                "leaked path outside root: {}",
+                object.path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn device_udn_replaces_legacy_malformed_shape_with_valid_uuid() {
+        let scratch = UnitScratch::new("udn-upgrade");
+        let malformed = "uuid:123456789abc-1234-5678-9abc-123456789abcdef0";
+        assert!(!is_valid_udn(malformed));
+        std::fs::write(scratch.path().join("dlna-udn.txt"), malformed).unwrap();
+        let repaired = device_udn_in(scratch.path());
+        assert!(is_valid_udn(&repaired), "got invalid UDN: {repaired}");
+        assert_ne!(repaired, malformed);
+        let parts: Vec<&str> = repaired.strip_prefix("uuid:").unwrap().split('-').collect();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            vec![8, 4, 4, 4, 12]
+        );
+    }
+
+    #[test]
+    fn device_description_and_ssdp_identities_agree() {
+        let scratch = UnitScratch::new("udn-agree");
+        let udn = device_udn_in(scratch.path());
+        assert!(is_valid_udn(&udn), "{udn}");
+        let config = DlnaConfig::default();
+        let desc = device_description(&config, "http://127.0.0.1:8200", &udn);
+        assert!(!desc.contains("::ms"), "description must not emit ::ms: {desc}");
+        let udns = find_all_text(&desc, "UDN");
+        assert_eq!(udns, vec![udn.clone()], "{desc}");
+
+        let notifications = ssdp_notifications("http://127.0.0.1:8200", &udn);
+        assert_eq!(notifications.len(), 5);
+        for notify in &notifications {
+            assert!(notify.contains("NTS: ssdp:alive"), "{notify}");
+            let usn = find_header(notify, "USN").expect("USN header");
+            assert!(
+                usn == udn || usn.starts_with(&format!("{udn}::")),
+                "NOTIFY USN {usn} disagrees with UDN {udn}"
+            );
+        }
+
+        let all = ssdp_msearch_responses("ssdp:all", "http://127.0.0.1:8200", &udn);
+        assert_eq!(all.len(), 5);
+        for reply in &all {
+            let st = find_header(reply, "ST").expect("ST header");
+            let usn = find_header(reply, "USN").expect("USN header");
+            assert_ne!(st, "ssdp:all");
+            if st == udn {
+                assert_eq!(usn, udn);
+            } else {
+                assert_eq!(usn, format!("{udn}::{st}"));
+            }
+        }
+        let media_server = ssdp_msearch_responses(MEDIA_SERVER_TYPE, "http://127.0.0.1:8200", &udn);
+        assert_eq!(media_server.len(), 1);
+        assert_eq!(
+            find_header(&media_server[0], "USN").as_deref(),
+            Some(format!("{udn}::{MEDIA_SERVER_TYPE}").as_str())
+        );
+    }
+
+    #[test]
+    fn scpd_documents_declare_argument_directions_for_both_services() {
+        for (name, doc) in [
+            ("ContentDirectory", content_directory_scpd()),
+            ("ConnectionManager", connection_manager_scpd()),
+        ] {
+            assert!(doc.contains("<argumentList>"), "{name} missing argumentList");
+            let mut cursor = 0usize;
+            let mut count = 0usize;
+            while let Some(open) = doc[cursor..].find("<argument>") {
+                let start = cursor + open;
+                let end = doc[start..]
+                    .find("</argument>")
+                    .map(|p| start + p + "</argument>".len())
+                    .expect("closing </argument>");
+                let block = &doc[start..end];
+                let dir = soap_find(block, "direction").unwrap_or_else(|| {
+                    panic!("{name} argument missing <direction>: {block}")
+                });
+                assert!(
+                    dir == "in" || dir == "out",
+                    "{name} invalid direction {dir:?} in {block}"
+                );
+                assert!(soap_find(block, "name").is_some(), "{block}");
+                assert!(soap_find(block, "relatedStateVariable").is_some(), "{block}");
+                count += 1;
+                cursor = end;
+            }
+            assert!(count > 0, "{name} emitted no arguments");
+        }
+        let cd = content_directory_scpd();
+        assert!(cd.contains("<argument><name>ObjectID</name><direction>in</direction><relatedStateVariable>ObjectID</relatedStateVariable></argument>"));
+        assert!(cd.contains("<argument><name>Result</name><direction>out</direction><relatedStateVariable>Result</relatedStateVariable></argument>"));
+        let cm = connection_manager_scpd();
+        assert!(cm.contains("<argument><name>Source</name><direction>out</direction><relatedStateVariable>Source</relatedStateVariable></argument>"));
+        assert!(cm.contains("<argument><name>ConnectionID</name><direction>in</direction><relatedStateVariable>ConnectionID</relatedStateVariable></argument>"));
+    }
+
+    #[test]
+    fn parse_range_rejects_reversed_empty_and_zero_suffix_ranges() {
+        assert_eq!(parse_range("bytes=10-5", 100), None);
+        assert_eq!(parse_range("bytes=0-0", 0), None);
+        assert_eq!(parse_range("bytes=-0", 100), None);
+        assert_eq!(parse_range("bytes=100-100", 100), None);
+        assert_eq!(parse_range("Bytes=0-9", 100), Some((0, 9)));
+        assert_eq!(parse_range("bytes=5-5", 100), Some((5, 5)));
+    }
+
+    #[test]
+    fn serve_content_returns_416_for_reversed_byte_range_without_panicking() {
+        let scratch = UnitScratch::new("reversed-range");
+        let wav = scratch.path().join("tone.wav");
+        std::fs::write(&wav, vec![0x55u8; 64]).unwrap();
+        let library = scan_library(scratch.path()).unwrap();
+        let config = DlnaConfig {
+            library_root: scratch.path().to_path_buf(),
+            transcode_enabled: false,
+            ..DlnaConfig::default()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_thread = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            serve_content(&mut stream, "1", false, "bytes=10-5", &library, &config);
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        server_thread.join().expect("serve_content must not panic");
+        assert!(reply.starts_with("HTTP/1.1 416 Range Not Satisfiable"), "{reply}");
+        assert!(reply.contains("Content-Range: bytes */64"), "{reply}");
+    }
+
+    #[test]
+    fn effective_request_body_limit_follows_r16_and_leaves_yolo_uncapped() {
+        use crate::memory_budget::ResourceMode;
+        let mut config = DlnaConfig::default();
+        assert_eq!(
+            effective_max_request_body_bytes(&config, ResourceMode::Standard),
+            Some(DEFAULT_MAX_REQUEST_BODY_BYTES)
+        );
+        // Runtime-configurable with no artificial hard cap:
+        config.max_request_body_bytes = 256;
+        assert_eq!(
+            effective_max_request_body_bytes(&config, ResourceMode::Standard),
+            Some(256)
+        );
+        config.max_request_body_bytes = 512 * 1024 * 1024;
+        assert_eq!(
+            effective_max_request_body_bytes(&config, ResourceMode::Performance),
+            Some(512 * 1024 * 1024)
+        );
+        // YOLO always lifts the software cap:
+        config.max_request_body_bytes = 256;
+        assert_eq!(
+            effective_max_request_body_bytes(&config, ResourceMode::Yolo),
+            None
+        );
+        // Zero explicitly disables the cap in any mode:
+        config.max_request_body_bytes = 0;
+        assert_eq!(
+            effective_max_request_body_bytes(&config, ResourceMode::Standard),
+            None
+        );
+    }
+
+    #[test]
+    fn read_request_body_enforces_limit_without_preallocation_and_allows_yolo() {
+        let mut empty: &[u8] = b"";
+        // Huge Content-Length rejected before any allocation when bounded:
+        let err = read_request_body(&mut empty, b"", u64::MAX, Some(1024));
+        assert!(matches!(err, Err(BodyReadError::PayloadTooLarge)));
+
+        // Huge spoofed Content-Length with immediate EOF in uncapped YOLO mode
+        // fails with Incomplete without attempting a giant pre-allocation:
+        let mut empty_yolo: &[u8] = b"";
+        let err_yolo = read_request_body(&mut empty_yolo, b"", 100 * 1024 * 1024 * 1024, None);
+        assert!(matches!(err_yolo, Err(BodyReadError::Incomplete)));
+
+        // Uncapped YOLO accepts a body larger than a small configured cap:
+        let payload = vec![b'x'; 2048];
+        let mut cursor = payload.as_slice();
+        let ok = read_request_body(&mut cursor, b"", payload.len() as u64, None).unwrap();
+        assert_eq!(ok.len(), 2048);
+    }
+
+    #[test]
+    fn http_connection_rejects_oversized_body_with_413_and_allows_yolo_uncapped() {
+        let _guard = TEST_SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_budget = crate::memory_budget::shared_config();
+        struct RestoreBudget(crate::memory_budget::BudgetConfig);
+        impl Drop for RestoreBudget {
+            fn drop(&mut self) {
+                crate::memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = RestoreBudget(saved_budget);
+
+        let scratch = UnitScratch::new("body-limit");
+        let library = scan_library(scratch.path()).unwrap();
+        let config = DlnaConfig {
+            library_root: scratch.path().to_path_buf(),
+            max_request_body_bytes: 128,
+            ..DlnaConfig::default()
+        };
+
+        // In Standard mode, an oversized Content-Length gets 413 without allocating.
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig::new(
+            crate::memory_budget::ResourceMode::Standard,
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let lib1 = library.clone();
+        let cfg1 = config.clone();
+        let h1 = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let stop = Arc::new(StopSignal::new());
+            serve_connection_stream(
+                stream,
+                &cfg1,
+                &lib1,
+                &ContentDirectoryState::default(),
+                "http://127.0.0.1",
+                "uuid:00000000-0000-4000-8000-000000000001",
+                &stop,
+            );
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            client,
+            "POST /ctl/ContentDirectory HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 999999999999\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        h1.join().unwrap();
+        assert!(reply.starts_with("HTTP/1.1 413 Payload Too Large"), "{reply}");
+
+        // In YOLO mode, a valid SOAP body larger than max_request_body_bytes (128) succeeds.
+        crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig::new(
+            crate::memory_budget::ResourceMode::Yolo,
+        ));
+        let soap_body = soap_envelope(
+            CONTENT_DIRECTORY_TYPE,
+            "GetSystemUpdateID",
+            &" ".repeat(256),
+        );
+        assert!(soap_body.len() > 128);
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = listener2.local_addr().unwrap().port();
+        let h2 = thread::spawn(move || {
+            let (stream, _) = listener2.accept().unwrap();
+            let stop = Arc::new(StopSignal::new());
+            serve_connection_stream(
+                stream,
+                &config,
+                &library,
+                &ContentDirectoryState::default(),
+                "http://127.0.0.1",
+                "uuid:00000000-0000-4000-8000-000000000001",
+                &stop,
+            );
+        });
+        let mut client2 = TcpStream::connect(("127.0.0.1", port2)).unwrap();
+        write!(
+            client2,
+            "POST /ctl/ContentDirectory HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{soap_body}",
+            soap_body.len()
+        )
+        .unwrap();
+        let mut reply2 = String::new();
+        client2.read_to_string(&mut reply2).unwrap();
+        h2.join().unwrap();
+        assert!(reply2.starts_with("HTTP/1.1 200 OK"), "{reply2}");
+        assert!(reply2.contains("<Id>1</Id>"), "{reply2}");
+    }
+
+    #[test]
+    fn check_soap_response_rejects_http_errors_and_soap_faults() {
+        let fault_500 = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/xml\r\n\r\n{}",
+            soap_fault(714, "Illegal MIME-type")
+        );
+        let err = check_soap_response("SetAVTransportURI", &fault_500).expect_err("must reject 500 fault");
+        assert!(err.contains("500") && err.contains("714") && err.contains("Illegal MIME-type"), "{err}");
+
+        let plain_500 = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\n\r\nfail";
+        assert!(check_soap_response("Play", plain_500).is_err());
+
+        let fault_200 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n\r\n{}",
+            soap_fault(501, "Action Failed")
+        );
+        assert!(check_soap_response("Play", &fault_200).is_err());
+
+        let ok_200 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n\r\n{}",
+            soap_response("Play", AV_TRANSPORT_TYPE, "<InstanceID>0</InstanceID>")
+        );
+        let parsed = check_soap_response("Play", &ok_200).expect("valid 200 response");
+        assert_eq!(parsed["InstanceID"].as_str(), Some("0"));
+    }
+
+    #[test]
+    fn didl_item_metadata_describes_actual_served_resource_with_url() {
+        let scratch = UnitScratch::new("send-meta");
+        let original_path = scratch.path().join("tone.wav");
+        let converted_path = scratch.path().join("cached.mp4");
+        std::fs::write(&original_path, vec![0u8; 4096]).unwrap();
+        std::fs::write(&converted_path, vec![1u8; 1234]).unwrap();
+        let original = LibraryObject {
+            id: "1".into(),
+            parent: "0".into(),
+            is_container: false,
+            title: "tone".into(),
+            mime: "audio/L16".into(),
+            dlna_profile: String::new(),
+            size: 4096,
+            path: original_path,
+            duration_ticks: 5_000_000,
+            width: 0,
+            height: 0,
+        };
+        let served = served_library_object(&original, &converted_path);
+        assert_eq!(served.mime, "video/mp4");
+        assert_eq!(served.size, 1234);
+        let url = "http://127.0.0.1:8200/content/1";
+        let meta = didl_item_metadata(&served, url, "My Tone", true);
+        assert!(meta.contains("<dc:title>My Tone</dc:title>"), "{meta}");
+        assert!(meta.contains("protocolInfo=\"http-get:*:video/mp4:"), "{meta}");
+        assert!(meta.contains("DLNA.ORG_CI=1"), "{meta}");
+        assert!(meta.contains("size=\"1234\""), "{meta}");
+        assert!(meta.contains(&format!(">{url}</res>")), "{meta}");
+        assert!(!meta.contains("/>"), "res must carry URL, not be self-closing: {meta}");
+    }
+
+    #[test]
+    fn browse_metadata_for_root_returns_root_container_not_children() {
+        let scratch = UnitScratch::new("browse-root");
+        std::fs::create_dir_all(scratch.path().join("movies")).unwrap();
+        std::fs::write(scratch.path().join("clip.mp4"), b"mp4").unwrap();
+        let library = scan_library(scratch.path()).unwrap();
+        let state = ContentDirectoryState::default();
+
+        let mut meta_args = Map::new();
+        meta_args.insert("ObjectID".into(), Value::String("0".into()));
+        meta_args.insert("BrowseFlag".into(), Value::String("BrowseMetadata".into()));
+        let meta = content_directory_action(
+            "Browse",
+            &meta_args,
+            &library,
+            &state,
+            "http://127.0.0.1:8200",
+        )
+        .expect("BrowseMetadata root");
+        assert!(meta.contains("<NumberReturned>1</NumberReturned>"), "{meta}");
+        assert!(meta.contains("<TotalMatches>1</TotalMatches>"), "{meta}");
+        assert!(meta.contains("<container id=\"0\""), "{meta}");
+        assert!(!meta.contains("<item id="), "BrowseMetadata for root must not return children: {meta}");
+        assert!(!meta.contains(">clip<"), "{meta}");
+
+        let mut children_args = Map::new();
+        children_args.insert("ObjectID".into(), Value::String("0".into()));
+        children_args.insert(
+            "BrowseFlag".into(),
+            Value::String("BrowseDirectChildren".into()),
+        );
+        let children = content_directory_action(
+            "Browse",
+            &children_args,
+            &library,
+            &state,
+            "http://127.0.0.1:8200",
+        )
+        .expect("BrowseDirectChildren root");
+        assert!(children.contains("<NumberReturned>2</NumberReturned>"), "{children}");
+        assert!(children.contains("clip"), "{children}");
+        assert!(children.contains("movies"), "{children}");
+    }
+
+    #[test]
+    fn same_process_start_status_and_stop_do_not_deadlock() {
+        let _guard = TEST_SERVER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scratch = UnitScratch::new("same-process-stop");
+        std::fs::write(scratch.path().join("clip.mp4"), b"mp4").unwrap();
+        let ssdp_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let ssdp_port = ssdp_socket.local_addr().unwrap().port();
+        drop(ssdp_socket);
+        let config = DlnaConfig {
+            http_port: 0,
+            ssdp_port,
+            advertise_interval: Duration::from_secs(3600),
+            library_root: scratch.path().to_path_buf(),
+            ..DlnaConfig::default()
+        };
+        let started = start_server(Some(config)).expect("server starts");
+        assert_eq!(started["status"].as_str(), Some("running"));
+        let udn = started["udn"].as_str().expect("udn");
+        assert!(is_valid_udn(udn), "start returned invalid UDN: {udn}");
+
+        let status = server_status();
+        assert_eq!(status["status"].as_str(), Some("running"));
+
+        // Verify wait_for_stop never blocks same-process stop_server.
+        let waiter = thread::spawn(wait_for_stop);
+        thread::sleep(Duration::from_millis(50));
+        let stopped = stop_server().expect("same-process stop succeeds");
+        assert_eq!(stopped["status"].as_str(), Some("stopped"));
+        waiter.join().expect("wait_for_stop exits cleanly");
     }
 }

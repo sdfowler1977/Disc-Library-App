@@ -7,7 +7,7 @@
 
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -25,14 +25,16 @@ const SSDP_PORT: u16 = 1900;
 /// over the fixed multicast port.
 static RENDERER_LOCK: Mutex<()> = Mutex::new(());
 
-/// A fresh folder inside the project work tree, removed when the guard drops.
+/// A fresh folder inside the project `bloat/tmp` scratch area, removed when
+/// the guard drops.
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(label: &str) -> Self {
         let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+            .join("bloat")
+            .join("tmp")
             .join("dlna-e2e-scratch")
             .join(format!("{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
@@ -597,10 +599,15 @@ struct FakeRenderer {
 
 impl FakeRenderer {
     fn start(sinks: &[&str]) -> Self {
+        Self::start_with_fault(sinks, None)
+    }
+
+    fn start_with_fault(sinks: &[&str], fail_action: Option<&str>) -> Self {
         let port = free_port();
         let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let searches: Arc<AtomicUsize> = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
+        let fail_action = fail_action.map(str::to_owned);
 
         let description = format!(
             "<?xml version=\"1.0\"?>\
@@ -642,6 +649,7 @@ impl FakeRenderer {
             let received = Arc::clone(&received);
             let stop = Arc::clone(&stop);
             let description = description.clone();
+            let fail_action = fail_action.clone();
             thread::Builder::new()
                 .name("fake-renderer-http".into())
                 .spawn(move || {
@@ -684,7 +692,13 @@ impl FakeRenderer {
                                 Err(_) => break,
                             }
                         }
-                        serve_fake_request(&mut stream, &raw, &description, &received);
+                        serve_fake_request(
+                            &mut stream,
+                            &raw,
+                            &description,
+                            &received,
+                            fail_action.as_deref(),
+                        );
                         let _ = stream.flush();
                     }
                 })
@@ -794,6 +808,7 @@ fn serve_fake_request(
     raw: &[u8],
     description: &str,
     received: &Mutex<Vec<String>>,
+    fail_action: Option<&str>,
 ) {
     let text = String::from_utf8_lossy(raw).to_string();
     let Some(head_end) = text.find("\r\n\r\n") else {
@@ -831,6 +846,27 @@ fn serve_fake_request(
             .nth(1)
             .unwrap_or("Action")
             .to_owned();
+        if fail_action.is_some_and(|failing| failing == action) {
+            let fault = "<?xml version=\"1.0\"?>\
+                 <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">\
+                 <s:Body><s:Fault>\
+                 <faultcode>s:Client</faultcode>\
+                 <faultstring>UPnPError</faultstring>\
+                 <detail><UPnPError xmlns=\"urn:schemas-upnp-org:control-1-0\">\
+                 <errorCode>714</errorCode>\
+                 <errorDescription>Illegal MIME-type</errorDescription>\
+                 </UPnPError></detail>\
+                 </s:Fault></s:Body></s:Envelope>";
+            let headers = format!(
+                "Content-Type: text/xml; charset=\"utf-8\"\r\nContent-Length: {}\r\nConnection: close\r\n",
+                fault.len()
+            );
+            let _ = write!(
+                stream,
+                "HTTP/1.1 500 Internal Server Error\r\n{headers}\r\n{fault}"
+            );
+            return;
+        }
         let response = format!(
             "<?xml version=\"1.0\"?>\
              <s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\">\
@@ -895,7 +931,8 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
     let server = ServerChild::start(&data, &library);
     let port = server.http_port;
 
-    // The device description names the device and its services.
+    // The device description names the device and its services with a valid
+    // UUID UDN and no invalid ::ms suffix.
     let description = http(port, "GET", "/description.xml", &[], &[]);
     assert_eq!(description.status, 200);
     let document = description.text();
@@ -904,11 +941,22 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
     assert!(document.contains("urn:schemas-upnp-org:service:ConnectionManager:1"));
     assert!(document.contains("/ctl/ContentDirectory"));
     assert!(document.contains("/ctl/ConnectionManager"));
+    assert!(!document.contains("::ms"), "UDN must not use ::ms suffix: {document}");
+    let udn_start = document.find("<UDN>").expect("UDN opening tag") + 5;
+    let udn_end = udn_start + document[udn_start..].find("</UDN>").expect("UDN closing tag");
+    let udn = &document[udn_start..udn_end];
+    let uuid = udn.strip_prefix("uuid:").expect("uuid: prefix");
+    let groups: Vec<usize> = uuid.split('-').map(str::len).collect();
+    assert_eq!(groups, vec![8, 4, 4, 4, 12], "invalid UUID UDN: {udn}");
 
-    // The service documents carry every action with resolved state variables.
+    // The service documents carry every action with required argument
+    // directions and resolved state variables.
     let scpd = http(port, "GET", "/scpd/ContentDirectory.xml", &[], &[]);
     assert_eq!(scpd.status, 200);
     let scpd_text = scpd.text();
+    assert!(scpd_text.contains("<argumentList>"), "{scpd_text}");
+    assert!(scpd_text.contains("<direction>in</direction>"), "{scpd_text}");
+    assert!(scpd_text.contains("<direction>out</direction>"), "{scpd_text}");
     for action in [
         "Browse",
         "Search",
@@ -932,10 +980,39 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
     }
     let manager = http(port, "GET", "/scpd/ConnectionManager.xml", &[], &[]);
     assert_eq!(manager.status, 200);
-    assert!(manager.text().contains("<action><name>PrepareForConnection</name>"));
-    assert!(manager.text().contains("<action><name>ConnectionComplete</name>"));
+    let manager_text = manager.text();
+    assert!(manager_text.contains("<argumentList>"), "{manager_text}");
+    assert!(manager_text.contains("<direction>in</direction>"), "{manager_text}");
+    assert!(manager_text.contains("<direction>out</direction>"), "{manager_text}");
+    assert!(manager_text.contains("<action><name>PrepareForConnection</name>"));
+    assert!(manager_text.contains("<action><name>ConnectionComplete</name>"));
 
-    // Browse the root over SOAP.
+    // BrowseMetadata for root returns the root container, not its children.
+    let browse_root_meta = soap(
+        port,
+        "/ctl/ContentDirectory",
+        CONTENT_DIRECTORY,
+        "Browse",
+        "<ObjectID>0</ObjectID><BrowseFlag>BrowseMetadata</BrowseFlag>\
+         <StartingIndex>0</StartingIndex><RequestedCount>0</RequestedCount>",
+    );
+    assert_eq!(browse_root_meta.status, 200);
+    let root_meta_text = browse_root_meta.text();
+    assert!(root_meta_text.contains("<container id=\"0\""), "{root_meta_text}");
+    assert!(
+        root_meta_text.contains("<NumberReturned>1</NumberReturned>"),
+        "{root_meta_text}"
+    );
+    assert!(
+        root_meta_text.contains("<TotalMatches>1</TotalMatches>"),
+        "{root_meta_text}"
+    );
+    assert!(
+        !root_meta_text.contains("<item id="),
+        "BrowseMetadata on root must not return children: {root_meta_text}"
+    );
+
+    // Browse the root children over SOAP.
     let browse = soap(
         port,
         "/ctl/ContentDirectory",
@@ -1007,6 +1084,14 @@ fn the_server_serves_the_upnp_surface_and_the_media() {
 
     let unsatisfiable = http(port, "GET", "/content/1", &[("Range", "bytes=999999-")], &[]);
     assert_eq!(unsatisfiable.status, 416);
+
+    // A reversed byte range returns a scoped 416 without panicking or dropping the server.
+    let reversed = http(port, "GET", "/content/1", &[("Range", "bytes=10-5")], &[]);
+    assert_eq!(reversed.status, 416);
+    assert_eq!(
+        reversed.header("content-range"),
+        format!("bytes */{}", clip_bytes.len())
+    );
 
     let head = http(port, "HEAD", "/content/1", &[], &[]);
     assert_eq!(head.status, 200);
@@ -1241,12 +1326,199 @@ fn conversion_produces_a_file_the_renderer_carries() {
     assert_eq!(served.header("content-type"), "video/mp4");
     assert_eq!(served.body, converted_bytes);
 
-    // The renderer was told to play the item.
+    // The renderer was told to play the item, and SetAVTransportURI DIDL
+    // metadata describes the actual served converted MP4 resource with its URL.
     let actions = renderer.actions();
     assert!(
         actions.iter().any(|action| action.starts_with("SetAVTransportURI")),
         "{actions:?}"
     );
+    let received = renderer
+        .received
+        .lock()
+        .expect("the received log locks")
+        .join("\n");
+    assert!(
+        received.contains("http-get:*:video/mp4:"),
+        "DIDL metadata must advertise served video/mp4 MIME: {received}"
+    );
+    assert!(
+        received.contains(&format!("size=&quot;{}&quot;", converted_bytes.len())),
+        "DIDL metadata must carry converted byte size {}: {received}",
+        converted_bytes.len()
+    );
+    assert!(
+        received.contains("/content/1&lt;/res&gt;"),
+        "DIDL <res> must carry resource URL instead of self-closing: {received}"
+    );
 
     server.stop(&data);
+}
+
+#[test]
+fn soap_fault_stops_playback_and_reports_error() {
+    let _guard = RENDERER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let scratch = Scratch::new("soap-fault");
+    let data = scratch.data();
+    let library = scratch.library();
+    let (clip, _tone, _clip_bytes) = populate_library(&library);
+    let renderer = FakeRenderer::start_with_fault(
+        &["http-get:*:video/mp4:*"],
+        Some("SetAVTransportURI"),
+    );
+    let server = ServerChild::start(&data, &library);
+    discover_renderer(&data, &renderer);
+
+    let send_payload = json!({
+        "action": "send",
+        "renderer": "Fake TV",
+        "source": clip.display().to_string(),
+    })
+    .to_string();
+    let output = run_cli(&data, &["--dlna", &send_payload]);
+    assert!(
+        !output.status.success(),
+        "SOAP fault must fail send instead of reporting playing: {}",
+        combined(&output)
+    );
+    let text = combined(&output);
+    assert!(text.contains("714") || text.contains("500"), "{text}");
+    let actions = renderer.actions();
+    assert!(
+        !actions.iter().any(|action| action == "Play"),
+        "send must not call Play after SetAVTransportURI fault: {actions:?}"
+    );
+
+    server.stop(&data);
+}
+
+#[test]
+fn request_body_limit_is_runtime_configurable_and_uncapped_in_yolo() {
+    let scratch = Scratch::new("body-limit-e2e");
+    let data = scratch.data();
+    let library = scratch.library();
+    let (_clip, _tone, _clip_bytes) = populate_library(&library);
+
+    // Standard mode enforces the runtime-configured limit.
+    settings_set(&data, "memory_budget.mode=standard");
+    settings_set(&data, "dlna.max_request_body_bytes=128");
+    let server = ServerChild::start(&data, &library);
+    let big_reply = soap(
+        server.http_port,
+        "/ctl/ContentDirectory",
+        CONTENT_DIRECTORY,
+        "GetSystemUpdateID",
+        &" ".repeat(256),
+    );
+    assert_eq!(big_reply.status, 413);
+    // Server remains healthy after rejecting an oversized request.
+    let healthy = http(server.http_port, "GET", "/description.xml", &[], &[]);
+    assert_eq!(healthy.status, 200);
+    server.stop(&data);
+
+    // YOLO mode lifts the software request body cap even with the same setting.
+    settings_set(&data, "memory_budget.mode=yolo");
+    let yolo_server = ServerChild::start(&data, &library);
+    let yolo_reply = soap(
+        yolo_server.http_port,
+        "/ctl/ContentDirectory",
+        CONTENT_DIRECTORY,
+        "GetSystemUpdateID",
+        &" ".repeat(256),
+    );
+    assert_eq!(yolo_reply.status, 200, "{}", yolo_reply.text());
+    assert!(yolo_reply.text().contains("<Id>1</Id>"), "{}", yolo_reply.text());
+    yolo_server.stop(&data);
+}
+
+#[test]
+fn mcp_same_process_start_status_and_stop_succeed() {
+    let scratch = Scratch::new("mcp-same-process");
+    let data = scratch.data();
+    let library = scratch.library();
+    let (_clip, _tone, _clip_bytes) = populate_library(&library);
+    let http_port = free_port();
+    let ssdp_port = free_port();
+    settings_set(&data, &format!("dlna.library_root={}", library.display()));
+    settings_set(&data, &format!("dlna.http_port={http_port}"));
+    settings_set(&data, &format!("dlna.ssdp_port={ssdp_port}"));
+    settings_set(&data, "dlna.advertise_interval_seconds=3600");
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let mut serve = ChildGuard(
+        command(&data, &["--serve", "0"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("mcp server starts"),
+    );
+    let mut stdout_reader = BufReader::new(serve.0.stdout.take().expect("stdout"));
+    let mut line = String::new();
+    stdout_reader.read_line(&mut line).expect("mcp url line");
+    let _stdout_drain = thread::spawn(move || {
+        let mut sink = Vec::new();
+        let _ = stdout_reader.read_to_end(&mut sink);
+    });
+    let mcp_port = line
+        .trim()
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .and_then(|raw| raw.parse::<u16>().ok())
+        .expect("valid loopback mcp port");
+    let key = fs::read_to_string(data.join("server.key"))
+        .expect("server key")
+        .trim()
+        .to_owned();
+
+    let call = |args: Value| -> Value {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "dlna", "arguments": args}
+        })
+        .to_string();
+        let reply = http(
+            mcp_port,
+            "POST",
+            "/mcp",
+            &[
+                ("Authorization", &format!("Bearer {key}")),
+                ("Content-Type", "application/json"),
+            ],
+            body.as_bytes(),
+        );
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        let envelope: Value = serde_json::from_slice(&reply.body).expect("mcp json");
+        let result = envelope["result"].clone();
+        assert_eq!(result["isError"].as_bool(), Some(false), "{envelope}");
+        let text = result["content"][0]["text"]
+            .as_str()
+            .expect("tool text payload");
+        serde_json::from_str(text).expect("tool json payload")
+    };
+
+    let started = call(json!({"action": "start"}));
+    assert_eq!(started["status"].as_str(), Some("running"), "{started}");
+    let status_running = call(json!({"action": "status"}));
+    assert_eq!(
+        status_running["status"].as_str(),
+        Some("running"),
+        "{status_running}"
+    );
+    let stopped = call(json!({"action": "stop"}));
+    assert_eq!(stopped["status"].as_str(), Some("stopped"), "{stopped}");
+    let status_stopped = call(json!({"action": "status"}));
+    assert_eq!(
+        status_stopped["status"].as_str(),
+        Some("stopped"),
+        "{status_stopped}"
+    );
 }

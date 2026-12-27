@@ -7139,6 +7139,10 @@ pub const DLNA_DEFAULT_SSDP_PORT: u16 = 1900;
 pub const DLNA_DEFAULT_ADVERTISE_SECONDS: u64 = 60;
 /// The picture bitrate a conversion targets, in kilobits per second.
 pub const DLNA_DEFAULT_TRANSCODE_BITRATE_KBPS: u32 = 8000;
+/// The default HTTP request body limit in Standard and Performance modes, in
+/// bytes (1 MiB). Setting zero disables the limit; YOLO resource mode always
+/// lifts this software cap.
+pub const DLNA_DEFAULT_MAX_REQUEST_BODY_BYTES: u64 = 1024 * 1024;
 
 /// Shared defaults, units and ranges for the network media server.
 pub fn dlna_settings() -> Vec<SettingDescriptor> {
@@ -7220,6 +7224,16 @@ pub fn dlna_settings() -> Vec<SettingDescriptor> {
             Unit::KilobitsPerSecond,
             SettingValue::Int(DLNA_DEFAULT_TRANSCODE_BITRATE_KBPS as i64),
             Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.max_request_body_bytes",
+            "Maximum HTTP request body size in bytes (zero is uncapped; lifted in YOLO mode)",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(DLNA_DEFAULT_MAX_REQUEST_BODY_BYTES as i64),
+            Rule::NonNegative,
             BOTH_MODES,
             1,
         ),

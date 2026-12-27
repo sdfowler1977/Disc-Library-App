@@ -140,6 +140,9 @@ pub fn cli(a: &[String]) -> R<String> {
         let watch_start = name == "render_queue"
             && serde_json::from_str::<serde_json::Value>(&input)
                 .is_ok_and(|value| value["action"] == "watch_start");
+        let dlna_start = name == "dlna"
+            && serde_json::from_str::<serde_json::Value>(&input)
+                .is_ok_and(|value| value["action"] == "start");
         let run = || crate::engine_cli::operation(name, &input);
         // The GNU startup thread on x86 Windows uses extended x87 precision.
         // Run loudness analysis with the same binary64 math environment as
@@ -165,6 +168,11 @@ pub fn cli(a: &[String]) -> R<String> {
             println!("{result}");
             std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
             return crate::render::watch_console();
+        }
+        if dlna_start && result["status"] == "running" {
+            // A one-shot CLI process holds the media server alive until a stop
+            // reaches it, without blocking GUI or MCP in-process operations.
+            crate::dlna::wait_for_stop();
         }
         return Ok(result.to_string());
     }
