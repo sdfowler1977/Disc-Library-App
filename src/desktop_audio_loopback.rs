@@ -17,7 +17,9 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -611,6 +613,19 @@ mod platform {
         target_kind: SourceTargetKind,
         sample_limit: Option<usize>,
     ) -> R<Box<dyn CaptureSource>> {
+        open_source_with_format(device, device_name, target_kind, sample_limit, 0, 0)
+    }
+
+    /// Open a capture on the selected node ids (format hint ignored on PipeWire,
+    /// which always preserves the native graph format).
+    pub fn open_source_with_format(
+        device: Option<&str>,
+        device_name: Option<&str>,
+        target_kind: SourceTargetKind,
+        sample_limit: Option<usize>,
+        _requested_channels: u16,
+        _requested_sample_rate: u32,
+    ) -> R<Box<dyn CaptureSource>> {
         let node_ids = resolve_nodes(device, device_name, target_kind)?;
         let capture = DesktopCapture::open(&node_ids, sample_limit)?;
         Ok(Box::new(PipeWireSource { capture }))
@@ -916,6 +931,19 @@ mod platform {
         target_kind: SourceTargetKind,
         sample_limit: Option<usize>,
     ) -> R<Box<dyn CaptureSource>> {
+        open_source_with_format(device, device_name, target_kind, sample_limit, 0, 0)
+    }
+
+    /// Open a capture on the selected render endpoint or Windows process,
+    /// forwarding non-zero channel/rate hints to `WasapiLoopback::open_process_with_format`.
+    pub fn open_source_with_format(
+        device: Option<&str>,
+        device_name: Option<&str>,
+        target_kind: SourceTargetKind,
+        sample_limit: Option<usize>,
+        requested_channels: u16,
+        requested_sample_rate: u32,
+    ) -> R<Box<dyn CaptureSource>> {
         let (loopback, label, target_pid) = match resolve_target(device, device_name, target_kind)?
         {
             ResolvedTarget::Monitor { id, label } => {
@@ -926,7 +954,12 @@ mod platform {
                 label,
                 include_tree,
             } => (
-                WasapiLoopback::open_process(pid, include_tree)?,
+                WasapiLoopback::open_process_with_format(
+                    pid,
+                    include_tree,
+                    requested_channels,
+                    requested_sample_rate,
+                )?,
                 label,
                 Some(pid),
             ),
@@ -944,8 +977,6 @@ mod platform {
             label,
             target_pid,
             sample_limit: AtomicUsize::new(sample_limit.unwrap_or(0)),
-            current_queue_bytes: AtomicU64::new(0),
-            peak_queue_bytes: AtomicU64::new(0),
             frames_captured: AtomicU64::new(0),
             running: AtomicBool::new(true),
         }))
@@ -957,8 +988,6 @@ mod platform {
         target_pid: Option<u32>,
         /// `0` means unlimited; positive value is the maximum interleaved sample count per drain.
         sample_limit: AtomicUsize,
-        current_queue_bytes: AtomicU64,
-        peak_queue_bytes: AtomicU64,
         frames_captured: AtomicU64,
         running: AtomicBool,
     }
@@ -969,14 +998,11 @@ mod platform {
 
     impl CaptureSource for WasapiSource {
         fn read(&self) -> Result<Vec<f32>, String> {
+            // `read_native_f32` drains WASAPI into a fresh Vec whose ownership
+            // transfers directly to the caller; `WasapiSource` retains no
+            // separate internal sample queue, so `queued_memory_bytes()` stays
+            // 0 and the returned Vec is counted once by the capture loop.
             let samples = self.loopback.read_native_f32();
-            let actual_bytes = (samples.capacity() as u64)
-                .saturating_mul(std::mem::size_of::<f32>() as u64)
-                .max((samples.len() as u64).saturating_mul(std::mem::size_of::<f32>() as u64));
-            self.current_queue_bytes
-                .store(actual_bytes, Ordering::Relaxed);
-            self.peak_queue_bytes
-                .fetch_max(actual_bytes, Ordering::Relaxed);
             let limit = self.sample_limit.load(Ordering::Acquire);
             if limit > 0 && samples.len() > limit {
                 self.running.store(false, Ordering::Release);
@@ -1032,14 +1058,6 @@ mod platform {
                 .unwrap_or(0);
             self.sample_limit.store(encoded, Ordering::Release);
         }
-        fn queued_memory_bytes(&self) -> u64 {
-            self.current_queue_bytes.load(Ordering::Relaxed)
-        }
-        fn peak_memory_bytes(&self) -> u64 {
-            self.peak_queue_bytes
-                .load(Ordering::Relaxed)
-                .max(self.current_queue_bytes.load(Ordering::Relaxed))
-        }
     }
 }
 
@@ -1058,6 +1076,17 @@ mod platform {
         _sample_limit: Option<usize>,
     ) -> R<Box<dyn CaptureSource>> {
         Err("desktop audio loopback is supported on Linux (PipeWire) and Windows (WASAPI)".into())
+    }
+
+    pub fn open_source_with_format(
+        device: Option<&str>,
+        device_name: Option<&str>,
+        target_kind: SourceTargetKind,
+        sample_limit: Option<usize>,
+        _requested_channels: u16,
+        _requested_sample_rate: u32,
+    ) -> R<Box<dyn CaptureSource>> {
+        open_source(device, device_name, target_kind, sample_limit)
     }
 }
 
@@ -1086,7 +1115,38 @@ pub fn open_source_with_budget(
     queue_limit_ms: Option<u64>,
     mode_override: Option<ResourceMode>,
 ) -> R<Box<dyn CaptureSource>> {
-    let source = platform::open_source(device, device_name, target_kind, None)?;
+    open_source_with_budget_and_format(
+        device,
+        device_name,
+        target_kind,
+        queue_limit_ms,
+        mode_override,
+        0,
+        0,
+    )
+}
+
+/// Open a capture on the selected monitor or application source with an optional
+/// preferred channel count and sample rate (used by Windows per-process loopback
+/// when requesting multichannel capture directly from WASAPI) and apply the
+/// resolved queue budget derived from the opened source's actual format.
+pub fn open_source_with_budget_and_format(
+    device: Option<&str>,
+    device_name: Option<&str>,
+    target_kind: SourceTargetKind,
+    queue_limit_ms: Option<u64>,
+    mode_override: Option<ResourceMode>,
+    requested_channels: u16,
+    requested_sample_rate: u32,
+) -> R<Box<dyn CaptureSource>> {
+    let source = platform::open_source_with_format(
+        device,
+        device_name,
+        target_kind,
+        None,
+        requested_channels,
+        requested_sample_rate,
+    )?;
     let (_, actual_limit) = resolve_queue_limit_samples(
         source.sample_rate().max(1),
         source.channels().max(1),
@@ -2044,22 +2104,50 @@ pub fn capture_to_file_with_progress(
         }
         match source.read() {
             Ok(chunk) if !chunk.is_empty() => {
+                // Count each distinct heap allocation once. `source.queued_memory_bytes()`
+                // represents only separate memory still resident inside the source's
+                // internal queue (0 for WASAPI, which transfers `chunk` ownership here).
                 let chunk_bytes = (chunk.capacity() as u64)
-                    .saturating_mul(std::mem::size_of::<f32>() as u64)
-                    .max((chunk.len() as u64).saturating_mul(std::mem::size_of::<f32>() as u64));
-                let resampled = resampler.process(&chunk);
-                let resampled_bytes = (resampled.capacity() as u64)
-                    .saturating_mul(std::mem::size_of::<f32>() as u64);
-                let mut converted =
-                    convert_channels(&resampled, usize::from(src_channels), dst_channels_usize);
-                let converted_bytes = (converted.capacity() as u64)
                     .saturating_mul(std::mem::size_of::<f32>() as u64);
                 let source_queued = source.queued_memory_bytes();
                 let source_peak = source.peak_memory_bytes();
+
+                let (resampled, resampled_live_bytes) = if src_rate == dst_rate {
+                    let ch = usize::from(src_channels);
+                    let usable = (chunk.len() / ch) * ch;
+                    let mut passthrough = chunk;
+                    passthrough.truncate(usable);
+                    (passthrough, chunk_bytes)
+                } else {
+                    let out = resampler.process(&chunk);
+                    let out_bytes = (out.capacity() as u64)
+                        .saturating_mul(std::mem::size_of::<f32>() as u64);
+                    let peak_during_resample = chunk_bytes.saturating_add(out_bytes);
+                    drop(chunk);
+                    (out, peak_during_resample)
+                };
+                let resampled_bytes = (resampled.capacity() as u64)
+                    .saturating_mul(std::mem::size_of::<f32>() as u64);
+
+                let (mut converted, converted_live_bytes) =
+                    if usize::from(src_channels) == dst_channels_usize {
+                        (resampled, resampled_bytes)
+                    } else {
+                        let out = convert_channels(
+                            &resampled,
+                            usize::from(src_channels),
+                            dst_channels_usize,
+                        );
+                        let out_bytes = (out.capacity() as u64)
+                            .saturating_mul(std::mem::size_of::<f32>() as u64);
+                        let peak_during_convert = resampled_bytes.saturating_add(out_bytes);
+                        drop(resampled);
+                        (out, peak_during_convert)
+                    };
+
+                let pipeline_chunk_bytes = resampled_live_bytes.max(converted_live_bytes);
                 let live_memory_bytes = base_working_set_bytes
-                    .saturating_add(chunk_bytes)
-                    .saturating_add(resampled_bytes)
-                    .saturating_add(converted_bytes)
+                    .saturating_add(pipeline_chunk_bytes)
                     .saturating_add(source_queued);
                 let observed_peak_bytes = live_memory_bytes
                     .max(base_working_set_bytes.saturating_add(source_peak));
@@ -2181,10 +2269,10 @@ pub fn write_wav(path: &Path, samples: &[f32], rate: u32, channels: u16, bit_dep
 
 /// A deterministic desktop audio fixture that delivers a continuous tone.
 ///
-/// It lets the capture engine be exercised offline and repeatably: the same
-/// waveform is produced on every run, so a test can assert the exact captured
-/// sample count, peak level and written file.
-pub struct FixtureSource {
+/// Restricted to unit tests (`#[cfg(test)]`) so production builds never expose
+/// or ship synthetic capture fixtures.
+#[cfg(test)]
+pub(crate) struct FixtureSource {
     buffer: Vec<f32>,
     rate: u32,
     channels: u16,
@@ -2192,11 +2280,10 @@ pub struct FixtureSource {
     captured_frames: AtomicU64,
     chunk_frames: usize,
     sample_limit: AtomicUsize,
-    current_queue_bytes: AtomicU64,
-    peak_queue_bytes: AtomicU64,
     description: String,
 }
 
+#[cfg(test)]
 impl FixtureSource {
     /// Build a fixture that delivers `seconds` of a sine tone, looping forever.
     pub fn tone(seconds: f32, rate: u32, channels: u16, frequency: f32, amplitude: f32) -> Self {
@@ -2217,8 +2304,6 @@ impl FixtureSource {
             captured_frames: AtomicU64::new(0),
             chunk_frames: CAPTURE_CHUNK_FRAMES,
             sample_limit: AtomicUsize::new(0),
-            current_queue_bytes: AtomicU64::new(0),
-            peak_queue_bytes: AtomicU64::new(0),
             description: format!("fixture tone ({channels} ch @ {rate} Hz)"),
         }
     }
@@ -2252,8 +2337,6 @@ impl FixtureSource {
             captured_frames: AtomicU64::new(0),
             chunk_frames: CAPTURE_CHUNK_FRAMES,
             sample_limit: AtomicUsize::new(0),
-            current_queue_bytes: AtomicU64::new(0),
-            peak_queue_bytes: AtomicU64::new(0),
             description: format!("fixture multichannel ({} ch @ {rate} Hz)", channels.max(1)),
         }
     }
@@ -2265,12 +2348,14 @@ impl FixtureSource {
     }
 
     /// Override the human-readable description.
+    #[allow(dead_code)]
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = description.into();
         self
     }
 }
 
+#[cfg(test)]
 impl CaptureSource for FixtureSource {
     fn read(&self) -> Result<Vec<f32>, String> {
         if self.buffer.is_empty() || self.channels == 0 {
@@ -2283,9 +2368,6 @@ impl CaptureSource for FixtureSource {
             let index = self.position.fetch_add(1, Ordering::Relaxed) % total_frames;
             out.extend_from_slice(&self.buffer[index * channels..(index + 1) * channels]);
         }
-        let bytes = (out.capacity() as u64).saturating_mul(std::mem::size_of::<f32>() as u64);
-        self.current_queue_bytes.store(bytes, Ordering::Relaxed);
-        self.peak_queue_bytes.fetch_max(bytes, Ordering::Relaxed);
         let limit = self.sample_limit.load(Ordering::Acquire);
         if limit > 0 && out.len() > limit {
             return Err(
@@ -2323,14 +2405,6 @@ impl CaptureSource for FixtureSource {
             .map(|n| n.max(usize::from(self.channels.max(1))))
             .unwrap_or(0);
         self.sample_limit.store(encoded, Ordering::Release);
-    }
-    fn queued_memory_bytes(&self) -> u64 {
-        self.current_queue_bytes.load(Ordering::Relaxed)
-    }
-    fn peak_memory_bytes(&self) -> u64 {
-        self.peak_queue_bytes
-            .load(Ordering::Relaxed)
-            .max(self.current_queue_bytes.load(Ordering::Relaxed))
     }
 }
 
@@ -2561,22 +2635,179 @@ fn start(
     target_kind: SourceTargetKind,
     duration: Option<Duration>,
 ) -> R<CaptureReport> {
-    // Stop any previous worker holding this label before opening the new device
-    // so an exclusive or busy handle is released cleanly.
-    {
-        let _lifecycle = lock(lifecycle_lock());
-        if let Some(old) = lock(sessions()).remove(&label) {
-            let _ = finish_and_join_session(old);
-        }
+    let _lifecycle = lock(lifecycle_lock());
+    if let Some(old) = lock(sessions()).remove(&label) {
+        let _ = finish_and_join_session(old);
     }
-    let source = open_source_with_budget(
-        device.as_deref(),
-        device_name.as_deref(),
-        target_kind,
-        request.queue_limit_ms,
-        request.resource_mode,
-    )?;
-    start_with_source(label, request, source, duration)
+
+    // Open and drive the platform audio source entirely on its dedicated worker
+    // thread so OS COM/PipeWire handles stay bound to a single thread for their
+    // entire lifetime (important when called from GUI STA or HTTP threads).
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<
+        R<(String, u32, u16, u32, u16, String, Option<usize>, bool)>,
+    >(1);
+    let started = Instant::now();
+    let stop = Arc::new(AtomicBool::new(false));
+    let running = Arc::new(AtomicBool::new(true));
+    let progress = Arc::new(CaptureProgress::default());
+    let finished_elapsed_ms: Arc<Mutex<Option<u64>>> = Arc::new(Mutex::new(None));
+    let report: Arc<Mutex<Option<CaptureReport>>> = Arc::new(Mutex::new(None));
+
+    let worker_stop = stop.clone();
+    let worker_running = running.clone();
+    let worker_progress = progress.clone();
+    let worker_finished_elapsed = finished_elapsed_ms.clone();
+    let worker_report = report.clone();
+    let worker_request = request.clone();
+    let worker_label = label.clone();
+
+    let handle = std::thread::Builder::new()
+        .name(format!("desktop-audio-{label}"))
+        .spawn(move || {
+            let source = match open_source_with_budget_and_format(
+                device.as_deref(),
+                device_name.as_deref(),
+                target_kind,
+                worker_request.queue_limit_ms,
+                worker_request.resource_mode,
+                worker_request.channels,
+                worker_request.sample_rate,
+            ) {
+                Ok(src) => src,
+                Err(err) => {
+                    worker_running.store(false, Ordering::Release);
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
+            let describe = source.describe();
+            let native_sample_rate = source.sample_rate().max(1);
+            let native_channels = source.channels().max(1);
+            let dst_rate = worker_request.effective_rate(native_sample_rate);
+            let dst_channels = worker_request.effective_channels(native_channels);
+            let (effective_mode, queue_limit_samples) = resolve_queue_limit_samples(
+                native_sample_rate,
+                native_channels,
+                worker_request.queue_limit_ms,
+                worker_request.resource_mode,
+            );
+            source.set_queue_limit_samples(queue_limit_samples);
+            let queue_unlimited = queue_limit_samples.is_none();
+            let worker_mode = effective_mode.key().to_string();
+
+            let _ = ready_tx.send(Ok((
+                describe.clone(),
+                native_sample_rate,
+                native_channels,
+                dst_rate,
+                dst_channels,
+                worker_mode.clone(),
+                queue_limit_samples,
+                queue_unlimited,
+            )));
+
+            let result = capture_to_file_with_progress(
+                &*source,
+                &worker_request,
+                duration,
+                &worker_stop,
+                Some(&worker_progress),
+            );
+            let final_report = match result {
+                Ok(report) => report,
+                Err(error) => {
+                    let (frames, bytes, peak, _cur_mem, peak_mem, res_mem) =
+                        worker_progress.snapshot();
+                    CaptureReport {
+                        label: worker_label,
+                        output: worker_request.output.clone(),
+                        source: describe,
+                        sample_rate: dst_rate,
+                        channels: dst_channels,
+                        native_sample_rate,
+                        native_channels,
+                        bit_depth: worker_request.bit_depth,
+                        sync_offset_ms: worker_request.sync_offset_ms,
+                        frames,
+                        duration_ms: (frames.saturating_mul(1_000)) / u64::from(dst_rate),
+                        peak,
+                        bytes,
+                        wav_format: worker_request.wav_format.label().to_string(),
+                        resource_mode: worker_mode,
+                        queue_limit_samples,
+                        queue_unlimited,
+                        peak_memory_bytes: peak_mem,
+                        reserved_memory_bytes: res_mem,
+                        running: false,
+                        error: Some(error),
+                    }
+                }
+            };
+            *lock(&worker_finished_elapsed) = Some(started.elapsed().as_millis() as u64);
+            *lock(&worker_report) = Some(final_report);
+            worker_running.store(false, Ordering::Release);
+        })
+        .map_err(|e| format!("desktop audio worker: {e}"))?;
+
+    let ready = ready_rx
+        .recv()
+        .map_err(|_| "desktop audio worker exited before opening source".to_string())?;
+    let (
+        describe,
+        native_sample_rate,
+        native_channels,
+        dst_rate,
+        dst_channels,
+        resource_mode,
+        queue_limit_samples,
+        queue_unlimited,
+    ) = match ready {
+        Ok(meta) => meta,
+        Err(err) => {
+            let _ = handle.join();
+            return Err(err);
+        }
+    };
+
+    let session = Session {
+        id: next_session_id(),
+        label: label.clone(),
+        source: describe.clone(),
+        output: request.output.clone(),
+        queue_limit_samples,
+        queue_unlimited,
+        stop,
+        running,
+        progress,
+        finished_elapsed_ms,
+        report,
+        handle: Some(handle),
+        started,
+    };
+    lock(sessions()).insert(label.clone(), Arc::new(Mutex::new(session)));
+    Ok(CaptureReport {
+        label,
+        output: request.output,
+        source: describe,
+        sample_rate: dst_rate,
+        channels: dst_channels,
+        native_sample_rate,
+        native_channels,
+        bit_depth: request.bit_depth,
+        sync_offset_ms: request.sync_offset_ms,
+        frames: 0,
+        duration_ms: 0,
+        peak: 0.0,
+        bytes: 0,
+        wav_format: request.wav_format.label().to_string(),
+        resource_mode,
+        queue_limit_samples,
+        queue_unlimited,
+        peak_memory_bytes: 0,
+        reserved_memory_bytes: 0,
+        running: true,
+        error: None,
+    })
 }
 
 /// Stop a running or completed capture session, join its worker thread, remove
@@ -2920,6 +3151,7 @@ mod tests {
 
     #[test]
     fn a_fixture_capture_writes_the_expected_tone() {
+        let _ledger_guard = ledger_test_lock();
         let dir = crate::media_pipeline::scratch_dir("desktop-audio-capture", "fixture");
         let path = dir.join("capture.wav");
         let source = FixtureSource::tone(2.0, 48_000, 2, 440.0, 0.5);
@@ -2944,6 +3176,7 @@ mod tests {
 
     #[test]
     fn native_multichannel_and_high_sample_rate_capture_are_preserved() {
+        let _ledger_guard = ledger_test_lock();
         let dir = crate::media_pipeline::scratch_dir("desktop-audio-native", "multichannel");
         let path = dir.join("surround_96k.wav");
         let source = FixtureSource::multichannel_tones(0.5, 96_000, 6, 220.0, 0.8);
@@ -2971,6 +3204,7 @@ mod tests {
 
     #[test]
     fn a_negative_sync_offset_shortens_the_capture() {
+        let _ledger_guard = ledger_test_lock();
         let dir = crate::media_pipeline::scratch_dir("desktop-audio-offset", "negative");
         let path = dir.join("capture.wav");
         let source = FixtureSource::tone(2.0, 48_000, 2, 440.0, 0.5);
@@ -2988,6 +3222,7 @@ mod tests {
 
     #[test]
     fn a_positive_sync_offset_streams_leading_silence_to_disk() {
+        let _ledger_guard = ledger_test_lock();
         let dir = crate::media_pipeline::scratch_dir("desktop-audio-offset", "positive");
         let path = dir.join("capture.wav");
         let source = FixtureSource::tone(2.0, 48_000, 2, 440.0, 0.5);
@@ -3009,6 +3244,7 @@ mod tests {
 
     #[test]
     fn timed_session_transitions_to_not_running_and_duplicate_label_stops_first_worker() {
+        let _ledger_guard = ledger_test_lock();
         let dir = crate::media_pipeline::scratch_dir("desktop-audio-lifecycle", "timed-replace");
         let label = "lifecycle-unit-test".to_string();
 
@@ -3094,6 +3330,7 @@ mod tests {
 
     #[test]
     fn desktop_audio_routes_into_a_mixer_and_mixes() {
+        let _ledger_guard = ledger_test_lock();
         let source = FixtureSource::tone(1.0, 48_000, 2, 440.0, 0.5);
         let dir = crate::media_pipeline::scratch_dir("desktop-audio-mixer", "route");
         let request = CaptureRequest::simple(dir.join("capture.wav"), 48_000, 2, 16, 0.0, "mixer");
@@ -3164,6 +3401,7 @@ mod tests {
 
     #[test]
     fn native_format_capture_enforces_queue_limit_from_actual_source_format() {
+        let _ledger_guard = ledger_test_lock();
         let dir = crate::media_pipeline::scratch_dir("desktop-audio-limit", "native-actual");
         let path = dir.join("native_12ch_96k.wav");
         // 96 kHz, 12 channels => 1 second Standard limit = 1,152,000 samples (12x larger than 48 kHz stereo's 96,000).
@@ -3194,8 +3432,14 @@ mod tests {
         assert_eq!(parsed.channels, 12);
     }
 
+    fn ledger_test_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        lock(&LOCK)
+    }
+
     #[test]
     fn explicit_zero_queue_limit_preserves_unlimited_queue_while_accounting_actual_memory() {
+        let _ledger_guard = ledger_test_lock();
         let dir = crate::media_pipeline::scratch_dir("desktop-audio-unlimited", "memory-acct");
         let path = dir.join("unlimited_burst.wav");
         // Single burst of 96,000 frames * 4 ch = 384,000 f32 samples = 1,536,000 bytes (> 1s Standard queue cap).
@@ -3222,22 +3466,37 @@ mod tests {
         )
         .expect("queue_limit_ms=0 must allow bursts exceeding Standard's 1s queue cap");
 
+        let write_buffer_bytes =
+            resolve_write_buffer_bytes(req.write_buffer_bytes, Some(ResourceMode::Standard)) as u64;
+        let chunk_frames = resolve_chunk_frames(req.chunk_frames, Some(ResourceMode::Standard)) as u64;
+        let expected_base_bytes = write_buffer_bytes
+            + (u64::from(channels) * 4)
+            + (chunk_frames * u64::from(channels) * 2);
+        let expected_exact_peak = expected_base_bytes + expected_burst_bytes;
+
         assert!(report.queue_unlimited, "queue_unlimited must be true");
         assert_eq!(report.queue_limit_samples, None);
-        assert!(
-            report.peak_memory_bytes >= expected_burst_bytes,
-            "peak_memory_bytes ({}) must account for actual burst memory (>= {expected_burst_bytes})",
-            report.peak_memory_bytes
+        assert_eq!(
+            report.peak_memory_bytes, expected_exact_peak,
+            "peak_memory_bytes ({}) must count the burst allocation exactly once (expected {expected_exact_peak}, double-count would be {})",
+            report.peak_memory_bytes,
+            expected_base_bytes + expected_burst_bytes * 2
         );
-        assert!(
-            report.reserved_memory_bytes >= expected_burst_bytes,
-            "reserved_memory_bytes ({}) must account for actual burst memory (>= {expected_burst_bytes})",
+        assert_eq!(
+            report.reserved_memory_bytes, expected_exact_peak,
+            "reserved_memory_bytes ({}) must match exact single-counted peak ({expected_exact_peak})",
             report.reserved_memory_bytes
         );
         let report_json = report.to_json();
         assert_eq!(report_json["queue_unlimited"], json!(true));
-        assert!(report_json["peak_memory_bytes"].as_u64().unwrap() >= expected_burst_bytes);
-        assert!(report_json["reserved_memory_bytes"].as_u64().unwrap() >= expected_burst_bytes);
+        assert_eq!(
+            report_json["peak_memory_bytes"].as_u64().unwrap(),
+            expected_exact_peak
+        );
+        assert_eq!(
+            report_json["reserved_memory_bytes"].as_u64().unwrap(),
+            expected_exact_peak
+        );
 
         // Reservation must be cleanly released after capture finishes.
         let after_headroom = memory_budget::shared_ledger()
@@ -3302,5 +3561,123 @@ mod tests {
             expected_limit,
             "opened source queue limit must match its actual native format"
         );
+        // WasapiSource transfers ownership of drained Vecs directly to the caller
+        // and holds no separate internal queue allocation (must never double-count).
+        let _ = src.read().unwrap();
+        assert_eq!(
+            src.queued_memory_bytes(),
+            0,
+            "WasapiSource must report 0 internal queued_memory_bytes so chunks are counted once"
+        );
+        assert_eq!(
+            src.peak_memory_bytes(),
+            0,
+            "WasapiSource must report 0 internal peak_memory_bytes so chunks are counted once"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_real_desktop_and_per_process_multichannel_capture_verify_live_samples_and_memory() {
+        let _ledger_guard = ledger_test_lock();
+        let dir = crate::media_pipeline::scratch_dir("desktop-audio-real", "win-multich");
+        let stop_play = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop_play.clone();
+
+        // Play real dual-tone audio (440 Hz L, 880 Hz R) through OS audio playback
+        // so both desktop monitor loopback and per-process loopback receive live audio.
+        let player = std::thread::spawn(move || {
+            let mut sink = disc_os_ffi::audio_out::AudioOutputSink::open(48_000, true);
+            let chunk_frames = 960usize;
+            let mut buf = vec![0i16; chunk_frames * 2];
+            let mut frame_idx = 0u64;
+            while !stop_flag.load(Ordering::Acquire) {
+                for f in 0..chunk_frames {
+                    let t = (frame_idx + f as u64) as f32 / 48_000.0;
+                    buf[f * 2] =
+                        ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.18 * 32_767.0) as i16;
+                    buf[f * 2 + 1] =
+                        ((2.0 * std::f32::consts::PI * 880.0 * t).sin() * 0.18 * 32_767.0) as i16;
+                }
+                frame_idx += chunk_frames as u64;
+                sink.write_pcm_i16(&buf, 48_000, 2);
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(60));
+
+        // 1. Real Windows per-process 6-channel (5.1) capture via WASAPI.
+        let pid_sel = format!("pid:{}", std::process::id());
+        let src_6ch = open_source_with_budget_and_format(
+            Some(&pid_sel),
+            None,
+            SourceTargetKind::Application,
+            Some(0),
+            Some(ResourceMode::Standard),
+            6,
+            48_000,
+        )
+        .expect("real Windows 6ch per-process loopback should open");
+        assert_eq!(src_6ch.channels(), 6, "WASAPI per-process loopback must open 6 channels");
+        assert_eq!(src_6ch.queued_memory_bytes(), 0);
+
+        let proc_6ch_wav = dir.join("real_process_6ch.wav");
+        let mut req_6ch =
+            CaptureRequest::simple(proc_6ch_wav.clone(), 48_000, 6, 32, 0.0, "real-proc-6ch");
+        req_6ch.queue_limit_ms = Some(0);
+        req_6ch.resource_mode = Some(ResourceMode::Standard);
+        let rep_6ch = capture_to_file(
+            &*src_6ch,
+            &req_6ch,
+            Some(Duration::from_millis(250)),
+            &AtomicBool::new(false),
+        )
+        .expect("real 6ch per-process capture should succeed");
+        assert_eq!(src_6ch.queued_memory_bytes(), 0);
+        assert_eq!(rep_6ch.native_channels, 6);
+        assert_eq!(rep_6ch.channels, 6);
+        assert!(rep_6ch.frames >= 4_000, "too few 6ch frames: {}", rep_6ch.frames);
+        assert!(rep_6ch.peak > 0.01, "real 6ch per-process capture was silent: {}", rep_6ch.peak);
+        let raw_6ch = std::fs::read(&proc_6ch_wav).unwrap();
+        let hdr_6ch = parse_wav_header(&raw_6ch).unwrap();
+        assert_eq!(hdr_6ch.channels, 6);
+        assert_eq!(hdr_6ch.sample_rate, 48_000);
+        assert_eq!(hdr_6ch.bit_depth, 32);
+        assert_eq!(hdr_6ch.data_size, rep_6ch.frames * 6 * 4);
+
+        // 2. Real Windows desktop monitor capture (native format + 6-channel multichannel output).
+        let mon_src = open_source_with_budget(
+            None,
+            None,
+            SourceTargetKind::Monitor,
+            Some(0),
+            Some(ResourceMode::Standard),
+        )
+        .expect("real Windows desktop monitor loopback should open");
+        let mon_wav = dir.join("real_desktop_6ch.wav");
+        let mut req_mon =
+            CaptureRequest::simple(mon_wav.clone(), 48_000, 6, 32, 0.0, "real-desktop-6ch");
+        req_mon.queue_limit_ms = Some(0);
+        req_mon.resource_mode = Some(ResourceMode::Standard);
+        let rep_mon = capture_to_file(
+            &*mon_src,
+            &req_mon,
+            Some(Duration::from_millis(250)),
+            &AtomicBool::new(false),
+        )
+        .expect("real desktop monitor multichannel capture should succeed");
+        assert_eq!(mon_src.queued_memory_bytes(), 0);
+        assert_eq!(rep_mon.channels, 6);
+        assert!(rep_mon.frames >= 4_000);
+        assert!(rep_mon.peak > 0.01, "real desktop monitor capture was silent: {}", rep_mon.peak);
+        let raw_mon = std::fs::read(&mon_wav).unwrap();
+        let hdr_mon = parse_wav_header(&raw_mon).unwrap();
+        assert_eq!(hdr_mon.channels, 6);
+        assert_eq!(hdr_mon.sample_rate, 48_000);
+        assert_eq!(hdr_mon.bit_depth, 32);
+        assert_eq!(hdr_mon.data_size, rep_mon.frames * 6 * 4);
+
+        stop_play.store(true, Ordering::Release);
+        let _ = player.join();
     }
 }

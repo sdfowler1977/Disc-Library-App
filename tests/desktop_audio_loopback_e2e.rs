@@ -4,9 +4,9 @@
 //! settings registry, and the operations widget contract.
 
 use disc_library::desktop_audio_loopback::{
-    capture_to_file, clear_studio_source, parse_wav_header, resolve_queue_limit_samples,
-    session_status, start_with_source, stop_session, CaptureRequest, FixtureSource,
-    StreamingWavWriter, WavFormatMode,
+    capture_to_file, clear_studio_source, parse_wav_header, resolve_chunk_frames,
+    resolve_queue_limit_samples, resolve_write_buffer_bytes, session_status, start_with_source,
+    stop_session, CaptureRequest, CaptureSource, StreamingWavWriter, WavFormatMode,
 };
 use disc_library::memory_budget::ResourceMode;
 use serde_json::{json, Value};
@@ -16,8 +16,202 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Test-only deterministic audio source for offline writer/RF64/session-lifecycle tests.
+/// Production builds never expose a synthetic capture source.
+struct TestToneSource {
+    buffer: Vec<f32>,
+    rate: u32,
+    channels: u16,
+    position: AtomicUsize,
+    captured_frames: AtomicU64,
+    chunk_frames: usize,
+    sample_limit: AtomicUsize,
+    description: String,
+}
+
+impl TestToneSource {
+    fn tone(seconds: f32, rate: u32, channels: u16, frequency: f32, amplitude: f32) -> Self {
+        let frames = (rate as f32 * seconds).round().max(1.0) as usize;
+        let mut buffer = Vec::with_capacity(frames * channels as usize);
+        for frame in 0..frames {
+            let t = frame as f32 / rate as f32;
+            let value = (2.0 * std::f32::consts::PI * frequency * t).sin() * amplitude;
+            for _ in 0..channels {
+                buffer.push(value);
+            }
+        }
+        Self {
+            buffer,
+            rate,
+            channels,
+            position: AtomicUsize::new(0),
+            captured_frames: AtomicU64::new(0),
+            chunk_frames: 1_024,
+            sample_limit: AtomicUsize::new(0),
+            description: format!("test tone ({channels} ch @ {rate} Hz)"),
+        }
+    }
+
+    fn multichannel_tones(
+        seconds: f32,
+        rate: u32,
+        channels: u16,
+        base_frequency: f32,
+        amplitude: f32,
+    ) -> Self {
+        let ch = channels.max(1) as usize;
+        let frames = (rate as f32 * seconds).round().max(1.0) as usize;
+        let mut buffer = Vec::with_capacity(frames * ch);
+        for frame in 0..frames {
+            let t = frame as f32 / rate as f32;
+            for c in 0..ch {
+                let freq = base_frequency * (c + 1) as f32;
+                let scale = amplitude * (1.0 - (c as f32 * 0.08)).max(0.2);
+                buffer.push((2.0 * std::f32::consts::PI * freq * t).sin() * scale);
+            }
+        }
+        Self {
+            buffer,
+            rate,
+            channels: channels.max(1),
+            position: AtomicUsize::new(0),
+            captured_frames: AtomicU64::new(0),
+            chunk_frames: 1_024,
+            sample_limit: AtomicUsize::new(0),
+            description: format!("test multichannel ({} ch @ {rate} Hz)", channels.max(1)),
+        }
+    }
+
+    fn with_chunk_frames(mut self, chunk_frames: usize) -> Self {
+        self.chunk_frames = chunk_frames.max(1);
+        self
+    }
+}
+
+impl CaptureSource for TestToneSource {
+    fn read(&self) -> Result<Vec<f32>, String> {
+        let channels = usize::from(self.channels.max(1));
+        let total_frames = self.buffer.len() / channels;
+        let mut out = Vec::with_capacity(self.chunk_frames * channels);
+        for _ in 0..self.chunk_frames {
+            let index = self.position.fetch_add(1, Ordering::Relaxed) % total_frames;
+            out.extend_from_slice(&self.buffer[index * channels..(index + 1) * channels]);
+        }
+        let limit = self.sample_limit.load(Ordering::Acquire);
+        if limit > 0 && out.len() > limit {
+            return Err("desktop audio queue overflow".into());
+        }
+        self.captured_frames
+            .fetch_add(self.chunk_frames as u64, Ordering::Relaxed);
+        Ok(out)
+    }
+    fn frames_captured(&self) -> u64 {
+        self.captured_frames.load(Ordering::Relaxed)
+    }
+    fn is_running(&self) -> bool {
+        true
+    }
+    fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+    fn describe(&self) -> String {
+        self.description.clone()
+    }
+    fn queue_limit_samples(&self) -> Option<usize> {
+        match self.sample_limit.load(Ordering::Acquire) {
+            0 => None,
+            n => Some(n),
+        }
+    }
+    fn set_queue_limit_samples(&self, limit: Option<usize>) {
+        let encoded = limit
+            .map(|n| n.max(usize::from(self.channels.max(1))))
+            .unwrap_or(0);
+        self.sample_limit.store(encoded, Ordering::Release);
+    }
+}
+
+#[cfg(windows)]
+fn decode_wav_f32_samples(raw: &[u8]) -> (disc_library::desktop_audio_loopback::WavHeaderSummary, Vec<f32>) {
+    let hdr = parse_wav_header(raw).expect("valid WAV/RF64 header");
+    let end = (hdr.data_offset + hdr.data_size as usize).min(raw.len());
+    let pcm = &raw[hdr.data_offset..end];
+    let mut out = Vec::new();
+    match hdr.bit_depth {
+        16 => {
+            out.reserve(pcm.len() / 2);
+            for chunk in pcm.chunks_exact(2) {
+                out.push(i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32_768.0);
+            }
+        }
+        24 => {
+            out.reserve(pcm.len() / 3);
+            for chunk in pcm.chunks_exact(3) {
+                let s = ((chunk[0] as i32) | ((chunk[1] as i32) << 8) | ((chunk[2] as i8 as i32) << 16))
+                    as f32
+                    / 8_388_608.0;
+                out.push(s);
+            }
+        }
+        32 if hdr.format_tag == 3 => {
+            out.reserve(pcm.len() / 4);
+            for chunk in pcm.chunks_exact(4) {
+                out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+        }
+        _ => panic!("unsupported WAV format: tag={} bits={}", hdr.format_tag, hdr.bit_depth),
+    }
+    (hdr, out)
+}
+
+#[cfg(windows)]
+fn goertzel_power(samples: &[f32], channels: usize, channel: usize, rate: u32, freq_hz: f32) -> f64 {
+    let n = samples.len() / channels;
+    if n == 0 {
+        return 0.0;
+    }
+    let omega = 2.0 * std::f64::consts::PI * (freq_hz as f64) / (rate as f64);
+    let coeff = 2.0 * omega.cos();
+    let mut s_prev = 0.0f64;
+    let mut s_prev2 = 0.0f64;
+    for frame in 0..n {
+        let x = samples[frame * channels + channel] as f64;
+        let s = x + coeff * s_prev - s_prev2;
+        s_prev2 = s_prev;
+        s_prev = s;
+    }
+    let power = s_prev2 * s_prev2 + s_prev * s_prev - coeff * s_prev * s_prev2;
+    power / ((n as f64) * (n as f64))
+}
+
+#[cfg(windows)]
+fn spawn_real_dual_tone_player(stop: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut sink = disc_os_ffi::audio_out::AudioOutputSink::open(48_000, true);
+        let chunk_frames = 960usize;
+        let mut buf = vec![0i16; chunk_frames * 2];
+        let mut frame_idx = 0u64;
+        while !stop.load(Ordering::Acquire) {
+            for f in 0..chunk_frames {
+                let t = (frame_idx + f as u64) as f32 / 48_000.0;
+                buf[f * 2] =
+                    ((2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.18 * 32_767.0) as i16;
+                buf[f * 2 + 1] =
+                    ((2.0 * std::f32::consts::PI * 880.0 * t).sin() * 0.18 * 32_767.0) as i16;
+            }
+            frame_idx += chunk_frames as u64;
+            sink.write_pcm_i16(&buf, 48_000, 2);
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    })
+}
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -26,8 +220,7 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(label: &str) -> Self {
         let id = SEQ.fetch_add(1, Ordering::SeqCst);
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let path = std::env::temp_dir()
             .join("desktop-audio-loopback-e2e-scratch")
             .join(format!("{label}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
@@ -216,7 +409,7 @@ fn streaming_capture_rf64_resource_modes_and_native_multichannel_e2e() {
 
     // 1. Native 96 kHz 8-channel (7.1) 32-bit float capture streamed to RF64.
     let rf64_path = scratch.path().join("native_7_1_96k.rf64.wav");
-    let source = FixtureSource::multichannel_tones(0.5, 96_000, 8, 180.0, 0.7)
+    let source = TestToneSource::multichannel_tones(0.5, 96_000, 8, 180.0, 0.7)
         .with_chunk_frames(1_200);
     let mut req = CaptureRequest::simple(rf64_path.clone(), 0, 0, 32, 0.0, "e2e-7-1");
     req.native_format = true;
@@ -289,7 +482,7 @@ fn session_lifecycle_handles_timed_completion_and_duplicate_label_replacement() 
     start_with_source(
         label.clone(),
         req1,
-        Box::new(FixtureSource::tone(0.5, 48_000, 2, 440.0, 0.5)),
+        Box::new(TestToneSource::tone(0.5, 48_000, 2, 440.0, 0.5)),
         Some(Duration::from_millis(80)),
     )
     .unwrap();
@@ -320,7 +513,7 @@ fn session_lifecycle_handles_timed_completion_and_duplicate_label_replacement() 
     start_with_source(
         label.clone(),
         req2,
-        Box::new(FixtureSource::tone(0.5, 48_000, 2, 440.0, 0.4)),
+        Box::new(TestToneSource::tone(0.5, 48_000, 2, 440.0, 0.4)),
         None,
     )
     .unwrap();
@@ -343,7 +536,7 @@ fn session_lifecycle_handles_timed_completion_and_duplicate_label_replacement() 
     start_with_source(
         label.clone(),
         req3,
-        Box::new(FixtureSource::tone(0.5, 48_000, 2, 880.0, 0.6)),
+        Box::new(TestToneSource::tone(0.5, 48_000, 2, 880.0, 0.6)),
         None,
     )
     .unwrap();
@@ -550,6 +743,10 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
             "nonexistent Windows PID must fail explicitly"
         );
 
+        let stop_play = Arc::new(AtomicBool::new(false));
+        let player = spawn_real_dual_tone_player(stop_play.clone());
+        std::thread::sleep(Duration::from_millis(60));
+
         let app_wav = scratch.path().join("app_process_loopback.wav");
         let app_label = format!("e2e-win-pid-{}", std::process::id());
         let (code, start_resp) = server.post_rpc(&json!({
@@ -564,6 +761,7 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
                     "device": format!("pid:{}", std::process::id()),
                     "output": app_wav.to_string_lossy(),
                     "native_format": true,
+                    "bit_depth": 32,
                     "queue_limit_ms": 0,
                     "resource_mode": "standard",
                     "label": app_label
@@ -586,7 +784,7 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
             "unexpected Windows app source: {start_val}"
         );
 
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(320));
         let (code, stop_resp) = server.post_rpc(&json!({
             "jsonrpc": "2.0",
             "id": 7,
@@ -599,6 +797,9 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
                 }
             }
         }));
+        stop_play.store(true, Ordering::Release);
+        let _ = player.join();
+
         assert_eq!(code, 200, "{stop_resp}");
         assert_ne!(stop_resp["result"]["isError"], json!(true), "{stop_resp}");
         let stop_text = stop_resp["result"]["content"][0]["text"]
@@ -615,12 +816,223 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
             "unlimited queue capture must still report non-zero reserved_memory_bytes: {stop_val}"
         );
         assert!(app_wav.exists(), "Windows per-process loopback WAV must be written");
-        let parsed = parse_wav_header(&fs::read(&app_wav).unwrap()).unwrap();
+        let raw_wav = fs::read(&app_wav).unwrap();
+        let (parsed, decoded) = decode_wav_f32_samples(&raw_wav);
         assert!(parsed.sample_rate >= 8_000);
-        assert!(parsed.channels >= 1);
+        assert!(parsed.channels >= 2);
+        let ch = usize::from(parsed.channels);
+        assert!(
+            decoded.len() >= ch * 2_000,
+            "per-process WAV captured too few frames: {}",
+            decoded.len() / ch
+        );
+        let peak = decoded.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(
+            peak > 0.02,
+            "per-process WAV captured near-silence instead of real audio (peak={peak})"
+        );
+        let p_ch0_440 = goertzel_power(&decoded, ch, 0, parsed.sample_rate, 440.0);
+        let p_ch0_off = goertzel_power(&decoded, ch, 0, parsed.sample_rate, 1750.0);
+        let p_ch1_880 = goertzel_power(&decoded, ch, 1, parsed.sample_rate, 880.0);
+        let p_ch1_off = goertzel_power(&decoded, ch, 1, parsed.sample_rate, 1750.0);
+        assert!(
+            p_ch0_440 > p_ch0_off * 10.0,
+            "per-process WAV ch0 missing 440 Hz tone (440={p_ch0_440}, 1750={p_ch0_off})"
+        );
+        assert!(
+            p_ch1_880 > p_ch1_off * 10.0,
+            "per-process WAV ch1 missing 880 Hz tone (880={p_ch1_880}, 1750={p_ch1_off})"
+        );
     }
 
     clear_studio_source();
+}
+
+#[cfg(windows)]
+#[test]
+fn real_windows_desktop_and_per_process_multichannel_capture_e2e() {
+    let scratch = Scratch::new("real-win-multich-e2e");
+    let server = LiveServer::start("mcp-real-multich");
+    let (code, _) = server.post_rpc(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": { "name": "e2e-multich", "version": "1.0" }
+        }
+    }));
+    assert_eq!(code, 200);
+    let _ = server.post_rpc(&json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    }));
+
+    let stop_play = Arc::new(AtomicBool::new(false));
+    let player = spawn_real_dual_tone_player(stop_play.clone());
+    std::thread::sleep(Duration::from_millis(60));
+
+    // 1. Real Windows per-process 6-channel (5.1) multichannel capture via served MCP.
+    let proc_6ch_wav = scratch.path().join("real_proc_6ch.wav");
+    let label_6ch = format!("e2e-real-proc-6ch-{}", std::process::id());
+    let (code, start_6ch) = server.post_rpc(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "desktop_audio_loopback",
+            "arguments": {
+                "action": "start",
+                "kind": "application",
+                "device": format!("pid:{}", std::process::id()),
+                "output": proc_6ch_wav.to_string_lossy(),
+                "channels": 6,
+                "sample_rate": 48000,
+                "bit_depth": 32,
+                "queue_limit_ms": 0,
+                "resource_mode": "standard",
+                "label": label_6ch
+            }
+        }
+    }));
+    assert_eq!(code, 200, "{start_6ch}");
+    assert_ne!(start_6ch["result"]["isError"], json!(true), "{start_6ch}");
+    let start_6ch_val: Value =
+        serde_json::from_str(start_6ch["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(start_6ch_val["native_channels"], json!(6));
+    assert_eq!(start_6ch_val["channels"], json!(6));
+
+    std::thread::sleep(Duration::from_millis(300));
+    let (code, stop_6ch) = server.post_rpc(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "desktop_audio_loopback",
+            "arguments": { "action": "stop", "label": label_6ch }
+        }
+    }));
+    assert_eq!(code, 200, "{stop_6ch}");
+    assert_ne!(stop_6ch["result"]["isError"], json!(true), "{stop_6ch}");
+    let (hdr_6ch, samples_6ch) = decode_wav_f32_samples(&fs::read(&proc_6ch_wav).unwrap());
+    assert_eq!(hdr_6ch.channels, 6);
+    assert_eq!(hdr_6ch.sample_rate, 48_000);
+    assert_eq!(hdr_6ch.bit_depth, 32);
+    assert!(samples_6ch.len() >= 6 * 2_000);
+    let peak_6ch = samples_6ch.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    assert!(peak_6ch > 0.01, "real 6ch per-process WAV was silent: peak={peak_6ch}");
+    let p_fl_440 = goertzel_power(&samples_6ch, 6, 0, 48_000, 440.0);
+    let p_fl_off = goertzel_power(&samples_6ch, 6, 0, 48_000, 1750.0);
+    assert!(
+        p_fl_440 > p_fl_off * 5.0,
+        "6ch per-process WAV FL channel missing 440 Hz tone (440={p_fl_440}, 1750={p_fl_off})"
+    );
+
+    // 2. Real Windows per-process 8-channel (7.1) multichannel capture via served MCP.
+    let proc_8ch_wav = scratch.path().join("real_proc_8ch.wav");
+    let label_8ch = format!("e2e-real-proc-8ch-{}", std::process::id());
+    let (code, start_8ch) = server.post_rpc(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "desktop_audio_loopback",
+            "arguments": {
+                "action": "start",
+                "kind": "application",
+                "device": format!("pid:{}", std::process::id()),
+                "output": proc_8ch_wav.to_string_lossy(),
+                "channels": 8,
+                "sample_rate": 48000,
+                "bit_depth": 32,
+                "queue_limit_ms": 0,
+                "resource_mode": "standard",
+                "label": label_8ch
+            }
+        }
+    }));
+    assert_eq!(code, 200, "{start_8ch}");
+    assert_ne!(start_8ch["result"]["isError"], json!(true), "{start_8ch}");
+    let start_8ch_val: Value =
+        serde_json::from_str(start_8ch["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(start_8ch_val["native_channels"], json!(8));
+    assert_eq!(start_8ch_val["channels"], json!(8));
+
+    std::thread::sleep(Duration::from_millis(300));
+    let (code, stop_8ch) = server.post_rpc(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "desktop_audio_loopback",
+            "arguments": { "action": "stop", "label": label_8ch }
+        }
+    }));
+    assert_eq!(code, 200, "{stop_8ch}");
+    assert_ne!(stop_8ch["result"]["isError"], json!(true), "{stop_8ch}");
+    let (hdr_8ch, samples_8ch) = decode_wav_f32_samples(&fs::read(&proc_8ch_wav).unwrap());
+    assert_eq!(hdr_8ch.channels, 8);
+    assert_eq!(hdr_8ch.sample_rate, 48_000);
+    assert_eq!(hdr_8ch.bit_depth, 32);
+    assert!(samples_8ch.len() >= 8 * 2_000);
+    let peak_8ch = samples_8ch.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    assert!(peak_8ch > 0.01, "real 8ch per-process WAV was silent: peak={peak_8ch}");
+
+    // 3. Real Windows desktop monitor multichannel capture via served MCP.
+    let desktop_6ch_wav = scratch.path().join("real_desktop_6ch.wav");
+    let label_desk = format!("e2e-real-desktop-6ch-{}", std::process::id());
+    let (code, start_desk) = server.post_rpc(&json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+            "name": "desktop_audio_loopback",
+            "arguments": {
+                "action": "start",
+                "kind": "monitor",
+                "device": "Default",
+                "output": desktop_6ch_wav.to_string_lossy(),
+                "channels": 6,
+                "sample_rate": 48000,
+                "bit_depth": 32,
+                "queue_limit_ms": 0,
+                "resource_mode": "standard",
+                "label": label_desk
+            }
+        }
+    }));
+    assert_eq!(code, 200, "{start_desk}");
+    assert_ne!(start_desk["result"]["isError"], json!(true), "{start_desk}");
+
+    std::thread::sleep(Duration::from_millis(300));
+    let (code, stop_desk) = server.post_rpc(&json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+            "name": "desktop_audio_loopback",
+            "arguments": { "action": "stop", "label": label_desk }
+        }
+    }));
+    stop_play.store(true, Ordering::Release);
+    let _ = player.join();
+
+    assert_eq!(code, 200, "{stop_desk}");
+    assert_ne!(stop_desk["result"]["isError"], json!(true), "{stop_desk}");
+    let (hdr_desk, samples_desk) = decode_wav_f32_samples(&fs::read(&desktop_6ch_wav).unwrap());
+    assert_eq!(hdr_desk.channels, 6);
+    assert_eq!(hdr_desk.sample_rate, 48_000);
+    assert_eq!(hdr_desk.bit_depth, 32);
+    assert!(samples_desk.len() >= 6 * 2_000);
+    let peak_desk = samples_desk.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    assert!(peak_desk > 0.01, "real desktop monitor 6ch WAV was silent: peak={peak_desk}");
+    let p_desk_440 = goertzel_power(&samples_desk, 6, 0, 48_000, 440.0);
+    let p_desk_off = goertzel_power(&samples_desk, 6, 0, 48_000, 1750.0);
+    assert!(
+        p_desk_440 > p_desk_off * 5.0,
+        "real desktop monitor 6ch WAV missing 440 Hz tone (440={p_desk_440}, 1750={p_desk_off})"
+    );
 }
 
 #[test]
@@ -632,7 +1044,7 @@ fn unlimited_queue_and_twelve_channel_native_format_e2e() {
     // captured under Standard mode with queue_limit_ms=0 (unlimited queue, still memory-accounted).
     let burst_frames = 10_000usize;
     let channels = 12u16;
-    let source = FixtureSource::multichannel_tones(0.5, 96_000, channels, 120.0, 0.5)
+    let source = TestToneSource::multichannel_tones(0.5, 96_000, channels, 120.0, 0.5)
         .with_chunk_frames(burst_frames);
     let mut req = CaptureRequest::simple(path.clone(), 0, 0, 32, 0.0, "e2e-12ch-unlimited");
     req.native_format = true;
@@ -650,14 +1062,22 @@ fn unlimited_queue_and_twelve_channel_native_format_e2e() {
     assert_eq!(report.queue_limit_samples, None);
     assert!(report.queue_unlimited);
     let min_burst_bytes = (burst_frames * usize::from(channels) * 4) as u64;
-    assert!(
-        report.peak_memory_bytes >= min_burst_bytes,
-        "peak_memory_bytes={} < {min_burst_bytes}",
+    let write_buffer_bytes =
+        resolve_write_buffer_bytes(req.write_buffer_bytes, Some(ResourceMode::Standard)) as u64;
+    let chunk_frames =
+        resolve_chunk_frames(req.chunk_frames, Some(ResourceMode::Standard)) as u64;
+    let expected_base = write_buffer_bytes
+        + (u64::from(channels) * 4)
+        + (chunk_frames * u64::from(channels) * 4);
+    let expected_exact_peak = expected_base + min_burst_bytes;
+    assert_eq!(
+        report.peak_memory_bytes, expected_exact_peak,
+        "peak_memory_bytes={} must count burst exactly once (expected {expected_exact_peak})",
         report.peak_memory_bytes
     );
-    assert!(
-        report.reserved_memory_bytes >= min_burst_bytes,
-        "reserved_memory_bytes={} < {min_burst_bytes}",
+    assert_eq!(
+        report.reserved_memory_bytes, expected_exact_peak,
+        "reserved_memory_bytes={} must match single-counted peak ({expected_exact_peak})",
         report.reserved_memory_bytes
     );
     let parsed = parse_wav_header(&fs::read(&path).unwrap()).unwrap();

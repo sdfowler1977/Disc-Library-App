@@ -97,6 +97,8 @@ const CLSID_MMDEVICE_ENUMERATOR: G = g(0xbcde0395e52f467c8e3d_c4579291692e);
 const IID_IMMDEVICE_ENUMERATOR: G = g(0xa95664d296144f35a746_de8db63617e6);
 const IID_IAUDIO_CLIENT: G = g(0x1cb9ad4cdbfa4c32b178_c2f568a703b2);
 const IID_IAUDIO_CAPTURE_CLIENT: G = g(0xc8adbd64e71e48a0a4de_185c395cd317);
+#[cfg(test)]
+const IID_IAUDIO_RENDER_CLIENT: G = g(0xf294acfc31464483a7bf_addca7c260e2);
 const IID_IUNKNOWN: G = g(0x00000000_0000_0000_c000_000000000046);
 const IID_IAGILE_OBJECT: G = g(0x94ea2b94_e9cc_49e0_c0ff_ee64ca8f5b90);
 const IID_IACTIVATE_AUDIO_INTERFACE_COMPLETION_HANDLER: G =
@@ -176,7 +178,8 @@ pub(crate) struct BitmapInfoHeader {
     pub(crate) clr_important: u32,
 }
 
-#[repr(C)]
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
 struct WaveFormatEx {
     format_tag: u16,
     channels: u16,
@@ -200,7 +203,8 @@ const PKEY_DEVICE_FRIENDLY_NAME: PropertyKey = PropertyKey {
     pid: 14,
 };
 
-#[repr(C)]
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
 struct WaveFormatExtensible {
     format: WaveFormatEx,
     valid_bits_per_sample: u16,
@@ -215,9 +219,14 @@ const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: G = G(0x0000_0003, 0x0000, 0x0010, [0x80,
 /// `IAudioClient::GetMixFormat`, extracting `(channels, sample_rate, bits, is_float, channel_mask)`.
 /// Preserves the actual native channel count reported by the OS without artificial clamping.
 unsafe fn parse_wasapi_mix_format(fmt_ptr: P) -> (u16, u32, u16, bool, u32) {
-    let w = &*(fmt_ptr as *const WaveFormatEx);
-    let (is_float, channel_mask) = if w.format_tag == 0xFFFE && w.cb_size >= 22 {
-        let ext = &*(fmt_ptr as *const WaveFormatExtensible);
+    let w = std::ptr::read_unaligned(fmt_ptr as *const WaveFormatEx);
+    let format_tag = w.format_tag;
+    let cb_size = w.cb_size;
+    let channels = w.channels;
+    let samples_per_sec = w.samples_per_sec;
+    let bits_per_sample = w.bits_per_sample;
+    let (is_float, channel_mask) = if format_tag == 0xFFFE && cb_size >= 22 {
+        let ext = std::ptr::read_unaligned(fmt_ptr as *const WaveFormatExtensible);
         let sub = ext.sub_format;
         let is_f = sub.0 == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.0
             && sub.1 == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.1
@@ -225,9 +234,9 @@ unsafe fn parse_wasapi_mix_format(fmt_ptr: P) -> (u16, u32, u16, bool, u32) {
             && sub.3 == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.3;
         (is_f, ext.channel_mask)
     } else {
-        (w.format_tag == 3, 0u32)
+        (format_tag == 3, 0u32)
     };
-    (w.channels.max(1), w.samples_per_sec.max(8_000), w.bits_per_sample, is_float, channel_mask)
+    (channels.max(1), samples_per_sec.max(8_000), bits_per_sample, is_float, channel_mask)
 }
 
 /// Decode one WASAPI capture packet of `frames` frames across all native
@@ -1468,12 +1477,21 @@ fn guid_eq(a: &G, b: &G) -> bool {
 }
 
 /// Ensure COM is initialized on the calling thread (`COINIT_MULTITHREADED` if
-/// uninitialized; tolerates `S_FALSE` and `RPC_E_CHANGED_MODE`).
+/// uninitialized; tolerates `S_FALSE` and `RPC_E_CHANGED_MODE`). Uses a
+/// thread-local fast path so per-packet polling incurs no OS call overhead.
 fn ensure_com_initialized() {
-    // SAFETY: null reserved pointer and COINIT_MULTITHREADED (0) initialize COM on this thread.
-    unsafe {
-        let _ = CoInitializeEx(nil(), 0);
+    thread_local! {
+        static THREAD_COM_INITIALIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
+    THREAD_COM_INITIALIZED.with(|flag| {
+        if !flag.get() {
+            // SAFETY: null reserved pointer and COINIT_MULTITHREADED (0) initialize COM on this thread.
+            unsafe {
+                let _ = CoInitializeEx(nil(), 0);
+            }
+            flag.set(true);
+        }
+    });
 }
 
 #[repr(C)]
@@ -1698,6 +1716,18 @@ fn windows_process_exe_name(pid: u32) -> Option<String> {
     }
 }
 
+/// Standard Windows `dwChannelMask` for common channel counts (`0` when unspecified).
+fn default_channel_mask(channels: u16) -> u32 {
+    match channels {
+        1 => 0x0000_0004, // FC
+        2 => 0x0000_0003, // FL | FR
+        4 => 0x0000_0033, // FL | FR | BL | BR
+        6 => 0x0000_003F, // 5.1: FL | FR | FC | LFE | BL | BR
+        8 => 0x0000_063F, // 7.1: FL | FR | FC | LFE | BL | BR | SL | SR
+        _ => 0,
+    }
+}
+
 fn default_render_mix_format() -> Option<(u16, u32, u16, bool, u32)> {
     let enumerator = co_create_mmdevice_enumerator().ok()?;
     let mut device = Com::default();
@@ -1785,6 +1815,19 @@ impl WasapiLoopback {
     /// child processes is captured (`PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`).
     /// When `false`, audio from every process EXCEPT `process_id`'s tree is captured.
     pub fn open_process(process_id: u32, include_tree: bool) -> R<Self> {
+        Self::open_process_with_format(process_id, include_tree, 0, 0)
+    }
+
+    /// Open a Windows per-process WASAPI loopback capture for `process_id`,
+    /// preferring `requested_channels` / `requested_sample_rate` when non-zero
+    /// (falling back to the default render endpoint's native mix format and
+    /// 48 kHz stereo float if the OS rejects the requested layout).
+    pub fn open_process_with_format(
+        process_id: u32,
+        include_tree: bool,
+        requested_channels: u16,
+        requested_sample_rate: u32,
+    ) -> R<Self> {
         if process_id == 0 {
             return Err("Windows per-process audio loopback requires a non-zero process id".into());
         }
@@ -1876,19 +1919,38 @@ impl WasapiLoopback {
         let client = Com(std::mem::replace(&mut send_client.0, nil()));
 
         // Process-loopback IAudioClient does not implement GetMixFormat (E_NOTIMPL);
-        // initialize with the active render endpoint's native sample rate and
-        // channel count as 32-bit IEEE float, falling back to 48 kHz stereo float
-        // if the OS rejects the multichannel layout.
+        // initialize with the requested multichannel/rate layout (when specified),
+        // then the active render endpoint's native sample rate and channel count as
+        // 32-bit IEEE float, falling back to 48 kHz stereo float if needed.
         let (pref_channels, pref_rate, _pref_bits, _pref_float, pref_mask) =
             default_render_mix_format().unwrap_or((2, 48_000, 32, true, 0x3));
-        let candidates: Vec<(u16, u32, u32)> = if pref_channels != 2 || pref_rate != 48_000 {
-            vec![
-                (pref_channels.max(1), pref_rate.max(8_000), pref_mask),
-                (2, 48_000, 0x3),
-            ]
-        } else {
-            vec![(2, 48_000, 0x3)]
-        };
+        let mut candidates: Vec<(u16, u32, u32)> = Vec::new();
+        if requested_channels > 0 || requested_sample_rate > 0 {
+            let req_ch = if requested_channels > 0 {
+                requested_channels
+            } else {
+                pref_channels.max(1)
+            };
+            let req_rate = if requested_sample_rate > 0 {
+                requested_sample_rate.max(8_000)
+            } else {
+                pref_rate.max(8_000)
+            };
+            let req_mask = if req_ch == pref_channels && pref_mask != 0 {
+                pref_mask
+            } else {
+                default_channel_mask(req_ch)
+            };
+            candidates.push((req_ch, req_rate, req_mask));
+        }
+        let pref_candidate = (pref_channels.max(1), pref_rate.max(8_000), pref_mask);
+        if !candidates.contains(&pref_candidate) {
+            candidates.push(pref_candidate);
+        }
+        let stereo_fallback = (2u16, 48_000u32, 0x3u32);
+        if !candidates.contains(&stereo_fallback) {
+            candidates.push(stereo_fallback);
+        }
 
         let mut initialized = None;
         let mut last_hr = E_FAIL;
@@ -1897,13 +1959,13 @@ impl WasapiLoopback {
             let avg_bytes = rate.saturating_mul(u32::from(block_align));
             let ext = WaveFormatExtensible {
                 format: WaveFormatEx {
-                    format_tag: if ch > 2 || mask != 0 { 0xFFFE } else { 3 },
+                    format_tag: 0xFFFE,
                     channels: ch,
                     samples_per_sec: rate,
                     avg_bytes_per_sec: avg_bytes,
                     block_align,
                     bits_per_sample: 32,
-                    cb_size: if ch > 2 || mask != 0 { 22 } else { 0 },
+                    cb_size: 22,
                 },
                 valid_bits_per_sample: 32,
                 channel_mask: mask,
@@ -1918,32 +1980,39 @@ impl WasapiLoopback {
                 bits_per_sample: 32,
                 cb_size: 0,
             };
-            let fmt_ptr: P = if ch > 2 || mask != 0 {
-                &ext as *const WaveFormatExtensible as P
+            let format_ptrs: Vec<P> = if ch > 2 {
+                vec![&ext as *const WaveFormatExtensible as P]
+            } else if mask != 0 {
+                vec![
+                    &ext as *const WaveFormatExtensible as P,
+                    &plain as *const WaveFormatEx as P,
+                ]
             } else {
-                &plain as *const WaveFormatEx as P
+                vec![&plain as *const WaveFormatEx as P]
             };
-            for flags in [
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                AUDCLNT_STREAMFLAGS_LOOPBACK
-                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            ] {
-                let hr = vcall!(
-                    client,
-                    3,
-                    u32 => AUDCLNT_SHAREMODE_SHARED,
-                    u32 => flags,
-                    i64 => 10_000_000,
-                    i64 => 0,
-                    P => fmt_ptr,
-                    P => nil()
-                );
-                if hr >= 0 {
-                    initialized = Some((ch, rate, mask));
-                    break 'outer;
+            for fmt_ptr in format_ptrs {
+                for flags in [
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK
+                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                ] {
+                    let hr = vcall!(
+                        client,
+                        3,
+                        u32 => AUDCLNT_SHAREMODE_SHARED,
+                        u32 => flags,
+                        i64 => 10_000_000,
+                        i64 => 0,
+                        P => fmt_ptr,
+                        P => nil()
+                    );
+                    if hr >= 0 {
+                        initialized = Some((ch, rate, mask));
+                        break 'outer;
+                    }
+                    last_hr = hr;
                 }
-                last_hr = hr;
             }
         }
         let Some((channels, sample_rate, channel_mask)) = initialized else {
@@ -2086,6 +2155,7 @@ impl WasapiLoopback {
     /// native sample rate, and full 32-bit float dynamic range without folding to
     /// stereo or resampling to 48 kHz.
     pub fn read_native_f32(&self) -> Vec<f32> {
+        ensure_com_initialized();
         let mut native_src: Vec<f32> = Vec::new();
         let ch = usize::from(self.channels.max(1));
         let bytes_per_sample = usize::from((self.bits / 8).max(1));
@@ -2145,6 +2215,7 @@ impl WasapiLoopback {
     }
 
     fn drain_native_i16(&self) -> Vec<i16> {
+        ensure_com_initialized();
         let mut native_src: Vec<i16> = Vec::new();
         let ch = usize::from(self.channels.max(1));
         let bytes_per_sample = usize::from((self.bits / 8).max(1));
@@ -2655,6 +2726,7 @@ impl WasapiMicCapture {
     /// native sample rate, and full 32-bit float dynamic range without folding to
     /// stereo or resampling to 48 kHz.
     pub fn read_native_f32(&self) -> Vec<f32> {
+        ensure_com_initialized();
         let mut native_src: Vec<f32> = Vec::new();
         let ch = usize::from(self.channels.max(1));
         let bytes_per_sample = usize::from((self.bits / 8).max(1));
@@ -2714,6 +2786,7 @@ impl WasapiMicCapture {
     }
 
     fn drain_native_i16(&self) -> Vec<i16> {
+        ensure_com_initialized();
         let mut native_src: Vec<i16> = Vec::new();
         let ch = usize::from(self.channels.max(1));
         let bytes_per_sample = usize::from((self.bits / 8).max(1));
@@ -3574,5 +3647,302 @@ mod tests {
         assert!(loopback.channels() >= 1);
         assert_eq!(loopback.bits_per_sample(), 32);
         let _samples = loopback.read_native_f32();
+    }
+
+    #[test]
+    fn wave_format_structs_match_packed_win32_abi_layout() {
+        assert_eq!(
+            std::mem::size_of::<WaveFormatEx>(),
+            18,
+            "WAVEFORMATEX must be 18 bytes (pshpack1.h)"
+        );
+        assert_eq!(
+            std::mem::size_of::<WaveFormatExtensible>(),
+            40,
+            "WAVEFORMATEXTENSIBLE must be 40 bytes (18 + 22)"
+        );
+        // Build a raw 40-byte Win32 WAVEFORMATEXTENSIBLE matching Windows GetMixFormat:
+        // 8ch, 96 kHz, 32-bit IEEE float, channel_mask 0x063F.
+        let mut raw = [0u8; 40];
+        raw[0..2].copy_from_slice(&0xFFFEu16.to_le_bytes()); // wFormatTag
+        raw[2..4].copy_from_slice(&8u16.to_le_bytes()); // nChannels
+        raw[4..8].copy_from_slice(&96_000u32.to_le_bytes()); // nSamplesPerSec
+        raw[8..12].copy_from_slice(&(96_000u32 * 32).to_le_bytes()); // nAvgBytesPerSec
+        raw[12..14].copy_from_slice(&32u16.to_le_bytes()); // nBlockAlign
+        raw[14..16].copy_from_slice(&32u16.to_le_bytes()); // wBitsPerSample
+        raw[16..18].copy_from_slice(&22u16.to_le_bytes()); // cbSize
+        raw[18..20].copy_from_slice(&32u16.to_le_bytes()); // wValidBitsPerSample (offset 18!)
+        raw[20..24].copy_from_slice(&0x063Fu32.to_le_bytes()); // dwChannelMask (offset 20!)
+        // SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT at offset 24..40
+        raw[24..28].copy_from_slice(&0x0000_0003u32.to_le_bytes());
+        raw[28..30].copy_from_slice(&0x0000u16.to_le_bytes());
+        raw[30..32].copy_from_slice(&0x0010u16.to_le_bytes());
+        raw[32..40].copy_from_slice(&[0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]);
+
+        let parsed = unsafe { parse_wasapi_mix_format(raw.as_ptr() as P) };
+        assert_eq!(parsed, (8, 96_000, 32, true, 0x063F));
+    }
+
+    fn goertzel_power(samples: &[f32], channels: usize, channel: usize, rate: u32, freq_hz: f32) -> f64 {
+        let n = samples.len() / channels;
+        if n == 0 {
+            return 0.0;
+        }
+        let omega = 2.0 * std::f64::consts::PI * (freq_hz as f64) / (rate as f64);
+        let coeff = 2.0 * omega.cos();
+        let mut s_prev = 0.0f64;
+        let mut s_prev2 = 0.0f64;
+        for frame in 0..n {
+            let x = samples[frame * channels + channel] as f64;
+            let s = x + coeff * s_prev - s_prev2;
+            s_prev2 = s_prev;
+            s_prev = s;
+        }
+        let power = s_prev2 * s_prev2 + s_prev * s_prev - coeff * s_prev * s_prev2;
+        power / ((n as f64) * (n as f64))
+    }
+
+    /// Spawn a short real WASAPI shared-mode render stream in this process playing
+    /// distinct sine frequencies on each channel (low amplitude 0.15) until `stop` is set.
+    fn spawn_wasapi_test_tone(
+        channels: u16,
+        rate: u32,
+        freqs: Vec<f32>,
+        amplitude: f32,
+        stop: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<R<(u16, u32)>> {
+        std::thread::spawn(move || {
+            ensure_com_initialized();
+            let enumerator = co_create_mmdevice_enumerator()
+                .map_err(|hr| format!("CoCreateInstance(MMDeviceEnumerator): 0x{:08x}", hr as u32))?;
+            let mut device = Com::default();
+            let hr = vcall!(
+                enumerator,
+                4,
+                u32 => EDATAFLOW_RENDER,
+                u32 => EROLE_CONSOLE,
+                *mut P => &mut device.0
+            );
+            if hr < 0 || device.0.is_null() {
+                return Err(format!("GetDefaultAudioEndpoint failed: 0x{:08x}", hr as u32));
+            }
+            let mut client = Com::default();
+            let hr = vcall!(
+                device,
+                3,
+                *const G => &IID_IAUDIO_CLIENT,
+                u32 => 23,
+                P => nil(),
+                *mut P => &mut client.0
+            );
+            if hr < 0 || client.0.is_null() {
+                return Err(format!("Activate(IAudioClient) failed: 0x{:08x}", hr as u32));
+            }
+
+            let block_align = channels.saturating_mul(4);
+            let avg_bytes = rate.saturating_mul(u32::from(block_align));
+            let mask = default_channel_mask(channels);
+            let ext = WaveFormatExtensible {
+                format: WaveFormatEx {
+                    format_tag: 0xFFFE,
+                    channels,
+                    samples_per_sec: rate,
+                    avg_bytes_per_sec: avg_bytes,
+                    block_align,
+                    bits_per_sample: 32,
+                    cb_size: 22,
+                },
+                valid_bits_per_sample: 32,
+                channel_mask: mask,
+                sub_format: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+            };
+            let hr = vcall!(
+                client,
+                3,
+                u32 => AUDCLNT_SHAREMODE_SHARED,
+                u32 => AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                i64 => 2_000_000,
+                i64 => 0,
+                P => &ext as *const WaveFormatExtensible as P,
+                P => nil()
+            );
+            if hr < 0 {
+                return Err(format!(
+                    "WASAPI render Initialize({channels}ch @ {rate}Hz) failed: 0x{:08x}",
+                    hr as u32
+                ));
+            }
+
+            let mut buf_frames = 0u32;
+            let hr = vcall!(client, 4, *mut u32 => &mut buf_frames);
+            if hr < 0 || buf_frames == 0 {
+                return Err(format!("GetBufferSize failed: 0x{:08x}", hr as u32));
+            }
+            let mut render = Com::default();
+            let hr = vcall!(
+                client,
+                14,
+                *const G => &IID_IAUDIO_RENDER_CLIENT,
+                *mut P => &mut render.0
+            );
+            if hr < 0 || render.0.is_null() {
+                return Err(format!("GetService(IAudioRenderClient) failed: 0x{:08x}", hr as u32));
+            }
+            let hr = vcall!(client, 10);
+            if hr < 0 {
+                return Err(format!("IAudioClient::Start(render) failed: 0x{:08x}", hr as u32));
+            }
+
+            let ch = usize::from(channels);
+            let mut phase_frame = 0u64;
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                let mut padding = 0u32;
+                if vcall!(client, 6, *mut u32 => &mut padding) < 0 {
+                    break;
+                }
+                let avail = buf_frames.saturating_sub(padding);
+                if avail == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    continue;
+                }
+                let mut data_ptr: P = nil();
+                if vcall!(render, 3, u32 => avail, *mut P => &mut data_ptr) < 0 || data_ptr.is_null() {
+                    break;
+                }
+                let slice = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        data_ptr as *mut f32,
+                        (avail as usize) * ch,
+                    )
+                };
+                for f in 0..(avail as usize) {
+                    let t = (phase_frame + f as u64) as f32 / (rate as f32);
+                    for c in 0..ch {
+                        let freq = freqs[c % freqs.len()];
+                        slice[f * ch + c] =
+                            (2.0 * std::f32::consts::PI * freq * t).sin() * amplitude;
+                    }
+                }
+                phase_frame += avail as u64;
+                let _ = vcall!(render, 4, u32 => avail, u32 => 0);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let _ = vcall!(client, 11);
+            Ok((channels, rate))
+        })
+    }
+
+    #[test]
+    fn windows_live_per_process_and_desktop_loopback_capture_real_multichannel_audio() {
+        let pid = std::process::id();
+
+        // 1. Live stereo capture (desktop monitor + per-process INCLUDE + per-process EXCLUDE)
+        //    with distinct channel frequencies (Ch0 = 440 Hz, Ch1 = 880 Hz).
+        let stop = Arc::new(AtomicBool::new(false));
+        let player = spawn_wasapi_test_tone(2, 48_000, vec![440.0, 880.0], 0.15, stop.clone());
+
+        let monitor = WasapiLoopback::open_result()
+            .expect("default Windows desktop monitor loopback should open");
+        let proc_inc = WasapiLoopback::open_process(pid, true)
+            .expect("Windows per-process INCLUDE loopback should open");
+        let proc_exc = WasapiLoopback::open_process(pid, false)
+            .expect("Windows per-process EXCLUDE loopback should open");
+
+        let mut mon_samples = Vec::new();
+        let mut inc_samples = Vec::new();
+        let mut exc_samples = Vec::new();
+        let start = Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(350) {
+            mon_samples.extend_from_slice(&monitor.read_native_f32());
+            inc_samples.extend_from_slice(&proc_inc.read_native_f32());
+            exc_samples.extend_from_slice(&proc_exc.read_native_f32());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        player.join().unwrap().expect("WASAPI stereo tone render should succeed");
+
+        let mon_ch = usize::from(monitor.channels());
+        let inc_ch = usize::from(proc_inc.channels());
+        assert!(mon_samples.len() >= mon_ch * 2_000, "desktop loopback captured too few samples: {}", mon_samples.len());
+        assert!(inc_samples.len() >= inc_ch * 2_000, "process INCLUDE loopback captured too few samples: {}", inc_samples.len());
+
+        let inc_peak = inc_samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(inc_peak > 0.02, "per-process INCLUDE loopback captured near-silence: peak={inc_peak}");
+
+        // Verify channel separation and real frequency content in per-process capture:
+        // Ch0 carries 440 Hz, Ch1 carries 880 Hz (and NOT off-band 1750 Hz).
+        let p_ch0_440 = goertzel_power(&inc_samples, inc_ch, 0, proc_inc.sample_rate(), 440.0);
+        let p_ch0_off = goertzel_power(&inc_samples, inc_ch, 0, proc_inc.sample_rate(), 1750.0);
+        assert!(
+            p_ch0_440 > p_ch0_off * 10.0,
+            "per-process ch0 should contain 440 Hz tone (440={p_ch0_440}, 1750={p_ch0_off})"
+        );
+        if inc_ch >= 2 {
+            let p_ch1_880 = goertzel_power(&inc_samples, inc_ch, 1, proc_inc.sample_rate(), 880.0);
+            let p_ch1_off = goertzel_power(&inc_samples, inc_ch, 1, proc_inc.sample_rate(), 1750.0);
+            assert!(
+                p_ch1_880 > p_ch1_off * 10.0,
+                "per-process ch1 should contain 880 Hz tone (880={p_ch1_880}, 1750={p_ch1_off})"
+            );
+            let p_ch0_880 = goertzel_power(&inc_samples, inc_ch, 0, proc_inc.sample_rate(), 880.0);
+            assert!(
+                p_ch0_440 > p_ch0_880 * 5.0,
+                "ch0 must isolate 440 Hz over ch1's 880 Hz (440={p_ch0_440}, 880={p_ch0_880})"
+            );
+        }
+
+        // Verify real desktop monitor loopback also captured the live tone.
+        let mon_ch0_440 = goertzel_power(&mon_samples, mon_ch, 0, monitor.sample_rate(), 440.0);
+        let mon_ch0_off = goertzel_power(&mon_samples, mon_ch, 0, monitor.sample_rate(), 1750.0);
+        assert!(
+            mon_ch0_440 > mon_ch0_off * 5.0,
+            "desktop monitor loopback ch0 should contain 440 Hz tone (440={mon_ch0_440}, 1750={mon_ch0_off})"
+        );
+
+        // Verify per-process EXCLUDE loopback excluded our own process's 440 Hz tone.
+        if !exc_samples.is_empty() {
+            let exc_ch = usize::from(proc_exc.channels());
+            let exc_440 = goertzel_power(&exc_samples, exc_ch, 0, proc_exc.sample_rate(), 440.0);
+            assert!(
+                exc_440 < p_ch0_440 * 0.1,
+                "per-process EXCLUDE should suppress our own PID's 440 Hz tone (exc={exc_440}, inc={p_ch0_440})"
+            );
+        }
+
+        // 2. Live 6-channel (5.1) multichannel per-process loopback capture!
+        let stop6 = Arc::new(AtomicBool::new(false));
+        let player6 = spawn_wasapi_test_tone(
+            6,
+            48_000,
+            vec![330.0, 440.0, 550.0, 660.0, 770.0, 880.0],
+            0.12,
+            stop6.clone(),
+        );
+        let proc_6ch = WasapiLoopback::open_process_with_format(pid, true, 6, 48_000)
+            .expect("Windows per-process 6-channel loopback should open");
+        eprintln!(
+            "LIVE 6ch process loopback opened: {} ch @ {} Hz (mask=0x{:x})",
+            proc_6ch.channels(),
+            proc_6ch.sample_rate(),
+            proc_6ch.channel_mask()
+        );
+        let mut samples_6ch = Vec::new();
+        let start6 = Instant::now();
+        while start6.elapsed() < std::time::Duration::from_millis(350) {
+            samples_6ch.extend_from_slice(&proc_6ch.read_native_f32());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        stop6.store(true, std::sync::atomic::Ordering::Release);
+        player6.join().unwrap().expect("WASAPI 6ch tone render should succeed");
+        let ch6 = usize::from(proc_6ch.channels());
+        let peak6 = samples_6ch.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        eprintln!(
+            "LIVE 6ch captured {} samples ({} frames), peak={peak6:.4}",
+            samples_6ch.len(),
+            samples_6ch.len() / ch6.max(1)
+        );
+        assert_eq!(proc_6ch.channels(), 6, "per-process loopback must capture all 6 channels");
+        assert!(samples_6ch.len() >= 6 * 2_000);
+        assert!(peak6 > 0.01, "6ch per-process loopback captured silence: peak={peak6}");
     }
 }
