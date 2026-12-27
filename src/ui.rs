@@ -3582,6 +3582,92 @@ mod ui_tests {
     }
 
     #[test]
+    fn settings_ui_failed_camera_configuration_preserves_previous_settings() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("settings-ui-camera-atomic");
+        let scenes = serde_json::json!({
+            "version": 1,
+            "active": 0,
+            "scenes": [
+                {"name": "Front", "width": 128, "height": 96, "layers": []},
+                {"name": "Side", "width": 128, "height": 96, "layers": []}
+            ]
+        });
+        fs::write(data.path.join("capture-scenes"), scenes.to_string()).unwrap();
+
+        let mut app = App::try_new(start(true)).expect("load app");
+        app.apply_studio_json_setting("output.virtual_camera_scene", "Front")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_source", "scene")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_enabled", "true")
+            .unwrap();
+
+        let prev_status = app.status.clone();
+        let err = app
+            .apply_studio_json_setting("output.virtual_camera_scene", "DoesNotExist")
+            .expect_err("nonexistent pinned scene must fail while camera is enabled");
+        assert!(err.contains("DoesNotExist"), "{err}");
+        assert_eq!(
+            app.studio_settings
+                .get_text("output.virtual_camera_scene")
+                .unwrap(),
+            "Front"
+        );
+        assert_eq!(
+            app.studio_settings
+                .get_text("output.virtual_camera_source")
+                .unwrap(),
+            "scene"
+        );
+        assert!(app
+            .studio_settings
+            .get_bool("output.virtual_camera_enabled")
+            .unwrap());
+        assert_eq!(app.status, prev_status);
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(disk.get_text("output.virtual_camera_scene").unwrap(), "Front");
+        assert_eq!(disk.get_text("output.virtual_camera_source").unwrap(), "scene");
+        assert!(disk.get_bool("output.virtual_camera_enabled").unwrap());
+
+        // Switching to "program", setting a missing scene name while inactive, then attempting
+        // to switch source back to "scene" must fail and keep "program" in UI and studio.json.
+        app.apply_studio_json_setting("output.virtual_camera_source", "program")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_scene", "DoesNotExist")
+            .unwrap();
+        let source_err = app
+            .apply_studio_json_setting("output.virtual_camera_source", "scene")
+            .expect_err("switching source to scene with missing target must fail");
+        assert!(source_err.contains("DoesNotExist"), "{source_err}");
+        assert_eq!(
+            app.studio_settings
+                .get_text("output.virtual_camera_source")
+                .unwrap(),
+            "program"
+        );
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(disk.get_text("output.virtual_camera_source").unwrap(), "program");
+
+        // Disabling camera, switching source to scene with missing target, then trying to
+        // enable must fail and leave output.virtual_camera_enabled = false in UI and studio.json.
+        app.apply_studio_json_setting("output.virtual_camera_enabled", "false")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_source", "scene")
+            .unwrap();
+        let enable_err = app
+            .apply_studio_json_setting("output.virtual_camera_enabled", "true")
+            .expect_err("enabling camera with missing pinned scene must fail");
+        assert!(enable_err.contains("DoesNotExist"), "{enable_err}");
+        assert!(!app
+            .studio_settings
+            .get_bool("output.virtual_camera_enabled")
+            .unwrap());
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert!(!disk.get_bool("output.virtual_camera_enabled").unwrap());
+    }
+
+    #[test]
     fn capture_tab_picker_wiring_controls_coordinates_and_six_plus_displays_no_overlap() {
         let _env_lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("capture-picker-gui");

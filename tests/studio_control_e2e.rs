@@ -479,9 +479,12 @@ fn stream_commands_reach_a_loopback_video_receiver_without_an_implicit_recording
     assert!(client.request("stream_stop", json!({}))["error"].is_object());
 }
 
+static VCAM_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(windows)]
 #[test]
 fn program_camera_publishes_composed_pixels_and_reports_device_separately() {
+    let _vcam_guard = VCAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use disc_os_ffi::vcam_win::{probe_windows_virtual_camera, WindowsVirtualCameraReader};
     let mapping = probe_windows_virtual_camera().shared_mapping_name;
     let dir = data("camera");
@@ -554,6 +557,7 @@ fn program_camera_publishes_composed_pixels_and_reports_device_separately() {
 #[cfg(windows)]
 #[test]
 fn virtual_camera_source_switches_between_program_preview_and_pinned_scene() {
+    let _vcam_guard = VCAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use disc_os_ffi::vcam_win::{probe_windows_virtual_camera, WindowsVirtualCameraReader};
     let mapping = probe_windows_virtual_camera().shared_mapping_name;
     let dir = data("camera-source");
@@ -701,4 +705,252 @@ fn remote_command_limit_is_configurable_via_cli_settings_and_uncapped_in_yolo() 
     let reply_zero: Value = serde_json::from_slice(&client_zero.read(129)).unwrap();
     assert_eq!(reply_zero["id"], 99);
     assert_eq!(reply_zero["result"]["scene"]["name"], "Front");
+}
+
+#[test]
+fn failed_camera_configuration_preserves_previous_working_settings() {
+    let _vcam_guard = VCAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = data("camera-atomic");
+    let mut settings = [""; 11];
+    settings[9] = "true";
+    fs::write(dir.join("settings"), settings.join("\n")).unwrap();
+    let reserve = || TcpListener::bind("127.0.0.1:0").unwrap();
+    let (rpc_sock, remote_sock) = (reserve(), reserve());
+    let rpc_port = rpc_sock.local_addr().unwrap().port();
+    let remote_addr = remote_sock.local_addr().unwrap();
+    fs::write(
+        dir.join("studio.json"),
+        json!({"overrides":{
+            "output.replay_buffer_enabled": false,
+            "video.fps_num": 15,
+            "video.fps_den": 1,
+            "studio.remote_enabled": true,
+            "studio.remote_port": remote_addr.port()
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    drop((rpc_sock, remote_sock));
+
+    let mut child = process(&dir)
+        .args(["--serve", &rpc_port.to_string()])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut banner = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut banner)
+        .unwrap();
+    let key = fs::read_to_string(dir.join("server.key"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let server = Server {
+        child,
+        addr: remote_addr.to_string(),
+        key: key.clone(),
+    };
+    let mut ws = server.client();
+
+    let mcp_rpc = |method: &str, params: Value| -> Value {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+            .to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", rpc_port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{rpc_port}\r\nAuthorization: Bearer {key}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        let payload = raw.split_once("\r\n\r\n").expect("HTTP body").1;
+        serde_json::from_str(payload).unwrap_or_else(|e| panic!("bad MCP JSON: {e}: {raw}"))
+    };
+
+    let read_disk_overrides = || -> Value {
+        let doc: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("studio.json")).unwrap()).unwrap();
+        doc["overrides"].clone()
+    };
+
+    // Establish a working virtual camera configuration pinned to "Front" with preview cued to "Front".
+    ws.call("capture_start", json!({"name": "camera-atomic"}));
+    let working = ws.call(
+        "studio_camera",
+        json!({
+            "enabled": true,
+            "source": "scene",
+            "scene": "Front",
+            "preview_scene": "Front"
+        }),
+    );
+    assert_eq!(working["enabled"], true);
+    assert_eq!(working["source"], "scene");
+    assert_eq!(working["scene"], "Front");
+    assert_eq!(working["preview_scene"], "Front");
+
+    #[cfg(windows)]
+    {
+        use disc_os_ffi::vcam_win::{probe_windows_virtual_camera, WindowsVirtualCameraReader};
+        let mapping = probe_windows_virtual_camera().shared_mapping_name;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(reader) = WindowsVirtualCameraReader::open_named(&mapping) {
+                if let Some((w, h, _, pixels)) = reader.read_latest() {
+                    if (w, h) == (128, 96) && pixels[..3] == [0, 0, 255] {
+                        break;
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Expected Front red frame over virtual camera IPC"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    // 1. Multi-field studio_camera request with an invalid pinned scene must fail atomically:
+    // neither preview_scene, source, nor scene may be mutated or persisted.
+    let bad_multi = ws.request(
+        "studio_camera",
+        json!({
+            "preview_scene": "Side",
+            "source": "scene",
+            "scene": "DoesNotExist"
+        }),
+    );
+    assert!(bad_multi["error"].is_object(), "{bad_multi}");
+    let after_multi = ws.call("studio_camera", json!({}));
+    assert_eq!(after_multi["enabled"], true);
+    assert_eq!(after_multi["source"], "scene");
+    assert_eq!(after_multi["scene"], "Front");
+    assert_eq!(after_multi["preview_scene"], "Front");
+    let disk_after_multi = read_disk_overrides();
+    assert_eq!(disk_after_multi["output.virtual_camera_enabled"], true);
+    assert_eq!(disk_after_multi["output.virtual_camera_source"], "scene");
+    assert_eq!(disk_after_multi["output.virtual_camera_scene"], "Front");
+
+    // 2. Multi-field studio_camera request with valid scene + invalid source must not persist scene.
+    let bad_source = ws.request(
+        "studio_camera",
+        json!({"scene": "Side", "source": "invalid_bus"}),
+    );
+    assert!(bad_source["error"].is_object(), "{bad_source}");
+    let disk_after_source = read_disk_overrides();
+    assert_eq!(disk_after_source["output.virtual_camera_source"], "scene");
+    assert_eq!(disk_after_source["output.virtual_camera_scene"], "Front");
+
+    // 3. MCP tools/call settings_set with an invalid pinned scene while enabled on "scene"
+    // must fail without persisting the invalid scene name.
+    let bad_settings_set = mcp_rpc(
+        "tools/call",
+        json!({
+            "name": "settings_set",
+            "arguments": {"key": "output.virtual_camera_scene", "value": "DoesNotExist"}
+        }),
+    );
+    assert_eq!(
+        bad_settings_set["result"]["isError"], true,
+        "{bad_settings_set}"
+    );
+    let disk_after_settings_set = read_disk_overrides();
+    assert_eq!(
+        disk_after_settings_set["output.virtual_camera_scene"],
+        "Front"
+    );
+
+    // 4. Switch to "program", store a nonexistent scene name while inactive, then attempt
+    // switching source to "scene" via both settings_set and dotted settings.set — both must
+    // fail and leave source = "program" persisted on disk and live.
+    let prog = ws.call("studio_camera", json!({"source": "program"}));
+    assert_eq!(prog["source"], "program");
+    let set_inactive_scene = mcp_rpc(
+        "tools/call",
+        json!({
+            "name": "settings_set",
+            "arguments": {"key": "output.virtual_camera_scene", "value": "DoesNotExist"}
+        }),
+    );
+    assert_eq!(
+        set_inactive_scene["result"]["isError"], false,
+        "{set_inactive_scene}"
+    );
+    let bad_switch_mcp = mcp_rpc(
+        "tools/call",
+        json!({
+            "name": "settings_set",
+            "arguments": {"key": "output.virtual_camera_source", "value": "scene"}
+        }),
+    );
+    assert_eq!(
+        bad_switch_mcp["result"]["isError"], true,
+        "{bad_switch_mcp}"
+    );
+    assert_eq!(
+        read_disk_overrides()["output.virtual_camera_source"],
+        "program"
+    );
+
+    let bad_switch_dotted = mcp_rpc(
+        "settings.set",
+        json!({"key": "output.virtual_camera_source", "value": "scene"}),
+    );
+    assert!(bad_switch_dotted["error"].is_object(), "{bad_switch_dotted}");
+    assert_eq!(
+        read_disk_overrides()["output.virtual_camera_source"],
+        "program"
+    );
+    assert_eq!(ws.call("studio_camera", json!({}))["source"], "program");
+
+    // 5. Disable camera, configure invalid source+scene while disabled, then verify enabling
+    // fails atomically across studio_camera, MCP settings_set, and CLI --settings-set.
+    ws.call("studio_camera", json!({"enabled": false}));
+    ws.call(
+        "studio_camera",
+        json!({"source": "scene", "scene": "DoesNotExist"}),
+    );
+    assert!(ws.request("studio_camera", json!({"enabled": true}))["error"].is_object());
+    assert_eq!(read_disk_overrides()["output.virtual_camera_enabled"], false);
+
+    let bad_enable_mcp = mcp_rpc(
+        "tools/call",
+        json!({
+            "name": "settings_set",
+            "arguments": {"key": "output.virtual_camera_enabled", "value": true}
+        }),
+    );
+    assert_eq!(bad_enable_mcp["result"]["isError"], true, "{bad_enable_mcp}");
+    assert_eq!(read_disk_overrides()["output.virtual_camera_enabled"], false);
+
+    let cli_enable = process(&dir)
+        .args(["--settings-set", "output.virtual_camera_enabled=true"])
+        .output()
+        .unwrap();
+    assert!(
+        !cli_enable.status.success(),
+        "CLI --settings-set must reject enabling virtual camera on missing scene"
+    );
+    assert_eq!(read_disk_overrides()["output.virtual_camera_enabled"], false);
+
+    // 6. A complete valid multi-field studio_camera request replacing the bad scene succeeds
+    // atomically even when the previously persisted inactive scene was invalid.
+    let recovered = ws.call(
+        "studio_camera",
+        json!({"enabled": true, "source": "scene", "scene": "Side"}),
+    );
+    assert_eq!(recovered["enabled"], true);
+    assert_eq!(recovered["source"], "scene");
+    assert_eq!(recovered["scene"], "Side");
+    let disk_recovered = read_disk_overrides();
+    assert_eq!(disk_recovered["output.virtual_camera_enabled"], true);
+    assert_eq!(disk_recovered["output.virtual_camera_source"], "scene");
+    assert_eq!(disk_recovered["output.virtual_camera_scene"], "Side");
+
+    ws.call("studio_camera", json!({"enabled": false}));
+    ws.call("capture_stop", json!({}));
 }

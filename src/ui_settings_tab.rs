@@ -145,6 +145,9 @@ impl App {
             return Err(format!("{key} requires a finite number"));
         }
         let changing_encode_device = key == "enc.device";
+        let changing_camera = key.starts_with("output.virtual_camera_");
+        let previous_settings = changing_camera.then(|| self.studio_settings.clone());
+        let previous_status = changing_camera.then(|| self.status.clone());
         if key == crate::settings_registry::MODE_KEY {
             let mode = parsed
                 .as_text()
@@ -202,22 +205,36 @@ impl App {
                     self.encoder_selection = None;
                 }
             }
-            let set_res = self
-                .studio_settings
-                .set_user(key, parsed)
-                .map_err(|e| e.to_string());
-            if changing_encode_device {
-                self.studio_settings.clear_compute_devices();
+            if changing_camera {
+                let mut candidate = self.studio_settings.clone();
+                candidate
+                    .set_user(key, parsed)
+                    .map_err(|e| e.to_string())?;
+                self.mcp.validate_camera_settings(&candidate)?;
+                self.studio_settings = candidate;
+            } else {
+                let set_res = self
+                    .studio_settings
+                    .set_user(key, parsed)
+                    .map_err(|e| e.to_string());
+                if changing_encode_device {
+                    self.studio_settings.clear_compute_devices();
+                }
+                set_res?;
             }
-            set_res?;
         }
         let encode_device = changing_encode_device
             .then(|| self.studio_settings.get_text("enc.device").ok())
             .flatten();
-        crate::engine_cli::save_runtime_settings_and_encode_device(
+        if let Err(err) = crate::engine_cli::save_runtime_settings_and_encode_device(
             &self.studio_settings,
             encode_device.as_deref(),
-        )?;
+        ) {
+            if let Some(prev) = previous_settings {
+                self.studio_settings = prev;
+            }
+            return Err(err);
+        }
         if key == "streaming_outputs" {
             if let Ok(raw) = self.studio_settings.get_text("streaming_outputs") {
                 let _ = crate::engine_cli::prune_streaming_outputs_secrets_for_text(&raw);
@@ -284,7 +301,23 @@ impl App {
                 );
             }
         }
-        if key.starts_with("output.virtual_camera_") { self.mcp.sync_camera()?; }
+        if changing_camera {
+            if let Err(err) = self.mcp.sync_camera() {
+                if let Some(prev) = previous_settings {
+                    self.studio_settings = prev;
+                    let _ = crate::engine_cli::save_runtime_settings_and_encode_device(
+                        &self.studio_settings,
+                        None,
+                    );
+                    let _ = self.mcp.sync_camera();
+                    self.refresh_settings_validation();
+                }
+                if let Some(prev_status) = previous_status {
+                    self.status = prev_status;
+                }
+                return Err(err);
+            }
+        }
         if key.starts_with("hotkeys.") { self.refresh_hotkeys_state(); }
         Ok(())
     }
@@ -1125,6 +1158,7 @@ impl App {
                     | crate::settings_registry::Rule::PictureSizeOrKeep
                     | crate::settings_registry::Rule::Port
                     | crate::settings_registry::Rule::Fraction
+                    | crate::settings_registry::Rule::Percentage
                     | crate::settings_registry::Rule::SoundLevel
                     | crate::settings_registry::Rule::SilenceThresholdDb
                     | crate::settings_registry::Rule::BoundedInt { .. }
@@ -1612,6 +1646,8 @@ impl App {
                         next = next.clamp(-120.0, 0.0);
                     } else if rule == crate::settings_registry::Rule::Fraction {
                         next = next.clamp(0.0, 1.0);
+                    } else if rule == crate::settings_registry::Rule::Percentage {
+                        next = next.clamp(0.0, 100.0);
                     } else if rule == crate::settings_registry::Rule::DisplayDpi {
                         next = next.clamp(48.0, 384.0);
                     } else if rule == crate::settings_registry::Rule::LimiterAttackMs {
