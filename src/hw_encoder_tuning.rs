@@ -1190,6 +1190,17 @@ impl RateControlSettings {
             ),
         }
     }
+
+    /// Export `(target_bitrate_kbps, max_bitrate_kbps, quantizer, two_pass)`
+    /// for direct consumption by `ContainerEncodeOptions::apply_rate_control_tuning`.
+    pub const fn container_tuning_params(&self) -> (u32, u32, u8, bool) {
+        (
+            self.target_bitrate_kbps,
+            self.max_bitrate_kbps,
+            self.quantizer,
+            self.two_pass,
+        )
+    }
 }
 
 /// What an encode produced, kept beside the record of the job.
