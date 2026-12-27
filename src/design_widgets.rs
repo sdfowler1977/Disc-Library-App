@@ -300,7 +300,7 @@ impl Declaration {
 pub fn viewport() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(VIEWPORT_SOURCE, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
+        parse_runtime(VIEWPORT_SOURCE, &VIEWPORT_WIDGET, VIEWPORT_WIDGET_CATALOG, "viewport_widget")
             .unwrap_or_else(|error| {
                 panic!("the preview viewport declaration is unreadable: {error}")
             })
@@ -311,7 +311,7 @@ pub fn viewport() -> &'static Declaration {
 pub fn serve() -> &'static Declaration {
     static DECLARATION: OnceLock<Declaration> = OnceLock::new();
     DECLARATION.get_or_init(|| {
-        parse(SERVE_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
+        parse_runtime(SERVE_SOURCE, &WIDGET, WIDGET_CATALOG, "widget")
             .unwrap_or_else(|error| panic!("the serve declaration is unreadable: {error}"))
     })
 }

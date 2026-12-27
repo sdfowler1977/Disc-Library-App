@@ -65,7 +65,7 @@ struct App {
     focus: usize,
     status: String,
     stream: Option<Video>,
-    viewport: crate::dazzle_viewport::ViewportBridge,
+    viewport: crate::studio_viewport::ViewportBridge,
     /// The crop a peer proposed for the picture on the surface.
     crop: Option<Receiver<crate::smart_crop::CaptureBounds>>,
     paused: bool,
@@ -86,6 +86,9 @@ struct App {
     cap_sources: Vec<crate::capture::CaptureSource>,
     cap_idx: usize,
     cap_title: String,
+    guided_source: Option<PathBuf>,
+    guided_job: Option<Receiver<R<serde_json::Value>>>,
+    capture_details: bool,
     cap_is_tv: bool,
     cap_mode: crate::capture::CaptureMode,
     /// Which capture-workspace text field keyboard input routes to. Empty edits the capture
@@ -105,10 +108,10 @@ struct App {
     cap_region_text: String,
     /// The region the assistant proposed for the chosen source, as scope-relative x,y,w,h text.
     cap_ai_text: String,
-    /// Validated declaration bound from `dazzle_monitor_picker::validate_shipped_declaration()`.
-    cap_picker_decl: crate::dazzle_monitor_picker::Declaration,
+    /// Validated declaration bound from `monitor_picker::load_runtime_declaration()`.
+    cap_picker_decl: crate::monitor_picker::Declaration,
     /// Live monitor picker widget state (`focus`, `crop`, `assist`).
-    cap_picker: crate::dazzle_monitor_picker::PickerState,
+    cap_picker: crate::monitor_picker::PickerState,
     /// Whether DPI-aware physical-pixel framing is enabled in the Capture tab.
     cap_dpi_framing: bool,
     /// Capture region mode (`Manual` or `Ai`) in the Capture tab.
@@ -120,6 +123,7 @@ struct App {
     accelerator_editing: Option<(&'static str, String)>,
     adv_open: bool,
     accel_probe_started: HashSet<String>,
+    encoder_selection: Option<EncoderSelection>,
     /// Headless server started by the Connections Advanced Serve button, with its job channel.
     serve: Option<(bridge::State, Receiver<Job>)>,
     /// The serve surface controls: the endpoint switches, the binding, the
@@ -133,11 +137,11 @@ struct App {
     /// uncapped frame rate, bitrate, codec and constant-frame-rate controls,
     /// the multi-track audio toggle, the scene transition selector and the
     /// live record, stream and replay-save state.
-    capture_studio: crate::dazzle_capture_studio_widgets::CaptureStudioState,
+    capture_studio: crate::capture_studio_widgets::CaptureStudioState,
     /// The macro pad widget's live state: the configurable macro-key grid,
     /// its live tally state, the playbook trigger and the instant-clip
     /// trigger.
-    stream_deck: crate::dazzle_capture_studio_widgets::StreamDeckPadState,
+    stream_deck: crate::capture_studio_widgets::StreamDeckPadState,
     /// The live edit buffers for the Capture Studio's two text controls and
     /// the Macro Pad's clip-window control.
     cs_frame_rate_buf: String,
@@ -190,7 +194,7 @@ struct App {
     hk_focus_policy: String,
     hk_suppress_source: bool,
     hk_note: String,
-    audio_mastering: crate::dazzle_audio_sub_widgets::AudioMasteringSurface,
+    audio_mastering: crate::audio_sub_widgets::AudioMasteringSurface,
     am_source_buf: String,
     am_target_buf: String,
     /// Shared `studio.json` settings registry across Settings,
@@ -220,6 +224,10 @@ struct App {
     pro_collections_cache: Vec<String>,
     pro_collections_dir: Option<PathBuf>,
     pro_collections_synced: Option<Instant>,
+    /// Native DVD/Blu-ray remote window bound to live disc playback.
+    remote_window: Option<crate::dvd_remote_window::RemoteSession>,
+    /// Production background scheduler for persisted stream recordings and podcasts.
+    stream_scheduler: Option<disc_library::stream_ingest::StreamSchedulerWorker>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -245,7 +253,14 @@ impl App {
             studio_settings.descriptors().len(),
             studio_settings.override_count()
         );
-        let (capture_studio, mut stream_deck) = crate::engine_cli::load_capture_studio_widgets()?;
+        let (mut capture_studio, mut stream_deck) = crate::engine_cli::load_capture_studio_widgets()?;
+        let product_mode = if crate::overrides::capture_mode_is_advanced(&cfg.extra) {
+            crate::capture_studio_widgets::ProductMode::Professional
+        } else {
+            crate::capture_studio_widgets::ProductMode::Basic
+        };
+        capture_studio.set_mode(product_mode);
+        stream_deck.set_mode(product_mode);
         let mcp = bridge::State::default();
         let serve_controls = crate::serve_controls::ServeControls::load(&cfg);
         stream_deck.sync_playbooks(&mcp.studio_playbooks());
@@ -255,12 +270,27 @@ impl App {
         let cap_displays = crate::capture_select::list_displays();
         let cap_picks = vec![false; cap_displays.len()];
         let cap_windows = crate::capture_select::list_windows();
-        let cap_picker_decl = crate::dazzle_monitor_picker::validate_shipped_declaration()
-            .map_err(|e| format!("the shipped capture monitor picker declaration drifted: {e}"))?;
+        let cap_picker_decl = crate::monitor_picker::load_runtime_declaration()
+            .map_err(|e| format!("the capture monitor picker declaration is unreadable: {e}"))?;
         let mut jobs = history();
         sync_folder_saved(&mut jobs, std::path::Path::new(&cfg.dest));
         let audio_mastering =
-            crate::dazzle_audio_sub_widgets::AudioMasteringSurface::new(48_000, vec![Vec::new()]);
+            crate::audio_sub_widgets::AudioMasteringSurface::new(48_000, vec![Vec::new()]);
+        let stream_scheduler = if studio_settings
+            .get_bool("stream.scheduler_enabled")
+            .unwrap_or(true)
+        {
+            let poll_secs = studio_settings
+                .get_int("stream.scheduler_poll_secs")
+                .unwrap_or(15)
+                .max(1) as u64;
+            Some(disc_library::stream_ingest::StreamSchedulerWorker::start(
+                home(),
+                Duration::from_secs(poll_secs),
+            ))
+        } else {
+            None
+        };
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -286,7 +316,7 @@ impl App {
             focus: usize::MAX,
             status: "Select a movie folder to get started.".into(),
             stream: None,
-            viewport: crate::dazzle_viewport::ViewportBridge::new(),
+            viewport: crate::studio_viewport::ViewportBridge::new(),
             crop: None,
             paused: false,
             ms: 0,
@@ -313,6 +343,9 @@ impl App {
             cap_sources: crate::capture::list_sources(),
             cap_idx: 0,
             cap_title: "Stream Capture".into(),
+            guided_source: None,
+            guided_job: None,
+            capture_details: false,
             cap_is_tv: false,
             cap_mode: crate::capture::CaptureMode::Window,
             cap_editing: String::new(),
@@ -323,7 +356,7 @@ impl App {
             cap_region_text: String::new(),
             cap_ai_text: String::new(),
             cap_picker_decl,
-            cap_picker: crate::dazzle_monitor_picker::PickerState::default(),
+            cap_picker: crate::monitor_picker::PickerState::default(),
             cap_dpi_framing: true,
             cap_region_mode: crate::capture_select::RegionMode::Manual,
             cap_display_page: 0,
@@ -331,6 +364,7 @@ impl App {
             accelerator_editing: None,
             adv_open: false,
             accel_probe_started: HashSet::new(),
+            encoder_selection: None,
             serve: None,
             operation: OperationPanel::default(),
             restore: RestorePanel::default(),
@@ -405,6 +439,8 @@ impl App {
             pro_collections_cache: Vec::new(),
             pro_collections_dir: None,
             pro_collections_synced: None,
+            remote_window: None,
+            stream_scheduler,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -416,13 +452,19 @@ impl App {
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
         a.reload_audio_mastering_target();
-        let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot();
+        let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot().unwrap_or_else(|error| {
+            a.status = error;
+            Default::default()
+        });
         a.pro_preview_scene = init_scenes
             .iter()
             .enumerate()
             .find(|(idx, s)| *idx != init_active && s.3 > 0)
             .map(|(idx, _)| idx)
             .unwrap_or_else(|| init_active.min(init_scenes.len().saturating_sub(1)));
+        if let Some((preview_name, ..)) = init_scenes.get(a.pro_preview_scene) {
+            let _ = a.mcp.set_preview_scene(Some(preview_name));
+        }
         Ok(a)
     }
     #[cfg(test)]
@@ -713,11 +755,11 @@ impl App {
     ) {
         // The compute devices are a live selection the shared document does
         // not carry, so they survive the reload.
-        let devices = self.studio_settings.compute_devices();
+        let devices = self.studio_settings.published_compute_devices().map(<[_]>::to_vec);
         let workspace_changed = ["scene_collections.active_collection", "scene_collections.active_profile"]
             .iter().any(|key| self.studio_settings.get_text(key).ok() != refreshed.get_text(key).ok());
         self.studio_settings = refreshed;
-        if !devices.is_empty() {
+        if let Some(devices) = devices {
             self.studio_settings.set_compute_devices(devices);
         }
         self.studio_settings_stamp = Some(stamp);
@@ -769,10 +811,41 @@ impl App {
             if recording != self.capture_studio.recording() || streaming != self.capture_studio.streaming() {
                 let (packets, bytes) = self.mcp.replay_stats().unwrap_or_default();
                 self.capture_studio.sync_live_state(recording, streaming, packets, bytes);
-                crate::dazzle_capture_studio_widgets::sync_tallies(&self.capture_studio, &mut self.stream_deck);
+                crate::capture_studio_widgets::sync_tallies(&self.capture_studio, &mut self.stream_deck);
                 change = true;
             }
         }
+        if let Some(mut session) = self.remote_window.take() {
+            match session.step() {
+                Ok(None) => {
+                    change = true;
+                }
+                Ok(Some(stepped)) => {
+                    if stepped {
+                        if self.operation.kind == "dvd_remote" {
+                            self.operation.last_response = Some(session.last_report.clone());
+                            self.operation.result = format_remote_lines(&session.last_report).join("\n");
+                            if let Some(ref f) = session.last_frame {
+                                self.operation.menu_frame = Some(MenuFrame {
+                                    width: f.width,
+                                    height: f.height,
+                                    rgba: f.rgba.clone(),
+                                    _preview_lease: None,
+                                });
+                            }
+                        }
+                        change = true;
+                    }
+                    self.remote_window = Some(session);
+                }
+                Err(e) => {
+                    self.status = format!("Remote window: {e}");
+                    self.remote_window = Some(session);
+                    change = true;
+                }
+            }
+        }
+        change |= self.poll_guided();
         if self
             .studio_settings_checked
             .is_none_or(|checked| checked.elapsed() >= STUDIO_SETTINGS_CHECK_INTERVAL)
@@ -996,7 +1069,7 @@ impl App {
                 prev = ms;
                 if !asked {
                     asked = true;
-                    let luma = crate::dazzle_viewport::luma_plane(&p);
+                    let luma = crate::studio_viewport::luma_plane(&p);
                     let sender = crop_tx.clone();
                     thread::spawn(move || {
                         let proposal = crate::smart_crop::Frame::new(size.0, size.1, &luma)
@@ -1025,11 +1098,11 @@ impl App {
     /// The bounds a monitor reports are logical on a desktop that scales,
     /// so the density travels with them and the picture is placed with the
     /// size it has on that display.
-    fn display_targets() -> Vec<crate::dazzle_viewport::DisplayTarget> {
+    fn display_targets() -> Vec<crate::studio_viewport::DisplayTarget> {
         use disc_os_ffi::capture_devices as cd;
         cd::enumerate_monitors()
             .into_iter()
-            .map(|monitor| crate::dazzle_viewport::DisplayTarget {
+            .map(|monitor| crate::studio_viewport::DisplayTarget {
                 index: monitor.index,
                 bounds: crate::smart_crop::CaptureBounds {
                     x: monitor.bounds.x,
@@ -1901,12 +1974,17 @@ impl App {
             .unwrap_or_else(|_| if professional { "hybrid_mp4" } else { "mp4" }.into())
             .replace('_', " ")
             .to_uppercase();
+        let footer = if !professional && self.page == Page::Capture && !self.capture_details {
+            "Standard Auto   ·   DISC LIBRARY".to_owned()
+        } else {
+            format!("{mode_tag}   ·   {container_tag}   ·   DISC LIBRARY")
+        };
         c.text(
             w - 352,
             h - 23,
             334,
             20,
-            &format!("{mode_tag}   ·   {container_tag}   ·   DISC LIBRARY"),
+            &footer,
             11,
             true,
             MUTED,
@@ -1931,6 +2009,7 @@ include!("ui_settings_tab.rs");
 include!("ui_operation_tab.rs");
 include!("ui_restore_tab.rs");
 include!("ui_capture_tab.rs");
+include!("ui_guided.rs");
 include!("ui_pro_workspace.rs");
 include!("events.rs");
 
@@ -1995,12 +2074,14 @@ mod ui_tests {
     }
 
     #[test]
-    #[ignore = "Needs dedicated DISC_LIBRARY_DATA for settings"]
     fn hit_regions_and_settings() {
-        assert!(std::env::var_os("DISC_LIBRARY_DATA").is_some());
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dvd-menu-settings");
+        let movies = data.path.join("Movies");
+        fs::create_dir_all(&movies).unwrap();
         let w = start(true);
         let mut app = App::new(w);
-        app.edit.dest = std::env::temp_dir().to_string_lossy().to_string();
+        app.edit.dest = movies.display().to_string();
         app.edit.auto = false;
         for (width, height) in [(1200, 750), (920, 610), (1920, 1080), (1600, 1100)] {
             let mut c = Canvas::new(width, height);
@@ -2124,7 +2205,9 @@ mod ui_tests {
         app.selected = j.id.clone();
         j.phase = "Saved".into();
         j.name = "Recovered movie".into();
-        j.saved = home().join("recovered.mp4");
+        j.saved = movies.join("recovered.mp4");
+        // The library refresh prunes saved jobs whose delivered file is missing.
+        fs::write(&j.saved, b"recovered movie").unwrap();
         j.persist().unwrap();
         let mut active = vec![Job { id:j.id.clone(),phase:"Reading".into(),..Default::default() }];
         sync_saved(&mut active);
@@ -2293,6 +2376,32 @@ mod ui_tests {
                 "Main page still hosts the Live Config control {k}"
             );
         }
+    }
+
+    #[test]
+    fn encoder_discovery_waits_off_thread_and_preserves_newer_settings() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("encoder-inventory");
+        let mut app = App::new(start(true));
+        let prior = app.studio_settings.get_text("enc.device").unwrap();
+        let (sender, inventory) = mpsc::channel();
+        app.encoder_selection = Some(EncoderSelection {
+            requested: "gpu:0000000000000001".into(),
+            prior: prior.clone(),
+            inventory,
+        });
+        app.finish_encoder_selection();
+        assert!(app.encoder_selection.is_some());
+        let newer = if prior == "auto" { "cpu" } else { "auto" };
+        app.studio_settings.set_user("enc.device",
+            crate::settings_registry::SettingValue::Text(newer.into())).unwrap();
+        sender.send(vec![crate::settings_registry::ComputeDevice {
+            id: "gpu:0000000000000001".into(), name: "Adapter".into(),
+            backend: "gpu".into(), available: true,
+        }]).unwrap();
+        app.finish_encoder_selection();
+        assert!(app.encoder_selection.is_none());
+        assert_eq!(app.studio_settings.get_text("enc.device").unwrap(), newer);
     }
 
     #[test]
@@ -2707,6 +2816,41 @@ mod ui_tests {
     }
 
     #[test]
+    fn guided_controls_persist_across_modes_and_save_from_the_capture_pane() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("guided-ui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("capture_page").unwrap();
+        app.draw(&mut canvas);
+        for action in ["guided:record","guided:digitize","guided:source"] {
+            assert!(app.hits.iter().any(|h| h.action == action));
+        }
+        assert!(!app.hits.iter().any(|h| h.action.contains("bitrate") || h.action.contains("codec")));
+        app.action("cfg:toggle:capture.auto_start").unwrap();
+        app.action("capmode:professional").unwrap();
+        app.draw(&mut canvas);
+        for suffix in ["grab","crop","upscale","start","levels","calculate"] {
+            let key = format!("cfg:toggle:capture.auto_{suffix}");
+            assert!(app.hits.iter().any(|h| h.action == key),"{key}");
+        }
+        app.action("cfg:toggle:capture.auto_start").unwrap();
+        app.action("capmode:basic").unwrap();
+        assert!(crate::engine_cli::runtime_settings().unwrap().get_bool("capture.auto_start").unwrap());
+        app.guided_source = Some(crate::guided::tests::tape(&data.path));
+        app.action("guided:digitize").unwrap();
+        assert!(app.guided_job.is_some());
+        let started = Instant::now();
+        while !app.poll_guided() && started.elapsed() < Duration::from_secs(90) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(app.status.starts_with("Saved "), "{}",app.status);
+        let saved = crate::mp4_mux::probe_mp4(&app.jobs[0].saved).unwrap();
+        assert!(saved.tracks.iter().any(|t| (t.width,t.height)==(1440,1080)));
+        assert!(saved.tracks.iter().any(|t| t.handler==*b"soun"));
+    }
+
+    #[test]
     fn basic_and_advanced_capture_modes_share_controls() {
         let _env_lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("capture-modes");
@@ -2919,24 +3063,24 @@ mod ui_tests {
         app.action("cs_transition:swipe").unwrap();
         assert_eq!(app.capture_studio.frame_rate(), 30);
         assert_eq!(app.capture_studio.bitrate_kbps(), 9500);
-        assert_eq!(app.capture_studio.codec(), crate::dazzle_capture_studio_widgets::VideoCodec::H264);
+        assert_eq!(app.capture_studio.codec(), crate::capture_studio_widgets::VideoCodec::H264);
         assert!(app.capture_studio.constant_frame_rate());
         assert!(app.capture_studio.multi_track_audio());
         assert_eq!(
             app.capture_studio.transition(),
-            crate::dazzle_capture_studio_widgets::SceneTransition::Swipe
+            crate::capture_studio_widgets::SceneTransition::Swipe
         );
 
         // Test pad mode toggle (Basic -> Professional) and clip window below 30s & above 86,400s.
         app.action("pad_mode").unwrap();
         assert_eq!(
             app.stream_deck.mode(),
-            crate::dazzle_capture_studio_widgets::ProductMode::Basic
+            crate::capture_studio_widgets::ProductMode::Basic
         );
         app.action("pad_mode").unwrap();
         assert_eq!(
             app.stream_deck.mode(),
-            crate::dazzle_capture_studio_widgets::ProductMode::Professional
+            crate::capture_studio_widgets::ProductMode::Professional
         );
         app.action("capedit:pad_clip_window").unwrap();
         for _ in 0..app.pad_clip_window_buf.len() {
@@ -2951,7 +3095,7 @@ mod ui_tests {
         assert_eq!(app.stream_deck.clip_window_seconds(), 2);
 
         // Assign Macro Pad key 0 = start_capture, key 1 = stop_capture, key 2 = save_replay_clip via GUI controls.
-        let cmds = crate::dazzle_capture_studio_widgets::PAD_KEY_COMMANDS;
+        let cmds = crate::capture_studio_widgets::PAD_KEY_COMMANDS;
         let assign_via_gui = |app: &mut App, key_idx: usize, want_cmd: &str| {
             app.pad_selected_key = key_idx;
             app.pad_cmd_idx = cmds.iter().position(|c| *c == want_cmd).unwrap();
@@ -2992,13 +3136,13 @@ mod ui_tests {
         assert_eq!(relaunched.capture_studio.bitrate_kbps(), 9500);
         assert_eq!(
             relaunched.capture_studio.codec(),
-            crate::dazzle_capture_studio_widgets::VideoCodec::H264
+            crate::capture_studio_widgets::VideoCodec::H264
         );
         assert!(relaunched.capture_studio.constant_frame_rate());
         assert!(relaunched.capture_studio.multi_track_audio());
         assert_eq!(
             relaunched.capture_studio.transition(),
-            crate::dazzle_capture_studio_widgets::SceneTransition::Swipe
+            crate::capture_studio_widgets::SceneTransition::Swipe
         );
         assert_eq!(relaunched.stream_deck.grid_size(), (5, 5));
         assert_eq!(
@@ -3022,7 +3166,7 @@ mod ui_tests {
         assert!(relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
-            crate::dazzle_capture_studio_widgets::TallyState::OnAir
+            crate::capture_studio_widgets::TallyState::OnAir
         );
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut saved_clip = None;
@@ -3070,7 +3214,7 @@ mod ui_tests {
         assert!(!relaunched.capture_studio.recording());
         assert_eq!(
             relaunched.stream_deck.tally(0).unwrap(),
-            crate::dazzle_capture_studio_widgets::TallyState::Off
+            crate::capture_studio_widgets::TallyState::Off
         );
 
         // Corrupt saved widget state MUST fail GUI startup explicitly.
@@ -3124,6 +3268,50 @@ mod ui_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stream_stop_status_includes_chapter_results_for_both_outputs() {
+        let status = App::stream_stop_status(&serde_json::json!({
+            "frames": 120,
+            "warnings": ["Stream chapter write failed."],
+            "recording_stopped": {"chapters_sidecar": "show.chapters.json"}
+        }));
+        assert!(status.contains("120 frames"));
+        assert!(status.contains("Stream chapter write failed."));
+        assert!(status.contains("show.chapters.json"));
+    }
+
+    #[test]
+    fn unreadable_scenes_leave_desktop_and_studio_controls_available() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("studio-scene-recovery");
+        let path = data.path.join("capture-scenes");
+        std::fs::write(&path, "not json at all").unwrap();
+        crate::engine_cli::operation(
+            "scene_collections",
+            r#"{"action":"create","name":"Standby"}"#,
+        ).unwrap();
+        let mut app = App::try_new(start(true)).expect("launch with unreadable scenes");
+        let error = app.mcp.studio_scenes_snapshot().unwrap_err();
+        assert!(error.contains("unreadable JSON"), "{error}");
+        assert_eq!(app.status, error);
+        assert!(!app.mcp.studio_audio_snapshot().1.is_empty());
+        assert!(app.mcp.studio_solo_tracks_snapshot().is_empty());
+        assert!(app.mcp.studio_live_telemetry().4.is_none());
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        app.action("capmode:professional").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.status, error);
+        assert!(app.hits.iter().any(|hit| hit.action == "pro:collection_next"));
+        assert!(app.action("pro:scene_add").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json at all");
+        app.action("pro:collection_next").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.mcp.studio_scenes_snapshot().unwrap().0.len(), 1);
+        app.action("pro:scene_add").unwrap();
+        assert_eq!(app.mcp.studio_scenes_snapshot().unwrap().0.len(), 2);
     }
 
     #[test]
@@ -3206,10 +3394,10 @@ mod ui_tests {
             );
         }
 
-        let before_scenes = app.mcp.studio_scenes_snapshot().0.len();
+        let before_scenes = app.mcp.studio_scenes_snapshot().unwrap().0.len();
         app.action("pro:scene_add").unwrap();
         assert!(
-            app.mcp.studio_scenes_snapshot().0.len() > before_scenes,
+            app.mcp.studio_scenes_snapshot().unwrap().0.len() > before_scenes,
             "pro:scene_add must add a scene"
         );
         app.action("pro:transition_exec").unwrap();
@@ -3401,10 +3589,10 @@ mod ui_tests {
         let mut c = Canvas::new(1200, 750);
         a.page = Page::Capture;
 
-        // Bound declaration from dazzle_monitor_picker::validate_shipped_declaration().
+        // Bound declaration from monitor_picker::load_runtime_declaration().
         assert_eq!(
             a.cap_picker_decl.id,
-            crate::dazzle_monitor_picker::WIDGET_ID,
+            crate::monitor_picker::WIDGET_ID,
             "Capture tab must validate and bind monitor picker declaration"
         );
 
@@ -3501,7 +3689,7 @@ mod ui_tests {
         assert!(a.cap_picks[2]);
         assert_eq!(
             a.cap_picker.focus,
-            crate::dazzle_monitor_picker::Focus::Single(2)
+            crate::monitor_picker::Focus::Single(2)
         );
         // DPI framing toggle changes physical readout (1920x1080 -> 1280x720) and persists to studio.json.
         assert!(a.cap_crop_line().contains("1920x1080"), "{}", a.cap_crop_line());
@@ -3512,7 +3700,7 @@ mod ui_tests {
         assert!(a.cap_dpi_framing);
 
         // Live region mode switch and declared assist-toggle / assist-share controls
-        // drive PickerState::{assist, max_shrink_percent} via dazzle_monitor_picker::set_assist
+        // drive PickerState::{assist, max_shrink_percent} via monitor_picker::set_assist
         // and persist to studio.json.
         assert!(!a.cap_picker.assist);
         assert_eq!(a.cap_picker.max_shrink_percent, 50);
@@ -3544,7 +3732,7 @@ mod ui_tests {
         assert!(home().join("studio.json").is_file());
         assert!(!home().join("capture-settings.json").exists());
 
-        // Apply crop & Reset crop wire directly through dazzle_monitor_picker::{set_crop, reset_crop}.
+        // Apply crop & Reset crop wire directly through monitor_picker::{set_crop, reset_crop}.
         a.cap_region_text = "11,21,401,301".into();
         a.action("cap_crop_apply").unwrap();
         let applied_crop = a.cap_picker.crop.expect("set_crop populated PickerState::crop");
@@ -3591,12 +3779,12 @@ mod ui_tests {
             a.action("cap_assist_toggle").unwrap();
             assert!(!a.cap_picker.assist);
             let (_, det_src) = a.propose_crop_for_frame(&resolved, &frame).unwrap();
-            assert_eq!(det_src, crate::dazzle_monitor_picker::DecisionSource::Deterministic);
+            assert_eq!(det_src, crate::monitor_picker::DecisionSource::Deterministic);
             // With assist-toggle back on, the adviser refines within max_shrink_percent.
             a.action("cap_assist_toggle").unwrap();
             assert!(a.cap_picker.assist);
             let (proposed, ref_src) = a.propose_crop_for_frame(&resolved, &frame).unwrap();
-            assert_eq!(ref_src, crate::dazzle_monitor_picker::DecisionSource::Refined);
+            assert_eq!(ref_src, crate::monitor_picker::DecisionSource::Refined);
             // Scope-relative: left=80, top=60 (NOT 1920+80 or -1920+80!).
             assert_eq!(proposed.left, 80);
             assert_eq!(proposed.top, 60);
@@ -3766,6 +3954,31 @@ mod ui_tests {
         )
         .unwrap();
         assert_eq!(after_settings_edit.region, Some((40, 48, 200, 160)));
+    }
+
+    /// True when a maximal run of digits and dots is a version rather than an
+    /// IPv4 dotted quad (an address) or a bare two-part decimal (a measurement).
+    fn dotted_run_is_version(run: &[char]) -> bool {
+        let dotted = run
+            .windows(3)
+            .any(|w| w[0].is_ascii_digit() && w[1] == '.' && w[2].is_ascii_digit());
+        if !dotted {
+            return false;
+        }
+        let text: String = run.iter().collect();
+        let parts: Vec<&str> = text.split('.').collect();
+        let numeric = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
+        if parts.len() == 4
+            && parts
+                .iter()
+                .all(|p| numeric(p) && p.len() <= 3 && p.parse::<u8>().is_ok())
+        {
+            return false;
+        }
+        if parts.len() == 2 && parts.iter().all(|p| numeric(p)) {
+            return false;
+        }
+        true
     }
 
     /// The audio mastering panel drives the real engine over a real soundtrack
@@ -4006,21 +4219,44 @@ mod ui_tests {
         assert_eq!(app.audio_mastering.output_format(), "flac");
     }
 
-    /// True when s contains a digit.digit run that is not an IPv4 dotted quad.
+    /// True when s contains a version-like label: a lowercase `v<digit>`
+    /// sequence label on an authored name (e.g. harness-v2.key), or a
+    /// multi-part dotted numeric run that is not an address or a measurement.
+    /// A letter before the v makes it part of a standard technical name
+    /// (IPv4, NV12, av1); v4l2 is a kernel standard name; uppercase V<digit>
+    /// is a track name, not a version.
     fn has_version_like_number(s: &str) -> bool {
         let chars: Vec<char> = s.chars().collect();
-        for i in 1..chars.len().saturating_sub(1) {
-            if chars[i] == '.' && chars[i - 1].is_ascii_digit() && chars[i + 1].is_ascii_digit() {
-                let parts: Vec<&str> = s.split('.').collect();
-                let ipv4 = parts.len() == 4
-                    && parts.iter().all(|p| {
-                        !p.is_empty()
-                            && p.len() <= 3
-                            && p.chars().all(|ch| ch.is_ascii_digit())
-                            && p.parse::<u8>().is_ok()
-                    });
-                return !ipv4;
+        for (i, &ch) in chars.iter().enumerate() {
+            if ch != 'v' || !chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+                continue;
             }
+            if i > 0 && chars[i - 1].is_ascii_alphabetic() {
+                continue;
+            }
+            let tail: String = chars[i..].iter().collect();
+            if tail.starts_with("v4l2") {
+                continue;
+            }
+            return true;
+        }
+        let mut run_start: Option<usize> = None;
+        for (i, &ch) in chars.iter().enumerate() {
+            let in_run = ch.is_ascii_digit() || ch == '.';
+            if in_run {
+                if run_start.is_none() {
+                    run_start = Some(i);
+                }
+                continue;
+            }
+            if let Some(start) = run_start.take() {
+                if dotted_run_is_version(&chars[start..i]) {
+                    return true;
+                }
+            }
+        }
+        if let Some(start) = run_start {
+            return dotted_run_is_version(&chars[start..]);
         }
         false
     }
@@ -4028,12 +4264,15 @@ mod ui_tests {
     #[test]
     fn no_version_number_renders_in_ui_text() {
         // No version number is displayed until the product is complete. Scan every string
-        // literal in the UI sources; only IPv4 dotted quads are addresses, not versions.
-        let files: [(&str, &str); 8] = [
+        // literal in the UI sources; IPv4 quads are addresses, bare decimals are
+        // measurements, and IPv4/NV12/v4l2 are standard technical names, not versions.
+        let files: [(&str, &str); 10] = [
             ("ui.rs", include_str!("ui.rs")),
+            ("bridge.rs", include_str!("bridge.rs")),
             ("dialogs.rs", include_str!("dialogs.rs")),
             ("overrides_ui.rs", include_str!("overrides_ui.rs")),
             ("ui_settings_tab.rs", include_str!("ui_settings_tab.rs")),
+            ("ui_operation_tab.rs", include_str!("ui_operation_tab.rs")),
             ("ui_capture_tab.rs", include_str!("ui_capture_tab.rs")),
             ("ui_pro_workspace.rs", include_str!("ui_pro_workspace.rs")),
             ("events.rs", include_str!("events.rs")),
@@ -4061,13 +4300,43 @@ mod ui_tests {
                     in_str = true;
                 }
             }
+            // A bounded legacy migration map may name the old state file once
+            // (R22); build the expected token at runtime so this file's own
+            // scan stays clean.
+            let legacy_state_name = format!("harness-v{}.key", 2);
             for lit in &literals {
+                if *lit == legacy_state_name {
+                    continue;
+                }
                 assert!(
                     !has_version_like_number(lit),
                     "{name}: UI text {lit:?} contains a version number"
                 );
             }
         }
+    }
+
+    #[test]
+    fn version_scan_detector_catches_sequence_labels_and_spares_standards() {
+        // The detector must catch the `v<digit>` label class that the old
+        // digit-dot-digit-only scan missed (harness-v2.key) and multi-part
+        // dotted versions, while sparing addresses, measurements, and the
+        // standard technical names that carry digits.
+        // Built at runtime: this file is itself scanned, so the expected
+        // version-like literals must not appear as literals here.
+        assert!(has_version_like_number(&format!("harness-v{}.key", 2)));
+        assert!(has_version_like_number(&format!("studio {}.{}.{} settings", 1, 2, 3)));
+        assert!(has_version_like_number(&format!("widget {}.{}.{}", 0, 4, 10)));
+        assert!(!has_version_like_number("127.0.0.1"));
+        assert!(!has_version_like_number("127.0.0.1:{}\\n{key}"));
+        assert!(!has_version_like_number("actual 4.967 s"));
+        assert!(!has_version_like_number("pinned 2.0 on 2560x1440"));
+        assert!(!has_version_like_number("IPv4"));
+        assert!(!has_version_like_number("NV12"));
+        assert!(!has_version_like_number("v4l2loopback"));
+        assert!(!has_version_like_number("ready (OS V4L2 loopback detected)"));
+        assert!(!has_version_like_number("track V1"));
+        assert!(!has_version_like_number("codec h264, hevc or av1"));
     }
 
     #[test]

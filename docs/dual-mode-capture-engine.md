@@ -7,6 +7,58 @@ See **[../BUILD_PLAN.md](../BUILD_PLAN.md)** for the full workspace build plan a
 
 One unified pure-Rust capture and broadcast engine with two operating modes—**Basic / Standard Mode** (automated, streamlined controls, full SOTA quality) and **Professional Studio Mode** (full OBS-exceeding multi-scene broadcast studio with granular controls)—plus **Window / Direct Capture**, all sharing one stop path, one unified Live VSR upscaler, one hardware-accelerated encoding pipeline, and zero external binaries.
 
+## Standard Auto guided recording
+
+Open **Capture** in Basic mode. **Save a VHS tape or DVD** looks for a loaded DVD,
+a single recording in the configured intake folder, an open tape preview or a
+recognized Windows analog adapter with its own sound input. Use **Choose file**
+to select a recording directly. If candidates are ambiguous, choose the source
+instead of letting the app pick a tape or sound device arbitrarily.
+
+* DVD intake uses the feature selected by the disc scanner, adaptive MPEG field
+  processing and the local conversion queue. The disc clock keeps the picture
+  and sound together. For AC-3 DVDs, the movie includes a restored listening
+  track and a copy of the synchronized disc track. MP2 audio is cleaned during
+  its existing conversion.
+* Tape files use the VHS restoration pipeline, including line timing correction,
+  field reconstruction and sound cleanup. Live adapters and tape preview windows
+  feed the Studio recorder. The latter uses desktop audio, so mute unrelated apps.
+* **Record a game, podcast or stream** uses the active window, playback title
+  hints and window size, excluding the app itself. The primary display is the
+  fallback. Turn off **Auto grab** to use the monitor picker and region.
+  **Auto-start** waits for sustained picture changes or sound. Cancelling while
+  waiting opens no movie. Bar detection uses several frames, trims each edge
+  independently and fixes the output size before opening the writer.
+* Guided recordings are local. They do not activate saved broadcast destinations
+  or replace the saved scene collection. The Professional toolbar controls the
+  same automation on the current scene, with manual controls still available.
+
+The six shared settings are `capture.auto_grab`, `capture.auto_crop`,
+`capture.auto_upscale`, `capture.auto_start`, `capture.auto_levels` and
+`capture.auto_calculate`. They default on for guided Basic sessions and off
+in Professional. Explicit choices survive mode changes. Automatic scaling
+aims for at least 1080 lines and preserves larger pictures. The resource profile
+controls scheduling and memory use independently of recording quality.
+
+```text
+disc-library --guided digitize
+disc-library --guided digitize --source D:\VIDEO_TS --directory C:\Movies
+disc-library --guided record --duration-ms 30000
+disc-library --guided record --source C:\Movies\playback.mp4
+disc-library --settings-set capture.auto_start=false
+disc-library --settings-describe
+```
+
+For live sources press Enter to stop or use `--duration-ms` to bound the entire
+session, including time spent waiting. A movie supplied to `record` plays on
+the Studio clock with its own soundtrack. The CLI prints a JSON receipt.
+
+The RPC tool `guided_start` takes `workflow` (`digitize` or `record`) and
+optional `source` and `directory` paths. Files and DVD jobs return the saved
+output when done. A live start returns `state=starting`. Read
+`studio_status.capture` to check for `waiting` and the frame count. Call
+`capture_stop` to collect the saved path or a recording error.
+
 ## Engine Module Map
 
 | Module | Ownership |

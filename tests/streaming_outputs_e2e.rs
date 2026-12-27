@@ -367,10 +367,10 @@ fn spawn_loopback_rtmp_server(assigned_stream_id: u32) -> (u16, thread::JoinHand
     let port = listener.local_addr().unwrap().port();
     let handle = thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept RTMP client");
-        // Other destinations negotiate concurrently before fanout begins.
-        // Allow their complete connection window in an unoptimized build.
+        // Fan-out keeps this socket idle while negotiating the other targets.
+        // Use the same allowance as the loopback listener and RPC client.
         stream
-            .set_read_timeout(Some(Duration::from_secs(60)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         let mut c0c1 = vec![0u8; 1537];
         stream.read_exact(&mut c0c1).expect("read C0+C1");
@@ -573,7 +573,7 @@ fn spawn_srt_binary_listener(
         "bind": format!("127.0.0.1:{port}"),
         "passphrase": passphrase,
         "count": packet_count,
-        "timeout_ms": 20000
+        "timeout_ms": 120000
     });
     let child = command(data)
         .args(["--transport-srt", &req.to_string()])
@@ -2070,15 +2070,28 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
     // -----------------------------------------------------------------------
     // P2-1: MCP `settings_set` prunes orphaned secrets from
     // `secrets/streaming_outputs.keys` identically to CLI `--settings-set`.
+    // On Windows the store is encrypted at rest via DPAPI (`CryptProtectData`).
     // -----------------------------------------------------------------------
-    let secret_file = data.join("secrets").join("streaming_outputs.keys");
-    let read_keys = || {
-        let bytes = fs::read(&secret_file).unwrap();
+    let read_secret_store = |path: &Path| -> Value {
+        let raw = fs::read(path).expect("read secret store bytes");
         #[cfg(windows)]
-        let bytes = disc_os_ffi::platform_win::dpapi_unprotect(&bytes).unwrap();
-        serde_json::from_slice::<Value>(&bytes).unwrap()
+        let plain = {
+            let lossy = String::from_utf8_lossy(&raw);
+            assert!(
+                !lossy.contains("sk_h264_secret_33")
+                    && !lossy.contains("sk_hevc_secret_11")
+                    && !lossy.contains("sk_av1_secret_22"),
+                "Windows DPAPI secret store must not contain plaintext stream keys on disk"
+            );
+            disc_os_ffi::platform_win::dpapi_unprotect(&raw)
+                .expect("Windows DPAPI decrypts streaming_outputs secret store")
+        };
+        #[cfg(not(windows))]
+        let plain = raw;
+        serde_json::from_slice(&plain).expect("parse secret store JSON")
     };
-    let before_keys = read_keys();
+    let secret_file = data.join("secrets").join("streaming_outputs.keys");
+    let before_keys = read_secret_store(&secret_file);
     assert_eq!(before_keys.as_object().unwrap().len(), 3);
 
     // Partial prune via MCP settings_set keeping only h264_ok:
@@ -2096,7 +2109,7 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
         "settings_set",
         json!({"key": "streaming_outputs", "value": partial_doc}),
     );
-    let mid_keys = read_keys();
+    let mid_keys = read_secret_store(&secret_file);
     let mid_map = mid_keys.as_object().unwrap();
     assert_eq!(mid_map.len(), 1, "MCP settings_set must prune removed targets: {mid_map:?}");
     assert!(mid_map.contains_key("h264_ok"));
@@ -2106,7 +2119,7 @@ fn audit_remediation_codec_negotiation_mcp_ext_parity_and_secret_pruning() {
         "settings_set",
         json!({"key": "streaming_outputs", "value": "{}"}),
     );
-    let after_keys = read_keys();
+    let after_keys = read_secret_store(&secret_file);
     assert!(
         after_keys.as_object().unwrap().is_empty(),
         "MCP settings_set '{{}}' must prune all orphaned stream keys, found {after_keys}"

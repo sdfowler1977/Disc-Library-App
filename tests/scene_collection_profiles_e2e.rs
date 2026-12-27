@@ -10,7 +10,8 @@ use std::{
 
 fn scratch(tag: &str) -> PathBuf {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("bloat").join("tmp")
+        .join("bloat")
+        .join("tmp")
         .join(format!(
             "scene-collections-{tag}-{}-{}",
             std::process::id(),
@@ -627,8 +628,9 @@ fn missing_file_detector_and_relinker_repair_and_report() {
     assert_eq!(after["all_present"], true);
     assert_eq!(after["count"], 0);
     let stored = fs::read_to_string(dir.join("collections/Show.json")).unwrap();
-    assert!(stored.contains(&json!(path_text(&nested.join("show-clip.mp4"))).to_string()));
-    assert!(stored.contains(&json!(path_text(&replacement_lut)).to_string()));
+    for path in [nested.join("show-clip.mp4"), replacement_lut] {
+        assert!(stored.contains(&serde_json::to_string(&path_text(&path)).unwrap()));
+    }
 
     // A replacement path that does not exist is refused and stays missing,
     // and a path with no candidate is still reported.
@@ -700,6 +702,14 @@ impl Rpc {
     }
 
     fn start_with_cwd(dir: &Path, cwd: Option<&Path>) -> (Server, Rpc) {
+        let mut cmd = process(dir);
+        if let Some(work_dir) = cwd {
+            cmd.current_dir(work_dir);
+        }
+        Self::start_command(dir, cmd)
+    }
+
+    fn start_command(dir: &Path, mut cmd: Command) -> (Server, Rpc) {
         if !dir.join("settings").is_file() {
             fs::write(
                 dir.join("settings"),
@@ -712,10 +722,6 @@ impl Rpc {
             .local_addr()
             .unwrap()
             .port();
-        let mut cmd = process(dir);
-        if let Some(work_dir) = cwd {
-            cmd.current_dir(work_dir);
-        }
         let mut server = Server(
             cmd.args(["--serve", &port.to_string()])
                 .stdout(Stdio::piped())
@@ -763,6 +769,80 @@ impl Rpc {
     fn call(&self, name: &str, args: Value) -> Value {
         self.rpc("tools/call", json!({"name": name, "arguments": args}))
     }
+}
+
+#[test]
+fn unreadable_scenes_are_scoped_and_recoverable_in_one_server() {
+    let dir = scratch("recovery");
+    let standalone = dir.join("standalone");
+    fs::create_dir(&standalone).unwrap();
+    let binary = Path::new(env!("CARGO_BIN_EXE_disc-library"));
+    let executable = standalone.join(binary.file_name().unwrap());
+    fs::copy(binary, &executable).unwrap();
+    let mut cmd = Command::new(executable);
+    cmd.current_dir(&standalone).env("DISC_LIBRARY_DATA", &dir);
+    let scenes = dir.join("capture-scenes");
+    fs::write(&scenes, "not json at all").unwrap();
+    let (server, rpc) = Rpc::start_command(&dir, cmd);
+    let call = |name: &str, args: Value| {
+        let result = rpc.call(name, args);
+        assert_eq!(result["isError"], false, "{name}: {result}");
+        result["structuredContent"].clone()
+    };
+    let scene_error = |name: &str, args: Value| {
+        let result = rpc.call(name, args);
+        assert_eq!(result["isError"], true, "{name}: {result}");
+        assert!(result["content"][0]["text"].as_str().unwrap().contains("unreadable JSON"),
+            "{name}: {result}");
+    };
+    scene_error("studio_status", json!({}));
+    scene_error("capture_start", json!({"name":"sample"}));
+    scene_error("scene_switch", json!({"scene":"0"}));
+    scene_error("scene_new", json!({"name":"Replacement"}));
+    let key = "audio.ceiling_db";
+    assert_eq!(call("settings.get", json!({"key":key}))["value"], -1.0);
+    call("settings.set", json!({"key":key,"value":-6.0}));
+    assert_eq!(call("settings_get", json!({"key":key}))["value"], -6.0);
+    call("settings_set", json!({"key":key,"value":-9.0}));
+    assert_eq!(rpc.rpc("settings.get", json!({"key":key}))["value"], -9.0);
+    call("memory_budget", json!({"action":"status"}));
+    let shortcut = call("hotkey_macros", json!({
+        "stroke":"control+k", "bindings":{"control+k":{"kind":"toggle_source_mute"}}
+    }));
+    assert_eq!(shortcut["actions_run"], 1);
+    call("studio_events", json!({}));
+    call("restore_presets", json!({
+        "action":"duplicate", "id":"film-grain", "new_id":"show-preset", "label":"Show preset"
+    }));
+    call("settings.set", json!({"key":"restore_presets.default_preset","value":"show-preset"}));
+    let reset = call("restore_presets", json!({"action":"delete","id":"show-preset"}));
+    assert_eq!(reset["default_preset_reset"], true);
+    let recovery = rpc.call("recover_recording", json!({"path":dir.join("missing.mp4")}));
+    assert_eq!(recovery["isError"], true);
+    let reason = recovery["content"][0]["text"].as_str().unwrap();
+    assert!(!reason.is_empty() && !reason.contains("scene file"), "{reason}");
+    call("scene_collections", json!({"action":"list"}));
+    call("scene_collections", json!({"action":"create","name":"Standby"}));
+    let source = dir.join("show.json");
+    write_json(&source, &obs_collection_fixture(&dir.join("clip.mp4"), &dir.join("lut.cube")));
+    call("scene_collections", json!({"action":"import","path":source,"name":"Show"}));
+    scene_error("studio_status", json!({}));
+    assert_eq!(fs::read_to_string(&scenes).unwrap(), "not json at all");
+    call("scene_collections", json!({"action":"switch","collection":"Show"}));
+    let status = call("studio_status", json!({}));
+    assert_eq!(status["scene"]["count"], 2);
+    call("scene_switch", json!({"scene":"BRB"}));
+    assert_eq!(call("studio_status", json!({}))["scene"]["name"], "BRB");
+    assert_eq!(call("settings.get", json!({"key":key}))["value"], -9.0);
+    // Re-read edits made after a healthy snapshot, including a repair in place.
+    let valid = fs::read(&scenes).unwrap();
+    fs::write(&scenes, "[").unwrap();
+    scene_error("scene_switch", json!({"scene":"0"}));
+    call("memory_budget", json!({}));
+    fs::write(&scenes, valid).unwrap();
+    assert_eq!(call("studio_status", json!({}))["scene"]["name"], "BRB");
+    drop(server);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -54,11 +54,12 @@ impl Drop for Server {
 }
 impl Server {
     fn new(dir: &Path) -> Self {
-        let mut child = process(dir)
-            .args(["--studio-remote", "0"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        Self::with_args(dir, &[])
+    }
+    fn with_args(dir: &Path, extra_args: &[&str]) -> Self {
+        let mut cmd = process(dir);
+        cmd.args(["--studio-remote", "0"]).args(extra_args);
+        let mut child = cmd.stdout(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
         BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut line)
@@ -106,10 +107,13 @@ impl Socket {
         let mask = [7, 81, 13, 99];
         let mut frame = vec![op];
         if bytes.len() < 126 {
-            frame.push(128 | bytes.len() as u8)
-        } else {
+            frame.push(128 | bytes.len() as u8);
+        } else if bytes.len() <= u16::MAX as usize {
             frame.push(254);
             frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        } else {
+            frame.push(255);
+            frame.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
         }
         frame.extend_from_slice(&mask);
         frame.extend(bytes.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
@@ -545,4 +549,156 @@ fn program_camera_publishes_composed_pixels_and_reports_device_separately() {
         thread::sleep(Duration::from_millis(20));
     }
     client.call("studio_camera", json!({"enabled":false}));
+}
+
+#[cfg(windows)]
+#[test]
+fn virtual_camera_source_switches_between_program_preview_and_pinned_scene() {
+    use disc_os_ffi::vcam_win::{probe_windows_virtual_camera, WindowsVirtualCameraReader};
+    let mapping = probe_windows_virtual_camera().shared_mapping_name;
+    let dir = data("camera-source");
+    let server = Server::new(&dir);
+    let mut client = server.client();
+    client.call("capture_start", json!({"name":"source-check"}));
+    client.call(
+        "studio_camera",
+        json!({"enabled": true, "source": "program"}),
+    );
+
+    let wait_color = |client: &mut Socket, expected_bgr: [u8; 3]| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(reader) = WindowsVirtualCameraReader::open_named(&mapping) {
+                if let Some((w, h, _, pixels)) = reader.read_latest() {
+                    assert_eq!((w, h), (128, 96));
+                    if pixels[..3] == expected_bgr {
+                        break;
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Missing virtual camera frame {expected_bgr:?}: {}",
+                client.call("studio_status", json!({}))
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // Active Program scene is "Front" (red FF0000 -> BGR [0, 0, 255]).
+    wait_color(&mut client, [0, 0, 255]);
+
+    // Switching output.virtual_camera_source to "preview" outputs "Side" (blue [255, 0, 0])
+    // while Program remains on "Front".
+    let preview_status = client.call("studio_camera", json!({"source": "preview"}));
+    assert_eq!(preview_status["source"], "preview");
+    wait_color(&mut client, [255, 0, 0]);
+    assert_eq!(
+        client.call("studio_status", json!({}))["scene"]["name"],
+        "Front"
+    );
+
+    // Explicitly cueing "Front" as the preview scene updates the preview camera feed.
+    let cued = client.call(
+        "studio_camera",
+        json!({"source": "preview", "preview_scene": "Front"}),
+    );
+    assert_eq!(cued["preview_scene"], "Front");
+    wait_color(&mut client, [0, 0, 255]);
+
+    // Pinning output.virtual_camera_source to "scene" ("Front") keeps publishing "Front"
+    // even after Program switches to "Side".
+    let pinned = client.call(
+        "studio_camera",
+        json!({"source": "scene", "scene": "Front"}),
+    );
+    assert_eq!(pinned["source"], "scene");
+    assert_eq!(pinned["scene"], "Front");
+    client.call("scene_switch", json!({"scene": "Side", "transition": "cut"}));
+    assert_eq!(
+        client.call("studio_status", json!({}))["scene"]["name"],
+        "Side"
+    );
+    wait_color(&mut client, [0, 0, 255]);
+
+    // Switching back to "program" immediately publishes the active "Side" scene (blue).
+    client.call("studio_camera", json!({"source": "program"}));
+    wait_color(&mut client, [255, 0, 0]);
+
+    // Unknown pinned scene is truthfully rejected.
+    assert!(
+        client.request(
+            "studio_camera",
+            json!({"source": "scene", "scene": "DoesNotExist"})
+        )["error"]
+            .is_object()
+    );
+
+    client.call("studio_camera", json!({"enabled": false}));
+    client.call("capture_stop", json!({}));
+}
+
+#[test]
+fn remote_command_limit_is_configurable_via_cli_settings_and_uncapped_in_yolo() {
+    let oversized_pad = " ".repeat(70 * 1024);
+    let oversized_payload = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"studio_status\",\"params\":{{{oversized_pad}}}}}"
+    );
+    assert!(oversized_payload.len() > 64 * 1024);
+
+    // 1. Default 64 KiB limit rejects a > 64 KiB command with WebSocket close code 1009.
+    let dir_default = data("remote-cap-default");
+    let srv_default = Server::new(&dir_default);
+    let mut client_default = srv_default.client();
+    let status_default = client_default.call("studio_status", json!({}));
+    assert_eq!(status_default["remote"]["max_command_bytes"], 65536);
+    assert_eq!(status_default["remote"]["effective_max_command_bytes"], 65536);
+    assert_eq!(status_default["remote"]["uncapped"], false);
+    client_default.send(129, oversized_payload.as_bytes());
+    assert_eq!(client_default.read(136), 1009u16.to_be_bytes());
+    drop(srv_default);
+
+    // 2. CLI --max-command-bytes raises the limit at runtime so the > 64 KiB command succeeds.
+    let dir_raised = data("remote-cap-raised");
+    let srv_raised = Server::with_args(&dir_raised, &["--max-command-bytes", "131072"]);
+    let mut client_raised = srv_raised.client();
+    let status_raised = client_raised.call("studio_status", json!({}));
+    assert_eq!(status_raised["remote"]["max_command_bytes"], 131072);
+    assert_eq!(status_raised["remote"]["effective_max_command_bytes"], 131072);
+    assert_eq!(status_raised["remote"]["uncapped"], false);
+    client_raised.send(129, oversized_payload.as_bytes());
+    let reply: Value = serde_json::from_slice(&client_raised.read(129)).unwrap();
+    assert_eq!(reply["id"], 99);
+    assert_eq!(reply["result"]["scene"]["name"], "Front");
+    drop(srv_raised);
+
+    // 3. YOLO mode lifts the remote command cap automatically even with default setting.
+    let dir_yolo = data("remote-cap-yolo");
+    let srv_yolo = Server::with_args(&dir_yolo, &["--yolo"]);
+    let mut client_yolo = srv_yolo.client();
+    let status_yolo = client_yolo.call("studio_status", json!({}));
+    assert_eq!(status_yolo["remote"]["uncapped"], true);
+    assert!(status_yolo["remote"]["effective_max_command_bytes"].is_null());
+    client_yolo.send(129, oversized_payload.as_bytes());
+    let reply_yolo: Value = serde_json::from_slice(&client_yolo.read(129)).unwrap();
+    assert_eq!(reply_yolo["id"], 99);
+    assert_eq!(reply_yolo["result"]["scene"]["name"], "Front");
+    drop(srv_yolo);
+
+    // 4. Persisted studio.json setting studio.remote_max_command_bytes = 0 also uncapped.
+    let dir_zero = data("remote-cap-zero");
+    fs::write(
+        dir_zero.join("studio.json"),
+        json!({"overrides": {"studio.remote_max_command_bytes": 0}}).to_string(),
+    )
+    .unwrap();
+    let srv_zero = Server::new(&dir_zero);
+    let mut client_zero = srv_zero.client();
+    let status_zero = client_zero.call("studio_status", json!({}));
+    assert_eq!(status_zero["remote"]["max_command_bytes"], 0);
+    assert_eq!(status_zero["remote"]["uncapped"], true);
+    client_zero.send(129, oversized_payload.as_bytes());
+    let reply_zero: Value = serde_json::from_slice(&client_zero.read(129)).unwrap();
+    assert_eq!(reply_zero["id"], 99);
+    assert_eq!(reply_zero["result"]["scene"]["name"], "Front");
 }

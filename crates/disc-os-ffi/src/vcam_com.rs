@@ -493,10 +493,29 @@ mod win_com {
 
     /// Frame Server runs as a service and cannot see a user's COM hive.
     /// Machine installation is an explicit installer operation only.
+    /// Provision the staging directory and its ACLs before writing HKLM so a
+    /// directory/ACL failure never leaves partial HKLM registration, and roll
+    /// back HKLM if the registry write itself fails partway.
     pub fn register_camera_service(path: &Path) -> Result<(), String> {
-        if !path.is_file() { return Err("Camera provider DLL not found".into()); }
-        register_clsid(HKEY_LOCAL_MACHINE, VCAM_PROVIDER_CLSID_STR, "Studio Program", path)?;
-        crate::vcam_win::provision_machine_staging_dir()
+        let previous = service_provider().map(std::path::PathBuf::from);
+        register_camera_service_tx(
+            path.is_file(),
+            || crate::vcam_win::provision_machine_staging_dir(),
+            || register_clsid(HKEY_LOCAL_MACHINE, VCAM_PROVIDER_CLSID_STR, "Studio Program", path),
+            || match previous.as_deref() {
+                Some(prev) => {
+                    let _ = register_clsid(
+                        HKEY_LOCAL_MACHINE,
+                        VCAM_PROVIDER_CLSID_STR,
+                        "Studio Program",
+                        prev,
+                    );
+                }
+                None => {
+                    let _ = unregister_camera_service();
+                }
+            },
+        )
     }
 
     pub fn unregister_camera_service() -> Result<(), String> {
@@ -1788,4 +1807,99 @@ mod tests {
         win_com::unregister_clsid_hkcu(test_clsid).unwrap();
         assert!(win_com::query_clsid_inproc_dll(test_clsid).is_none());
     }
+
+    #[test]
+    fn machine_registration_leaves_no_partial_hklm_when_staging_or_write_fails() {
+        // 1. Missing DLL fails before staging or HKLM write.
+        let mut staged = false;
+        let mut registered = false;
+        let mut rolled_back = false;
+        let err = register_camera_service_tx(
+            false,
+            || {
+                staged = true;
+                Ok(())
+            },
+            || {
+                registered = true;
+                Ok(())
+            },
+            || rolled_back = true,
+        )
+        .unwrap_err();
+        assert!(err.contains("DLL not found"));
+        assert!(!staged && !registered && !rolled_back);
+
+        // 2. Staging dir / ACL failure happens BEFORE HKLM write, leaving HKLM untouched.
+        let mut registered = false;
+        let mut rolled_back = false;
+        let err = register_camera_service_tx(
+            true,
+            || Err("Camera staging directory ACL failed".into()),
+            || {
+                registered = true;
+                Ok(())
+            },
+            || rolled_back = true,
+        )
+        .unwrap_err();
+        assert!(err.contains("ACL failed"));
+        assert!(!registered, "HKLM registration must not run if staging/ACL fails");
+        assert!(!rolled_back);
+
+        // 3. Partial HKLM write failure triggers rollback to restore consistent state.
+        let mut rolled_back = false;
+        let err = register_camera_service_tx(
+            true,
+            || Ok(()),
+            || Err("RegSetValueExW(InprocServer32) failed".into()),
+            || rolled_back = true,
+        )
+        .unwrap_err();
+        assert!(err.contains("InprocServer32"));
+        assert!(rolled_back, "failed HKLM write must roll back partial registration");
+
+        // 4. Success path provisions staging first, then writes HKLM, without rollback.
+        let order = std::cell::RefCell::new(Vec::new());
+        let mut rolled_back = false;
+        register_camera_service_tx(
+            true,
+            || {
+                order.borrow_mut().push("stage");
+                Ok(())
+            },
+            || {
+                order.borrow_mut().push("register");
+                Ok(())
+            },
+            || rolled_back = true,
+        )
+        .unwrap();
+        assert_eq!(*order.borrow(), vec!["stage", "register"]);
+        assert!(!rolled_back);
+    }
+}
+
+/// Ordered transactional helper for machine camera service installation:
+/// validate DLL -> provision staging dir & ACLs -> write HKLM (rolling back on error).
+pub(crate) fn register_camera_service_tx<FStage, FReg, FRollback>(
+    dll_exists: bool,
+    provision_staging: FStage,
+    write_registration: FReg,
+    rollback_registration: FRollback,
+) -> Result<(), String>
+where
+    FStage: FnOnce() -> Result<(), String>,
+    FReg: FnOnce() -> Result<(), String>,
+    FRollback: FnOnce(),
+{
+    if !dll_exists {
+        return Err("Camera provider DLL not found".into());
+    }
+    provision_staging()?;
+    if let Err(err) = write_registration() {
+        rollback_registration();
+        return Err(err);
+    }
+    Ok(())
 }

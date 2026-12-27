@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:eda7571e54e5884ede2a309785d4340b59f88cf03e6119a47158b9490f73e346",
+  "content_digest": "sha256:8686dc635fd074648f07b42f6cd323e81998550504f495f2129eeb89edb159a9",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -34,13 +34,14 @@
     "audio_mastering": {"label":"Audio mastering","fields":["source:path","output:path","format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov","track:uint","downmix:bool","target_lufs:float","ceiling_db:float","limit:bool","arrangement:choice:source|mono|stereo|surround_five|surround_seven","low_frequency:choice:drop|to_surround|to_front","cleanup:bool","rumble_cutoff_hz:float","hum_frequency_hz:float","presence_frequency_hz:float","presence_gain_db:float","click_threshold:float","gate_threshold:float","gate_ratio:float","gate_attack_ms:float","gate_release_ms:float","bitrate_kbps:uint"]},
     "audio_route": {"label":"Audio routing","fields":["sources:list:source.path|track.uint|bus.uint|gain_db.float|pan.float|mute.bool","buses:list:name.text|channels.uint|gain_db.float|destination.choice:output,monitor|mute.bool","output:path","format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov","track:uint","downmix:bool","stems_dir:path","stem_format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov","bitrate_kbps:uint"]},
     "dvd_nav": {"label":"Disc navigation","actions":["play"],"fields":["source:path","output:path","title:uint","chapter:uint","angle:uint","audio:uint","subtitle:uint"]},
+    "dvd_remote": {"label":"Virtual remote","actions":["inspect","press","jump","keymap","status","frame","window","unload"],"fields":["source:path","button:text","alias:text","keymap:choice:load|apply","title:uint","chapter:uint","angle:uint","audio:uint","subtitle:uint","output:path","window:choice:open|status|close","hidden:bool","contract_version:uint","default_audio_language:text","default_subtitle_language:text","auto_skip_warnings:bool","resume_last_position:bool","repeat_delay_ms:uint"]},
     "replay_save": {"label":"Replay clip","fields":["duration_seconds:uint","width:uint","height:uint","name:text","source_wav:path"]},
     "crash_safe_recover": {"label":"Crash-safe recover","fields":["path:path"]},
     "capture_start": {"label":"Recording start","fields":["name:text","scene:text"]},
     "capture_stop": {"label":"Recording stop","fields":["output:path"]},
     "scene_new": {"label":"Scene","fields":["name:text","width:uint","height:uint"]},
     "scene_switch": {"label":"Live scene","fields":["scene:text"]},
-    "source_switch": {"label":"Live source","fields":["kind:choice:srt|media|camera|screen","source_id:text","layer:text","scene:text"]},
+    "source_switch": {"label":"Live source","fields":["kind:choice:screen|window|game|camera|microphone|audio_input|audio_output|app_audio|media|image|slideshow|text|scene|group|sdi|color|srt|network_stream|whep_stream","source_id:text","layer:text","scene:text"]},
     "audio_mute": {"label":"Track mute","fields":["track:uint","mute:bool"]},
     "audio_gain": {"label":"Track gain","fields":["track:uint","gain_db:float"]},
     "studio_status": {"label":"Studio status","fields":["track_offset:uint"]},
@@ -53,6 +54,10 @@
     "drive_health": {"label":"Optical drive health","fields":["path:path","attempts:uint","report:path"]},
     "drive_watch": {"label":"Optical drive watcher","fields":["poll_interval_ms:uint","polls:uint","confirmations:uint","duration_ms:uint","auto_eject:bool","paused:bool"]},
     "disc_identify": {"label":"Disc identity","fields":["path:path","volume_label:text"]},
+    "photo_slideshow": {
+      "label":"Photo slideshow",
+      "fields":["folder:path","images:list:path.path|duration_ms.uint","output:path","soundtrack:path","fit:choice:fill|fit","controls:choice:auto|professional","duration_ms:uint","transition:choice:crossfade|cut|wipe|slide|dip","transition_ms:uint","motion:choice:gentle|still|manual","zoom_start:uint","zoom_end:uint","pan_x:int","pan_y:int","width:uint","height:uint","fps:uint","denominator:uint","codec:choice:auto|h264|prores","container:choice:auto|mp4|mov","fade_in_ms:uint","fade_out_ms:uint"]
+    },
     "render_queue": {
       "label": "Render queue",
       "actions": ["render", "submit", "run", "status", "cancel", "list", "watch_start", "watch_status", "watch_stop"],
@@ -121,6 +126,26 @@
       "label": "WHEP studio viewer",
       "actions": ["start", "stop", "status", "sessions", "connect", "disconnect"],
       "fields": ["name:text", "url:text", "http_port:uint", "bind:text", "token:secret", "yolo:bool"]
+    },
+    "color_scopes": {
+      "label": "Colour grading",
+      "actions": ["measure", "grade", "export_lut"],
+      "fields": ["source:path", "output:path", "report:path", "lut:path", "scopes:choice:all|parade|waveform|vectorscope|histogram", "alpha:choice:preserve|black", "output_depth:choice:8|16", "vectorscope_cells:uint", "histogram_bins:uint", "lut_edge:uint", "lut_intensity:float", "workers:uint", "frame:uint", "timestamp_ms:uint", "timestamp_seconds:float", "shadow_red:float", "shadow_green:float", "shadow_blue:float", "midtone_red:float", "midtone_green:float", "midtone_blue:float", "highlight_red:float", "highlight_green:float", "highlight_blue:float", "pivot:float", "curve_points:list:channel.text|position.float|value.float", "keys:list:hue_low.float|hue_high.float|hue_softness.float|saturation_low.float|saturation_high.float|saturation_softness.float|luminance_low.float|luminance_high.float|luminance_softness.float|hue_turn.float|saturation.float|luminance.float"]
+    },
+    "radio_hub": {
+      "label": "Internet radio",
+      "actions": ["status", "catalog_list", "catalog_search", "station_add", "station_remove", "station_favorite", "record_stream", "record_parallel", "wishlist_list", "wishlist_add", "wishlist_remove", "schedule_list", "schedule_add", "schedule_remove", "schedule_run"],
+      "fields": ["id:text", "station_id:text", "name:text", "stream_url:text", "genre:text", "country:text", "query:text", "output_dir:path", "output_format:choice:source|mp3|flac|wav|m4a|m4b|ogg", "split_songs:bool", "skip_ads:bool", "duration_seconds:uint", "artist:text", "title:text", "recurrence:choice:once|daily|weekly"]
+    },
+    "podcast_hub": {
+      "label": "Podcasts",
+      "actions": ["status", "list", "subscribe", "unsubscribe", "refresh", "episodes", "search", "download", "scheduled_sync"],
+      "fields": ["id:text", "feed_url:text", "guid:text", "query:text", "output_dir:path", "output_format:choice:source|mp3|flac|wav|m4a|m4b|ogg", "auto_download:bool", "keep_latest:uint", "refresh_interval_minutes:uint"]
+    },
+    "audiobook_hub": {
+      "label": "Audiobooks",
+      "actions": ["status", "analyze_chapters", "split", "package_m4b"],
+      "fields": ["source:path", "output:path", "output_dir:path", "output_format:choice:m4b|m4a|flac|wav|mp3|ogg|alac|aiff", "book_title:text", "author:text", "narrator:text", "silence_threshold_db:float", "min_silence_seconds:float"]
     }
   }
 }

@@ -54,6 +54,11 @@ pub struct CaptureSummary {
     pub duration_ms: u64,
     /// What produced the picture and the sound.
     pub backend: String,
+    /// The chapter sidecar written beside the recording, when one was written.
+    pub chapters_sidecar: Option<PathBuf>,
+    /// Things that went wrong beside the recording itself, reported truthfully
+    /// instead of being swallowed.
+    pub warnings: Vec<String>,
 }
 
 /// A running capture, whichever mode it runs.
@@ -90,9 +95,6 @@ impl CaptureHandle {
             Inner::Basic(_) => None,
         }
     }
-    pub fn finished(&self) -> bool {
-        matches!(&self.inner, Inner::Studio(handle) if handle.finished())
-    }
     /// The mode this capture runs.
     pub fn mode(&self) -> EngineMode {
         self.mode
@@ -112,6 +114,10 @@ impl CaptureHandle {
             Inner::Basic(handle) => handle.frames(),
             Inner::Studio(handle) => handle.frames(),
         }
+    }
+
+    pub fn finished(&self) -> bool {
+        matches!(&self.inner, Inner::Studio(handle) if handle.finished())
     }
 
     /// The pause controller shared by this capture's recording sink.
@@ -140,6 +146,8 @@ impl CaptureHandle {
                     frames: summary.frames,
                     duration_ms: summary.duration_ms,
                     backend: summary.backend,
+                    chapters_sidecar: None,
+                    warnings: Vec::new(),
                 })
             }
             Inner::Studio(handle) => {
@@ -150,6 +158,8 @@ impl CaptureHandle {
                     frames: summary.frames,
                     duration_ms: summary.duration_ms,
                     backend: summary.backend,
+                    chapters_sidecar: summary.chapters_sidecar,
+                    warnings: summary.warnings,
                 })
             }
         }

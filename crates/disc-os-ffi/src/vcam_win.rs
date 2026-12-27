@@ -4,9 +4,6 @@
 
 pub const VCAM_MAGIC: u32 = u32::from_le_bytes(*b"DLVC");
 pub const VCAM_VERSION: u32 = 1;
-pub const VCAM_MAX_WIDTH: u32 = 3_840;
-pub const VCAM_MAX_HEIGHT: u32 = 2_160;
-pub const VCAM_MAX_FRAME_BYTES: usize = (VCAM_MAX_WIDTH as usize) * (VCAM_MAX_HEIGHT as usize) * 4;
 pub const VCAM_DEFAULT_MAPPING: &str = "Local\\DiscLibraryVirtualCamera_v1";
 /// Cross-session feed identifier used when the camera provider is registered
 /// under HKLM for Windows Camera Frame Server (Session 0, Local Service).
@@ -45,6 +42,68 @@ pub struct WindowsVirtualCameraCapabilities {
     pub registered_source_clsid: Option<String>,
     pub registered_provider_dll: Option<String>,
     pub shared_mapping_name: String,
+}
+
+/// Bounded retry policy for Windows `IMFVirtualCamera` activation so a failed
+/// first activation (for example while Frame Server is starting up or busy) is
+/// retried on subsequent frames without spamming COM on every video tick.
+#[derive(Clone, Debug)]
+pub(crate) struct ActivationRetry {
+    last_attempt: Option<std::time::Instant>,
+    failures: u32,
+    initial_interval: std::time::Duration,
+    max_interval: std::time::Duration,
+}
+
+impl Default for ActivationRetry {
+    fn default() -> Self {
+        Self::new(
+            std::time::Duration::from_millis(250),
+            std::time::Duration::from_secs(2),
+        )
+    }
+}
+
+impl ActivationRetry {
+    pub(crate) fn new(
+        initial_interval: std::time::Duration,
+        max_interval: std::time::Duration,
+    ) -> Self {
+        Self {
+            last_attempt: None,
+            failures: 0,
+            initial_interval,
+            max_interval: max_interval.max(initial_interval),
+        }
+    }
+
+    pub(crate) fn current_interval(&self) -> std::time::Duration {
+        if self.failures == 0 {
+            return std::time::Duration::ZERO;
+        }
+        let shift = (self.failures - 1).min(10);
+        let factor = 1u32 << shift;
+        self.initial_interval
+            .saturating_mul(factor)
+            .min(self.max_interval)
+    }
+
+    pub(crate) fn should_attempt(&self, now: std::time::Instant) -> bool {
+        match self.last_attempt {
+            None => true,
+            Some(prev) => now.saturating_duration_since(prev) >= self.current_interval(),
+        }
+    }
+
+    pub(crate) fn record_failure(&mut self, now: std::time::Instant) {
+        self.last_attempt = Some(now);
+        self.failures = self.failures.saturating_add(1);
+    }
+
+    pub(crate) fn record_success(&mut self) {
+        self.last_attempt = None;
+        self.failures = 0;
+    }
 }
 
 #[cfg(windows)]
@@ -236,11 +295,11 @@ mod win_impl {
             file: P, overlapped: *mut Overlapped, transferred: *mut u32, wait: i32,
         ) -> i32;
         fn CancelIoEx(file: P, overlapped: *mut Overlapped) -> i32;
-        fn CloseHandle(handle: P) -> i32;
         fn LoadLibraryW(name: *const u16) -> P;
         fn GetProcAddress(module: P, proc_name: *const u8) -> P;
         fn FreeLibrary(module: P) -> i32;
     }
+    use crate::win_kernel::CloseHandle;
 
     struct OwnedSecurityDescriptor {
         attrs: SecurityAttributes,
@@ -828,6 +887,7 @@ mod win_impl {
         caps: WindowsVirtualCameraCapabilities,
         mf_vcam: Option<MfVirtualCameraHandle>,
         activation_error: Option<String>,
+        activation_retry: ActivationRetry,
     }
 
     // SAFETY: Win32 handles, mapped view, and rendezvous thread are exclusively owned by `Self`.
@@ -998,6 +1058,7 @@ mod win_impl {
                 caps,
                 mf_vcam,
                 activation_error: None,
+                activation_retry: ActivationRetry::default(),
             })
         }
 
@@ -1044,18 +1105,35 @@ mod win_impl {
                 self.seq = self.seq.wrapping_add(1);
                 seq_atomic.store(self.seq, Ordering::Release); // even = stable frame ready
             }
-            if self.seq == 2 && self.mapping_name == self.caps.shared_mapping_name
-                && width % 2 == 0 && height % 2 == 0
-                && self.caps.mf_virtual_camera_api_present && self.caps.software_camera_supported
-                && self.caps.registered_provider_dll.as_deref().is_some_and(|p| std::path::Path::new(p).is_file())
-            {
-                match MfVirtualCameraHandle::try_start(
-                    "Studio Program", crate::vcam_com::VCAM_PROVIDER_CLSID_STR) {
-                    Ok(device) => self.mf_vcam = Some(device),
-                    Err(error) => self.activation_error = Some(error),
+            if self.mf_vcam.is_none() && self.mapping_name == self.caps.shared_mapping_name {
+                if width % 2 != 0 || height % 2 != 0 {
+                    self.activation_error = Some("NV12 output requires even dimensions".into());
+                } else if self.caps.mf_virtual_camera_api_present
+                    && self.caps.software_camera_supported
+                    && self
+                        .caps
+                        .registered_provider_dll
+                        .as_deref()
+                        .is_some_and(|p| std::path::Path::new(p).is_file())
+                {
+                    let now = std::time::Instant::now();
+                    if self.activation_retry.should_attempt(now) {
+                        match MfVirtualCameraHandle::try_start(
+                            "Studio Program",
+                            crate::vcam_com::VCAM_PROVIDER_CLSID_STR,
+                        ) {
+                            Ok(device) => {
+                                self.mf_vcam = Some(device);
+                                self.activation_error = None;
+                                self.activation_retry.record_success();
+                            }
+                            Err(error) => {
+                                self.activation_error = Some(error);
+                                self.activation_retry.record_failure(now);
+                            }
+                        }
+                    }
                 }
-            } else if width % 2 != 0 || height % 2 != 0 {
-                self.activation_error = Some("NV12 output requires even dimensions".into());
             }
             if !self.event.is_null() {
                 // SAFETY: `self.event` is a valid Win32 event handle.
@@ -1374,6 +1452,41 @@ mod tests {
     fn vcam_shared_header_layout_is_64_bytes() {
         assert_eq!(std::mem::size_of::<VcamSharedHeader>(), 64);
         assert_eq!(VCAM_MAGIC, u32::from_le_bytes(*b"DLVC"));
+    }
+
+    #[test]
+    fn activation_retry_retries_after_first_failure_with_bounded_backoff() {
+        use std::time::{Duration, Instant};
+
+        let mut retry = ActivationRetry::new(Duration::from_millis(100), Duration::from_millis(400));
+        let t0 = Instant::now();
+        // First activation attempt happens immediately.
+        assert!(retry.should_attempt(t0));
+        retry.record_failure(t0);
+
+        // Immediately after failure, retry waits for the cooldown interval.
+        assert!(!retry.should_attempt(t0 + Duration::from_millis(50)));
+        // Once the initial interval elapses, a failed first activation IS retried.
+        assert!(retry.should_attempt(t0 + Duration::from_millis(100)));
+
+        // Second failure backs off to 200ms, third to 400ms, fourth stays capped at 400ms.
+        let t1 = t0 + Duration::from_millis(100);
+        retry.record_failure(t1);
+        assert!(!retry.should_attempt(t1 + Duration::from_millis(199)));
+        assert!(retry.should_attempt(t1 + Duration::from_millis(200)));
+
+        let t2 = t1 + Duration::from_millis(200);
+        retry.record_failure(t2);
+        assert_eq!(retry.current_interval(), Duration::from_millis(400));
+
+        let t3 = t2 + Duration::from_millis(400);
+        retry.record_failure(t3);
+        assert_eq!(retry.current_interval(), Duration::from_millis(400));
+
+        // Success clears failure history so any future reopen starts fresh.
+        retry.record_success();
+        assert!(retry.should_attempt(t3));
+        assert_eq!(retry.current_interval(), Duration::ZERO);
     }
 
     #[cfg(windows)]

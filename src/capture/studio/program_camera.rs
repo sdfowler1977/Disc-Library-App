@@ -3,7 +3,7 @@
 use crate::screen_capture::{
     config::EngineSettings,
     frame::{Frame, R},
-    studio::{recorder, StudioSession},
+    studio::{recorder, scene::SceneSet, StudioSession},
 };
 use disc_library::memory_budget;
 use std::sync::{
@@ -39,20 +39,108 @@ impl Drop for CameraMemory {
     }
 }
 
+/// Which Studio bus feeds the virtual camera producer, matching
+/// `output.virtual_camera_source` (`program`, `preview`, `scene`).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum FeedSource {
+    #[default]
+    Program,
+    Preview,
+    Scene(String),
+}
+
+impl FeedSource {
+    pub fn from_settings(source: &str, scene: &str) -> Self {
+        match source.trim().to_ascii_lowercase().as_str() {
+            "preview" => Self::Preview,
+            "scene" => Self::Scene(scene.trim().to_owned()),
+            _ => Self::Program,
+        }
+    }
+
+    pub fn as_key(&self) -> &'static str {
+        match self {
+            Self::Program => "program",
+            Self::Preview => "preview",
+            Self::Scene(_) => "scene",
+        }
+    }
+
+    /// Resolve which scene index in `scenes` this virtual camera source should
+    /// publish. Returns an error when an explicitly requested scene does not exist.
+    pub fn resolve_scene_index(
+        &self,
+        scenes: &SceneSet,
+        preview_scene: Option<&str>,
+    ) -> R<usize> {
+        if scenes.scenes.is_empty() {
+            return Err("No scenes are available for virtual camera output".into());
+        }
+        let find_named = |target: &str| -> Option<usize> {
+            let trimmed = target.trim();
+            if let Ok(idx) = trimmed.parse::<usize>() {
+                if idx < scenes.scenes.len() {
+                    return Some(idx);
+                }
+            }
+            scenes
+                .scenes
+                .iter()
+                .position(|s| s.name == trimmed)
+                .or_else(|| {
+                    scenes
+                        .scenes
+                        .iter()
+                        .position(|s| s.name.eq_ignore_ascii_case(trimmed))
+                })
+        };
+        match self {
+            Self::Program => Ok(scenes.active.min(scenes.scenes.len() - 1)),
+            Self::Preview => {
+                if let Some(target) = preview_scene.map(str::trim).filter(|s| !s.is_empty()) {
+                    return find_named(target)
+                        .ok_or_else(|| format!("Preview scene '{target}' does not exist"));
+                }
+                let active = scenes.active.min(scenes.scenes.len() - 1);
+                Ok(scenes
+                    .scenes
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, s)| *idx != active && !s.layers.is_empty())
+                    .or_else(|| scenes.scenes.iter().enumerate().find(|(idx, _)| *idx != active))
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(active))
+            }
+            Self::Scene(name) => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    Ok(0)
+                } else {
+                    find_named(trimmed)
+                        .ok_or_else(|| format!("Virtual camera scene '{trimmed}' does not exist"))
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct Status {
     pub frames: u64,
     pub ipc_frames: u64,
     pub active: bool,
     pub detail: String,
+    pub resolved_scene: String,
 }
 
 #[derive(Default)]
 struct Input {
-    latest: Option<(Arc<Frame>, u32)>,
+    latest: Option<(Arc<Frame>, u32, String)>,
     revision: u64,
     transition: Option<(String, u64)>,
     producers: usize,
+    feed_source: FeedSource,
+    preview_scene: Option<String>,
 }
 
 #[derive(Default)]
@@ -69,6 +157,50 @@ impl Camera {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|(_, worker)| !worker.is_finished())
+    }
+
+    pub fn set_feed_source(&self, source: FeedSource, preview_scene: Option<String>) {
+        let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+        if input.feed_source != source || input.preview_scene != preview_scene {
+            input.feed_source = source;
+            input.preview_scene = preview_scene;
+            input.revision = input.revision.wrapping_add(1);
+            input.latest = None;
+            if let Some((_, worker)) = &self.worker {
+                worker.thread().unpark();
+            }
+        }
+    }
+
+    pub fn set_preview_scene(&self, preview_scene: Option<String>) {
+        let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+        if input.preview_scene != preview_scene {
+            input.preview_scene = preview_scene;
+            if input.feed_source == FeedSource::Preview {
+                input.revision = input.revision.wrapping_add(1);
+                input.latest = None;
+                if let Some((_, worker)) = &self.worker {
+                    worker.thread().unpark();
+                }
+            }
+        }
+    }
+
+    pub fn feed_source(&self) -> (FeedSource, Option<String>) {
+        let input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+        (input.feed_source.clone(), input.preview_scene.clone())
+    }
+
+    pub fn report_source_error(&self, message: String) {
+        let mut state = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        state.detail = format!("Camera unavailable. {message}");
+        state.resolved_scene.clear();
     }
 
     pub fn configure(&mut self, enabled: bool, settings: &EngineSettings, standalone: bool) {
@@ -154,11 +286,15 @@ impl Camera {
     }
 
     pub fn publish(&self, frame: &Arc<Frame>, fps: u32) {
+        self.publish_with_scene(frame, fps, String::new());
+    }
+
+    pub fn publish_with_scene(&self, frame: &Arc<Frame>, fps: u32, resolved_scene: String) {
         if let Some((_, worker)) = &self.worker {
             if worker.is_finished() {
                 return;
             }
-            self.input.lock().unwrap().latest = Some((frame.clone(), fps));
+            self.input.lock().unwrap().latest = Some((frame.clone(), fps, resolved_scene));
             worker.thread().unpark();
         }
     }
@@ -186,14 +322,20 @@ fn run(
     let mut output: Option<(u32, u32, u32, Device, CameraMemory)> = None;
     while !stop.load(Ordering::Acquire) {
         let tick = Instant::now();
-        let (live, producers, change) = {
+        let (live, producers, change, feed_source, preview_scene) = {
             let mut slot = input.lock().unwrap();
             let change =
                 (slot.revision != revision).then(|| (slot.revision, slot.transition.clone()));
-            (slot.latest.take(), slot.producers, change)
+            (
+                slot.latest.take(),
+                slot.producers,
+                change,
+                slot.feed_source.clone(),
+                slot.preview_scene.clone(),
+            )
         };
         let pts = start.elapsed().as_millis() as u64;
-        let (frame, fps) = if producers != 0 || !standalone {
+        let (frame, fps, resolved_scene) = if producers != 0 || !standalone {
             session = None;
             let Some(frame) = live else {
                 thread::park_timeout(Duration::from_millis(100));
@@ -210,14 +352,32 @@ fn run(
                 recorder::register_scene_sources(&mut next, settings, &clock, None, stop)?;
                 if let Some((rev, transition)) = change {
                     revision = rev;
-                    if let (Some(index), Some((kind, ms))) = (previous, transition) {
-                        next.begin_transition(index, &kind, ms, Some(pts));
+                    if feed_source == FeedSource::Program {
+                        if let (Some(index), Some((kind, ms))) = (previous, transition) {
+                            next.begin_transition(index, &kind, ms, Some(pts));
+                        }
                     }
                 }
                 session = Some(next);
             }
-            let frame = session.as_mut().unwrap().step(pts, None)?.canvas;
-            (Arc::new(frame), settings.studio.fps.max(1))
+            let active_session = session.as_mut().unwrap();
+            let (frame, scene_name) = match feed_source {
+                FeedSource::Program => {
+                    let scene_name = active_session
+                        .scenes()
+                        .active_scene()
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default();
+                    (active_session.step(pts, None)?.canvas, scene_name)
+                }
+                FeedSource::Preview | FeedSource::Scene(_) => {
+                    let idx = feed_source
+                        .resolve_scene_index(active_session.scenes(), preview_scene.as_deref())?;
+                    let scene_name = active_session.scenes().scenes[idx].name.clone();
+                    (active_session.render_scene_frame(idx, pts)?, scene_name)
+                }
+            };
+            (Arc::new(frame), settings.studio.fps.max(1), scene_name)
         };
         let (w, h) = (frame.width, frame.height);
         if output
@@ -232,12 +392,16 @@ fn run(
         let active = device.write(&frame, fps, pts)?;
         {
             let mut state = status.lock().unwrap();
-            if state.active != active || state.frames + state.ipc_frames == 0 {
-                state.detail = device.label();
+            let label = device.label();
+            if state.active != active || state.frames + state.ipc_frames == 0 || state.detail != label {
+                state.detail = label;
             }
             state.active = active;
             state.frames += u64::from(active);
             state.ipc_frames += u64::from(cfg!(windows));
+            if !resolved_scene.is_empty() {
+                state.resolved_scene = resolved_scene;
+            }
         }
         if !active && producers == 0 && input.lock().unwrap().producers == 0 {
             // An unregistered device must not keep capturing the desktop.
@@ -288,5 +452,79 @@ impl Device {
     }
     fn label(&self) -> String {
         format!("Program camera on {}", self.1.display())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screen_capture::studio::{
+        scene::{Layer, Scene, SourceSpec},
+        sources::SourceKind,
+    };
+
+    fn two_scene_set() -> SceneSet {
+        let mut front = Scene::new("Front", 128, 96);
+        front.layers.push(Layer::full_canvas(
+            "Backdrop",
+            SourceSpec {
+                kind: SourceKind::Color,
+                id: "FF0000".into(),
+            },
+            128,
+            96,
+        ));
+        let mut side = Scene::new("Side", 128, 96);
+        side.layers.push(Layer::full_canvas(
+            "Backdrop",
+            SourceSpec {
+                kind: SourceKind::Color,
+                id: "0000FF".into(),
+            },
+            128,
+            96,
+        ));
+        SceneSet {
+            active: 0,
+            scenes: vec![front, side],
+        }
+    }
+
+    #[test]
+    fn feed_source_resolves_program_preview_and_pinned_scene() {
+        let mut set = two_scene_set();
+        assert_eq!(FeedSource::Program.resolve_scene_index(&set, None).unwrap(), 0);
+        // Default preview picks a non-active scene when multiple scenes exist.
+        assert_eq!(FeedSource::Preview.resolve_scene_index(&set, None).unwrap(), 1);
+        // Explicit preview scene overrides the default.
+        assert_eq!(
+            FeedSource::Preview
+                .resolve_scene_index(&set, Some("Front"))
+                .unwrap(),
+            0
+        );
+        // Pinned scene stays on "Front" even when Program switches to "Side".
+        set.active = 1;
+        assert_eq!(FeedSource::Program.resolve_scene_index(&set, None).unwrap(), 1);
+        assert_eq!(
+            FeedSource::Scene("Front".into())
+                .resolve_scene_index(&set, None)
+                .unwrap(),
+            0
+        );
+        // Empty pinned scene pins to scene 0 rather than following Program.
+        assert_eq!(
+            FeedSource::Scene(String::new())
+                .resolve_scene_index(&set, None)
+                .unwrap(),
+            0
+        );
+        // Unknown pinned or preview scene fails truthfully.
+        assert!(FeedSource::Scene("Missing".into())
+            .resolve_scene_index(&set, None)
+            .is_err());
+        assert!(FeedSource::Preview
+            .resolve_scene_index(&set, Some("Missing"))
+            .is_err());
     }
 }

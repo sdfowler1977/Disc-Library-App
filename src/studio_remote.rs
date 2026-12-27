@@ -8,8 +8,20 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-// Protocol input bound, including all fragments of one command.
-const MAX_COMMAND: usize = 64 * 1024;
+/// Default WebSocket command payload bound in Standard/Performance modes.
+/// Runtime-configurable via `studio.remote_max_command_bytes` (CLI & UI);
+/// `0` or YOLO resource mode disables the cap.
+pub const DEFAULT_MAX_COMMAND_BYTES: usize = 64 * 1024;
+
+/// Resolve the active WebSocket command byte ceiling.
+/// Returns `None` (uncapped) in YOLO resource mode or when `configured_bytes == 0`.
+pub fn effective_max_command_bytes(configured_bytes: u64, yolo: bool) -> Option<usize> {
+    if yolo || configured_bytes == 0 {
+        None
+    } else {
+        usize::try_from(configured_bytes).ok()
+    }
+}
 
 fn response(app: &dyn App, bytes: &[u8]) -> Value {
     let mut id = Value::Null;
@@ -152,12 +164,27 @@ pub fn serve(
             }
             n => u64::from(n),
         };
-        if size > MAX_COMMAND as u64 || (op < 8 && message.len() + size as usize > MAX_COMMAND) {
+        let limit = effective_max_command_bytes(
+            app.remote_max_command_bytes(),
+            crate::memory_budget::shared_config().mode.is_yolo(),
+        );
+        let Ok(size_usize) = usize::try_from(size) else {
             break 1009;
+        };
+        if let Some(max_bytes) = limit {
+            if size_usize > max_bytes
+                || (op < 8 && message.len().saturating_add(size_usize) > max_bytes)
+            {
+                break 1009;
+            }
         }
         let mut mask = [0u8; 4];
         input.read_exact(&mut mask).s()?;
-        let mut body = vec![0u8; size as usize];
+        let mut body = Vec::new();
+        if body.try_reserve_exact(size_usize).is_err() {
+            break 1009;
+        }
+        body.resize(size_usize, 0);
         input.read_exact(&mut body).s()?;
         for (i, b) in body.iter_mut().enumerate() {
             *b ^= mask[i % 4];
@@ -185,6 +212,9 @@ pub fn serve(
             10 => {}
             2 => break 1003,
             0 | 1 if (op == 0) == fragmented => {
+                if message.try_reserve(body.len()).is_err() {
+                    break 1009;
+                }
                 message.extend_from_slice(&body);
                 fragmented = !fin;
                 if fin {
@@ -203,4 +233,24 @@ pub fn serve(
         }
     };
     send(&mut input.socket, 8, &code.to_be_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_limit_is_configurable_and_uncapped_in_yolo_or_zero() {
+        assert_eq!(
+            effective_max_command_bytes(DEFAULT_MAX_COMMAND_BYTES as u64, false),
+            Some(64 * 1024)
+        );
+        assert_eq!(effective_max_command_bytes(512 * 1024, false), Some(512 * 1024));
+        assert_eq!(effective_max_command_bytes(0, false), None);
+        assert_eq!(
+            effective_max_command_bytes(DEFAULT_MAX_COMMAND_BYTES as u64, true),
+            None
+        );
+        assert_eq!(effective_max_command_bytes(1024, true), None);
+    }
 }
