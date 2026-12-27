@@ -80,7 +80,7 @@ mod file_convert;
 #[allow(dead_code)]
 mod hevc_av1;
 #[allow(dead_code)]
-mod hdr_color;
+use disc_library::hdr_color;
 mod hdr_dynamic_meta;
 mod hdr_gainmap;
 mod hw_encoder_tuning;
@@ -88,8 +88,7 @@ mod hw_matrix;
 mod reliability;
 #[cfg(windows)] mod media;
 #[cfg(target_os="linux")] #[path="linux_media.rs"] mod media;
-#[cfg(windows)] #[path="win_platform.rs"] mod native;
-#[cfg(target_os="linux")] #[path="linux_platform.rs"] mod native;
+use disc_library::{native, paint, snapshot_png};
 #[allow(dead_code)] mod catalog_widgets;
 mod net;
 mod network_delivery;
@@ -99,8 +98,6 @@ mod projector_feed;
 mod projector_window;
 #[allow(dead_code)] mod npu_scheduler;
 #[allow(dead_code)] mod accel_kernels;
-mod paint;
-mod snapshot_png;
 mod quality;
 mod recipe_history;
 mod restoration;
@@ -123,16 +120,15 @@ pub mod dvd_remote_window;
 mod dvd_nav;
 mod planner;
 mod picture_clock;
-#[allow(dead_code)] mod design_widgets;
-#[allow(dead_code)] mod preview_viewport;
+use disc_library::{design_widgets, preview_viewport};
 mod studio_viewport;
 mod queue;
 mod queue_device;
 mod serve_controls;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, stream_ingest, transport_srt};
 use disc_library::{scaling_widgets, memory_budget};
-use disc_library::{streaming_outputs, stream_health, monitor_picker, studio_mixer_widgets, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, broadcast_capture, disc_mastering, render_queue, scene_collections, captions_engine, tape_audio};
+use disc_library::{streaming_outputs, stream_health, hdr_replay_widgets, monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
+use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, radio_recorder, broadcast_capture, disc_mastering, render_queue, scene_collections, captions_engine, tape_audio};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/remote_disc.rs"]
