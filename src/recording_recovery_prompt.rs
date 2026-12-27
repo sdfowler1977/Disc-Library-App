@@ -936,7 +936,9 @@ fn flv_scan(path: &Path, full: bool) -> Result<(FileState, Option<u64>), String>
     let mut header = [0; 9];
     file.read_exact(&mut header).map_err(|e| e.to_string())?;
     let offset = u32::from_be_bytes(header[5..9].try_into().unwrap());
-    let mut pos = u64::from(offset) + 4;
+    let mut pos = u64::from(offset)
+        .checked_add(4)
+        .ok_or_else(|| "FLV header offset overflow".to_owned())?;
     if &header[..4] != b"FLV\x01" || offset < 9 || pos > length {
         return Err("Invalid FLV header".into());
     }
@@ -949,8 +951,13 @@ fn flv_scan(path: &Path, full: bool) -> Result<(FileState, Option<u64>), String>
         file.read_exact(&mut tag).map_err(|e| e.to_string())?;
         let size = u32::from_be_bytes([0, tag[1], tag[2], tag[3]]) as u64;
         let stamp = u32::from_be_bytes([tag[7], tag[4], tag[5], tag[6]]) as u64;
-        let payload = pos + 11;
-        pos = payload + size + 4;
+        let payload = pos
+            .checked_add(11)
+            .ok_or_else(|| "FLV tag offset overflow".to_owned())?;
+        let Some(next_pos) = payload.checked_add(size).and_then(|end| end.checked_add(4)) else {
+            break;
+        };
+        pos = next_pos;
         if pos > length {
             break;
         }
@@ -958,10 +965,23 @@ fn flv_scan(path: &Path, full: bool) -> Result<(FileState, Option<u64>), String>
             continue;
         }
         if tag[0] == 0x12 && duration.is_none() {
-            let mut script = vec![0; size as usize];
+            let size_usize = usize::try_from(size)
+                .map_err(|_| "FLV script tag exceeds addressable memory".to_owned())?;
+            let mut script_lease =
+                disc_library::memory_budget::BudgetLease::reserve("flv-script-tag", size, false)?;
+            let mut script = Vec::new();
+            script
+                .try_reserve_exact(size_usize)
+                .map_err(|e| format!("Could not allocate FLV script tag ({size} bytes): {e}"))?;
+            script.resize(size_usize, 0);
+            let live_bytes = u64::try_from(script.capacity())
+                .map_err(|_| "FLV script tag capacity overflow".to_owned())?;
+            script_lease.resize("flv-script-tag", live_bytes, false)?;
             file.read_exact(&mut script).map_err(|e| e.to_string())?;
             duration =
                 flv_duration_field(&script).map(|(at, seconds)| (payload + at as u64, seconds));
+            drop(script);
+            script_lease.release();
         } else if matches!(tag[0], 8 | 9) {
             last_ms = last_ms.max(stamp);
             let mut bytes = [0; 5];
@@ -1199,10 +1219,664 @@ pub(crate) fn list() -> Result<Value, String> {
     }))
 }
 
-struct MkvPlayability {
+struct MediaPlayability {
     duration_ms: u64,
     video_frames: u64,
     audio_frames: u64,
+}
+
+/// Reusable R16-budgeted packet buffer for streaming FLV tag payloads directly
+/// from disk with fallible allocations and cooperative cancellation.
+struct FlvPacketBuffer {
+    buf: Vec<u8>,
+    lease: disc_library::memory_budget::BudgetLease,
+}
+
+impl FlvPacketBuffer {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            lease: disc_library::memory_budget::BudgetLease::empty(),
+        }
+    }
+
+    fn read_tag(
+        &mut self,
+        reader: &mut std::io::BufReader<fs::File>,
+        offset: u64,
+        len: u64,
+        cancel: &AtomicBool,
+    ) -> Result<&[u8], String> {
+        use std::io::{Read, Seek, SeekFrom};
+        if cancel.load(Ordering::Acquire) {
+            return Err("FLV playability check cancelled".into());
+        }
+        let len_usize = usize::try_from(len)
+            .map_err(|_| format!("FLV tag payload ({len} bytes) exceeds addressable memory"))?;
+        if self.buf.capacity() > len_usize.saturating_mul(4).max(65_536) {
+            self.buf = Vec::new();
+            self.lease.release();
+        }
+        if len_usize > self.buf.capacity() {
+            let needed = u64::try_from(len_usize)
+                .map_err(|_| "FLV tag payload byte count overflow".to_owned())?;
+            self.lease.resize("flv-tag-payload", needed, false)?;
+            self.buf.clear();
+            self.buf
+                .try_reserve_exact(len_usize)
+                .map_err(|e| format!("Could not allocate FLV tag payload ({len} bytes): {e}"))?;
+            let live = u64::try_from(self.buf.capacity())
+                .map_err(|_| "FLV tag payload capacity overflow".to_owned())?;
+            self.lease.resize("flv-tag-payload", live, false)?;
+        }
+        self.buf.resize(len_usize, 0);
+        reader
+            .seek(SeekFrom::Start(offset))
+            .map_err(|e| format!("Seek FLV tag payload at {offset}: {e}"))?;
+        reader
+            .read_exact(&mut self.buf)
+            .map_err(|e| format!("Read FLV tag payload at {offset}: {e}"))?;
+        Ok(&self.buf)
+    }
+}
+
+/// Verify that an FLV file parses cleanly end-to-end and that its video and
+/// audio streams decode through the product's own pure-Rust decoders under the
+/// active R16 memory budget with cooperative cancellation.
+///
+/// Header-only files, truncated tags, unsupported/undecodable codecs, samples
+/// preceding decoder configuration, corrupt bitstreams, and zero-frame streams
+/// are refused so recovery never certifies an unplayable FLV.
+fn verify_flv_playable_with_cancel(
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<MediaPlayability, String> {
+    use std::io::{BufReader, Read, Seek, SeekFrom};
+    if cancel.load(Ordering::Acquire) {
+        return Err(format!("{}: FLV playability check cancelled", path.display()));
+    }
+    let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    let mut reader = BufReader::new(file);
+    let mut header = [0u8; 9];
+    reader
+        .read_exact(&mut header)
+        .map_err(|_| format!("{}: truncated FLV header", path.display()))?;
+    if &header[..4] != b"FLV\x01" {
+        return Err(format!(
+            "{}: the file does not start with an FLV header",
+            path.display()
+        ));
+    }
+    let data_offset = u32::from_be_bytes([header[5], header[6], header[7], header[8]]);
+    let mut pos = u64::from(data_offset)
+        .checked_add(4)
+        .ok_or_else(|| format!("{}: FLV header offset overflow", path.display()))?;
+    if data_offset < 9 || pos > file_len {
+        return Err(format!("{}: invalid FLV header data offset", path.display()));
+    }
+
+    let mut packet_buf = FlvPacketBuffer::new();
+    let mut avc_decoder: Option<disc_library::media_pipeline::h264::BaselineH264Decoder> = None;
+    let mut flv1_decoder: Option<disc_library::media_pipeline::flv1::Flv1Decoder> = None;
+    let mut av1_decoder: Option<disc_library::media_pipeline::av1::SoftwareAv1Decoder> = None;
+    let mut hvcc: Option<Vec<u8>> = None;
+    let mut hvcc_lease = disc_library::memory_budget::BudgetLease::empty();
+    let mut hevc_gop: Vec<Vec<u8>> = Vec::new();
+    let mut hevc_gop_bytes: u64 = 0;
+    let mut hevc_gop_lease = disc_library::memory_budget::BudgetLease::empty();
+    let mut aac_decoder: Option<(
+        disc_library::media_pipeline::aac_lc::AacLcStreamDecoder,
+        usize,
+        Vec<f32>,
+        disc_library::memory_budget::BudgetLease,
+    )> = None;
+    let mut pcm_descriptor: Option<(u8, usize, usize, u32)> = None;
+    let mut video_dims: Option<(usize, usize)> = None;
+    let mut saw_video_tag = false;
+    let mut video_frames: u64 = 0;
+    let mut audio_frames: u64 = 0;
+    let mut first_video_ts_ms: Option<u64> = None;
+    let mut last_video_ts_ms: u64 = 0;
+    let mut last_media_ts_ms: u64 = 0;
+
+    let check_dims = |video_dims: &mut Option<(usize, usize)>, w: usize, h: usize| -> Result<(), String> {
+        if w == 0 || h == 0 {
+            return Err("FLV video sample decoded to an empty picture".into());
+        }
+        if video_dims.is_some_and(|prev| prev != (w, h)) {
+            return Err("FLV picture dimensions change within source".into());
+        }
+        *video_dims = Some((w, h));
+        Ok(())
+    };
+
+    let flush_hevc_gop = |hvcc: &Option<Vec<u8>>,
+                          hevc_gop: &mut Vec<Vec<u8>>,
+                          hevc_gop_bytes: &mut u64,
+                          hevc_gop_lease: &mut disc_library::memory_budget::BudgetLease,
+                          video_dims: &mut Option<(usize, usize)>,
+                          video_frames: &mut u64|
+     -> Result<(), String> {
+        if hevc_gop.is_empty() {
+            return Ok(());
+        }
+        let cfg = hvcc
+            .as_deref()
+            .ok_or_else(|| "FLV HEVC sample precedes decoder configuration".to_owned())?;
+        let (w, h, pics) = disc_library::media_pipeline::hevc::decode_hvcc_samples(cfg, hevc_gop)?;
+        if pics.is_empty() || pics.iter().any(|pic| pic.is_empty()) {
+            return Err("FLV HEVC sample decoded to an empty picture".into());
+        }
+        check_dims(video_dims, w, h)?;
+        *video_frames = video_frames
+            .checked_add(pics.len() as u64)
+            .ok_or_else(|| "FLV video frame count overflow".to_owned())?;
+        hevc_gop.clear();
+        *hevc_gop_bytes = 0;
+        hevc_gop_lease.release();
+        Ok(())
+    };
+
+    let push_hevc_sample = |sample: &[u8],
+                            keyframe: bool,
+                            hvcc: &Option<Vec<u8>>,
+                            hevc_gop: &mut Vec<Vec<u8>>,
+                            hevc_gop_bytes: &mut u64,
+                            hevc_gop_lease: &mut disc_library::memory_budget::BudgetLease,
+                            video_dims: &mut Option<(usize, usize)>,
+                            video_frames: &mut u64|
+     -> Result<(), String> {
+        if hvcc.is_none() {
+            return Err("FLV HEVC sample precedes decoder configuration".into());
+        }
+        if sample.is_empty() {
+            return Err("Empty FLV HEVC video sample".into());
+        }
+        if keyframe && !hevc_gop.is_empty() {
+            flush_hevc_gop(
+                hvcc,
+                hevc_gop,
+                hevc_gop_bytes,
+                hevc_gop_lease,
+                video_dims,
+                video_frames,
+            )?;
+        }
+        let sample_len = u64::try_from(sample.len())
+            .map_err(|_| "FLV HEVC sample byte count overflow".to_owned())?;
+        let next_bytes = hevc_gop_bytes
+            .checked_add(sample_len)
+            .ok_or_else(|| "FLV HEVC GOP byte count overflow".to_owned())?;
+        hevc_gop_lease.resize("flv-hevc-gop", next_bytes, false)?;
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(sample.len())
+            .map_err(|e| format!("Could not allocate FLV HEVC sample ({} bytes): {e}", sample.len()))?;
+        owned.extend_from_slice(sample);
+        hevc_gop.push(owned);
+        *hevc_gop_bytes = next_bytes;
+        Ok(())
+    };
+
+    let mut tag_hdr = [0u8; 11];
+    while pos < file_len {
+        if cancel.load(Ordering::Acquire) {
+            return Err(format!("{}: FLV playability check cancelled", path.display()));
+        }
+        let body_off = pos
+            .checked_add(11)
+            .ok_or_else(|| "FLV tag offset overflow".to_owned())?;
+        if body_off > file_len {
+            return Err("Truncated FLV tag header".into());
+        }
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("Seek FLV tag at {pos}: {e}"))?;
+        reader
+            .read_exact(&mut tag_hdr)
+            .map_err(|_| "Truncated FLV tag header".to_owned())?;
+        let tag_type = tag_hdr[0];
+        if !matches!(tag_type, 8 | 9 | 18) {
+            return Err(format!("Unsupported or invalid FLV tag type 0x{tag_type:02x}"));
+        }
+        let body_len = u64::from(u32::from_be_bytes([0, tag_hdr[1], tag_hdr[2], tag_hdr[3]]));
+        let ts_ms = u64::from(u32::from_be_bytes([
+            tag_hdr[7],
+            tag_hdr[4],
+            tag_hdr[5],
+            tag_hdr[6],
+        ]));
+        let body_end = body_off
+            .checked_add(body_len)
+            .ok_or_else(|| "FLV tag size overflow".to_owned())?;
+        let next_pos = body_end
+            .checked_add(4)
+            .ok_or_else(|| "FLV tag alignment overflow".to_owned())?;
+        if body_end > file_len {
+            return Err("Truncated FLV tag payload".into());
+        }
+        if next_pos > file_len {
+            return Err("Truncated FLV previous-tag size".into());
+        }
+
+        if tag_type == 9 {
+            saw_video_tag = true;
+            if body_len == 0 {
+                return Err("Empty FLV video tag".into());
+            }
+            let payload = packet_buf.read_tag(&mut reader, body_off, body_len, cancel)?;
+            let flags = payload[0];
+            let is_ex = (flags & 0x80) != 0;
+            if !is_ex {
+                let frame_type = (flags >> 4) & 0x07;
+                let codec_id = flags & 0x0f;
+                if frame_type != 5 {
+                    match codec_id {
+                        7 => {
+                            if payload.len() < 5 {
+                                return Err("Truncated FLV AVC video tag".into());
+                            }
+                            match payload[1] {
+                                0 => {
+                                    avc_decoder = Some(
+                                        disc_library::media_pipeline::h264::BaselineH264Decoder::from_avcc(
+                                            &payload[5..],
+                                        )?,
+                                    );
+                                }
+                                1 => {
+                                    let dec = avc_decoder
+                                        .as_mut()
+                                        .ok_or("FLV AVC sample precedes decoder configuration")?;
+                                    let pic = dec.decode_avcc_sample(&payload[5..])?;
+                                    if pic.y.is_empty() {
+                                        return Err("FLV AVC sample decoded to an empty picture".into());
+                                    }
+                                    check_dims(&mut video_dims, pic.width, pic.height)?;
+                                    video_frames = video_frames
+                                        .checked_add(1)
+                                        .ok_or("FLV video frame count overflow")?;
+                                    if first_video_ts_ms.is_none() {
+                                        first_video_ts_ms = Some(ts_ms);
+                                    }
+                                    last_video_ts_ms = ts_ms;
+                                    last_media_ts_ms = last_media_ts_ms.max(ts_ms);
+                                }
+                                2 => {}
+                                _ => return Err("Unsupported FLV AVC packet type".into()),
+                            }
+                        }
+                        2 => {
+                            if payload.len() < 2 {
+                                return Err("Truncated FLV1 video tag".into());
+                            }
+                            let dec = flv1_decoder.get_or_insert_with(
+                                disc_library::media_pipeline::flv1::Flv1Decoder::new,
+                            );
+                            let pic = dec.decode_frame(&payload[1..])?;
+                            if pic.y.is_empty() {
+                                return Err("FLV1 sample decoded to an empty picture".into());
+                            }
+                            check_dims(&mut video_dims, pic.width, pic.height)?;
+                            video_frames = video_frames
+                                .checked_add(1)
+                                .ok_or("FLV video frame count overflow")?;
+                            if first_video_ts_ms.is_none() {
+                                first_video_ts_ms = Some(ts_ms);
+                            }
+                            last_video_ts_ms = ts_ms;
+                            last_media_ts_ms = last_media_ts_ms.max(ts_ms);
+                        }
+                        12 => {
+                            if payload.len() < 5 {
+                                return Err("Truncated FLV HEVC video tag".into());
+                            }
+                            match payload[1] {
+                                0 => {
+                                    flush_hevc_gop(
+                                        &hvcc,
+                                        &mut hevc_gop,
+                                        &mut hevc_gop_bytes,
+                                        &mut hevc_gop_lease,
+                                        &mut video_dims,
+                                        &mut video_frames,
+                                    )?;
+                                    let cfg = &payload[5..];
+                                    if cfg.is_empty() {
+                                        return Err("Empty FLV HEVC decoder configuration".into());
+                                    }
+                                    let cfg_len = u64::try_from(cfg.len())
+                                        .map_err(|_| "FLV HEVC config size overflow".to_owned())?;
+                                    hvcc_lease.resize("flv-hevc-config", cfg_len, false)?;
+                                    let mut owned = Vec::new();
+                                    owned
+                                        .try_reserve_exact(cfg.len())
+                                        .map_err(|e| format!("Could not allocate FLV HEVC config: {e}"))?;
+                                    owned.extend_from_slice(cfg);
+                                    hvcc = Some(owned);
+                                }
+                                1 => {
+                                    push_hevc_sample(
+                                        &payload[5..],
+                                        frame_type == 1,
+                                        &hvcc,
+                                        &mut hevc_gop,
+                                        &mut hevc_gop_bytes,
+                                        &mut hevc_gop_lease,
+                                        &mut video_dims,
+                                        &mut video_frames,
+                                    )?;
+                                    if first_video_ts_ms.is_none() {
+                                        first_video_ts_ms = Some(ts_ms);
+                                    }
+                                    last_video_ts_ms = ts_ms;
+                                    last_media_ts_ms = last_media_ts_ms.max(ts_ms);
+                                }
+                                2 => {
+                                    flush_hevc_gop(
+                                        &hvcc,
+                                        &mut hevc_gop,
+                                        &mut hevc_gop_bytes,
+                                        &mut hevc_gop_lease,
+                                        &mut video_dims,
+                                        &mut video_frames,
+                                    )?;
+                                }
+                                _ => return Err("Unsupported FLV HEVC packet type".into()),
+                            }
+                        }
+                        other => return Err(format!("Unsupported FLV video codec {other}")),
+                    }
+                }
+            } else {
+                if payload.len() < 5 {
+                    return Err("Truncated Enhanced FLV video tag".into());
+                }
+                let frame_type = (flags >> 4) & 0x07;
+                let pkt_type = flags & 0x0f;
+                let fourcc = &payload[1..5];
+                if fourcc == b"hvc1" {
+                    match pkt_type {
+                        0 => {
+                            flush_hevc_gop(
+                                &hvcc,
+                                &mut hevc_gop,
+                                &mut hevc_gop_bytes,
+                                &mut hevc_gop_lease,
+                                &mut video_dims,
+                                &mut video_frames,
+                            )?;
+                            let cfg = &payload[5..];
+                            if cfg.is_empty() {
+                                return Err("Empty Enhanced FLV HEVC decoder configuration".into());
+                            }
+                            let cfg_len = u64::try_from(cfg.len())
+                                .map_err(|_| "Enhanced FLV HEVC config size overflow".to_owned())?;
+                            hvcc_lease.resize("flv-hevc-config", cfg_len, false)?;
+                            let mut owned = Vec::new();
+                            owned
+                                .try_reserve_exact(cfg.len())
+                                .map_err(|e| format!("Could not allocate FLV HEVC config: {e}"))?;
+                            owned.extend_from_slice(cfg);
+                            hvcc = Some(owned);
+                        }
+                        1 => {
+                            if payload.len() <= 8 {
+                                return Err("Truncated Enhanced FLV HEVC coded frame".into());
+                            }
+                            push_hevc_sample(
+                                &payload[8..],
+                                frame_type == 1,
+                                &hvcc,
+                                &mut hevc_gop,
+                                &mut hevc_gop_bytes,
+                                &mut hevc_gop_lease,
+                                &mut video_dims,
+                                &mut video_frames,
+                            )?;
+                            if first_video_ts_ms.is_none() {
+                                first_video_ts_ms = Some(ts_ms);
+                            }
+                            last_video_ts_ms = ts_ms;
+                            last_media_ts_ms = last_media_ts_ms.max(ts_ms);
+                        }
+                        3 => {
+                            if payload.len() <= 5 {
+                                return Err("Truncated Enhanced FLV HEVC coded frame".into());
+                            }
+                            push_hevc_sample(
+                                &payload[5..],
+                                frame_type == 1,
+                                &hvcc,
+                                &mut hevc_gop,
+                                &mut hevc_gop_bytes,
+                                &mut hevc_gop_lease,
+                                &mut video_dims,
+                                &mut video_frames,
+                            )?;
+                            if first_video_ts_ms.is_none() {
+                                first_video_ts_ms = Some(ts_ms);
+                            }
+                            last_video_ts_ms = ts_ms;
+                            last_media_ts_ms = last_media_ts_ms.max(ts_ms);
+                        }
+                        2 => {
+                            flush_hevc_gop(
+                                &hvcc,
+                                &mut hevc_gop,
+                                &mut hevc_gop_bytes,
+                                &mut hevc_gop_lease,
+                                &mut video_dims,
+                                &mut video_frames,
+                            )?;
+                        }
+                        4 => {}
+                        _ => {
+                            return Err(format!(
+                                "Unsupported Enhanced FLV HEVC packet type {pkt_type}"
+                            ))
+                        }
+                    }
+                } else if fourcc == b"av01" {
+                    match pkt_type {
+                        0 => {
+                            let cfg = &payload[5..];
+                            let dec =
+                                disc_library::media_pipeline::av1::SoftwareAv1Decoder::from_av1c(
+                                    cfg,
+                                )
+                                .or_else(|_| {
+                                    disc_library::media_pipeline::av1::SoftwareAv1Decoder::from_sequence_obu(
+                                        cfg,
+                                    )
+                                })?;
+                            av1_decoder = Some(dec);
+                        }
+                        1 | 3 => {
+                            let sample = &payload[5..];
+                            if sample.is_empty() {
+                                return Err("Empty Enhanced FLV AV1 coded frame".into());
+                            }
+                            if av1_decoder.is_none() {
+                                av1_decoder = Some(
+                                    disc_library::media_pipeline::av1::SoftwareAv1Decoder::from_sequence_obu(
+                                        sample,
+                                    )
+                                    .map_err(|_| {
+                                        "FLV AV1 sample precedes decoder configuration".to_owned()
+                                    })?,
+                                );
+                            }
+                            let pics = av1_decoder
+                                .as_mut()
+                                .unwrap()
+                                .decode_temporal_unit(sample)?;
+                            if pics.is_empty() {
+                                return Err("FLV AV1 sample decoded to no pictures".into());
+                            }
+                            for pic in &pics {
+                                if pic.y.is_empty() {
+                                    return Err("FLV AV1 sample decoded to an empty picture".into());
+                                }
+                                check_dims(&mut video_dims, pic.width, pic.height)?;
+                            }
+                            video_frames = video_frames
+                                .checked_add(pics.len() as u64)
+                                .ok_or("FLV video frame count overflow")?;
+                            if first_video_ts_ms.is_none() {
+                                first_video_ts_ms = Some(ts_ms);
+                            }
+                            last_video_ts_ms = ts_ms;
+                            last_media_ts_ms = last_media_ts_ms.max(ts_ms);
+                        }
+                        2 | 4 => {}
+                        _ => {
+                            return Err(format!(
+                                "Unsupported Enhanced FLV AV1 packet type {pkt_type}"
+                            ))
+                        }
+                    }
+                } else {
+                    return Err("Unsupported Enhanced FLV video codec".into());
+                }
+            }
+        } else if tag_type == 8 {
+            if body_len == 0 {
+                return Err("Empty FLV audio tag".into());
+            }
+            let payload = packet_buf.read_tag(&mut reader, body_off, body_len, cancel)?;
+            let flags = payload[0];
+            let format = flags >> 4;
+            let bits = if flags & 2 != 0 { 16usize } else { 8usize };
+            let channels = if flags & 1 != 0 { 2usize } else { 1usize };
+            let rate = [5512u32, 11025, 22050, 44100][usize::from((flags >> 2) & 3)];
+            match format {
+                10 => {
+                    if payload.len() < 2 {
+                        return Err("Truncated FLV AAC audio tag".into());
+                    }
+                    if pcm_descriptor.is_some() {
+                        return Err("FLV mixes incompatible audio tracks".into());
+                    }
+                    match payload[1] {
+                        0 => {
+                            let (aac_rate, aac_ch) =
+                                disc_library::media_pipeline::aac_lc::validate_aac_lc_config(
+                                    &payload[2..],
+                                )?;
+                            let ch = usize::from(aac_ch);
+                            let dec =
+                                disc_library::media_pipeline::aac_lc::AacLcStreamDecoder::new(
+                                    ch, aac_rate,
+                                )?;
+                            let state_bytes = dec.state_bytes();
+                            let scratch_samples = 1024usize
+                                .checked_mul(ch)
+                                .ok_or("FLV AAC scratch size overflow")?;
+                            let scratch_bytes = u64::try_from(
+                                scratch_samples
+                                    .checked_mul(std::mem::size_of::<f32>())
+                                    .ok_or("FLV AAC scratch byte count overflow")?,
+                            )
+                            .map_err(|_| "FLV AAC scratch byte count overflow".to_owned())?;
+                            let total_bytes = state_bytes
+                                .checked_add(scratch_bytes)
+                                .ok_or("FLV AAC decoder byte count overflow")?;
+                            let lease = disc_library::memory_budget::BudgetLease::reserve(
+                                "flv-aac-decoder",
+                                total_bytes,
+                                false,
+                            )?;
+                            let mut scratch = Vec::new();
+                            scratch
+                                .try_reserve_exact(scratch_samples)
+                                .map_err(|e| format!("Could not allocate FLV AAC scratch: {e}"))?;
+                            aac_decoder = Some((dec, ch, scratch, lease));
+                        }
+                        1 => {
+                            let (dec, ch, scratch, _) = aac_decoder
+                                .as_mut()
+                                .ok_or("FLV AAC sample precedes decoder configuration")?;
+                            scratch.clear();
+                            dec.decode_frame(&payload[2..], scratch)?;
+                            if scratch.is_empty() || scratch.len() % *ch != 0 {
+                                return Err("FLV AAC sample decoded to empty audio".into());
+                            }
+                            audio_frames = audio_frames
+                                .checked_add((scratch.len() / *ch) as u64)
+                                .ok_or("FLV audio frame count overflow")?;
+                            last_media_ts_ms = last_media_ts_ms.max(ts_ms);
+                        }
+                        _ => return Err("Invalid FLV AAC packet type".into()),
+                    }
+                }
+                0 | 3 => {
+                    if aac_decoder.is_some() {
+                        return Err("FLV mixes incompatible audio tracks".into());
+                    }
+                    let desc = (format, bits, channels, rate);
+                    if pcm_descriptor.is_some_and(|prior| prior != desc) {
+                        return Err("FLV audio format changes within source".into());
+                    }
+                    pcm_descriptor = Some(desc);
+                    let pcm_bytes = &payload[1..];
+                    let frame_bytes = (bits / 8) * channels;
+                    if pcm_bytes.is_empty() || pcm_bytes.len() % frame_bytes != 0 {
+                        return Err("FLV sound channel alignment mismatch".into());
+                    }
+                    audio_frames = audio_frames
+                        .checked_add((pcm_bytes.len() / frame_bytes) as u64)
+                        .ok_or("FLV audio frame count overflow")?;
+                    last_media_ts_ms = last_media_ts_ms.max(ts_ms);
+                }
+                2 => {
+                    if payload.len() <= 1 {
+                        return Err("Empty FLV MP3 audio tag".into());
+                    }
+                    let pcm =
+                        disc_library::audio_codecs::mpeg_audio::decode_mpeg_audio(&payload[1..])?;
+                    if pcm.frames() == 0 {
+                        return Err("FLV MP3 audio tag decoded to zero frames".into());
+                    }
+                    audio_frames = audio_frames
+                        .checked_add(pcm.frames() as u64)
+                        .ok_or("FLV audio frame count overflow")?;
+                    last_media_ts_ms = last_media_ts_ms.max(ts_ms);
+                }
+                other => return Err(format!("Unsupported FLV audio codec {other}")),
+            }
+        }
+        pos = next_pos;
+    }
+
+    flush_hevc_gop(
+        &hvcc,
+        &mut hevc_gop,
+        &mut hevc_gop_bytes,
+        &mut hevc_gop_lease,
+        &mut video_dims,
+        &mut video_frames,
+    )?;
+
+    if saw_video_tag && video_frames == 0 {
+        return Err("FLV video track contains no decodable frames".into());
+    }
+    if video_frames == 0 && audio_frames == 0 {
+        return Err("FLV contains no decodable video or audio frames".into());
+    }
+    if video_frames > 1 && last_video_ts_ms <= first_video_ts_ms.unwrap_or(0) {
+        return Err("FLV frame timestamps do not advance".into());
+    }
+
+    Ok(MediaPlayability {
+        duration_ms: last_media_ts_ms,
+        video_frames,
+        audio_frames,
+    })
 }
 
 /// Verify that a Matroska file holds genuinely playable, decodable media using
@@ -1217,7 +1891,7 @@ struct MkvPlayability {
 fn verify_mkv_playable_with_cancel(
     path: &Path,
     cancel: &AtomicBool,
-) -> Result<MkvPlayability, String> {
+) -> Result<MediaPlayability, String> {
     if cancel.load(Ordering::Acquire) {
         return Err(format!("{}: Matroska playability check cancelled", path.display()));
     }
@@ -1249,7 +1923,7 @@ fn verify_mkv_playable_with_cancel(
                     && !frame.rgba16.is_empty()
                     && frame.media.frame_count > 0 =>
             {
-                return Ok(MkvPlayability {
+                return Ok(MediaPlayability {
                     duration_ms: frame.media.duration_ms,
                     video_frames: frame.media.frame_count,
                     audio_frames: 0,
@@ -1311,7 +1985,7 @@ fn verify_mkv_playable_with_cancel(
                                                 })
                                                 .max()
                                                 .unwrap_or(0);
-                                            return Ok(MkvPlayability {
+                                            return Ok(MediaPlayability {
                                                 duration_ms,
                                                 video_frames: track.packets.len() as u64,
                                                 audio_frames: 0,
@@ -1338,7 +2012,7 @@ fn verify_mkv_playable_with_cancel(
             path, cancel,
         )
         .map_err(|e| format!("{}: the Matroska audio track is not playable: {e}", path.display()))?;
-    Ok(MkvPlayability {
+    Ok(MediaPlayability {
         duration_ms: audio.duration_ms,
         video_frames: 0,
         audio_frames: audio.audio_frames,
@@ -1351,7 +2025,7 @@ fn verify_recovered_with_cancel(
     path: &Path,
     container: &str,
     cancel: &AtomicBool,
-) -> Result<Option<MkvPlayability>, String> {
+) -> Result<Option<MediaPlayability>, String> {
     // The head must be long enough to hold the whole first box: an ISO base
     // media file opens with an ftyp box that runs to two dozen bytes or more,
     // and a head cut to sixteen bytes leaves its size field reading as a box
@@ -1389,6 +2063,17 @@ fn verify_recovered_with_cancel(
             ));
         }
         let play = verify_mkv_playable_with_cancel(path, cancel)?;
+        return Ok(Some(play));
+    }
+    if container == "flv" {
+        let (state, _) = flv_scan(path, true)?;
+        if !state.finalized {
+            return Err(format!(
+                "{}: the recovered FLV file does not have a valid finalized metadata duration",
+                path.display()
+            ));
+        }
+        let play = verify_flv_playable_with_cancel(path, cancel)?;
         return Ok(Some(play));
     }
     Ok(None)
@@ -1545,26 +2230,45 @@ fn finalize_mkv(path: &Path) -> Result<bool, String> {
     Ok(finalize_mkv_with_backup(path)?.is_some())
 }
 
-fn finalize_flv(path: &Path) -> Result<bool, String> {
-    use std::io::{Seek, SeekFrom};
+fn restore_flv_duration(path: &Path, pos: u64, original: &[u8; 8]) {
+    use std::io::Seek;
+    if let Ok(mut file) = fs::OpenOptions::new().write(true).open(path) {
+        if file.seek(std::io::SeekFrom::Start(pos)).is_ok() && file.write_all(original).is_ok() {
+            let _ = file.sync_all();
+        }
+    }
+}
+
+fn finalize_flv_with_backup(path: &Path) -> Result<Option<(u64, [u8; 8])>, String> {
+    use std::io::{Read, Seek, SeekFrom};
     let (state, position) = flv_scan(path, true)?;
     let position = position.ok_or("No FLV duration field to patch")?;
     if state.finalized {
-        return Ok(false);
+        return Ok(None);
     }
     if state.duration_ms == 0 {
         return Err("No complete timestamped FLV media to recover".into());
     }
     let mut file = fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .open(path)
         .map_err(|e| e.to_string())?;
     file.seek(SeekFrom::Start(position))
         .map_err(|e| e.to_string())?;
+    let mut original = [0u8; 8];
+    file.read_exact(&mut original).map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(position))
+        .map_err(|e| e.to_string())?;
     file.write_all(&(state.duration_ms as f64 / 1000.0).to_be_bytes())
         .map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
-    Ok(true)
+    Ok(Some((position, original)))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn finalize_flv(path: &Path) -> Result<bool, String> {
+    Ok(finalize_flv_with_backup(path)?.is_some())
 }
 
 /// The position of the duration number inside an FLV script tag payload and
@@ -1775,30 +2479,106 @@ fn recover_with_cancel(path_str: &str, cancel: &AtomicBool) -> Result<Value, Str
             }
         }
         "flv" => {
-            // A real FLV keeps its own real format: the tag stream is already
-            // on disk, so finalization patches the metadata duration and
-            // nothing else.
-            let finalized = finalize_flv(path)?;
-            let after = inspect_flv(path)?;
-            if finalized {
-                verify_recovered(path, "flv")?;
+            // A real FLV keeps its own real format: only patch the metadata
+            // duration when the tag stream parses and decodes cleanly through
+            // the product's own pure-Rust decoders, and roll back if
+            // post-patch verification fails.
+            match verify_flv_playable_with_cancel(path, cancel) {
+                Err(reason) => {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(reason);
+                    }
+                    let after = inspect_flv(path).unwrap_or(before);
+                    json!({
+                        "action": "recover",
+                        "path": path_str,
+                        "recovered": false,
+                        "verified": false,
+                        "container": after.container,
+                        "state": if after.finalized { "finalized" } else { "partial" },
+                        "size_bytes": fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+                        "duration_ms": after.duration_ms,
+                        "video_track": after.tracks.iter().any(|track| track.kind == "video"),
+                        "audio_tracks": after.tracks.iter().filter(|track| track.kind == "audio").count(),
+                        "tracks": after.tracks.iter().map(TrackListing::to_json).collect::<Vec<_>>(),
+                        "dropped_bytes": 0,
+                        "container_note": format!("flv media is not playable: {reason}"),
+                    })
+                }
+                Ok(pre_play) => {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(format!(
+                            "recording_recovery_prompt: recovery cancelled for {path_str}"
+                        ));
+                    }
+                    let backup = finalize_flv_with_backup(path)?;
+                    let (recovered, verified, verified_play, note) = match backup {
+                        Some((dur_pos, original_bytes)) => {
+                            match verify_recovered_with_cancel(path, "flv", cancel) {
+                                Ok(play) => (true, true, play, "flv keeps its own real format".to_owned()),
+                                Err(reason) => {
+                                    restore_flv_duration(path, dur_pos, &original_bytes);
+                                    if cancel.load(Ordering::Acquire) {
+                                        return Err(reason);
+                                    }
+                                    (
+                                        false,
+                                        false,
+                                        None,
+                                        format!("flv verification failed: {reason}"),
+                                    )
+                                }
+                            }
+                        }
+                        None => (
+                            false,
+                            false,
+                            Some(MediaPlayability {
+                                duration_ms: pre_play.duration_ms,
+                                video_frames: pre_play.video_frames,
+                                audio_frames: pre_play.audio_frames,
+                            }),
+                            "flv keeps its own real format".to_owned(),
+                        ),
+                    };
+                    let after = flv_scan(path, true).map(|(state, _)| state)?;
+                    let verified = recovered && verified && after.finalized;
+                    let play = verified_play.unwrap_or(pre_play);
+                    let duration_ms = if after.duration_ms > 0 {
+                        after.duration_ms
+                    } else {
+                        play.duration_ms
+                    };
+                    let mut tracks = after.tracks;
+                    for track in &mut tracks {
+                        if track.kind == "video" && track.samples == 0 && play.video_frames > 0 {
+                            track.samples = play.video_frames;
+                            track.duration_ms = duration_ms;
+                        } else if track.kind == "audio"
+                            && track.samples == 0
+                            && play.audio_frames > 0
+                        {
+                            track.samples = play.audio_frames;
+                            track.duration_ms = duration_ms;
+                        }
+                    }
+                    json!({
+                        "action": "recover",
+                        "path": path_str,
+                        "recovered": recovered,
+                        "verified": verified,
+                        "container": after.container,
+                        "state": if after.finalized { "finalized" } else { "partial" },
+                        "size_bytes": fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+                        "duration_ms": duration_ms,
+                        "video_track": tracks.iter().any(|track| track.kind == "video"),
+                        "audio_tracks": tracks.iter().filter(|track| track.kind == "audio").count(),
+                        "tracks": tracks.iter().map(TrackListing::to_json).collect::<Vec<_>>(),
+                        "dropped_bytes": 0,
+                        "container_note": note,
+                    })
+                }
             }
-            let verified = finalized && after.finalized;
-            json!({
-                "action": "recover",
-                "path": path_str,
-                "recovered": finalized,
-                "verified": verified,
-                "container": after.container,
-                "state": if after.finalized { "finalized" } else { "partial" },
-                "size_bytes": fs::metadata(path).map(|m| m.len()).unwrap_or(0),
-                "duration_ms": after.duration_ms,
-                "video_track": after.tracks.iter().any(|track| track.kind == "video"),
-                "audio_tracks": after.tracks.iter().filter(|track| track.kind == "audio").count(),
-                "tracks": after.tracks.iter().map(TrackListing::to_json).collect::<Vec<_>>(),
-                "dropped_bytes": 0,
-                "container_note": "flv keeps its own real format",
-            })
         }
         other => {
             // A transport stream and every other container carry their media
@@ -2842,5 +3622,220 @@ mod tests {
         assert_eq!(decoded_aac.track.sample_rate, 48_000);
         assert_eq!(decoded_aac.track.channels, 2);
         assert_eq!(decoded_aac.track.frames() as u64, aac_samples);
+    }
+
+    #[test]
+    fn flv_recovery_refuses_undecodable_media_retains_journal_and_verifies_real_playable_flv() {
+        use crate::container_recording::{ContainerEncodeOptions, RecordingContainer};
+        use disc_library::media_pipeline::compute::ComputeTopology;
+        use disc_library::media_pipeline::h264::RealH264Encoder;
+        use disc_library::media_pipeline::types::MemoryPolicy;
+        use disc_library::memory_budget::shared_ledger;
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("flv-playability-recovery");
+
+        let push_tag = |buf: &mut Vec<u8>, kind: u8, timestamp: u32, payload: &[u8]| {
+            let [ext, high, mid, low] = timestamp.to_be_bytes();
+            let size = payload.len() as u32;
+            buf.extend_from_slice(&[
+                kind,
+                ((size >> 16) & 0xff) as u8,
+                ((size >> 8) & 0xff) as u8,
+                (size & 0xff) as u8,
+                high,
+                mid,
+                low,
+                ext,
+                0,
+                0,
+                0,
+            ]);
+            buf.extend_from_slice(payload);
+            buf.extend_from_slice(&(11 + size).to_be_bytes());
+        };
+        let metadata_zero = b"\x02\0\nonMetaData\x08\0\0\0\x01\0\x08duration\0\0\0\0\0\0\0\0\0";
+
+        // 1. Corrupt FLV without decoder configuration (exact 86-byte audit repro):
+        //    onMetaData duration=0 + timestamped AVC NALU tag with no avcC sequence header.
+        let missing_cfg = data.path.join("missing_avcc.flv");
+        let mut missing_cfg_bytes = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+        push_tag(&mut missing_cfg_bytes, 18, 0, metadata_zero);
+        push_tag(&mut missing_cfg_bytes, 9, 0x01020304, &[0x17, 1, 0, 0, 0, 1]);
+        fs::write(&missing_cfg, &missing_cfg_bytes).unwrap();
+        let owner = Recording::start(&missing_cfg, "flv");
+        drop(owner);
+
+        let resp = operation(&json!({"action": "recover", "path": missing_cfg})).unwrap();
+        assert_eq!(resp["recovered"], false, "{resp}");
+        assert_eq!(resp["verified"], false, "{resp}");
+        assert_eq!(resp["journal_cleared"], false, "{resp}");
+        assert_eq!(resp["state"], "partial", "{resp}");
+        assert!(
+            resp["container_note"]
+                .as_str()
+                .is_some_and(|s| s.contains("not playable")),
+            "{resp}"
+        );
+        assert_eq!(
+            fs::read(&missing_cfg).unwrap(),
+            missing_cfg_bytes,
+            "undecodable FLV without decoder config must not be mutated on disk"
+        );
+        assert_eq!(
+            read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().len(),
+            1,
+            "journal must retain undecodable FLV"
+        );
+        assert_eq!(shared_ledger().lock().unwrap().resident_system(), 0);
+        operation(&json!({"action": "keep_partial", "path": missing_cfg})).unwrap();
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().is_empty());
+
+        // 2. Corrupt FLV with valid avcC sequence header + garbage AVC payload.
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let (w, h, fps) = (64usize, 48usize, 30u32);
+        let mut encoder = RealH264Encoder::new(w, h, fps, 600);
+        let avcc = encoder.avcc_record().to_vec();
+        let y = vec![110u8; w * h];
+        let u = vec![128u8; (w / 2) * (h / 2)];
+        let v = vec![128u8; (w / 2) * (h / 2)];
+        let (good_sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, 0, true);
+
+        let corrupt_avc = data.path.join("corrupt_avc_payload.flv");
+        let mut corrupt_avc_bytes = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+        push_tag(&mut corrupt_avc_bytes, 18, 0, metadata_zero);
+        let mut seq_tag = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+        seq_tag.extend_from_slice(&avcc);
+        push_tag(&mut corrupt_avc_bytes, 9, 0, &seq_tag);
+        push_tag(
+            &mut corrupt_avc_bytes,
+            9,
+            100,
+            &[0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x65, 0xde, 0xad, 0xbe],
+        );
+        fs::write(&corrupt_avc, &corrupt_avc_bytes).unwrap();
+        let owner = Recording::start(&corrupt_avc, "flv");
+        drop(owner);
+
+        let corrupt_resp = operation(&json!({"action": "recover", "path": corrupt_avc})).unwrap();
+        assert_eq!(corrupt_resp["recovered"], false, "{corrupt_resp}");
+        assert_eq!(corrupt_resp["verified"], false, "{corrupt_resp}");
+        assert_eq!(corrupt_resp["journal_cleared"], false, "{corrupt_resp}");
+        assert_eq!(corrupt_resp["state"], "partial", "{corrupt_resp}");
+        assert_eq!(
+            fs::read(&corrupt_avc).unwrap(),
+            corrupt_avc_bytes,
+            "corrupt AVC FLV must keep its original bytes"
+        );
+        operation(&json!({"action": "keep_partial", "path": corrupt_avc})).unwrap();
+
+        // 3. Corrupt FLV with valid first keyframe + corrupt second frame (catches corruption past frame 0).
+        let corrupt_second = data.path.join("corrupt_second_frame.flv");
+        let mut corrupt_second_bytes = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+        push_tag(&mut corrupt_second_bytes, 18, 0, metadata_zero);
+        push_tag(&mut corrupt_second_bytes, 9, 0, &seq_tag);
+        let mut good_tag = vec![0x17, 0x01, 0x00, 0x00, 0x00];
+        good_tag.extend_from_slice(&good_sample.avcc_sample);
+        push_tag(&mut corrupt_second_bytes, 9, 0, &good_tag);
+        push_tag(
+            &mut corrupt_second_bytes,
+            9,
+            40,
+            &[0x27, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x41, 0xde, 0xad, 0xbe],
+        );
+        fs::write(&corrupt_second, &corrupt_second_bytes).unwrap();
+        let owner = Recording::start(&corrupt_second, "flv");
+        drop(owner);
+        let second_resp = operation(&json!({"action": "recover", "path": corrupt_second})).unwrap();
+        assert_eq!(second_resp["recovered"], false, "{second_resp}");
+        assert_eq!(second_resp["verified"], false, "{second_resp}");
+        assert_eq!(second_resp["journal_cleared"], false, "{second_resp}");
+        assert_eq!(fs::read(&corrupt_second).unwrap(), corrupt_second_bytes);
+        operation(&json!({"action": "keep_partial", "path": corrupt_second})).unwrap();
+
+        // 4. Truncated trailing FLV tag appended after valid frames must also be refused.
+        let truncated_tail = data.path.join("truncated_tail.flv");
+        let mut truncated_bytes = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+        push_tag(&mut truncated_bytes, 18, 0, metadata_zero);
+        push_tag(&mut truncated_bytes, 9, 0, &seq_tag);
+        push_tag(&mut truncated_bytes, 9, 0, &good_tag);
+        push_tag(&mut truncated_bytes, 9, 40, &good_tag);
+        truncated_bytes.extend_from_slice(&[0x09, 0x00, 0x00, 0x20, 0x00, 0x00, 0x50]);
+        fs::write(&truncated_tail, &truncated_bytes).unwrap();
+        let owner = Recording::start(&truncated_tail, "flv");
+        drop(owner);
+        let trunc_resp = operation(&json!({"action": "recover", "path": truncated_tail})).unwrap();
+        assert_eq!(trunc_resp["recovered"], false, "{trunc_resp}");
+        assert_eq!(trunc_resp["verified"], false, "{trunc_resp}");
+        assert_eq!(trunc_resp["journal_cleared"], false, "{trunc_resp}");
+        assert_eq!(fs::read(&truncated_tail).unwrap(), truncated_bytes);
+        operation(&json!({"action": "keep_partial", "path": truncated_tail})).unwrap();
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().is_empty());
+
+        // 5. Real interrupted playable FLV recording (real H.264 + AAC written by open_container
+        //    and dropped without finish()) verifies cancellation, recovers cleanly, verifies full
+        //    decode, clears journal, and decodes through preview_media_io.
+        let real_flv = data.path.join("real_interrupted.flv");
+        {
+            let opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Flv,
+                64,
+                48,
+                (30, 1),
+                800,
+                Some((48_000, 2)),
+            );
+            let mut sink = open_container(&real_flv, opts).unwrap();
+            let pixels = vec![120u8; 64 * 48 * 4];
+            let tone: Vec<f32> = (0..1600 * 2)
+                .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.4)
+                .collect();
+            for _ in 0..8 {
+                sink.push_bgra(&pixels).unwrap();
+                sink.push_audio(&tone).unwrap();
+            }
+            // Drop without finish() so onMetaData duration remains 0.0 and journal remains open.
+        }
+        assert!(!inspect_flv(&real_flv).unwrap().finalized);
+        assert_eq!(list().unwrap()["count"], 1);
+        let real_before = fs::read(&real_flv).unwrap();
+
+        // Cooperative cancellation must leave the file untouched and leak zero leases.
+        let cancelled =
+            recover_with_cancel(real_flv.to_str().unwrap(), &AtomicBool::new(true));
+        assert!(cancelled.is_err(), "cancelled FLV recovery must return Err");
+        assert_eq!(fs::read(&real_flv).unwrap(), real_before);
+        assert_eq!(shared_ledger().lock().unwrap().resident_system(), 0);
+
+        let rec = operation(&json!({"action": "recover", "path": real_flv})).unwrap();
+        assert_eq!(rec["recovered"], true, "{rec}");
+        assert_eq!(rec["verified"], true, "{rec}");
+        assert_eq!(rec["journal_cleared"], true, "{rec}");
+        assert_eq!(rec["state"], "finalized", "{rec}");
+        assert!(rec["duration_ms"].as_u64().unwrap_or(0) > 0, "{rec}");
+        assert_eq!(rec["video_track"], true, "{rec}");
+        assert_eq!(rec["audio_tracks"], 1, "{rec}");
+        assert!(inspect_flv(&real_flv).unwrap().finalized);
+        assert!(read_entries(JOURNAL_FILE, JournalEntry::from_json).unwrap().is_empty());
+        assert_eq!(list().unwrap()["count"], 0);
+        assert_eq!(shared_ledger().lock().unwrap().resident_system(), 0);
+
+        let decoded = disc_library::preview_media_io::read_source_frame(
+            &real_flv,
+            &disc_library::preview_media_io::FrameSelector {
+                frame: Some(0),
+                ..Default::default()
+            },
+            0,
+        )
+        .expect("recovered FLV must decode a real video frame");
+        assert_eq!(decoded.width, 64);
+        assert_eq!(decoded.height, 48);
+
+        // Calling recover again on the already-finalized FLV does not falsely re-certify recovery.
+        let again = operation(&json!({"action": "recover", "path": real_flv})).unwrap();
+        assert_eq!(again["recovered"], false, "{again}");
+        assert_eq!(again["verified"], false, "{again}");
+        assert_eq!(again["state"], "finalized", "{again}");
     }
 }

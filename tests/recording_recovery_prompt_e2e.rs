@@ -2800,3 +2800,258 @@ fn audio_only_mkv_recovery_streams_real_multi_mb_pcm_and_aac_under_tight_budget_
     assert_eq!(aac_decoded.track.channels, 2);
     assert_eq!(aac_decoded.track.frames() as u64, mcp_aac_samples);
 }
+
+#[test]
+fn flv_recovery_rejects_undecodable_media_and_recovers_real_interrupted_flv_via_cli_and_mcp() {
+    use disc_library::media_pipeline::aac_lc;
+    use disc_library::media_pipeline::compute::ComputeTopology;
+    use disc_library::media_pipeline::h264::RealH264Encoder;
+    use disc_library::media_pipeline::types::MemoryPolicy;
+    use disc_library::preview_media_io::{read_source_frame, FrameSelector};
+
+    let dir = scratch("flv-recovery-playability-e2e");
+    let state_dir = dir.join("recording-recovery");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let push_tag = |buf: &mut Vec<u8>, kind: u8, timestamp: u32, payload: &[u8]| {
+        let [ext, high, mid, low] = timestamp.to_be_bytes();
+        let size = payload.len() as u32;
+        buf.extend_from_slice(&[
+            kind,
+            ((size >> 16) & 0xff) as u8,
+            ((size >> 8) & 0xff) as u8,
+            (size & 0xff) as u8,
+            high,
+            mid,
+            low,
+            ext,
+            0,
+            0,
+            0,
+        ]);
+        buf.extend_from_slice(payload);
+        buf.extend_from_slice(&(11 + size).to_be_bytes());
+    };
+    let metadata_zero = b"\x02\0\nonMetaData\x08\0\0\0\x01\0\x08duration\0\0\0\0\0\0\0\0\0";
+
+    // 1. Undecodable FLV #1 (exact 86-byte audit repro): onMetaData duration=0 + timestamped AVC
+    //    sample with no decoder configuration (avcC).
+    let missing_cfg = dir.join("missing_avcc.flv");
+    let mut missing_cfg_bytes = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+    push_tag(&mut missing_cfg_bytes, 18, 0, metadata_zero);
+    push_tag(&mut missing_cfg_bytes, 9, 0x01020304, &[0x17, 1, 0, 0, 0, 1]);
+    fs::write(&missing_cfg, &missing_cfg_bytes).unwrap();
+
+    // Build a real H.264 encoder for fixtures #2 and #3.
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let (w, h, fps) = (64usize, 48usize, 30u32);
+    let mut encoder = RealH264Encoder::new(w, h, fps, 600);
+    let avcc = encoder.avcc_record().to_vec();
+    let mut seq_tag = vec![0x17, 0x00, 0x00, 0x00, 0x00];
+    seq_tag.extend_from_slice(&avcc);
+
+    // 2. Undecodable FLV #2: valid avcC sequence header + corrupt AVC slice payload.
+    let corrupt_avc = dir.join("corrupt_avc.flv");
+    let mut corrupt_avc_bytes = b"FLV\x01\x01\0\0\0\x09\0\0\0\0".to_vec();
+    push_tag(&mut corrupt_avc_bytes, 18, 0, metadata_zero);
+    push_tag(&mut corrupt_avc_bytes, 9, 0, &seq_tag);
+    push_tag(
+        &mut corrupt_avc_bytes,
+        9,
+        120,
+        &[0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x65, 0xde, 0xad, 0xbe],
+    );
+    fs::write(&corrupt_avc, &corrupt_avc_bytes).unwrap();
+
+    // 3. Real playable interrupted FLV: real encoded H.264 video + real encoded AAC-LC audio with
+    //    onMetaData duration=0.0 (simulating an abrupt stop before finish()).
+    let real_flv = dir.join("real_playable.flv");
+    let mut real_flv_bytes = b"FLV\x01\x05\0\0\0\x09\0\0\0\0".to_vec();
+    push_tag(&mut real_flv_bytes, 18, 0, metadata_zero);
+    push_tag(&mut real_flv_bytes, 9, 0, &seq_tag);
+    // AAC-LC 48 kHz stereo sequence header
+    push_tag(&mut real_flv_bytes, 8, 0, &[0xAF, 0x00, 0x11, 0x90]);
+    let y = vec![110u8; w * h];
+    let u = vec![128u8; (w / 2) * (h / 2)];
+    let v = vec![128u8; (w / 2) * (h / 2)];
+    for idx in 0..6u64 {
+        let pts_ms = idx * 40;
+        let (sample, _) =
+            encoder.encode_yuv420p(&topology, &y, &u, &v, pts_ms * 1_000, idx == 0);
+        let mut video_tag = Vec::with_capacity(5 + sample.avcc_sample.len());
+        video_tag.push(if sample.keyframe { 0x17 } else { 0x27 });
+        video_tag.extend_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        video_tag.extend_from_slice(&sample.avcc_sample);
+        push_tag(&mut real_flv_bytes, 9, pts_ms as u32, &video_tag);
+    }
+    let mut history = vec![[0.0f64; 1024]; 2];
+    let mut pcm_frame = vec![0i16; 1024 * 2];
+    for p in 0..8usize {
+        for n in 0..1024 {
+            let t = (p * 1024 + n) as f64 / 48_000.0;
+            let s = (10_000.0 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as i16;
+            pcm_frame[n * 2] = s;
+            pcm_frame[n * 2 + 1] = s;
+        }
+        let pkt = aac_lc::encode_aac_lc_frame(&pcm_frame, &mut history, 2, 48_000, 128);
+        let pts_ms = ((p as u64) * 1024 * 1_000) / 48_000;
+        let mut audio_tag = Vec::with_capacity(2 + pkt.len());
+        audio_tag.extend_from_slice(&[0xAF, 0x01]);
+        audio_tag.extend_from_slice(&pkt);
+        push_tag(&mut real_flv_bytes, 8, pts_ms as u32, &audio_tag);
+    }
+    fs::write(&real_flv, &real_flv_bytes).unwrap();
+
+    let journal_path = state_dir.join("journal.json");
+    fs::write(
+        &journal_path,
+        json!({
+            "entries": [
+                {
+                    "session": "f10000000000000000000001",
+                    "path": missing_cfg.to_str().unwrap(),
+                    "container": "flv",
+                    "started_unix_ms": 1_700_000_002_001u64
+                },
+                {
+                    "session": "f10000000000000000000002",
+                    "path": corrupt_avc.to_str().unwrap(),
+                    "container": "flv",
+                    "started_unix_ms": 1_700_000_002_002u64
+                },
+                {
+                    "session": "f10000000000000000000003",
+                    "path": real_flv.to_str().unwrap(),
+                    "container": "flv",
+                    "started_unix_ms": 1_700_000_002_003u64
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // CLI recover on the 86-byte missing-avcC FLV must NOT certify verified:true, must NOT mutate
+    // the file, and must NOT clear its journal entry.
+    let cli_missing = cli(
+        &dir,
+        &[
+            "--recording-recovery-prompt",
+            "recover",
+            &json!({"path": missing_cfg}).to_string(),
+        ],
+    );
+    assert_eq!(cli_missing["recovered"], false, "{cli_missing}");
+    assert_eq!(cli_missing["verified"], false, "{cli_missing}");
+    assert_eq!(cli_missing["journal_cleared"], false, "{cli_missing}");
+    assert_eq!(cli_missing["state"], "partial", "{cli_missing}");
+    assert_eq!(fs::read(&missing_cfg).unwrap(), missing_cfg_bytes);
+    assert_eq!(read_json(&journal_path)["entries"].as_array().unwrap().len(), 3);
+
+    // MCP recover on corrupt-payload FLV must NOT certify verified:true, must keep the file
+    // unchanged, and must keep the MCP server healthy for subsequent calls.
+    let server = Serve::start(&dir);
+    let mcp_corrupt = server.structured(
+        "recording_recovery_prompt",
+        json!({"action": "recover", "path": corrupt_avc}),
+    );
+    assert_eq!(mcp_corrupt["recovered"], false, "{mcp_corrupt}");
+    assert_eq!(mcp_corrupt["verified"], false, "{mcp_corrupt}");
+    assert_eq!(mcp_corrupt["journal_cleared"], false, "{mcp_corrupt}");
+    assert_eq!(mcp_corrupt["state"], "partial", "{mcp_corrupt}");
+    assert_eq!(fs::read(&corrupt_avc).unwrap(), corrupt_avc_bytes);
+    assert_eq!(read_json(&journal_path)["entries"].as_array().unwrap().len(), 3);
+
+    // MCP recover on the real playable interrupted FLV succeeds, verifies real decode, and clears
+    // ONLY its own journal entry.
+    let mcp_real = server.structured(
+        "recording_recovery_prompt",
+        json!({"action": "recover", "path": real_flv}),
+    );
+    assert_eq!(mcp_real["recovered"], true, "{mcp_real}");
+    assert_eq!(mcp_real["verified"], true, "{mcp_real}");
+    assert_eq!(mcp_real["journal_cleared"], true, "{mcp_real}");
+    assert_eq!(mcp_real["state"], "finalized", "{mcp_real}");
+    assert!(mcp_real["duration_ms"].as_u64().unwrap_or(0) >= 200, "{mcp_real}");
+    assert_eq!(mcp_real["video_track"], true, "{mcp_real}");
+    assert_eq!(mcp_real["audio_tracks"], 1, "{mcp_real}");
+    let remaining_entries = read_json(&journal_path)["entries"].as_array().unwrap().clone();
+    assert_eq!(
+        remaining_entries.len(),
+        2,
+        "only the verified playable FLV entry may be cleared: {remaining_entries:?}"
+    );
+    assert!(
+        remaining_entries
+            .iter()
+            .all(|e| e["path"].as_str() != real_flv.to_str()),
+        "verified playable FLV entry must be removed from journal"
+    );
+    drop(server);
+
+    // Independently decode the recovered FLV through both preview_media_io and the product CPU
+    // pipeline to prove genuine playability.
+    let frame = read_source_frame(
+        &real_flv,
+        &FrameSelector {
+            frame: Some(0),
+            ..Default::default()
+        },
+        0,
+    )
+    .expect("recovered FLV must decode frame 0");
+    assert_eq!(frame.width, 64);
+    assert_eq!(frame.height, 48);
+    assert_eq!(frame.media.frame_count, 6);
+
+    let pipeline_out = dir.join("recovered_flv_transcode.mp4");
+    let pipeline_run = process(&dir)
+        .args([
+            "--pipeline",
+            real_flv.to_str().unwrap(),
+            pipeline_out.to_str().unwrap(),
+            "portable",
+            "--cpu",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pipeline_run.status.success(),
+        "recovered FLV must decode through product CPU pipeline: {}",
+        String::from_utf8_lossy(&pipeline_run.stderr)
+    );
+    assert!(pipeline_out.is_file(), "CPU pipeline must emit output from recovered FLV");
+
+    // Artifact-free clean-state CLI recovery (no journal or closure artifacts in DISC_LIBRARY_DATA):
+    // corrupt FLV must report verified:false, valid FLV must recover and report verified:true.
+    let clean_dir = scratch("flv-recovery-strict-clean");
+    let clean_corrupt = clean_dir.join("clean_missing_avcc.flv");
+    fs::write(&clean_corrupt, &missing_cfg_bytes).unwrap();
+    let clean_corrupt_resp = cli(
+        &clean_dir,
+        &[
+            "--recording-recovery-prompt",
+            "recover",
+            &json!({"path": clean_corrupt}).to_string(),
+        ],
+    );
+    assert_eq!(clean_corrupt_resp["recovered"], false, "{clean_corrupt_resp}");
+    assert_eq!(clean_corrupt_resp["verified"], false, "{clean_corrupt_resp}");
+    assert_eq!(clean_corrupt_resp["journal_cleared"], false, "{clean_corrupt_resp}");
+    assert_eq!(fs::read(&clean_corrupt).unwrap(), missing_cfg_bytes);
+
+    let clean_valid = clean_dir.join("clean_real_playable.flv");
+    fs::write(&clean_valid, &real_flv_bytes).unwrap();
+    let clean_valid_resp = cli(
+        &clean_dir,
+        &[
+            "--recording-recovery-prompt",
+            "recover",
+            &json!({"path": clean_valid}).to_string(),
+        ],
+    );
+    assert_eq!(clean_valid_resp["recovered"], true, "{clean_valid_resp}");
+    assert_eq!(clean_valid_resp["verified"], true, "{clean_valid_resp}");
+    assert_eq!(clean_valid_resp["journal_cleared"], false, "{clean_valid_resp}");
+    assert_eq!(clean_valid_resp["state"], "finalized", "{clean_valid_resp}");
+}
