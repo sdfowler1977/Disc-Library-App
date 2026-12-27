@@ -81,6 +81,28 @@ fn elem_str(id: u32, val: &str) -> Vec<u8> {
     elem_bytes(id, val.as_bytes())
 }
 
+/// Build the Tags element of a Matroska file.
+///
+/// The tags belong to the file as a whole, so the element carries one tag
+/// whose target is every track. Each name and value is written as a simple
+/// tag.
+fn build_tags_element(tags: &[(String, String)]) -> Vec<u8> {
+    let mut tag_body = Vec::new();
+    let mut targets = Vec::new();
+    targets.extend_from_slice(&elem_uint(0x68CA, 50)); // TargetTypeValue
+    targets.extend_from_slice(&elem_str(0x63CA, "ALL")); // TargetType
+    tag_body.extend_from_slice(&elem_bytes(0x63C0, &targets));
+    for (name, value) in tags {
+        let mut simple = Vec::new();
+        simple.extend_from_slice(&elem_str(0x45A3, name)); // TagName
+        simple.extend_from_slice(&elem_str(0x4487, value)); // TagString
+        tag_body.extend_from_slice(&elem_bytes(0x67C8, &simple));
+    }
+    let mut tag = Vec::new();
+    tag.extend_from_slice(&tag_body);
+    elem_bytes(0x1254_C367, &elem_bytes(0x7373, &tag))
+}
+
 fn colour_transfer_code(name: Option<&str>) -> Option<u64> {
     match name? {
         "bt709" => Some(1),
@@ -166,7 +188,22 @@ pub struct MkvWriter {
 }
 
 impl MkvWriter {
+    /// Start a Matroska file that carries no tags.
     pub fn create(output: &Path, title: &str, tracks: &[MkvTrackSpec]) -> R<Self> {
+        Self::create_with_tags(output, title, tracks, &[])
+    }
+
+    /// Start a Matroska file that carries the given tags.
+    ///
+    /// Every tag is a name and a value, such as `TITLE` and the name of the
+    /// work. The tags belong to the file as a whole rather than to one
+    /// track.
+    pub fn create_with_tags(
+        output: &Path,
+        title: &str,
+        tracks: &[MkvTrackSpec],
+        tags: &[(String, String)],
+    ) -> R<Self> {
         let file = File::create(output)
             .map_err(|e| format!("Cannot create Matroska file {}: {e}", output.display()))?;
         let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
@@ -287,6 +324,14 @@ impl MkvWriter {
         writer
             .write_all(&tracks_elem)
             .map_err(|e| format!("Write MKV Tracks: {e}"))?;
+
+        // 5. Tags (0x1254C367)
+        if !tags.is_empty() {
+            let tags_elem = build_tags_element(tags);
+            writer
+                .write_all(&tags_elem)
+                .map_err(|e| format!("Write MKV Tags: {e}"))?;
+        }
 
         Ok(Self {
             writer,

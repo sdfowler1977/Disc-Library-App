@@ -1967,7 +1967,8 @@ fn boxes(data: &[u8]) -> Vec<([u8; 4], (usize, usize))> {
     out
 }
 
-fn find_box<'a>(data: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
+/// Find one box among the children of another box.
+pub fn find_box<'a>(data: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
     boxes(data)
         .into_iter()
         .find(|(code, _)| code == fourcc)
@@ -1992,7 +1993,7 @@ fn find_child_box<'a>(body: &'a [u8], offset: usize, fourcc: &[u8; 4]) -> Option
 ///
 /// The movie header carries the track tables, so a feature-length payload
 /// never has to be read into memory just to inspect what the file holds.
-fn top_level_box(path: &Path, wanted: &[u8; 4]) -> R<Vec<u8>> {
+pub fn top_level_box(path: &Path, wanted: &[u8; 4]) -> R<Vec<u8>> {
     let mut file = File::open(path).map_err(|e| format!("Cannot read the source: {e}"))?;
     let len = file
         .metadata()

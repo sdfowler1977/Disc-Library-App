@@ -16,6 +16,18 @@
 //! and hundredths, which is the other form of the same notation.
 
 use std::collections::BTreeMap;
+use std::path::Path;
+
+use super::R;
+
+/// The words of a song and where they were read from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Found {
+    /// The words themselves.
+    pub lyrics: Lyrics,
+    /// Where they were read from: `embedded_tags`, `sidecar` or `none`.
+    pub source: &'static str,
+}
 
 /// One timed line of a lyrics document.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +72,29 @@ impl Lyrics {
         }
         out.retain(|line| !line.trim().is_empty());
         out.join("\n")
+    }
+
+    /// The words of the document in the form a tag carries them.
+    ///
+    /// A document that carries times keeps them, written in the time-synced
+    /// form, so a player that reads the tag shows the words in time. A
+    /// document that carries no times keeps none.
+    pub fn tag_text(&self) -> Option<String> {
+        if self.is_timed() {
+            let text = format_lrc(self);
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        } else {
+            let text = self.plain_text();
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        }
     }
 
     /// The document with every time moved by `offset_ms`.
@@ -260,8 +295,140 @@ pub fn format_timestamp(time_ms: i64) -> String {
 /// The names a sidecar lyrics file may hold, in the order they are tried.
 pub const SIDECAR_EXTENSIONS: [&str; 3] = ["lrc", "txt", "lyrics"];
 
-/// Find the sidecar lyrics file that belongs to a media file.
+/// Read the words of a song from the place the caller names.
 ///
+/// `auto` reads the tags inside the recording first and the sidecar beside
+/// it second. `embedded` reads only the tags, `sidecar` reads only the file
+/// beside the recording, and `none` reads nothing at all. A place that
+/// holds no words is reported as holding none; nothing is invented.
+pub fn read_for(path: &Path, source: &str) -> R<Found> {
+    match source {
+        "none" => Ok(Found {
+            lyrics: Lyrics::default(),
+            source: "none",
+        }),
+        "embedded" => read_embedded(path),
+        "sidecar" => read_sidecar(path),
+        "auto" => {
+            let embedded = read_embedded(path)?;
+            if !embedded.lyrics.is_empty() {
+                return Ok(embedded);
+            }
+            read_sidecar(path)
+        }
+        other => Err(format!(
+            "music_video_rip: unknown lyrics_source {other:?}; expected auto, embedded, sidecar or none"
+        )),
+    }
+}
+
+/// The words the tags inside the recording carry.
+///
+/// The item list of an MP4 file is read from the movie header alone, and
+/// the tag block of every other container sits at the head of the file, so
+/// a recording of any length is read without being held in memory.
+fn read_embedded(path: &Path) -> R<Found> {
+    let empty = || Found {
+        lyrics: Lyrics::default(),
+        source: "embedded_tags",
+    };
+    let Ok(head) = read_head(path) else {
+        return Ok(empty());
+    };
+    let Some(format) = crate::audio_track_splitter::stream::detect_format(&head) else {
+        return Ok(empty());
+    };
+    let tags = match format {
+        crate::audio_track_splitter::stream::InputFormat::Mp4 => {
+            let Ok(ilst) = read_item_list(path) else {
+                return Ok(empty());
+            };
+            let mut tags = crate::audio_track_splitter::tags::TrackTags::default();
+            crate::audio_track_splitter::mp4_audio::read_mp4_items(&mut tags, &ilst);
+            tags
+        }
+        _ => crate::audio_track_splitter::tags::read_input_tags(format, &head),
+    };
+    let Some(text) = tags.lyrics else {
+        return Ok(empty());
+    };
+    if text.trim().is_empty() {
+        return Ok(empty());
+    }
+    Ok(Found {
+        lyrics: parse(&text),
+        source: "embedded_tags",
+    })
+}
+
+/// The item list of a recording's metadata, read without holding the whole
+/// file.
+///
+/// The item list holds the name, the artist, the words of a song and the
+/// cover art of a recording. It lives inside the movie header, so only
+/// that part of the file is read.
+fn read_item_list(path: &Path) -> R<Vec<u8>> {
+    use crate::media_pipeline::mp4;
+    let moov = mp4::top_level_box(path, b"moov")?;
+    let Some(udta) = mp4::find_box(&moov, b"udta") else {
+        return Ok(Vec::new());
+    };
+    let Some(meta) = mp4::find_box(udta, b"meta") else {
+        return Ok(Vec::new());
+    };
+    // The metadata box carries four bytes of its own before its children
+    // begin: a version and a set of flags.
+    let Some(children) = meta.get(4..) else {
+        return Ok(Vec::new());
+    };
+    Ok(mp4::find_box(children, b"ilst").unwrap_or(&[]).to_vec())
+}
+
+/// The head of a file, read as one block.
+///
+/// The tag block of every container this product reads sits at the head of
+/// the file, so the head is all the words need.
+fn read_head(path: &Path) -> R<Vec<u8>> {
+    use std::io::Read;
+    const HEAD: usize = 1024 * 1024;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let mut head = vec![0u8; HEAD];
+    let mut filled = 0usize;
+    while filled < HEAD {
+        let read = file
+            .read(&mut head[filled..])
+            .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    head.truncate(filled);
+    Ok(head)
+}
+
+/// The words the file beside the recording carries.
+fn read_sidecar(path: &Path) -> R<Found> {
+    let empty = || Found {
+        lyrics: Lyrics::default(),
+        source: "sidecar",
+    };
+    let Some(sidecar) = sidecar_path(path) else {
+        return Ok(empty());
+    };
+    let Ok(text) = std::fs::read_to_string(&sidecar) else {
+        return Ok(empty());
+    };
+    if text.trim().is_empty() {
+        return Ok(empty());
+    }
+    Ok(Found {
+        lyrics: parse(&text),
+        source: "sidecar",
+    })
+}
+
+/// Find the sidecar lyrics file that belongs to a media file.///
 /// The sidecar carries the same stem as the media file and one of the
 /// lyrics suffixes. The `.lrc` name is tried first, then the `.txt` name,
 /// then the `.lyrics` name.

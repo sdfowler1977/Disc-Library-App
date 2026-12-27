@@ -16,7 +16,7 @@
 use std::path::Path;
 
 use crate::audio_track_splitter::tags::TrackTags;
-use crate::disc::R;
+use super::R;
 
 /// Where a fact about a recording came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,18 +116,17 @@ pub fn identify(path: &Path, catalog_dir: Option<&Path>) -> R<Identity> {
     }
 
     if let Some(dir) = catalog_dir {
-        if let Some((artist, title)) = catalog_match(path, dir)? {
-            if identity.artist.is_none() {
-                if let Some(artist) = artist {
-                    identity.artist = Some(artist);
-                    identity.artist_source = Source::Catalog;
-                }
+        let (artist, title) = catalog_match(path, dir)?;
+        if identity.artist.is_none() {
+            if let Some(artist) = artist {
+                identity.artist = Some(artist);
+                identity.artist_source = Source::Catalog;
             }
-            if identity.title.is_none() {
-                if let Some(title) = title {
-                    identity.title = Some(title);
-                    identity.title_source = Source::Catalog;
-                }
+        }
+        if identity.title.is_none() {
+            if let Some(title) = title {
+                identity.title = Some(title);
+                identity.title_source = Source::Catalog;
             }
         }
     }
@@ -147,19 +146,14 @@ fn read_tags(path: &Path) -> TrackTags {
     )
 }
 
-/// The name the first track of a recording carries.
+/// The name the picture track of a recording carries.
 ///
 /// A recording made of one music video often names the track inside it
-/// after the song, even when the file itself does not.
+/// after the song, even when the file itself does not. The name of the
+/// sound track is not the name of the video, so it is not read.
 fn stream_title(path: &Path) -> Option<String> {
     let tracks = crate::media_pipeline::mp4::read_tracks(path).ok()?;
     for track in tracks.iter().filter(|track| track.is_video()) {
-        let name = clean(&track.name);
-        if !name.is_empty() {
-            return Some(name);
-        }
-    }
-    for track in tracks.iter().filter(|track| track.is_audio()) {
         let name = clean(&track.name);
         if !name.is_empty() {
             return Some(name);
@@ -195,34 +189,58 @@ fn name_from_file(path: &Path) -> (Option<String>, Option<String>) {
 
 /// The artist and the title the library catalog holds for a recording.
 ///
-/// The catalog holds the fingerprint of every file it has seen, so a
-/// recording is found by its own fingerprint rather than by its path.
+/// The catalog holds every file it has seen, each with the path it was
+/// found at and the fingerprint of its own bytes. A recording is found by
+/// the path the catalog recorded it under, or by the fingerprint of its
+/// bytes when the path has moved since.
 fn catalog_match(path: &Path, catalog_dir: &Path) -> R<(Option<String>, Option<String>)> {
-    let catalog = crate::library_catalog::Catalog::open(catalog_dir)?;
-    let Ok(size) = std::fs::metadata(path).map(|meta| meta.len()) else {
+    let state = catalog_dir.join("catalog.json");
+    let Ok(text) = std::fs::read_to_string(&state) else {
         return Ok((None, None));
     };
-    let fingerprint = crate::library_catalog::fingerprint(path, size).ok();
-    for entry in catalog.entries().values() {
-        let matches = match (&fingerprint, &entry.fingerprint) {
-            (Some(left), Some(right)) => left == right,
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Ok((None, None));
+    };
+    let Some(entries) = value.get("entries").and_then(|entries| entries.as_array()) else {
+        return Ok((None, None));
+    };
+    let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    let fingerprint = crate::content_fingerprint::fingerprint(path, size).ok();
+    let wanted = path.to_string_lossy();
+    for entry in entries {
+        let entry_path = entry.get("path").and_then(|value| value.as_str()).unwrap_or_default();
+        let entry_fingerprint = entry
+            .get("fingerprint")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        let by_path = entry_path == wanted;
+        let by_content = match (&fingerprint, entry_fingerprint.is_empty()) {
+            (Some(left), false) => left == entry_fingerprint,
             _ => false,
         };
-        if !matches {
+        if !by_path && !by_content {
             continue;
         }
-        return Ok(match &entry.title {
-            crate::library_catalog::Title::Movie { name } => name_from_text(name),
-            crate::library_catalog::Title::Episode { show, .. } => {
-                (None, Some(clean(show)))
-            }
-        });
+        let Some(title) = entry.get("title") else {
+            continue;
+        };
+        let name = match title.get("kind").and_then(|kind| kind.as_str()) {
+            Some("movie") => title.get("name").and_then(|name| name.as_str()),
+            Some("episode") => title.get("show").and_then(|show| show.as_str()),
+            _ => None,
+        };
+        let Some(name) = name else { continue };
+        return Ok(name_from_text(name));
     }
     Ok((None, None))
 }
 
 /// The artist and the title a piece of text states.
 fn name_from_text(name: &str) -> (Option<String>, Option<String>) {
+    let name = clean(name);
+    if name.is_empty() {
+        return (None, None);
+    }
     for separator in [" - ", " – ", " — "] {
         if let Some((artist, title)) = name.split_once(separator) {
             let artist = clean(artist);
@@ -232,7 +250,7 @@ fn name_from_text(name: &str) -> (Option<String>, Option<String>) {
             }
         }
     }
-    (None, Some(clean(name)))
+    (None, Some(name))
 }
 
 /// A name with the space around it removed.

@@ -1372,6 +1372,116 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "music_video_rip" => {
+            let action = match fields.get("action") {
+                None => "rip",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The music video rip action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "status" => &["action"],
+                "detect" => &[
+                    "action",
+                    "input",
+                    "sensitivity",
+                    "min_clip_ms",
+                    "max_clip_ms",
+                    "silence_db",
+                    "min_silence_ms",
+                    "boundary_window_ms",
+                    "confidence_floor",
+                    "confidence_span",
+                    "level_window_ms",
+                    "level_hop_ms",
+                    "fft_size",
+                    "frame_hop_ms",
+                    "peak_floor_percent",
+                    "peaks_per_frame",
+                    "peak_tolerance",
+                    "spectral_change_percent",
+                    "onset_match_ms",
+                    "tempo_min_bpm",
+                    "tempo_max_bpm",
+                    "grid_size",
+                    "black_luma",
+                    "shot_change_level",
+                    "still_level",
+                    "title_card_frames",
+                    "title_card_extreme_percent",
+                    "overlay_change_level",
+                    "silence_weight",
+                    "spectral_weight",
+                    "onset_weight",
+                    "shot_weight",
+                    "title_card_weight",
+                    "letterbox_weight",
+                    "overlay_weight",
+                ],
+                "rip" => &[
+                    "action",
+                    "input",
+                    "output_dir",
+                    "container",
+                    "cut_mode",
+                    "name_template",
+                    "lyrics_source",
+                    "catalog_dir",
+                    "cover_path",
+                    "write_tags",
+                    "write_cover",
+                    "write_lyrics_sidecar",
+                    "overwrite",
+                    "video_bitrate_kbps",
+                    "audio_bitrate_kbps",
+                    "sensitivity",
+                    "min_clip_ms",
+                    "max_clip_ms",
+                    "silence_db",
+                    "min_silence_ms",
+                    "boundary_window_ms",
+                    "confidence_floor",
+                    "confidence_span",
+                    "level_window_ms",
+                    "level_hop_ms",
+                    "fft_size",
+                    "frame_hop_ms",
+                    "peak_floor_percent",
+                    "peaks_per_frame",
+                    "peak_tolerance",
+                    "spectral_change_percent",
+                    "onset_match_ms",
+                    "tempo_min_bpm",
+                    "tempo_max_bpm",
+                    "grid_size",
+                    "black_luma",
+                    "shot_change_level",
+                    "still_level",
+                    "title_card_frames",
+                    "title_card_extreme_percent",
+                    "overlay_change_level",
+                    "silence_weight",
+                    "spectral_weight",
+                    "onset_weight",
+                    "shot_weight",
+                    "title_card_weight",
+                    "letterbox_weight",
+                    "overlay_weight",
+                ],
+                "identify" => &["action", "input", "catalog_dir"],
+                "lyrics" => &["action", "input", "output", "lyrics_source"],
+                other => {
+                    return Err(format!(
+                        "Unknown music video rip action {other}; expected status, detect, rip, identify or lyrics"
+                    ))
+                }
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown music_video_rip field {key:?}"));
+                }
+            }
+        }
         "restore_presets" => {
             if let Some(action_value) = fields.get("action") {
                 let action = action_value
@@ -4967,6 +5077,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "memory_budget"
             | "output_projector"
             | "audio_track_splitter"
+            | "music_video_rip"
             | "radio_hub"
             | "podcast_hub"
             | "audiobook_hub"
@@ -5409,6 +5520,9 @@ fn operation_defaults_inner(
     if name == "audio_track_splitter" {
         crate::audio_track_splitter::validate_defaults(&values)?;
     }
+    if name == "music_video_rip" {
+        crate::music_video_rip::validate_defaults(&values)?;
+    }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
     }
@@ -5802,6 +5916,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                 | "library_catalog"
                 | "restore_presets"
                 | "audio_track_splitter"
+                | "music_video_rip"
         ) {
             let allowed_saved: &[&str] = match name {
                 "network_delivery" => {
@@ -5819,6 +5934,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "music_video_rip" => crate::music_video_rip::SAVED_DEFAULT_FIELDS,
                 _ => &["directory"],
             };
             for key in saved_map.keys() {
@@ -5828,6 +5944,9 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             }
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
+            }
+            if name == "music_video_rip" {
+                crate::music_video_rip::validate_defaults(&saved_map)?;
             }
         } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
             validate_strict_operation_fields(name, &saved_map)
@@ -5864,6 +5983,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "audio_track_splitter" => Some("audio_track_splitter."),
+        "music_video_rip" => Some("music_video_rip."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
@@ -6360,6 +6480,7 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
         }
+        "music_video_rip" => crate::music_video_rip::operation(&x),
         "radio_hub" => crate::media_hub::radio_operation(&x),
         "podcast_hub" => crate::media_hub::podcast_operation(&x),
         "audiobook_hub" => crate::media_hub::audiobook_operation(&x),

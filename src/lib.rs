@@ -38,7 +38,11 @@ pub mod audio_track_splitter;
 pub mod captions_engine;
 pub mod disc_mastering;
 pub mod disc_filesystem;
+#[path = "content_match.rs"]
+pub mod content_match;
+pub mod content_fingerprint;
 pub mod hevc_av1;
+pub mod music_video_rip;
 pub mod overrides;
 pub mod pgs_subtitles;
 #[path = "legacy_footage"]

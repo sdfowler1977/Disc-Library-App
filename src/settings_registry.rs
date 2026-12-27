@@ -4202,6 +4202,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
     ),
     (
+        "music_video_rip",
+        "Music video auto-rip with lyrics and tags (status, detect, rip, identify, lyrics; input, output_dir, container, cut_mode, name_template, lyrics_source, sensitivity, min_clip_ms, max_clip_ms, silence_db, min_silence_ms, boundary_window_ms)",
+        r#"{"container":"source","cut_mode":"stream_copy","name_template":"{index:02} - {title}","lyrics_source":"auto","write_tags":true,"write_cover":true,"write_lyrics_sidecar":true,"overwrite":false,"sensitivity":0.5,"min_clip_ms":10000,"max_clip_ms":600000,"silence_db":-45.0,"min_silence_ms":400,"boundary_window_ms":1500}"#,
+    ),
+    (
         "radio_hub",
         "Internet radio catalog, ICY/Shoutcast/Icecast live stream recording, automatic song splitting, ad filtering, wishlist auto-capture, parallel multi-station recording, and scheduled recordings",
         r#"{"output_format":"source","split_songs":true,"skip_ads":true}"#,
@@ -4608,6 +4613,439 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Bool(true),
         Rule::Boolean,
         BOTH_MODES,
+        1,
+    ));
+    // The music video ripper: the container and the way a clip is cut, the
+    // name the clips are given, where the words of a song come from, and the
+    // bounds the detection measures the recording against.
+    entries.push(descriptor(
+        "music_video_rip.container",
+        "Music video clip container",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(crate::music_video_rip::CONTAINERS),
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.cut_mode",
+        "Music video clip cut mode",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("stream_copy".into()),
+        Rule::Choice(crate::music_video_rip::CUT_MODES),
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.name_template",
+        "Music video clip file name template",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("{index:02} - {title}".into()),
+        Rule::Text,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.lyrics_source",
+        "Where the words of a song are read from",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(crate::music_video_rip::LYRICS_SOURCES),
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.write_tags",
+        "Music video clips carry playback tags",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.write_cover",
+        "Music video clips carry cover art",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.write_lyrics_sidecar",
+        "A words file is written beside each music video clip",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.overwrite",
+        "Music video clips are written over an existing file",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.video_bitrate_kbps",
+        "Rate the pictures of a re-encoded clip are coded at",
+        ValueType::Int,
+        Unit::KilobitsPerSecond,
+        SettingValue::Int(4000),
+        Rule::NonNegativeU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.audio_bitrate_kbps",
+        "Rate the sound of a re-encoded clip is coded at",
+        ValueType::Int,
+        Unit::KilobitsPerSecond,
+        SettingValue::Int(192),
+        Rule::AudioBitrate,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.sensitivity",
+        "How eagerly a music video boundary is kept",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.5),
+        Rule::Fraction,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.min_clip_ms",
+        "Shortest music video clip that is kept",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(10_000),
+        Rule::NonNegativeU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.max_clip_ms",
+        "Longest music video clip that is kept; zero keeps every length",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(600_000),
+        Rule::NonNegativeU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.silence_db",
+        "Level at or below which a window of sound counts as silent",
+        ValueType::Float,
+        Unit::Decibels,
+        SettingValue::Float(-45.0),
+        Rule::SilenceThresholdDb,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.min_silence_ms",
+        "Shortest silence that separates two music video clips",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(400),
+        Rule::NonNegativeU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.boundary_window_ms",
+        "Span around a boundary in which two measures count as one",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(1_500),
+        Rule::NonNegativeU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.confidence_floor",
+        "Confidence a music video boundary must reach",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.55),
+        Rule::Fraction,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.confidence_span",
+        "How much the sensitivity moves the confidence a boundary needs",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.25),
+        Rule::Fraction,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.level_window_ms",
+        "Span of one window of sound level",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(20),
+        Rule::NonNegativeU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.level_hop_ms",
+        "Distance between one window of sound level and the next",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(10),
+        Rule::NonNegativeU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.fft_size",
+        "Size of the transform the spectrum is measured with",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(1024),
+        Rule::PositiveU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.frame_hop_ms",
+        "Distance between one spectral frame and the next",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(512),
+        Rule::NonNegativeU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.peak_floor_percent",
+        "Spectral peak floor as a share of the loudest peak",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(40),
+        Rule::NonNegativeU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.peaks_per_frame",
+        "Spectral peaks one frame contributes",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(12),
+        Rule::PositiveU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.peak_tolerance",
+        "Slack two spectral peaks may carry and still count as one",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(3),
+        Rule::NonNegativeU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.spectral_change_percent",
+        "Share of peaks that must change for a spectrum to count as changed",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(12),
+        Rule::NonNegativeU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.onset_match_ms",
+        "Span around a beat in which a boundary may sit",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(120),
+        Rule::NonNegativeU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.tempo_min_bpm",
+        "Slowest tempo the detection will believe",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(60.0),
+        Rule::Positive,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.tempo_max_bpm",
+        "Fastest tempo the detection will believe",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(180.0),
+        Rule::Positive,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.grid_size",
+        "Width and height of the grid a picture is reduced to",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(32),
+        Rule::PositiveU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.black_luma",
+        "Luma at or below which a pixel counts as dark",
+        ValueType::Int,
+        Unit::Level,
+        SettingValue::Int(24),
+        Rule::NonNegativeU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.shot_change_level",
+        "Picture movement at or above which one shot changes to the next",
+        ValueType::Int,
+        Unit::Level,
+        SettingValue::Int(10),
+        Rule::NonNegativeU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.still_level",
+        "Picture movement at or below which a picture counts as still",
+        ValueType::Int,
+        Unit::Level,
+        SettingValue::Int(2),
+        Rule::NonNegativeU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.title_card_frames",
+        "Still pictures in a row that make a title card",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(6),
+        Rule::PositiveU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.title_card_extreme_percent",
+        "Share of extreme pixels at or above which a still picture is a title card",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(35),
+        Rule::NonNegativeU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.overlay_change_level",
+        "Corner movement at or above which an overlay is said to have changed",
+        ValueType::Int,
+        Unit::Level,
+        SettingValue::Int(5),
+        Rule::NonNegativeU32,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.silence_weight",
+        "How much a silence at a boundary weighs",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.45),
+        Rule::Fraction,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.spectral_weight",
+        "How much a change of spectrum at a boundary weighs",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.35),
+        Rule::Fraction,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.onset_weight",
+        "How much a beat at a boundary weighs",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.20),
+        Rule::Fraction,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.shot_weight",
+        "How much a shot change at a boundary weighs",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.40),
+        Rule::Fraction,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.title_card_weight",
+        "How much a title card at a boundary weighs",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.25),
+        Rule::Fraction,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.letterbox_weight",
+        "How much a change of letterbox at a boundary weighs",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.20),
+        Rule::Fraction,
+        PROFESSIONAL_ONLY,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.overlay_weight",
+        "How much a change of overlay at a boundary weighs",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.15),
+        Rule::Fraction,
+        PROFESSIONAL_ONLY,
         1,
     ));
     // First-class Internet Radio, Podcast, and Audiobook hub defaults.

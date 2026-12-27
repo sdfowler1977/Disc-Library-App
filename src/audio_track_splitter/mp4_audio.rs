@@ -563,7 +563,11 @@ pub fn read_mp4_tags(bytes: &[u8]) -> Option<TrackTags> {
 }
 
 /// Store the items of one item list into the playback tags.
-fn read_mp4_items(tags: &mut TrackTags, ilst: &[u8]) {
+///
+/// The item list is the part of the metadata of a movie that holds the
+/// name, the artist, the words and the picture, so a caller that has read
+/// that part on its own can hand it over to be read.
+pub fn read_mp4_items(tags: &mut TrackTags, ilst: &[u8]) {
     for (fourcc, item_body) in boxes(ilst) {
         let item_slice = &ilst[item_body.0..item_body.1];
         let Some((_, (data_start, data_end))) = boxes(item_slice)
