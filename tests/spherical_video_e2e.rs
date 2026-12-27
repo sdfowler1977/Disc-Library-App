@@ -735,10 +735,154 @@ fn the_served_bridge_runs_the_operation_under_every_input_spelling() {
     assert_eq!(receipt["status"], "ok");
     assert_picture(&object_out, 64, 32, 6);
 
-    // A refused call over the bridge reports the reason.
+    // A refusal must leave unrelated tools and this same server usable.
+    let refused = work.file("refused.mp4");
     let error = server.tool_fail(
         "spherical_video",
-        json!({"action": "preview", "source": source, "view_fov": 200}),
+        json!({"action": "preview", "source": source, "output": refused, "view_fov": 200}),
     );
     assert!(error.contains("view_fov"), "{error}");
+    assert!(!refused.exists());
+    let read = server.call_raw("settings_get", json!({"key":"spherical_video.width"}));
+    assert_eq!(read["isError"], false, "{read}");
+    let recovered = work.file("recovered.mp4");
+    let result = server.tool_object("spherical_video", json!({
+        "action":"convert","source_path":source,"output":recovered,
+        "source_projection":"equirectangular","projection":"cubemap"
+    }));
+    assert_eq!(result["metadata_written"],true);
+    assert_picture(&recovered,128,64,6);
+    let inspected=server.tool("spherical_video",json!({"action":"inspect","source":recovered}));
+    assert_eq!(inspected["metadata"]["projection"],"cubemap");
+}
+
+// Walk a conventional 32-bit MP4 fixture independently of the product reader.
+fn atom<'a>(mut data:&'a [u8],name:&[u8;4]) -> &'a [u8] {
+    while !data.is_empty() {
+        let len = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+        assert!((8..=data.len()).contains(&len));
+        if &data[4..8]==name {return &data[8..len];}
+        data = &data[len..];
+    }
+    panic!("missing MP4 atom {name:?}")
+}
+
+fn visual(bytes:&[u8]) -> &[u8] {
+    let mut body = bytes;
+    for name in [b"moov",b"trak",b"mdia",b"minf",b"stbl",b"stsd"] {
+        body=atom(body,name);
+    }
+    assert_eq!(&body[..8], &[0,0,0,0,0,0,0,1]);
+    let entry = &atom(&body[8..],b"avc1")[78..];
+    assert_eq!(&entry[4..8],b"avcC");
+    entry
+}
+
+#[test]
+fn interoperability_includes_real_item_offsets_stereo_and_projection_bounds() {
+    let work=Work::new("boxes");
+    let source=plain_movie(&work,"source.mp4",128,64,4);
+    let out=work.file("packed.mp4");
+    run(json!({"action":"convert","source":source,"output":out,
+        "source_projection":"equirectangular","projection":"half_equirectangular",
+        "stereo":"side_by_side","swapped_eyes":true}));
+    let bytes=fs::read(&out).unwrap();
+    let entry=visual(&bytes);
+    assert_eq!(atom(entry,b"st3d"), &[0,0,0,0,4]);
+    let sphere=atom(entry,b"sv3d");
+    assert_eq!(atom(sphere,b"svhd").last(),Some(&0));
+    let proj=atom(sphere,b"proj");
+    assert_eq!(atom(proj,b"prhd"),&[0;16]);
+    let eq=atom(proj,b"equi");
+    assert_eq!(eq,&[0,0,0,0, 0,0,0,0, 0,0,0,0, 64,0,0,0, 64,0,0,0]);
+    let meta=&atom(atom(atom(&bytes,b"moov"),b"udta"),b"meta")[4..];
+    let info=atom(meta,b"iinf");
+    assert_eq!(&info[..6],&[0,0,0,0,0,1]);
+    assert_eq!(atom(&info[6..],b"infe"),b"\x02\0\0\0\0\x01\0\0mimeXMP\0application/rdf+xml\0");
+    let loc=atom(meta,b"iloc");
+    assert_eq!(&loc[..14],&[0,0,0,0,0x88,0,0,1,0,1,0,0,0,1]);
+    let offset=u64::from_be_bytes(loc[14..22].try_into().unwrap()) as usize;
+    let len=u64::from_be_bytes(loc[22..].try_into().unwrap()) as usize;
+    assert_eq!(offset+len,bytes.len());
+    assert!(bytes[offset..].starts_with(b"<?xpacket"));
+    let inspected=run(json!({"source":out,"action":"inspect"}));
+    assert_eq!(inspected["metadata"]["swapped_eyes"],true);
+    assert_eq!(inspected["metadata"]["projection"],"half_equirectangular");
+}
+
+#[test]
+fn cube_and_mesh_export_reopen_reframe_and_detect_corruption() {
+    let work=Work::new("projections");
+    let source=plain_movie(&work,"panorama.mp4",128,64,3);
+    let mut views=Vec::new();
+    for (kind,tag) in [("cubemap",b"cbmp"),("mesh",b"mshp")] {
+        let out=work.file(&format!("{kind}.mp4"));
+        let result=work.cli("spherical_video",json!({"action":"convert","source":source,"output":out,
+            "source_projection":"equirectangular","projection":kind,"width":96,"height":64,"bitrate_kbps":1200}));
+        assert_eq!(result["projection"],kind);
+        let mut bytes=fs::read(&out).unwrap();
+        let proj=atom(atom(visual(&bytes),b"sv3d"),b"proj");
+        let body=atom(proj,tag);
+        let start=body.as_ptr() as usize-bytes.as_ptr() as usize;
+        if kind=="cubemap" {assert_eq!(body,&[0;12]);}
+        else {
+            assert_eq!(&body[8..12],b"raw ");
+            let mesh=atom(&body[12..],b"mesh");
+            assert!(u32::from_be_bytes(mesh[..4].try_into().unwrap())>0);
+        }
+        let inspected=run(json!({"action":"inspect","source":out}));
+        assert_eq!(inspected["metadata"]["projection"],kind);
+        let view=work.file(&format!("{kind}-view.mp4"));
+        run(json!({"action":"reframe","source":out,"output":view,
+            "view_keyframes":[{"millis":0,"yaw":5},{"millis":80,"yaw":175}],"bitrate_kbps":1200}));
+        let clip=footage::read(&view).unwrap();
+        assert_eq!((clip.width,clip.height,clip.frames.len()),(96,64,3));
+        assert!(clip.frames[0].iter().any(|&n|n>64));
+        views.push(clip.frames);
+        if kind=="mesh" {
+            bytes[start+4]^=1;
+            let broken=work.file("broken.mp4");
+            fs::write(&broken,bytes).unwrap();
+            assert!(run_err(json!({"action":"preview","source":broken,"output":view})).contains("checksum"));
+            assert_picture(&view,96,64,3);
+        }
+    }
+    for (a,b) in views[0].iter().zip(&views[1]) {
+        let sum:u64=a.iter().zip(b).map(|(x,y)|u64::from(x.abs_diff(*y))).sum();
+        assert!(sum < a.len() as u64*4,"cube and triangle reprojection diverged");
+    }
+}
+
+#[test]
+fn default_workers_keep_source_size_and_rate_conversion_preserves_duration() {
+    let work=Work::new("clock");
+    let source=plain_movie(&work,"source.mp4",128,64,8);
+    let out=work.file("auto.mp4");
+    let receipt=run(json!({"source":source,"output":out}));
+    assert_picture(&out,128,64,8);
+    assert_eq!(receipt["streaming_decode"],true);
+    assert!(receipt["workspace_reserved_bytes"].as_u64().unwrap()>0);
+    if media_pipeline::compute::pool_workers()>1 {
+        assert!(receipt["render_threads"].as_u64().unwrap()>1,"{receipt}");
+    }
+    let small=work.file("small.mp4");
+    let scaled=run(json!({"source":source,"output":small,"workers":1,"width":64,"fps":50}));
+    assert_picture(&small,64,64,16);
+    assert_eq!(scaled["render_threads"],1);
+    assert_eq!(scaled["batch_frames"],1);
+    assert_eq!(scaled["bitrate_kbps"],receipt["bitrate_kbps"]);
+    let trimmed=work.file("trim.mp4");
+    let part=run(json!({"source":source,"output":trimmed,"start_seconds":0.04,
+        "duration_seconds":0.08,"fps":50,"bitrate_kbps":650}));
+    assert_eq!(part["bitrate_kbps"],650);
+    assert_picture(&trimmed,128,64,4);
+    assert_eq!(footage::read(&trimmed).unwrap().audio.len(),1);
+    let wide=work.file("wide.png");
+    let frame=run(json!({"action":"still","source":source,"output":wide,"width":8200,"height":16}));
+    assert_eq!(frame["width"],8200);
+    let decoded=spherical_video::image_io::decode_png(&fs::read(wide).unwrap()).unwrap();
+    assert_eq!((decoded.width,decoded.height),(8200,16));
+    let original=fs::read(&source).unwrap();
+    assert!(run_err(json!({"source":source,"output":source})).contains("overwrite"));
+    assert_eq!(fs::read(&source).unwrap(),original);
 }
