@@ -1003,9 +1003,11 @@ fn find_mode_node<'a>(node: &'a Value) -> Option<&'a Value> {
         .and_then(|properties| properties.get("modes"))
         .and_then(|modes| modes.as_array());
     if let Some(modes) = modes {
-        let has_basic = modes.iter().any(|mode| mode == "basic");
+        let has_standard = modes
+            .iter()
+            .any(|mode| mode == "standard" || mode == "basic");
         let has_professional = modes.iter().any(|mode| mode == "professional");
-        if has_basic && has_professional {
+        if has_standard && has_professional {
             return Some(node);
         }
     }
@@ -1017,7 +1019,7 @@ fn find_mode_node<'a>(node: &'a Value) -> Option<&'a Value> {
 }
 
 /// The rules the mode states must satisfy: the state matrix carries the
-/// Basic and Professional states, a node declares both modes, and a toggle
+/// Standard and Professional states, a node declares both modes, and a toggle
 /// answers to each of them.
 fn check_mode_state(document: &Value) -> Result<(), BindingError> {
     let matrix = document
@@ -1027,7 +1029,7 @@ fn check_mode_state(document: &Value) -> Result<(), BindingError> {
             message: "the document carries no state matrix".to_owned(),
         })?;
     let states: Vec<&str> = matrix.iter().filter_map(|state| state.as_str()).collect();
-    for mode in ["basic", "professional"] {
+    for mode in ["standard", "professional"] {
         if !states.contains(&mode) {
             return Err(BindingError::Node {
                 message: format!("the state matrix does not carry the {mode:?} mode state"),
@@ -1040,7 +1042,7 @@ fn check_mode_state(document: &Value) -> Result<(), BindingError> {
             message: "the document carries no object tree".to_owned(),
         })?;
     let mode_node = find_mode_node(tree).ok_or_else(|| BindingError::Node {
-        message: "the declaration carries no Basic and Professional mode state".to_owned(),
+        message: "the declaration carries no Standard and Professional mode state".to_owned(),
     })?;
     let children = mode_node
         .get("children")
@@ -1048,7 +1050,7 @@ fn check_mode_state(document: &Value) -> Result<(), BindingError> {
         .ok_or_else(|| BindingError::Node {
             message: "the mode state carries no children".to_owned(),
         })?;
-    for mode in ["basic", "professional"] {
+    for mode in ["standard", "professional"] {
         let carried = children.iter().any(|child| {
             child
                 .get("properties")
@@ -1270,9 +1272,9 @@ pub fn validate_shipped_declarations() -> Result<(), BindingError> {
 /// The two product modes the widgets carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProductMode {
-    /// Hands-free automatic capture; the engine holds the controls.
-    Basic,
-    /// The operator holds the controls; the workspace is live.
+    /// Automated professional capture; the engine manages the studio controls.
+    Standard,
+    /// The operator holds every manual control; the studio workspace is live.
     Professional,
 }
 
@@ -1280,16 +1282,17 @@ impl ProductMode {
     /// The label the mode carries.
     pub fn label(self) -> &'static str {
         match self {
-            ProductMode::Basic => "Basic",
+            ProductMode::Standard => "Standard",
             ProductMode::Professional => "Professional",
         }
     }
 
-    /// The mode a declaration string names.
+    /// The mode a declaration string names. Accepts legacy `"basic"` as
+    /// Standard mode for migration compatibility.
     pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "basic" => Some(ProductMode::Basic),
-            "professional" => Some(ProductMode::Professional),
+        match text.trim().to_ascii_lowercase().as_str() {
+            "standard" | "basic" => Some(ProductMode::Standard),
+            "professional" | "advanced" => Some(ProductMode::Professional),
             _ => None,
         }
     }
@@ -1302,12 +1305,20 @@ pub enum SourceKind {
     Screen,
     /// An application window.
     Window,
+    /// Dedicated fullscreen or windowed game capture.
+    GameCapture,
     /// A camera.
     Camera,
     /// A microphone.
     Microphone,
     /// A media file.
     Media,
+    /// An image or image slideshow source.
+    Image,
+    /// A text overlay / file-backed text source.
+    Text,
+    /// A pure-Rust HTML/CSS/SVG browser scene source.
+    Browser,
     /// An SDI input.
     Sdi,
     /// A color source.
@@ -1320,9 +1331,13 @@ impl SourceKind {
         match self {
             SourceKind::Screen => "screen",
             SourceKind::Window => "window",
+            SourceKind::GameCapture => "game_capture",
             SourceKind::Camera => "camera",
             SourceKind::Microphone => "microphone",
             SourceKind::Media => "media",
+            SourceKind::Image => "image",
+            SourceKind::Text => "text",
+            SourceKind::Browser => "browser",
             SourceKind::Sdi => "sdi",
             SourceKind::Color => "color",
         }
@@ -1330,12 +1345,16 @@ impl SourceKind {
 
     /// The source family a declaration string names.
     pub fn parse(text: &str) -> Option<Self> {
-        match text {
+        match text.trim().to_ascii_lowercase().as_str() {
             "screen" => Some(SourceKind::Screen),
             "window" => Some(SourceKind::Window),
+            "game_capture" | "game" | "game_hook" => Some(SourceKind::GameCapture),
             "camera" => Some(SourceKind::Camera),
             "microphone" => Some(SourceKind::Microphone),
             "media" => Some(SourceKind::Media),
+            "image" | "picture" => Some(SourceKind::Image),
+            "text" | "label" => Some(SourceKind::Text),
+            "browser" | "web" | "html" => Some(SourceKind::Browser),
             "sdi" => Some(SourceKind::Sdi),
             "color" => Some(SourceKind::Color),
             _ => None,
@@ -1384,6 +1403,9 @@ pub enum SceneTransition {
     Fade,
     /// A swipe between the two scenes.
     Swipe,
+    FadeToColor,
+    Slide,
+    Stinger,
     /// A luma wipe between the two scenes.
     LumaWipe,
 }
@@ -1396,6 +1418,9 @@ impl SceneTransition {
             SceneTransition::Fade => "fade",
             SceneTransition::Swipe => "swipe",
             SceneTransition::LumaWipe => "luma_wipe",
+            SceneTransition::FadeToColor => "fade_to_color",
+            SceneTransition::Slide => "slide",
+            SceneTransition::Stinger => "stinger",
         }
     }
 
@@ -1403,7 +1428,10 @@ impl SceneTransition {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "cut" => Some(SceneTransition::Cut),
-            "fade" => Some(SceneTransition::Fade),
+            "fade" | "cross_fade" => Some(SceneTransition::Fade),
+            "fade_to_color" => Some(SceneTransition::FadeToColor),
+            "slide" => Some(SceneTransition::Slide),
+            "stinger" => Some(SceneTransition::Stinger),
             "swipe" => Some(SceneTransition::Swipe),
             "luma_wipe" => Some(SceneTransition::LumaWipe),
             _ => None,
@@ -1514,9 +1542,13 @@ fn default_sources() -> Vec<SourceEntry> {
     [
         (SourceKind::Screen, "Screen"),
         (SourceKind::Window, "Window"),
+        (SourceKind::GameCapture, "Game Capture"),
         (SourceKind::Camera, "Camera"),
         (SourceKind::Microphone, "Microphone"),
         (SourceKind::Media, "Media"),
+        (SourceKind::Image, "Image"),
+        (SourceKind::Text, "Text"),
+        (SourceKind::Browser, "Browser"),
         (SourceKind::Sdi, "SDI"),
         (SourceKind::Color, "Color"),
     ]
@@ -1528,9 +1560,9 @@ fn default_sources() -> Vec<SourceEntry> {
     .collect()
 }
 
-/// The message a Basic-mode control edit is refused with.
+/// The message a Standard-mode control edit is refused with.
 const ENGINE_HELD_MESSAGE: &str =
-    "Basic Mode holds the capture controls; Professional Mode carries them";
+    "Standard Mode automates the capture controls; Professional Mode opens manual studio control";
 
 /// The capture studio's live state.
 pub struct CaptureStudioState {
@@ -1612,7 +1644,7 @@ impl CaptureStudioState {
 
     /// Take the source at a position.
     pub fn select_source(&mut self, index: usize) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
+        if self.mode == ProductMode::Standard {
             return Err(BindingError::Engine {
                 message: ENGINE_HELD_MESSAGE.to_owned(),
             });
@@ -1628,7 +1660,7 @@ impl CaptureStudioState {
 
     /// Take the source a name answers to.
     pub fn select_source_named(&mut self, name: &str) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
+        if self.mode == ProductMode::Standard {
             return Err(BindingError::Engine {
                 message: ENGINE_HELD_MESSAGE.to_owned(),
             });
@@ -1646,7 +1678,7 @@ impl CaptureStudioState {
 
     /// Take the source before the selected one.
     pub fn select_previous_source(&mut self) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
+        if self.mode == ProductMode::Standard {
             return Err(BindingError::Engine {
                 message: ENGINE_HELD_MESSAGE.to_owned(),
             });
@@ -1657,7 +1689,7 @@ impl CaptureStudioState {
 
     /// Take the source after the selected one.
     pub fn select_next_source(&mut self) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
+        if self.mode == ProductMode::Standard {
             return Err(BindingError::Engine {
                 message: ENGINE_HELD_MESSAGE.to_owned(),
             });
@@ -1703,7 +1735,7 @@ impl CaptureStudioState {
     /// Set the frame rate. The control carries no ceiling: any rate of one
     /// frame per second or more is accepted.
     pub fn set_frame_rate(&mut self, fps: u32) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
+        if self.mode == ProductMode::Standard {
             return Err(BindingError::Engine {
                 message: ENGINE_HELD_MESSAGE.to_owned(),
             });
@@ -1725,7 +1757,7 @@ impl CaptureStudioState {
     /// Set the bitrate. The control carries no ceiling: any rate of one
     /// kilobit per second or more is accepted.
     pub fn set_bitrate_kbps(&mut self, kbps: u64) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
+        if self.mode == ProductMode::Standard {
             return Err(BindingError::Engine {
                 message: ENGINE_HELD_MESSAGE.to_owned(),
             });
@@ -1746,7 +1778,7 @@ impl CaptureStudioState {
 
     /// Encode with another codec.
     pub fn set_codec(&mut self, codec: VideoCodec) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
+        if self.mode == ProductMode::Standard {
             return Err(BindingError::Engine {
                 message: ENGINE_HELD_MESSAGE.to_owned(),
             });
@@ -1762,7 +1794,7 @@ impl CaptureStudioState {
 
     /// Hold every frame to a constant rate, or let the encoder drop frames.
     pub fn set_constant_frame_rate(&mut self, on: bool) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
+        if self.mode == ProductMode::Standard {
             return Err(BindingError::Engine {
                 message: ENGINE_HELD_MESSAGE.to_owned(),
             });
@@ -1778,7 +1810,7 @@ impl CaptureStudioState {
 
     /// Carry each audio track on its own channel, or mix them together.
     pub fn set_multi_track_audio(&mut self, on: bool) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
+        if self.mode == ProductMode::Standard {
             return Err(BindingError::Engine {
                 message: ENGINE_HELD_MESSAGE.to_owned(),
             });
@@ -1819,7 +1851,7 @@ impl CaptureStudioState {
 
     /// Switch between two scenes with another transition.
     pub fn set_transition(&mut self, transition: SceneTransition) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
+        if self.mode == ProductMode::Standard {
             return Err(BindingError::Engine {
                 message: ENGINE_HELD_MESSAGE.to_owned(),
             });

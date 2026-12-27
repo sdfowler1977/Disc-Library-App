@@ -5,7 +5,7 @@
 //! AAC / PCM audio extraction, and H.264 + multi-track MP4 muxing run in
 //! self-owned Rust with no external programs and no unsafe code.
 
-use crate::disc::R;
+type R<T> = Result<T, String>;
 use crate::legacy_intake;
 use crate::media_pipeline::{
     aac::{self, AacEncoder, AacPcmStream},
@@ -1457,7 +1457,7 @@ fn dv_audio_12to16(sample: u16) -> i16 {
 /// Extract PCM audio track(s) from one IEC 61834 DV25 frame.
 /// Returns one interleaved stereo `Vec<f32>` per stereo track (1 track for 16-bit,
 /// up to 2 tracks for 12-bit 4ch) plus sample rate.
-fn decode_dv_frame_audio(frame: &[u8], pal: bool) -> Option<(u32, Vec<Vec<f32>>)> {
+pub(crate) fn decode_dv_frame_audio(frame: &[u8], pal: bool) -> Option<(u32, Vec<Vec<f32>>)> {
     let num_seqs = if pal { 12 } else { 10 };
     if frame.len() < num_seqs * DV_SEQ_BYTES {
         return None;
@@ -3215,7 +3215,7 @@ pub fn write_mp4_output(
 }
 
 /// Keep only the current resampled picture resident, even for long captures.
-pub(crate) fn write_scaled_mp4_output(
+pub fn write_scaled_mp4_output(
     output: &Path,
     source: (usize, usize),
     (width, height): (usize, usize),
@@ -3241,7 +3241,7 @@ pub(crate) fn write_scaled_mp4_output(
         .min(u64::from(u32::MAX)) as u32;
     let bitrate_kbps = requested_rate.unwrap_or(bitrate_kbps);
     validate_new_output_path(output, None)?;
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     let mut encoder = RealH264Encoder::with_config(H264EncoderConfig::new(
         width,
         height,
