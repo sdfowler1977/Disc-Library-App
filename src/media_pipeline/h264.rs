@@ -3356,6 +3356,32 @@ struct PendingPicture {
     display_index: u64,
 }
 
+fn sps_hrd_params(config: &H264EncoderConfig) -> Option<(u64, u64, bool)> {
+    if config.rate_control == RateControlMode::Cbr
+        || config.max_bitrate_kbps.is_some()
+        || config.vbv_buffer_size_kbps.is_some()
+    {
+        let is_cbr = config.rate_control == RateControlMode::Cbr;
+        let rate_kbps = if is_cbr {
+            config.bitrate_kbps.max(1)
+        } else {
+            config
+                .max_bitrate_kbps
+                .filter(|&m| m > 0)
+                .unwrap_or(config.bitrate_kbps.max(1))
+        };
+        let rate_bps = u64::from(rate_kbps) * 1000;
+        let cpb_bits = config
+            .vbv_buffer_size_kbps
+            .filter(|&b| b > 0)
+            .map(|b| u64::from(b) * 1000)
+            .unwrap_or(if is_cbr { rate_bps } else { rate_bps * 2 });
+        Some((rate_bps, cpb_bits, is_cbr))
+    } else {
+        None
+    }
+}
+
 impl RealH264Encoder {
     pub fn new(width: usize, height: usize, fps: u32, bitrate_kbps: u32) -> Self {
         Self::with_config(H264EncoderConfig::new(width, height, fps, bitrate_kbps))
@@ -3384,35 +3410,14 @@ impl RealH264Encoder {
         // picture before it and from the picture after it, so the buffer the
         // sequence declares has to hold both of them.
         let sps_refs = if config.b_frames > 0 { 2 } else { max_refs };
-        let hrd_params = if config.rate_control == RateControlMode::Cbr
-            || config.max_bitrate_kbps.is_some()
-            || config.vbv_buffer_size_kbps.is_some()
-        {
-            let is_cbr = config.rate_control == RateControlMode::Cbr;
-            let rate_kbps = if is_cbr {
-                config.bitrate_kbps.max(1)
-            } else {
-                config
-                    .max_bitrate_kbps
-                    .filter(|&m| m > 0)
-                    .unwrap_or(config.bitrate_kbps.max(1))
-            };
-            let rate_bps = u64::from(rate_kbps) * 1000;
-            let cpb_bits = config
-                .vbv_buffer_size_kbps
-                .filter(|&b| b > 0)
-                .map(|b| u64::from(b) * 1000)
-                .unwrap_or(if is_cbr { rate_bps } else { rate_bps * 2 });
-            Some((rate_bps, cpb_bits, is_cbr))
-        } else {
-            None
-        };
+        let hrd_params = sps_hrd_params(&config);
         let sps_nal = build_sps_nal(
             w,
             h,
             mb_w,
             mb_h,
             fps,
+            1,
             config.use_cabac,
             sps_refs,
             config.color_primaries,
@@ -3507,6 +3512,26 @@ impl RealH264Encoder {
         self.rate_ctrl.set_frame_rate(fps_num, fps_den);
         if fps_num > 0 && fps_den > 0 {
             self.fps = self.rate_ctrl.fps;
+            let sps_refs = if self.config.b_frames > 0 {
+                2
+            } else {
+                self.config.max_ref_frames.clamp(1, 2)
+            };
+            self.sps_nal = build_sps_nal(
+                self.width,
+                self.height,
+                self.mb_w,
+                self.mb_h,
+                fps_num,
+                fps_den,
+                self.config.use_cabac,
+                sps_refs,
+                self.config.color_primaries,
+                self.config.transfer_characteristics,
+                self.config.matrix_coefficients,
+                self.config.full_range,
+                sps_hrd_params(&self.config),
+            );
         }
     }
 
@@ -10428,7 +10453,8 @@ fn build_sps_nal(
     height: usize,
     mb_w: usize,
     mb_h: usize,
-    fps: u32,
+    fps_num: u32,
+    fps_den: u32,
     use_cabac: bool,
     max_ref_frames: u8,
     color_primaries: Option<u8>,
@@ -10487,8 +10513,21 @@ fn build_sps_nal(
     bw.write_bits(matrix, 8); // matrix_coefficients
     bw.write_bit(false); // chroma_loc_info_present_flag
     bw.write_bit(true); // timing_info_present_flag
-    bw.write_bits(1, 32); // num_units_in_tick
-    bw.write_bits(fps.max(1) * 2, 32); // time_scale
+    let (mut num, mut den) = (fps_num.max(1), fps_den.max(1));
+    let (mut a, mut b) = (num, den);
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    num /= a.max(1);
+    den /= a.max(1);
+    while num > u32::MAX / 2 {
+        num = (num / 2).max(1);
+        den = (den / 2).max(1);
+    }
+    bw.write_bits(den, 32); // num_units_in_tick
+    bw.write_bits(num * 2, 32); // time_scale
     bw.write_bit(true); // fixed_frame_rate_flag
     if let Some((hrd_bps, hrd_cpb, cbr_flag)) = hrd_params {
         bw.write_bit(true); // nal_hrd_parameters_present_flag

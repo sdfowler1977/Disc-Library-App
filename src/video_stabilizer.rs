@@ -17,6 +17,7 @@
 //! host through [`register_host`], which keeps this file dependent only on
 //! the shared memory budget, the standard library and the JSON value type.
 
+use crate::memory_budget::{AccountedVec, BudgetLease};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -59,6 +60,75 @@ pub struct StabilizedVideo {
     pub frames: Vec<Vec<u8>>,
 }
 
+/// Metadata for one opened source video stream, inspected without decoding
+/// every picture into memory.
+#[derive(Debug, Clone)]
+pub struct SourceStreamInfo {
+    pub width: usize,
+    pub height: usize,
+    /// Exact reduced rational frame rate `(numerator, denominator)`.
+    pub fps: (u32, u32),
+    /// Media clock timescale (ticks per second) preserved on export.
+    pub timescale: u32,
+    /// Default sample duration in media-clock ticks.
+    pub default_duration: u32,
+    /// Optional per-frame sample durations in media-clock ticks (exact VFR/CFR timing).
+    /// Empty means constant `default_duration` per frame at `timescale`.
+    pub sample_durations: Vec<u32>,
+    /// Number of source audio tracks; zero causes exact-duration silence synthesis.
+    pub audio_track_count: usize,
+}
+
+/// Sequential presentation-order RGB24 frame reader keeping only bounded
+/// decoder state in memory.
+pub trait FrameReader {
+    /// Returns the next RGB24 picture (`width * height * 3` bytes), or `Ok(None)` at EOF.
+    fn next_frame(&mut self) -> R<Option<Vec<u8>>>;
+}
+
+/// Streaming output sink that encodes and muxes one stabilised RGB24 picture
+/// at a time while preserving exact rational frame timing and source audio.
+pub trait ProgramSink {
+    /// Encodes and writes one stabilised RGB24 picture (`width * height * 3` bytes).
+    fn write_frame(&mut self, rgb: &[u8]) -> R<()>;
+    /// Finalises audio tracks and container headers.
+    fn finish(self: Box<Self>) -> R<()>;
+}
+
+/// Host media service that streams source pictures in two passes so memory
+/// residency stays bounded by the active batch rather than total clip length.
+pub trait StreamingHost: Send + Sync {
+    /// Inspects source geometry, rational timing, and audio track count.
+    fn probe(&self, source: &Path) -> R<SourceStreamInfo>;
+    /// Opens a sequential presentation-order RGB24 frame reader for one pass.
+    fn open_reader(&self, source: &Path) -> R<Box<dyn FrameReader>>;
+    /// Opens a streaming encoder and container writer for the stabilised output.
+    #[allow(clippy::too_many_arguments)]
+    fn open_sink(
+        &self,
+        source: &Path,
+        output: &Path,
+        info: &SourceStreamInfo,
+        frame_count: usize,
+        bitrate_kbps: u32,
+        audio_bitrate_kbps: u32,
+        workers: usize,
+    ) -> R<Box<dyn ProgramSink>>;
+}
+
+/// Reduces a positive rational `(num, den)` to lowest terms.
+pub fn reduce_rational(num: u32, den: u32) -> (u32, u32) {
+    let num = num.max(1);
+    let den = den.max(1);
+    let (mut a, mut b) = (num, den);
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    (num / a.max(1), den / a.max(1))
+}
+
 /// Reads a source path into a decoded clip.
 pub type ClipReaderFn = fn(&Path) -> R<StabilizationClip>;
 
@@ -68,11 +138,17 @@ pub type ProgramWriterFn =
 
 static CLIP_READER: OnceLock<ClipReaderFn> = OnceLock::new();
 static PROGRAM_WRITER: OnceLock<ProgramWriterFn> = OnceLock::new();
+static STREAMING_HOST: OnceLock<Box<dyn StreamingHost>> = OnceLock::new();
 
 /// Registers the host media services the operation runs through.
 pub fn register_host(reader: ClipReaderFn, writer: ProgramWriterFn) {
     let _ = CLIP_READER.set(reader);
     let _ = PROGRAM_WRITER.set(writer);
+}
+
+/// Registers the streaming two-pass host media service used in production.
+pub fn register_streaming_host(host: Box<dyn StreamingHost>) {
+    let _ = STREAMING_HOST.set(host);
 }
 
 fn clip_reader() -> R<ClipReaderFn> {
@@ -150,11 +226,6 @@ const DEFAULT_SEARCH_RANGE: usize = 16;
 const DEFAULT_ESTIMATOR_SCALE: usize = 1;
 const DEFAULT_BITRATE_KBPS: u32 = 4000;
 const DEFAULT_AUDIO_BITRATE_KBPS: u32 = 0;
-
-/// The worker ceiling of the standard and performance resource modes. The
-/// performance mode lifts it to the measured core count and the uncapped
-/// mode removes the bound entirely.
-const MAX_WORKERS: usize = 8;
 
 /// The smallest picture edge the resampler and encoder both accept.
 const MIN_PICTURE_EDGE: usize = 16;
@@ -324,28 +395,17 @@ fn validate_tuning_fields(input: &Value) -> R<()> {
 }
 
 fn validate_workers(input: &Value) -> R<usize> {
-    let workers = count_of(input, "workers")?.unwrap_or(0);
-    if workers > MAX_WORKERS && !crate::memory_budget::shared_config().mode.is_yolo() {
-        return Err(format!(
-            "workers carries {workers}, which exceeds the maximum of {MAX_WORKERS} workers"
-        ));
-    }
-    Ok(workers)
+    Ok(count_of(input, "workers")?.unwrap_or(0))
 }
 
-/// The resolved worker count for one run.
+/// The resolved worker count for one run: an explicit positive value is
+/// honoured directly, and zero discovers the host's usable CPU parallelism
+/// without an artificial cap.
 fn resolve_workers(configured: usize) -> R<usize> {
     if configured > 0 {
         return Ok(configured);
     }
-    let available = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
-        .max(1);
-    if crate::memory_budget::shared_config().mode.is_yolo() {
-        return Ok(available);
-    }
-    Ok(available.clamp(1, MAX_WORKERS))
+    Ok(crate::memory_budget::host_cpu_cores())
 }
 
 // ---------------------------------------------------------------------------
@@ -549,52 +609,180 @@ fn parse_request(input: &Value) -> R<Request> {
 // Memory budget lease
 // ---------------------------------------------------------------------------
 
-struct BudgetLease(String);
+fn is_yolo_active() -> bool {
+    crate::memory_budget::shared_config().mode.is_yolo()
+}
 
-impl Drop for BudgetLease {
-    fn drop(&mut self) {
-        if !self.0.is_empty() {
-            let _ = crate::memory_budget::unload_shared(&self.0);
+fn reserve_scoped(scope: &str, bytes: u64) -> R<BudgetLease> {
+    BudgetLease::reserve(scope, bytes, is_yolo_active())
+}
+
+/// Live working-memory footprint of Pass 1 for a batch of `batch_pairs`
+/// consecutive frame pairs measured across `active_workers` threads.
+///
+/// Accounts for every live buffer simultaneously resident in Pass 1:
+/// - temporary RGB24 + full-resolution luma + optional downsampled luma buffers
+///   used while converting one frame into a normalized `f64` plane,
+/// - `batch_pairs + 1` live normalized `f64` working planes,
+/// - `active_workers` concurrent FFT scratch buffers (`4 * n^2 + 2 * n` `f64`s
+///   per worker) and block-matching sample buffers.
+fn pass1_working_bytes(
+    width: usize,
+    height: usize,
+    working_width: usize,
+    working_height: usize,
+    params: &StabilizationParams,
+    batch_pairs: usize,
+    active_workers: usize,
+) -> R<u64> {
+    let pixels = (width as u64)
+        .checked_mul(height as u64)
+        .ok_or("Picture pixel count overflows memory accounting")?;
+    let frame_bytes = pixels
+        .checked_mul(3)
+        .ok_or("RGB24 picture byte count overflows memory accounting")?;
+    let working_pixels = (working_width as u64)
+        .checked_mul(working_height as u64)
+        .ok_or("Working plane pixel count overflows memory accounting")?;
+    let working_f64_bytes = working_pixels
+        .checked_mul(std::mem::size_of::<f64>() as u64)
+        .ok_or("Normalized luma byte count overflows memory accounting")?;
+    let downsampled_luma_bytes = if params.estimator_scale > 1 {
+        working_pixels
+    } else {
+        0
+    };
+    let convert_scratch = frame_bytes
+        .checked_add(pixels)
+        .and_then(|n| n.checked_add(downsampled_luma_bytes))
+        .ok_or("Conversion scratch byte count overflows memory accounting")?;
+    let live_planes = (batch_pairs as u64)
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(working_f64_bytes))
+        .ok_or("Pass-1 working plane byte count overflows memory accounting")?;
+
+    let per_worker_fft = if params.estimator != Estimator::Block {
+        let n = next_power_of_two(working_width.max(working_height).max(2)) as u64;
+        let matrix = n
+            .checked_mul(n)
+            .and_then(|nn| nn.checked_mul(4))
+            .and_then(|c| c.checked_mul(std::mem::size_of::<f64>() as u64))
+            .ok_or("FFT scratch byte count overflows memory accounting")?;
+        let columns = n
+            .checked_mul(2)
+            .and_then(|c| c.checked_mul(std::mem::size_of::<f64>() as u64))
+            .ok_or("FFT column scratch byte count overflows memory accounting")?;
+        matrix
+            .checked_add(columns)
+            .ok_or("FFT total scratch byte count overflows memory accounting")?
+    } else {
+        0
+    };
+    let per_worker_block = if params.estimator != Estimator::Phase {
+        let bs = params.block_size.min(working_width.min(working_height)).max(1);
+        let grid = ((working_width / bs) as u64)
+            .checked_mul((working_height / bs) as u64)
+            .ok_or("Block grid overflows memory accounting")?;
+        grid.checked_mul(std::mem::size_of::<BlockSample>() as u64)
+            .ok_or("Block sample buffer overflows memory accounting")?
+    } else {
+        0
+    };
+    let worker_scratch = per_worker_fft
+        .checked_add(per_worker_block)
+        .and_then(|per| per.checked_mul(active_workers.max(1) as u64))
+        .ok_or("Worker scratch byte count overflows memory accounting")?;
+
+    convert_scratch
+        .checked_add(live_planes)
+        .and_then(|n| n.checked_add(worker_scratch))
+        .ok_or_else(|| "Pass-1 memory reservation overflows".to_owned())
+}
+
+/// Reserves Pass 1 working memory, adapting batch size and worker concurrency
+/// downward only when needed to stay inside the active R16 memory budget.
+fn acquire_pass1_plan(
+    width: usize,
+    height: usize,
+    working_width: usize,
+    working_height: usize,
+    params: &StabilizationParams,
+    desired_workers: usize,
+    max_pairs_hint: Option<usize>,
+) -> R<(usize, usize, BudgetLease)> {
+    let cap_pairs = max_pairs_hint.unwrap_or(usize::MAX).max(1);
+    let mut active_workers = desired_workers.max(1).min(cap_pairs);
+    let mut batch_pairs = active_workers;
+    loop {
+        let bytes = pass1_working_bytes(
+            width,
+            height,
+            working_width,
+            working_height,
+            params,
+            batch_pairs,
+            active_workers,
+        )?;
+        match reserve_scoped("video_stabilizer:pass1", bytes) {
+            Ok(lease) => return Ok((batch_pairs, active_workers, lease)),
+            Err(err) => {
+                if batch_pairs > 1 {
+                    batch_pairs = (batch_pairs / 2).max(1);
+                    active_workers = active_workers.min(batch_pairs);
+                } else if active_workers > 1 {
+                    active_workers = (active_workers / 2).max(1);
+                } else {
+                    return Err(err);
+                }
+            }
         }
     }
 }
 
-fn charge_ledger(
-    ledger: &mut crate::memory_budget::ResidencyLedger,
-    lease_name: &str,
-    bytes: u64,
-) -> R<()> {
-    if bytes == 0 {
-        return Ok(());
+/// Reserves Pass 2 streaming batch memory (`batch_frames` input RGB24 frames
+/// plus `batch_frames` warped output RGB24 frames), adapting batch size down
+/// to 1 frame if the active memory budget is tight.
+fn acquire_pass2_batch(
+    frame_bytes: u64,
+    desired_workers: usize,
+    total_frames: usize,
+) -> R<(usize, BudgetLease)> {
+    let mut batch_frames = desired_workers.max(1).min(total_frames.max(1));
+    loop {
+        let bytes = frame_bytes
+            .checked_mul(batch_frames as u64)
+            .and_then(|n| n.checked_mul(2))
+            .ok_or("Pass-2 batch memory reservation overflows")?;
+        match reserve_scoped("video_stabilizer:pass2_batch", bytes) {
+            Ok(lease) => return Ok((batch_frames, lease)),
+            Err(err) => {
+                if batch_frames > 1 {
+                    batch_frames = (batch_frames / 2).max(1);
+                } else {
+                    return Err(err);
+                }
+            }
+        }
     }
-    ledger
-        .load(lease_name, bytes, 0)
-        .map(|_| ())
-        .map_err(|failure| {
-            format!(
-                "Video stabilisation needs {} bytes of resident memory and the memory budget allows {}",
-                failure.system_bytes, failure.ceiling
-            )
-        })
 }
 
-fn reserve_budget(bytes: u64) -> R<BudgetLease> {
-    if bytes == 0 {
-        return Ok(BudgetLease(String::new()));
+/// Converts one RGB24 picture directly to a normalized working-scale `f64`
+/// plane, dropping intermediate `u8` luma planes before returning so they
+/// never accumulate across frames.
+fn rgb24_to_normalized_working(
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    estimator_scale: usize,
+) -> Vec<f64> {
+    let luma = rgb24_luma(rgb, width, height);
+    if estimator_scale <= 1 {
+        normalize_luma(&luma)
+    } else {
+        let (downsampled, _, _) = downsample_luma(&luma, width, height, estimator_scale);
+        drop(luma);
+        normalize_luma(&downsampled)
     }
-    static LEASE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let id = LEASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let name = format!("video_stabilizer:{id}");
-    let fresh = crate::memory_budget::measure();
-    {
-        let mut ledger = crate::memory_budget::shared_ledger()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        ledger.refresh_host_capacity(fresh);
-        charge_ledger(&mut ledger, &name, bytes)?;
-        ledger.pin(&name);
-    }
-    Ok(BudgetLease(name))
 }
 
 // ---------------------------------------------------------------------------
@@ -1349,18 +1537,88 @@ struct StabilizationEvidence {
     estimator_mix: (usize, usize),
 }
 
-fn measure_all(
+/// Scalar evidence summary kept after Pass 1 / smoothing tables are dropped.
+struct EvidenceSummary {
+    pairs_measured: usize,
+    mean_shift_px: f64,
+    max_shift_px: f64,
+    applied: usize,
+    mean_correction_px: f64,
+    max_correction_px: f64,
+    estimator_mix: (usize, usize),
+}
+
+impl EvidenceSummary {
+    fn from_parts(motions: &[PairMotion], corrections: &[(f64, f64)]) -> Self {
+        let mut pairs_measured = 0usize;
+        let mut shift_sum = 0.0f64;
+        let mut max_shift_px = 0.0f64;
+        let mut phase = 0usize;
+        let mut block = 0usize;
+        for motion in motions {
+            if motion.measured {
+                let mag = (motion.x * motion.x + motion.y * motion.y).sqrt();
+                pairs_measured += 1;
+                shift_sum += mag;
+                if mag > max_shift_px {
+                    max_shift_px = mag;
+                }
+                if motion.phase_won {
+                    phase += 1;
+                } else {
+                    block += 1;
+                }
+            }
+        }
+        let mean_shift_px = if pairs_measured == 0 {
+            0.0
+        } else {
+            shift_sum / pairs_measured as f64
+        };
+        let mut applied = 0usize;
+        let mut corr_sum = 0.0f64;
+        let mut max_correction_px = 0.0f64;
+        for &(x, y) in corrections {
+            let mag = (x * x + y * y).sqrt();
+            if mag > 1e-9 {
+                applied += 1;
+            }
+            corr_sum += mag;
+            if mag > max_correction_px {
+                max_correction_px = mag;
+            }
+        }
+        let mean_correction_px = if corrections.is_empty() {
+            0.0
+        } else {
+            corr_sum / corrections.len() as f64
+        };
+        Self {
+            pairs_measured,
+            mean_shift_px,
+            max_shift_px,
+            applied,
+            mean_correction_px,
+            max_correction_px,
+            estimator_mix: (phase, block),
+        }
+    }
+}
+
+fn measure_batch(
     params: &StabilizationParams,
-    working: &[(Vec<f64>, usize, usize)],
+    planes: &[Vec<f64>],
+    working_width: usize,
+    working_height: usize,
+    active_workers: usize,
 ) -> Vec<PairMotion> {
-    let pairs = working.len().saturating_sub(1);
+    let pairs = planes.len().saturating_sub(1);
     if pairs == 0 {
         return Vec::new();
     }
-    let workers = resolve_workers(params.workers).unwrap_or(1).max(1);
-    let workers = workers.min(pairs.max(1));
+    let workers = active_workers.max(1).min(pairs);
     let chunk = pairs.div_ceil(workers);
-    let measured = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let mut handles = Vec::new();
         let mut start = 0;
         while start < pairs {
@@ -1368,10 +1626,10 @@ fn measure_all(
             handles.push(scope.spawn(move || {
                 let mut local = Vec::with_capacity(end - start);
                 for pair in start..end {
-                    let (a, aw, ah) = &working[pair];
-                    let (b, _, _) = &working[pair + 1];
+                    let a = &planes[pair];
+                    let b = &planes[pair + 1];
                     let phase = if params.estimator != Estimator::Block {
-                        phase_correlation(a, b, *aw, *ah)
+                        phase_correlation(a, b, working_width, working_height)
                     } else {
                         None
                     };
@@ -1379,8 +1637,8 @@ fn measure_all(
                         block_matching(
                             a,
                             b,
-                            *aw,
-                            *ah,
+                            working_width,
+                            working_height,
                             params.block_size,
                             params.search_range,
                         )
@@ -1403,94 +1661,45 @@ fn measure_all(
             measured.extend(handle.join().expect("a measurement thread panicked"));
         }
         measured
-    });
-    measured
+    })
 }
 
-fn stabilize_core(
+fn compute_rolls(
+    motions: &[PairMotion],
+    fps: (u32, u32),
+    params: &StabilizationParams,
+) -> Vec<(f64, f64)> {
+    let interval_ms = 1000.0 * f64::from(fps.1.max(1)) / f64::from(fps.0.max(1));
+    let rs_factor = params.readout_ms / interval_ms;
+    let mut out = vec![(0.0, 0.0); motions.len() + 1];
+    if params.rolling_shutter {
+        for index in 1..out.len() {
+            out[index] = (
+                params.strength * motions[index - 1].x * rs_factor,
+                params.strength * motions[index - 1].y * rs_factor,
+            );
+        }
+    }
+    out
+}
+
+fn warp_batch_parallel(
     frames: &[Vec<u8>],
     width: usize,
     height: usize,
-    fps: (u32, u32),
-    params: &StabilizationParams,
-) -> R<(Vec<Vec<u8>>, StabilizationEvidence)> {
-    // The budget covers the input pictures, the working planes, the output
-    // pictures and the transform buffers of the largest estimator scale.
-    let frame_bytes = (width * height * 3) as u64;
-    let working_width = width.div_ceil(params.estimator_scale);
-    let working_height = height.div_ceil(params.estimator_scale);
-    if working_width < MIN_WORKING_EDGE || working_height < MIN_WORKING_EDGE {
-        return Err(format!(
-            "estimator_scale carries {}, which leaves the {}x{} picture below the {MIN_WORKING_EDGE} pixel working minimum",
-            params.estimator_scale, width, height
-        ));
+    corr: &[(f64, f64)],
+    rolls: &[(f64, f64)],
+    border: Border,
+    plan: &BorderPlan,
+    workers: usize,
+) -> Vec<Vec<u8>> {
+    let frame_len = width * height * 3;
+    if frames.is_empty() {
+        return Vec::new();
     }
-    let transform_edge = next_power_of_two(working_width.max(working_height).max(2)) as u64;
-    let transform_bytes = transform_edge * transform_edge * 16 * 2;
-    let budget = frame_bytes
-        .saturating_mul(frames.len() as u64)
-        .saturating_mul(2)
-        .saturating_add(transform_bytes)
-        .saturating_add(frame_bytes);
-    let _lease = reserve_budget(budget)?;
-
-    // Pass one: the motion of every picture pair.
-    let luma_planes: Vec<Vec<u8>> = frames
-        .iter()
-        .map(|frame| rgb24_luma(frame, width, height))
-        .collect();
-    let working: Vec<(Vec<u8>, usize, usize)> = if params.estimator_scale <= 1 {
-        luma_planes
-            .iter()
-            .map(|plane| (plane.clone(), width, height))
-            .collect()
-    } else {
-        luma_planes
-            .iter()
-            .map(|plane| downsample_luma(plane, width, height, params.estimator_scale))
-            .collect()
-    };
-    let working: Vec<(Vec<f64>, usize, usize)> = working
-        .into_iter()
-        .map(|(plane, w, h)| (normalize_luma(&plane), w, h))
-        .collect();
-    let motions = measure_all(params, &working);
-
-    // Camera path, smoothing and correction.
-    let path = camera_path(&motions);
-    let smooth = smooth_path(&path, params.smoothing_window);
-    let corr = corrections(&path, &smooth, params.strength, params.max_shift);
-
-    // The rolling-shutter shear of every picture: the motion leading into
-    // it times the readout time over the picture interval. Picture 0 has no
-    // leading motion. The shear applies only when the rolling shutter is on.
-    let interval_ms = 1000.0 * f64::from(fps.1.max(1)) / f64::from(fps.0.max(1));
-    let rs_factor = params.readout_ms / interval_ms;
-    let rolls: Vec<(f64, f64)> = {
-        let mut out = vec![(0.0, 0.0); motions.len() + 1];
-        if params.rolling_shutter {
-            for index in 1..out.len() {
-                out[index] = (
-                    params.strength * motions[index - 1].x * rs_factor,
-                    params.strength * motions[index - 1].y * rs_factor,
-                );
-            }
-        }
-        out
-    };
-
-    let plan = border_plan(params.border, width, height, &corr);
-
-    // Pass two: warp every picture through its correction in parallel. Each
-    // thread owns the pictures it warps and hands them back, so the shared
-    // output buffer is never borrowed twice at once.
-    let frame_len = frames.first().map_or(0, |frame| frame.len());
-    let workers = resolve_workers(params.workers).unwrap_or(1).max(1);
-    let workers = workers.min(frames.len().max(1));
+    let workers = workers.max(1).min(frames.len());
     let chunk = frames.len().div_ceil(workers);
-    let plan_ref = &plan;
-    let params_ref = params.border;
-    let output = std::thread::scope(|scope| {
+    std::thread::scope(|scope| {
         let mut handles = Vec::new();
         let mut start = 0;
         while start < frames.len() {
@@ -1509,8 +1718,8 @@ fn stabilize_core(
                         &mut dest,
                         corr_ref[index],
                         rolls_ref[index],
-                        params_ref,
-                        plan_ref,
+                        border,
+                        plan,
                     );
                     local.push(dest);
                 }
@@ -1523,28 +1732,126 @@ fn stabilize_core(
             output.extend(handle.join().expect("a warp thread panicked"));
         }
         output
-    });
+    })
+}
 
-    let estimator_mix = {
-        let mut phase = 0;
-        let mut block = 0;
-        for motion in &motions {
-            if motion.measured {
-                if motion.phase_won {
-                    phase += 1;
-                } else {
-                    block += 1;
-                }
+fn stabilize_core(
+    frames: &[Vec<u8>],
+    width: usize,
+    height: usize,
+    fps: (u32, u32),
+    params: &StabilizationParams,
+) -> R<(Vec<Vec<u8>>, StabilizationEvidence)> {
+    let working_width = width.div_ceil(params.estimator_scale);
+    let working_height = height.div_ceil(params.estimator_scale);
+    if working_width < MIN_WORKING_EDGE || working_height < MIN_WORKING_EDGE {
+        return Err(format!(
+            "estimator_scale carries {}, which leaves the {}x{} picture below the {MIN_WORKING_EDGE} pixel working minimum",
+            params.estimator_scale, width, height
+        ));
+    }
+    let frame_bytes = (width as u64)
+        .checked_mul(height as u64)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or("Picture byte count overflows memory accounting")?;
+    let input_total_bytes = frame_bytes
+        .checked_mul(frames.len() as u64)
+        .ok_or("Input frame collection overflows memory accounting")?;
+    // Account for the caller's live input frames for the full duration of the run.
+    let _input_lease = reserve_scoped("video_stabilizer:input_frames", input_total_bytes)?;
+
+    let desired_workers = resolve_workers(params.workers)?.max(1);
+    let pairs_total = frames.len().saturating_sub(1);
+    let yolo = is_yolo_active();
+
+    // Pass one: measure consecutive pairs in bounded batches so neither full
+    // luma planes nor all normalized f64 planes are ever retained across the clip.
+    let mut motions: AccountedVec<PairMotion> = AccountedVec::try_with_exact_capacity(
+        pairs_total,
+        "video_stabilizer:motions",
+        "motion vector table",
+        yolo,
+    )?;
+    if pairs_total > 0 {
+        let (batch_pairs, active_workers, pass1_lease) = acquire_pass1_plan(
+            width,
+            height,
+            working_width,
+            working_height,
+            params,
+            desired_workers,
+            Some(pairs_total),
+        )?;
+        let mut planes: Vec<Vec<f64>> = Vec::with_capacity(batch_pairs + 1);
+        planes.push(rgb24_to_normalized_working(
+            &frames[0],
+            width,
+            height,
+            params.estimator_scale,
+        ));
+        let mut next_frame = 1usize;
+        while next_frame < frames.len() {
+            let take = batch_pairs.min(frames.len() - next_frame);
+            for frame in &frames[next_frame..next_frame + take] {
+                planes.push(rgb24_to_normalized_working(
+                    frame,
+                    width,
+                    height,
+                    params.estimator_scale,
+                ));
+            }
+            next_frame += take;
+            let batch_motions =
+                measure_batch(params, &planes, working_width, working_height, active_workers);
+            for m in batch_motions {
+                motions.push(m)?;
+            }
+            if let Some(last) = planes.pop() {
+                planes.clear();
+                planes.push(last);
             }
         }
-        (phase, block)
-    };
+        drop(planes);
+        drop(pass1_lease);
+    }
+
+    // Account for camera path, smoothed path, corrections, and rolling-shutter vectors.
+    let traj_bytes = (frames.len() as u64)
+        .checked_mul(std::mem::size_of::<(f64, f64)>() as u64)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("Camera path table overflows memory accounting")?;
+    let trajectory_lease = reserve_scoped("video_stabilizer:trajectory", traj_bytes)?;
+    let path = camera_path(motions.as_slice());
+    let smooth = smooth_path(&path, params.smoothing_window);
+    let corr = corrections(&path, &smooth, params.strength, params.max_shift);
+    let rolls = compute_rolls(motions.as_slice(), fps, params);
+    drop(path);
+    drop(smooth);
+
+    let plan = border_plan(params.border, width, height, &corr);
+
+    // Pass two: reserve exact live output frame memory before warping in parallel.
+    let _output_lease = reserve_scoped("video_stabilizer:output_frames", input_total_bytes)?;
+    let output = warp_batch_parallel(
+        frames,
+        width,
+        height,
+        &corr,
+        &rolls,
+        params.border,
+        &plan,
+        desired_workers,
+    );
+    drop(rolls);
+    drop(trajectory_lease);
+
+    let summary = EvidenceSummary::from_parts(motions.as_slice(), &corr);
     Ok((
         output,
         StabilizationEvidence {
-            motions,
+            motions: motions.as_slice().to_vec(),
             corrections: corr,
-            estimator_mix,
+            estimator_mix: summary.estimator_mix,
         },
     ))
 }
@@ -1570,13 +1877,19 @@ pub fn stabilize_frames(
 // The operation
 // ---------------------------------------------------------------------------
 
-/// Runs the video stabilisation operation.
-pub fn operation(input: &Value) -> R<Value> {
+/// Runs the video stabilisation operation over a streaming host in two passes
+/// with bounded batch memory and exact live-buffer accounting.
+pub fn stabilize_streaming(
+    input: &Value,
+    host: &dyn StreamingHost,
+) -> R<Value> {
     let started = Instant::now();
     let request = parse_request(input)?;
-    let reader = clip_reader()?;
-    let writer = program_writer()?;
+    validate_paths(&request)?;
+    run_streaming(request, host, started)
+}
 
+fn validate_paths(request: &Request) -> R<()> {
     if !request.source.is_file() {
         return Err(format!(
             "The source {} is not a readable file",
@@ -1608,6 +1921,231 @@ pub fn operation(input: &Value) -> R<Value> {
             request.output.display()
         ));
     }
+    Ok(())
+}
+
+fn run_streaming(
+    request: Request,
+    host: &dyn StreamingHost,
+    started: Instant,
+) -> R<Value> {
+    let info = host.probe(&request.source)?;
+    let width = info.width;
+    let height = info.height;
+    if width < MIN_PICTURE_EDGE
+        || height < MIN_PICTURE_EDGE
+        || width % 2 != 0
+        || height % 2 != 0
+    {
+        return Err(format!(
+            "The source picture is {width}x{height}, which the encoder needs at {MIN_PICTURE_EDGE} pixels along each even edge"
+        ));
+    }
+    if info.fps.0 == 0 || info.fps.1 == 0 {
+        return Err("The source carries no frame rate".into());
+    }
+    let fps = reduce_rational(info.fps.0, info.fps.1);
+    let working_width = width.div_ceil(request.params.estimator_scale);
+    let working_height = height.div_ceil(request.params.estimator_scale);
+    if working_width < MIN_WORKING_EDGE || working_height < MIN_WORKING_EDGE {
+        return Err(format!(
+            "estimator_scale carries {}, which leaves the {}x{} picture below the {MIN_WORKING_EDGE} pixel working minimum",
+            request.params.estimator_scale, width, height
+        ));
+    }
+    let frame_bytes_usize = width
+        .checked_mul(height)
+        .and_then(|p| p.checked_mul(3))
+        .ok_or("Picture byte count overflows host address range")?;
+    let frame_bytes = frame_bytes_usize as u64;
+    let desired_workers = resolve_workers(request.params.workers)?.max(1);
+    let yolo = is_yolo_active();
+
+    // Pass one: stream frames one by one, immediately discarding RGB24 and u8
+    // luma planes after computing each normalized f64 working plane, and
+    // measuring motion in bounded batches.
+    let mut motions: AccountedVec<PairMotion> =
+        AccountedVec::new("video_stabilizer:motions", yolo);
+    let mut frame_count = 0usize;
+    let pass1_active_workers;
+    {
+        let mut reader = host.open_reader(&request.source)?;
+        let (batch_pairs, active_workers, _pass1_lease) = acquire_pass1_plan(
+            width,
+            height,
+            working_width,
+            working_height,
+            &request.params,
+            desired_workers,
+            None,
+        )?;
+        pass1_active_workers = active_workers;
+        let mut planes: Vec<Vec<f64>> = Vec::with_capacity(batch_pairs + 1);
+        loop {
+            let Some(rgb) = reader.next_frame()? else {
+                break;
+            };
+            if rgb.len() != frame_bytes_usize {
+                return Err("A source picture carries the wrong byte count".into());
+            }
+            frame_count += 1;
+            let normalized = rgb24_to_normalized_working(
+                &rgb,
+                width,
+                height,
+                request.params.estimator_scale,
+            );
+            drop(rgb);
+            planes.push(normalized);
+            if planes.len() > batch_pairs {
+                let batch_motions = measure_batch(
+                    &request.params,
+                    &planes,
+                    working_width,
+                    working_height,
+                    active_workers,
+                );
+                for m in batch_motions {
+                    motions.push(m)?;
+                }
+                if let Some(last) = planes.pop() {
+                    planes.clear();
+                    planes.push(last);
+                }
+            }
+        }
+        if planes.len() > 1 {
+            let batch_motions = measure_batch(
+                &request.params,
+                &planes,
+                working_width,
+                working_height,
+                active_workers,
+            );
+            for m in batch_motions {
+                motions.push(m)?;
+            }
+        }
+        drop(planes);
+        drop(reader);
+    }
+
+    if frame_count == 0 {
+        return Err("The source carries no pictures".into());
+    }
+
+    // Camera path, smoothing, corrections, rolling shutter, and summary stats.
+    // Drop path, smooth, and motions as soon as corr, rolls, and summary are built.
+    let traj_bytes = (frame_count as u64)
+        .checked_mul(std::mem::size_of::<(f64, f64)>() as u64)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("Camera path table overflows memory accounting")?;
+    let mut trajectory_lease = reserve_scoped("video_stabilizer:trajectory", traj_bytes)?;
+    let path = camera_path(motions.as_slice());
+    let smooth = smooth_path(&path, request.params.smoothing_window);
+    let corr = corrections(&path, &smooth, request.params.strength, request.params.max_shift);
+    let rolls = compute_rolls(motions.as_slice(), fps, &request.params);
+    let summary = EvidenceSummary::from_parts(motions.as_slice(), &corr);
+    drop(path);
+    drop(smooth);
+    drop(motions);
+    let corr_rolls_bytes = (frame_count as u64)
+        .checked_mul(std::mem::size_of::<(f64, f64)>() as u64)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or("Correction table overflows memory accounting")?;
+    trajectory_lease.resize("video_stabilizer:trajectory", corr_rolls_bytes, yolo)?;
+
+    let plan = border_plan(request.params.border, width, height, &corr);
+
+    // Pass two: stream source batches, warp in parallel, immediately drop each
+    // input batch, and stream warped pictures straight into the output sink.
+    let mut sink = host.open_sink(
+        &request.source,
+        &request.output,
+        &info,
+        frame_count,
+        request.bitrate_kbps,
+        request.audio_bitrate_kbps,
+        pass1_active_workers.max(desired_workers),
+    )?;
+    {
+        let mut reader = host.open_reader(&request.source)?;
+        let (batch_frames, _pass2_lease) =
+            acquire_pass2_batch(frame_bytes, desired_workers, frame_count)?;
+        let mut written = 0usize;
+        let mut input_batch: Vec<Vec<u8>> = Vec::with_capacity(batch_frames);
+        loop {
+            input_batch.clear();
+            while input_batch.len() < batch_frames {
+                let Some(rgb) = reader.next_frame()? else {
+                    break;
+                };
+                if rgb.len() != frame_bytes_usize {
+                    return Err("A source picture carries the wrong byte count".into());
+                }
+                input_batch.push(rgb);
+            }
+            if input_batch.is_empty() {
+                break;
+            }
+            let batch_end = written + input_batch.len();
+            if batch_end > frame_count {
+                return Err("Pass two decoded more pictures than pass one".into());
+            }
+            let warped = warp_batch_parallel(
+                &input_batch,
+                width,
+                height,
+                &corr[written..batch_end],
+                &rolls[written..batch_end],
+                request.params.border,
+                &plan,
+                desired_workers,
+            );
+            input_batch.clear();
+            for frame in &warped {
+                sink.write_frame(frame)?;
+            }
+            written = batch_end;
+        }
+        if written != frame_count {
+            return Err(format!(
+                "Pass two decoded {written} pictures, which differs from pass one's {frame_count}"
+            ));
+        }
+        drop(input_batch);
+        drop(reader);
+    }
+    drop(corr);
+    drop(rolls);
+    drop(trajectory_lease);
+    sink.finish()?;
+
+    let silent_audio = info.audio_track_count == 0;
+    Ok(result_json_from_summary(
+        &request,
+        width,
+        height,
+        fps,
+        frame_count,
+        info.audio_track_count,
+        &summary,
+        silent_audio,
+        started,
+    ))
+}
+
+/// Runs the video stabilisation operation.
+pub fn operation(input: &Value) -> R<Value> {
+    let started = Instant::now();
+    let request = parse_request(input)?;
+    if let Some(host) = STREAMING_HOST.get() {
+        validate_paths(&request)?;
+        return run_streaming(request, host.as_ref(), started);
+    }
+    let reader = clip_reader()?;
+    let writer = program_writer()?;
+    validate_paths(&request)?;
 
     let clip = reader(&request.source)?;
     let width = clip.width;
@@ -1631,18 +2169,19 @@ pub fn operation(input: &Value) -> R<Value> {
     if clip.fps.0 == 0 || clip.fps.1 == 0 {
         return Err("The source carries no frame rate".into());
     }
+    let fps = reduce_rational(clip.fps.0, clip.fps.1);
 
     let (stabilized, evidence) = stabilize_core(
         &clip.frames,
         width,
         height,
-        clip.fps,
+        fps,
         &request.params,
     )?;
     let video = StabilizedVideo {
         width,
         height,
-        fps: clip.fps,
+        fps,
         frames: stabilized,
     };
 
@@ -1651,9 +2190,16 @@ pub fn operation(input: &Value) -> R<Value> {
     let mut tracks = clip.audio.clone();
     let silent_audio = tracks.is_empty();
     if silent_audio {
-        let duration_frames = video.frames.len() as f64;
-        let seconds = duration_frames / (f64::from(clip.fps.0) / f64::from(clip.fps.1.max(1)));
-        let sample_count = (seconds * f64::from(SILENT_AUDIO_SAMPLE_RATE) * 2.0).round() as usize;
+        let frames_per_channel = ((video.frames.len() as u128)
+            .saturating_mul(u128::from(fps.1))
+            .saturating_mul(u128::from(SILENT_AUDIO_SAMPLE_RATE))
+            + u128::from(fps.0) / 2)
+            / u128::from(fps.0);
+        let sample_count = (frames_per_channel as usize).saturating_mul(2);
+        let audio_bytes = (sample_count as u64)
+            .checked_mul(std::mem::size_of::<f32>() as u64)
+            .ok_or("Silent audio buffer overflows memory accounting")?;
+        let _audio_lease = reserve_scoped("video_stabilizer:silent_audio", audio_bytes)?;
         tracks.push(HostAudioTrack {
             sample_rate: SILENT_AUDIO_SAMPLE_RATE,
             channels: 2,
@@ -1661,15 +2207,22 @@ pub fn operation(input: &Value) -> R<Value> {
             language: *b"eng",
             name: "Silent audio".to_owned(),
         });
+        writer(
+            &request.output,
+            &video,
+            &tracks,
+            request.bitrate_kbps,
+            request.audio_bitrate_kbps,
+        )?;
+    } else {
+        writer(
+            &request.output,
+            &video,
+            &tracks,
+            request.bitrate_kbps,
+            request.audio_bitrate_kbps,
+        )?;
     }
-
-    writer(
-        &request.output,
-        &video,
-        &tracks,
-        request.bitrate_kbps,
-        request.audio_bitrate_kbps,
-    )?;
 
     Ok(result_json(
         &request,
@@ -1703,53 +2256,29 @@ fn report_number(value: f64) -> Value {
     json!((value * 1000.0).round() / 1000.0)
 }
 
-fn result_json(
+#[allow(clippy::too_many_arguments)]
+fn result_json_from_summary(
     request: &Request,
-    video: &StabilizedVideo,
-    clip: &StabilizationClip,
-    evidence: &StabilizationEvidence,
+    width: usize,
+    height: usize,
+    fps: (u32, u32),
+    frames: usize,
+    audio_tracks: usize,
+    summary: &EvidenceSummary,
     silent_audio: bool,
     started: Instant,
 ) -> Value {
-    let measured: Vec<f64> = evidence
-        .motions
-        .iter()
-        .filter(|motion| motion.measured)
-        .map(|motion| (motion.x * motion.x + motion.y * motion.y).sqrt())
-        .collect();
-    let pairs_measured = measured.len();
-    let mean_shift = if measured.is_empty() {
-        0.0
-    } else {
-        measured.iter().sum::<f64>() / pairs_measured as f64
-    };
-    let max_shift_px = measured.iter().cloned().fold(0.0f64, f64::max);
-    let correction_magnitudes: Vec<f64> = evidence
-        .corrections
-        .iter()
-        .map(|(x, y)| (x * x + y * y).sqrt())
-        .collect();
-    let applied = correction_magnitudes
-        .iter()
-        .filter(|value| **value > 1e-9)
-        .count();
-    let mean_correction = if correction_magnitudes.is_empty() {
-        0.0
-    } else {
-        correction_magnitudes.iter().sum::<f64>() / correction_magnitudes.len() as f64
-    };
-    let max_correction = correction_magnitudes.iter().cloned().fold(0.0f64, f64::max);
     let workers = resolve_workers(request.params.workers).unwrap_or(1);
-    let yolo = crate::memory_budget::shared_config().mode.is_yolo();
+    let yolo = is_yolo_active();
     json!({
         "operation": "video_stabilizer",
         "source": request.source.to_string_lossy(),
         "output": request.output.to_string_lossy(),
-        "frames": video.frames.len(),
-        "width": video.width,
-        "height": video.height,
-        "fps_num": video.fps.0,
-        "fps_den": video.fps.1,
+        "frames": frames,
+        "width": width,
+        "height": height,
+        "fps_num": fps.0,
+        "fps_den": fps.1,
         "smoothing_window": request.params.smoothing_window,
         "strength": request.params.strength,
         "max_shift": request.params.max_shift,
@@ -1765,23 +2294,46 @@ fn result_json(
         "bitrate_kbps": request.bitrate_kbps,
         "audio_bitrate_kbps": request.audio_bitrate_kbps,
         "motion": {
-            "pairs_measured": pairs_measured,
-            "mean_shift_px": report_number(mean_shift),
-            "max_shift_px": report_number(max_shift_px),
+            "pairs_measured": summary.pairs_measured,
+            "mean_shift_px": report_number(summary.mean_shift_px),
+            "max_shift_px": report_number(summary.max_shift_px),
         },
         "correction": {
-            "applied": applied,
-            "mean_px": report_number(mean_correction),
-            "max_px": report_number(max_correction),
+            "applied": summary.applied,
+            "mean_px": report_number(summary.mean_correction_px),
+            "max_px": report_number(summary.max_correction_px),
         },
         "estimator_mix": {
-            "phase": evidence.estimator_mix.0,
-            "block": evidence.estimator_mix.1,
+            "phase": summary.estimator_mix.0,
+            "block": summary.estimator_mix.1,
         },
-        "audio_tracks": clip.audio.len(),
+        "audio_tracks": audio_tracks,
         "silent_audio": silent_audio,
         "elapsed_ms": started.elapsed().as_millis(),
     })
+}
+
+fn result_json(
+    request: &Request,
+    video: &StabilizedVideo,
+    clip: &StabilizationClip,
+    evidence: &StabilizationEvidence,
+    silent_audio: bool,
+    started: Instant,
+) -> Value {
+    let mut summary = EvidenceSummary::from_parts(&evidence.motions, &evidence.corrections);
+    summary.estimator_mix = evidence.estimator_mix;
+    result_json_from_summary(
+        request,
+        video.width,
+        video.height,
+        video.fps,
+        video.frames.len(),
+        clip.audio.len(),
+        &summary,
+        silent_audio,
+        started,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2468,5 +3020,186 @@ mod tests {
         assert!(!captured.tracks[0].samples.is_empty());
         assert_eq!(captured.bitrate_kbps, DEFAULT_BITRATE_KBPS);
         assert_eq!(captured.audio_bitrate_kbps, DEFAULT_AUDIO_BITRATE_KBPS);
+    }
+
+    #[test]
+    fn workers_has_no_arbitrary_eight_worker_ceiling_outside_yolo() {
+        let req_12 = json!({"source": "in.mp4", "output": "out.mp4", "workers": 12});
+        assert!(validate_request(&req_12).is_ok());
+        assert_eq!(parse_request(&req_12).unwrap().params.workers, 12);
+
+        let req_64 = json!({"source": "in.mp4", "output": "out.mp4", "workers": 64});
+        assert!(validate_request(&req_64).is_ok());
+        assert_eq!(parse_request(&req_64).unwrap().params.workers, 64);
+
+        let def_16 = json!({"workers": 16});
+        assert!(validate_defaults(&def_16).is_ok());
+
+        assert_eq!(resolve_workers(0).unwrap(), crate::memory_budget::host_cpu_cores());
+        assert_eq!(resolve_workers(12).unwrap(), 12);
+    }
+
+    #[test]
+    fn pass1_working_bytes_accounts_for_f64_planes_luma_scratch_and_all_workers() {
+        let params = StabilizationParams {
+            estimator: Estimator::Both,
+            estimator_scale: 1,
+            block_size: 32,
+            ..StabilizationParams::default()
+        };
+        let width = 640;
+        let height = 234;
+        let pixels = (width * height) as u64;
+        let single_f64_plane = pixels * 8;
+        let n = next_power_of_two(width.max(height)) as u64;
+        let one_worker_fft = 4 * n * n * 8 + 2 * n * 8;
+
+        let bytes_1 = pass1_working_bytes(width, height, width, height, &params, 1, 1).unwrap();
+        assert!(
+            bytes_1 >= 2 * single_f64_plane + pixels * 4 + one_worker_fft,
+            "single-pair Pass 1 budget ({bytes_1}) must cover 2 f64 planes + RGB/luma scratch + FFT"
+        );
+
+        let bytes_4 = pass1_working_bytes(width, height, width, height, &params, 4, 4).unwrap();
+        assert!(
+            bytes_4 >= 5 * single_f64_plane + pixels * 4 + 4 * one_worker_fft,
+            "4-worker Pass 1 budget ({bytes_4}) must scale FFT scratch and batch f64 planes across all 4 workers"
+        );
+        assert!(bytes_4 > bytes_1 * 2);
+    }
+
+    #[test]
+    fn streaming_stabilization_keeps_bounded_residency_and_preserves_rational_fps() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockReader {
+            frames: Vec<Vec<u8>>,
+            idx: usize,
+        }
+
+        impl FrameReader for MockReader {
+            fn next_frame(&mut self) -> R<Option<Vec<u8>>> {
+                if self.idx >= self.frames.len() {
+                    return Ok(None);
+                }
+                let f = self.frames[self.idx].clone();
+                self.idx += 1;
+                Ok(Some(f))
+            }
+        }
+
+        struct OwnedMockSink {
+            out: std::sync::Arc<Mutex<Vec<Vec<u8>>>>,
+            frames: Vec<Vec<u8>>,
+        }
+
+        impl ProgramSink for OwnedMockSink {
+            fn write_frame(&mut self, rgb: &[u8]) -> R<()> {
+                self.frames.push(rgb.to_vec());
+                Ok(())
+            }
+            fn finish(self: Box<Self>) -> R<()> {
+                *self.out.lock().unwrap() = self.frames;
+                Ok(())
+            }
+        }
+
+        let (width, height) = (64, 48);
+        let shifts: Vec<i64> = (0..24).map(|i| if i % 2 == 0 { 0 } else { 3 }).collect();
+        let frames = jitter_frames(width, height, &shifts);
+        let captured_out = std::sync::Arc::new(Mutex::new(Vec::new()));
+
+        struct ArcMockHost {
+            width: usize,
+            height: usize,
+            fps: (u32, u32),
+            frames: Vec<Vec<u8>>,
+            readers_opened: AtomicUsize,
+            sink_fps: Mutex<Option<(u32, u32)>>,
+            out: std::sync::Arc<Mutex<Vec<Vec<u8>>>>,
+        }
+
+        impl StreamingHost for ArcMockHost {
+            fn probe(&self, _source: &Path) -> R<SourceStreamInfo> {
+                Ok(SourceStreamInfo {
+                    width: self.width,
+                    height: self.height,
+                    fps: self.fps,
+                    timescale: self.fps.0,
+                    default_duration: self.fps.1,
+                    sample_durations: Vec::new(),
+                    audio_track_count: 0,
+                })
+            }
+            fn open_reader(&self, _source: &Path) -> R<Box<dyn FrameReader>> {
+                self.readers_opened.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(MockReader {
+                    frames: self.frames.clone(),
+                    idx: 0,
+                }))
+            }
+            fn open_sink(
+                &self,
+                _source: &Path,
+                _output: &Path,
+                info: &SourceStreamInfo,
+                _frame_count: usize,
+                _bitrate_kbps: u32,
+                _audio_bitrate_kbps: u32,
+                _workers: usize,
+            ) -> R<Box<dyn ProgramSink>> {
+                *self.sink_fps.lock().unwrap() = Some(info.fps);
+                Ok(Box::new(OwnedMockSink {
+                    out: self.out.clone(),
+                    frames: Vec::new(),
+                }))
+            }
+        }
+
+        let host = ArcMockHost {
+            width,
+            height,
+            fps: (30_000, 1001),
+            frames: frames.clone(),
+            readers_opened: AtomicUsize::new(0),
+            sink_fps: Mutex::new(None),
+            out: captured_out.clone(),
+        };
+
+        let dir = crate::media_pipeline::scratch_dir("vs-unit-stream", "stream");
+        let source = dir.join("in.mp4");
+        fs_write(&source, b"streaming-placeholder");
+        let output = dir.join("out.mp4");
+
+        let result = stabilize_streaming(
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": output.to_string_lossy(),
+                "smoothing_window": 5,
+                "workers": 12,
+            }),
+            &host,
+        )
+        .expect("streaming stabilisation succeeds");
+
+        assert_eq!(host.readers_opened.load(Ordering::SeqCst), 2, "two streaming passes");
+        assert_eq!(result["frames"], 24);
+        assert_eq!(result["fps_num"], 30_000);
+        assert_eq!(result["fps_den"], 1001);
+        assert_eq!(result["workers"], 12);
+        assert_eq!(*host.sink_fps.lock().unwrap(), Some((30_000, 1001)));
+
+        let out_frames = captured_out.lock().unwrap();
+        assert_eq!(out_frames.len(), 24);
+        let in_rms = measured_rms(&frames, width, height);
+        let out_rms = measured_rms(&out_frames, width, height);
+        assert!(
+            out_rms < in_rms * 0.5,
+            "streaming output must reduce jitter ({out_rms} vs {in_rms})"
+        );
+    }
+
+    fn fs_write(path: &Path, bytes: &[u8]) {
+        std::fs::write(path, bytes).expect("write test placeholder");
     }
 }

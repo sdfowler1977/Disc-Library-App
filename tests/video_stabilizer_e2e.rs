@@ -97,11 +97,16 @@ fn request(source: &Path, output: &Path) -> Value {
     })
 }
 
-/// A 25 fps DIB AVI whose pictures translate one high-contrast texture by
-/// the given per-frame offsets. The offsets sample on a torus, so every
-/// picture is a true translation of the same texture and both estimators
-/// recover it exactly.
-fn build_jitter_avi(path: &Path, width: usize, height: usize, shifts: &[(i64, i64)]) {
+/// A DIB AVI at rational `(fps_num, fps_den)` whose pictures translate one
+/// high-contrast texture by the given per-frame offsets.
+fn build_jitter_avi_fps(
+    path: &Path,
+    width: usize,
+    height: usize,
+    fps_num: u32,
+    fps_den: u32,
+    shifts: &[(i64, i64)],
+) {
     let texture = |x: usize, y: usize| -> u8 {
         ((x * 37 + y * 91 + x * y * 13) % 197) as u8
     };
@@ -124,8 +129,8 @@ fn build_jitter_avi(path: &Path, width: usize, height: usize, shifts: &[(i64, i6
     let mut strh = vec![0u8; 56];
     strh[0..4].copy_from_slice(b"vids");
     strh[4..8].copy_from_slice(b"DIB ");
-    strh[20..24].copy_from_slice(&1u32.to_le_bytes());
-    strh[24..28].copy_from_slice(&25u32.to_le_bytes());
+    strh[20..24].copy_from_slice(&fps_den.to_le_bytes());
+    strh[24..28].copy_from_slice(&fps_num.to_le_bytes());
     let mut strf = vec![0u8; 40];
     strf[0..4].copy_from_slice(&40u32.to_le_bytes());
     strf[4..8].copy_from_slice(&(width as u32).to_le_bytes());
@@ -165,6 +170,12 @@ fn build_jitter_avi(path: &Path, width: usize, height: usize, shifts: &[(i64, i6
     avi.extend_from_slice(&hdrl);
     avi.extend_from_slice(&movi);
     fs::write(path, avi).expect("write the jitter AVI fixture");
+}
+
+/// A 25 fps DIB AVI whose pictures translate one high-contrast texture by
+/// the given per-frame offsets.
+fn build_jitter_avi(path: &Path, width: usize, height: usize, shifts: &[(i64, i64)]) {
+    build_jitter_avi_fps(path, width, height, 25, 1, shifts);
 }
 
 /// Alternating `(0, 0)` / `(dx, dy)` offsets: every picture pair carries the
@@ -592,9 +603,9 @@ fn validation_refuses_unknown_fields_and_bad_values() {
     zero_scale["estimator_scale"] = json!(0);
     refuses(zero_scale, "needs at least one");
 
-    let mut many_workers = request(&source, &output);
-    many_workers["workers"] = json!(64);
-    refuses(many_workers, "maximum of 8 workers");
+    let mut negative_workers = request(&source, &output);
+    negative_workers["workers"] = json!(-2);
+    refuses(negative_workers, "not a whole count");
 
     let mut zero_bitrate = request(&source, &output);
     zero_bitrate["bitrate_kbps"] = json!(0);
@@ -695,4 +706,359 @@ fn the_served_surface_lists_and_runs_the_stabiliser() {
     refused["shaky"] = json!(true);
     let error = server.call_err(json!({"input": refused}));
     assert!(error.contains("shaky"), "the RPC refusal names the field: {error}");
+}
+
+// ---------------------------------------------------------------------------
+// Minimal MP4 box + H.264 SPS VUI inspection helpers for regression tests
+// ---------------------------------------------------------------------------
+
+fn find_box<'a>(data: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
+    let mut off = 0usize;
+    while off + 8 <= data.len() {
+        let size = u32::from_be_bytes(data[off..off + 4].try_into().ok()?) as usize;
+        let tag = &data[off + 4..off + 8];
+        let (hdr, end) = if size == 1 && off + 16 <= data.len() {
+            let ext = u64::from_be_bytes(data[off + 8..off + 16].try_into().ok()?) as usize;
+            (16, off.checked_add(ext)?)
+        } else if size == 0 {
+            (8, data.len())
+        } else {
+            (8, off.checked_add(size)?)
+        };
+        if end > data.len() || end < off + hdr {
+            break;
+        }
+        if tag == fourcc {
+            return Some(&data[off + hdr..end]);
+        }
+        off = end;
+    }
+    None
+}
+
+fn find_all_boxes<'a>(data: &'a [u8], fourcc: &[u8; 4]) -> Vec<&'a [u8]> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 8 <= data.len() {
+        let size = u32::from_be_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+        let tag = &data[off + 4..off + 8];
+        let (hdr, end) = if size == 1 && off + 16 <= data.len() {
+            let ext = u64::from_be_bytes(data[off + 8..off + 16].try_into().unwrap()) as usize;
+            (16, off.saturating_add(ext))
+        } else if size == 0 {
+            (8, data.len())
+        } else {
+            (8, off.saturating_add(size))
+        };
+        if end > data.len() || end < off + hdr {
+            break;
+        }
+        if tag == fourcc {
+            out.push(&data[off + hdr..end]);
+        }
+        off = end;
+    }
+    out
+}
+
+fn parse_mdhd(mdhd: &[u8]) -> (u32, u64) {
+    let version = mdhd[0];
+    if version == 1 {
+        let timescale = u32::from_be_bytes(mdhd[20..24].try_into().unwrap());
+        let duration = u64::from_be_bytes(mdhd[24..32].try_into().unwrap());
+        (timescale, duration)
+    } else {
+        let timescale = u32::from_be_bytes(mdhd[12..16].try_into().unwrap());
+        let duration = u64::from(u32::from_be_bytes(mdhd[16..20].try_into().unwrap()));
+        (timescale, duration)
+    }
+}
+
+fn parse_stts(stts: &[u8]) -> Vec<(u32, u32)> {
+    let count = u32::from_be_bytes(stts[4..8].try_into().unwrap()) as usize;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = 8 + i * 8;
+        let samples = u32::from_be_bytes(stts[base..base + 4].try_into().unwrap());
+        let delta = u32::from_be_bytes(stts[base + 4..base + 8].try_into().unwrap());
+        out.push((samples, delta));
+    }
+    out
+}
+
+fn parse_sps_vui_timing(avcc: &[u8]) -> Option<(u32, u32)> {
+    let sps_len = u16::from_be_bytes([avcc[6], avcc[7]]) as usize;
+    let nal = avcc.get(8..8 + sps_len)?;
+    // Strip emulation-prevention bytes from SPS RBSP (skip 1-byte NAL header).
+    let mut rbsp = Vec::with_capacity(nal.len());
+    let mut zeros = 0usize;
+    for &b in &nal[1..] {
+        if zeros == 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        rbsp.push(b);
+    }
+    struct Bits<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+    impl<'a> Bits<'a> {
+        fn bit(&mut self) -> Option<u32> {
+            let byte = *self.data.get(self.pos / 8)?;
+            let shift = 7 - (self.pos % 8);
+            self.pos += 1;
+            Some(u32::from((byte >> shift) & 1))
+        }
+        fn bits(&mut self, n: usize) -> Option<u32> {
+            let mut v = 0u32;
+            for _ in 0..n {
+                v = (v << 1) | self.bit()?;
+            }
+            Some(v)
+        }
+        fn ue(&mut self) -> Option<u32> {
+            let mut lz = 0usize;
+            while self.bit()? == 0 {
+                lz += 1;
+            }
+            let suffix = if lz == 0 { 0 } else { self.bits(lz)? };
+            Some((1u32 << lz) - 1 + suffix)
+        }
+    }
+    let mut b = Bits { data: &rbsp, pos: 0 };
+    let profile_idc = b.bits(8)?;
+    let _constraints = b.bits(8)?;
+    let _level = b.bits(8)?;
+    let _sps_id = b.ue()?;
+    if matches!(profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128) {
+        let chroma = b.ue()?;
+        if chroma == 3 {
+            let _ = b.bit()?;
+        }
+        let _ = b.ue()?;
+        let _ = b.ue()?;
+        let _ = b.bit()?;
+        if b.bit()? == 1 {
+            return None;
+        }
+    }
+    let _ = b.ue()?; // log2_max_frame_num_minus4
+    let poc_type = b.ue()?;
+    if poc_type == 0 {
+        let _ = b.ue()?;
+    }
+    let _ = b.ue()?; // max_num_ref_frames
+    let _ = b.bit()?; // gaps_in_frame_num
+    let _ = b.ue()?; // width_mbs
+    let _ = b.ue()?; // height_mbs
+    if b.bit()? == 0 {
+        let _ = b.bit()?;
+    }
+    let _ = b.bit()?; // direct_8x8
+    if b.bit()? == 1 {
+        let _ = b.ue()?;
+        let _ = b.ue()?;
+        let _ = b.ue()?;
+        let _ = b.ue()?;
+    }
+    if b.bit()? == 0 {
+        return None;
+    }
+    if b.bit()? == 1 {
+        if b.bits(8)? == 255 {
+            let _ = b.bits(32)?;
+        }
+    }
+    if b.bit()? == 1 {
+        let _ = b.bit()?;
+    }
+    if b.bit()? == 1 {
+        let _ = b.bits(4)?;
+        if b.bit()? == 1 {
+            let _ = b.bits(24)?;
+        }
+    }
+    if b.bit()? == 1 {
+        let _ = b.ue()?;
+        let _ = b.ue()?;
+    }
+    if b.bit()? == 1 {
+        let num_units_in_tick = b.bits(32)?;
+        let time_scale = b.bits(32)?;
+        return Some((num_units_in_tick, time_scale));
+    }
+    None
+}
+
+/// Regression for Finding 1 (HIGH): a rational 30000/1001 source must keep
+/// exact 30000/1001 timing end-to-end across MP4/MOV/MKV containers, MP4
+/// media-clock boxes, H.264 SPS VUI timing_info, silent audio duration, and
+/// second-pass re-ingest — never rounding to 30/1.
+#[test]
+fn rational_frame_timing_30000_1001_is_preserved_end_to_end() {
+    let dir = ScratchDir::new("rational-fps");
+    let source = dir.0.join("ntsc-2997.avi");
+    build_jitter_avi_fps(&source, 128, 96, 30_000, 1001, &alternating_jitter(60, 4, 2));
+
+    let mp4_out = dir.0.join("out.mp4");
+    let mut fields = request(&source, &mp4_out);
+    fields["smoothing_window"] = json!(5);
+    let r1 = cli_ok(&dir.0, &fields);
+    assert_eq!(r1["frames"], json!(60));
+    assert_eq!(r1["fps_num"], json!(30_000));
+    assert_eq!(r1["fps_den"], json!(1001));
+
+    // Verify MP4 container clock, sample durations, silent audio duration,
+    // H.264 SPS VUI timing_info, and absence of encoder/provenance atoms.
+    let mp4_bytes = fs::read(&mp4_out).expect("read written mp4");
+    let moov = find_box(&mp4_bytes, b"moov").expect("moov box");
+    assert!(find_box(moov, b"udta").is_none(), "no udta provenance box");
+    let traks = find_all_boxes(moov, b"trak");
+    assert_eq!(traks.len(), 2, "video + silent audio track");
+
+    let mut saw_video = false;
+    let mut saw_audio = false;
+    for trak in traks {
+        let mdia = find_box(trak, b"mdia").expect("mdia");
+        let hdlr = find_box(mdia, b"hdlr").expect("hdlr");
+        let handler = &hdlr[8..12];
+        let mdhd = find_box(mdia, b"mdhd").expect("mdhd");
+        let (timescale, duration) = parse_mdhd(mdhd);
+        let minf = find_box(mdia, b"minf").expect("minf");
+        let stbl = find_box(minf, b"stbl").expect("stbl");
+        if handler == b"vide" {
+            saw_video = true;
+            assert_eq!(timescale, 30_000, "video timescale preserves 30000");
+            assert_eq!(duration, 60 * 1001, "60 frames at 30000/1001 = 60060 ticks (2.002s)");
+            let stts = parse_stts(find_box(stbl, b"stts").expect("video stts"));
+            assert_eq!(stts, vec![(60, 1001)], "every frame delta is 1001 ticks");
+            let stsd = find_box(stbl, b"stsd").expect("stsd");
+            let avc1 = find_box(&stsd[8..], b"avc1").expect("avc1 sample entry");
+            let avcc = find_box(&avc1[78..], b"avcC").expect("avcC config");
+            let (units, scale) = parse_sps_vui_timing(avcc).expect("SPS VUI timing_info");
+            assert_eq!(units, 1001, "SPS num_units_in_tick");
+            assert_eq!(scale, 60_000, "SPS time_scale (2 * 30000)");
+        } else if handler == b"soun" {
+            saw_audio = true;
+            assert_eq!(timescale, 48_000);
+            // 2.002000 seconds * 48000 Hz = 96096 samples exact (must not overshoot video).
+            assert_eq!(
+                duration, 96_096,
+                "silent audio track matches 2.002s video duration without overshoot"
+            );
+        }
+    }
+    assert!(saw_video && saw_audio);
+
+    // Re-ingest the written MP4 through the CLI and verify 30000/1001 survives round-trip.
+    let mp4_second = dir.0.join("out-second.mp4");
+    let r2 = cli_ok(&dir.0, &request(&mp4_out, &mp4_second));
+    assert_eq!(r2["frames"], json!(60));
+    assert_eq!(r2["fps_num"], json!(30_000));
+    assert_eq!(r2["fps_den"], json!(1001));
+
+    // Verify MOV and MKV outputs also preserve 30000/1001 on round-trip.
+    let mov_out = dir.0.join("out.mov");
+    let mut mov_req = request(&source, &mov_out);
+    mov_req["smoothing_window"] = json!(5);
+    let r_mov = cli_ok(&dir.0, &mov_req);
+    assert_eq!(r_mov["fps_num"], json!(30_000));
+    assert_eq!(r_mov["fps_den"], json!(1001));
+    let mov_second = dir.0.join("mov-second.mp4");
+    let r_mov2 = cli_ok(&dir.0, &request(&mov_out, &mov_second));
+    assert_eq!(r_mov2["fps_num"], json!(30_000));
+    assert_eq!(r_mov2["fps_den"], json!(1001));
+
+    let mkv_out = dir.0.join("out.mkv");
+    let mut mkv_req = request(&source, &mkv_out);
+    mkv_req["smoothing_window"] = json!(5);
+    let r_mkv = cli_ok(&dir.0, &mkv_req);
+    assert_eq!(r_mkv["fps_num"], json!(30_000));
+    assert_eq!(r_mkv["fps_den"], json!(1001));
+    let mkv_second = dir.0.join("mkv-second.mp4");
+    let r_mkv2 = cli_ok(&dir.0, &request(&mkv_out, &mkv_second));
+    assert_eq!(r_mkv2["fps_num"], json!(30_000));
+    assert_eq!(r_mkv2["fps_den"], json!(1001));
+}
+
+/// Regression for Finding 3 (MEDIUM): Standard mode has no arbitrary
+/// `MAX_WORKERS = 8` rejection or clamping; higher explicit worker counts
+/// succeed outside YOLO and auto (`workers: 0`) uses measured host parallelism.
+#[test]
+fn higher_worker_counts_and_auto_topology_are_not_capped_at_eight() {
+    let dir = ScratchDir::new("workers-uncapped");
+    let source = dir.0.join("handheld.avi");
+    build_jitter_avi(&source, 128, 96, &alternating_jitter(16, 4, 2));
+
+    let out_auto = dir.0.join("auto.mp4");
+    let auto_res = cli_ok(&dir.0, &request(&source, &out_auto));
+    let expected_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .unwrap_or(1);
+    assert_eq!(auto_res["yolo"], json!(false));
+    assert_eq!(
+        auto_res["workers"],
+        json!(expected_cores),
+        "auto workers must match host CPU topology without clamping to 8"
+    );
+
+    for configured in [12u64, 16u64] {
+        let out = dir.0.join(format!("w-{configured}.mp4"));
+        let mut req = request(&source, &out);
+        req["workers"] = json!(configured);
+        let res = cli_ok(&dir.0, &req);
+        assert_eq!(res["yolo"], json!(false));
+        assert_eq!(res["workers"], json!(configured));
+        assert_eq!(res["frames"], json!(16));
+    }
+}
+
+/// Regression for Finding 2 (HIGH): two-pass streaming accounts for all live
+/// working memory and succeeds on a multi-frame clip under a tight memory
+/// ceiling that would reject full-clip buffering, while refusing an impossibly
+/// tiny ceiling that cannot hold even one streaming pair.
+#[test]
+fn streaming_execution_honors_tight_memory_budget_without_clip_cap() {
+    let dir = ScratchDir::new("budget-stream");
+    let source = dir.0.join("clip.avi");
+    // 60 frames at 320x240: unstreamed input RGB + output RGB + luma + f64
+    // planes would exceed ~72 MiB live; streaming with a 24 MiB ceiling must
+    // still succeed cleanly by adapting batch size and streaming per pass.
+    build_jitter_avi(&source, 320, 240, &alternating_jitter(60, 4, 2));
+
+    let tight_data = dir.0.join("data-tight");
+    fs::create_dir_all(&tight_data).unwrap();
+    fs::write(
+        tight_data.join("studio.json"),
+        r#"{"overrides":{"memory_budget.mode":"standard","memory_budget.ceiling_bytes":25165824}}"#,
+    )
+    .unwrap();
+    let out_ok = dir.0.join("streamed.mp4");
+    let mut req = request(&source, &out_ok);
+    req["smoothing_window"] = json!(5);
+    req["workers"] = json!(2);
+    let res = cli_ok(&tight_data, &req);
+    assert_eq!(res["frames"], json!(60));
+    assert_eq!(res["width"], json!(320));
+    assert_eq!(res["height"], json!(240));
+    assert!(fs::metadata(&out_ok).unwrap().len() > 4096);
+
+    // An impossibly tiny ceiling (256 KiB) cannot hold even one pair of
+    // working planes + FFT buffers and must fail honestly through the ledger.
+    let tiny_data = dir.0.join("data-tiny");
+    fs::create_dir_all(&tiny_data).unwrap();
+    fs::write(
+        tiny_data.join("studio.json"),
+        r#"{"overrides":{"memory_budget.mode":"standard","memory_budget.ceiling_bytes":262144}}"#,
+    )
+    .unwrap();
+    let out_fail = dir.0.join("should-not-exist.mp4");
+    let err = cli_err(&tiny_data, &request(&source, &out_fail));
+    assert!(
+        err.to_ascii_lowercase().contains("memory budget"),
+        "expected honest memory budget error, got: {err}"
+    );
+    assert!(!out_fail.exists(), "failed budget check must not leave partial output");
 }
