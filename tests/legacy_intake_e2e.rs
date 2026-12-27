@@ -4891,3 +4891,137 @@ fn uncapped_intake_limits_preserve_valid_media_across_cli_rpc_and_yolo_policy() 
     );
     assert_eq!(yolo_probe["video_packets"], json!(5_000));
 }
+
+#[test]
+fn parallel_batch_intake_honors_workers_cli_settings_rpc_and_uncapped_yolo() {
+    let scratch = Scratch::new("parallel-batch-e2e");
+    let data = scratch.data();
+    let (dv, flv, avi) = write_fixtures(&scratch);
+    let missing = scratch.path().join("missing.dv");
+    let host_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let yolo_workers = host_cores.saturating_add(2).max(4);
+    let mut sources = Vec::with_capacity(yolo_workers);
+    for idx in 0..yolo_workers {
+        match idx {
+            0 => sources.push(dv.display().to_string()),
+            1 => sources.push(missing.display().to_string()),
+            2 => sources.push(flv.display().to_string()),
+            _ if idx % 2 == 1 => sources.push(avi.display().to_string()),
+            _ => sources.push(dv.display().to_string()),
+        }
+    }
+
+    // 1. Settings registry exposes `legacy_intake.workers` (default 0 = auto)
+    //    and validates non-negative counts with no artificial cap.
+    let default_workers = cli_ok(&data, &["--settings-get", "legacy_intake.workers"]);
+    assert_eq!(default_workers["value"], json!(0));
+    let _ = cli_ok(&data, &["--settings-set", "legacy_intake.workers=1"]);
+    let one_worker = intake_cli(&data, json!({ "action": "probe", "sources": sources }));
+    assert_eq!(one_worker["sources"], json!(yolo_workers));
+    assert_eq!(one_worker["workers"], json!(1));
+    assert_eq!(one_worker["resource_mode"], json!("standard"));
+    assert_eq!(one_worker["files"][0]["survey"]["family"], json!("dv"));
+    assert!(one_worker["files"][1]["error"].is_string());
+    assert_eq!(one_worker["files"][2]["survey"]["family"], json!("flv"));
+    assert_eq!(one_worker["files"][3]["survey"]["family"], json!("avi"));
+
+    // 2. Environment variable overrides persisted setting; per-request `workers`
+    //    overrides both, and Standard mode bounds workers to host_cores.
+    let _ = cli_ok(&data, &["--settings-set", "legacy_intake.workers=0"]);
+    let env_out = command(
+        &data,
+        &[
+            "--legacy-intake",
+            "probe",
+            &json!({ "sources": sources }).to_string(),
+        ],
+    )
+    .env("DISC_LIBRARY_LEGACY_INTAKE_WORKERS", "2")
+    .output()
+    .unwrap();
+    assert!(env_out.status.success(), "{}", combined(&env_out));
+    let env_json: Value = serde_json::from_slice(&env_out.stdout).unwrap();
+    assert_eq!(env_json["workers"], json!(host_cores.min(2)));
+    assert_eq!(env_json["files"], one_worker["files"]);
+
+    let std_bounded = intake_cli(
+        &data,
+        json!({ "action": "probe", "sources": sources, "workers": yolo_workers }),
+    );
+    assert_eq!(std_bounded["workers"], json!(host_cores.min(yolo_workers)));
+    assert_eq!(std_bounded["files"], one_worker["files"]);
+
+    // 3. YOLO mode lifts the CPU-core worker cap for both JSON CLI and
+    //    positional `--legacy-intake --workers N FILE ...`.
+    let yolo_json = cli_ok(
+        &data,
+        &[
+            "--yolo",
+            "--legacy-intake",
+            "probe",
+            &json!({ "sources": sources, "workers": yolo_workers }).to_string(),
+        ],
+    );
+    assert_eq!(yolo_json["resource_mode"], json!("yolo"));
+    assert_eq!(yolo_json["workers"], json!(yolo_workers));
+    assert_eq!(yolo_json["files"], one_worker["files"]);
+
+    let mut pos_args: Vec<String> = vec![
+        "--yolo".into(),
+        "--legacy-intake".into(),
+        "--workers".into(),
+        yolo_workers.to_string(),
+    ];
+    pos_args.extend(sources.iter().cloned());
+    let pos_refs: Vec<&str> = pos_args.iter().map(String::as_str).collect();
+    let pos_json = cli_ok(&data, &pos_refs);
+    assert_eq!(pos_json["resource_mode"], json!("yolo"));
+    assert_eq!(pos_json["workers"], json!(yolo_workers));
+    assert_eq!(pos_json["files"][0]["family"], json!("dv"));
+    assert!(pos_json["files"][1]["error"].is_string());
+    assert_eq!(pos_json["files"][2]["family"], json!("flv"));
+
+    // 4. MCP/RPC exposes `workers` in tools/list schema, honors `workers` and
+    //    saved YOLO mode via tools/call, and keeps scoped failures isolated.
+    let _ = cli_ok(
+        &data,
+        &[
+            "--memory-budget",
+            &json!({ "action": "configure", "mode": "yolo" }).to_string(),
+        ],
+    );
+    let server = Server::start(&data);
+    server.handshake();
+    let tools = server.rpc("tools/list", json!({}));
+    let intake_tool = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "legacy_intake")
+        .expect("legacy_intake tool listed");
+    assert_eq!(
+        intake_tool["inputSchema"]["properties"]["workers"]["type"],
+        json!("integer")
+    );
+    let rpc_batch = server.call(
+        "legacy_intake",
+        json!({ "action": "probe", "sources": sources, "workers": yolo_workers }),
+    );
+    assert_eq!(rpc_batch["resource_mode"], json!("yolo"));
+    assert_eq!(rpc_batch["workers"], json!(yolo_workers));
+    assert_eq!(rpc_batch["files"], one_worker["files"]);
+    let bad = server.rpc(
+        "tools/call",
+        json!({ "name": "legacy_intake", "arguments": { "action": "probe", "source": missing } }),
+    );
+    assert_eq!(bad["isError"], json!(true));
+    let recovered = server.call(
+        "legacy_intake",
+        json!({ "action": "probe", "sources": [dv, avi], "workers": 2 }),
+    );
+    assert_eq!(recovered["sources"], json!(2));
+    assert_eq!(recovered["workers"], json!(2));
+}

@@ -5027,6 +5027,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    entries.push(descriptor(
+        "legacy_intake.workers",
+        "Batch legacy intake parallel workers (zero for automatic multicore)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
     for (key, label, value) in [
         (
             "legacy_intake.preserve_timecode",

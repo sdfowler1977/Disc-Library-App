@@ -128,6 +128,45 @@ impl ComputeTopology {
             self.default_workers.min(work_items).max(1)
         }
     }
+
+    /// Resolve the worker count for `work_items` independent tasks under the
+    /// active resource policy and optional runtime `requested_workers` setting
+    /// (`0` = automatic multicore default).
+    ///
+    /// - Single-item or empty batches use at most 1 worker.
+    /// - Automatic (`requested_workers == 0`):
+    ///   - `Standard`: half of available CPU cores, minimum 2 whenever more
+    ///     than one core is available, bounded by `cpu_cores`.
+    ///   - `Performance` / `Yolo`: all available CPU cores.
+    /// - Explicit (`requested_workers > 0`):
+    ///   - `Standard` / `Performance`: honors the configured worker count up
+    ///     to `cpu_cores` to avoid oversubscription.
+    ///   - `Yolo`: uncapped (lifts the `cpu_cores` ceiling), bounded only by
+    ///     `work_items`.
+    pub fn resolve_workers(&self, requested_workers: usize, work_items: usize) -> usize {
+        if work_items <= 1 {
+            return work_items;
+        }
+        let cores = self.cpu_cores.max(1);
+        let target = if requested_workers == 0 {
+            match self.memory.policy {
+                MemoryPolicy::Standard => {
+                    if cores <= 1 {
+                        1
+                    } else {
+                        (cores / 2).max(2).min(cores)
+                    }
+                }
+                MemoryPolicy::Performance | MemoryPolicy::Yolo => cores,
+            }
+        } else {
+            match self.memory.policy {
+                MemoryPolicy::Yolo => requested_workers,
+                MemoryPolicy::Standard | MemoryPolicy::Performance => requested_workers.min(cores),
+            }
+        };
+        target.min(work_items).max(1)
+    }
 }
 
 fn detect_total_memory_bytes() -> u64 {
@@ -495,6 +534,142 @@ where
     (results, receipt)
 }
 
+/// Multicore parallel map with runtime-configurable workers, dynamic
+/// work-stealing dispatch, deterministic input-order result assembly,
+/// and uncapped YOLO concurrency.
+pub fn parallel_map_scheduled<T, R, F>(
+    topology: &ComputeTopology,
+    operation: &str,
+    requested_workers: usize,
+    items: &[T],
+    f: F,
+) -> (Vec<R>, ExecReceipt)
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    let start = Instant::now();
+    if items.is_empty() {
+        return (
+            Vec::new(),
+            ExecReceipt {
+                operation: operation.to_string(),
+                device_id: "cpu:0".to_string(),
+                engine: "cpu-multicore".to_string(),
+                threads: 0,
+                bytes_processed: 0,
+                host_device_transfers: 0,
+                fallback_used: !topology.accelerators_enabled,
+                fallback_reason: if topology.accelerators_enabled {
+                    None
+                } else {
+                    Some("accelerators disabled by policy".to_string())
+                },
+                elapsed_us: start.elapsed().as_micros() as u64,
+            },
+        );
+    }
+    let nested = NESTED_JOB.with(|flag| flag.get());
+    let target_workers = if nested {
+        1
+    } else {
+        topology.resolve_workers(requested_workers, items.len())
+    };
+    let (results, actual_workers) = if target_workers <= 1 || items.len() <= 1 {
+        (items.iter().map(&f).collect(), 1)
+    } else {
+        struct Slot<T>(UnsafeCell<Option<T>>);
+        unsafe impl<T: Send> Sync for Slot<T> {}
+        impl<T> Slot<T> {
+            fn new() -> Self {
+                Self(UnsafeCell::new(None))
+            }
+            unsafe fn write(&self, value: T) {
+                *self.0.get() = Some(value);
+            }
+            fn into_inner(self) -> Option<T> {
+                self.0.into_inner()
+            }
+        }
+
+        let slots: Vec<Slot<R>> = (0..items.len()).map(|_| Slot::new()).collect();
+        let next = AtomicUsize::new(0);
+        let drain = || {
+            loop {
+                if next.load(Ordering::Relaxed) >= items.len() {
+                    break;
+                }
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= items.len() {
+                    break;
+                }
+                let value = f(&items[idx]);
+                // Safety: `AtomicUsize::fetch_add` hands each `idx < items.len()`
+                // to at most one worker, so every slot is written exclusively once.
+                unsafe {
+                    slots[idx].write(value);
+                }
+            }
+        };
+
+        let shared_pool = pool();
+        let pool_capacity = shared_pool.workers + 1;
+        let launched_workers = if target_workers <= pool_capacity {
+            shared_pool.run(target_workers, |_| drain());
+            target_workers
+        } else {
+            let mut spawned = 0usize;
+            std::thread::scope(|scope| {
+                let drain_ref = &drain;
+                let mut handles = Vec::with_capacity(target_workers.saturating_sub(1));
+                for _ in 1..target_workers {
+                    match std::thread::Builder::new()
+                        .name("disc-compute-worker".to_string())
+                        .spawn_scoped(scope, move || {
+                            let _nested = NestedJobGuard::enter();
+                            drain_ref();
+                        }) {
+                        Ok(handle) => handles.push(handle),
+                        Err(_) => break,
+                    }
+                }
+                spawned = handles.len();
+                let _nested = NestedJobGuard::enter();
+                drain_ref();
+                for handle in handles {
+                    if let Err(payload) = handle.join() {
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+            });
+            spawned + 1
+        };
+
+        let out = slots
+            .into_iter()
+            .map(|slot| slot.into_inner().expect("scheduled item result"))
+            .collect();
+        (out, launched_workers)
+    };
+    let receipt = ExecReceipt {
+        operation: operation.to_string(),
+        device_id: "cpu:0".to_string(),
+        engine: "cpu-multicore".to_string(),
+        threads: actual_workers,
+        bytes_processed: (std::mem::size_of_val(items)) as u64,
+        host_device_transfers: 0,
+        fallback_used: !topology.accelerators_enabled,
+        fallback_reason: if topology.accelerators_enabled {
+            None
+        } else {
+            Some("accelerators disabled by policy".to_string())
+        },
+        elapsed_us: start.elapsed().as_micros() as u64,
+    };
+    (results, receipt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -549,5 +724,76 @@ mod tests {
         });
         assert_eq!(outer.load(Ordering::Relaxed), 3);
         assert_eq!(inner.load(Ordering::Relaxed), (1 + 2) + (3 + 4) + (5 + 6));
+    }
+
+    #[test]
+    fn resolve_workers_honors_standard_performance_and_uncapped_yolo() {
+        let mk = |cores: usize, policy: MemoryPolicy| ComputeTopology {
+            cpu_cores: cores,
+            default_workers: cores,
+            memory: MemoryBudget::compute(32 << 30, false, policy),
+            accelerators_enabled: true,
+        };
+        assert_eq!(mk(1, MemoryPolicy::Standard).resolve_workers(0, 8), 1);
+        assert_eq!(mk(2, MemoryPolicy::Standard).resolve_workers(0, 8), 2);
+        assert_eq!(mk(8, MemoryPolicy::Standard).resolve_workers(0, 8), 4);
+        assert_eq!(mk(8, MemoryPolicy::Performance).resolve_workers(0, 8), 8);
+        assert_eq!(mk(8, MemoryPolicy::Yolo).resolve_workers(0, 8), 8);
+        assert_eq!(mk(8, MemoryPolicy::Standard).resolve_workers(1, 8), 1);
+        assert_eq!(mk(8, MemoryPolicy::Standard).resolve_workers(16, 16), 8);
+        assert_eq!(mk(8, MemoryPolicy::Performance).resolve_workers(16, 16), 8);
+        assert_eq!(mk(8, MemoryPolicy::Yolo).resolve_workers(16, 16), 16);
+        assert_eq!(mk(8, MemoryPolicy::Yolo).resolve_workers(16, 10), 10);
+        assert_eq!(mk(8, MemoryPolicy::Yolo).resolve_workers(16, 1), 1);
+        assert_eq!(mk(8, MemoryPolicy::Yolo).resolve_workers(16, 0), 0);
+    }
+
+    #[test]
+    fn parallel_map_scheduled_executes_concurrently_preserves_order_and_lifts_yolo_cap() {
+        use std::sync::Barrier;
+
+        // 1. Uncapped YOLO mode runs 6 workers simultaneously even when
+        //    topology reports only 2 CPU cores, proving real parallel execution
+        //    without artificial thread caps.
+        let yolo_topo = ComputeTopology {
+            cpu_cores: 2,
+            default_workers: 2,
+            memory: MemoryBudget::compute(32 << 30, false, MemoryPolicy::Yolo),
+            accelerators_enabled: true,
+        };
+        let barrier = Barrier::new(6);
+        let items: Vec<usize> = (0..6).collect();
+        let (out, receipt) = parallel_map_scheduled(&yolo_topo, "yolo_batch", 6, &items, |&item| {
+            barrier.wait();
+            // Reverse sleep skews completion order to prove output assembly
+            // preserves exact input ordering regardless of finish timing.
+            std::thread::sleep(std::time::Duration::from_millis(((6 - item) * 3) as u64));
+            item * 10 + 1
+        });
+        assert_eq!(receipt.threads, 6);
+        assert_eq!(out, vec![1, 11, 21, 31, 41, 51]);
+
+        // 2. Standard mode respects explicit workers=1 and bounds explicit
+        //    workers above cpu_cores to protect against oversubscription.
+        let std_topo = ComputeTopology {
+            cpu_cores: 2,
+            default_workers: 2,
+            memory: MemoryBudget::compute(32 << 30, false, MemoryPolicy::Standard),
+            accelerators_enabled: true,
+        };
+        let (serial_out, serial_receipt) =
+            parallel_map_scheduled(&std_topo, "serial_batch", 1, &items, |&item| item + 100);
+        assert_eq!(serial_receipt.threads, 1);
+        assert_eq!(serial_out, vec![100, 101, 102, 103, 104, 105]);
+
+        let bounded_barrier = Barrier::new(2);
+        let two_items = vec![0usize, 1];
+        let (bounded_out, bounded_receipt) =
+            parallel_map_scheduled(&std_topo, "bounded_batch", 6, &two_items, |&item| {
+                bounded_barrier.wait();
+                item * 2
+            });
+        assert_eq!(bounded_receipt.threads, 2);
+        assert_eq!(bounded_out, vec![0, 2]);
     }
 }

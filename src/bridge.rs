@@ -5678,6 +5678,7 @@ impl Desktop {
                     "target_fps": {"type": "string"},
                     "fps": {"type": "string"},
                     "fallback_fps": {"type": "string"},
+                    "workers": {"type": "integer", "minimum": 0},
                     "audio_resync_ms": {"type": "integer"}
                 });
             } else if name == "radio_podcast" {

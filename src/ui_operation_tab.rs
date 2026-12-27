@@ -2713,10 +2713,20 @@ fn format_legacy_intake_lines(response: &OperationValue) -> Vec<String> {
     }
     let mut lines = Vec::new();
     let count = response["sources"].as_u64().unwrap_or(0);
-    lines.push(format!(
+    let mut header = format!(
         "Legacy intake: {count} source{} surveyed",
         if count == 1 { "" } else { "s" }
-    ));
+    );
+    if let Some(workers) = response["workers"].as_u64() {
+        header.push_str(&format!(
+            " · {workers} worker{}",
+            if workers == 1 { "" } else { "s" }
+        ));
+        if let Some(mode) = response["resource_mode"].as_str() {
+            header.push_str(&format!(" ({mode})"));
+        }
+    }
+    lines.push(header);
     if let Some(files) = response["files"].as_array() {
         for file in files {
             let path = file["path"].as_str().unwrap_or("?");
@@ -4949,7 +4959,7 @@ impl OperationPanel {
                 || MENU_FIELDS.contains(field) == (self.action == "menu_picture"));
         } else if self.kind == "legacy_intake" {
             fields.retain(|field| match field.split(':').next().unwrap_or("") {
-                "sources" => matches!(self.action, "probe" | "inspect"),
+                "sources" | "workers" => matches!(self.action, "probe" | "inspect"),
                 "container" | "audio_resync_ms" => matches!(self.action, "convert" | "remux"),
                 "output" => matches!(self.action, "demux" | "convert" | "remux"),
                 "demux_extract_audio" => self.action == "demux",
@@ -6283,6 +6293,7 @@ impl App {
                 }
             }
             if value == "legacy_intake" {
+                self.operation.workers.clear();
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 for key in ["preserve_timecode", "strict_header_validation", "demux_extract_audio"] {
                     if let Some(enabled) = defaults[key].as_bool() {
@@ -11960,10 +11971,22 @@ mod operation_tests {
         app.action("op:action:inspect").unwrap();
         app.action("op:field:sources").unwrap();
         app.input(path.to_str().unwrap());
+        app.action("op:field:workers").unwrap();
+        app.input("2");
+        let inspect_req: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(inspect_req["workers"], 2);
         execute(&mut app, &mut canvas);
         let batch = app.operation.last_response.as_ref().unwrap();
         assert_eq!(batch["sources"], 2);
+        assert_eq!(batch["workers"], crate::memory_budget::host_cpu_cores().min(2));
+        assert!(batch["resource_mode"].is_string());
         assert!(batch["files"][0]["demux"]["packet_list"].is_array());
+        let batch_lines = format_legacy_intake_lines(batch);
+        assert!(
+            batch_lines.iter().any(|line| line.contains("worker")),
+            "batch summary should display worker count: {batch_lines:?}"
+        );
         for action in ["demux", "convert", "remux"] {
             app.action(&format!("op:action:{action}")).unwrap();
             let target = data.path.join(if action == "demux" { action.to_owned() } else { format!("{action}.mkv") });
@@ -11985,6 +12008,10 @@ mod operation_tests {
             }
             let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
             assert!(request.get("sources").is_none());
+            assert!(
+                request.get("workers").is_none(),
+                "{action} payload must omit batch-only workers field: {request}"
+            );
             if action == "remux" {
                 assert!(
                     request.get("video_codec").is_none(),

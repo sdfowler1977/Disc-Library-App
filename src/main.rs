@@ -303,6 +303,10 @@ fn main() {
     if a.get(1).is_some_and(|s| s == "--legacy-intake")
         && !a.iter().skip(2).take(2).any(|s| s.trim_start().starts_with('{'))
     {
+        if let Err(error) = engine_cli::sync_memory_budget_settings() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
         let defaults = engine_cli::operation_input("legacy_intake", "{}", false)
             .unwrap_or_else(|error| {
                 eprintln!("{error}");

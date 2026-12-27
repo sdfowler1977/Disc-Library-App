@@ -4075,6 +4075,7 @@ pub fn validate_defaults(input: &Value) -> R<()> {
                 | "preserve_timecode"
                 | "strict_header_validation"
                 | "demux_extract_audio"
+                | "workers"
         ) {
             return Err(format!("Unknown legacy_intake default {key:?}"));
         }
@@ -4082,49 +4083,107 @@ pub fn validate_defaults(input: &Value) -> R<()> {
     validate_intake_input(input)
 }
 
-/// Batch surveys keep the original per-file survey and packet summary.
-/// One damaged capture must not discard the results for the other sources.
+fn active_intake_topology() -> (
+    crate::media_pipeline::compute::ComputeTopology,
+    crate::memory_budget::ResourceMode,
+) {
+    let shared = crate::memory_budget::shared_system_policy();
+    let policy = match shared.mode {
+        crate::memory_budget::ResourceMode::Standard => {
+            crate::media_pipeline::types::MemoryPolicy::Standard
+        }
+        crate::memory_budget::ResourceMode::Performance => {
+            crate::media_pipeline::types::MemoryPolicy::Performance
+        }
+        crate::memory_budget::ResourceMode::Yolo => {
+            crate::media_pipeline::types::MemoryPolicy::Yolo
+        }
+    };
+    let ceiling_override = if policy == crate::media_pipeline::types::MemoryPolicy::Yolo {
+        None
+    } else {
+        Some(shared.system_ceiling())
+    };
+    let topology = crate::media_pipeline::compute::ComputeTopology::discover_with_memory(
+        shared.capacity.system_total,
+        ceiling_override,
+        policy,
+        crate::overrides::accelerators_enabled(),
+    );
+    (topology, shared.mode)
+}
+
+/// Batch surveys process independent sources in parallel through the product
+/// compute scheduler while keeping deterministic input ordering and isolating
+/// scoped failures so one damaged capture never discards sibling results.
 fn batch_survey(input: &Value, settings: &LegacyIntakeSettings, action: &str) -> R<Value> {
     let mut sources = Vec::new();
     if let Ok(source) = source_input(input) {
         sources.push(source);
     }
     if let Some(items) = input.get("sources") {
-        let items = items.as_array().filter(|items| !items.is_empty())
+        let items = items
+            .as_array()
+            .filter(|items| !items.is_empty())
             .ok_or("legacy_intake sources must be a non-empty array of paths")?;
         for path in items {
-            sources.push(path.as_str().filter(|s| !s.trim().is_empty())
-                .ok_or("Every source of the intake must be a non-empty path")?);
+            sources.push(
+                path.as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("Every source of the intake must be a non-empty path")?,
+            );
         }
     }
     if sources.is_empty() {
         return Err("legacy_intake requires a source path or a list of sources".into());
     }
-    let mut files = Vec::with_capacity(sources.len());
-    let mut first_error = None;
-    for source in sources {
-        let entry = match single_operation(input, settings, action, source) {
+    let (topology, mode) = active_intake_topology();
+    let (outcomes, receipt) = crate::media_pipeline::compute::parallel_map_scheduled(
+        &topology,
+        "legacy_intake_batch",
+        settings.workers,
+        &sources,
+        |&source| match single_operation(input, settings, action, source) {
             Ok(mut survey) => {
-                let mut summary = json!({"family":survey["family"]});
-                for key in ["packets", "video_packets", "audio_packets", "video_keyframes",
-                    "first_timestamp_ms", "last_timestamp_ms", "packet_list"] {
+                let mut summary = json!({"family": survey["family"]});
+                for key in [
+                    "packets",
+                    "video_packets",
+                    "audio_packets",
+                    "video_keyframes",
+                    "first_timestamp_ms",
+                    "last_timestamp_ms",
+                    "packet_list",
+                ] {
                     if let Some(value) = survey.as_object_mut().and_then(|o| o.remove(key)) {
                         summary[key] = value;
                     }
                 }
-                json!({"path":source, "survey":survey, "demux":summary})
+                (
+                    json!({"path": source, "survey": survey, "demux": summary}),
+                    None,
+                )
             }
-            Err(error) => {
-                first_error.get_or_insert_with(|| error.clone());
-                json!({"path":source, "error":error})
-            }
-        };
+            Err(error) => (json!({"path": source, "error": error}), Some(error)),
+        },
+    );
+    let mut files = Vec::with_capacity(outcomes.len());
+    let mut first_error = None;
+    for (entry, error) in outcomes {
+        if let Some(err) = error {
+            first_error.get_or_insert(err);
+        }
         files.push(entry);
     }
     if files.iter().all(|f| f.get("error").is_some()) {
         return Err(first_error.unwrap_or_default());
     }
-    Ok(json!({"sources":files.len(), "files":files}))
+    Ok(json!({
+        "sources": files.len(),
+        "workers": receipt.threads,
+        "resource_mode": mode.key(),
+        "files": files,
+    }))
 }
 
 /// The command line entry for the legacy survey.
@@ -4136,7 +4195,54 @@ pub fn positional_survey(a: &[String], defaults: &Value) -> Option<String> {
     if a.get(1).map(|s| s.as_str()) != Some("--legacy-intake") {
         return None;
     }
-    let paths: Vec<String> = a.iter().skip(2).cloned().collect();
+    let mut paths: Vec<String> = Vec::new();
+    let mut cli_workers: Option<usize> = None;
+    let mut end_of_flags = false;
+    let mut i = 2usize;
+    while i < a.len() {
+        let token = &a[i];
+        if !end_of_flags && token == "--" {
+            end_of_flags = true;
+            i += 1;
+            continue;
+        }
+        if !end_of_flags && token == "--workers" {
+            let Some(raw) = a.get(i + 1) else {
+                return Some(
+                    json!({"error": "Missing --workers value (expected a non-negative integer)"})
+                        .to_string(),
+                );
+            };
+            match raw.trim().parse::<usize>() {
+                Ok(n) => cli_workers = Some(n),
+                Err(_) => {
+                    return Some(
+                        json!({"error": format!("Invalid --workers value {raw:?}: expected a non-negative integer")})
+                            .to_string(),
+                    );
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if !end_of_flags {
+            if let Some(raw) = token.strip_prefix("--workers=") {
+                match raw.trim().parse::<usize>() {
+                    Ok(n) => cli_workers = Some(n),
+                    Err(_) => {
+                        return Some(
+                            json!({"error": format!("Invalid --workers value {raw:?}: expected a non-negative integer")})
+                                .to_string(),
+                        );
+                    }
+                }
+                i += 1;
+                continue;
+            }
+        }
+        paths.push(token.clone());
+        i += 1;
+    }
     if paths.is_empty() {
         return Some(json!({"error": "Give the file to survey"}).to_string());
     }
@@ -4159,34 +4265,55 @@ pub fn positional_survey(a: &[String], defaults: &Value) -> Option<String> {
             }
         }
     }
-    let settings = match load_intake_settings(defaults) {
+    let mut effective_defaults = defaults.clone();
+    if let Some(workers) = cli_workers {
+        if let Some(obj) = effective_defaults.as_object_mut() {
+            obj.insert("workers".into(), json!(workers));
+        }
+    }
+    let settings = match load_intake_settings(&effective_defaults) {
         Ok(settings) => settings,
         Err(error) => return Some(json!({"error": error}).to_string()),
     };
-    let mut files = Vec::new();
-    for path in &paths {
-        let mut entry = json!({ "path": path });
-        match single_operation(defaults, &settings, "probe", path) {
-            Ok(survey) => {
-                entry = survey;
-                entry["path"] = json!(path);
-            }
-            Err(error) => {
-                if let Ok(survey) = probe(Path::new(path)) {
-                    entry = report(&survey);
-                    if !settings.preserve_timecode {
-                        entry["timecode"] = Value::Null;
-                    }
+    let (topology, mode) = active_intake_topology();
+    let (files, receipt) = crate::media_pipeline::compute::parallel_map_scheduled(
+        &topology,
+        "legacy_intake_positional_batch",
+        settings.workers,
+        &paths,
+        |path| {
+            let mut entry = json!({ "path": path });
+            match single_operation(&effective_defaults, &settings, "probe", path) {
+                Ok(survey) => {
+                    entry = survey;
                     entry["path"] = json!(path);
-                    entry["packets"] = Value::Null;
-                    entry["packet_error"] = json!(error);
                 }
-                entry["error"] = json!(error);
+                Err(error) => {
+                    if let Ok(survey) =
+                        probe_with_fallback_fps(Path::new(path), settings.fallback_fps)
+                    {
+                        entry = report(&survey);
+                        if !settings.preserve_timecode {
+                            entry["timecode"] = Value::Null;
+                        }
+                        entry["path"] = json!(path);
+                        entry["packets"] = Value::Null;
+                        entry["packet_error"] = json!(error);
+                    }
+                    entry["error"] = json!(error);
+                }
             }
-        }
-        files.push(entry);
-    }
-    Some(json!({ "files": files }).to_string())
+            entry
+        },
+    );
+    Some(
+        json!({
+            "workers": receipt.threads,
+            "resource_mode": mode.key(),
+            "files": files,
+        })
+        .to_string(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -4276,6 +4403,7 @@ struct LegacyIntakeSettings {
     demux_extract_audio: bool,
     default_tv_system: String,
     fallback_fps: (u32, u32),
+    workers: usize,
 }
 
 fn runtime_intake_settings() -> R<SettingsRegistry> {
@@ -4336,6 +4464,7 @@ fn validate_intake_input(input: &Value) -> R<()> {
         "vbr_passes",
         "qp",
         "crf",
+        "workers",
     ];
     const INT_FIELDS: &[&str] = &["audio_resync_ms"];
     let Some(object) = input.as_object() else {
@@ -4431,6 +4560,13 @@ fn validate_intake_input(input: &Value) -> R<()> {
                         return Err(format!("legacy_intake field {field:?} must be in 0..=51"));
                     }
                 }
+                "workers" => {
+                    if usize::try_from(n).is_err() {
+                        return Err(
+                            "legacy_intake field \"workers\" exceeds platform range".into(),
+                        );
+                    }
+                }
                 _ => {}
             }
         }
@@ -4462,6 +4598,7 @@ fn load_intake_settings(input: &Value) -> R<LegacyIntakeSettings> {
         "demux_extract_audio",
         "default_tv_system",
         "fallback_fps",
+        "workers",
     ];
     if defaults.iter().any(|key| fields.get(*key).is_none()) {
         let registry = runtime_intake_settings()?;
@@ -4484,6 +4621,10 @@ fn load_intake_settings(input: &Value) -> R<LegacyIntakeSettings> {
         .as_str()
         .ok_or("Invalid legacy_intake.fallback_fps")?;
     let fallback_fps = parse_rational_fps(fallback_fps_raw)?;
+    let workers = fields["workers"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or("Invalid legacy_intake.workers")?;
     Ok(LegacyIntakeSettings {
         default_output_container,
         preserve_timecode,
@@ -4491,6 +4632,7 @@ fn load_intake_settings(input: &Value) -> R<LegacyIntakeSettings> {
         demux_extract_audio,
         default_tv_system,
         fallback_fps,
+        workers,
     })
 }
 
@@ -12798,5 +12940,154 @@ mod tests {
             audio_edit_list_offsets(0, -900_000, 48_000),
             (0, 43_200_000)
         );
+    }
+
+    #[test]
+    fn batch_intake_uses_compute_scheduler_with_configurable_workers_yolo_and_scoped_failures() {
+        struct PolicyRestore(crate::memory_budget::BudgetConfig);
+        impl Drop for PolicyRestore {
+            fn drop(&mut self) {
+                crate::memory_budget::set_shared_config(self.0);
+            }
+        }
+        let _lock = crate::overrides::test_env_lock();
+        let _restore = PolicyRestore(crate::memory_budget::shared_config());
+        let dir = scratch("parallel-batch");
+        let dv = put(&dir, "clip_a.dv", &build_dv(false, 2, Some((1, 2, 3, 4, false))));
+        let avi = put(&dir, "clip_b.avi", &build_avi(true, true, 30, 1));
+        let bink = put(
+            &dir,
+            "clip_c.bik",
+            &build_bink(false, &[], &[(true, vec![], vec![9; 10])]),
+        );
+        let corrupt = put(&dir, "spoofed.dv", &build_avi(false, true, 25, 1));
+        let missing = dir.join("missing.dv");
+
+        // 1. Standard mode: explicit workers=1, explicit workers=2, and auto (0).
+        crate::memory_budget::set_shared_config(crate::memory_budget::BudgetConfig::new(
+            crate::memory_budget::ResourceMode::Standard,
+        ));
+        let sources = vec![
+            dv.display().to_string(),
+            missing.display().to_string(),
+            avi.display().to_string(),
+            corrupt.display().to_string(),
+            bink.display().to_string(),
+        ];
+        let serial = operation(&json!({
+            "action": "inspect",
+            "sources": sources,
+            "workers": 1,
+        }))
+        .expect("workers=1 batch");
+        assert_eq!(serial["sources"], 5);
+        assert_eq!(serial["workers"], 1);
+        assert_eq!(serial["resource_mode"], "standard");
+        assert_eq!(serial["files"][0]["survey"]["family"], "dv");
+        assert!(serial["files"][1]["error"].is_string());
+        assert_eq!(serial["files"][2]["survey"]["family"], "avi");
+        assert!(serial["files"][3]["error"].is_string());
+        assert_eq!(serial["files"][4]["survey"]["family"], "bink");
+
+        let auto_batch = operation(&json!({
+            "action": "inspect",
+            "sources": sources,
+            "workers": 0,
+        }))
+        .expect("auto multicore batch");
+        let host_cores = crate::memory_budget::host_cpu_cores();
+        let expected_std_auto = if host_cores <= 1 {
+            1
+        } else {
+            (host_cores / 2).max(2).min(host_cores).min(5)
+        };
+        assert_eq!(auto_batch["workers"], expected_std_auto);
+        assert_eq!(auto_batch["files"], serial["files"]);
+
+        // 2. Uncapped YOLO mode: explicit workers > host_cpu_cores runs without
+        //    any CPU-core cap while preserving deterministic order & scoped errors.
+        let yolo_count = host_cores.saturating_add(2).max(4);
+        let mut yolo_sources = Vec::with_capacity(yolo_count);
+        for idx in 0..yolo_count {
+            if idx == 1 {
+                yolo_sources.push(missing.display().to_string());
+            } else if idx % 2 == 0 {
+                yolo_sources.push(dv.display().to_string());
+            } else {
+                yolo_sources.push(avi.display().to_string());
+            }
+        }
+        let std_bounded = operation(&json!({
+            "action": "probe",
+            "sources": yolo_sources,
+            "workers": yolo_count,
+        }))
+        .expect("Standard bounded batch");
+        assert_eq!(std_bounded["workers"], host_cores.min(yolo_count));
+
+        crate::memory_budget::set_shared_config(crate::memory_budget::BudgetConfig::new(
+            crate::memory_budget::ResourceMode::Yolo,
+        ));
+        let yolo_batch = operation(&json!({
+            "action": "probe",
+            "sources": yolo_sources,
+            "workers": yolo_count,
+        }))
+        .expect("YOLO uncapped batch");
+        assert_eq!(yolo_batch["resource_mode"], "yolo");
+        assert_eq!(yolo_batch["workers"], yolo_count);
+        assert_eq!(yolo_batch["files"].as_array().unwrap().len(), yolo_count);
+        assert_eq!(yolo_batch["files"][0]["survey"]["family"], "dv");
+        assert!(yolo_batch["files"][1]["error"].is_string());
+        assert_eq!(yolo_batch["files"][2]["survey"]["family"], "dv");
+        assert_eq!(yolo_batch["files"][3]["survey"]["family"], "avi");
+
+        // 3. Positional CLI supports --workers N and --workers=N with parallel execution.
+        let pos_args = vec![
+            "disc-library".to_string(),
+            "--legacy-intake".to_string(),
+            "--workers".to_string(),
+            yolo_count.to_string(),
+        ]
+        .into_iter()
+        .chain(yolo_sources.iter().cloned())
+        .collect::<Vec<_>>();
+        let pos_out: Value = serde_json::from_str(
+            &positional_survey(&pos_args, &json!({})).expect("positional output"),
+        )
+        .expect("valid positional JSON");
+        assert_eq!(pos_out["workers"], yolo_count);
+        assert_eq!(pos_out["resource_mode"], "yolo");
+        assert_eq!(pos_out["files"][0]["family"], "dv");
+        assert!(pos_out["files"][1]["error"].is_string());
+
+        let bad_args = vec![
+            "disc-library".to_string(),
+            "--legacy-intake".to_string(),
+            "--workers=abc".to_string(),
+            dv.display().to_string(),
+        ];
+        let bad_out: Value = serde_json::from_str(
+            &positional_survey(&bad_args, &json!({})).expect("invalid workers error"),
+        )
+        .expect("valid error JSON");
+        assert!(bad_out["error"].as_str().unwrap().contains("--workers"));
+
+        // 4. All-failing batch deterministically reports the first source's error.
+        let all_fail = operation(&json!({
+            "action": "probe",
+            "sources": [missing.display().to_string(), corrupt.display().to_string()],
+            "workers": 2,
+        }))
+        .expect_err("all-failing batch must return error");
+        assert!(
+            all_fail.contains("Cannot read the file"),
+            "expected first source error deterministically, got: {all_fail}"
+        );
+
+        assert!(validate_defaults(&json!({"workers": 4})).is_ok());
+        assert!(validate_defaults(&json!({"workers": "fast"})).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
