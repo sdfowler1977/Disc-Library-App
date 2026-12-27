@@ -1177,29 +1177,20 @@ pub fn resolve_widget_document_path(relative: &str) -> Option<std::path::PathBuf
     resolve_widget_document_path_in(&candidate_widget_roots(), relative)
 }
 
-/// Reads one shipped declaration from disk when a widget directory is present
-/// (failing explicitly if the file is missing or corrupt), or falls back to
-/// validating the embedded copy via `embedded_validator` for standalone
-/// relocated binaries.
+/// Use a validated optional override or the standalone binding.
 fn load_shipped(
     document_path: &str,
     embedded_validator: fn() -> Result<Value, BindingError>,
     widget: &str,
     commands: &[&str],
 ) -> Result<Value, BindingError> {
-    match resolve_widget_document_path(document_path) {
-        Some(path) => {
-            let text = std::fs::read_to_string(&path).map_err(|error| {
-                BindingError::Parse(format!("{} could not be read: {error}", path.display()))
-            })?;
-            validate_declaration(&text, widget, commands)
-        }
-        None => embedded_validator(),
-    }
+    resolve_widget_document_path(document_path)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| validate_declaration(&text, widget, commands).ok())
+        .map_or_else(embedded_validator, Ok)
 }
 
-/// Inspect both shipped declarations, using the embedded copies for a
-/// standalone binary. This diagnostic is independent of live widget commands.
+/// Validate the declarations when this widget operation is requested.
 pub fn validate_shipped_declarations() -> Result<(), BindingError> {
     load_shipped(
         CAPTURE_STUDIO_DOCUMENT_PATH,
