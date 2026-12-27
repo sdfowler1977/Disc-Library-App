@@ -19,7 +19,7 @@ use disc_os_ffi::capture_devices::{list_cameras, probe_sdi_devices, DeviceKind, 
 
 use super::super::frame::{Frame, R};
 use super::super::upscale;
-use super::stream::SrtStreamSource;
+use super::stream::{RistStreamSource, SrtStreamSource};
 use super::encoder::PacketKind;
 use crate::media_pipeline::color::yuv420p_to_rgb24;
 use crate::media_pipeline::h264::BaselineH264Decoder;
@@ -28,15 +28,16 @@ use std::time::Duration;
 #[path = "application_audio.rs"]
 pub(super) mod application_audio;
 
-/// The kinds of input a Studio scene layer can name (full OBS Studio source parity
-/// without browser views, plus broadcast SDI, SRT, Network, and WHEP inputs).
+/// The kinds of input a Studio scene layer can name (full Studio source set
+/// including pure-Rust markup/SVG, Game Capture, Image/Slideshow, Text, Nested Scene,
+/// and Group sources, plus broadcast SDI, SRT, Network, and WHEP inputs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceKind {
     /// A monitor region grab (Display Capture).
     Screen,
     /// One top-level window (Window Capture).
     Window,
-    /// Dedicated fullscreen/application game capture.
+    /// Dedicated fullscreen or windowed game capture.
     GameCapture,
     /// A camera or video capture device at this device index.
     Camera,
@@ -50,13 +51,15 @@ pub enum SourceKind {
     ApplicationAudio,
     /// A media file played through the engine.
     MediaFile,
-    /// A static image overlay source.
+    /// A static or live-reloading image overlay source (PNG/BMP/PPM/TGA).
     Image,
     /// A timed image slideshow source.
     ImageSlideshow,
-    /// A native vector/bitmap text overlay source.
+    /// A pure-Rust text / lower-third / file-backed overlay source.
     Text,
-    /// A nested scene rendered as a source layer (OBS Scene-as-Source).
+    /// A self-contained pure-Rust HTML/CSS/SVG scene source.
+    Browser,
+    /// A nested scene rendered as a source layer (Scene-as-Source).
     NestedScene,
     /// A logical group of child sources sharing transform, visibility, and filters.
     Group,
@@ -66,6 +69,8 @@ pub enum SourceKind {
     Color,
     /// A live encoded feed received through the protected transport.
     Srt,
+    /// A live encoded feed received over RIST (Simple or Main profile).
+    Rist,
     /// A live network stream URL (HLS, MPEG-DASH, RTSP, ICY Radio, or MPEG-TS).
     NetworkStream,
     /// A live WebRTC WHEP viewer (`draft-ietf-wish-whep`) or WHIP ingest (RFC 9725) feed.
@@ -78,7 +83,7 @@ impl SourceKind {
         match self {
             SourceKind::Screen => "screen",
             SourceKind::Window => "window",
-            SourceKind::GameCapture => "game",
+            SourceKind::GameCapture => "game_capture",
             SourceKind::Camera => "camera",
             SourceKind::Microphone => "microphone",
             SourceKind::AudioInput => "audio_input",
@@ -88,42 +93,46 @@ impl SourceKind {
             SourceKind::Image => "image",
             SourceKind::ImageSlideshow => "slideshow",
             SourceKind::Text => "text",
+            SourceKind::Browser => "browser",
             SourceKind::NestedScene => "scene",
             SourceKind::Group => "group",
             SourceKind::Sdi => "sdi",
             SourceKind::Color => "color",
             SourceKind::Srt => "srt",
+            SourceKind::Rist => "rist",
             SourceKind::NetworkStream => "network_stream",
             SourceKind::WhepStream => "whep_stream",
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        Some(match name {
+        Some(match name.trim().to_ascii_lowercase().as_str() {
             "screen" | "display" => SourceKind::Screen,
             "window" => SourceKind::Window,
-            "game" | "game_capture" => SourceKind::GameCapture,
+            "game" | "game_capture" | "game_hook" => SourceKind::GameCapture,
             "camera" | "video_capture" => SourceKind::Camera,
             "microphone" => SourceKind::Microphone,
             "audio_input" => SourceKind::AudioInput,
             "audio_output" => SourceKind::AudioOutput,
             "app_audio" | "application_audio" => SourceKind::ApplicationAudio,
             "media" => SourceKind::MediaFile,
-            "image" => SourceKind::Image,
+            "image" | "picture" | "still" => SourceKind::Image,
             "slideshow" | "image_slideshow" => SourceKind::ImageSlideshow,
-            "text" => SourceKind::Text,
+            "text" | "label" | "freetype" | "gdi_text" => SourceKind::Text,
+            "browser" | "web" | "html" => SourceKind::Browser,
             "scene" | "nested_scene" => SourceKind::NestedScene,
             "group" => SourceKind::Group,
             "sdi" => SourceKind::Sdi,
             "color" => SourceKind::Color,
             "srt" => SourceKind::Srt,
+            "rist" => SourceKind::Rist,
             "network_stream" => SourceKind::NetworkStream,
             "whep_stream" => SourceKind::WhepStream,
             _ => return None,
         })
     }
 
-    pub const ALL: [SourceKind; 19] = [
+    pub const ALL: [SourceKind; 21] = [
         SourceKind::Screen,
         SourceKind::Window,
         SourceKind::GameCapture,
@@ -136,11 +145,13 @@ impl SourceKind {
         SourceKind::Image,
         SourceKind::ImageSlideshow,
         SourceKind::Text,
+        SourceKind::Browser,
         SourceKind::NestedScene,
         SourceKind::Group,
         SourceKind::Sdi,
         SourceKind::Color,
         SourceKind::Srt,
+        SourceKind::Rist,
         SourceKind::NetworkStream,
         SourceKind::WhepStream,
     ];
@@ -163,11 +174,33 @@ pub use super::scene::SourceSpec;
 /// SDI interface, plus the screen source. Pure metadata - reading pixels goes
 /// through a registered [`FrameSource`].
 pub fn list_sources() -> Vec<SourceInfo> {
-    let mut out = vec![SourceInfo {
-        id: "screen".into(),
-        kind: SourceKind::Screen,
-        name: "Screen".into(),
-    }];
+    let mut out = vec![
+        SourceInfo {
+            id: "screen".into(),
+            kind: SourceKind::Screen,
+            name: "Screen".into(),
+        },
+        SourceInfo {
+            id: "game_capture:any_fullscreen".into(),
+            kind: SourceKind::GameCapture,
+            name: "Game Capture (Fullscreen)".into(),
+        },
+        SourceInfo {
+            id: "image".into(),
+            kind: SourceKind::Image,
+            name: "Image / Slideshow".into(),
+        },
+        SourceInfo {
+            id: "text".into(),
+            kind: SourceKind::Text,
+            name: "Text Overlay".into(),
+        },
+        SourceInfo {
+            id: "browser".into(),
+            kind: SourceKind::Browser,
+            name: "Browser Source".into(),
+        },
+    ];
     for camera in list_cameras() {
         let (kind, prefix) = match camera.kind {
             DeviceKind::Camera => (SourceKind::Camera, "camera"),
@@ -201,6 +234,11 @@ pub fn list_sources() -> Vec<SourceInfo> {
 /// compositor treats as "skip this layer", never as a failure.
 pub trait FrameSource {
     fn read_frame(&mut self) -> R<Option<Frame>>;
+    /// Media sources can skip the time spent off air without emitting a backlog.
+    fn take_audio_since(&mut self, _start_ms: u64, end_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+        self.take_audio(end_ms)
+    }
+
     fn take_audio(&mut self, _pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> { Ok(None) }
 }
 
@@ -273,6 +311,123 @@ impl FrameSource for SrtFrameSource {
             let (_, chunk) = self.audio.pop_front().expect("checked audio queue");
             if let Some(existing) = &mut mixed { existing.samples.extend(chunk.samples); }
             else { mixed = Some(chunk); }
+        }
+        Ok(mixed)
+    }
+}
+
+/// Decoder-backed Studio frame source fed by a live RIST receiver (Simple or Main profile).
+pub struct RistFrameSource {
+    input: RistStreamSource,
+    decoder: Option<BaselineH264Decoder>,
+    packer: disc_os_ffi::h264_annexb::H264AnnexBPacker,
+    picture: Option<Frame>,
+    generation: u64,
+    local_ms: u64,
+    origin: Option<(u64, u64)>,
+    audio: std::collections::VecDeque<(u64, super::super::analysis::AudioChunk)>,
+}
+
+impl RistFrameSource {
+    pub fn new(input: RistStreamSource) -> Self {
+        let generation = input.generation();
+        Self {
+            input,
+            decoder: None,
+            packer: disc_os_ffi::h264_annexb::H264AnnexBPacker::new(),
+            picture: None,
+            generation,
+            local_ms: 0,
+            origin: None,
+            audio: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+impl FrameSource for RistFrameSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        let packets = self.input.receive(Duration::from_millis(8))?;
+        if self.input.generation() != self.generation {
+            self.decoder = None;
+            self.picture = None;
+            self.origin = None;
+            self.audio.clear();
+            self.generation = self.input.generation();
+        }
+        for packet in packets {
+            let &(remote, local) = &*self.origin.get_or_insert((packet.pts_ms, self.local_ms));
+            let pts = local.saturating_add(packet.pts_ms.saturating_sub(remote));
+            match packet.kind {
+                PacketKind::Config => {
+                    self.decoder = Some(BaselineH264Decoder::from_avcc(&packet.bytes)?);
+                }
+                PacketKind::KeyFrame | PacketKind::DeltaFrame => {
+                    // Support both AVCC length-prefixed samples and Annex-B access units.
+                    let avcc_sample = if packet.bytes.starts_with(&[0, 0, 0, 1])
+                        || packet.bytes.starts_with(&[0, 0, 1])
+                    {
+                        if let Some(packed) = self.packer.pack_annex_b(&packet.bytes) {
+                            if let Some(avcc) = packed.avcc_record {
+                                self.decoder = Some(BaselineH264Decoder::from_avcc(&avcc)?);
+                            }
+                            packed.avcc_sample
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        packet.bytes
+                    };
+                    let decoder = self
+                        .decoder
+                        .as_mut()
+                        .ok_or("live RIST video has no decoder configuration")?;
+                    let decoded = decoder.decode_avcc_sample(&avcc_sample)?;
+                    let rgb = yuv420p_to_rgb24(
+                        &decoded.y,
+                        &decoded.u,
+                        &decoded.v,
+                        decoded.width,
+                        decoded.height,
+                    )?;
+                    self.picture = Some(Frame::from_bgra(
+                        decoded.width as u32,
+                        decoded.height as u32,
+                        pts,
+                        upscale::rgb24_to_bgra(&rgb),
+                    )?);
+                }
+                PacketKind::Audio => {
+                    if packet.bytes.len() % 4 == 0 && !packet.bytes.is_empty() {
+                        let samples = packet
+                            .bytes
+                            .chunks_exact(2)
+                            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                            .collect();
+                        self.audio.push_back((
+                            pts,
+                            super::super::analysis::AudioChunk {
+                                sample_rate: 48_000,
+                                channels: 2,
+                                samples,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(self.picture.clone())
+    }
+
+    fn take_audio(&mut self, pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+        self.local_ms = pts_ms;
+        let mut mixed = None::<super::super::analysis::AudioChunk>;
+        while self.audio.front().is_some_and(|(pts, _)| *pts <= pts_ms) {
+            let (_, chunk) = self.audio.pop_front().expect("checked audio queue");
+            if let Some(existing) = &mut mixed {
+                existing.samples.extend(chunk.samples);
+            } else {
+                mixed = Some(chunk);
+            }
         }
         Ok(mixed)
     }
@@ -454,6 +609,10 @@ impl SourceRegistry {
         self.register(id, Box::new(SrtFrameSource::new(source)));
     }
 
+    pub fn register_rist(&mut self, id: &str, source: RistStreamSource) {
+        self.register(id, Box::new(RistFrameSource::new(source)));
+    }
+
     pub fn register_network_stream(
         &mut self,
         id: &str,
@@ -491,6 +650,39 @@ impl SourceRegistry {
         Ok(())
     }
 
+    /// Register an Image / Image Slideshow scene source (PNG/BMP/PPM/TGA).
+    pub fn register_image(&mut self, id: &str, spec: &str) -> R<()> {
+        let source = super::scene_sources::ImageFrameSource::open_spec(spec)?;
+        self.register(id, Box::new(source));
+        Ok(())
+    }
+
+    /// Register a pure-Rust Text / File-Backed Text overlay scene source.
+    pub fn register_text(&mut self, id: &str, spec: &str, width: u32, height: u32) {
+        let source = super::scene_sources::TextFrameSource::from_spec(spec, width, height);
+        self.register(id, Box::new(source));
+    }
+
+    /// Register a pure-Rust HTML/CSS/SVG Browser scene source.
+    pub fn register_browser(
+        &mut self,
+        id: &str,
+        spec: &str,
+        width: u32,
+        height: u32,
+        stop: Arc<AtomicBool>,
+    ) -> R<()> {
+        let source = super::scene_sources::BrowserFrameSource::open_spec(spec, width, height, stop)?;
+        self.register(id, Box::new(source));
+        Ok(())
+    }
+
+    /// Register a dedicated Game Capture scene source.
+    pub fn register_game_capture(&mut self, id: &str, spec: &str) {
+        let source = super::scene_sources::GameCaptureFrameSource::from_spec(spec);
+        self.register(id, Box::new(source));
+    }
+
     pub fn get_mut(&mut self, id: &str) -> Option<&mut (dyn FrameSource + '_)> {
         match self.sources.get_mut(id) {
             Some(source) => Some(&mut **source),
@@ -507,7 +699,7 @@ impl SourceRegistry {
     }
 }
 
-/// Pure-Rust static image frame source (wraps an owned BGRA frame for OBS Image sources).
+/// Pure-Rust static image frame source (wraps an owned BGRA frame for Studio Image sources).
 pub struct ImageFrameSource {
     frame: Frame,
 }
@@ -589,24 +781,31 @@ mod tests {
         for kind in [
             SourceKind::Screen,
             SourceKind::Window,
+            SourceKind::GameCapture,
             SourceKind::Camera,
             SourceKind::Microphone,
             SourceKind::MediaFile,
+            SourceKind::Image,
+            SourceKind::Text,
+            SourceKind::Browser,
             SourceKind::Sdi,
             SourceKind::Color,
             SourceKind::Srt,
+            SourceKind::Rist,
             SourceKind::NetworkStream,
             SourceKind::WhepStream,
         ] {
             assert_eq!(SourceKind::parse(kind.name()), Some(kind));
         }
+        assert_eq!(SourceKind::parse("game"), Some(SourceKind::GameCapture));
+        assert_eq!(SourceKind::parse("html"), Some(SourceKind::Browser));
         assert_eq!(SourceKind::parse("nonsense"), None);
     }
 
     #[test]
     fn network_stream_source_decodes_live_h264_annex_b_into_studio_bgra_frame() {
         let (w, h) = (64usize, 64usize);
-        let topo = crate::media_pipeline::active_topology(false);
+        let topo = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
         let mut enc = crate::media_pipeline::h264::RealH264Encoder::new(w, h, 30, 800);
         let y = vec![180u8; w * h];
         let u = vec![128u8; (w / 2) * (h / 2)];
@@ -707,5 +906,88 @@ mod tests {
             assert!(!source.id.is_empty());
             assert!(!source.name.is_empty());
         }
+    }
+
+    #[test]
+    fn rist_frame_source_receives_and_decodes_real_encrypted_h264_and_audio_over_udp() {
+        use super::super::encoder::{Packet, PacketKind, PacketSink};
+        use super::super::stream::{Endpoint, RistStreamSink, RistStreamSource, StreamTracks};
+
+        let (w, h) = (64usize, 64usize);
+        let topo = crate::media_pipeline::active_topology(false);
+        let mut enc = crate::media_pipeline::h264::RealH264Encoder::new(w, h, 30, 800);
+        let y = vec![190u8; w * h];
+        let u = vec![128u8; (w / 2) * (h / 2)];
+        let v = vec![128u8; (w / 2) * (h / 2)];
+        let (encoded, _) = enc.encode_yuv420p(&topo, &y, &u, &v, 0, true);
+        let avcc = enc.avcc_record();
+
+        let pass = "studio-rist-capture-secret";
+        let mut rx_cfg = crate::transport_rist::RistConfig::default();
+        rx_cfg.profile = crate::transport_rist::RistProfile::Main;
+        rx_cfg.encryption = crate::transport_rist::RistEncryption::Aes128;
+        rx_cfg.passphrase = pass.to_string();
+        rx_cfg.buffer_ms = 20;
+        let rx_stream = RistStreamSource::open(
+            crate::transport_rist::RistRole::Listener,
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            rx_cfg,
+        )
+        .expect("open RIST stream source");
+        let port = rx_stream.local_addr().unwrap().port();
+        let mut frame_source = RistFrameSource::new(rx_stream);
+
+        let ep = Endpoint::parse(&format!(
+            "rist://127.0.0.1:{port}?profile=main&buffer=20&encryption=aes128"
+        ))
+        .unwrap();
+        let mut sink = RistStreamSink::connect_with_passphrase(
+            &ep,
+            StreamTracks::BOTH,
+            pass,
+            Duration::from_secs(5),
+        )
+        .expect("connect RIST stream sink");
+
+        sink.write_packet(&Packet {
+            kind: PacketKind::Config,
+            pts_ms: 0,
+            bytes: avcc,
+        })
+        .unwrap();
+        sink.write_packet(&Packet {
+            kind: PacketKind::KeyFrame,
+            pts_ms: 0,
+            bytes: encoded.avcc_sample,
+        })
+        .unwrap();
+        // 480 stereo PCM16 samples = 1920 bytes.
+        let pcm = vec![0x10u8; 480 * 4];
+        sink.write_packet(&Packet {
+            kind: PacketKind::Audio,
+            pts_ms: 0,
+            bytes: pcm,
+        })
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut decoded_frame = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(frame) = frame_source.read_frame().expect("decode RIST frame") {
+                decoded_frame = Some(frame);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let frame = decoded_frame.expect("RistFrameSource must yield decoded BGRA frame");
+        assert_eq!((frame.width, frame.height), (64, 64));
+        assert!(frame.pixel(32, 32)[0] > 140, "decoded bright gray BGRA pixel");
+        let audio = frame_source
+            .take_audio(100)
+            .expect("take RIST audio")
+            .expect("RistFrameSource must yield stereo PCM audio");
+        assert_eq!(audio.channels, 2);
+        assert_eq!(audio.samples.len(), 960);
     }
 }
