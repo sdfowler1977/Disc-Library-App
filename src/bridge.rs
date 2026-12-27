@@ -6398,6 +6398,62 @@ impl Desktop {
                     "token": {"type": "string"},
                     "yolo": {"type": "boolean"}
                 });
+            } else if name == crate::chroma_key::OPERATION {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                for path_key in ["source", "output"] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert("enabled".into(), json!({"type": "boolean"}));
+                props.insert(
+                    "space".into(),
+                    json!({"type": "string", "enum": crate::chroma_key::KEY_SPACES}),
+                );
+                props.insert(
+                    "key_color".into(),
+                    json!({"type": "string", "minLength": 1, "maxLength": 7}),
+                );
+                props.insert(
+                    "key_colors".into(),
+                    json!({
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1, "maxLength": 7}
+                    }),
+                );
+                for share_key in [
+                    "similarity",
+                    "smoothness",
+                    "clip_black",
+                    "clip_white",
+                    "shadow",
+                    "highlight",
+                    "spill",
+                    "spill_strength",
+                ] {
+                    props.insert(
+                        share_key.into(),
+                        json!({"type": "number", "minimum": 0, "maximum": 1}),
+                    );
+                }
+                for pixel_key in ["choke", "feather"] {
+                    props.insert(pixel_key.into(), json!({"type": "number", "minimum": 0}));
+                }
+                props.insert("invert".into(), json!({"type": "boolean"}));
+                props.insert(
+                    "spill_mode".into(),
+                    json!({"type": "string", "enum": crate::chroma_key::SPILL_MODES}),
+                );
+                props.insert(
+                    "preview".into(),
+                    json!({"type": "string", "enum": crate::chroma_key::MATTE_PREVIEWS}),
+                );
+                let mut workers = json!({"type": "integer", "minimum": 0});
+                if !crate::memory_budget::shared_config().mode.is_yolo() {
+                    workers["maximum"] = json!(crate::chroma_key::MAX_WORKERS);
+                }
+                props.insert("workers".into(), workers);
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});

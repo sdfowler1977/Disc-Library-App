@@ -49,6 +49,8 @@
 /// The result of an operation the module can refuse.
 pub type R<T> = Result<T, String>;
 
+use crate::chroma_key::{KeyColor, KeySpace, MattePreview, SpillMode};
+
 // ---------------------------------------------------------------------------
 // The samples
 // ---------------------------------------------------------------------------
@@ -223,6 +225,20 @@ impl Frame16 {
             return None;
         }
         Some(self.pixels[(y as usize) * (self.width as usize) + x as usize])
+    }
+
+    /// Run the keying engine over the sample plane of this picture and report
+    /// what it measured. The matte lands in the alpha channel of every sample.
+    pub fn key_with(
+        &mut self,
+        settings: &crate::chroma_key::Settings,
+    ) -> crate::chroma_key::KeyReport {
+        crate::chroma_key::key_samples(
+            &mut self.pixels,
+            self.width as usize,
+            self.height as usize,
+            settings,
+        )
     }
 
     /// The sample at the given place, or an error when the place lies
@@ -599,13 +615,14 @@ impl Parameter {
 }
 
 /// The settings of the chroma key.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ChromaKeySettings {
     /// Whether the filter runs.
     pub enabled: bool,
-    /// The colour that is dropped.
-    pub key: Rgb16,
-    /// How close a colour must sit to the key colour to be dropped, from 0
+    /// The colours that are dropped. A pixel is measured against every one of
+    /// them and keyed by the nearest.
+    pub keys: Vec<KeyColor>,
+    /// How close a colour must sit to a key colour to be dropped, from 0
     /// to 1.
     pub similarity: f32,
     /// The width of the band beyond the key colour in which the picture fades
@@ -613,6 +630,26 @@ pub struct ChromaKeySettings {
     pub smoothness: f32,
     /// The share of the key colour's spill that is taken back, from 0 to 1.
     pub spill: f32,
+    /// The colour space the key distance is measured in.
+    pub space: KeySpace,
+    /// Whether the matte is turned around before anything reads it.
+    pub invert: bool,
+    /// The matte level below which a pixel is forced fully keyed out.
+    pub clip_black: f32,
+    /// The matte level above which a pixel is forced fully kept.
+    pub clip_white: f32,
+    /// How much a dark pixel's matte is raised.
+    pub shadow: f32,
+    /// How much a bright pixel's matte is raised.
+    pub highlight: f32,
+    /// How many pixels the matte edge is eroded or dilated by.
+    pub choke: f32,
+    /// How many pixels the matte edge is blurred over.
+    pub feather: f32,
+    /// Which colour the spill suppression pulls out.
+    pub spill_mode: SpillMode,
+    /// How a keyed picture is presented.
+    pub preview: MattePreview,
 }
 
 impl ChromaKeySettings {
@@ -622,12 +659,23 @@ impl ChromaKeySettings {
 
     /// The settings of a chroma key that drops the given colour.
     pub fn new(key: Rgb16, similarity: f32, smoothness: f32, spill: f32) -> R<Self> {
+        let [r, g, b] = key.to_rgb8();
         let settings = ChromaKeySettings {
             enabled: true,
-            key,
+            keys: vec![KeyColor { r, g, b }],
             similarity,
             smoothness,
             spill,
+            space: KeySpace::Ycbcr,
+            invert: false,
+            clip_black: 0.0,
+            clip_white: 1.0,
+            shadow: 0.0,
+            highlight: 0.0,
+            choke: 0.0,
+            feather: 0.0,
+            spill_mode: SpillMode::Auto,
+            preview: MattePreview::Keyed,
         };
         settings.validate()?;
         Ok(settings)
@@ -637,7 +685,47 @@ impl ChromaKeySettings {
     pub fn validate(&self) -> R<()> {
         check_share("the similarity", self.similarity)?;
         check_share("the smoothness", self.smoothness)?;
-        check_share("the spill", self.spill)
+        check_share("the spill", self.spill)?;
+        check_share("the lower clip", self.clip_black)?;
+        check_share("the upper clip", self.clip_white)?;
+        check_share("the shadow", self.shadow)?;
+        check_share("the highlight", self.highlight)?;
+        for (name, value) in [("the choke", self.choke), ("the feather", self.feather)] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!(
+                    "video_filters: {name} carries {value}, which is not a pixel count of \
+                     zero or more"
+                ));
+            }
+        }
+        if self.keys.is_empty() {
+            return Err("video_filters: the chroma key needs at least one key colour".into());
+        }
+        Ok(())
+    }
+
+    /// The same settings as the control set the keying engine reads.
+    pub fn to_settings(&self) -> crate::chroma_key::Settings {
+        crate::chroma_key::Settings {
+            enabled: self.enabled,
+            space: self.space,
+            keys: self.keys.clone(),
+            similarity: self.similarity,
+            smoothness: self.smoothness,
+            invert: self.invert,
+            clip_black: self.clip_black,
+            clip_white: self.clip_white,
+            shadow: self.shadow,
+            highlight: self.highlight,
+            choke: self.choke,
+            feather: self.feather,
+            spill: crate::chroma_key::Spill {
+                mode: self.spill_mode,
+                strength: self.spill,
+            },
+            preview: self.preview,
+            workers: 0,
+        }
     }
 
     /// Moves one setting of the filter.
@@ -1406,12 +1494,6 @@ fn luma(r: f64, g: f64, b: f64) -> f64 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-/// The two chroma components of a colour.
-fn chroma(r: f64, g: f64, b: f64) -> (f64, f64) {
-    let y = luma(r, g, b);
-    ((b - y) / 1.8556 + 0.5, (r - y) / 1.5748 + 0.5)
-}
-
 /// The hue, the colourfulness and the brightness of a colour.
 fn rgb_to_hsl(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
     let highest = r.max(g).max(b);
@@ -1502,61 +1584,11 @@ fn missing(filter: &str, parameter: Parameter) -> String {
 
 /// Drops the colours that sit on the key colour.
 fn chroma_key(frame: &mut Frame16, settings: &ChromaKeySettings) {
-    let key_r = unit(settings.key.r);
-    let key_g = unit(settings.key.g);
-    let key_b = unit(settings.key.b);
-    let (key_cb, key_cr) = chroma(key_r, key_g, key_b);
-    let span = ((key_cb - 0.5).powi(2) + (key_cr - 0.5).powi(2)).sqrt();
-    let span = if span > 1.0e-9 { span } else { 1.0 };
-    let similarity = f64::from(settings.similarity);
-    let smoothness = f64::from(settings.smoothness);
-    let inner = similarity * span;
-    let outer = (similarity + smoothness) * span;
-    let dominant = settings.key.dominant_channel();
-    let spill = f64::from(settings.spill);
-
-    for pixel in frame.pixels.iter_mut() {
-        let (cb, cr) = chroma(unit(pixel.r), unit(pixel.g), unit(pixel.b));
-        let distance = ((cb - key_cb).powi(2) + (cr - key_cr).powi(2)).sqrt();
-        let kept = if distance <= inner {
-            0.0
-        } else if distance >= outer {
-            1.0
-        } else {
-            smoothstep((distance - inner) / (outer - inner))
-        };
-        pixel.a = widen(unit(pixel.a) * kept);
-        if spill > 0.0 {
-            take_spill_back(pixel, dominant, spill * (1.0 - kept));
-        }
-    }
-}
-
-/// Takes back the colour that spilled into the keyed channel of a pixel.
-fn take_spill_back(pixel: &mut Sample16, dominant: usize, amount: f64) {
-    let channels = [pixel.r, pixel.g, pixel.b];
-    let mut ceiling = 0u16;
-    let mut others = 0;
-    for (index, value) in channels.iter().enumerate() {
-        if index != dominant {
-            ceiling = ceiling.max(*value);
-            others += 1;
-        }
-    }
-    if others == 0 {
+    if !settings.enabled {
         return;
     }
-    let value = unit(channels[dominant]);
-    let ceiling = unit(ceiling);
-    if value <= ceiling {
-        return;
-    }
-    let reduced = widen(value - amount * (value - ceiling));
-    match dominant {
-        0 => pixel.r = reduced,
-        1 => pixel.g = reduced,
-        _ => pixel.b = reduced,
-    }
+    let engine = settings.to_settings();
+    let _ = crate::chroma_key::key_samples(&mut frame.pixels, frame.width as usize, frame.height as usize, &engine);
 }
 
 /// Drops the picture whose brightness falls below the lower bound.

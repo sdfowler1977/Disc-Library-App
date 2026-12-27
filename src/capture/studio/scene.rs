@@ -13,6 +13,7 @@ use super::filters::{ChromaKey, ColorCorrection, FitMode};
 use super::super::frame::R;
 use super::sources::SourceKind;
 use crate::queue;
+use disc_library::chroma_key::{KeySpace, MattePreview, SpillMode};
 
 /// Where a layer sits on the scene canvas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,8 +271,21 @@ impl Layer {
         let chroma_key = self.chroma_key.as_ref().map(|key| {
             json!({
                 "color": key.color,
+                "colours": key.colours,
+                "space": key.space.key(),
                 "similarity": key.similarity,
                 "smoothing": key.smoothing,
+                "invert": key.invert,
+                "clip_black": key.clip_black,
+                "clip_white": key.clip_white,
+                "shadow": key.shadow,
+                "highlight": key.highlight,
+                "choke": key.choke,
+                "feather": key.feather,
+                "spill_mode": key.spill_mode.key(),
+                "spill_strength": key.spill_strength,
+                "preview": key.preview.key(),
+                "workers": key.workers,
             })
         });
         let color = self.color.as_ref().map(|cc| {
@@ -347,27 +361,134 @@ impl Layer {
         let chroma_key = match value.get("chroma_key") {
             Some(Value::Null) | None => None,
             Some(key_value) => {
-                let color = {
-                    let array = key_value
-                        .get("color")
-                        .and_then(Value::as_array)
-                        .ok_or(format!("The layer '{name}' chroma key holds no colour"))?;
+                let colour_array = |entry: &Value| -> R<[u8; 4]> {
+                    let array = entry
+                        .as_array()
+                        .ok_or(format!("The layer '{name}' chroma key colour needs four channels"))?;
                     if array.len() != 4 {
-                        return Err(format!("The layer '{name}' chroma key colour needs four channels"));
+                        return Err(format!(
+                            "The layer '{name}' chroma key colour needs four channels"
+                        ));
                     }
                     let mut out = [0u8; 4];
                     for (slot, channel) in out.iter_mut().zip(array.iter()) {
                         *slot = channel.as_u64().unwrap_or(0) as u8;
                     }
-                    out
+                    Ok(out)
                 };
-                let similarity = key_value.get("similarity").and_then(Value::as_f64).unwrap_or(0.2) as f32;
-                let smoothing = key_value.get("smoothing").and_then(Value::as_f64).unwrap_or(0.1) as f32;
-                Some(ChromaKey {
+                let color = colour_array(
+                    key_value
+                        .get("color")
+                        .ok_or(format!("The layer '{name}' chroma key holds no colour"))?,
+                )?;
+                let colours = match key_value.get("colours") {
+                    Some(Value::Null) | None => Vec::new(),
+                    Some(list) => {
+                        let entries = list.as_array().ok_or(format!(
+                            "The layer '{name}' chroma key colours must be a list"
+                        ))?;
+                        let mut out = Vec::with_capacity(entries.len());
+                        for entry in entries {
+                            out.push(colour_array(entry)?);
+                        }
+                        out
+                    }
+                };
+                let mut key = ChromaKey {
                     color,
-                    similarity,
-                    smoothing,
-                })
+                    colours,
+                    ..ChromaKey::default()
+                };
+                let optional = |field: &str| key_value.get(field).filter(|item| !item.is_null());
+                let share = |field: &str, slot: &mut f32| -> R<()> {
+                    match optional(field) {
+                        Some(number) => {
+                            *slot = number.as_f64().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be a number"
+                            ))? as f32;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                let count = |field: &str, slot: &mut usize| -> R<()> {
+                    match optional(field) {
+                        Some(number) => {
+                            *slot = number.as_u64().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be a whole number"
+                            ))? as usize;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                let flag = |field: &str, slot: &mut bool| -> R<()> {
+                    match optional(field) {
+                        Some(state) => {
+                            *slot = state.as_bool().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be a switch"
+                            ))?;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                let space = |field: &str, slot: &mut KeySpace| -> R<()> {
+                    match optional(field) {
+                        Some(text) => {
+                            let text = text.as_str().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be text"
+                            ))?;
+                            *slot = KeySpace::parse(text)
+                                .map_err(|error| format!("The layer '{name}' chroma key: {error}"))?;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                let spill_mode = |field: &str, slot: &mut SpillMode| -> R<()> {
+                    match optional(field) {
+                        Some(text) => {
+                            let text = text.as_str().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be text"
+                            ))?;
+                            *slot = SpillMode::parse(text).map_err(|error| {
+                                format!("The layer '{name}' chroma key: {error}")
+                            })?;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                let preview = |field: &str, slot: &mut MattePreview| -> R<()> {
+                    match optional(field) {
+                        Some(text) => {
+                            let text = text.as_str().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be text"
+                            ))?;
+                            *slot = MattePreview::parse(text).map_err(|error| {
+                                format!("The layer '{name}' chroma key: {error}")
+                            })?;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                share("similarity", &mut key.similarity)?;
+                share("smoothing", &mut key.smoothing)?;
+                share("clip_black", &mut key.clip_black)?;
+                share("clip_white", &mut key.clip_white)?;
+                share("shadow", &mut key.shadow)?;
+                share("highlight", &mut key.highlight)?;
+                share("choke", &mut key.choke)?;
+                share("feather", &mut key.feather)?;
+                share("spill_strength", &mut key.spill_strength)?;
+                count("workers", &mut key.workers)?;
+                flag("invert", &mut key.invert)?;
+                space("space", &mut key.space)?;
+                spill_mode("spill_mode", &mut key.spill_mode)?;
+                preview("preview", &mut key.preview)?;
+                Some(key)
             }
         };
         let color = match value.get("color") {

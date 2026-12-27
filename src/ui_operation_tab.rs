@@ -5292,6 +5292,20 @@ impl OperationPanel {
                         );
                     }
                     values.insert(key.clone(), OperationValue::Object(map));
+                } else if self.kind == "chroma_key" && key == "key_colors" {
+                    let colours: Vec<OperationValue> = rows
+                        .iter()
+                        .map(|row| {
+                            OperationValue::String(
+                                row.as_object()
+                                    .and_then(|entry| entry.get("color"))
+                                    .and_then(OperationValue::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            )
+                        })
+                        .collect();
+                    values.insert(key.clone(), OperationValue::Array(colours));
                 } else { values.insert(key.clone(), OperationValue::Array(rows.clone())); }
             }
         }
@@ -5830,6 +5844,24 @@ impl App {
                         self.operation.configured_bools.insert(key.into());
                     }
                     self.operation.bool_defaults.insert(key.into(), effective);
+                }
+            }
+            if value == "chroma_key" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [("enabled", true), ("invert", false)] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
                 }
             }
             if value == "vhs_calibration" {

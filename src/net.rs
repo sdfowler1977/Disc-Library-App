@@ -333,6 +333,12 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 props["source_path"] = json!({"type":"string"});
                 props["effects"] = json!({"type":"array","items":{"type":"object"}});
             }
+            "chroma_key" => {
+                // The panel carries the further key colours as one column of
+                // text rows, and the wire form is the same list of strings.
+                props["key_colors"] =
+                    json!({"type":"array","items":{"type":"string","minLength":1}});
+            }
             "capture_playbooks" => {
                 props["source_path"] = json!({"type":"string"});
                 props["limits"] = json!({"type":"object"});

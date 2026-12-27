@@ -1160,6 +1160,9 @@ fn validate_strict_operation_fields(
     fields: &serde_json::Map<String, Value>,
 ) -> R<()> {
     match name {
+        "chroma_key" => {
+            crate::chroma_key::validate_request_object(fields)?;
+        }
         "live_chapter_markers" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -5694,6 +5697,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
+            | "chroma_key"
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
@@ -6323,7 +6327,8 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
         "photo_slideshow" => photo_slideshow::operation(&x, movie.unwrap_or(&Default::default())),
         "disc_mastering" => disc_mastering::operation(&x),
         "transport_srt" => stream::operation(&x),
-        "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
+        "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
+        | "chroma_key" => {
             picture::operation(name, &x)
         }
         "capture_playbooks" => {

@@ -36,6 +36,7 @@ pub mod audio_restoration;
 pub mod tape_audio;
 pub mod audio_track_splitter;
 pub mod captions_engine;
+pub mod chroma_key;
 pub mod disc_mastering;
 pub mod disc_filesystem;
 pub mod hevc_av1;

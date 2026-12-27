@@ -220,6 +220,7 @@ mod tests {
             color: [0, 255, 0, 255],
             similarity: 0.5,
             smoothing: 0.0,
+            ..ChromaKey::default()
         });
         scene.layers.push(bottom);
         scene.layers.push(top);

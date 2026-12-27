@@ -425,6 +425,49 @@ fn rgba_to_rgb(rgba: &[u8]) -> Vec<u8> {
 fn ppm_result(output: &Path, w: u32, h: u32) -> Value {
     json!({"output":output,"width":w,"height":h,"format":"ppm","frames":1})
 }
+/// The keying control set one request carries, checked against its ranges.
+fn key_settings(x: &Value) -> R<crate::chroma_key::Settings> {
+    let settings = crate::chroma_key::Settings::from_json(x)?;
+    settings.validate()?;
+    Ok(settings)
+}
+/// Refuses parent-directory traversal and any existing regular file, directory
+/// or symlink at the destination, so a keyed picture never lands on top of
+/// work it did not write.
+fn refuse_key_destination(path: &Path) -> R<()> {
+    if path
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "The keyed picture destination {} carries a parent-directory step",
+            path.display()
+        ));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(format!(
+            "The keyed picture destination {} already exists; existing files and symlinks are never overwritten",
+            path.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "The keyed picture destination {} could not be checked: {error}",
+            path.display()
+        )),
+    }
+}
+/// A keyed picture as the alpha-less surfaces this crate writes can hold: the
+/// matte laid over black for a keyed picture, or the matte itself.
+fn keyed_rgb(pixels: &[crate::chroma_key::Pixel]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pixels.len() * 3);
+    for pixel in pixels {
+        let level = pixel.a.clamp(0.0, 1.0);
+        for channel in [pixel.r, pixel.g, pixel.b] {
+            out.push((channel * level * 255.0).round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    out
+}
 fn filter_color(x: &Value, key: &str, default: &str) -> R<crate::video_filters::Rgb16> {
     let value = x
         .get(key)
@@ -605,6 +648,26 @@ pub fn operation(name: &str, x: &Value) -> R<Value> {
         return Err("Picture output must be a PPM file".into());
     }
     match name {
+        "chroma_key" => {
+            let (w, h, rgb) = read_ppm(source)?;
+            let settings = key_settings(x)?;
+            refuse_key_destination(output)?;
+            let mut pixels: Vec<crate::chroma_key::Pixel> = rgb
+                .chunks_exact(3)
+                .map(|p| {
+                    crate::chroma_key::Pixel::opaque(
+                        f64::from(p[0]) / 255.0,
+                        f64::from(p[1]) / 255.0,
+                        f64::from(p[2]) / 255.0,
+                    )
+                })
+                .collect();
+            let report = crate::chroma_key::key(&mut pixels, w as usize, h as usize, &settings);
+            write_ppm(output, w, h, &keyed_rgb(&pixels))?;
+            let mut result = ppm_result(output, w, h);
+            result["key"] = report.to_json();
+            Ok(result)
+        }
         "video_filters" => {
             let (w, h, rgb) = read_ppm(source)?;
             let mut f = crate::video_filters::Frame16::from_rgba8(w, h, &rgb_to_rgba(&rgb))?;
@@ -716,7 +779,34 @@ fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Val
     let mut height =
         u32::try_from(clip.height).map_err(|_| "Video height exceeds renderer range")?;
     let count = clip.frames.len();
+    let mut key_report: Option<crate::chroma_key::KeyReport> = None;
     match name {
+        "chroma_key" => {
+            let settings = key_settings(x)?;
+            refuse_key_destination(output)?;
+            for frame in &mut clip.frames {
+                let mut image = crate::video_filters::Frame16::from_rgba8(
+                    width,
+                    height,
+                    &rgb_to_rgba(frame),
+                )?;
+                let measured = image.key_with(&settings);
+                key_report = Some(match key_report {
+                    Some(mut into) => {
+                        crate::chroma_key::merge_reports(&mut into, &measured);
+                        into
+                    }
+                    None => measured,
+                });
+                let rgba = image.to_rgba8();
+                for (p, q) in frame.chunks_exact_mut(3).zip(rgba.chunks_exact(4)) {
+                    let level = f64::from(q[3]) / 255.0;
+                    for (channel, source) in p.iter_mut().zip([q[0], q[1], q[2]]) {
+                        *channel = (f64::from(source) * level).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        }
         "video_filters" => {
             let chain = filter_chain(x)?;
             let source_width = width;
@@ -934,9 +1024,11 @@ fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Val
     }
     crate::footage::write_with_audio(output, &clip, integer(x, "bitrate_kbps", 8000)?,
         &crate::media_pipeline::types::MediaTags::default(), compressed_audio.as_deref())?;
-    Ok(
-        json!({"output":output,"width":width,"height":height,"frames":count,"format":"video","audio_preserved":compressed_audio.as_ref().is_some_and(|tracks| !tracks.is_empty()) || !clip.audio.is_empty()}),
-    )
+    let mut result = json!({"output":output,"width":width,"height":height,"frames":count,"format":"video","audio_preserved":compressed_audio.as_ref().is_some_and(|tracks| !tracks.is_empty()) || !clip.audio.is_empty()});
+    if let Some(report) = &key_report {
+        result["key"] = report.to_json();
+    }
+    Ok(result)
 }
 fn interchange(source: &Path, output: &Path, x: &Value) -> R<Value> {
     let original = crate::media_pipeline::mp4::read_tracks(source)?;
