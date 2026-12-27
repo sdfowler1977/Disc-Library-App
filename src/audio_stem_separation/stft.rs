@@ -91,7 +91,7 @@ pub fn window_samples(kind: WindowKind, kaiser_beta: f64, len: usize) -> Vec<f64
     let n = len as f64;
     for j in 0..len {
         let x = std::f64::consts::TAU * (j as f64) / n;
-        out[j] = match kind {
+        let value = match kind {
             WindowKind::Hann => 0.5 * (1.0 - x.cos()),
             WindowKind::Hamming => 0.54 - 0.46 * x.cos(),
             WindowKind::Blackman => 0.42 - 0.5 * x.cos() + 0.08 * (2.0 * x).cos(),
@@ -107,6 +107,10 @@ pub fn window_samples(kind: WindowKind, kaiser_beta: f64, len: usize) -> Vec<f64
             }
             WindowKind::Rectangular => 1.0,
         };
+        // A periodic window touches zero at its seam, where the rounding of
+        // its coefficients can leave a handful of negative units; a window is
+        // a weight and never a sign.
+        out[j] = value.max(0.0);
     }
     out
 }
@@ -211,7 +215,7 @@ pub fn ifft_in_place(re: &mut [f64], im: &mut [f64]) {
     let scale = 1.0 / (n as f64);
     for (r, i) in re.iter_mut().zip(im.iter_mut()) {
         *r *= scale;
-        *i = -*i;
+        *i = -*i * scale;
     }
 }
 
@@ -651,8 +655,10 @@ mod tests {
         let series = [5.0, 1.0, 4.0, 2.0, 3.0, 0.0, 6.0];
         let got = sliding_median(&series, 3);
         // Windows are truncated at the ends, so the first and last outputs
-        // are the medians of the samples that exist.
-        assert_eq!(got[0], 2.0);
+        // are the medians of the samples that exist; an even-count window
+        // takes its upper middle sample.
+        assert_eq!(got[0], 5.0);
+        assert_eq!(got[2], 2.0);
         assert_eq!(got[3], 3.0);
         assert_eq!(got.len(), series.len());
 

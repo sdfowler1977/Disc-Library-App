@@ -283,7 +283,7 @@ pub fn validate_default_field(field: &str, value: Value) -> R<()> {
 
 /// Check a whole request against the operation's bounds.
 ///
-/// A sample rate of zero means no signal has been read yet, so the Nyquist
+/// A sample rate of zero means no signal has been read yet, so the rate
 /// bound on the voice band is left to the run that reads a real input.
 fn validate_request(request: &StemRequest, sample_rate: u32) -> R<()> {
     policy_from(request, sample_rate)?;

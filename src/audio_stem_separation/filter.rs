@@ -19,7 +19,6 @@
 
 use super::stems::{
     band_weight, local_flatness, sharpen, stem_gain, voice_evidence, SeparationPolicy, Stem,
-    FLATNESS_SPAN,
 };
 use super::stft::{ceil_div, ifft_in_place, sliding_median, transform_in_place};
 
@@ -140,15 +139,20 @@ impl VoiceIsolateFilter {
         let hop = self.policy.hop_size;
         let half = self.policy.hpss_time_width / 2;
 
+        // `pending` and `pending_base` count interleaved samples; frames are
+        // counted in per-channel samples, so the arrival is divided by the
+        // channel count before the frame target is computed from it.
+        let channels = self.channels.max(1);
         let available = self.pending_base + self.pending.len();
+        let available_samples = available / channels;
         let target = if ended {
-            if available == 0 {
+            if available_samples == 0 {
                 self.next_frame
             } else {
-                ceil_div(available, hop).max(self.next_frame)
+                ceil_div(available_samples, hop).max(self.next_frame)
             }
-        } else if available >= n {
-            ((available - n) / hop + 1).max(self.next_frame)
+        } else if available_samples >= n {
+            ((available_samples - n) / hop + 1).max(self.next_frame)
         } else {
             self.next_frame
         };
@@ -172,8 +176,9 @@ impl VoiceIsolateFilter {
 
         // Every sample below the next frame to analyse has been consumed by
         // the analysis that produced it; the synthesis reads the frames, not
-        // the samples.
-        let drop_to = self.next_frame * hop;
+        // the samples. The drop is in interleaved samples to match
+        // `pending_base`.
+        let drop_to = self.next_frame * hop * channels;
         let skip = drop_to.saturating_sub(self.pending_base);
         if skip >= self.pending.len() {
             self.pending.clear();
@@ -188,16 +193,18 @@ impl VoiceIsolateFilter {
     fn analyse_frame(&mut self, frame: usize) {
         let n = self.policy.fft_size;
         let hop = self.policy.hop_size;
+        let channels = self.channels.max(1);
         let bins = n / 2 + 1;
+        // The stream position is an interleaved index to match `pending`.
         let available = self.pending_base + self.pending.len();
         let mut analysed = Vec::with_capacity(self.channels);
         for channel in 0..self.channels {
             let mut re = vec![0.0f64; n];
             let mut im = vec![0.0f64; n];
             for j in 0..n {
-                let absolute = frame * hop + j;
+                let absolute = (frame * hop + j) * channels + channel;
                 if absolute < available {
-                    let index = (absolute - self.pending_base) * self.channels + channel;
+                    let index = absolute - self.pending_base;
                     re[j] = self.window[j] * f64::from(self.pending[index]);
                 }
             }
@@ -270,9 +277,9 @@ impl VoiceIsolateFilter {
             let median = sliding_median(&mid[row], self.policy.hpss_freq_width);
             median
         };
-        let flatness = local_flatness(&mid[frame - first], bins, FLATNESS_SPAN);
+        let flatness = local_flatness(&mid[frame - first], bins, bins);
 
-        let bin_hz = self.sample_rate as f64 / (2 * n) as f64;
+        let bin_hz = self.sample_rate as f64 / n as f64;
         let mut gains = vec![0.0f64; bins];
         for b in 0..bins {
             let band = band_weight(
@@ -340,7 +347,12 @@ impl VoiceIsolateFilter {
                     (self.carry[channel][k] / self.energy[channel][k].max(f64::MIN_POSITIVE))
                         as f32;
             }
+            // The carry and the energy behind it describe the same samples and
+            // must travel together: rotating only the carry would leave every
+            // later frame dividing one frame's window energy by another
+            // frame's windowed sum.
             self.carry[channel].rotate_left(hop);
+            self.energy[channel].rotate_left(hop);
             for j in (n - hop)..n {
                 self.carry[channel][j] = 0.0;
                 self.energy[channel][j] = 0.0;

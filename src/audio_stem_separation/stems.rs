@@ -161,24 +161,31 @@ pub fn sharpen(value: f64, strength: f64) -> f64 {
 /// The raised-cosine weight one frequency carries inside the voice band.
 ///
 /// The band edges are not cliffs: a bin rolls up from zero over a tenth of
-/// the band below its low edge and rolls back down over a tenth of the band
-/// above its high edge, so a voice at the edge of the band is not cut in half
-/// by the mask.
+/// the band below its low edge - or over the whole distance from DC when the
+/// band starts closer to it than a tenth of the band - and rolls back down
+/// over a tenth of the band above its high edge, so a voice at the edge of
+/// the band is not cut in half by the mask.
 pub fn band_weight(frequency: f64, low: f64, high: f64) -> f64 {
-    let edge = ((high - low) * 0.1).max(f64::from(f64::EPSILON));
-    let rise = ((frequency - (low - edge)) / edge).clamp(0.0, 1.0);
-    let fall = (((high + edge) - frequency) / edge).clamp(0.0, 1.0);
+    let tenth = ((high - low) * 0.1).max(f64::from(f64::EPSILON));
+    let rise_edge = tenth.min(low).max(f64::from(f64::EPSILON));
+    let rise = ((frequency - (low - rise_edge)) / rise_edge).clamp(0.0, 1.0);
+    let fall = (((high + tenth) - frequency) / tenth).clamp(0.0, 1.0);
     let s = (std::f64::consts::FRAC_PI_2 * rise).sin();
     let t = (std::f64::consts::FRAC_PI_2 * fall).sin();
     s * s * t * t
 }
 
-/// The local spectral flatness of one frame, one entry per bin.
+/// The spectral flatness of every frame of one channel, one entry per bin.
 ///
 /// Flatness is the geometric mean of a bin's neighbourhood power over its
-/// arithmetic mean: one for noise, near zero for a pitched harmonic stack.
-/// Prefix sums make the neighbourhood a two-subtraction read at every bin,
-/// so the estimator costs one pass over the frame rather than one per bin.
+/// arithmetic mean: one for noise, near zero for a pitched signal whose power
+/// sits in a handful of bins. A neighbourhood that carries no power at all
+/// reads as zero flatness: silence is not noise. Callers pass the frame's own
+/// bin count as the span, so a tone's leakage tail - which a narrow window
+/// reads as smooth and therefore flat - cannot masquerade as noise beside the
+/// bins that carry it. Prefix sums make the neighbourhood a two-subtraction
+/// read at every bin, so the estimator costs one pass over the frame rather
+/// than one per bin.
 pub fn local_flatness(magnitudes: &[f64], bins: usize, span: usize) -> Vec<f64> {
     let frames = magnitudes.len() / bins;
     let mut out = vec![0.0f64; magnitudes.len()];
@@ -188,8 +195,8 @@ pub fn local_flatness(magnitudes: &[f64], bins: usize, span: usize) -> Vec<f64> 
         let row = frame * bins;
         for b in 0..bins {
             let m = magnitudes[row + b].max(0.0);
-            power[b] = m * m + MAGNITUDE_FLOOR;
-            log_power[b] = power[b].ln();
+            power[b] = m * m;
+            log_power[b] = power[b].max(MAGNITUDE_FLOOR).ln();
         }
         let mut prefix_power = vec![0.0f64; bins + 1];
         let mut prefix_log = vec![0.0f64; bins + 1];
@@ -205,7 +212,11 @@ pub fn local_flatness(magnitudes: &[f64], bins: usize, span: usize) -> Vec<f64> 
             let sum_log = prefix_log[hi] - prefix_log[lo];
             let geometric = (sum_log / count).exp();
             let arithmetic = sum_power / count;
-            out[row + b] = (geometric / arithmetic.max(MAGNITUDE_FLOOR)).clamp(0.0, 1.0);
+            out[row + b] = if arithmetic > 0.0 {
+                (geometric / arithmetic).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
         }
     }
     out
@@ -277,9 +288,9 @@ impl Separation {
 
         let harmonic = median_harmonic(&mid, frames, bins, policy.hpss_time_width, workers);
         let percussive = median_percussive(&mid, frames, bins, policy.hpss_freq_width, workers);
-        let flatness = local_flatness(&mid, bins, FLATNESS_SPAN);
+        let flatness = local_flatness(&mid, bins, bins);
 
-        let bin_hz = sample_rate as f64 / (2 * fft_size) as f64;
+        let bin_hz = sample_rate as f64 / fft_size as f64;
         let mut voice = vec![0.0f64; frames * bins];
         for frame in 0..frames {
             for b in 0..bins {
@@ -430,9 +441,6 @@ impl Separation {
         json!({ "policy": policy, "state": state })
     }
 }
-
-/// How many bins either side of a bin the flatness estimator reads.
-pub const FLATNESS_SPAN: usize = 4;
 
 /// The voice evidence one bin carries, from the measurements of it.
 ///
@@ -659,14 +667,15 @@ pub fn validate_policy(
         ));
     }
     // A saved default is validated with no signal to read, so a sample rate of
-    // zero means the Nyquist bound is not yet known and is checked when the
-    // separation runs against a real input.
+    // zero means the rate bound is not yet known and is checked when the
+    // separation runs against a real input. A band edge above the rate can
+    // never engage; one between Nyquist and the rate leaves the band open at
+    // the top, which a saved default is allowed to carry.
     if sample_rate > 0 {
-        let nyquist = sample_rate as f64 / 2.0;
-        if voice_band_high_hz > nyquist {
+        let rate = sample_rate as f64;
+        if voice_band_high_hz > rate {
             return Err(format!(
-                "audio_stem_separation: voice_band_high_hz of {voice_band_high_hz} is above the {nyquist} Hz Nyquist limit of a {} Hz input",
-                sample_rate
+                "audio_stem_separation: voice_band_high_hz of {voice_band_high_hz} is above the {rate} Hz sample rate of the input"
             ));
         }
     }
@@ -774,7 +783,7 @@ mod tests {
         let rate = 8_000u32;
         let frames = 4_096usize;
         let fft = 512usize;
-        let bin_of = |freq: f64| (freq / (rate as f64 / 2.0 / fft as f64)).round() as usize;
+        let bin_of = |freq: f64| (freq / (rate as f64 / fft as f64)).round() as usize;
         let target = bin_of(440.0);
         let frame = frames / 2 / 128;
 
