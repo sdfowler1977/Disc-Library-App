@@ -178,7 +178,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
             | "vhs_calibration" | "vhs_restore" | "guided_start"
-            | "legacy_intake" | "restore_presets" | "color_scopes"
+            | "legacy_intake" | "restore_presets" | "color_scopes" | "timecode_slate"
             | "streaming_outputs" | "disc_mastering" | "broadcast_capture" | "sdi_input") {
             return Err("Unknown studio action".into());
         }

@@ -4093,6 +4093,130 @@ fn format_restore_presets_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_timecode_slate_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("burn");
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let format = response["output_format"].as_str().unwrap_or("");
+    let depth = response["bit_depth"].as_u64();
+    let depth_suffix = depth.map(|d| format!("  ·  {d}-bit")).unwrap_or_default();
+    match action {
+        "burn" => {
+            let frames = response["frames"].as_u64().unwrap_or(0);
+            let rate = response["frame_rate"].as_str().unwrap_or("");
+            let drop = response["drop_frame"].as_bool().unwrap_or(false);
+            let codec_suffix = response["codec"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|c| format!("  ·  Codec: {c}"))
+                .unwrap_or_default();
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Timecode burn-in  ·  Picture: {width}x{height}{depth_suffix}  ·  Frames: {frames}  ·  Clock: {rate}{}{codec_suffix}",
+                    if drop { " (drop frame)" } else { "" }
+                ),
+            );
+            if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Source: {source}"));
+            }
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output ({format}): {output}"));
+            }
+            if let Some(first) = response["first_timecode"].as_str().filter(|s| !s.is_empty()) {
+                let last = response["last_timecode"].as_str().unwrap_or("");
+                push_wrapped(&mut lines, format!("Clock: {first} to {last}"));
+            } else if let Some(reading) = response["timecode"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Clock: {reading}"));
+            }
+            let slate_frames = response["slate_frames"].as_u64().unwrap_or(0);
+            if slate_frames > 0 {
+                push_wrapped(&mut lines, format!("Slate pictures: {slate_frames}"));
+            }
+            let audio = response["audio_tracks"].as_u64().unwrap_or(0);
+            if audio > 0 {
+                push_wrapped(&mut lines, format!("Audio tracks: {audio}"));
+            }
+            let mut enc_parts = Vec::new();
+            if let Some(rc) = response["rate_control"].as_str().filter(|s| !s.is_empty()) {
+                enc_parts.push(format!("Rate control: {rc}"));
+            }
+            if let Some(q) = response["quality"].as_u64() {
+                enc_parts.push(format!("Quality: {q}"));
+            }
+            if let Some(kbps) = response["bitrate_kbps"].as_u64() {
+                enc_parts.push(format!("Bitrate: {kbps} kbps"));
+            }
+            if let Some(gop) = response["gop"].as_u64() {
+                enc_parts.push(format!("GOP: {gop} frames"));
+            }
+            if !enc_parts.is_empty() {
+                push_wrapped(&mut lines, enc_parts.join("  ·  "));
+            }
+            if let Some(device) = response["execution_device"].as_str().filter(|s| !s.is_empty()) {
+                let engine = response["execution_engine"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default();
+                let fallback = if response["fallback_used"].as_bool().unwrap_or(false) {
+                    "  ·  CPU fallback"
+                } else {
+                    ""
+                };
+                push_wrapped(&mut lines, format!("Device: {device}{engine}{fallback}"));
+            }
+        }
+        "slate" => {
+            let rate = response["frame_rate"].as_str().unwrap_or("");
+            let drop = response["drop_frame"].as_bool().unwrap_or(false);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Broadcast slate  ·  Picture: {width}x{height}{depth_suffix}  ·  Clock: {rate}{}",
+                    if drop { " (drop frame)" } else { "" }
+                ),
+            );
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output ({format}): {output}"));
+            }
+            if let Some(reading) = response["timecode"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Clock: {reading}"));
+            }
+        }
+        "guides" => {
+            let style = response["guide_style"].as_str().unwrap_or("outline");
+            push_wrapped(
+                &mut lines,
+                format!("Safe areas  ·  Picture: {width}x{height}{depth_suffix}  ·  Style: {style}"),
+            );
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output ({format}): {output}"));
+            }
+            let action_w = response["action_safe_width_pct"].as_f64().unwrap_or(0.0);
+            let action_h = response["action_safe_height_pct"].as_f64().unwrap_or(0.0);
+            let title_w = response["title_safe_width_pct"].as_f64().unwrap_or(0.0);
+            let title_h = response["title_safe_height_pct"].as_f64().unwrap_or(0.0);
+            push_wrapped(
+                &mut lines,
+                format!("Action safe: {action_w:.1}% x {action_h:.1}%"),
+            );
+            push_wrapped(
+                &mut lines,
+                format!("Title safe: {title_w:.1}% x {title_h:.1}%"),
+            );
+        }
+        other => {
+            push_wrapped(&mut lines, format!("Timecode overlays  ·  Action: {other}"));
+        }
+    }
+    if let Some(error) = response["report_error"].as_str() {
+        push_wrapped(&mut lines, format!("Report could not be saved: {error}"));
+    }
+    lines
+}
+
 fn format_captions_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("report");
@@ -5118,6 +5242,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "timecode_slate" {
+            let lines = format_timecode_slate_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if resp
             .pointer("/widget/lines")
             .is_some_and(OperationValue::is_array)
@@ -5174,6 +5304,7 @@ fn operation_result_lines(
                 | "legacy_intake"
                 | "restore_presets"
                 | "color_scopes"
+                | "timecode_slate"
                 | "streaming_outputs"
                 | "stream_health"
                 | "recording_pause"
@@ -5767,6 +5898,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "timecode_slate" {
+            if let Ok(allowed) = crate::timecode_slate::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -5852,6 +5991,7 @@ impl OperationPanel {
                 | "recording_pause"
                 | "color_scopes"
                 | "captions"
+                | "timecode_slate"
                 | "streaming_outputs"
                 | "stream_health"
                 | "live_chapter_markers"
@@ -6863,6 +7003,8 @@ impl App {
                 "inspect"
             } else if value == "color_scopes" {
                 "measure"
+            } else if value == "timecode_slate" {
+                "burn"
             } else if value == "captions" {
                 "report"
             } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections" {
@@ -7436,8 +7578,9 @@ impl App {
                 return Err("Unknown path field".into());
             }
             let color_report = self.operation.kind == "color_scopes" && field == "report";
+            let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
             let movie = self.operation.kind == "photo_slideshow" && field == "output";
-            let folder = color_report || movie || matches!(
+            let folder = color_report || timecode_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir"
             )
@@ -7447,7 +7590,7 @@ impl App {
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
             let title = if movie {
                 "Choose the movie folder".into()
-            } else if color_report {
+            } else if color_report || timecode_report {
                 "Choose the report folder".into()
             } else {
                 format!("Choose {field}")
@@ -7459,11 +7602,16 @@ impl App {
                     path.push(if mov { "Slideshow.mov" } else { "Slideshow.mp4" });
                 }
                 if let Some(target) = self.operation.field_mut(field) {
-                    if color_report {
-                        let mut candidate = path.join("color-report.json");
+                    if color_report || timecode_report {
+                        let stem = if timecode_report {
+                            "timecode-slate-report"
+                        } else {
+                            "color-report"
+                        };
+                        let mut candidate = path.join(format!("{stem}.json"));
                         let mut index = 1usize;
                         while std::fs::symlink_metadata(&candidate).is_ok() {
-                            candidate = path.join(format!("color-report-{index}.json"));
+                            candidate = path.join(format!("{stem}-{index}.json"));
                             index += 1;
                         }
                         *target = candidate.to_string_lossy().into_owned();
@@ -8320,6 +8468,9 @@ impl App {
                 ("captions", "fix_overlaps") => "Fix overlaps",
                 ("captions", "layout") => "Layout",
                 ("captions", "decode_cea") => "Decode CEA",
+                ("timecode_slate", "burn") => "Burn in",
+                ("timecode_slate", "slate") => "Slate card",
+                ("timecode_slate", "guides") => "Safe areas",
                 ("restore_presets", "list") => "List",
                 ("restore_presets", "show") => "Show",
                 ("restore_presets", "plan") => "Plan",
@@ -9131,6 +9282,7 @@ impl App {
                                     | "legacy_intake"
                                     | "restore_presets"
                                     | "color_scopes"
+                                    | "timecode_slate"
                                     | "streaming_outputs"
                                     | "disc_mastering"
                                     | "live_chapter_markers"
@@ -16174,6 +16326,226 @@ mod operation_tests {
         );
         let cea708_lines = format_captions_lines(&samples[7]);
         assert!(cea708_lines[0].contains("Decoded CEA-708"), "{cea708_lines:?}");
+    }
+
+    #[test]
+    fn timecode_slate_gui_respects_live_overrides_and_formats_results_and_errors() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("timecode-slate-ui-e2e");
+        let src = data.path.join("frame.ppm");
+        let mut ppm = b"P6\n160 90\n255\n".to_vec();
+        for _ in 0..(160 * 90) {
+            ppm.extend_from_slice(&[30, 50, 70]);
+        }
+        fs::write(&src, ppm).unwrap();
+
+        // Persist a saved registry setting and operation default that MUST be
+        // overridden by the user's live GUI selection.
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"timecode_slate.timecode_position":"top_right","timecode_slate":"{\"timecode_position\":\"top_right\",\"slate_title\":\"SAVED\"}"}}"#,
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:timecode_slate").unwrap();
+        app.draw(&mut canvas);
+
+        assert_eq!(app.operation.action, "burn");
+        for action in ["op:action:burn", "op:action:slate", "op:action:guides"] {
+            assert!(
+                app.hits.iter().any(|h| h.action == action),
+                "missing timecode_slate action button {action}"
+            );
+        }
+
+        // 1. Running without burn_in=true refuses cleanly and formats wrapped Error lines.
+        let refused_out = data.path.join("refused.ppm");
+        app.action("op:field:source").unwrap();
+        app.input(src.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(refused_out.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(!refused_out.exists());
+        let (err_lines, label) = operation_result_lines(
+            "timecode_slate",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("timecode_slate error formats wrapped lines");
+        assert_eq!(label, "Details");
+        assert!(err_lines[0].starts_with("Error:"), "{err_lines:?}");
+        assert!(
+            err_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "error must not leak raw JSON: {err_lines:?}"
+        );
+
+        // 2. Enabling burn_in=true and explicitly picking timecode_position=bottom_left
+        // overrides studio.json's saved top_right, writes the file, and formats Details.
+        let out = data.path.join("gui-burned.ppm");
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(out.to_str().unwrap());
+        app.action("op:toggle:burn_in").unwrap();
+        app.action("op:choice:timecode_position:bottom_left").unwrap();
+        app.action("op:choice:output_depth:16").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(out.is_file(), "GUI timecode_slate burn must write output file");
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI timecode_slate burn must record structured response");
+        assert_eq!(
+            resp["timecode_position"], "bottom_left",
+            "live GUI choice must override persisted top_right setting"
+        );
+        assert_eq!(resp["bit_depth"], 16);
+        let (ok_lines, ok_label) = operation_result_lines(
+            "timecode_slate",
+            Some(resp),
+            &app.operation.result,
+        )
+        .expect("timecode_slate result formats readable lines");
+        assert_eq!(ok_label, "Details");
+        assert!(
+            ok_lines[0].contains("Timecode burn-in") && ok_lines[0].contains("16-bit"),
+            "{ok_lines:?}"
+        );
+
+        // 3. Execution device + CPU fallback, encoding controls, and descriptive report_error format cleanly.
+        let synthetic_video_resp = serde_json::json!({
+            "action": "burn",
+            "source": "/tmp/in.mp4",
+            "output": "/tmp/out.mp4",
+            "output_format": "mp4",
+            "codec": "h264",
+            "rate_control": "crf",
+            "quality": 26,
+            "bitrate_kbps": 180,
+            "gop": 4,
+            "bit_depth": 8,
+            "width": 160,
+            "height": 128,
+            "frames": 3,
+            "frame_rate": "25/1",
+            "drop_frame": false,
+            "first_timecode": "00:00:00:00",
+            "last_timecode": "00:00:00:02",
+            "execution_device": "cpu:0",
+            "execution_engine": "owned-h264-dct-cavlc",
+            "fallback_used": true,
+            "report_written": false,
+            "report_error": "The report directory /missing does not exist or is inaccessible",
+        });
+        let video_lines = format_timecode_slate_lines(&synthetic_video_resp);
+        assert!(
+            video_lines.iter().any(|l| l.contains("Rate control: crf")
+                && l.contains("Quality: 26")
+                && l.contains("Bitrate: 180 kbps")
+                && l.contains("GOP: 4 frames")),
+            "GUI Details must format rate_control, quality, bitrate, and GOP: {video_lines:?}"
+        );
+        assert!(
+            video_lines
+                .iter()
+                .any(|l| l.contains("Device: cpu:0") && l.contains("CPU fallback")),
+            "GUI Details must format actual execution device and CPU fallback: {video_lines:?}"
+        );
+        assert!(
+            video_lines
+                .iter()
+                .any(|l| l.contains("Report could not be saved:")),
+            "GUI Details must format descriptive report_error separately: {video_lines:?}"
+        );
+
+        // 4. Video encoding controls appear on `burn`, hide on `slate`/`guides`,
+        // and wire live GUI edits into a real MP4 video burn.
+        let burn_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|s| s.split(':').next().unwrap_or(""))
+            .collect();
+        for key in ["codec", "bitrate_kbps", "rate_control", "quality", "gop"] {
+            assert!(
+                burn_keys.contains(&key),
+                "burn action must expose encoding control {key}: {burn_keys:?}"
+            );
+        }
+        app.action("op:action:slate").unwrap();
+        let slate_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|s| s.split(':').next().unwrap_or(""))
+            .collect();
+        for key in ["codec", "bitrate_kbps", "rate_control", "quality", "gop"] {
+            assert!(
+                !slate_keys.contains(&key),
+                "slate action must hide video-only control {key}: {slate_keys:?}"
+            );
+        }
+        app.action("op:action:burn").unwrap();
+
+        let src_mp4 = data.path.join("gui-video-src.mp4");
+        {
+            let topo = crate::media_pipeline::active_topology(false);
+            let mut cfg = crate::media_pipeline::h264::H264EncoderConfig::new(160, 128, 25, 1000);
+            cfg.rate_control = crate::media_pipeline::h264::RateControlMode::Crf { crf: 18 };
+            let mut enc = crate::media_pipeline::h264::RealH264Encoder::with_config(cfg);
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &src_mp4,
+                160,
+                128,
+                25,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_picture_rate(1000, 40).unwrap();
+            writer.set_video_config(enc.avcc_record());
+            let y = vec![96u8; 160 * 128];
+            let u = vec![128u8; 80 * 64];
+            let v = vec![128u8; 80 * 64];
+            for idx in 0..4u64 {
+                let (sample, _) = enc.encode_yuv420p(&topo, &y, &u, &v, idx * 40_000, idx == 0);
+                writer
+                    .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let gui_video_out = data.path.join("gui-video-burned.mp4");
+        app.operation.source.clear();
+        app.action("op:field:source").unwrap();
+        app.input(src_mp4.to_str().unwrap());
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(gui_video_out.to_str().unwrap());
+        app.action("op:choice:output_depth:source").unwrap();
+        app.action("op:choice:codec:h264").unwrap();
+        app.action("op:choice:rate_control:crf").unwrap();
+        app.action("op:field:quality").unwrap();
+        app.input("28");
+        app.action("op:field:bitrate_kbps").unwrap();
+        app.input("180");
+        app.action("op:field:gop").unwrap();
+        app.input("2");
+        execute(&mut app, &mut canvas);
+        assert!(gui_video_out.is_file(), "GUI video burn must write MP4 output");
+        let vresp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI video burn records structured response");
+        assert_eq!(vresp["codec"], "h264");
+        assert_eq!(vresp["rate_control"], "crf");
+        assert_eq!(vresp["quality"], 28);
+        assert_eq!(vresp["bitrate_kbps"], 180);
+        assert_eq!(vresp["gop"], 2);
     }
 
     #[test]

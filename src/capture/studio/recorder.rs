@@ -5242,8 +5242,121 @@ impl LiveVideoEncoder {
         }
     }
 
+    /// Attempt to open a compatible hardware H.264 NV12 encoder (Media
+    /// Foundation on Windows; NVENC, Vulkan Video, or VA-API on Linux).
+    /// Returns `Err(reason)` when no compatible hardware encoder is available,
+    /// without silently substituting a software encoder so callers can execute
+    /// their own configured CPU fallback and record the truthful fallback reason.
+    pub(crate) fn open_hardware_h264(
+        width: usize,
+        height: usize,
+        fps: u32,
+        bitrate_kbps: u32,
+        gop: u32,
+    ) -> R<Self> {
+        let safe_fps = fps.max(1);
+        let safe_gop = gop.max(1);
+        let safe_br = bitrate_kbps.max(1);
+        let mut probe_errors: Vec<String> = Vec::new();
+
+        #[cfg(windows)]
+        {
+            use disc_os_ffi::media_mf::{MfLiveVideoEncoder, PixelFormat, VideoCodec};
+            match MfLiveVideoEncoder::open_codec(
+                VideoCodec::H264,
+                PixelFormat::Nv12,
+                width as u32,
+                height as u32,
+                safe_fps,
+                safe_br,
+                safe_gop,
+                true,
+            ) {
+                Ok(hw) => return Ok(Self::HardwareMf(hw)),
+                Err(e) => probe_errors.push(format!("Media Foundation: {e}")),
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use disc_os_ffi::media_linux::{
+                NvencLiveVideoEncoder, PixelFormat, VaapiLiveVideoEncoder, VideoCodec,
+            };
+            match NvencLiveVideoEncoder::open_codec(
+                VideoCodec::H264,
+                PixelFormat::Nv12,
+                width as u32,
+                height as u32,
+                safe_fps,
+                safe_br,
+                safe_gop,
+            ) {
+                Ok(hw) => return Ok(Self::HardwareNvenc(hw)),
+                Err(e) => probe_errors.push(format!("NVENC: {e}")),
+            }
+            match disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder::open_codec(
+                VideoCodec::H264,
+                PixelFormat::Nv12,
+                width as u32,
+                height as u32,
+                safe_fps,
+                safe_br,
+                safe_gop,
+            ) {
+                Ok(hw) => return Ok(Self::HardwareVulkan(hw)),
+                Err(e) => probe_errors.push(format!("Vulkan Video: {e}")),
+            }
+            match VaapiLiveVideoEncoder::open_codec(
+                VideoCodec::H264,
+                PixelFormat::Nv12,
+                width as u32,
+                height as u32,
+                safe_fps,
+                safe_br,
+                safe_gop,
+            ) {
+                Ok(hw) => return Ok(Self::HardwareVaapi(hw)),
+                Err(e) => probe_errors.push(format!("VA-API: {e}")),
+            }
+        }
+
+        if probe_errors.is_empty() {
+            Err("no hardware H.264 encoder backend compiled for this platform".to_string())
+        } else {
+            Err(probe_errors.join("; "))
+        }
+    }
+
+    pub(crate) fn execution_device_id(&self) -> &'static str {
+        match self {
+            #[cfg(windows)]
+            Self::HardwareMf(_) => "gpu:media_foundation",
+            #[cfg(target_os = "linux")]
+            Self::HardwareNvenc(_) => "gpu:nvenc",
+            #[cfg(target_os = "linux")]
+            Self::HardwareVulkan(_) => "gpu:vulkan_video",
+            #[cfg(target_os = "linux")]
+            Self::HardwareVaapi(_) => "gpu:vaapi",
+            Self::SoftwareCabac(_) => "cpu:0",
+        }
+    }
+
     pub(crate) fn is_hardware(&self) -> bool {
         !matches!(self, Self::SoftwareCabac(_))
+    }
+
+    /// Return the target CBR bitrate (kbps) actually applied by the encoder.
+    pub(crate) fn applied_bitrate_kbps(&self) -> u32 {
+        match self {
+            #[cfg(windows)]
+            Self::HardwareMf(hw) => hw.applied_bitrate_kbps(),
+            #[cfg(target_os = "linux")]
+            Self::HardwareNvenc(hw) => hw.applied_bitrate_kbps(),
+            #[cfg(target_os = "linux")]
+            Self::HardwareVulkan(hw) => hw.applied_bitrate_kbps(),
+            #[cfg(target_os = "linux")]
+            Self::HardwareVaapi(hw) => hw.applied_bitrate_kbps(),
+            Self::SoftwareCabac(sw) => sw.config.bitrate_kbps.max(1),
+        }
     }
 
     /// Update the live target bitrate on a hardware encoder in place.
