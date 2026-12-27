@@ -2146,6 +2146,30 @@ mod platform {
             }
         }
 
+        #[cfg(test)]
+        pub fn probe_bitstream_buffer_size(&mut self) -> Result<u32, String> {
+            self.begin_frame(0)?;
+            let mut size = 0u32;
+            let mut data = std::ptr::null_mut();
+            let hr = call!(
+                self.video_context,
+                7,
+                P => self.decoder.0,
+                u32 => BUFFER_BITSTREAM,
+                *mut u32 => &mut size,
+                *mut P => &mut data
+            );
+            if hr >= 0 && !data.is_null() {
+                self.release_buffer(BUFFER_BITSTREAM);
+            }
+            let _ = self.end_frame();
+            if hr < 0 {
+                Err(format!("0x{:08x}", hr as u32))
+            } else {
+                Ok(size)
+            }
+        }
+
         pub fn decode(
             &mut self,
             surface: u32,
@@ -2673,30 +2697,6 @@ mod platform {
                 nominal_bytes: self.request.surface_pool_bytes(),
                 aligned_bytes: self.request.aligned_surface_pool_bytes(None),
                 ..SurfaceFootprint::default()
-            }
-        }
-
-        #[cfg(test)]
-        pub fn probe_bitstream_buffer_size(&mut self) -> Result<u32, String> {
-            self.begin_frame(0)?;
-            let mut size = 0u32;
-            let mut data = std::ptr::null_mut();
-            let hr = call!(
-                self.video_context,
-                7,
-                P => self.decoder.0,
-                u32 => BUFFER_BITSTREAM,
-                *mut u32 => &mut size,
-                *mut P => &mut data
-            );
-            if hr >= 0 && !data.is_null() {
-                self.release_buffer(BUFFER_BITSTREAM);
-            }
-            let _ = self.end_frame();
-            if hr < 0 {
-                Err(format!("0x{:08x}", hr as u32))
-            } else {
-                Ok(size)
             }
         }
 
@@ -3347,5 +3347,36 @@ mod tests {
             fl_err.contains(&caps.max_texture_dimension.to_string()),
             "expected adapter max_texture_dimension in error, got: {fl_err}"
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_session_exposes_bitstream_buffer_probe_helper() {
+        let probe_fn: fn(&mut platform::Session) -> Result<u32, String> =
+            platform::Session::probe_bitstream_buffer_size;
+        let _ = probe_fn;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn non_windows_session_reports_platform_unavailable() {
+        let req = DecodeRequest {
+            codec: VideoCodec::H264,
+            bit_depth: BitDepth::Eight,
+            pixel_format: PixelFormat::Nv12,
+            coded_width: 320,
+            coded_height: 240,
+            crop: crop(320, 240),
+            surface_count: 4,
+        };
+        let err = Decoder::open(&req)
+            .err()
+            .expect("non-Windows D3D11VA session must report unavailable");
+        assert!(
+            err.contains(std::env::consts::OS),
+            "expected OS name in error, got: {err}"
+        );
+        assert!(enumerate_adapters().is_empty());
+        assert!(query_adapter_memory(None).is_none());
     }
 }
